@@ -2334,6 +2334,62 @@ mod tests {
         }
 
         #[test]
+        fn claude_working_editor_requires_the_styled_empty_hint_after_interrupt_controls() {
+            let working_empty = [true, false].map(|tmux| {
+                let mode_style = if tmux { "38;5;220" } else { "38;2;255;193;7" };
+                let text_style = if tmux { "38;5;246" } else { "38;2;153;153;153" };
+                let mut rows = vec![String::new(); usize::from(CLAUDE_ROWS)];
+                claude_frame(&mut rows, CLAUDE_EDIT, tmux, "");
+                let editor = usize::from(CLAUDE_EDIT);
+                rows[editor - 2] = format!("\x1b[{text_style}m◐ medium · /effort\x1b[0m");
+                rows[editor + 2] = format!("  \x1b[{text_style}mCFSTATUS 00 α color\x1b[0m");
+                let footer = format!(
+                    "  \x1b[{mode_style}m⏵⏵ auto mode on\x1b[{text_style}m (shift+tab to cycle)"
+                );
+                let screen = |rows: &[String]| {
+                    replay(
+                        rows,
+                        CLAUDE_ROWS,
+                        0,
+                        tmux.then_some((CLAUDE_EDIT, 2)),
+                        tmux.then_some(true),
+                    )
+                };
+
+                rows[editor] = format!("\x1b[{text_style}m❯\u{a0}\x1b[0m    ");
+                for (name, suffix) in [
+                    ("native mode-only footer", ""),
+                    (
+                        "interrupt controls without the empty hint",
+                        " · esc to interrupt",
+                    ),
+                    (
+                        "unstyled arrow",
+                        " · esc to interrupt\x1b[0m · ← for agents",
+                    ),
+                ] {
+                    rows[59] = format!("{footer}{suffix}\x1b[0m");
+                    let result = observe(CodingAgent::Claude, &screen(&rows), None);
+                    assert_ne!(
+                        result.kind,
+                        ObservationKind::ComposerEmpty,
+                        "{name}, tmux={tmux}"
+                    );
+                }
+
+                rows[editor] = format!("\x1b[{text_style}m❯\u{a0}\x1b[0m");
+                rows[59] = format!("{footer} · esc to interrupt · ← for agents\x1b[0m");
+                let result = observe(CodingAgent::Claude, &screen(&rows), None);
+                (result.kind, result.region)
+            });
+            let empty = (
+                ObservationKind::ComposerEmpty,
+                editable(CLAUDE_EDIT, CLAUDE_EDIT + 1),
+            );
+            assert_eq!(working_empty, [empty; 2], "tmux and herdr");
+        }
+
+        #[test]
         fn claude_status_cannot_supply_a_replacement_editor() {
             let mut lines = vec![String::new(); usize::from(CLAUDE_ROWS)];
             claude_frame(&mut lines, CLAUDE_EDIT, false, "operator draft");
