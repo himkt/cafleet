@@ -12885,6 +12885,101 @@ mod tests {
         }
 
         #[test]
+        fn bundled_director_capabilities_select_their_composer_locators() {
+            for &backend in CodingAgent::all() {
+                let expected = match backend {
+                    CodingAgent::Claude => Some(DirectorComposerLocator::ClaudeFrame),
+                    CodingAgent::Codex => Some(DirectorComposerLocator::CodexEditor),
+                    CodingAgent::Opencode => Some(DirectorComposerLocator::OpencodeMini),
+                    CodingAgent::Hermes | CodingAgent::Pi => None,
+                };
+                let delivery = ProfileCatalog::bundled().director_delivery(backend);
+                assert_eq!(
+                    delivery.and_then(DirectorDelivery::composer_locator),
+                    expected,
+                    "{backend:?}"
+                );
+                if expected.is_some() {
+                    let delivery = delivery.expect("a scoped backend offers Director delivery");
+                    for mux in [MuxBackend::Tmux, MuxBackend::Herdr] {
+                        assert!(delivery.covers(mux), "{backend:?} on {mux:?}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn director_delivery_without_a_locator_keeps_legacy_coverage() {
+            let catalog = delivery(&scalars_1024());
+            let capability = catalog.director_delivery(CodingAgent::Codex).unwrap();
+            assert!(capability.composer_locator().is_none());
+            assert!(capability.covers(MuxBackend::Tmux));
+            assert!(capability.covers(MuxBackend::Herdr));
+        }
+
+        #[test]
+        fn director_locator_requires_its_backend_and_complete_composer_contract() {
+            let mut valid = scalars_1024();
+            let capability = &mut valid["codex"]["profile"]["capabilities"]["director_delivery"];
+            capability["composer_locator"] = json!("codex_editor");
+            capability["rule_ids"] = json!([EMPTY, SYNTHETIC_TEXT_RULE]);
+            let catalog = delivery(&valid);
+            assert_eq!(
+                catalog
+                    .director_delivery(CodingAgent::Codex)
+                    .unwrap()
+                    .composer_locator(),
+                Some(DirectorComposerLocator::CodexEditor)
+            );
+
+            for (name, section, field, replacement) in [
+                (
+                    "another backend's locator",
+                    "director_delivery",
+                    "composer_locator",
+                    json!("claude_frame"),
+                ),
+                (
+                    "unknown locator",
+                    "director_delivery",
+                    "composer_locator",
+                    json!("generic"),
+                ),
+                (
+                    "empty rule missing",
+                    "director_delivery",
+                    "rule_ids",
+                    json!([SYNTHETIC_TEXT_RULE]),
+                ),
+                (
+                    "text rule missing",
+                    "director_delivery",
+                    "rule_ids",
+                    json!([EMPTY]),
+                ),
+                ("geometry missing", "composer", "geometry", Value::Null),
+                ("text capability missing", "composer", "text", Value::Null),
+                ("prompt plan missing", "composer", "submission", Value::Null),
+                (
+                    "herdr fixture missing",
+                    "director_delivery",
+                    "fixture_ids",
+                    json!([TMUX_LIMIT]),
+                ),
+                (
+                    "tmux fixture missing",
+                    "director_delivery",
+                    "fixture_ids",
+                    json!([HERDR_LIMIT]),
+                ),
+            ] {
+                let mut mutated = valid.clone();
+                mutated["codex"]["profile"]["capabilities"][section][field] = replacement;
+                assert!(load(&mutated).is_err(), "{name}");
+            }
+        }
+
+        #[test]
         fn director_delivery_on_tmux_only_covers_no_herdr_pane() {
             let mut value = scalars_1024();
             value["codex"]["profile"]["capabilities"]["director_delivery"]["multiplexers"] =

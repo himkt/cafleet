@@ -1518,7 +1518,7 @@ mod tests {
     }
 
     mod capture_replay {
-        use crate::multiplexer::ScreenCapture;
+        use crate::multiplexer::{DirectorScreenCapture, ScreenCapture};
         use crate::runtime::transport::*;
 
         fn capture(
@@ -1538,6 +1538,63 @@ mod tests {
 
         fn rows_of(snapshot: &ScreenSnapshot) -> Vec<String> {
             snapshot.screen.rows(0, snapshot.cols).collect()
+        }
+
+        #[test]
+        fn a_director_suffix_preserves_physical_rows_and_absolute_cursor() {
+            let frame = DirectorScreenCapture {
+                screen: capture(
+                    (7, 20),
+                    Some((5, 7)),
+                    Some(true),
+                    "\x1b[2mfirst covered row\x1b[0m\n\nlast painted row\n\n",
+                ),
+                first_row: 3,
+                end_row: 7,
+            };
+            let snapshot = TerminalState::replay_director(&frame).unwrap();
+            assert_eq!((snapshot.rows, snapshot.cols), (7, 20));
+            assert_eq!(snapshot.covered_rows, 3..7);
+            assert_eq!(
+                rows_of(&snapshot),
+                ["", "", "", "first covered row", "", "last painted row", ""]
+            );
+            assert!(snapshot.screen.cell(3, 0).unwrap().dim());
+            assert_eq!(snapshot.cursor, Some((5, 7)));
+            assert_eq!(snapshot.screen.cursor_position(), (5, 7));
+            assert_eq!(snapshot.alternate_screen, Some(true));
+        }
+
+        #[test]
+        fn a_whole_herdr_director_read_establishes_its_blank_tail() {
+            let frame = DirectorScreenCapture {
+                screen: capture((5, 5), None, None, "\r\n12345678界\r\n\r\nend\r\n"),
+                first_row: 0,
+                end_row: 5,
+            };
+            let snapshot = TerminalState::replay_director(&frame).unwrap();
+            assert_eq!((snapshot.rows, snapshot.cols), (5, 10));
+            assert_eq!(snapshot.covered_rows, 0..5);
+            assert_eq!(rows_of(&snapshot), ["", "12345678界", "", "end", ""]);
+            assert_eq!(snapshot.cursor, None);
+            assert_eq!(snapshot.alternate_screen, None);
+        }
+
+        #[test]
+        fn director_replay_rejects_inconsistent_physical_coverage() {
+            for (name, first_row, end_row, body) in [
+                ("reversed bounds", 5, 4, ""),
+                ("beyond viewport", 3, 7, "\n\n\n\n"),
+                ("missing suffix row", 3, 6, "first\n\n"),
+                ("extra suffix row", 3, 6, "first\n\n\nextra\n"),
+            ] {
+                let frame = DirectorScreenCapture {
+                    screen: capture((6, 20), Some((5, 2)), Some(false), body),
+                    first_row,
+                    end_row,
+                };
+                assert!(TerminalState::replay_director(&frame).is_err(), "{name}");
+            }
         }
 
         #[test]

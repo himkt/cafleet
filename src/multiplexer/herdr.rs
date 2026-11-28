@@ -1914,6 +1914,7 @@ mod tests {
     }
 
     mod director_pane {
+        use crate::multiplexer::DirectorCaptureWindow;
         use crate::multiplexer::herdr::tests::*;
         use crate::time::Deadline;
         use std::time::Duration;
@@ -1980,6 +1981,66 @@ mod tests {
                 std::collections::BTreeMap::from([("--source", "visible"), ("--format", "ansi")])
             );
             assert_eq!(call.len(), 10);
+        }
+
+        #[test]
+        fn director_capture_reads_the_whole_viewport_even_with_a_window() {
+            let body = "\r\nfirst painted row\r\n\r\nlast painted row\r\n";
+            let runner = FakeRunner::with_binary("herdr");
+            runner.respond(snapshot_reply(director_layouts(), director_panes(30)));
+            runner.respond(Ok(body.to_owned()));
+            runner.respond(snapshot_reply(director_layouts(), director_panes(30)));
+            let capture = on_server(runner.clone())
+                .capture_director_screen(
+                    PANE,
+                    Some(DirectorCaptureWindow {
+                        min_rows: 5,
+                        rows_above_cursor: 3,
+                    }),
+                )
+                .unwrap();
+            assert_eq!((capture.first_row, capture.end_row), (0, 30));
+            assert_eq!((capture.screen.rows, capture.screen.cols), (30, 97));
+            assert_eq!(capture.screen.cursor, None);
+            assert_eq!(capture.screen.alternate_screen, None);
+            assert_eq!(capture.screen.body, body);
+            let calls = runner.run_argvs();
+            assert_eq!(calls.len(), 3);
+            assert_eq!(calls[0], herdr(&["api", "snapshot"]));
+            assert_visible_read(&calls[1]);
+            assert_eq!(calls[2], herdr(&["api", "snapshot"]));
+        }
+
+        #[test]
+        fn director_capture_discards_reads_bracketed_by_changed_metadata() {
+            for (name, width, rows) in [("viewport height", 97u16, 29u16), ("layout width", 91, 30)]
+            {
+                let runner = FakeRunner::with_binary("herdr");
+                let settled = || {
+                    let mut layout = director_layouts();
+                    layout[1]["panes"][1] = layout_pane(PANE, i64::from(width), 33);
+                    snapshot_reply(layout, director_panes(i64::from(rows)))
+                };
+                runner.respond(snapshot_reply(director_layouts(), director_panes(30)));
+                runner.respond(Ok("stale\r\n".to_owned()));
+                runner.respond(settled());
+                runner.respond(settled());
+                runner.respond(Ok("settled\r\n".to_owned()));
+                runner.respond(settled());
+                let capture = on_server(runner.clone())
+                    .capture_director_screen(PANE, None)
+                    .unwrap();
+                assert_eq!((capture.first_row, capture.end_row), (0, rows), "{name}");
+                assert_eq!(capture.screen.cols, width, "{name}");
+                assert_eq!(capture.screen.body, "settled\r\n", "{name}");
+                let calls = runner.run_argvs();
+                assert_eq!(calls.len(), 6, "{name}");
+                for attempt in calls.chunks_exact(3) {
+                    assert_eq!(attempt[0], herdr(&["api", "snapshot"]), "{name}");
+                    assert_visible_read(&attempt[1]);
+                    assert_eq!(attempt[2], herdr(&["api", "snapshot"]), "{name}");
+                }
+            }
         }
 
         #[test]
