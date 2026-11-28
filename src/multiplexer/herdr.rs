@@ -2078,7 +2078,12 @@ mod tests {
                 assert_eq!(capture.screen.body, "settled\r\n", "{name}");
                 let calls = runner.run_argvs();
                 assert_eq!(calls.len(), 6, "{name}");
-                for attempt in calls.chunks_exact(3) {
+                let (attempts, remainder) = calls.as_chunks::<3>();
+                assert!(
+                    remainder.is_empty(),
+                    "{name}: every attempt is a complete bracket"
+                );
+                for attempt in attempts {
                     assert_eq!(attempt[0], herdr(&["api", "snapshot"]), "{name}");
                     assert_visible_read(&attempt[1]);
                     assert_eq!(attempt[2], herdr(&["api", "snapshot"]), "{name}");
