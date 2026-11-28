@@ -268,6 +268,8 @@ struct RawCapabilities {
 #[serde(deny_unknown_fields)]
 struct RawDirectorDelivery {
     coverage: DirectorCoverage,
+    #[serde(default, deserialize_with = "present")]
+    composer_locator: Option<DirectorComposerLocator>,
     multiplexers: Vec<DeliveryMultiplexer>,
     rule_ids: Ids,
     /// Absent is a rejection; `null` names the inline preview limit.
@@ -1116,12 +1118,35 @@ impl ComposerText {
 /// Where the Director delivery sweep may type into a backend's Director pane.
 #[derive(Clone)]
 pub(crate) struct DirectorDelivery {
+    composer_locator: Option<DirectorComposerLocator>,
     multiplexers: Vec<crate::multiplexer::MuxBackend>,
     rule_ids: Vec<String>,
     plain_limit: Option<PlainLiteralLimit>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DirectorComposerLocator {
+    ClaudeFrame,
+    CodexEditor,
+    OpencodeMini,
+}
+
+impl DirectorComposerLocator {
+    fn backend(self) -> CodingAgent {
+        match self {
+            Self::ClaudeFrame => CodingAgent::Claude,
+            Self::CodexEditor => CodingAgent::Codex,
+            Self::OpencodeMini => CodingAgent::Opencode,
+        }
+    }
+}
+
 impl DirectorDelivery {
+    pub(crate) fn composer_locator(&self) -> Option<DirectorComposerLocator> {
+        self.composer_locator
+    }
+
     pub(crate) fn covers(&self, multiplexer: crate::multiplexer::MuxBackend) -> bool {
         self.multiplexers.contains(&multiplexer)
     }
@@ -1663,6 +1688,33 @@ fn compile_profile(backend: CodingAgent, raw: RawProfile) -> Result<Profile> {
         .director_delivery
         .map(|raw| director_delivery(backend, raw, &rules, submissions[0].as_ref()))
         .transpose()?;
+    if let Some(delivery) = &director_delivery
+        && let Some(locator) = delivery.composer_locator()
+    {
+        require(
+            locator.backend() == backend,
+            &format!(
+                "director composer locator does not match {}",
+                backend.name()
+            ),
+        )?;
+        require(
+            rules.iter().any(|rule| {
+                rule.kind == ObservationKind::ComposerEmpty && delivery.rule_ids.contains(&rule.id)
+            }),
+            "director composer locator requires a Director empty-composer rule",
+        )?;
+        require(
+            composer_text.as_ref().is_some_and(|text| {
+                rules.iter().any(|rule| {
+                    rule.kind == ObservationKind::ComposerText
+                        && delivery.rule_ids.contains(&rule.id)
+                        && text.rule_ids.contains(&rule.id)
+                })
+            }),
+            "director composer locator requires a compatible Director composer-text rule",
+        )?;
+    }
     Ok(Profile {
         backend,
         rules,
@@ -1984,6 +2036,7 @@ fn director_delivery(
         }
     }
     Ok(DirectorDelivery {
+        composer_locator: raw.composer_locator,
         multiplexers,
         rule_ids: raw.rule_ids.0,
         plain_limit,

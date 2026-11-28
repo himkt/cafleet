@@ -1089,6 +1089,7 @@ pub(crate) struct ScreenSnapshot {
     pub(crate) title: String,
     pub(crate) rows: u16,
     pub(crate) cols: u16,
+    pub(crate) covered_rows: std::ops::Range<u16>,
     /// The reported viewport width or the widest source row in a cursorless capture.
     pub(crate) painted_cols: u16,
     /// `(row, col)`; `None` for a capture whose source exposes no cursor.
@@ -1208,6 +1209,36 @@ impl TerminalState {
     /// A fresh terminal of the capture's size with each captured row written at its row
     /// position, carrying exactly the cursor and screen mode the capture reports.
     pub(crate) fn replay(capture: &crate::multiplexer::ScreenCapture) -> Result<ScreenSnapshot> {
+        Self::replay_rows(capture, 0..capture.rows)
+    }
+
+    pub(crate) fn replay_director(
+        frame: &crate::multiplexer::DirectorScreenCapture,
+    ) -> Result<ScreenSnapshot> {
+        let capture = &frame.screen;
+        let covered = frame.first_row..frame.end_row;
+        let reported_rows = capture.body.lines().count();
+        let row_count = usize::from(frame.end_row.saturating_sub(frame.first_row));
+        let whole_with_blank_tail = covered == (0..capture.rows)
+            && capture.cursor.is_none()
+            && capture.alternate_screen.is_none();
+        if covered.is_empty()
+            || covered.end != capture.rows
+            || reported_rows > row_count
+            || (!whole_with_blank_tail && reported_rows != row_count)
+            || capture
+                .cursor
+                .is_some_and(|(row, col)| !covered.contains(&row) || col > capture.cols)
+        {
+            return Err(error("inconsistent Director screen row coverage"));
+        }
+        Self::replay_rows(capture, covered)
+    }
+
+    fn replay_rows(
+        capture: &crate::multiplexer::ScreenCapture,
+        covered_rows: std::ops::Range<u16>,
+    ) -> Result<ScreenSnapshot> {
         // A herdr layout can be narrower than the PTY that produced the captured rows.
         let painted_cols = if capture.cursor.is_none() {
             capture.widest_row_columns()
@@ -1223,19 +1254,22 @@ impl TerminalState {
             bytes.extend_from_slice(b"\x1b[?1049h");
         }
         let body = capture.body.strip_suffix('\n').unwrap_or(&capture.body);
-        for (row, line) in body.split('\n').take(usize::from(capture.rows)).enumerate() {
-            bytes.extend_from_slice(format!("\x1b[{};1H", row + 1).as_bytes());
+        for (row, line) in covered_rows.clone().zip(body.split('\n')) {
+            bytes.extend_from_slice(format!("\x1b[{};1H", u32::from(row) + 1).as_bytes());
             bytes.extend_from_slice(line.strip_suffix('\r').unwrap_or(line).as_bytes());
             bytes.extend_from_slice(b"\x1b[0m");
         }
         if let Some((row, col)) = capture.cursor {
-            bytes.extend_from_slice(format!("\x1b[{};{}H", row + 1, col + 1).as_bytes());
+            bytes.extend_from_slice(
+                format!("\x1b[{};{}H", u32::from(row) + 1, u32::from(col) + 1).as_bytes(),
+            );
         }
         terminal.feed(&bytes)?;
         Ok(ScreenSnapshot {
             cursor: capture.cursor,
             alternate_screen: capture.alternate_screen,
             painted_cols,
+            covered_rows,
             ..terminal.snapshot()
         })
     }
@@ -1248,6 +1282,7 @@ impl TerminalState {
             title: self.parser.callbacks().title.clone(),
             rows: rows.get(),
             cols: cols.get(),
+            covered_rows: 0..rows.get(),
             painted_cols: cols.get(),
             cursor: Some(screen.cursor_position()),
             alternate_screen: Some(screen.alternate_screen()),

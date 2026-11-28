@@ -64,6 +64,19 @@ impl ScreenCapture {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DirectorCaptureWindow {
+    pub(crate) min_rows: u16,
+    pub(crate) rows_above_cursor: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DirectorScreenCapture {
+    pub(crate) screen: ScreenCapture,
+    pub(crate) first_row: u16,
+    pub(crate) end_row: u16,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SpawnedPane {
     pub(crate) pane_id: String,
@@ -481,6 +494,12 @@ pub(crate) trait Multiplexer {
     /// The visible screen of `pane` with its geometry, plus the cursor and screen mode when the
     /// backend exposes them.
     fn capture_screen(&self, pane: &str) -> Result<ScreenCapture, MultiplexerError>;
+
+    fn capture_director_screen(
+        &self,
+        pane: &str,
+        window: Option<DirectorCaptureWindow>,
+    ) -> Result<DirectorScreenCapture, MultiplexerError>;
 
     /// Types `literal` into `pane` as plain text, without a paste frame.
     #[cfg(test)]

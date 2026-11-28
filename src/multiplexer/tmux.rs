@@ -1,6 +1,8 @@
 use crate::multiplexer::BackendCore;
 use crate::multiplexer::ColumnTarget;
 use crate::multiplexer::CommandRunner;
+use crate::multiplexer::DirectorCaptureWindow;
+use crate::multiplexer::DirectorScreenCapture;
 use crate::multiplexer::Multiplexer;
 use crate::multiplexer::MultiplexerContext;
 use crate::multiplexer::MultiplexerError;
@@ -272,6 +274,66 @@ impl Multiplexer for TmuxMultiplexer {
                 });
             }
             std::thread::sleep(SCREEN_RETRY_INTERVAL);
+        }
+    }
+
+    fn capture_director_screen(
+        &self,
+        pane: &str,
+        mut window: Option<DirectorCaptureWindow>,
+    ) -> Result<DirectorScreenCapture, MultiplexerError> {
+        loop {
+            let before = self.display(pane, SCREEN_METADATA)?;
+            let (rows, cols, cursor, alternate) = screen_metadata(&before)?;
+            if rows == 0 || cols == 0 || cursor.0 >= rows || cursor.1 > cols {
+                return Err(unexpected_output(&before));
+            }
+            let first_row = window.map_or(0, |window| {
+                rows.saturating_sub(window.min_rows)
+                    .min(cursor.0.saturating_sub(window.rows_above_cursor))
+            });
+            let mut args = vec!["tmux", "capture-pane", "-p", "-e", "-N"];
+            let start = first_row.to_string();
+            let end = (rows - 1).to_string();
+            if first_row > 0 {
+                args.extend(["-S", &start, "-E", &end]);
+            }
+            args.extend(["-t", pane]);
+            let body = match self.core.run(&self.core.argv(&args)) {
+                Ok(body) => body,
+                Err(_) if first_row > 0 => {
+                    window = None;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let after = self.display(pane, SCREEN_METADATA)?;
+            if before != after {
+                std::thread::sleep(SCREEN_RETRY_INTERVAL);
+                continue;
+            }
+            let expected = usize::from(rows - first_row);
+            let actual = body.lines().count();
+            if actual != expected {
+                if first_row > 0 {
+                    window = None;
+                    continue;
+                }
+                return Err(MultiplexerError::new(format!(
+                    "tmux capture-pane of {pane} printed {actual} rows for a {rows}-row viewport"
+                )));
+            }
+            return Ok(DirectorScreenCapture {
+                first_row,
+                end_row: rows,
+                screen: ScreenCapture {
+                    rows,
+                    cols,
+                    cursor: Some(cursor),
+                    alternate_screen: Some(alternate),
+                    body,
+                },
+            });
         }
     }
 
