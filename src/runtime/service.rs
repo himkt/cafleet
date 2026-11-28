@@ -8129,6 +8129,7 @@ mod tests {
             /// wide and draws a full-width border row above its content.
             herdr_rect: Option<u16>,
             shown: Shown,
+            native: Option<scoped_delivery::NativePane>,
             typed: String,
             submit_clears: bool,
             capture_failure: Option<String>,
@@ -8209,6 +8210,9 @@ mod tests {
             }
 
             fn metadata(&self) -> String {
+                if let Some(native) = &self.native {
+                    return native.metadata(self.height, self.cols);
+                }
                 let rows = self.rows();
                 let last = rows.len() - 1;
                 let cursor_col = rows[last].chars().count().min(usize::from(self.cols));
@@ -8234,6 +8238,7 @@ mod tests {
                     cols: COLS,
                     herdr_rect: None,
                     shown: Shown::Composer,
+                    native: None,
                     typed: String::new(),
                     submit_clears: true,
                     capture_failure: None,
@@ -8356,7 +8361,18 @@ mod tests {
                         }
                         Ok(state.metadata())
                     }
-                    ["capture-pane", "-p", "-e", "-N", "-t", _] => {
+                    ["capture-pane", "-p", "-e", "-N", options @ ..] => {
+                        let bounds = match options {
+                            ["-t", _] => 0..state.height,
+                            ["-S", start, "-E", end, "-t", _] => {
+                                let start = start.parse::<u16>().unwrap();
+                                let end = end.parse::<u16>().unwrap() + 1;
+                                assert_eq!(end, state.height, "{argv:?}");
+                                assert!(start < end, "{argv:?}");
+                                start..end
+                            }
+                            _ => panic!("unexpected capture bounds: {argv:?}"),
+                        };
                         state.events.push(PaneEvent::Capture);
                         state.stop(StopAt::Capture);
                         if let Some((path, director)) = state.poll_on_capture.take() {
@@ -8368,6 +8384,24 @@ mod tests {
                                 1
                             );
                         }
+                        let PaneState {
+                            native,
+                            height,
+                            cols,
+                            typed,
+                            herdr_rect,
+                            ..
+                        } = &mut *state;
+                        if let Some(native) = native {
+                            return Ok(native.capture(
+                                bounds,
+                                *height,
+                                *cols,
+                                typed,
+                                herdr_rect.is_some(),
+                            ));
+                        }
+                        assert_eq!(bounds, 0..state.height, "{argv:?}");
                         let mut body = if state.unrendered > 0 {
                             state.unrendered -= 1;
                             let typed = std::mem::take(&mut state.typed);
@@ -8393,6 +8427,9 @@ mod tests {
                             .any(|event| matches!(event, PaneEvent::Type(_)));
                         state.events.push(PaneEvent::Type((*chunk).to_owned()));
                         state.typed.push_str(chunk);
+                        if let Some(native) = &mut state.native {
+                            native.type_started();
+                        }
                         state.unrendered = state.render_delay;
                         if state.plain_after_type {
                             state.shown = Shown::Plain;
@@ -8411,6 +8448,10 @@ mod tests {
                             .map(|byte| u8::from_str_radix(byte, 16).unwrap())
                             .collect();
                         state.events.push(PaneEvent::Submit(bytes));
+                        let PaneState { native, typed, .. } = &mut *state;
+                        if let Some(native) = native {
+                            native.submitted(typed);
+                        }
                         if state.submit_clears {
                             state.typed.clear();
                         }
@@ -9137,6 +9178,532 @@ mod tests {
                     let target =
                         director_sweep_snapshot(&mut run.fixture.conn, &run.fixture.run, &catalog);
                     assert!(!matches!(target, Ok(Some(_))), "{name}: no Director target");
+                }
+            }
+        }
+
+        mod scoped_delivery {
+            use super::*;
+            use crate::coding_agent::CodingAgent;
+            use std::ops::Range;
+
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            enum Paint {
+                Composer,
+                MissingAnchor,
+                ModelSelector,
+                CompetingClaudeFrame,
+                CollapsedPaste(i64),
+                ForeignPaste,
+                QueueAbove,
+                QueueInStatus,
+            }
+
+            #[derive(Debug, PartialEq, Eq)]
+            struct Read {
+                rows: Range<u16>,
+                bytes: usize,
+                typed: bool,
+                submitted: bool,
+                lock_held: Option<bool>,
+            }
+
+            pub(super) struct NativePane {
+                backend: CodingAgent,
+                paint: Paint,
+                on_type: Option<Paint>,
+                on_submit: Option<Paint>,
+                after_read: Option<Paint>,
+                submitted_literal: Option<String>,
+                lock_probe: Option<(String, crate::broker::Placement)>,
+                reads: Vec<Read>,
+            }
+
+            impl NativePane {
+                fn new(backend: CodingAgent) -> Self {
+                    Self {
+                        backend,
+                        paint: Paint::Composer,
+                        on_type: None,
+                        on_submit: None,
+                        after_read: None,
+                        submitted_literal: None,
+                        lock_probe: None,
+                        reads: Vec::new(),
+                    }
+                }
+
+                pub(super) fn metadata(&self, height: u16, cols: u16) -> String {
+                    let (cursor_row, cursor_column) = match self.backend {
+                        CodingAgent::Claude => (height - 17, 2),
+                        CodingAgent::Codex => (height - 3, 2),
+                        other => panic!("no native sweep harness paint for {other:?}"),
+                    };
+                    format!("{height} {cols} {cursor_row} {cursor_column} 1\n")
+                }
+
+                pub(super) fn type_started(&mut self) {
+                    if let Some(paint) = self.on_type.take() {
+                        self.paint = paint;
+                    }
+                }
+
+                pub(super) fn submitted(&mut self, typed: &str) {
+                    self.submitted_literal = Some(typed.to_owned());
+                    self.paint = self.on_submit.unwrap_or(Paint::Composer);
+                }
+
+                pub(super) fn capture(
+                    &mut self,
+                    bounds: Range<u16>,
+                    height: u16,
+                    cols: u16,
+                    typed: &str,
+                    cursor_free: bool,
+                ) -> String {
+                    let mut rows = vec![String::new(); usize::from(height)];
+                    match self.backend {
+                        CodingAgent::Claude => {
+                            self.claude(&mut rows, usize::from(cols), typed, cursor_free)
+                        }
+                        CodingAgent::Codex => self.codex(&mut rows, usize::from(cols), typed),
+                        other => panic!("no native sweep harness paint for {other:?}"),
+                    }
+                    let body = format!(
+                        "{}\n",
+                        rows[usize::from(bounds.start)..usize::from(bounds.end)].join("\n")
+                    );
+                    let lock_held = self.lock_probe.as_ref().map(|(url, placement)| {
+                        crate::pane_lock::PaneLock::try_acquire(url, placement)
+                            .unwrap()
+                            .is_none()
+                    });
+                    self.reads.push(Read {
+                        rows: bounds,
+                        bytes: body.len(),
+                        typed: !typed.is_empty(),
+                        submitted: self.submitted_literal.is_some(),
+                        lock_held,
+                    });
+                    if let Some(paint) = self.after_read.take() {
+                        self.paint = paint;
+                    }
+                    body
+                }
+
+                fn codex(&self, rows: &mut [String], cols: usize, typed: &str) {
+                    let height = rows.len();
+                    if self.paint == Paint::ModelSelector {
+                        let menu = [
+                            "  \x1b[1mSelect Model and Effort\x1b[0m",
+                            "",
+                            "",
+                            "\x1b[1;7m› 1. GPT-6.2-Sol (current)  Fast, go-to model for coding and everyday work.\x1b[0m",
+                            "  2. GPT-6.2-Astra          Our most capable model for complex coding and professional work.",
+                            "  3. GPT-6.1 Terra          Efficient model that excels at visual understanding and computer use.",
+                            "  4. GPT-6.1-Sol            Previous generation model for coding and everyday work.",
+                            "  5. GPT-6-Astra            Previous generation model for complex coding and professional work.",
+                            "  6. GPT-6-Sol              Legacy model for coding and everyday work.",
+                            "  7. GPT-6-Luna             Fast and affordable model for easier tasks.",
+                            "  8. GPT-5.6-Sol            Legacy model for coding and everyday work.",
+                            "↓",
+                            "  \x1b[1menter\x1b[0;2m select · \x1b[0;1mesc\x1b[0;2m back\x1b[0m",
+                        ];
+                        for (row, line) in rows[height - menu.len()..].iter_mut().zip(menu) {
+                            *row = line.into();
+                        }
+                        return;
+                    }
+                    let placeholder = match self.paint {
+                        Paint::CollapsedPaste(adjustment) => {
+                            let scalars =
+                                i64::try_from(typed.chars().count()).unwrap() + adjustment;
+                            format!("[Pasted Content {scalars} chars]")
+                        }
+                        Paint::ForeignPaste => {
+                            format!("[Other Paste {} chars]", typed.chars().count())
+                        }
+                        _ => String::new(),
+                    };
+                    let content = if typed.is_empty() {
+                        vec!["\x1b[2mAsk Codex to do anything\x1b[0m"]
+                    } else {
+                        let literal = if placeholder.is_empty() {
+                            typed
+                        } else {
+                            &placeholder
+                        };
+                        wrapped(literal, cols.saturating_sub(3).max(1))
+                    };
+                    let editor_end = height - 2;
+                    let first = editor_end - content.len();
+                    paint_editor(rows, first, "\x1b[1m›\x1b[0m ", "  ", &content);
+                    if self.paint != Paint::MissingAnchor {
+                        rows[height - 1] =
+                            "  \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts".into();
+                    }
+                    rows[0] = "Earlier transcript retained in the full viewport.".repeat(2);
+                }
+
+                fn claude(&self, rows: &mut [String], cols: usize, typed: &str, cursor_free: bool) {
+                    let mode_style = if cursor_free {
+                        "38;2;255;193;7"
+                    } else {
+                        "38;5;220"
+                    };
+                    let transcript_style = if cursor_free {
+                        "38;2;153;153;153"
+                    } else {
+                        "38;5;246"
+                    };
+                    let border_style = if cursor_free {
+                        "38;2;136;136;136"
+                    } else {
+                        "38;5;244"
+                    };
+                    let border = format!("\x1b[{border_style}m{}\x1b[0m", "─".repeat(cols));
+                    let queue_keys = if cursor_free {
+                        "ctrl+enter"
+                    } else {
+                        "ctrl+x ctrl+s"
+                    };
+                    let after_submit = self.submitted_literal.is_some();
+                    let content = match (typed.is_empty(), after_submit) {
+                        (true, false) => vec!["\x1b[2mTry \"fix a test\"\x1b[0m"],
+                        (true, true) => vec![""],
+                        (false, _) => wrapped(typed, cols - 3),
+                    };
+                    let editor_end = rows.len() - 16;
+                    let first = editor_end - content.len();
+                    rows[first - 1] = border.clone();
+                    rows[editor_end] = border.clone();
+                    paint_editor(rows, first, "❯\u{a0}", "  ", &content);
+                    rows[first - 2] = format!(
+                        "{:76}\x1b[{mode_style}mUpdate available · run mise upgrade claude\x1b[0m",
+                        ""
+                    );
+                    rows[editor_end + 15] = format!(
+                        "  \x1b[{mode_style}m⏵⏵ auto mode on\x1b[{transcript_style}m (shift+tab to cycle) · esc to interrupt\x1b[0m"
+                    );
+                    if self.paint == Paint::CompetingClaudeFrame {
+                        rows[46] = border.clone();
+                        rows[47] = "❯\u{a0}\x1b[2mTry \"fix another test\"\x1b[0m".into();
+                        rows[48] = border;
+                    }
+                    let queue = match self.paint {
+                        Paint::QueueAbove => 27,
+                        Paint::QueueInStatus => editor_end + 2,
+                        _ => return,
+                    };
+                    let literal = self.submitted_literal.as_deref().unwrap_or(typed);
+                    let echo = wrapped(literal, cols - 4);
+                    paint_editor(
+                        rows,
+                        queue,
+                        &format!("\x1b[{transcript_style}m❯ "),
+                        &format!("  \x1b[{transcript_style}m"),
+                        &echo,
+                    );
+                    rows[queue + echo.len()] = format!(
+                        "  \x1b[{transcript_style}m⎿  Queued · {queue_keys} to send now\x1b[0m"
+                    );
+                }
+            }
+
+            fn paint_editor(
+                rows: &mut [String],
+                first: usize,
+                prompt: &str,
+                continuation: &str,
+                content: &[&str],
+            ) {
+                let (head, tail) = content
+                    .split_first()
+                    .expect("the editor has at least one row");
+                rows[first] = format!("{prompt}{head}\x1b[0m");
+                for (offset, line) in tail.iter().enumerate() {
+                    rows[first + offset + 1] = format!("{continuation}{line}\x1b[0m");
+                }
+            }
+
+            fn wrapped(mut text: &str, width: usize) -> Vec<&str> {
+                let mut lines = Vec::new();
+                while let Some((end, _)) = text.char_indices().nth(width) {
+                    let boundary = text[..end]
+                        .rfind(' ')
+                        .expect("test literal has a word break");
+                    lines.push(&text[..boundary]);
+                    text = &text[boundary + 1..];
+                }
+                lines.push(text);
+                lines
+            }
+
+            fn native_run(backend: CodingAgent) -> DirectorRun {
+                let run = DirectorRun::new();
+                run.fixture
+                    .conn
+                    .execute(
+                        "UPDATE member_placements SET coding_agent=?2 WHERE member_id=?1",
+                        rusqlite::params![run.fixture.run.director_member_id, backend.name()],
+                    )
+                    .unwrap();
+                let mut state = run.pane.state();
+                state.height = 60;
+                state.cols = 120;
+                state.native = Some(NativePane::new(backend));
+                drop(state);
+                run
+            }
+
+            fn with_native(run: &DirectorRun, change: impl FnOnce(&mut NativePane)) {
+                let mut state = run.pane.state();
+                change(state.native.as_mut().expect("a native Director pane"));
+            }
+
+            fn assert_delivered(run: &DirectorRun, message: &crate::broker::MessageRecord) {
+                assert_eq!(run.pane.typed_literals(), line(message));
+                assert_eq!(run.pane.submits(), 1);
+                assert_eq!(run.typings(message.message_id), 1);
+                assert!(
+                    run.notified(message.message_id),
+                    "{:?}",
+                    run.director_diagnostics()
+                );
+            }
+
+            #[test]
+            fn codex_uses_a_conclusive_suffix_for_each_phase_on_a_stable_sixty_row_pane() {
+                let mut run = native_run(CodingAgent::Codex);
+                let message = run.report("the check passed");
+                let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
+                run.tick(&mut sweep);
+                assert_delivered(&run, &message);
+                with_native(&run, |pane| {
+                    assert_eq!(pane.reads.len(), 3, "{:?}", pane.reads);
+                    let phases = pane
+                        .reads
+                        .iter()
+                        .map(|read| (read.typed, read.submitted))
+                        .collect::<Vec<_>>();
+                    assert_eq!(phases, [(false, false), (true, false), (false, true)]);
+                    for read in &pane.reads {
+                        assert!(read.rows.start > 0, "{read:?}");
+                        assert_eq!(read.rows.end, 60, "{read:?}");
+                    }
+                });
+            }
+
+            #[test]
+            fn an_inconclusive_codex_suffix_expands_once_and_recomputes_before_writing() {
+                let mut run = native_run(CodingAgent::Codex);
+                with_native(&run, |pane| {
+                    pane.paint = Paint::MissingAnchor;
+                    pane.after_read = Some(Paint::Composer);
+                });
+                let message = run.report("status repainted at the same size");
+                let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
+                run.tick(&mut sweep);
+                assert_delivered(&run, &message);
+                with_native(&run, |pane| {
+                    let initial = pane
+                        .reads
+                        .iter()
+                        .take_while(|read| !read.typed && !read.submitted)
+                        .collect::<Vec<_>>();
+                    assert_eq!(initial.len(), 2, "{:?}", pane.reads);
+                    assert!(initial[0].rows.start > 0, "{initial:?}");
+                    assert_eq!(initial[0].rows.end, 60);
+                    assert_eq!(initial[1].rows, 0..60);
+                    assert!(initial[0].bytes < initial[1].bytes, "{initial:?}");
+                });
+            }
+
+            #[test]
+            fn scoped_initial_draft_modal_and_ambiguous_editor_leave_both_messages_pending() {
+                for (name, backend, paint, existing_draft) in [
+                    (
+                        "draft",
+                        CodingAgent::Codex,
+                        Paint::Composer,
+                        "operator draft",
+                    ),
+                    ("modal", CodingAgent::Codex, Paint::ModelSelector, ""),
+                    (
+                        "ambiguous editor",
+                        CodingAgent::Claude,
+                        Paint::CompetingClaudeFrame,
+                        "",
+                    ),
+                ] {
+                    let mut run = native_run(backend);
+                    run.on_herdr(60, 120, 122);
+                    run.pane.state().typed = existing_draft.into();
+                    with_native(&run, |pane| pane.paint = paint);
+                    let head = run.report("head");
+                    let newer = run.report("newer");
+                    let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
+                    run.tick(&mut sweep);
+                    assert!(run.pane.typed_literals().is_empty(), "{name}");
+                    assert_eq!(run.pane.submits(), 0, "{name}");
+                    for message in [head, newer] {
+                        assert_eq!(run.typings(message.message_id), 0, "{name}");
+                        assert!(!run.notified(message.message_id), "{name}");
+                    }
+                    with_native(&run, |pane| {
+                        assert_eq!(pane.reads.len(), 1, "{name}");
+                        assert_eq!(pane.reads[0].rows, 0..60, "{name}");
+                    });
+                }
+            }
+
+            #[test]
+            fn a_codex_model_selector_after_typing_prevents_submit_and_stamp() {
+                let mut run = native_run(CodingAgent::Codex);
+                with_native(&run, |pane| pane.on_type = Some(Paint::ModelSelector));
+                let message = run.report("selector opened after writing");
+                let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
+                run.tick(&mut sweep);
+                assert_eq!(run.pane.typed_literals(), line(&message));
+                assert_eq!(run.typings(message.message_id), 1);
+                assert_eq!(run.pane.submits(), 0);
+                assert!(!run.notified(message.message_id));
+            }
+
+            #[test]
+            fn the_locked_parked_recheck_uses_a_fresh_frame_before_submit() {
+                for (name, locked_paint, submits) in [
+                    (
+                        "modal after the unlocked observation",
+                        Paint::ModelSelector,
+                        0,
+                    ),
+                    (
+                        "matching native paste after the unlocked observation",
+                        Paint::CollapsedPaste(0),
+                        1,
+                    ),
+                ] {
+                    let mut run = native_run(CodingAgent::Codex);
+                    run.on_herdr(60, 120, 122);
+                    with_native(&run, |pane| pane.on_type = Some(Paint::MissingAnchor));
+                    let message = run.report("the locked retry needs a fresh frame");
+                    let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
+                    run.tick(&mut sweep);
+                    assert!(
+                        run.parked_until(message.message_id).is_some(),
+                        "{name}: {:?}",
+                        run.director_diagnostics()
+                    );
+                    assert_eq!(run.pane.submits(), 0, "{name}");
+                    let captures_before = run.pane.captures();
+                    with_native(&run, |pane| {
+                        pane.paint = Paint::Composer;
+                        pane.after_read = Some(locked_paint);
+                        pane.lock_probe = Some((run.url(), run.director_placement()));
+                    });
+                    run.clock.advance(Duration::from_secs(1));
+                    run.tick(&mut sweep);
+                    with_native(&run, |pane| {
+                        let reads = &pane.reads[captures_before..];
+                        assert_eq!(reads[0].lock_held, Some(false), "{name}: {reads:?}");
+                        assert_eq!(reads[1].lock_held, Some(true), "{name}: {reads:?}");
+                    });
+                    assert_eq!(run.pane.typed_literals(), line(&message), "{name}");
+                    assert_eq!(run.typings(message.message_id), 1, "{name}");
+                    assert_eq!(run.pane.submits(), submits, "{name}");
+                    assert_eq!(run.notified(message.message_id), submits == 1, "{name}");
+                }
+            }
+
+            #[test]
+            fn codex_native_collapsed_paste_requires_the_exact_scalar_count() {
+                for (name, paint, submits) in [
+                    ("matching count", Paint::CollapsedPaste(0), 1),
+                    ("wrong count", Paint::CollapsedPaste(-1), 0),
+                    ("foreign placeholder", Paint::ForeignPaste, 0),
+                ] {
+                    let mut run = native_run(CodingAgent::Codex);
+                    with_native(&run, |pane| pane.on_type = Some(paint));
+                    let message = run.report("résumé ready");
+                    let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
+                    run.tick(&mut sweep);
+                    assert_eq!(run.pane.typed_literals(), line(&message), "{name}");
+                    assert_eq!(run.typings(message.message_id), 1, "{name}");
+                    assert_eq!(run.pane.submits(), submits, "{name}");
+                    assert_eq!(run.notified(message.message_id), submits == 1, "{name}");
+                }
+            }
+
+            #[test]
+            fn a_scoped_attempt_obeys_shutdown_during_capture_and_before_writing() {
+                for (name, stop_on_capture) in [
+                    ("stop during range read", true),
+                    ("short shutdown deadline", false),
+                ] {
+                    let mut run = native_run(CodingAgent::Codex);
+                    let message = run.report("leave this preview pending");
+                    let shutdown = if stop_on_capture {
+                        run.pane.state().stop_at = Some((StopAt::Capture, run.stop.clone()));
+                        None
+                    } else {
+                        Some(run.clock.now() + Duration::from_millis(200))
+                    };
+                    let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
+                    sweep
+                        .tick(&mut run.fixture.conn, &run.stop, shutdown)
+                        .unwrap();
+                    if let Some(deadline) = shutdown {
+                        assert!(run.clock.now() <= deadline, "{name}");
+                    } else {
+                        assert!(run.pane.captures() > 0, "{name}");
+                    }
+                    assert!(run.pane.typed_literals().is_empty(), "{name}");
+                    assert_eq!(run.pane.submits(), 0, "{name}");
+                    assert_eq!(run.typings(message.message_id), 0, "{name}");
+                    assert!(!run.notified(message.message_id), "{name}");
+                }
+            }
+
+            #[test]
+            fn claude_confirms_only_a_new_echo_in_the_native_queue() {
+                for (name, pre_submit, post_submit, confirmed) in [
+                    ("new native echo", None, Paint::QueueAbove, true),
+                    (
+                        "existing native echo",
+                        Some(Paint::QueueAbove),
+                        Paint::QueueAbove,
+                        false,
+                    ),
+                    ("new echo in status", None, Paint::QueueInStatus, false),
+                ] {
+                    let mut run = native_run(CodingAgent::Claude);
+                    with_native(&run, |pane| {
+                        pane.on_type = pre_submit;
+                        pane.on_submit = Some(post_submit);
+                    });
+                    let message = run.report("a message delivered during a native turn");
+                    let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
+                    run.tick(&mut sweep);
+                    assert_eq!(run.pane.typed_literals(), line(&message), "{name}");
+                    assert_eq!(run.typings(message.message_id), 1, "{name}");
+                    assert_eq!(
+                        run.pane.submits(),
+                        1,
+                        "{name}: {:?}",
+                        run.director_diagnostics()
+                    );
+                    assert_eq!(
+                        run.notified(message.message_id),
+                        confirmed,
+                        "{name}: {:?}",
+                        run.director_diagnostics()
+                    );
+                    let unconfirmed = run
+                        .director_diagnostics()
+                        .iter()
+                        .any(|(diagnostic, _)| diagnostic.ends_with("submit_unconfirmed"));
+                    assert_eq!(unconfirmed, !confirmed, "{name}");
                 }
             }
         }
