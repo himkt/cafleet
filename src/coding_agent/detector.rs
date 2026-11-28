@@ -394,7 +394,6 @@ fn codex_visible_rows_cap(rows: u16) -> u16 {
 }
 
 const CODEX_MODAL_TAIL_ROWS: u16 = 24;
-const CLAUDE_SUPPORTED_CUSTOM_STATUS_ROWS: u16 = 15;
 const CLAUDE_QUEUE_GAP_ROWS: u16 = 11;
 
 struct DirectorRows<'a> {
@@ -511,7 +510,7 @@ impl<'a> DirectorRows<'a> {
                 if self.cell(bottom, 0).fgcolor() != border
                     || self.at(opening).chars().count() != self.at(bottom).chars().count()
                     || (border == vt100::Color::Default
-                        && self.claude_mode_footer(bottom, border).is_none())
+                        && !self.has_claude_mode_footer(bottom, border))
                 {
                     return None;
                 }
@@ -523,7 +522,7 @@ impl<'a> DirectorRows<'a> {
             .collect()
     }
 
-    fn claude_mode_footer(&self, closure: u16, border: vt100::Color) -> Option<u16> {
+    fn has_claude_mode_footer(&self, closure: u16, border: vt100::Color) -> bool {
         let mut hints = (closure + 1..self.range().end).filter(|&row| {
             self.at(row)
                 .strip_prefix("  ⏵⏵ auto mode on (shift+tab to cycle)")
@@ -541,22 +540,8 @@ impl<'a> DirectorRows<'a> {
                     _ => false,
                 }
         });
-        hints.next().filter(|&row| {
+        hints.next().is_some_and(|row| {
             hints.next().is_none() && (row + 1..self.range().end).all(|row| self.at(row).is_empty())
-        })
-    }
-
-    fn claude_empty_hint(&self, top: u16, closure: u16) -> bool {
-        let border = self.cell(top - 1, 0).fgcolor();
-        self.claude_mode_footer(closure, border).is_some_and(|row| {
-            row - closure > CLAUDE_SUPPORTED_CUSTOM_STATUS_ROWS
-                && self.at(row).ends_with(" · ← for agents")
-                && self.cell_at_text(row, "←").is_some_and(|cell| {
-                    matches!(
-                        cell.fgcolor(),
-                        vt100::Color::Idx(246) | vt100::Color::Rgb(153, 153, 153)
-                    ) || (border == vt100::Color::Default && cell.fgcolor() == border)
-                })
         })
     }
 
@@ -1538,15 +1523,8 @@ impl Detector {
             && screen.cursor.is_none_or(|(_, col)| col == 2)
             && (rows.empty_placeholder(editable.top, &styles)
                 || (bare
-                    && match locator {
-                        DirectorComposerLocator::ClaudeFrame => {
-                            rows.claude_empty_hint(editable.top, editable.bottom)
-                        }
-                        DirectorComposerLocator::OpencodeMini => {
-                            rows.opencode_empty_padding(editable.top)
-                        }
-                        DirectorComposerLocator::CodexEditor => false,
-                    }));
+                    && locator == DirectorComposerLocator::OpencodeMini
+                    && rows.opencode_empty_padding(editable.top)));
         if empty
             && locator == DirectorComposerLocator::CodexEditor
             && (editable.bottom + 1..screen.covered_rows.end).any(|row| rows.codex_queue_hint(row))

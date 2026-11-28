@@ -3048,7 +3048,7 @@ The sweep classifies a Director capture over the rules `rule_ids` names plus eve
 
 | Locator | Bundled profile | Native editor evidence |
 |---|---|---|
-| `claude_frame` | Claude Code | Native composer borders and the chat editor between them. The fit reserves both borders and the physical tail after the closing border, including blank status rows. The agents hint supplies independent empty evidence for a bare editor when its verified mode row follows the 15 physical custom-status slots below the closing border. |
+| `claude_frame` | Claude Code | Native composer borders and the chat editor between them. An independently styled native placeholder verifies emptiness. Bare editors hold until that evidence appears. The fit reserves both borders and the physical tail after the closing border, including blank status rows. |
 | `codex_editor` | Codex | Styled prompt or measured chat draft prefix, native insets and shortcut, selected status item or warning chrome. A frame with known mode must match the editor rule's alternate-screen selector. A footer-free draft needs a fixture-proven boundary at the physical viewport edge. |
 | `opencode_mini` | OpenCode mini | Contiguous native edit rows, their adjoining boundaries and positive chat input mode evidence. Both startup and conversation layouts use whole-visible reads. |
 
