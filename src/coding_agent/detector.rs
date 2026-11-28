@@ -394,6 +394,8 @@ fn codex_visible_rows_cap(rows: u16) -> u16 {
 }
 
 const CODEX_MODAL_TAIL_ROWS: u16 = 24;
+const CLAUDE_SUPPORTED_CUSTOM_STATUS_ROWS: u16 = 15;
+const CLAUDE_QUEUE_GAP_ROWS: u16 = 11;
 
 struct DirectorRows<'a> {
     screen: &'a ScreenSnapshot,
@@ -547,7 +549,8 @@ impl<'a> DirectorRows<'a> {
     fn claude_empty_hint(&self, top: u16, closure: u16) -> bool {
         let border = self.cell(top - 1, 0).fgcolor();
         self.claude_mode_footer(closure, border).is_some_and(|row| {
-            self.at(row).ends_with(" · ← for agents")
+            row - closure > CLAUDE_SUPPORTED_CUSTOM_STATUS_ROWS
+                && self.at(row).ends_with(" · ← for agents")
                 && self.cell_at_text(row, "←").is_some_and(|cell| {
                     matches!(
                         cell.fgcolor(),
@@ -642,7 +645,15 @@ impl<'a> DirectorRows<'a> {
             && self.cell(row, 1).contents().trim().is_empty()
     }
 
-    fn codex_editors(&self, max_rows: u16) -> Vec<DirectorEditor> {
+    fn codex_editors(&self, rule: &Region) -> Vec<DirectorEditor> {
+        if !cursor_free(self.screen)
+            && matches!(
+                (rule.screen, self.screen.alternate_screen),
+                (ScreenSelector::Alternate, Some(false)) | (ScreenSelector::Primary, Some(true))
+            )
+        {
+            return Vec::new();
+        }
         let range = self.range();
         let mut closures = (range.start + 1..range.end.saturating_sub(1))
             .filter(|&row| self.at(row).is_empty() && self.codex_footer(row + 1))
@@ -664,7 +675,7 @@ impl<'a> DirectorRows<'a> {
                     .copied()
                     .filter_map(move |(bottom, at_edge)| {
                         if bottom <= top
-                            || bottom - top > max_rows
+                            || bottom - top > rule.max_rows
                             || !(top + 1..bottom).all(|row| self.edit_continuation(row))
                             || (at_edge
                                 && (bottom - top != codex_visible_rows_cap(self.screen.rows)
@@ -711,6 +722,33 @@ impl<'a> DirectorRows<'a> {
             .collect()
     }
 
+    fn codex_partial_approval(&self, mut rows: std::ops::Range<u16>) -> bool {
+        let bounds = rows.clone();
+        rows.any(|choice| {
+            let Some(label) = self.at(choice).strip_prefix("› ") else {
+                return false;
+            };
+            if !(label.starts_with("1. Yes, proceed")
+                || label.starts_with("2. Yes, and don't ask again")
+                || label.starts_with("3. No, and tell Codex what to do differently"))
+            {
+                return false;
+            }
+            let focus = self.cell(choice, 0);
+            if !focus.inverse() && (!focus.bold() || focus.dim()) {
+                return false;
+            }
+            let first = bounds
+                .start
+                .max(choice.saturating_sub(CODEX_MODAL_TAIL_ROWS - 1));
+            let end = bounds.end.min(choice.saturating_add(CODEX_MODAL_TAIL_ROWS));
+            (first..choice)
+                .any(|row| self.at(row) == "  Would you like to run the following command?")
+                || (choice + 1..end)
+                    .any(|row| self.at(row) == "  Press enter to confirm or esc to cancel")
+        })
+    }
+
     fn native_menu(&self, locator: DirectorComposerLocator) -> bool {
         let mut rows = self.range();
         match locator {
@@ -723,23 +761,20 @@ impl<'a> DirectorRows<'a> {
                 let first = self.screen.cursor.map_or(rows.start, |(cursor, _)| {
                     bottom_controls.min(cursor.saturating_sub(CODEX_MODAL_TAIL_ROWS - 1))
                 });
-                (rows.start.max(first)..rows.end).any(|row| {
-                    let text = self.at(row).trim_start();
-                    ((text == "Select Model and Effort"
-                        || text.starts_with("Select Reasoning Effort"))
-                        && self
-                            .cell_at_text(row, "Select")
-                            .is_some_and(vt100::Cell::bold))
-                        || (text.starts_with("enter select · esc back")
+                let mut controls = rows.start.max(first)..rows.end;
+                self.codex_partial_approval(controls.clone())
+                    || controls.any(|row| {
+                        let text = self.at(row).trim_start();
+                        ((text == "Select Model and Effort"
+                            || text.starts_with("Select Reasoning Effort"))
                             && self
-                                .cell_at_text(row, "enter")
+                                .cell_at_text(row, "Select")
                                 .is_some_and(vt100::Cell::bold))
-                        || (text == "Would you like to run the following command?"
-                            && self.screen.cursor.is_none_or(|(cursor, _)| {
-                                (row..row.saturating_add(CODEX_MODAL_TAIL_ROWS)).contains(&cursor)
-                            }))
-                        || text == "Press enter to confirm or esc to cancel"
-                })
+                            || (text.starts_with("enter select · esc back")
+                                && self
+                                    .cell_at_text(row, "enter")
+                                    .is_some_and(vt100::Cell::bold))
+                    })
             }
             DirectorComposerLocator::OpencodeMini => rows.any(|row| {
                 matches!(self.at(row).trim(), "Commands" | "Select model")
@@ -814,7 +849,11 @@ impl<'a> DirectorRows<'a> {
                 true
             }
         }) else {
-            return Absent;
+            return if gap > CLAUDE_QUEUE_GAP_ROWS {
+                Absent
+            } else {
+                Unavailable
+            };
         };
         let text = self.at(notice);
         if !text.contains("Queued ·") || !text.contains("to send now") {
@@ -833,7 +872,7 @@ impl<'a> DirectorRows<'a> {
                 vt100::Color::Idx(246) | vt100::Color::Rgb(153, 153, 153)
             ) || (default_color && color == vt100::Color::Default)
         };
-        if gap > 11
+        if gap > CLAUDE_QUEUE_GAP_ROWS
             || !matches!(
                 text,
                 "  ⎿  Queued · ctrl+enter to send now" | "  ⎿  Queued · ctrl+x ctrl+s to send now"
@@ -1450,7 +1489,7 @@ impl Detector {
             .collect::<Vec<_>>();
         let mut candidates = match locator {
             DirectorComposerLocator::ClaudeFrame => rows.claude_editors(rule.region.max_rows),
-            DirectorComposerLocator::CodexEditor => rows.codex_editors(rule.region.max_rows),
+            DirectorComposerLocator::CodexEditor => rows.codex_editors(&rule.region),
             DirectorComposerLocator::OpencodeMini => {
                 let mode = relevant
                     .find(|rule| rule.kind == ObservationKind::ComposerEmpty)
@@ -1471,6 +1510,8 @@ impl Detector {
         if !rows.cursor_inside(editable)
             || (locator == DirectorComposerLocator::ClaudeFrame
                 && rows.claude_competing_prompt(editable))
+            || (locator != DirectorComposerLocator::OpencodeMini
+                && rows.cell(editable.top, 0).contents() == "!")
         {
             return Ok(DirectorComposerObservation::without_editor(
                 ObservationKind::Unknown,
