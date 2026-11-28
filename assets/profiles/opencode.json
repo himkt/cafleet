@@ -686,6 +686,7 @@
       ],
       "director_delivery": {
         "coverage": "tested",
+        "composer_locator": "opencode_mini",
         "multiplexers": [
           "tmux",
           "herdr"

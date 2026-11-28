@@ -272,7 +272,7 @@ Each preview that the fleet's member runners type into your pane is a wake that 
 
 1. On each preview, run `cafleet message poll <director-member-id> --json` once, plus the fleet's non-default `--database-url`. A `[]` result means an earlier poll consumed the messages; deduplicate repeated previews by message ID.
 2. Before any other command after a poll, record every returned message's ID, sender, required action and artifact pointers in host-owned state (`message show MESSAGE_ID --json` rereads one), then dispatch ready work. Poll mid-turn as work requires and once before reporting completion.
-3. Keep your composer clear between turns: a draft or an open dialog in your pane holds every preview, and the oldest held message blocks newer ones.
+3. Keep your composer clear between turns. Delivery waits for a verified empty composer with no blocking interaction, and the oldest held message blocks newer ones.
 4. Run a manual `poll --json` at each manual poll point: after a `member delete` that leaves the fleet with no active member, before `fleet delete`, at the overdue check in step 5 and after a session restart or context loss.
 5. At dispatch, record each assignment's expected reply point from its size. On a wake, check only assignments past that point: one `poll --json`, then `cafleet member list <fleet-id> --json`, `cafleet member capture` and artifacts.
 6. Keep required user decisions pending until the operator answers; broker records are not user answers. Continue independent authorized work where the host permits.

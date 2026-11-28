@@ -155,11 +155,11 @@ Every form, `[cafleet msg MESSAGE_ID]` alone included, is a wake that calls for 
 
 Every live member runner types the root Director's pending messages into the Director's pane as profile previews, oldest first across senders, one per message. On each `[cafleet msg …]` preview, run `cafleet message poll <director-id> --json` once; `[]` means an earlier poll already consumed the message.
 
-A preview is typed only while the Director-screen profile verifies the composer empty with no open interaction, as a plain literal with no Escape and no bracketed paste. A body above the Director profile's plain limit arrives as the `poll` pointer, and a pane too small for the full preview receives a shorter form. These hold the oldest Director message, and every newer one behind it, with no runtime event:
+A preview is typed only while the Director-screen profile verifies the composer empty with no blocking interaction, as a plain literal with no Escape and no bracketed paste. The native editor locators identify the editable region even when status rows change. For a preview staged in one of these editors, the runner sends Enter only after a fresh screen verifies the complete staged literal with no blocking interaction. A body above the Director profile's plain limit arrives as the `poll` pointer, and a pane too small for the full preview receives a shorter form. These hold the oldest Director message, and every newer one behind it, with no runtime event:
 
-- a draft or leftover literal in the Director composer, an unrecognized screen or a pane narrower than the profile's layouts;
+- a draft or leftover literal in the Director composer, an ambiguous or unrecognized editor, or a pane narrower than the profile's layouts;
 - a Director pane too small for every form, or below the profile's minimum size on an unrecognized screen (`composer_too_small`);
-- an earlier typing of the message parked for late submission, which submits the literal once the pane shows it whole, within 120 seconds;
+- an earlier typing of the message parked for late submission, which submits within 120 seconds once a locked recheck verifies the complete literal and no blocking interaction;
 - an open permission dialog, question or unknown interaction in the Director pane;
 - an unavailable Director pane, multiplexer or storage;
 - no live member runner in the fleet.

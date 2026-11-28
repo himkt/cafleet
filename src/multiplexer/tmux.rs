@@ -1,6 +1,8 @@
 use crate::multiplexer::BackendCore;
 use crate::multiplexer::ColumnTarget;
 use crate::multiplexer::CommandRunner;
+use crate::multiplexer::DirectorCaptureWindow;
+use crate::multiplexer::DirectorScreenCapture;
 use crate::multiplexer::Multiplexer;
 use crate::multiplexer::MultiplexerContext;
 use crate::multiplexer::MultiplexerError;
@@ -272,6 +274,66 @@ impl Multiplexer for TmuxMultiplexer {
                 });
             }
             std::thread::sleep(SCREEN_RETRY_INTERVAL);
+        }
+    }
+
+    fn capture_director_screen(
+        &self,
+        pane: &str,
+        mut window: Option<DirectorCaptureWindow>,
+    ) -> Result<DirectorScreenCapture, MultiplexerError> {
+        loop {
+            let before = self.display(pane, SCREEN_METADATA)?;
+            let (rows, cols, cursor, alternate) = screen_metadata(&before)?;
+            if rows == 0 || cols == 0 || cursor.0 >= rows || cursor.1 > cols {
+                return Err(unexpected_output(&before));
+            }
+            let first_row = window.map_or(0, |window| {
+                rows.saturating_sub(window.min_rows)
+                    .min(cursor.0.saturating_sub(window.rows_above_cursor))
+            });
+            let mut args = vec!["tmux", "capture-pane", "-p", "-e", "-N"];
+            let start = first_row.to_string();
+            let end = (rows - 1).to_string();
+            if first_row > 0 {
+                args.extend(["-S", &start, "-E", &end]);
+            }
+            args.extend(["-t", pane]);
+            let body = match self.core.run(&self.core.argv(&args)) {
+                Ok(body) => body,
+                Err(_) if first_row > 0 => {
+                    window = None;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let after = self.display(pane, SCREEN_METADATA)?;
+            if before != after {
+                std::thread::sleep(SCREEN_RETRY_INTERVAL);
+                continue;
+            }
+            let expected = usize::from(rows - first_row);
+            let actual = body.lines().count();
+            if actual != expected {
+                if first_row > 0 {
+                    window = None;
+                    continue;
+                }
+                return Err(MultiplexerError::new(format!(
+                    "tmux capture-pane of {pane} printed {actual} rows for a {rows}-row viewport"
+                )));
+            }
+            return Ok(DirectorScreenCapture {
+                first_row,
+                end_row: rows,
+                screen: ScreenCapture {
+                    rows,
+                    cols,
+                    cursor: Some(cursor),
+                    alternate_screen: Some(alternate),
+                    body,
+                },
+            });
         }
     }
 
@@ -1120,6 +1182,7 @@ mod tests {
     }
 
     mod director_pane {
+        use crate::multiplexer::DirectorCaptureWindow;
         use crate::multiplexer::tmux::tests::*;
         use crate::time::Deadline;
         use std::time::Duration;
@@ -1137,12 +1200,138 @@ mod tests {
             tmux(&["capture-pane", "-p", "-e", "-N", "-t", PANE])
         }
 
+        fn ranged_body_call(start: &str, end: &str) -> Vec<String> {
+            tmux(&[
+                "capture-pane",
+                "-p",
+                "-e",
+                "-N",
+                "-S",
+                start,
+                "-E",
+                end,
+                "-t",
+                PANE,
+            ])
+        }
+
         fn literal_call(chunk: &str) -> Vec<String> {
             tmux(&["send-keys", "-t", PANE, "-l", "--", chunk])
         }
 
         fn ok(reply: &str) -> Result<String, RunError> {
             Ok(reply.into())
+        }
+
+        #[test]
+        fn director_suffix_includes_the_minimum_and_cursor_lookbehind() {
+            let cases = [
+                ("cursor lookbehind", "60 120 55 2 1\n", (55, 2), 15u16, "15"),
+                ("minimum window", "60 120 59 2 1\n", (59, 2), 18, "18"),
+            ];
+            for (name, metadata, cursor, start, start_arg) in cases {
+                let runner = FakeRunner::with_binary("tmux");
+                let body = format!(
+                    "first physical row\n{}last painted row\n\n\n",
+                    "\n".repeat(usize::from(56 - start))
+                );
+                for reply in [metadata, &body, metadata] {
+                    runner.respond(ok(reply));
+                }
+                let capture = on_server(runner.clone())
+                    .capture_director_screen(
+                        PANE,
+                        Some(DirectorCaptureWindow {
+                            min_rows: 42,
+                            rows_above_cursor: 40,
+                        }),
+                    )
+                    .unwrap();
+                assert_eq!((capture.first_row, capture.end_row), (start, 60), "{name}");
+                assert_eq!(
+                    (capture.screen.rows, capture.screen.cols),
+                    (60, 120),
+                    "{name}"
+                );
+                assert_eq!(capture.screen.cursor, Some(cursor), "{name}");
+                assert_eq!(capture.screen.alternate_screen, Some(true), "{name}");
+                assert_eq!(capture.screen.body, body, "{name}");
+                assert_eq!(
+                    runner.run_argvs(),
+                    [
+                        metadata_call(),
+                        ranged_body_call(start_arg, "59"),
+                        metadata_call()
+                    ],
+                    "{name}"
+                );
+            }
+        }
+
+        #[test]
+        fn director_suffix_recomputes_its_bounds_after_metadata_changes() {
+            let runner = FakeRunner::with_binary("tmux");
+            let before = "60 120 55 2 0\n";
+            let after = "30 80 29 4 1\n";
+            let stale_body = "\n".repeat(20);
+            let stable_body = format!("settled\n{}", "\n".repeat(19));
+            for reply in [before, &stale_body, after, after, &stable_body, after] {
+                runner.respond(ok(reply));
+            }
+            let capture = on_server(runner.clone())
+                .capture_director_screen(
+                    PANE,
+                    Some(DirectorCaptureWindow {
+                        min_rows: 20,
+                        rows_above_cursor: 5,
+                    }),
+                )
+                .unwrap();
+            assert_eq!((capture.first_row, capture.end_row), (10, 30));
+            assert_eq!(capture.screen.cursor, Some((29, 4)));
+            assert_eq!(capture.screen.alternate_screen, Some(true));
+            assert_eq!(capture.screen.body, stable_body);
+            assert_eq!(
+                runner.run_argvs(),
+                [
+                    metadata_call(),
+                    ranged_body_call("40", "59"),
+                    metadata_call(),
+                    metadata_call(),
+                    ranged_body_call("10", "29"),
+                    metadata_call(),
+                ]
+            );
+        }
+
+        #[test]
+        fn director_suffix_with_missing_physical_rows_falls_back_to_whole_viewport() {
+            let runner = FakeRunner::with_binary("tmux");
+            let metadata = "8 80 7 2 0\n";
+            let full_body = format!("top\n{}", "\n".repeat(7));
+            for reply in [
+                metadata,
+                "too few rows\n",
+                metadata,
+                metadata,
+                &full_body,
+                metadata,
+            ] {
+                runner.respond(ok(reply));
+            }
+            let capture = on_server(runner.clone())
+                .capture_director_screen(
+                    PANE,
+                    Some(DirectorCaptureWindow {
+                        min_rows: 3,
+                        rows_above_cursor: 1,
+                    }),
+                )
+                .unwrap();
+            assert_eq!((capture.first_row, capture.end_row), (0, 8));
+            assert_eq!(capture.screen.body, full_body);
+            assert!(runner.run_argvs().contains(&ranged_body_call("5", "7")));
+            assert!(runner.run_argvs().contains(&body_call()));
         }
 
         #[test]

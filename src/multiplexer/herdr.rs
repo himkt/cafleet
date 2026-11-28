@@ -1,6 +1,8 @@
 use crate::multiplexer::BackendCore;
 use crate::multiplexer::ColumnTarget;
 use crate::multiplexer::CommandRunner;
+use crate::multiplexer::DirectorCaptureWindow;
+use crate::multiplexer::DirectorScreenCapture;
 use crate::multiplexer::Multiplexer;
 use crate::multiplexer::MultiplexerContext;
 use crate::multiplexer::MultiplexerError;
@@ -16,6 +18,14 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 const PANE_NOT_FOUND: &str = "pane_not_found";
+const SCREEN_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+#[derive(PartialEq)]
+struct PaneGeometry {
+    cols: u16,
+    rows: u16,
+    rect: Value,
+}
 
 fn is_pane_not_found(stderr: &str) -> bool {
     error_code(stderr).as_deref() == Some(PANE_NOT_FOUND)
@@ -133,7 +143,7 @@ impl HerdrMultiplexer {
 
     /// `pane`'s `rect.width` from the `api snapshot` layouts and its `scroll.viewport_rows` from
     /// the snapshot's `panes`, joined by pane id.
-    fn pane_geometry(&self, pane: &str) -> Result<(u16, u16), MultiplexerError> {
+    fn pane_geometry(&self, pane: &str) -> Result<PaneGeometry, MultiplexerError> {
         let result = self.run_json(&self.core.argv(&["herdr", "api", "snapshot"]))?;
         let snapshot = &result["snapshot"];
         let entries = |field: &str| {
@@ -158,16 +168,45 @@ impl HerdrMultiplexer {
                     MultiplexerError::new(format!("herdr api snapshot {field} {value} of {pane}"))
                 })
         };
-        Ok((
-            dimension(&layout_entry["rect"], "width")?,
-            dimension(&pane_entry["scroll"], "viewport_rows")?,
-        ))
+        let rect = &layout_entry["rect"];
+        Ok(PaneGeometry {
+            cols: dimension(rect, "width")?,
+            rows: dimension(&pane_entry["scroll"], "viewport_rows")?,
+            rect: rect.clone(),
+        })
+    }
+
+    fn visible_body(&self, pane: &str) -> Result<String, MultiplexerError> {
+        self.core.run(&self.core.argv(&[
+            "herdr", "pane", "read", pane, "--source", "visible", "--format", "ansi",
+        ]))
     }
 
     fn list_panes(&self) -> Result<Vec<Value>, MultiplexerError> {
         let result = self.run_json(&self.core.argv(&["herdr", "pane", "list"]))?;
         panes_of(&result).cloned()
     }
+}
+
+fn visible_capture(
+    pane: &str,
+    geometry: PaneGeometry,
+    body: String,
+) -> Result<ScreenCapture, MultiplexerError> {
+    let PaneGeometry { cols, rows, .. } = geometry;
+    let lines = body.lines().count();
+    if lines > usize::from(rows) {
+        return Err(MultiplexerError::new(format!(
+            "herdr pane read of {pane} printed {lines} rows for a {rows}-row viewport"
+        )));
+    }
+    Ok(ScreenCapture {
+        rows,
+        cols,
+        cursor: None,
+        alternate_screen: None,
+        body,
+    })
 }
 
 impl Multiplexer for HerdrMultiplexer {
@@ -346,23 +385,27 @@ impl Multiplexer for HerdrMultiplexer {
     /// interior blank rows at their positions and drops only trailing blank rows, so its lines
     /// fill the screen from the top.
     fn capture_screen(&self, pane: &str) -> Result<ScreenCapture, MultiplexerError> {
-        let (cols, rows) = self.pane_geometry(pane)?;
-        let body = self.core.run(&self.core.argv(&[
-            "herdr", "pane", "read", pane, "--source", "visible", "--format", "ansi",
-        ]))?;
-        let lines = body.strip_suffix('\n').unwrap_or(&body).split('\n').count();
-        if lines > usize::from(rows) {
-            return Err(MultiplexerError::new(format!(
-                "herdr pane read of {pane} printed {lines} rows for a {rows}-row viewport"
-            )));
+        let geometry = self.pane_geometry(pane)?;
+        visible_capture(pane, geometry, self.visible_body(pane)?)
+    }
+
+    fn capture_director_screen(
+        &self,
+        pane: &str,
+        _window: Option<DirectorCaptureWindow>,
+    ) -> Result<DirectorScreenCapture, MultiplexerError> {
+        loop {
+            let before = self.pane_geometry(pane)?;
+            let body = self.visible_body(pane)?;
+            if before == self.pane_geometry(pane)? {
+                return Ok(DirectorScreenCapture {
+                    first_row: 0,
+                    end_row: before.rows,
+                    screen: visible_capture(pane, before, body)?,
+                });
+            }
+            std::thread::sleep(SCREEN_RETRY_INTERVAL);
         }
-        Ok(ScreenCapture {
-            rows,
-            cols,
-            cursor: None,
-            alternate_screen: None,
-            body,
-        })
     }
 
     fn type_literal_until(
@@ -1914,6 +1957,7 @@ mod tests {
     }
 
     mod director_pane {
+        use crate::multiplexer::DirectorCaptureWindow;
         use crate::multiplexer::herdr::tests::*;
         use crate::time::Deadline;
         use std::time::Duration;
@@ -1980,6 +2024,71 @@ mod tests {
                 std::collections::BTreeMap::from([("--source", "visible"), ("--format", "ansi")])
             );
             assert_eq!(call.len(), 10);
+        }
+
+        #[test]
+        fn director_capture_reads_the_whole_viewport_even_with_a_window() {
+            let body = "\r\nfirst painted row\r\n\r\nlast painted row\r\n";
+            let runner = FakeRunner::with_binary("herdr");
+            runner.respond(snapshot_reply(director_layouts(), director_panes(30)));
+            runner.respond(Ok(body.to_owned()));
+            runner.respond(snapshot_reply(director_layouts(), director_panes(30)));
+            let capture = on_server(runner.clone())
+                .capture_director_screen(
+                    PANE,
+                    Some(DirectorCaptureWindow {
+                        min_rows: 5,
+                        rows_above_cursor: 3,
+                    }),
+                )
+                .unwrap();
+            assert_eq!((capture.first_row, capture.end_row), (0, 30));
+            assert_eq!((capture.screen.rows, capture.screen.cols), (30, 97));
+            assert_eq!(capture.screen.cursor, None);
+            assert_eq!(capture.screen.alternate_screen, None);
+            assert_eq!(capture.screen.body, body);
+            let calls = runner.run_argvs();
+            assert_eq!(calls.len(), 3);
+            assert_eq!(calls[0], herdr(&["api", "snapshot"]));
+            assert_visible_read(&calls[1]);
+            assert_eq!(calls[2], herdr(&["api", "snapshot"]));
+        }
+
+        #[test]
+        fn director_capture_discards_reads_bracketed_by_changed_metadata() {
+            for (name, width, rows) in [("viewport height", 97u16, 29u16), ("layout width", 91, 30)]
+            {
+                let runner = FakeRunner::with_binary("herdr");
+                let settled = || {
+                    let mut layout = director_layouts();
+                    layout[1]["panes"][1] = layout_pane(PANE, i64::from(width), 33);
+                    snapshot_reply(layout, director_panes(i64::from(rows)))
+                };
+                runner.respond(snapshot_reply(director_layouts(), director_panes(30)));
+                runner.respond(Ok("stale\r\n".to_owned()));
+                runner.respond(settled());
+                runner.respond(settled());
+                runner.respond(Ok("settled\r\n".to_owned()));
+                runner.respond(settled());
+                let capture = on_server(runner.clone())
+                    .capture_director_screen(PANE, None)
+                    .unwrap();
+                assert_eq!((capture.first_row, capture.end_row), (0, rows), "{name}");
+                assert_eq!(capture.screen.cols, width, "{name}");
+                assert_eq!(capture.screen.body, "settled\r\n", "{name}");
+                let calls = runner.run_argvs();
+                assert_eq!(calls.len(), 6, "{name}");
+                let (attempts, remainder) = calls.as_chunks::<3>();
+                assert!(
+                    remainder.is_empty(),
+                    "{name}: every attempt is a complete bracket"
+                );
+                for attempt in attempts {
+                    assert_eq!(attempt[0], herdr(&["api", "snapshot"]), "{name}");
+                    assert_visible_read(&attempt[1]);
+                    assert_eq!(attempt[2], herdr(&["api", "snapshot"]), "{name}");
+                }
+            }
         }
 
         #[test]

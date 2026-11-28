@@ -496,6 +496,7 @@
       ],
       "director_delivery": {
         "coverage": "tested",
+        "composer_locator": "codex_editor",
         "multiplexers": [
           "tmux",
           "herdr"

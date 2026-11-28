@@ -2,9 +2,12 @@ use crate::broker::runtime::InteractionClass;
 use crate::coding_agent::AnswerPlan;
 use crate::coding_agent::CodingAgent;
 use crate::coding_agent::catalog::Capture;
+use crate::coding_agent::catalog::CompareOutcome;
 use crate::coding_agent::catalog::ComposerText;
 use crate::coding_agent::catalog::ComposerTextSpec;
 use crate::coding_agent::catalog::CursorRule;
+use crate::coding_agent::catalog::DirectorComposerLocator;
+use crate::coding_agent::catalog::DirectorDelivery;
 use crate::coding_agent::catalog::FocusStyle;
 use crate::coding_agent::catalog::MarginRows;
 use crate::coding_agent::catalog::MatcherScope;
@@ -19,6 +22,7 @@ use crate::coding_agent::geometry::Headroom;
 use crate::coding_agent::geometry::LiveComposer;
 use crate::error::CafleetError;
 use crate::error::Result;
+use crate::multiplexer::DirectorCaptureWindow;
 use crate::runtime::ScreenSnapshot;
 use serde_json::Value;
 use serde_json::json;
@@ -81,6 +85,33 @@ type SemanticPart = (&'static str, Option<String>, Vec<String>);
 pub(crate) struct ScreenRegion {
     pub(crate) top: u16,
     pub(crate) bottom: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirectorQueueEvidence {
+    Absent,
+    Present,
+    Unavailable,
+}
+
+pub(crate) struct DirectorComposerObservation {
+    pub(crate) kind: ObservationKind,
+    pub(crate) region: Option<ScreenRegion>,
+    pub(crate) live: Option<LiveComposer>,
+    pub(crate) comparison: Option<CompareOutcome>,
+    pub(crate) queue: DirectorQueueEvidence,
+}
+
+impl DirectorComposerObservation {
+    fn without_editor(kind: ObservationKind) -> Self {
+        Self {
+            kind,
+            region: None,
+            live: None,
+            comparison: None,
+            queue: DirectorQueueEvidence::Unavailable,
+        }
+    }
 }
 #[derive(Clone)]
 pub(crate) struct ScreenObservation {
@@ -196,7 +227,7 @@ fn clipped_logical_lines(
 ) -> Result<Vec<LogicalLine>> {
     let mut lines = Vec::new();
     let mut current: Option<LogicalLine> = None;
-    for row in 0..screen.rows {
+    for row in screen.covered_rows.clone() {
         let width = clips.get(&row).copied().unwrap_or(screen.cols);
         let line = current.get_or_insert_with(|| LogicalLine {
             text: String::new(),
@@ -216,7 +247,10 @@ fn clipped_logical_lines(
             }
             *line.boundaries.last_mut().expect("cell end boundary") = (row, col + width);
         }
-        if clips.contains_key(&row) || !screen.screen.row_wrapped(row) || row + 1 == screen.rows {
+        if clips.contains_key(&row)
+            || !screen.screen.row_wrapped(row)
+            || row + 1 == screen.covered_rows.end
+        {
             lines.push(current.take().expect("current logical line"));
         }
     }
@@ -227,7 +261,7 @@ fn panel_clips(screen: &ScreenSnapshot, separator: char) -> BTreeMap<u16, u16> {
     let mut glyph = [0; 4];
     let glyph = &*separator.encode_utf8(&mut glyph);
     let mut clips = BTreeMap::new();
-    for row in 0..screen.rows {
+    for row in screen.covered_rows.clone() {
         let column = (40..screen.cols.saturating_sub(1)).find(|&col| {
             let cell = |col| screen.screen.cell(row, col);
             match (cell(col - 1), cell(col), cell(col + 1)) {
@@ -345,6 +379,517 @@ fn composer_bottom(rule: &Rule, region: ScreenRegion, screen: &ScreenSnapshot) -
             region.bottom
         },
     )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DirectorEditor {
+    editable: ScreenRegion,
+    clipped: bool,
+}
+
+fn codex_visible_rows_cap(rows: u16) -> u16 {
+    // The native cap includes the textarea's two insets.
+    let composer_rows = ((u32::from(rows) * 2 / 3) as u16).max(8).min(rows);
+    composer_rows.saturating_sub(2)
+}
+
+const CODEX_MODAL_TAIL_ROWS: u16 = 24;
+const CLAUDE_QUEUE_GAP_ROWS: u16 = 11;
+
+struct DirectorRows<'a> {
+    screen: &'a ScreenSnapshot,
+    text: Vec<String>,
+}
+
+impl<'a> DirectorRows<'a> {
+    fn new(screen: &'a ScreenSnapshot) -> Result<Self> {
+        let text = screen
+            .covered_rows
+            .clone()
+            .map(|row| {
+                Ok(painted_row(screen, row, &[])?
+                    .trim_end_matches(' ')
+                    .to_owned())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { screen, text })
+    }
+
+    fn at(&self, row: u16) -> &str {
+        &self.text[usize::from(row - self.screen.covered_rows.start)]
+    }
+
+    fn range(&self) -> std::ops::Range<u16> {
+        self.screen.covered_rows.clone()
+    }
+
+    fn whole(&self) -> bool {
+        self.range() == (0..self.screen.rows)
+    }
+
+    fn cell(&self, row: u16, col: u16) -> &vt100::Cell {
+        self.screen
+            .screen
+            .cell(row, col)
+            .expect("Director frame coordinates are inside the replay")
+    }
+
+    fn cell_at_text(&self, row: u16, needle: &str) -> Option<&vt100::Cell> {
+        let (before, _) = self.at(row).split_once(needle)?;
+        let column = unicode_width::UnicodeWidthStr::width(before);
+        self.screen.screen.cell(row, u16::try_from(column).ok()?)
+    }
+
+    fn cursor_inside(&self, editable: ScreenRegion) -> bool {
+        self.screen.cursor.is_none_or(|(row, col)| {
+            (editable.top..editable.bottom).contains(&row) && (2..=self.screen.cols).contains(&col)
+        })
+    }
+
+    fn scroll_gutter(&self, row: u16) -> bool {
+        self.screen
+            .painted_cols
+            .checked_sub(1)
+            .and_then(|col| self.screen.screen.cell(row, col))
+            .is_some_and(|cell| cell.dim() && matches!(cell.contents(), "↑" | "↓"))
+    }
+
+    fn claude_border(&self, row: u16, marker: bool) -> bool {
+        let text = self.at(row);
+        let width = text.chars().count();
+        let screen_width = usize::from(self.screen.painted_cols);
+        let color = self.cell(row, 0).fgcolor();
+        let width_verified = match color {
+            vt100::Color::Default => width == screen_width,
+            vt100::Color::Idx(244) | vt100::Color::Rgb(136, 136, 136) => {
+                (screen_width.saturating_sub(2)..=screen_width).contains(&width)
+            }
+            _ => false,
+        };
+        text.starts_with('─')
+            && width_verified
+            && if marker {
+                text.split_once(" ↑ ")
+                    .and_then(|(_, rest)| rest.split_once(" more "))
+                    .is_some_and(|(count, tail)| {
+                        !count.is_empty()
+                            && count.bytes().all(|byte| byte.is_ascii_digit())
+                            && tail.starts_with('─')
+                    })
+            } else {
+                text.chars().all(|ch| ch == '─')
+                    && (0..width as u16).all(|col| self.cell(row, col).fgcolor() == color)
+            }
+    }
+
+    fn claude_prompt(&self, row: u16) -> bool {
+        matches!(self.cell(row, 0).contents(), "❯" | "!")
+            && self.cell(row, 1).contents() == "\u{a0}"
+    }
+
+    fn claude_editors(&self, max_rows: u16) -> Vec<DirectorEditor> {
+        let range = self.range();
+        range
+            .clone()
+            .filter_map(|top| {
+                let clipped = self.claude_border(top, true);
+                if !clipped
+                    && !(top > range.start
+                        && self.claude_prompt(top)
+                        && self.claude_border(top - 1, false))
+                {
+                    return None;
+                }
+                let bottom = (top + 1..range.end.min(top.saturating_add(max_rows)))
+                    .find(|&row| self.claude_border(row, false))?;
+                if (top + 1..bottom).any(|row| !self.edit_continuation(row)) {
+                    return None;
+                }
+                let opening = if clipped { top } else { top - 1 };
+                let border = self.cell(opening, 0).fgcolor();
+                if self.cell(bottom, 0).fgcolor() != border
+                    || self.at(opening).chars().count() != self.at(bottom).chars().count()
+                    || (border == vt100::Color::Default
+                        && !self.has_claude_mode_footer(bottom, border))
+                {
+                    return None;
+                }
+                Some(DirectorEditor {
+                    editable: ScreenRegion { top, bottom },
+                    clipped,
+                })
+            })
+            .collect()
+    }
+
+    fn has_claude_mode_footer(&self, closure: u16, border: vt100::Color) -> bool {
+        let mut hints = (closure + 1..self.range().end).filter(|&row| {
+            self.at(row)
+                .strip_prefix("  ⏵⏵ auto mode on (shift+tab to cycle)")
+                .is_some_and(|tail| {
+                    matches!(
+                        tail,
+                        "" | " · ← for agents"
+                            | " · esc to interrupt"
+                            | " · esc to interrupt · ← for agents"
+                    )
+                })
+                && match self.cell(row, 2).fgcolor() {
+                    vt100::Color::Default => border == vt100::Color::Default,
+                    vt100::Color::Idx(220) | vt100::Color::Rgb(255, 193, 7) => true,
+                    _ => false,
+                }
+        });
+        hints.next().is_some_and(|row| {
+            hints.next().is_none() && (row + 1..self.range().end).all(|row| self.at(row).is_empty())
+        })
+    }
+
+    fn claude_competing_prompt(&self, edit: ScreenRegion) -> bool {
+        self.range().any(|row| {
+            !(edit.top..edit.bottom).contains(&row)
+                && (self.claude_prompt(row) || self.claude_border(row, true))
+        })
+    }
+
+    fn edit_continuation(&self, row: u16) -> bool {
+        self.at(row).is_empty() || self.at(row).starts_with("  ")
+    }
+
+    fn codex_shortcuts(&self, row: u16) -> bool {
+        self.at(row).starts_with("  ← for agents · ? for shortcuts")
+            && ["←", "?"]
+                .iter()
+                .all(|key| self.cell_at_text(row, key).is_some_and(vt100::Cell::bold))
+    }
+
+    fn codex_warning_footer(&self, row: u16) -> bool {
+        self.at(row).contains("⚠ ")
+            && self.at(row).contains(" warning")
+            && self.at(row).contains("f2 to")
+            && self.cell_at_text(row, "f2").is_some_and(vt100::Cell::bold)
+    }
+
+    fn codex_queue_hint(&self, row: u16) -> bool {
+        self.at(row)
+            .strip_prefix("  tab to queue message")
+            .is_some_and(|tail| tail.is_empty() || self.codex_warning_footer(row))
+            && self.cell(row, 2).bold()
+    }
+
+    fn codex_status_items(&self, row: u16) -> bool {
+        self.at(row).strip_prefix("  ").is_some_and(|text| {
+            text.split(" · ").any(|item| {
+                item.starts_with("GPT-")
+                    || item.starts_with("gpt-")
+                    || item.starts_with("Context ")
+                    || item.starts_with('/')
+                    || item.starts_with("~/")
+                    || item.contains("% context left")
+                    || item.contains("% used")
+                    || item.contains(" tokens")
+            })
+        }) || self.at(row).contains("% context left")
+    }
+
+    fn codex_status_continuation(&self, row: u16) -> bool {
+        let Some(continued) = self.at(row).strip_prefix("  ") else {
+            return false;
+        };
+        self.at(row - 1).ends_with('·')
+            || self.at(row - 1).ends_with('-')
+                && continued
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+    }
+
+    fn codex_footer(&self, first: u16) -> bool {
+        let mut items = false;
+        let mut anchor = false;
+        for row in first..self.range().end {
+            if self.codex_shortcuts(row)
+                || self.codex_warning_footer(row)
+                || self.codex_queue_hint(row)
+            {
+                anchor = true;
+            } else if !anchor && self.codex_status_items(row) {
+                items = true;
+            } else if anchor || !items || row == first || !self.codex_status_continuation(row) {
+                return false;
+            }
+        }
+        anchor || items
+    }
+
+    fn codex_prompt(&self, row: u16) -> bool {
+        let prompt = self.cell(row, 0);
+        matches!(prompt.contents(), "›" | "!")
+            && prompt.bold()
+            && !prompt.dim()
+            && !prompt.inverse()
+            && self.cell(row, 1).contents().trim().is_empty()
+    }
+
+    fn codex_editors(&self, rule: &Region) -> Vec<DirectorEditor> {
+        if !cursor_free(self.screen)
+            && matches!(
+                (rule.screen, self.screen.alternate_screen),
+                (ScreenSelector::Alternate, Some(false)) | (ScreenSelector::Primary, Some(true))
+            )
+        {
+            return Vec::new();
+        }
+        let range = self.range();
+        let mut closures = (range.start + 1..range.end.saturating_sub(1))
+            .filter(|&row| self.at(row).is_empty() && self.codex_footer(row + 1))
+            .map(|row| (row, false))
+            .collect::<Vec<_>>();
+        if self.whole() && self.at(range.end - 1).is_empty() {
+            closures.push((range.end - 1, true));
+        }
+        (range.start + 1..range.end)
+            .filter(|&top| {
+                self.at(top - 1).is_empty()
+                    && (self.codex_prompt(top)
+                        || (self.scroll_gutter(top)
+                            && (self.edit_continuation(top) || self.at(top).starts_with("› "))))
+            })
+            .flat_map(|top| {
+                closures
+                    .iter()
+                    .copied()
+                    .filter_map(move |(bottom, at_edge)| {
+                        if bottom <= top
+                            || bottom - top > rule.max_rows
+                            || !(top + 1..bottom).all(|row| self.edit_continuation(row))
+                            || (at_edge
+                                && (bottom - top != codex_visible_rows_cap(self.screen.rows)
+                                    || !(top..bottom).any(|row| self.scroll_gutter(row))))
+                        {
+                            return None;
+                        }
+                        Some(DirectorEditor {
+                            editable: ScreenRegion { top, bottom },
+                            clipped: at_edge || !self.codex_prompt(top),
+                        })
+                    })
+            })
+            .collect()
+    }
+
+    fn opencode_editors(&self, max_rows: u16, mode: &regex::Regex) -> Vec<DirectorEditor> {
+        if !self.whole() || self.screen.alternate_screen == Some(true) {
+            return Vec::new();
+        }
+        let edit = |row| self.at(row) == "┃" || self.at(row).starts_with("┃ ");
+        (1..self.range().end.saturating_sub(2))
+            .filter(|&top| edit(top) && self.at(top - 1).is_empty())
+            .filter_map(|top| {
+                let bottom = (top + 1..self.range().end).find(|&row| !edit(row))?;
+                let footer = bottom + 1;
+                if bottom - top > max_rows
+                    || !self.range().contains(&footer)
+                    || !self.at(bottom).is_empty()
+                    || !mode.is_match(self.at(footer))
+                    || !self.at(footer).ends_with(" · ctrl+p menu")
+                    || !self
+                        .cell_at_text(footer, "ctrl+p")
+                        .is_some_and(|cell| cell.fgcolor() == vt100::Color::Rgb(238, 238, 238))
+                    || !matches!(self.cell(top, 0).fgcolor(), vt100::Color::Rgb(..))
+                {
+                    return None;
+                }
+                Some(DirectorEditor {
+                    editable: ScreenRegion { top, bottom },
+                    clipped: false,
+                })
+            })
+            .collect()
+    }
+
+    fn codex_partial_approval(&self, mut rows: std::ops::Range<u16>) -> bool {
+        let bounds = rows.clone();
+        rows.any(|choice| {
+            let Some(label) = self.at(choice).strip_prefix("› ") else {
+                return false;
+            };
+            if !(label.starts_with("1. Yes, proceed")
+                || label.starts_with("2. Yes, and don't ask again")
+                || label.starts_with("3. No, and tell Codex what to do differently"))
+            {
+                return false;
+            }
+            let focus = self.cell(choice, 0);
+            if !focus.inverse() && (!focus.bold() || focus.dim()) {
+                return false;
+            }
+            let first = bounds
+                .start
+                .max(choice.saturating_sub(CODEX_MODAL_TAIL_ROWS - 1));
+            let end = bounds.end.min(choice.saturating_add(CODEX_MODAL_TAIL_ROWS));
+            (first..choice)
+                .any(|row| self.at(row) == "  Would you like to run the following command?")
+                || (choice + 1..end)
+                    .any(|row| self.at(row) == "  Press enter to confirm or esc to cancel")
+        })
+    }
+
+    fn native_menu(&self, locator: DirectorComposerLocator) -> bool {
+        let mut rows = self.range();
+        match locator {
+            DirectorComposerLocator::ClaudeFrame => rows.any(|row| {
+                self.at(row).starts_with("  ←/→ to adjust · ")
+                    && self.at(row).ends_with("Enter to save · Esc to cancel")
+            }),
+            DirectorComposerLocator::CodexEditor => {
+                let bottom_controls = rows.end.saturating_sub(CODEX_MODAL_TAIL_ROWS);
+                let first = self.screen.cursor.map_or(rows.start, |(cursor, _)| {
+                    bottom_controls.min(cursor.saturating_sub(CODEX_MODAL_TAIL_ROWS - 1))
+                });
+                let mut controls = rows.start.max(first)..rows.end;
+                self.codex_partial_approval(controls.clone())
+                    || controls.any(|row| {
+                        let text = self.at(row).trim_start();
+                        ((text == "Select Model and Effort"
+                            || text.starts_with("Select Reasoning Effort"))
+                            && self
+                                .cell_at_text(row, "Select")
+                                .is_some_and(vt100::Cell::bold))
+                            || (text.starts_with("enter select · esc back")
+                                && self
+                                    .cell_at_text(row, "enter")
+                                    .is_some_and(vt100::Cell::bold))
+                    })
+            }
+            DirectorComposerLocator::OpencodeMini => rows.any(|row| {
+                matches!(self.at(row).trim(), "Commands" | "Select model")
+                    && self
+                        .cell_at_text(row, self.at(row).trim())
+                        .is_some_and(|cell| {
+                            cell.bold() && cell.bgcolor() == vt100::Color::Rgb(20, 20, 20)
+                        })
+            }),
+        }
+    }
+
+    fn empty_placeholder(&self, row: u16, styles: &[SuggestionStyle]) -> bool {
+        (2..self.screen.cols).any(|col| !self.cell(row, col).contents().trim().is_empty())
+            && styles
+                .iter()
+                .any(|&style| suggestion_only(self.screen, row, 2, style))
+    }
+
+    fn opencode_empty_padding(&self, row: u16) -> bool {
+        let mut padding = 2..self.screen.painted_cols;
+        !padding.is_empty()
+            && padding.all(|column| {
+                let cell = self.cell(row, column);
+                cell.contents().trim().is_empty()
+                    && cell.fgcolor() == vt100::Color::Rgb(255, 255, 255)
+            })
+    }
+
+    fn edit_rows(&self, editor: DirectorEditor, locator: DirectorComposerLocator) -> Vec<String> {
+        let bounds = editor.editable;
+        (bounds.top..bounds.bottom)
+            .map(|row| {
+                let text = self.at(row);
+                match text {
+                    "›" | "!" if locator == DirectorComposerLocator::CodexEditor => {
+                        format!("{text} ")
+                    }
+                    "┃" if locator == DirectorComposerLocator::OpencodeMini => "┃ ".into(),
+                    "" => "  ".into(),
+                    _ => text.to_owned(),
+                }
+            })
+            .collect()
+    }
+
+    fn claude_queue(&self, top: u16, literal: &str) -> DirectorQueueEvidence {
+        use DirectorQueueEvidence::{Absent, Present, Unavailable};
+
+        if !self.whole() {
+            return Unavailable;
+        }
+        let default_color = self.cell(top - 1, 0).fgcolor() == vt100::Color::Default;
+        let mut rows = (0..top - 1).rev();
+        if rows.clone().next().is_some_and(|row| {
+            self.at(row).trim_start() == "Update available · run mise upgrade claude"
+                && self.cell_at_text(row, "Update").is_some_and(|cell| {
+                    matches!(
+                        cell.fgcolor(),
+                        vt100::Color::Idx(220) | vt100::Color::Rgb(255, 193, 7)
+                    ) || (default_color && cell.fgcolor() == vt100::Color::Default)
+                })
+        }) {
+            rows.next();
+        }
+        let mut gap = 0;
+        let Some(notice) = rows.by_ref().find(|&row| {
+            if self.at(row).is_empty() {
+                gap += 1;
+                false
+            } else {
+                true
+            }
+        }) else {
+            return if gap > CLAUDE_QUEUE_GAP_ROWS {
+                Absent
+            } else {
+                Unavailable
+            };
+        };
+        let text = self.at(notice);
+        if !text.contains("Queued ·") || !text.contains("to send now") {
+            return if rows.any(|row| {
+                self.at(row).contains("Queued ·") && self.at(row).contains("to send now")
+            }) {
+                Unavailable
+            } else {
+                Absent
+            };
+        }
+        let queue_style = |row, col| {
+            let color = self.cell(row, col).fgcolor();
+            matches!(
+                color,
+                vt100::Color::Idx(246) | vt100::Color::Rgb(153, 153, 153)
+            ) || (default_color && color == vt100::Color::Default)
+        };
+        if gap > CLAUDE_QUEUE_GAP_ROWS
+            || !matches!(
+                text,
+                "  ⎿  Queued · ctrl+enter to send now" | "  ⎿  Queued · ctrl+x ctrl+s to send now"
+            )
+            || !queue_style(notice, 2)
+        {
+            return Unavailable;
+        }
+        let mut echo = Vec::new();
+        for row in rows {
+            let text = self.at(row);
+            if let Some(first) = text.strip_prefix("❯ ")
+                && queue_style(row, 0)
+            {
+                echo.push(first);
+                echo.reverse();
+                return if matches_word_wrapped_rows(literal, &echo) {
+                    Present
+                } else {
+                    Unavailable
+                };
+            }
+            let Some(continuation) = text.strip_prefix("  ") else {
+                break;
+            };
+            if continuation.is_empty() || !queue_style(row, 2) {
+                break;
+            }
+            echo.push(continuation);
+        }
+        Unavailable
+    }
 }
 
 fn claude_reserved_rows(
@@ -548,6 +1093,10 @@ fn bottom_closed(
 }
 /// `row`'s text without cells drawn in any of `styles`, trailing blanks trimmed.
 fn typed_row(screen: &ScreenSnapshot, row: u16, styles: &[SuggestionStyle]) -> Result<String> {
+    Ok(painted_row(screen, row, styles)?.trim_end().to_owned())
+}
+
+fn painted_row(screen: &ScreenSnapshot, row: u16, styles: &[SuggestionStyle]) -> Result<String> {
     let mut text = String::new();
     for col in 0..screen.cols {
         let cell = screen
@@ -563,7 +1112,7 @@ fn typed_row(screen: &ScreenSnapshot, row: u16, styles: &[SuggestionStyle]) -> R
             " "
         });
     }
-    Ok(text.trim_end().to_owned())
+    Ok(text)
 }
 /// Whether every cell from `col` to the row's last non-blank cell carries the suggestion style.
 fn suggestion_only(screen: &ScreenSnapshot, row: u16, col: u16, style: SuggestionStyle) -> bool {
@@ -831,6 +1380,213 @@ fn evidence(base: &Value, rule: &Rule, operation: Option<&str>, excerpt: &str) -
     evidence
 }
 impl Detector {
+    pub(crate) fn director_capture_window(
+        &self,
+        delivery: &DirectorDelivery,
+    ) -> Option<DirectorCaptureWindow> {
+        if delivery.composer_locator() != Some(DirectorComposerLocator::CodexEditor) {
+            return None;
+        }
+        let profile = self
+            .profile
+            .as_ref()
+            .expect("Director delivery has a compiled profile");
+        let mut editor_rows = 0;
+        let mut guard_lookbehind = CODEX_MODAL_TAIL_ROWS - 1;
+        for rule in &profile.rules {
+            if matches!(rule.kind, ObservationKind::Interaction(_)) || rule.continuation.is_some() {
+                if rule.id != "codex-exec-approval"
+                    || rule.frame.is_some()
+                    || rule.region.panel_separator.is_some()
+                    || rule.region.cursor != CursorRule::Inside
+                {
+                    return None;
+                }
+                guard_lookbehind = guard_lookbehind.max(rule.region.max_rows - 1);
+            } else if rule.kind == ObservationKind::ComposerText
+                && delivery.rule_ids().contains(&rule.id)
+            {
+                editor_rows = editor_rows.max(rule.region.max_rows);
+            }
+        }
+        let status_rows = 15;
+        let insets = 2;
+        Some(DirectorCaptureWindow {
+            min_rows: CODEX_MODAL_TAIL_ROWS.max(status_rows + insets + 1),
+            // The earliest editor start is cursor minus its span plus one. Read its upper inset too.
+            rows_above_cursor: editor_rows.max(guard_lookbehind),
+        })
+    }
+
+    pub(crate) fn director_composer(
+        &self,
+        screen: &ScreenSnapshot,
+        delivery: &DirectorDelivery,
+        fit_cols: u16,
+        literal: Option<&str>,
+    ) -> Result<DirectorComposerObservation> {
+        let Some(locator) = delivery.composer_locator() else {
+            return Ok(DirectorComposerObservation::without_editor(
+                ObservationKind::Unknown,
+            ));
+        };
+        let profile = self
+            .profile
+            .as_ref()
+            .expect("Director delivery has a compiled profile");
+        let interaction = self.observe_where(screen, |_, rule| {
+            rule.continuation.is_some() || matches!(rule.kind, ObservationKind::Interaction(_))
+        })?;
+        if interaction.kind != ObservationKind::Unknown {
+            return Ok(DirectorComposerObservation::without_editor(
+                interaction.kind,
+            ));
+        }
+        let rows = DirectorRows::new(screen)?;
+        if rows.native_menu(locator) {
+            return Ok(DirectorComposerObservation::without_editor(
+                ObservationKind::Interaction(InteractionClass::UnknownInteraction),
+            ));
+        }
+        if screen.cols < 2 {
+            return Ok(DirectorComposerObservation::without_editor(
+                ObservationKind::Unknown,
+            ));
+        }
+
+        let spec = profile
+            .composer_text
+            .as_ref()
+            .expect("Director locator has composer text");
+        let rule = composer_text_rules(profile, spec)
+            .into_iter()
+            .find(|rule| {
+                rule.kind == ObservationKind::ComposerText && delivery.rule_ids().contains(&rule.id)
+            })
+            .expect("Director locator has a compatible text rule");
+        let mut relevant = profile
+            .rules
+            .iter()
+            .filter(|rule| delivery.rule_ids().contains(&rule.id));
+        let styles = relevant
+            .clone()
+            .filter_map(|rule| rule.suggestion)
+            .collect::<Vec<_>>();
+        let mut candidates = match locator {
+            DirectorComposerLocator::ClaudeFrame => rows.claude_editors(rule.region.max_rows),
+            DirectorComposerLocator::CodexEditor => rows.codex_editors(&rule.region),
+            DirectorComposerLocator::OpencodeMini => {
+                let mode = relevant
+                    .find(|rule| rule.kind == ObservationKind::ComposerEmpty)
+                    .expect("OpenCode Director locator has an empty rule");
+                rows.opencode_editors(rule.region.max_rows, &mode.region.end)
+            }
+        };
+        if locator == DirectorComposerLocator::CodexEditor {
+            candidates.retain(|editor| rows.cursor_inside(editor.editable));
+        }
+        candidates.dedup();
+        let [editor] = candidates.as_slice() else {
+            return Ok(DirectorComposerObservation::without_editor(
+                ObservationKind::Unknown,
+            ));
+        };
+        let DirectorEditor { editable, clipped } = *editor;
+        if !rows.cursor_inside(editable)
+            || (locator == DirectorComposerLocator::ClaudeFrame
+                && rows.claude_competing_prompt(editable))
+            || (locator != DirectorComposerLocator::OpencodeMini
+                && rows.cell(editable.top, 0).contents() == "!")
+        {
+            return Ok(DirectorComposerObservation::without_editor(
+                ObservationKind::Unknown,
+            ));
+        }
+        let scroll = locator == DirectorComposerLocator::CodexEditor
+            && (editable.top..editable.bottom).any(|row| rows.scroll_gutter(row));
+        let single_row = editable.bottom - editable.top == 1;
+        let text = rows.at(editable.top);
+        let bare = match locator {
+            DirectorComposerLocator::ClaudeFrame => text == "❯\u{a0}",
+            DirectorComposerLocator::CodexEditor => text == "›",
+            DirectorComposerLocator::OpencodeMini => text == "┃",
+        };
+        let ordinary_prompt = match locator {
+            DirectorComposerLocator::ClaudeFrame => rows.cell(editable.top, 0).contents() == "❯",
+            DirectorComposerLocator::CodexEditor => rows.cell(editable.top, 0).contents() == "›",
+            DirectorComposerLocator::OpencodeMini => true,
+        };
+        let empty = !clipped
+            && !scroll
+            && single_row
+            && ordinary_prompt
+            && screen.cursor.is_none_or(|(_, col)| col == 2)
+            && (rows.empty_placeholder(editable.top, &styles)
+                || (bare
+                    && locator == DirectorComposerLocator::OpencodeMini
+                    && rows.opencode_empty_padding(editable.top)));
+        if empty
+            && locator == DirectorComposerLocator::CodexEditor
+            && (editable.bottom + 1..screen.covered_rows.end).any(|row| rows.codex_queue_hint(row))
+        {
+            return Ok(DirectorComposerObservation::without_editor(
+                ObservationKind::Unknown,
+            ));
+        }
+        let geometry = profile
+            .composer_geometry(&rule.id)
+            .expect("Director locator has composer geometry");
+        let window = geometry.visible_text_rows(screen.rows, Headroom::Zero);
+        let live = LiveComposer {
+            rows: screen.rows,
+            cols: fit_cols,
+            geometry,
+            wrap: spec.wrap_of(rule),
+            measured_reserved_rows: (locator == DirectorComposerLocator::ClaudeFrame)
+                .then(|| 1 + (screen.rows - editable.bottom)),
+            wrap_margin_columns: u16::from(locator == DirectorComposerLocator::ClaudeFrame),
+            visible_rows_cap: (locator == DirectorComposerLocator::CodexEditor)
+                .then(|| codex_visible_rows_cap(screen.rows)),
+        };
+        let comparison = literal
+            .filter(|_| !empty && (!bare || !single_row))
+            .and_then(|literal| {
+                let mut text = rows.edit_rows(*editor, locator);
+                if locator == DirectorComposerLocator::OpencodeMini {
+                    text.insert(0, rows.at(editable.top - 1).to_owned());
+                }
+                spec.read_director(rule, editable, &text, clipped, Some(window), |index| {
+                    locator != DirectorComposerLocator::CodexEditor
+                        || rows
+                            .scroll_gutter(editable.top + u16::try_from(index).expect("row fits"))
+                })
+                .map(|text| match text.compare(&[literal]) {
+                    CompareOutcome::Complete if clipped => CompareOutcome::Partial,
+                    other => other,
+                })
+            });
+        let queue = match (locator, literal, clipped) {
+            (DirectorComposerLocator::ClaudeFrame, Some(literal), false) => {
+                rows.claude_queue(editable.top, literal)
+            }
+            _ => DirectorQueueEvidence::Unavailable,
+        };
+        let kind = if empty {
+            ObservationKind::ComposerEmpty
+        } else if single_row && bare {
+            ObservationKind::Unknown
+        } else {
+            ObservationKind::ComposerText
+        };
+        Ok(DirectorComposerObservation {
+            kind,
+            region: Some(editable),
+            live: (!clipped).then_some(live),
+            comparison,
+            queue,
+        })
+    }
+
     /// Matches every plan whose request `observed` (this detector's observation of `screen`)
     /// completes, building the screen's lines and the matched request rule once.
     pub(crate) fn match_answers(
@@ -963,14 +1719,7 @@ impl Detector {
             wrap_margin_columns: u16::from(self.backend == CodingAgent::Claude),
             visible_rows_cap: (self.backend == CodingAgent::Codex
                 && rule.id == "codex-composer-text")
-                .then(|| {
-                    // The owned transcript caps the composer at two-thirds of the pane or eight
-                    // rows, including the textarea's top and bottom insets.
-                    let composer_rows = ((u32::from(screen.rows) * 2 / 3) as u16)
-                        .max(8)
-                        .min(screen.rows);
-                    composer_rows.saturating_sub(2)
-                }),
+                .then(|| codex_visible_rows_cap(screen.rows)),
         }))
     }
     pub(crate) fn observe(&self, screen: &ScreenSnapshot) -> Result<ScreenObservation> {
@@ -1464,6 +2213,803 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    mod director_localization {
+        use super::super::{
+            Detector, DirectorComposerObservation, DirectorQueueEvidence, ObservationKind,
+            ScreenRegion,
+        };
+        use super::{codex_form, native_screen};
+        use crate::broker::runtime::InteractionClass;
+        use crate::coding_agent::CodingAgent;
+        use crate::coding_agent::catalog::{CompareOutcome, LiteralFraming, ProfileCatalog};
+        use crate::coding_agent::detector::test_support::replay_as_captured;
+        use crate::coding_agent::geometry::Headroom;
+        use crate::multiplexer::{DirectorScreenCapture, ScreenCapture};
+        use crate::runtime::{ScreenSnapshot, TerminalState};
+
+        const CLAUDE_ROWS: u16 = 60;
+        const CLAUDE_EDIT: u16 = 43;
+        const STARTUP_OPENCODE_TMUX: &str = "opencode-2.3.0-director-idle-empty-tmux-120-1";
+        const STARTUP_OPENCODE_HERDR: &str = "opencode-2.3.0-director-idle-empty-herdr-120-1";
+
+        fn observe(
+            backend: CodingAgent,
+            screen: &ScreenSnapshot,
+            literal: Option<&str>,
+        ) -> DirectorComposerObservation {
+            let catalog = ProfileCatalog::bundled();
+            let capability = catalog.director_delivery(backend).unwrap();
+            Detector::new(catalog, backend, None)
+                .director_composer(screen, capability, screen.cols, literal)
+                .unwrap()
+        }
+
+        fn replay(
+            lines: &[String],
+            height: u16,
+            first_row: u16,
+            cursor: Option<(u16, u16)>,
+            alternate_screen: Option<bool>,
+        ) -> ScreenSnapshot {
+            let body = format!("{}\n", lines[usize::from(first_row)..].join("\n"));
+            TerminalState::replay_director(&DirectorScreenCapture {
+                screen: ScreenCapture {
+                    rows: height,
+                    cols: 120,
+                    cursor,
+                    alternate_screen,
+                    body,
+                },
+                first_row,
+                end_row: height,
+            })
+            .unwrap()
+        }
+
+        fn claude_frame(lines: &mut [String], editor: u16, tmux: bool, content: &str) {
+            let editor = usize::from(editor);
+            let (color, width) = if tmux {
+                ("38;5;244", 120)
+            } else {
+                ("38;2;136;136;136", 118)
+            };
+            let border = format!("\x1b[{color}m{}\x1b[0m", "─".repeat(width));
+            lines[editor - 1] = border.clone();
+            lines[editor] = format!("❯\u{a0}{content}");
+            lines[editor + 1] = border;
+        }
+
+        fn claude_sample(
+            lines: &[String],
+            editor: u16,
+            tmux: bool,
+            first_row: u16,
+        ) -> ScreenSnapshot {
+            replay(
+                lines,
+                CLAUDE_ROWS,
+                first_row,
+                tmux.then_some((editor, 2)),
+                tmux.then_some(false),
+            )
+        }
+
+        fn editable(top: u16, bottom: u16) -> Option<ScreenRegion> {
+            Some(ScreenRegion { top, bottom })
+        }
+
+        fn paint_claude_status_slots(rows: &mut [String], editor: u16) {
+            let (_, status) = rows[usize::from(editor + 2)..].split_last_mut().unwrap();
+            for (index, row) in status.iter_mut().enumerate() {
+                *row = format!("  CFSTATUS {index:02} · ← for agents");
+            }
+        }
+
+        #[test]
+        fn claude_physical_blank_tail_reduces_the_fitting_rung() {
+            let literal = ["preview"; 210].join(" ");
+            for tmux in [true, false] {
+                for (editor, expected_fit) in [(CLAUDE_EDIT, false), (CLAUDE_EDIT + 12, true)] {
+                    let mut lines = vec![String::new(); usize::from(CLAUDE_ROWS)];
+                    claude_frame(&mut lines, editor, tmux, "\x1b[2mTry \"fix a test\"\x1b[0m");
+                    if !tmux {
+                        lines.truncate(usize::from(editor + 2));
+                    }
+                    let screen = claude_sample(&lines, editor, tmux, 0);
+                    let result = observe(CodingAgent::Claude, &screen, None);
+                    assert_eq!(
+                        result.kind,
+                        ObservationKind::ComposerEmpty,
+                        "tmux={tmux}, row={editor}"
+                    );
+                    assert_eq!(
+                        result.region,
+                        editable(editor, editor + 1),
+                        "tmux={tmux}, row={editor}"
+                    );
+                    assert_eq!(
+                        result
+                            .live
+                            .unwrap()
+                            .fits(&literal, LiteralFraming::Plain, Headroom::Zero),
+                        expected_fit,
+                        "tmux={tmux}, row={editor}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn claude_idle_editor_requires_a_styled_placeholder_for_empty_evidence() {
+            let editor = CLAUDE_EDIT - 1;
+            for tmux in [true, false] {
+                let mut lines = vec![String::new(); usize::from(CLAUDE_ROWS)];
+                paint_claude_status_slots(&mut lines, editor);
+                for (name, content, hint, expected) in [
+                    (
+                        "styled placeholder",
+                        "\x1b[2mTry \"fix a test\"\x1b[0m",
+                        "",
+                        true,
+                    ),
+                    ("bare prompt with agents hint", "", " · ← for agents", false),
+                    ("home on a whitespace draft", "    ", "", false),
+                    ("indistinguishable bare prompt", "", "", false),
+                ] {
+                    let mode_style = if tmux { "38;5;220" } else { "38;2;255;193;7" };
+                    let hint_style = if tmux { "38;5;246" } else { "38;2;153;153;153" };
+                    claude_frame(&mut lines, editor, tmux, content);
+                    lines[59] = format!(
+                        "  \x1b[{mode_style}m⏵⏵ auto mode on\x1b[{hint_style}m (shift+tab to cycle){hint}\x1b[0m"
+                    );
+                    let screen = claude_sample(&lines, editor, tmux, 0);
+                    let result = observe(CodingAgent::Claude, &screen, None);
+                    assert_eq!(
+                        result.kind == ObservationKind::ComposerEmpty,
+                        expected,
+                        "{name}, tmux={tmux}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn claude_working_editor_requires_a_styled_placeholder_for_empty_evidence() {
+            let editor_row = CLAUDE_EDIT - 1;
+            let bare_empty = [true, false].map(|tmux| {
+                let mode_style = if tmux { "38;5;220" } else { "38;2;255;193;7" };
+                let text_style = if tmux { "38;5;246" } else { "38;2;153;153;153" };
+                let mut rows = vec![String::new(); usize::from(CLAUDE_ROWS)];
+                claude_frame(&mut rows, editor_row, tmux, "");
+                paint_claude_status_slots(&mut rows, editor_row);
+                let editor = usize::from(editor_row);
+                rows[editor - 2] = format!("\x1b[{text_style}m◐ medium · /effort\x1b[0m");
+                let footer = format!(
+                    "  \x1b[{mode_style}m⏵⏵ auto mode on\x1b[{text_style}m (shift+tab to cycle)"
+                );
+                let screen = |rows: &[String]| {
+                    replay(
+                        rows,
+                        CLAUDE_ROWS,
+                        0,
+                        tmux.then_some((editor_row, 2)),
+                        tmux.then_some(true),
+                    )
+                };
+
+                rows[editor] = format!("\x1b[{text_style}m❯\u{a0}\x1b[0m    ");
+                for (name, suffix) in [
+                    ("native mode-only footer", ""),
+                    (
+                        "interrupt controls without the empty hint",
+                        " · esc to interrupt",
+                    ),
+                    (
+                        "unstyled arrow",
+                        " · esc to interrupt\x1b[0m · ← for agents",
+                    ),
+                ] {
+                    rows[59] = format!("{footer}{suffix}\x1b[0m");
+                    let result = observe(CodingAgent::Claude, &screen(&rows), None);
+                    assert_ne!(
+                        result.kind,
+                        ObservationKind::ComposerEmpty,
+                        "{name}, tmux={tmux}"
+                    );
+                }
+
+                rows[59] = format!("{footer} · esc to interrupt · ← for agents\x1b[0m");
+                rows[editor] =
+                    format!("\x1b[{text_style}m❯\u{a0}\x1b[0m\x1b[2mTry \"fix a test\"\x1b[0m");
+                let result = observe(CodingAgent::Claude, &screen(&rows), None);
+                assert_eq!(result.kind, ObservationKind::ComposerEmpty, "tmux={tmux}");
+
+                rows[editor] = format!("\x1b[{text_style}m❯\u{a0}\x1b[0m");
+                let result = observe(CodingAgent::Claude, &screen(&rows), None);
+                assert_eq!(
+                    result.region,
+                    editable(editor_row, editor_row + 1),
+                    "tmux={tmux}"
+                );
+                result.kind == ObservationKind::ComposerEmpty
+            });
+            assert_eq!(bare_empty, [false; 2], "tmux and herdr");
+        }
+
+        #[test]
+        fn claude_sixteenth_status_slot_cannot_certify_whitespace_draft() {
+            let empty = [true, false].map(|tmux| {
+                let mut rows = vec![String::new(); 40];
+                let width = if tmux { 120 } else { 118 };
+                rows[20] = format!("{:offset$}◐ medium · /effort", "", offset = width - 20);
+                rows[21] = "─".repeat(width);
+                rows[22] = "❯\u{a0}    ".into();
+                rows[23] = rows[21].clone();
+                for (index, row) in rows[24..39].iter_mut().enumerate() {
+                    *row = format!("  CFSTATUS {index:02} α color");
+                }
+                rows[39] = "  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents".into();
+                let screen = replay(&rows, 40, 0, tmux.then_some((22, 2)), tmux.then_some(true));
+                let result = observe(CodingAgent::Claude, &screen, None);
+                assert_eq!(result.region, editable(22, 23), "tmux={tmux}");
+                result.kind == ObservationKind::ComposerEmpty
+            });
+            assert_eq!(empty, [false; 2], "tmux and herdr");
+        }
+
+        #[test]
+        fn claude_custom_status_slots_cannot_certify_a_bare_editor() {
+            let empty = [(11, 8), (CLAUDE_ROWS, CLAUDE_EDIT)].map(|(height, editor)| {
+                let mut rows = vec![String::new(); usize::from(height)];
+                claude_frame(&mut rows, editor, false, "    ");
+                paint_claude_status_slots(&mut rows, editor);
+                *rows.last_mut().unwrap() = "  \x1b[38;2;255;193;7m⏵⏵ auto mode on\x1b[38;2;153;153;153m (shift+tab to cycle) · ← for agents\x1b[0m".into();
+                let screen = replay(&rows, height, 0, None, None);
+                observe(CodingAgent::Claude, &screen, None).kind == ObservationKind::ComposerEmpty
+            });
+            assert_eq!(empty, [false; 2], "first and fifteenth status slots");
+        }
+
+        #[test]
+        fn claude_queue_baseline_is_unavailable_when_the_editor_opens_at_the_viewport_top() {
+            let mut rows = vec![String::new(); usize::from(CLAUDE_ROWS)];
+            let literal = "staged chat preview";
+            claude_frame(&mut rows, 1, true, literal);
+            let screen = claude_sample(&rows, 1, true, 0);
+            let result = observe(CodingAgent::Claude, &screen, Some(literal));
+            assert_eq!(result.comparison, Some(CompareOutcome::Complete));
+            assert_eq!(result.queue, DirectorQueueEvidence::Unavailable);
+        }
+
+        #[test]
+        fn claude_status_cannot_supply_a_replacement_editor() {
+            let mut lines = vec![String::new(); usize::from(CLAUDE_ROWS)];
+            claude_frame(&mut lines, CLAUDE_EDIT, false, "operator draft");
+            claude_frame(&mut lines, 53, false, "\x1b[2mTry \"fix a test\"\x1b[0m");
+            let screen = claude_sample(&lines, CLAUDE_EDIT, false, 0);
+            let result = observe(CodingAgent::Claude, &screen, Some("operator draft"));
+            assert_ne!(result.kind, ObservationKind::ComposerEmpty);
+            assert_ne!(result.comparison, Some(CompareOutcome::Complete));
+        }
+
+        #[test]
+        fn claude_queue_evidence_is_attributed_to_the_block_above_the_editor() {
+            let literal = "Review the queued note and resume when the current turn is done.";
+            for tmux in [true, false] {
+                let mut lines = vec![String::new(); usize::from(CLAUDE_ROWS)];
+                claude_frame(&mut lines, CLAUDE_EDIT, tmux, "");
+                let transcript_style = if tmux { "38;5;246" } else { "38;2;153;153;153" };
+                let update_style = if tmux { "38;5;220" } else { "38;2;255;193;7" };
+                let keys = if tmux { "ctrl+x ctrl+s" } else { "ctrl+enter" };
+                lines[41] = format!(
+                    "{:76}\x1b[{update_style}mUpdate available · run mise upgrade claude\x1b[0m",
+                    ""
+                );
+                lines[59] = format!(
+                    "  \x1b[{update_style}m⏵⏵ auto mode on\x1b[{transcript_style}m (shift+tab to cycle) · esc to interrupt\x1b[0m"
+                );
+                let echo = [
+                    format!("\x1b[{transcript_style}m❯ Review the queued note and resume\x1b[0m"),
+                    format!("  \x1b[{transcript_style}mwhen the current turn is done.\x1b[0m"),
+                    format!("  \x1b[{transcript_style}m⎿  Queued · {keys} to send now\x1b[0m"),
+                ];
+                let baseline = claude_sample(&lines, CLAUDE_EDIT, tmux, 0);
+                assert_eq!(
+                    observe(CodingAgent::Claude, &baseline, Some(literal)).queue,
+                    DirectorQueueEvidence::Absent,
+                    "tmux={tmux}"
+                );
+
+                lines[46..49].clone_from_slice(&echo);
+                let status_only = claude_sample(&lines, CLAUDE_EDIT, tmux, 0);
+                let result = observe(CodingAgent::Claude, &status_only, Some(literal));
+                assert_ne!(result.queue, DirectorQueueEvidence::Present, "tmux={tmux}");
+                assert_ne!(result.kind, ObservationKind::ComposerEmpty, "tmux={tmux}");
+
+                lines[46..49].fill(String::new());
+                lines[27..30].clone_from_slice(&echo);
+                claude_frame(
+                    &mut lines,
+                    CLAUDE_EDIT,
+                    tmux,
+                    "\x1b[2mPress up to edit queued messages\x1b[0m",
+                );
+                let native_queue = claude_sample(&lines, CLAUDE_EDIT, tmux, 0);
+                assert_eq!(
+                    observe(CodingAgent::Claude, &native_queue, Some(literal)).queue,
+                    DirectorQueueEvidence::Present,
+                    "tmux={tmux}"
+                );
+
+                let clipped = claude_sample(&lines, CLAUDE_EDIT, tmux, CLAUDE_EDIT);
+                assert_eq!(
+                    observe(CodingAgent::Claude, &clipped, Some(literal)).queue,
+                    DirectorQueueEvidence::Unavailable,
+                    "tmux={tmux}"
+                );
+            }
+        }
+
+        fn codex_footer() -> String {
+            "  \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts".into()
+        }
+
+        #[test]
+        fn codex_status_off_has_positive_empty_evidence_on_both_multiplexers() {
+            for tmux in [true, false] {
+                for (name, content, native_footer, expected) in [
+                    (
+                        "styled placeholder and shortcut footer",
+                        "\x1b[2mAsk Codex to do anything\x1b[0m",
+                        true,
+                        true,
+                    ),
+                    (
+                        "typed copy of placeholder",
+                        "Ask Codex to do anything",
+                        true,
+                        false,
+                    ),
+                    ("whitespace with cursor at start", "    ", true, false),
+                    (
+                        "unverified footer",
+                        "\x1b[2mAsk Codex to do anything\x1b[0m",
+                        false,
+                        false,
+                    ),
+                ] {
+                    let mut rows = vec![String::new(); 44];
+                    rows[39] = "  \x1b[1m⚠ weekly limit: 10% left · /status\x1b[0m".into();
+                    rows[41] = format!("\x1b[1m›\x1b[0m {content}");
+                    if native_footer {
+                        rows[43] = codex_footer();
+                    }
+                    let screen =
+                        replay(&rows, 44, 0, tmux.then_some((41, 2)), tmux.then_some(true));
+                    let result = observe(CodingAgent::Codex, &screen, None);
+                    assert_eq!(
+                        result.kind == ObservationKind::ComposerEmpty,
+                        expected,
+                        "{name}, tmux={tmux}"
+                    );
+                    if expected {
+                        assert_eq!(result.region, editable(41, 42), "{name}, tmux={tmux}");
+                        assert!(result.live.is_some(), "{name}, tmux={tmux}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn codex_empty_editor_requires_compatible_known_screen_mode() {
+            let mut rows = vec![String::new(); 44];
+            rows[41] = "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m".into();
+            rows[43] = codex_footer();
+            for (name, cursor, alternate, empty) in [
+                ("tmux alternate", Some((41, 2)), Some(true), true),
+                ("herdr has no screen mode", None, None, true),
+                ("tmux primary", Some((41, 2)), Some(false), false),
+            ] {
+                let screen = replay(&rows, 44, 0, cursor, alternate);
+                let result = observe(CodingAgent::Codex, &screen, None);
+                assert_eq!(
+                    result.kind == ObservationKind::ComposerEmpty,
+                    empty,
+                    "{name}"
+                );
+            }
+        }
+
+        #[test]
+        fn codex_quoted_approval_controls_leave_the_active_editor_eligible() {
+            let mut rows = vec![String::new(); 44];
+            rows[41] = "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m".into();
+            rows[43] = codex_footer();
+            let results = [
+                "Would you like to run the following command?",
+                "Press enter to confirm or esc to cancel",
+            ]
+            .map(|quote| {
+                rows[35] = format!("  {quote}");
+                rows[37] = "• The above text is an example.".into();
+                let screen = replay(&rows, 44, 0, Some((41, 2)), Some(true));
+                let result = observe(CodingAgent::Codex, &screen, None);
+                (result.kind, result.region)
+            });
+            let idle = (ObservationKind::ComposerEmpty, editable(41, 42));
+            assert_eq!(results, [idle; 2], "quoted heading and quoted footer");
+        }
+
+        #[test]
+        fn director_shell_prefixes_cannot_prove_a_staged_chat_literal() {
+            let literal = "staged chat preview";
+            let complete = [CodingAgent::Claude, CodingAgent::Codex].map(|backend| {
+                let mut rows = vec![String::new(); 44];
+                let top = 41;
+                match backend {
+                    CodingAgent::Claude => {
+                        claude_frame(&mut rows, top, true, literal);
+                        rows[usize::from(top)] = format!("!\u{a0}{literal}");
+                    }
+                    CodingAgent::Codex => {
+                        rows[usize::from(top)] = format!("\x1b[1m!\x1b[0m {literal}");
+                        rows[43] = codex_footer();
+                    }
+                    _ => unreachable!("this case paints Claude or Codex"),
+                }
+                let screen = replay(&rows, 44, 0, Some((top, 2)), Some(true));
+                let result = observe(backend, &screen, Some(literal));
+                result.comparison == Some(CompareOutcome::Complete)
+            });
+            assert_eq!(complete, [false; 2], "Claude and Codex");
+        }
+
+        #[test]
+        fn codex_default_status_preserves_the_draft_above_the_native_queue_hint() {
+            let draft = [
+                "CFDRAFT7 probe00 probe01 probe02 probe03 probe04 probe05 probe06 probe07 probe08 probe09 probe10 probe11 probe12",
+                "probe13 probe14 probe15 probe16 probe17 probe18 probe19 probe20 probe21 probe22 probe23 probe24 probe25 probe26",
+                "probe27 probe28 probe29 probe30",
+            ];
+            let literal = draft.join(" ");
+            let mut rows = vec![String::new(); 44];
+            rows[36] = format!("{:85}\x1b[1m⚠ weekly limit: 10% left · /status\x1b[0m", "");
+            rows[38] = format!("\x1b[1m›\x1b[0m {}", draft[0]);
+            rows[39] = format!("  {}", draft[1]);
+            rows[40] = format!("  {}", draft[2]);
+            rows[42] = "  GPT-6.2-Sol medium · /tmp/work · Context 0% used".into();
+            for (name, footer, complete) in [
+                (
+                    "native queue hint",
+                    "  \x1b[1mtab\x1b[0m to queue message",
+                    true,
+                ),
+                ("unstyled queue hint", "  tab to queue message", false),
+                (
+                    "unrelated action",
+                    "  \x1b[1mtab\x1b[0m to open menu",
+                    false,
+                ),
+            ] {
+                rows[43] = footer.into();
+                let screen = replay(&rows, 44, 0, Some((40, 33)), Some(true));
+                let result = observe(CodingAgent::Codex, &screen, Some(&literal));
+                assert_eq!(
+                    result.comparison == Some(CompareOutcome::Complete),
+                    complete,
+                    "{name}"
+                );
+                if complete {
+                    assert_eq!(result.kind, ObservationKind::ComposerText, "{name}");
+                    assert_eq!(result.region, editable(38, 41), "{name}");
+                }
+            }
+        }
+
+        #[test]
+        fn codex_status_item_order_and_absence_preserve_the_staged_draft() {
+            let literal = "review the changes";
+            for (name, status) in [
+                (
+                    "default item order",
+                    "  GPT-6.2-Sol medium · /tmp/work · Context 10% used",
+                ),
+                (
+                    "reordered items",
+                    "  Context 10% used · /tmp/work · GPT-6.2-Sol medium",
+                ),
+                ("status items absent", ""),
+            ] {
+                let mut rows = vec![String::new(); 60];
+                let editor = if status.is_empty() { 57 } else { 56 };
+                rows[usize::from(editor)] = format!("\x1b[1m›\x1b[0m {literal}");
+                rows[58] = status.into();
+                rows[59] = codex_footer();
+                for start in [0, 15] {
+                    let screen = replay(&rows, 60, start, Some((editor, 20)), Some(true));
+                    let result = observe(CodingAgent::Codex, &screen, Some(literal));
+                    assert_eq!(
+                        result.region,
+                        editable(editor, editor + 1),
+                        "{name}, start={start}"
+                    );
+                    assert_eq!(
+                        result.kind,
+                        ObservationKind::ComposerText,
+                        "{name}, start={start}"
+                    );
+                    assert_eq!(
+                        result.comparison,
+                        Some(CompareOutcome::Complete),
+                        "{name}, start={start}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn codex_prompt_lookalike_outside_the_editor_cannot_supply_the_literal() {
+            let literal = "review the changes";
+            let mut rows = vec![String::new(); 44];
+            rows[34] = format!("\x1b[1m›\x1b[0m {literal}");
+            rows[36] = "• Earlier reply".into();
+            rows[41] = "\x1b[1m›\x1b[0m operator draft".into();
+            rows[43] = codex_footer();
+            for (mux, cursor, alternate) in
+                [("tmux", Some((41, 16)), Some(true)), ("herdr", None, None)]
+            {
+                let screen = replay(&rows, 44, 0, cursor, alternate);
+                let result = observe(CodingAgent::Codex, &screen, Some(literal));
+                assert_eq!(result.region, editable(41, 42), "{mux}");
+                assert_eq!(
+                    result.comparison,
+                    Some(CompareOutcome::Contradicts),
+                    "{mux}"
+                );
+            }
+        }
+
+        #[test]
+        fn codex_continuation_cursor_keeps_blank_interior_rows_in_full_and_suffix_reads() {
+            let mut rows = vec![String::new(); 60];
+            rows[2] = "Earlier transcript".into();
+            rows[53] = "\x1b[1m›\x1b[0m first line".into();
+            rows[55] = "  last line".into();
+            rows[57] = "  GPT-6.2-Sol medium · Context 100% left · /tmp/test · 0.170.0 · 01a221aa-0c23-7462-8564-".into();
+            rows[58] = "  fa66b445400e".into();
+            rows[59] = format!("{:94}⚠ 1 warning · \x1b[1mf2\x1b[0m to view", "");
+            for start in [0, 15] {
+                let screen = replay(&rows, 60, start, Some((55, 11)), Some(true));
+                let result = observe(CodingAgent::Codex, &screen, Some("first line\n\nlast line"));
+                assert_eq!(result.kind, ObservationKind::ComposerText, "start={start}");
+                assert_eq!(result.region, editable(53, 56), "start={start}");
+                assert_eq!(
+                    result.comparison,
+                    Some(CompareOutcome::Complete),
+                    "start={start}"
+                );
+            }
+            let clipped = replay(&rows, 60, 54, Some((55, 11)), Some(true));
+            let result = observe(
+                CodingAgent::Codex,
+                &clipped,
+                Some("first line\n\nlast line"),
+            );
+            assert_ne!(result.comparison, Some(CompareOutcome::Complete));
+        }
+
+        #[test]
+        fn codex_scroll_evidence_comes_from_the_dim_right_gutter() {
+            let mut rows = vec![String::new(); 44];
+            rows[43] = codex_footer();
+            for (name, row, literal, expected) in [
+                (
+                    "arrow in text",
+                    "\x1b[1m›\x1b[0m move ↑".into(),
+                    "move ↑",
+                    CompareOutcome::Complete,
+                ),
+                (
+                    "arrow in gutter",
+                    format!("\x1b[1m›\x1b[0m move{:113}\x1b[2m↑\x1b[0m", ""),
+                    "move",
+                    CompareOutcome::Partial,
+                ),
+            ] {
+                rows[41] = row;
+                let screen = replay(&rows, 44, 0, Some((41, 6)), Some(true));
+                let result = observe(CodingAgent::Codex, &screen, Some(literal));
+                assert_eq!(result.comparison, Some(expected), "{name}");
+            }
+        }
+
+        #[test]
+        fn native_approval_choices_take_priority_over_director_composer_evidence() {
+            for (backend, screen) in [
+                (CodingAgent::Claude, native_screen(|_| {}, true)),
+                (CodingAgent::Codex, codex_form(|_| {}, None)),
+            ] {
+                let result = observe(backend, &screen, Some("1. Yes, proceed"));
+                assert_eq!(
+                    result.kind,
+                    ObservationKind::Interaction(InteractionClass::PermissionRequest),
+                    "{backend:?}"
+                );
+                assert_ne!(
+                    result.comparison,
+                    Some(CompareOutcome::Complete),
+                    "{backend:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn opencode_startup_editor_is_verified_high_in_the_viewport() {
+            for (fixture, top) in [(STARTUP_OPENCODE_TMUX, 3), (STARTUP_OPENCODE_HERDR, 4)] {
+                let screen = replay_as_captured(fixture, |_| {}, None);
+                let result = observe(CodingAgent::Opencode, &screen, None);
+                assert_eq!(result.kind, ObservationKind::ComposerEmpty, "{fixture}");
+                assert_eq!(result.region, editable(top, top + 1), "{fixture}");
+                assert!(result.live.is_some(), "{fixture}");
+            }
+        }
+
+        #[test]
+        fn opencode_status_text_and_a_prompt_lookalike_do_not_supplant_the_chat_editor() {
+            let mut rows = vec![String::new(); 44];
+            rows[4] = "\x1b[38;2;92;156;245m┃\x1b[0m \x1b[38;2;128;128;128mAsk anything, / for commands, @ for context…\x1b[0m".into();
+            rows[6] = "Build · GPT-6 Luna · OpenCode Go · \x1b[38;2;238;238;238mctrl+p\x1b[0m menu"
+                .into();
+            rows[39] = rows[4].clone();
+            rows[41] = "Build · GPT-6 Luna · OpenCode Go · ctrl+p menu".into();
+            for (name, expected) in [
+                ("native editor and a status lookalike", editable(4, 5)),
+                ("status rows and lookalike only", None),
+            ] {
+                let screen = replay(&rows, 44, 0, None, None);
+                let result = observe(CodingAgent::Opencode, &screen, None);
+                assert_eq!(result.region, expected, "{name}");
+                assert_eq!(
+                    result.kind == ObservationKind::ComposerEmpty,
+                    expected.is_some(),
+                    "{name}"
+                );
+                rows[4].clear();
+            }
+        }
+
+        #[test]
+        fn opencode_warmed_editor_distinguishes_native_blank_padding_from_typed_spaces() {
+            let padding_style = "\x1b[38;2;255;255;255m";
+            let input_style = "\x1b[38;2;238;238;238m";
+            for (mux, editor, painted_width, cursor, alternate) in [
+                ("tmux", 9, 120, Some((9, 2)), Some(false)),
+                ("herdr", 13, 117, None, None),
+            ] {
+                let mut rows = vec![String::new(); if cursor.is_some() { 44 } else { editor + 3 }];
+                rows[editor - 2] = "Build · GPT-6 Luna · 1.3s".into();
+                let inset = format!("{padding_style}{:painted_width$}\x1b[0m", "");
+                rows[editor - 1] = inset.clone();
+                rows[editor + 1] = inset;
+                let footer = "\x1b[38;2;92;156;245mBuild\x1b[38;2;128;128;128m · \
+                              \x1b[38;2;238;238;238mGPT-6 Luna\x1b[38;2;128;128;128m · \
+                              11.9K (1%) · OpenCode Go · \x1b[38;2;238;238;238mctrl+p\
+                              \x1b[38;2;128;128;128m menu";
+                let footer_width = "Build · GPT-6 Luna · 11.9K (1%) · OpenCode Go · ctrl+p menu"
+                    .chars()
+                    .count();
+                rows[editor + 2] = format!(
+                    "{footer}{padding_style}{:width$}\x1b[0m",
+                    "",
+                    width = painted_width - footer_width
+                );
+                for (name, paint, expected_empty) in [
+                    ("native empty padding", padding_style, true),
+                    ("four typed spaces", input_style, false),
+                    ("missing editable cells", "", false),
+                ] {
+                    let prefix = "\x1b[38;2;92;156;245m┃";
+                    rows[editor] = if paint.is_empty() {
+                        format!("{prefix}{padding_style} \x1b[0m")
+                    } else {
+                        format!(
+                            "{prefix}{padding_style} {paint}    {padding_style}{:width$}\x1b[0m",
+                            "",
+                            width = painted_width - 6
+                        )
+                    };
+                    let screen = replay(&rows, 44, 0, cursor, alternate);
+                    let result = observe(CodingAgent::Opencode, &screen, None);
+                    assert_eq!(
+                        result.kind == ObservationKind::ComposerEmpty,
+                        expected_empty,
+                        "{mux}: {name}"
+                    );
+                    if expected_empty {
+                        let top = u16::try_from(editor).unwrap();
+                        assert_eq!(result.region, editable(top, top + 1), "{mux}: {name}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn opencode_warmed_editor_keeps_its_draft_when_status_payload_changes() {
+            let fixture = "opencode-2.3.0-director-preview-after-turn-tmux-120-1";
+            let screen = replay_as_captured(
+                fixture,
+                |rows| {
+                    rows[35] = "┃ check the test results".into();
+                    rows[36] = "┃ before the handoff".into();
+                    rows[38] = rows[38].replacen("Build", "Plan ", 1);
+                },
+                Some((36, 20)),
+            );
+            let result = observe(
+                CodingAgent::Opencode,
+                &screen,
+                Some("check the test results before the handoff"),
+            );
+            assert_eq!(result.kind, ObservationKind::ComposerText);
+            assert_eq!(result.region, editable(35, 37));
+            assert_eq!(result.comparison, Some(CompareOutcome::Complete));
+        }
+
+        #[test]
+        fn opencode_director_holds_when_chat_mode_or_positive_empty_evidence_is_missing() {
+            let cases = [
+                (
+                    "working bare editor on tmux",
+                    replay_as_captured(
+                        "opencode-2.3.2-composer-geometry-working-empty-tmux-12x120-1",
+                        |_| {},
+                        None,
+                    ),
+                ),
+                (
+                    "working bare editor on herdr",
+                    replay_as_captured(
+                        "opencode-2.3.2-composer-geometry-working-empty-herdr-12x119-1",
+                        |_| {},
+                        None,
+                    ),
+                ),
+                (
+                    "native shell mode",
+                    replay_as_captured("opencode-2.2.7-shell-mode-tmux-120-1", |_| {}, None),
+                ),
+                (
+                    "footer with no editor",
+                    replay_as_captured(STARTUP_OPENCODE_HERDR, |rows| rows[4].clear(), None),
+                ),
+                (
+                    "mode footer absent",
+                    replay_as_captured(STARTUP_OPENCODE_TMUX, |rows| rows[5].clear(), None),
+                ),
+                (
+                    "whitespace draft with cursor restored",
+                    replay_as_captured(
+                        STARTUP_OPENCODE_TMUX,
+                        |rows| rows[3] = "┃     ".into(),
+                        Some((3, 2)),
+                    ),
+                ),
+                (
+                    "whitespace draft without a cursor",
+                    replay_as_captured(
+                        STARTUP_OPENCODE_HERDR,
+                        |rows| rows[4] = "┃     ".into(),
+                        None,
+                    ),
+                ),
+            ];
+            for (name, screen) in cases {
+                let result = observe(CodingAgent::Opencode, &screen, None);
+                assert_ne!(result.kind, ObservationKind::ComposerEmpty, "{name}");
+            }
+        }
+    }
+
     #[test]
     fn codex_scroll_arrows_use_the_faint_gutter_cell() {
         use crate::coding_agent::CodingAgent;

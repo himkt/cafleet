@@ -1557,6 +1557,12 @@ Return the last `lines` remaining lines joined by `"\n"`, with no trailing newli
 
 #### Backend operations
 
+For a Director profile with a `composer_locator`, bracket each visible-screen body read with metadata reads. tmux uses the metadata in the Director screen capture operation below. An eligible range uses `tmux capture-pane -p -e -N -S <start> -E <end> -t <pane>` with nonnegative absolute viewport rows and an inclusive end at `pane_height - 1`. Keep physical, unjoined rows, including blanks, and require exactly `end - start + 1` body rows. Use the whole-visible operation when the range cannot be requested or its row count cannot be validated.
+
+herdr uses `pane read <pane> --source visible --format ansi` for every phase. Compare the pane's viewport and layout geometry from the snapshots before and after the read. The body begins at absolute row zero and retains leading and interior blank rows. The native whole-visible contract establishes a blank suffix up to the viewport height when the body is shorter. A limited herdr read selects from rendered lines and supplies neither a trusted absolute row origin nor a physical blank tail.
+
+Retry a changed metadata bracket under the existing capture deadline. Reject invalid metadata, out-of-viewport coordinates and bodies that exceed the known bounds. A stable bracket establishes consistent capture geometry. A native repaint or operator input can still occur after a read. Profiles without a locator use the Director screen capture operation below.
+
 Both backends run their CLI as an argv subprocess without a shell. Opaque pane IDs are
 passed verbatim. Every argv below starts with the recorded server selector,
 `tmux -S <mux_server>` or `herdr --session <mux_server>` (§ Multiplexer
@@ -3036,8 +3042,15 @@ The pi `wrap_slack_rows` is 1 and every other profile's is 0. `carried_space` is
 | `rule_ids` | The composer rules, empty-composer and `composer_text`, that classify the backend's Director screen |
 | `plain_limit` | Required: the largest plain literal, `{unit, max}` with unit `bytes` or `scalars`, that the Director screen renders intact on every listed multiplexer, or `null` when the 4000-scalar inline limit rendered intact |
 | `fixture_ids` | The Director-pane fixtures: on each listed multiplexer a one-row, a wrapped and a maximum-length prompt pre-submit fixture, the last at `plain_limit` |
+| `composer_locator` | Optional native editable-region locator from the table below. When absent, use the existing rule-based delivery path |
 
-The sweep classifies a Director capture over the rules `rule_ids` names plus every interaction rule of the profile. Each Director fixture is a native screen captured from a Director pane by `tmux capture-pane` or `herdr pane read`, with the backend version and capture date in its provenance.
+The sweep classifies a Director capture over the rules `rule_ids` names plus every interaction rule of the profile. A locator also requires an executable prompt plan, compatible empty and text rules, usable composer geometry and native structural evidence from each listed multiplexer. Each Director fixture is a native screen captured from a Director pane by `tmux capture-pane` or `herdr pane read`, with the backend version and capture date in its provenance.
+
+| Locator | Bundled profile | Native editor evidence |
+|---|---|---|
+| `claude_frame` | Claude Code | Native composer borders and the chat editor between them. An independently styled native placeholder verifies emptiness. Bare editors hold until that evidence appears. The fit reserves both borders and the physical tail after the closing border, including blank status rows. |
+| `codex_editor` | Codex | Styled prompt or measured chat draft prefix, native insets and shortcut, selected status item or warning chrome. A frame with known mode must match the editor rule's alternate-screen selector. A footer-free draft needs a fixture-proven boundary at the physical viewport edge. |
+| `opencode_mini` | OpenCode mini | Contiguous native edit rows, their adjoining boundaries and positive chat input mode evidence. Both startup and conversation layouts use whole-visible reads. |
 
 Catalog loading rejects a profile file that:
 
@@ -3051,6 +3064,8 @@ Catalog loading rejects a profile file that:
 
 Provenance validation rejects, with the same `director delivery for <backend> requires a measured plain_limit` text, a `director_delivery` with no Director pre-submit fixture at `plain_limit` on a listed multiplexer.
 
+Catalog loading rejects a locator on any other bundled profile and a locator whose prompt plan, rules, geometry or native fixture coverage fail the requirements above.
+
 ###### Cursor-free classification
 
 A screen observation carries the cursor position and the alternate-screen state, each of which a capture source can leave absent. Runner PTY observations and tmux Director captures carry both; a herdr Director capture carries neither (§6.5 Backend operations). When either is absent, the detector applies:
@@ -3060,6 +3075,8 @@ A screen observation carries the cursor position and the alternate-screen state,
 | Region `cursor` condition (`at_end`, `after_prompt`, `inside`) | Treated as `any` |
 | Region `screen` selector | Ignored |
 | Candidate uniqueness | Checked after the region matchers run, so exactly one candidate region must match its matchers |
+
+For Director captures with a locator, use the unique, structurally verified editor described in § Director delivery sweep. The remaining cursor-free behavior applies to observations without a locator.
 
 A `composer_text` rule keeps its bottom-most-candidate selection (§ Composer-text extraction) in place of the uniqueness check.
 
@@ -4150,7 +4167,19 @@ The Director sweep counts typings, parks for late submission and stamps exhauste
 
 After the literal write, the Director treats a verified empty composer that still shows its native placeholder as unreadable. If the pre-submit window closes before the draft appears, the preview stays parked across empty captures until the draft renders or the park expires. A verified empty composer after a draft has rendered ends the park with its original cause.
 
-**Capture replay.** A capture (§6.5 Backend operations) replays into a fresh terminal state at the captured row count. Replay uses the tmux PTY width or, for herdr, the greater of the layout width and the widest captured row in display cells. This preserves the original rows when the PTY rendered wider than the layout rectangle. The delivery fit still uses the conservative width above. Replay feeds the terminal state `ESC [ ? 1049 h` when the capture reports the alternate screen, then, after removing one trailing `\n` from the body and splitting it on `\n`, for each of at most `rows` lines in order `ESC [ <row+1> ; 1 H`, the line without one trailing `\r`, and `ESC [ 0 m`, blank lines included; finally `ESC [ <row+1> ; <col+1> H` when the capture reports a cursor. Classification follows § Cursor-free classification for a capture without cursor or alternate-screen data. A malformed metadata line or a pane absent from the herdr snapshot is a capture failure. CAFleet does not launch the Director, so it probes no Director native version: profile and rule selection depend only on the backend, and each Director observation's `raw_evidence.native_version` is null.
+**Capture replay.** Replay each screen capture (§6.5 Backend operations) into a fresh terminal state sized to the actual viewport height. Use the tmux PTY width or, for herdr, the greater of the layout width and the widest captured row in display cells. Use the conservative fit width above for the preview rung. A locator capture carries the ANSI body, viewport height, replay and fit widths, optional absolute cursor row and column, optional alternate-screen state, and the trusted half-open viewport row interval `[first_row, end_row)`. A whole-visible frame covers `[0, height)`. Keep omitted rows distinct from painted blanks, the blank suffix guaranteed by a native full read, and editable content clipped at a physical viewport edge.
+
+Replay feeds `ESC [ ? 1049 h` when the capture reports the alternate screen. Remove one trailing `\n` from the body and split it on `\n`. For each body line, feed `ESC [ <row+1> ; 1 H`, the line without one trailing `\r`, and `ESC [ 0 m`, including blank lines. Here `row` is the absolute physical row, starting at the recorded origin. Finally feed `ESC [ <row+1> ; <col+1> H` when the capture reports a cursor. Geometry, wrapping and clipping use the real viewport dimensions. Classification without cursor or screen metadata follows § Cursor-free classification. The runner selects the profile from the registered backend without probing a Director native version. Each Director observation's `raw_evidence.native_version` is null.
+
+**Locator evidence.** Evaluate higher-priority interactions and all admissible editable regions on the same accepted frame. Choose a unique region using measured native structure, cell styling and cursor placement when available. Merge matches with identical editable bounds and compatible evidence. A plausible competing editor or interaction, contradictory mode, missing boundary or clipped edge blocks authorization. Inspect every editable row, including text below a blank row. Verify emptiness using a complete unscrolled editor and a measured empty-only signal, such as the native faint placeholder. For a bare prompt, cursor position can corroborate the signal. When a genuine empty editor and a spaces-only draft remain indistinguishable at the same cursor position, or without cursor data, hold both.
+
+A tmux range can conclude a phase when its absolute rows contain all editor and guard evidence required by that phase, including bounds that exclude competing candidates. Budget physical rows for the editor, native chrome and status, including wrapping and blanks. Bound cursor-constrained rules by the absolute cursor and their proven maximum physical spans. Unbounded guards, unresolved crop edges and queue scans with unproven coverage require the full viewport. If an attempted range leaves evidence unresolved, read the entire visible pane once under the same deadline, discard the ranged verdict and evaluate the full frame. A full frame with incomplete or conflicting evidence holds or leaves submission unconfirmed.
+
+| Phase | Required evidence with a locator |
+|---|---|
+| Before typing | Confirm one empty editor with no higher-priority interaction and choose a fitting preview rung from that editor's geometry before reserving a typing. A hold leaves zero bytes written and preserves the typing count and notification stamp. |
+| Before Enter | Re-localize the chat editor in a fresh frame with no higher-priority interaction and require a complete comparison of the staged literal. An unlocked park sample can suggest a retry. Acquire the lock and revalidate the head, placement and evidence from a locked read before submitting. |
+| After Enter | Require a uniquely verified empty editor with no higher-priority interaction, or the verified Claude queue transition below. When neither is established in the verification window, apply the existing `submit_unconfirmed` outcome and retry policy. |
 
 **Classification and hold.** The sweep classifies the capture with the Director placement's bundled profile over the rules its `director_delivery` names plus every interaction rule. A hold leaves the message unnotified for a later tick:
 
@@ -4173,7 +4202,9 @@ After the literal write, the Director treats a verified empty composer that stil
 | Any literal-write failure after its first process started, or an unreadable acknowledgment | Possibly partial | Uncertain `write_failed`, stage `partial` |
 | A submit-key failure after its process started | Possibly submitted | Uncertain `write_failed`, stage `submitted` |
 
-herdr `pane send-text` takes literal text with no paste option; § Composer-text extraction matches the literal whether the Director screen renders it as typed text or as a collapsed paste placeholder. A Claude Director can also confirm a preview through the same complete, word-wrapped native queue echo and adjacent send-now notice (§ Measured submission plans and settle intervals), when the pair appears after the submit key.
+herdr `pane send-text` takes literal text with no paste option. Apply § Composer-text extraction in the verified chat edit region, including native wrapping and any profile-measured collapsed paste. A complete Codex `[Pasted Content N chars]` accounts for exactly `N` Unicode scalars. A wrong count in a complete frame yields `literal_mismatch`. A clipped or foreign placeholder cannot establish the complete match required for Enter.
+
+For `claude_frame`, the queue can confirm submission when a matching echo is proven absent before Enter and present afterward. In each frame attribute the entire wrapped echo and adjoining send-now notice to the native queued-input block immediately above the verified opening composer border, allowing only measured intervening blanks or native chrome. Require native transcript margin, notice indentation and styling, and a proven start of the echo. If the viewport top interrupts the search within the measured notice gap, treat the baseline as indeterminate. A complete literal match can still authorize Enter, and a verified empty editor can still confirm submission.
 
 **Stop and deadlines.** The attempt deadline is the earlier of the 5 s attempt deadline and the run's shutdown deadline, which the runner hands the thread before it sets the stop signal. The snapshot, the re-check under the lock and the `notified_at` stamp each run under a storage deadline clipped to the attempt deadline. The thread checks its stop signal before each stage: capture, literal chunk, settle end, each pre-submit capture, submit key and each verification capture. A stopped thread starts no new writing stage and releases the lock. A stop after the first literal byte and before confirmed submission is an uncertain Director preview: the text stays in the Director composer and the message stays unnotified. Every subprocess runs through the bounded subprocess runner (§6.5 Subprocess output and deadlines) under the remaining clipped deadline, so the join completes within the shutdown deadline.
 
@@ -4191,7 +4222,7 @@ herdr `pane send-text` takes literal text with no paste option; § Composer-text
 | Storage failure after a confirmed submission | Unnotified; a first typing is typed once more, in a short rung, once the composer verifies empty, and a second leaves an exhausted head | `director delivery: message <id> uncertain: storage_unavailable` | Each occurrence |
 | Storage failure before a message is selected, including the sweep connection | Unnotified | `director delivery: storage unavailable: <cause>` | Each failure, retried under the storage backoff |
 
-`<reason>` is `composer_busy`, `composer_too_small`, `composer_geometry_unavailable`, `interaction_open`, `pane_unavailable` or `storage_unavailable`; one capture classifies the Director screen, so it has no candidate interaction state. `<cause>` is the stop cause, or the multiplexer or storage error text, truncated at a scalar boundary so the stored message stays within the 512-byte bound.
+`<reason>` is `composer_busy`, `composer_too_small`, `composer_geometry_unavailable`, `interaction_open`, `pane_unavailable` or `storage_unavailable`. Each phase uses one accepted frame to establish its verdict. `<cause>` is the stop cause, or the multiplexer or storage error text, truncated at a scalar boundary so the stored message stays within the 512-byte bound.
 
 A mismatch leaves the written literal, plus whatever else was typed, in the Director composer, which then holds every later Director preview until the user clears or submits it. A submitted leftover literal leaves a first typing unnotified, so the sweep later types the message once more in a short rung, and the Director deduplicates by message ID.
 

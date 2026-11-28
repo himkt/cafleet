@@ -1656,6 +1656,7 @@
       ],
       "director_delivery": {
         "coverage": "tested",
+        "composer_locator": "claude_frame",
         "multiplexers": [
           "tmux",
           "herdr"
