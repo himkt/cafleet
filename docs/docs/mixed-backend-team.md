@@ -71,7 +71,7 @@ cafleet message poll 2 --json
 
 The poll consumes every message it returns, so the Director records each one's sender, required action and artifact pointers before running any other command. A preview whose message an earlier poll already consumed returns `[]`, which is normal. Keep deferred questions and approvals in host-owned task state; broker events leave pending user decisions pending. `message show MESSAGE_ID --json` reads a consumed message again. The [Director consumption](https://github.com/himkt/cafleet/blob/main/SPEC.md#director-consumption-and-continuation) contract owns the full procedure.
 
-A draft in the Director's composer, or an open approval or question dialog in its pane, holds every preview until you clear the draft or answer the dialog, and the oldest held message blocks newer ones. Keep the composer clear between turns. [Director requirements](concepts/coding-agents.md#director-requirements) lists how each backend takes a preview during a running turn.
+Keep the Director's composer clear between turns. Delivery waits for a verified empty composer with no blocking interaction, and the oldest held message blocks newer ones. [Director requirements](concepts/coding-agents.md#director-requirements) explains how each backend takes a preview during a running turn.
 
 Previews need at least one live member runner; messages sent while none is live stay pending until a runner starts. The Director therefore polls by hand at these points:
 
