@@ -9341,6 +9341,7 @@ mod tests {
                 ModelSelector,
                 CompetingClaudeFrame,
                 CollapsedPaste(i64),
+                ClippedPaste,
                 ForeignPaste,
                 QueueAbove,
                 QueueInStatus,
@@ -9467,6 +9468,9 @@ mod tests {
                                 i64::try_from(typed.chars().count()).unwrap() + adjustment;
                             format!("[Pasted Content {scalars} chars]")
                         }
+                        Paint::ClippedPaste => {
+                            format!("[Pasted Content {} chars]", typed.chars().count())
+                        }
                         Paint::ForeignPaste => {
                             format!("[Other Paste {} chars]", typed.chars().count())
                         }
@@ -9485,6 +9489,10 @@ mod tests {
                     let editor_end = height - 2;
                     let first = editor_end - content.len();
                     paint_editor(rows, first, "\x1b[1m›\x1b[0m ", "  ", &content);
+                    if self.paint == Paint::ClippedPaste {
+                        let padding = cols - placeholder.chars().count() - 3;
+                        rows[first].push_str(&format!("{:padding$}\x1b[2m↑\x1b[0m", ""));
+                    }
                     if self.paint != Paint::MissingAnchor {
                         rows[height - 1] =
                             "  \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts".into();
@@ -9514,11 +9522,14 @@ mod tests {
                     } else {
                         "ctrl+x ctrl+s"
                     };
-                    let after_submit = self.submitted_literal.is_some();
-                    let content = match (typed.is_empty(), after_submit) {
-                        (true, false) => vec!["\x1b[2mTry \"fix a test\"\x1b[0m"],
-                        (true, true) => vec![""],
-                        (false, _) => wrapped(typed, cols - 3),
+                    let content = if !typed.is_empty() {
+                        wrapped(typed, cols - 3)
+                    } else if self.submitted_literal.is_some()
+                        && self.paint != Paint::CompetingClaudeFrame
+                    {
+                        vec![""]
+                    } else {
+                        vec!["\x1b[2mTry \"fix a test\"\x1b[0m"]
                     };
                     let editor_end = rows.len() - 16;
                     let first = editor_end - content.len();
@@ -9730,6 +9741,9 @@ mod tests {
                         Paint::CollapsedPaste(0),
                         1,
                     ),
+                    ("clipped native paste", Paint::ClippedPaste, 0),
+                    ("wrong-count native paste", Paint::CollapsedPaste(-1), 0),
+                    ("foreign paste marker", Paint::ForeignPaste, 0),
                 ] {
                     let mut run = native_run(CodingAgent::Codex);
                     run.on_herdr(60, 120, 122);
@@ -9810,6 +9824,36 @@ mod tests {
                     assert_eq!(run.typings(message.message_id), 0, "{name}");
                     assert!(!run.notified(message.message_id), "{name}");
                 }
+            }
+
+            #[test]
+            fn an_ambiguous_post_submit_frame_leaves_the_preview_unconfirmed() {
+                let mut run = native_run(CodingAgent::Claude);
+                run.on_herdr(60, 120, 122);
+                with_native(&run, |pane| {
+                    pane.on_submit = Some(Paint::CompetingClaudeFrame)
+                });
+                let message = run.report("waits for verified confirmation");
+                let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
+                run.tick(&mut sweep);
+
+                assert_eq!(run.pane.typed_literals(), line(&message));
+                assert_eq!(run.typings(message.message_id), 1);
+                assert_eq!(run.pane.submits(), 1);
+                assert!(!run.notified(message.message_id));
+                assert_eq!(
+                    crate::broker::get_message(&run.fixture.conn, message.message_id)
+                        .unwrap()
+                        .status,
+                    crate::broker::MessageStatus::InputRequired
+                );
+                assert!(run.director_diagnostics().contains(&(
+                    format!(
+                        "director delivery: message {} uncertain: submit_unconfirmed",
+                        message.message_id
+                    ),
+                    1
+                )));
             }
 
             #[test]
