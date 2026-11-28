@@ -2279,6 +2279,13 @@ mod tests {
             Some(ScreenRegion { top, bottom })
         }
 
+        fn paint_claude_status_slots(rows: &mut [String], editor: u16) {
+            let (_, status) = rows[usize::from(editor + 2)..].split_last_mut().unwrap();
+            for (index, row) in status.iter_mut().enumerate() {
+                *row = format!("  CFSTATUS {index:02} · ← for agents");
+            }
+        }
+
         #[test]
         fn claude_physical_blank_tail_reduces_the_fitting_rung() {
             let literal = ["preview"; 210].join(" ");
@@ -2315,8 +2322,10 @@ mod tests {
 
         #[test]
         fn claude_bare_editor_needs_a_native_empty_hint_even_at_the_editable_start() {
+            let editor = CLAUDE_EDIT - 1;
             for tmux in [true, false] {
                 let mut lines = vec![String::new(); usize::from(CLAUDE_ROWS)];
+                paint_claude_status_slots(&mut lines, editor);
                 for (name, content, hint, expected) in [
                     ("verified empty", "", " · ← for agents", true),
                     ("home on a whitespace draft", "    ", "", false),
@@ -2324,12 +2333,11 @@ mod tests {
                 ] {
                     let mode_style = if tmux { "38;5;220" } else { "38;2;255;193;7" };
                     let hint_style = if tmux { "38;5;246" } else { "38;2;153;153;153" };
-                    claude_frame(&mut lines, CLAUDE_EDIT, tmux, content);
-                    lines[45] = "  Custom status · ← for agents".into();
+                    claude_frame(&mut lines, editor, tmux, content);
                     lines[59] = format!(
                         "  \x1b[{mode_style}m⏵⏵ auto mode on\x1b[{hint_style}m (shift+tab to cycle){hint}\x1b[0m"
                     );
-                    let screen = claude_sample(&lines, CLAUDE_EDIT, tmux, 0);
+                    let screen = claude_sample(&lines, editor, tmux, 0);
                     let result = observe(CodingAgent::Claude, &screen, None);
                     assert_eq!(
                         result.kind == ObservationKind::ComposerEmpty,
@@ -2342,14 +2350,15 @@ mod tests {
 
         #[test]
         fn claude_working_editor_requires_the_styled_empty_hint_after_interrupt_controls() {
+            let editor_row = CLAUDE_EDIT - 1;
             let working_empty = [true, false].map(|tmux| {
                 let mode_style = if tmux { "38;5;220" } else { "38;2;255;193;7" };
                 let text_style = if tmux { "38;5;246" } else { "38;2;153;153;153" };
                 let mut rows = vec![String::new(); usize::from(CLAUDE_ROWS)];
-                claude_frame(&mut rows, CLAUDE_EDIT, tmux, "");
-                let editor = usize::from(CLAUDE_EDIT);
+                claude_frame(&mut rows, editor_row, tmux, "");
+                paint_claude_status_slots(&mut rows, editor_row);
+                let editor = usize::from(editor_row);
                 rows[editor - 2] = format!("\x1b[{text_style}m◐ medium · /effort\x1b[0m");
-                rows[editor + 2] = format!("  \x1b[{text_style}mCFSTATUS 00 α color\x1b[0m");
                 let footer = format!(
                     "  \x1b[{mode_style}m⏵⏵ auto mode on\x1b[{text_style}m (shift+tab to cycle)"
                 );
@@ -2358,7 +2367,7 @@ mod tests {
                         rows,
                         CLAUDE_ROWS,
                         0,
-                        tmux.then_some((CLAUDE_EDIT, 2)),
+                        tmux.then_some((editor_row, 2)),
                         tmux.then_some(true),
                     )
                 };
@@ -2391,19 +2400,22 @@ mod tests {
             });
             let empty = (
                 ObservationKind::ComposerEmpty,
-                editable(CLAUDE_EDIT, CLAUDE_EDIT + 1),
+                editable(editor_row, editor_row + 1),
             );
             assert_eq!(working_empty, [empty; 2], "tmux and herdr");
         }
 
         #[test]
-        fn claude_first_custom_status_row_cannot_certify_a_bare_editor() {
-            let mut rows = vec![String::new(); 11];
-            claude_frame(&mut rows, 8, false, "    ");
-            rows[10] = "  \x1b[38;2;255;193;7m⏵⏵ auto mode on\x1b[38;2;153;153;153m (shift+tab to cycle) · ← for agents\x1b[0m".into();
-            let screen = replay(&rows, 11, 0, None, None);
-            let result = observe(CodingAgent::Claude, &screen, None);
-            assert_ne!(result.kind, ObservationKind::ComposerEmpty);
+        fn claude_custom_status_slots_cannot_certify_a_bare_editor() {
+            let empty = [(11, 8), (CLAUDE_ROWS, CLAUDE_EDIT)].map(|(height, editor)| {
+                let mut rows = vec![String::new(); usize::from(height)];
+                claude_frame(&mut rows, editor, false, "    ");
+                paint_claude_status_slots(&mut rows, editor);
+                *rows.last_mut().unwrap() = "  \x1b[38;2;255;193;7m⏵⏵ auto mode on\x1b[38;2;153;153;153m (shift+tab to cycle) · ← for agents\x1b[0m".into();
+                let screen = replay(&rows, height, 0, None, None);
+                observe(CodingAgent::Claude, &screen, None).kind == ObservationKind::ComposerEmpty
+            });
+            assert_eq!(empty, [false; 2], "first and fifteenth status slots");
         }
 
         #[test]
