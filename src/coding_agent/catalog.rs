@@ -845,6 +845,12 @@ fn anchored_end(regex: &Regex, text: &str) -> Option<usize> {
         .map(|found| found.end())
 }
 
+#[derive(Clone, Copy)]
+enum ComposerRead {
+    Legacy { clipped: bool },
+    Director { clipped: bool },
+}
+
 impl ComposerTextSpec {
     /// The wrap mode of the regions `rule` bounds: its `text_wrap` over the profile's `wrap`.
     pub(super) fn wrap_of(&self, rule: &Rule) -> TextWrap {
@@ -861,6 +867,44 @@ impl ComposerTextSpec {
         region: crate::coding_agent::detector::ScreenRegion,
         rows: &[String],
         clipped: bool,
+        window: Option<usize>,
+        can_mark_scroll: impl Fn(usize) -> bool,
+    ) -> Option<ComposerText> {
+        self.read_rows(
+            rule,
+            region,
+            rows,
+            ComposerRead::Legacy { clipped },
+            window,
+            can_mark_scroll,
+        )
+    }
+
+    pub(super) fn read_director(
+        &self,
+        rule: &Rule,
+        region: crate::coding_agent::detector::ScreenRegion,
+        rows: &[String],
+        clipped: bool,
+        window: Option<usize>,
+        can_mark_scroll: impl Fn(usize) -> bool,
+    ) -> Option<ComposerText> {
+        self.read_rows(
+            rule,
+            region,
+            rows,
+            ComposerRead::Director { clipped },
+            window,
+            can_mark_scroll,
+        )
+    }
+
+    fn read_rows(
+        &self,
+        rule: &Rule,
+        region: crate::coding_agent::detector::ScreenRegion,
+        rows: &[String],
+        read: ComposerRead,
         window: Option<usize>,
         can_mark_scroll: impl Fn(usize) -> bool,
     ) -> Option<ComposerText> {
@@ -895,15 +939,26 @@ impl ComposerTextSpec {
                 .then(|| anchored_end(&prefixes.continuation_prefix, first))
                 .flatten()
         })?;
-        let mut joined = first[opening..].to_owned();
+        let director = matches!(read, ComposerRead::Director { .. });
+        let mut previous = &first[opening..];
+        let mut joined = previous.to_owned();
         let mut breaks = BTreeSet::new();
         let mut count = 1;
         for row in rest {
             let Some(end) = anchored_end(&prefixes.continuation_prefix, row) else {
+                if director {
+                    return None;
+                }
                 break;
             };
-            breaks.insert(joined.len());
-            joined.push_str(&row[end..]);
+            let content = &row[end..];
+            if director && (previous.is_empty() || content.is_empty()) {
+                joined.push('\n');
+            } else {
+                breaks.insert(joined.len());
+            }
+            joined.push_str(content);
+            previous = content;
             count += 1;
         }
         #[cfg(not(test))]
@@ -921,7 +976,9 @@ impl ComposerTextSpec {
             rule_id: rule.id.clone(),
             segments: self.segments(&joined, &breaks, wrap)?,
             mode_prefix: self.mode_prefix.clone(),
-            clipped,
+            clipped: match read {
+                ComposerRead::Legacy { clipped } | ComposerRead::Director { clipped } => clipped,
+            },
             scrolled,
             explicit_scroll: marked,
         })
