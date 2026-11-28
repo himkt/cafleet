@@ -2558,6 +2558,69 @@ mod tests {
         }
 
         #[test]
+        fn codex_status_item_order_and_absence_preserve_the_staged_draft() {
+            let literal = "review the changes";
+            for (name, status) in [
+                (
+                    "default item order",
+                    "  GPT-6.2-Sol medium · /tmp/work · Context 10% used",
+                ),
+                (
+                    "reordered items",
+                    "  Context 10% used · /tmp/work · GPT-6.2-Sol medium",
+                ),
+                ("status items absent", ""),
+            ] {
+                let mut rows = vec![String::new(); 60];
+                let editor = if status.is_empty() { 57 } else { 56 };
+                rows[usize::from(editor)] = format!("\x1b[1m›\x1b[0m {literal}");
+                rows[58] = status.into();
+                rows[59] = codex_footer();
+                for start in [0, 15] {
+                    let screen = replay(&rows, 60, start, Some((editor, 20)), Some(true));
+                    let result = observe(CodingAgent::Codex, &screen, Some(literal));
+                    assert_eq!(
+                        result.region,
+                        editable(editor, editor + 1),
+                        "{name}, start={start}"
+                    );
+                    assert_eq!(
+                        result.kind,
+                        ObservationKind::ComposerText,
+                        "{name}, start={start}"
+                    );
+                    assert_eq!(
+                        result.comparison,
+                        Some(CompareOutcome::Complete),
+                        "{name}, start={start}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn codex_prompt_lookalike_outside_the_editor_cannot_supply_the_literal() {
+            let literal = "review the changes";
+            let mut rows = vec![String::new(); 44];
+            rows[34] = format!("\x1b[1m›\x1b[0m {literal}");
+            rows[36] = "• Earlier reply".into();
+            rows[41] = "\x1b[1m›\x1b[0m operator draft".into();
+            rows[43] = codex_footer();
+            for (mux, cursor, alternate) in
+                [("tmux", Some((41, 16)), Some(true)), ("herdr", None, None)]
+            {
+                let screen = replay(&rows, 44, 0, cursor, alternate);
+                let result = observe(CodingAgent::Codex, &screen, Some(literal));
+                assert_eq!(result.region, editable(41, 42), "{mux}");
+                assert_eq!(
+                    result.comparison,
+                    Some(CompareOutcome::Contradicts),
+                    "{mux}"
+                );
+            }
+        }
+
+        #[test]
         fn codex_continuation_cursor_keeps_blank_interior_rows_in_full_and_suffix_reads() {
             let mut rows = vec![String::new(); 60];
             rows[2] = "Earlier transcript".into();
@@ -2639,6 +2702,30 @@ mod tests {
                 assert_eq!(result.kind, ObservationKind::ComposerEmpty, "{fixture}");
                 assert_eq!(result.region, editable(top, top + 1), "{fixture}");
                 assert!(result.live.is_some(), "{fixture}");
+            }
+        }
+
+        #[test]
+        fn opencode_status_text_and_a_prompt_lookalike_do_not_supplant_the_chat_editor() {
+            let mut rows = vec![String::new(); 44];
+            rows[4] = "\x1b[38;2;92;156;245m┃\x1b[0m \x1b[38;2;128;128;128mAsk anything, / for commands, @ for context…\x1b[0m".into();
+            rows[6] = "Build · GPT-6 Luna · OpenCode Go · \x1b[38;2;238;238;238mctrl+p\x1b[0m menu"
+                .into();
+            rows[39] = rows[4].clone();
+            rows[41] = "Build · GPT-6 Luna · OpenCode Go · ctrl+p menu".into();
+            for (name, expected) in [
+                ("native editor and a status lookalike", editable(4, 5)),
+                ("status rows and lookalike only", None),
+            ] {
+                let screen = replay(&rows, 44, 0, None, None);
+                let result = observe(CodingAgent::Opencode, &screen, None);
+                assert_eq!(result.region, expected, "{name}");
+                assert_eq!(
+                    result.kind == ObservationKind::ComposerEmpty,
+                    expected.is_some(),
+                    "{name}"
+                );
+                rows[4].clear();
             }
         }
 
