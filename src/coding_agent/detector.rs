@@ -22,6 +22,7 @@ use crate::coding_agent::geometry::Headroom;
 use crate::coding_agent::geometry::LiveComposer;
 use crate::error::CafleetError;
 use crate::error::Result;
+use crate::multiplexer::DirectorCaptureWindow;
 use crate::runtime::ScreenSnapshot;
 use serde_json::Value;
 use serde_json::json;
@@ -392,6 +393,8 @@ fn codex_visible_rows_cap(rows: u16) -> u16 {
     composer_rows.saturating_sub(2)
 }
 
+const CODEX_MODAL_TAIL_ROWS: u16 = 24;
+
 struct DirectorRows<'a> {
     screen: &'a ScreenSnapshot,
     text: Vec<String>,
@@ -572,6 +575,13 @@ impl<'a> DirectorRows<'a> {
             && self.cell_at_text(row, "f2").is_some_and(vt100::Cell::bold)
     }
 
+    fn codex_queue_hint(&self, row: u16) -> bool {
+        self.at(row)
+            .strip_prefix("  tab to queue message")
+            .is_some_and(|tail| tail.is_empty() || self.codex_warning_footer(row))
+            && self.cell(row, 2).bold()
+    }
+
     fn codex_status_items(&self, row: u16) -> bool {
         self.at(row).strip_prefix("  ").is_some_and(|text| {
             text.split(" · ").any(|item| {
@@ -602,7 +612,10 @@ impl<'a> DirectorRows<'a> {
         let mut items = false;
         let mut anchor = false;
         for row in first..self.range().end {
-            if self.codex_shortcuts(row) || self.codex_warning_footer(row) {
+            if self.codex_shortcuts(row)
+                || self.codex_warning_footer(row)
+                || self.codex_queue_hint(row)
+            {
                 anchor = true;
             } else if !anchor && self.codex_status_items(row) {
                 items = true;
@@ -698,22 +711,29 @@ impl<'a> DirectorRows<'a> {
                 self.at(row).starts_with("  ←/→ to adjust · ")
                     && self.at(row).ends_with("Enter to save · Esc to cancel")
             }),
-            DirectorComposerLocator::CodexEditor => rows.any(|row| {
-                let text = self.at(row).trim_start();
-                ((text == "Select Model and Effort" || text.starts_with("Select Reasoning Effort"))
-                    && self
-                        .cell_at_text(row, "Select")
-                        .is_some_and(vt100::Cell::bold))
-                    || (text.starts_with("enter select · esc back")
+            DirectorComposerLocator::CodexEditor => {
+                let bottom_controls = rows.end.saturating_sub(CODEX_MODAL_TAIL_ROWS);
+                let first = self.screen.cursor.map_or(rows.start, |(cursor, _)| {
+                    bottom_controls.min(cursor.saturating_sub(CODEX_MODAL_TAIL_ROWS - 1))
+                });
+                (rows.start.max(first)..rows.end).any(|row| {
+                    let text = self.at(row).trim_start();
+                    ((text == "Select Model and Effort"
+                        || text.starts_with("Select Reasoning Effort"))
                         && self
-                            .cell_at_text(row, "enter")
+                            .cell_at_text(row, "Select")
                             .is_some_and(vt100::Cell::bold))
-                    || (text == "Would you like to run the following command?"
-                        && self.screen.cursor.is_none_or(|(cursor, _)| {
-                            (row..row.saturating_add(24)).contains(&cursor)
-                        }))
-                    || text == "Press enter to confirm or esc to cancel"
-            }),
+                        || (text.starts_with("enter select · esc back")
+                            && self
+                                .cell_at_text(row, "enter")
+                                .is_some_and(vt100::Cell::bold))
+                        || (text == "Would you like to run the following command?"
+                            && self.screen.cursor.is_none_or(|(cursor, _)| {
+                                (row..row.saturating_add(CODEX_MODAL_TAIL_ROWS)).contains(&cursor)
+                            }))
+                        || text == "Press enter to confirm or esc to cancel"
+                })
+            }
             DirectorComposerLocator::OpencodeMini => rows.any(|row| {
                 matches!(self.at(row).trim(), "Commands" | "Select model")
                     && self
@@ -730,6 +750,16 @@ impl<'a> DirectorRows<'a> {
             && styles
                 .iter()
                 .any(|&style| suggestion_only(self.screen, row, 2, style))
+    }
+
+    fn opencode_empty_padding(&self, row: u16) -> bool {
+        let mut padding = 2..self.screen.painted_cols;
+        !padding.is_empty()
+            && padding.all(|column| {
+                let cell = self.cell(row, column);
+                cell.contents().trim().is_empty()
+                    && cell.fgcolor() == vt100::Color::Rgb(255, 255, 255)
+            })
     }
 
     fn edit_rows(&self, editor: DirectorEditor, locator: DirectorComposerLocator) -> Vec<String> {
@@ -1319,6 +1349,44 @@ fn evidence(base: &Value, rule: &Rule, operation: Option<&str>, excerpt: &str) -
     evidence
 }
 impl Detector {
+    pub(crate) fn director_capture_window(
+        &self,
+        delivery: &DirectorDelivery,
+    ) -> Option<DirectorCaptureWindow> {
+        if delivery.composer_locator() != Some(DirectorComposerLocator::CodexEditor) {
+            return None;
+        }
+        let profile = self
+            .profile
+            .as_ref()
+            .expect("Director delivery has a compiled profile");
+        let mut editor_rows = 0;
+        let mut guard_lookbehind = CODEX_MODAL_TAIL_ROWS - 1;
+        for rule in &profile.rules {
+            if matches!(rule.kind, ObservationKind::Interaction(_)) || rule.continuation.is_some() {
+                if rule.id != "codex-exec-approval"
+                    || rule.frame.is_some()
+                    || rule.region.panel_separator.is_some()
+                    || rule.region.cursor != CursorRule::Inside
+                {
+                    return None;
+                }
+                guard_lookbehind = guard_lookbehind.max(rule.region.max_rows - 1);
+            } else if rule.kind == ObservationKind::ComposerText
+                && delivery.rule_ids().contains(&rule.id)
+            {
+                editor_rows = editor_rows.max(rule.region.max_rows);
+            }
+        }
+        let status_rows = 15;
+        let insets = 2;
+        Some(DirectorCaptureWindow {
+            min_rows: CODEX_MODAL_TAIL_ROWS.max(status_rows + insets + 1),
+            // The earliest editor start is cursor minus its span plus one. Read its upper inset too.
+            rows_above_cursor: editor_rows.max(guard_lookbehind),
+        })
+    }
+
     pub(crate) fn director_composer(
         &self,
         screen: &ScreenSnapshot,
@@ -1383,6 +1451,9 @@ impl Detector {
                 rows.opencode_editors(rule.region.max_rows, &mode.region.end)
             }
         };
+        if locator == DirectorComposerLocator::CodexEditor {
+            candidates.retain(|editor| rows.cursor_inside(editor.editable));
+        }
         candidates.dedup();
         let [editor] = candidates.as_slice() else {
             return Ok(DirectorComposerObservation::without_editor(
@@ -1419,8 +1490,23 @@ impl Detector {
             && screen.cursor.is_none_or(|(_, col)| col == 2)
             && (rows.empty_placeholder(editable.top, &styles)
                 || (bare
-                    && locator == DirectorComposerLocator::ClaudeFrame
-                    && rows.claude_empty_hint(editable.top, editable.bottom)));
+                    && match locator {
+                        DirectorComposerLocator::ClaudeFrame => {
+                            rows.claude_empty_hint(editable.top, editable.bottom)
+                        }
+                        DirectorComposerLocator::OpencodeMini => {
+                            rows.opencode_empty_padding(editable.top)
+                        }
+                        DirectorComposerLocator::CodexEditor => false,
+                    }));
+        if empty
+            && locator == DirectorComposerLocator::CodexEditor
+            && (editable.bottom + 1..screen.covered_rows.end).any(|row| rows.codex_queue_hint(row))
+        {
+            return Ok(DirectorComposerObservation::without_editor(
+                ObservationKind::Unknown,
+            ));
+        }
         let geometry = profile
             .composer_geometry(&rule.id)
             .expect("Director locator has composer geometry");

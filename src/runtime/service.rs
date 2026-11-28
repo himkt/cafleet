@@ -1,8 +1,15 @@
 use crate::broker;
 use crate::broker::runtime as storage;
 use crate::broker::runtime::*;
+use crate::coding_agent::Detector;
+use crate::coding_agent::MatchEvidence;
+use crate::coding_agent::ObservationKind;
 use crate::coding_agent::catalog::CompareOutcome;
+use crate::coding_agent::catalog::DirectorDelivery;
+use crate::coding_agent::detector::DirectorComposerObservation;
+use crate::coding_agent::detector::DirectorQueueEvidence;
 use crate::config::Settings;
+use crate::multiplexer::{DirectorCaptureWindow, Multiplexer, MuxBackend};
 use crate::runtime::control::AdmittedControlFrame;
 use crate::runtime::control::ServiceControlRequest;
 use crate::runtime::control::decode_service_request;
@@ -1521,6 +1528,200 @@ const DIRECTOR_VERIFICATION_POLL: Duration = Duration::from_millis(100);
 const DIRECTOR_WRITE_MARGIN: Duration = Duration::from_millis(250);
 const DIRECTOR_HELD_REPORT: Duration = Duration::from_secs(180);
 
+#[derive(Clone, Copy)]
+enum DirectorPhase<'a> {
+    Initial,
+    PreSubmit(&'a str),
+    Parked(&'a str),
+    PostSubmit(Option<&'a str>),
+}
+
+impl<'a> DirectorPhase<'a> {
+    fn literal(self) -> Option<&'a str> {
+        match self {
+            Self::Initial => None,
+            Self::PreSubmit(literal) | Self::Parked(literal) => Some(literal),
+            Self::PostSubmit(literal) => literal,
+        }
+    }
+
+    fn conclusive(self, observation: &DirectorComposerObservation) -> bool {
+        match observation.kind {
+            ObservationKind::Interaction(_) | ObservationKind::PermissionContinuation => true,
+            ObservationKind::ComposerEmpty => {
+                observation.region.is_some()
+                    && (!matches!(self, Self::Initial) || observation.live.is_some())
+            }
+            ObservationKind::ComposerText => {
+                observation.region.is_some()
+                    && match self {
+                        Self::PreSubmit(_) | Self::Parked(_) => matches!(
+                            observation.comparison,
+                            Some(CompareOutcome::Complete | CompareOutcome::Contradicts)
+                        ),
+                        Self::Initial | Self::PostSubmit(_) => true,
+                    }
+            }
+            ObservationKind::Unknown => false,
+        }
+    }
+}
+
+struct DirectorSample {
+    rows: u16,
+    cols: u16,
+    observation: DirectorComposerObservation,
+}
+
+struct DirectorPane<'a> {
+    mux: Box<dyn Multiplexer>,
+    pane: &'a str,
+    backend: MuxBackend,
+    detector: Detector,
+    delivery: DirectorDelivery,
+}
+
+impl DirectorPane<'_> {
+    fn sample(
+        &self,
+        phase: DirectorPhase<'_>,
+        stopped: &dyn Fn() -> bool,
+    ) -> std::result::Result<DirectorSample, String> {
+        if self.delivery.composer_locator().is_none() {
+            return self.legacy_sample(phase);
+        }
+        let window =
+            if self.backend == MuxBackend::Tmux && !matches!(phase, DirectorPhase::Parked(_)) {
+                self.detector.director_capture_window(&self.delivery)
+            } else {
+                None
+            };
+        let mut requested = window;
+        loop {
+            if stopped() {
+                return Err("Director capture stopped".into());
+            }
+            let frame = self
+                .mux
+                .capture_director_screen(self.pane, requested)
+                .map_err(|cause| cause.to_string())?;
+            if requested.is_none() && frame.first_row != 0 {
+                return Err("whole Director capture omitted viewport rows".into());
+            }
+            let cols = fit_columns(self.backend, &frame.screen);
+            let screen = TerminalState::replay_director(&frame)
+                .map_err(|cause| cause.message().into_owned())?;
+            let observation = self
+                .detector
+                .director_composer(&screen, &self.delivery, cols, phase.literal())
+                .map_err(|cause| cause.message().into_owned())?;
+            if frame.first_row == 0
+                || requested.is_some_and(|window| {
+                    Self::covers_window(&screen, window) && phase.conclusive(&observation)
+                })
+            {
+                return Ok(DirectorSample {
+                    rows: screen.rows,
+                    cols,
+                    observation,
+                });
+            }
+            requested = None;
+        }
+    }
+
+    fn covers_window(screen: &ScreenSnapshot, window: DirectorCaptureWindow) -> bool {
+        // The Codex rule spans count physical rows only when replay never joins them.
+        screen.alternate_screen == Some(true)
+            && screen.cursor.is_some_and(|(row, _)| {
+                screen.covered_rows.start <= row.saturating_sub(window.rows_above_cursor)
+            })
+            && screen.covered_rows.start <= screen.rows.saturating_sub(window.min_rows)
+            && screen.covered_rows.end == screen.rows
+            && !screen
+                .covered_rows
+                .clone()
+                .any(|row| screen.screen.row_wrapped(row))
+    }
+
+    fn legacy_sample(
+        &self,
+        phase: DirectorPhase<'_>,
+    ) -> std::result::Result<DirectorSample, String> {
+        let initial = matches!(phase, DirectorPhase::Initial);
+        let (screen, cols) = if initial {
+            fitted_capture(self.mux.as_ref(), self.pane, self.backend)?
+        } else {
+            let screen = capture(self.mux.as_ref(), self.pane)?;
+            let cols = screen.cols;
+            (screen, cols)
+        };
+        let comparison = match phase {
+            DirectorPhase::PreSubmit(literal) | DirectorPhase::Parked(literal) => self
+                .detector
+                .composer_text(&screen)
+                .ok()
+                .flatten()
+                .map(|text| text.compare(&[literal])),
+            _ => None,
+        };
+        let kind = if matches!(phase, DirectorPhase::PreSubmit(_))
+            && comparison == Some(CompareOutcome::Complete)
+        {
+            ObservationKind::ComposerText
+        } else {
+            match self
+                .detector
+                .observe_director(&screen, self.delivery.rule_ids())
+            {
+                Ok(observed)
+                    if observed.kind == ObservationKind::ComposerEmpty
+                        && observed.match_evidence != MatchEvidence::Complete =>
+                {
+                    ObservationKind::Unknown
+                }
+                Ok(observed) => observed.kind,
+                Err(cause) if initial => return Err(cause.message().into_owned()),
+                Err(_) => ObservationKind::Unknown,
+            }
+        };
+        let live = if initial && kind == ObservationKind::ComposerEmpty {
+            self.detector
+                .composer_geometry(&screen)
+                .map_err(|cause| cause.message().into_owned())?
+                .map(|live| crate::coding_agent::geometry::LiveComposer { cols, ..live })
+        } else {
+            None
+        };
+        let queue = if comparison == Some(CompareOutcome::Complete)
+            || (kind != ObservationKind::ComposerEmpty
+                && matches!(phase, DirectorPhase::PostSubmit(Some(_))))
+        {
+            let literal = phase
+                .literal()
+                .expect("queue evidence has a staged literal");
+            match self.detector.has_queued_preview(&screen, literal) {
+                Ok(true) => DirectorQueueEvidence::Present,
+                Ok(false) => DirectorQueueEvidence::Absent,
+                Err(_) => DirectorQueueEvidence::Unavailable,
+            }
+        } else {
+            DirectorQueueEvidence::Unavailable
+        };
+        Ok(DirectorSample {
+            rows: screen.rows,
+            cols,
+            observation: DirectorComposerObservation {
+                kind,
+                region: None,
+                live,
+                comparison,
+                queue,
+            },
+        })
+    }
+}
+
 /// Why a Director preview waits with zero bytes written.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DirectorHold {
@@ -1967,35 +2168,20 @@ impl DirectorSweep {
             return Ok(());
         }
         let stopped = || stop.load(Ordering::Acquire);
-        let Ok((mux, detector, delivery)) = self.director_tools(&park.placement, deadline) else {
+        let Ok(pane) = self.director_tools(&park.placement, deadline) else {
             return Ok(());
         };
-        let delivery = delivery.clone();
-        let pane = park
-            .placement
-            .mux_pane_id
-            .as_deref()
-            .expect("concrete pane");
-        let Ok(screen) = capture(mux.as_ref(), pane) else {
+        let phase = DirectorPhase::Parked(&park.literal);
+        let Ok(sample) = pane.sample(phase, &stopped) else {
             return Ok(());
         };
-        let empty = detector
-            .observe_director(&screen, delivery.rule_ids())
-            .is_ok_and(|observed| {
-                observed.kind == crate::coding_agent::ObservationKind::ComposerEmpty
-                    && observed.match_evidence == crate::coding_agent::MatchEvidence::Complete
-            });
-        let comparison = detector
-            .composer_text(&screen)
-            .ok()
-            .flatten()
-            .map(|text| text.compare(&[park.literal.as_str()]));
-        if empty {
+        if sample.observation.kind == ObservationKind::ComposerEmpty {
             if !park.awaiting_render {
                 self.end_park(conn, storage_until(deadline), park.cause);
             }
             return Ok(());
         }
+        let comparison = sample.observation.comparison;
         if comparison.is_some() {
             self.parked
                 .as_mut()
@@ -2016,30 +2202,31 @@ impl DirectorSweep {
         else {
             return Ok(());
         };
-        let Ok(screen) = capture(mux.as_ref(), pane) else {
+        let Ok(locked) = pane.sample(phase, &stopped) else {
             return Ok(());
         };
-        let still_whole = detector
-            .composer_text(&screen)
-            .ok()
-            .flatten()
-            .is_some_and(|text| text.compare(&[park.literal.as_str()]) == CompareOutcome::Complete);
-        if !still_whole || stopped() {
+        if locked.observation.comparison != Some(CompareOutcome::Complete) || stopped() {
             return Ok(());
         }
-        let outcome = self.submit_and_verify(
-            mux.as_ref(),
-            pane,
-            &detector,
-            &delivery,
-            &park.submit,
-            detector
-                .has_queued_preview(&screen, &park.literal)
-                .is_ok_and(|queued| !queued)
-                .then_some(park.literal.as_str()),
-            deadline,
-            &stopped,
-        );
+        if pane.delivery.composer_locator().is_some() {
+            let rechecked = with_database_deadline(conn, storage_until(deadline), |conn| {
+                director_target(conn, &self.run, &self.catalog)
+            });
+            match rechecked {
+                Ok(Some(head))
+                    if head.message.message_id == message_id
+                        && head.placement == park.placement => {}
+                Ok(_) => return Ok(()),
+                Err(_) => {
+                    self.storage_hold(message_id);
+                    return Ok(());
+                }
+            }
+        }
+        let queue_literal = (locked.observation.queue == DirectorQueueEvidence::Absent)
+            .then_some(park.literal.as_str());
+        let outcome =
+            self.submit_and_verify(&pane, &park.submit, queue_literal, deadline, &stopped);
         match outcome {
             DirectorOutcome::Delivered => {
                 self.parked = None;
@@ -2073,18 +2260,11 @@ impl DirectorSweep {
     }
 
     /// The bounded multiplexer, detector and Director delivery of a Director placement.
-    fn director_tools(
+    fn director_tools<'pane>(
         &self,
-        placement: &broker::Placement,
+        placement: &'pane broker::Placement,
         deadline: Instant,
-    ) -> std::result::Result<
-        (
-            Box<dyn crate::multiplexer::Multiplexer>,
-            crate::coding_agent::Detector,
-            &crate::coding_agent::catalog::DirectorDelivery,
-        ),
-        String,
-    > {
+    ) -> std::result::Result<DirectorPane<'pane>, String> {
         let backend = crate::coding_agent::coding_agent(&placement.coding_agent)
             .expect("the snapshot resolved the Director backend");
         let delivery = self
@@ -2102,7 +2282,13 @@ impl DirectorSweep {
         )
         .map_err(|cause| cause.to_string())?
         .bounded(real_deadline);
-        Ok((mux, detector, delivery))
+        Ok(DirectorPane {
+            mux,
+            pane: placement.mux_pane_id.as_deref().expect("concrete pane"),
+            backend: MuxBackend::parse(&placement.backend).map_err(|cause| cause.to_string())?,
+            detector,
+            delivery: delivery.clone(),
+        })
     }
 
     fn back_off(&mut self, now: Instant) {
@@ -2149,7 +2335,6 @@ impl DirectorSweep {
         count: &mut dyn FnMut() -> Result<bool>,
     ) -> DirectorOutcome {
         let placement = &target.placement;
-        let pane = placement.mux_pane_id.as_deref().expect("concrete pane");
         let backend = crate::coding_agent::coding_agent(&placement.coding_agent)
             .expect("the snapshot resolved the Director backend");
         let plan = self
@@ -2157,50 +2342,38 @@ impl DirectorSweep {
             .composer_plan(backend, crate::coding_agent::ComposerOperation::Prompt)
             .expect("Director delivery requires a prompt plan");
         let stopped = || stop.load(Ordering::Acquire);
-        let (mux, detector, delivery) = match self.director_tools(placement, deadline) {
+        let pane = match self.director_tools(placement, deadline) {
             Ok(tools) => tools,
             Err(cause) => return DirectorOutcome::Unavailable(cause),
         };
         if stopped() {
             return DirectorOutcome::NotStarted;
         }
-        let (screen, columns) = match fitted_capture(mux.as_ref(), pane, &placement.backend) {
-            Ok(fitted) => fitted,
+        let initial = match pane.sample(DirectorPhase::Initial, &stopped) {
+            Ok(sample) => sample,
+            Err(_) if stopped() => return DirectorOutcome::NotStarted,
             Err(cause) => return DirectorOutcome::Unavailable(cause),
         };
-        let observed = match detector.observe_director(&screen, delivery.rule_ids()) {
-            Ok(observed) => observed,
-            Err(cause) => return DirectorOutcome::Unavailable(cause.message().into_owned()),
-        };
-        match observed.kind {
-            crate::coding_agent::ObservationKind::ComposerEmpty
-                if observed.match_evidence == crate::coding_agent::MatchEvidence::Complete => {}
-            crate::coding_agent::ObservationKind::Interaction(_)
-            | crate::coding_agent::ObservationKind::PermissionContinuation => {
+        match initial.observation.kind {
+            ObservationKind::ComposerEmpty => {}
+            ObservationKind::Interaction(_) | ObservationKind::PermissionContinuation => {
                 return DirectorOutcome::Held(DirectorHold::InteractionOpen);
             }
-            crate::coding_agent::ObservationKind::Unknown
+            ObservationKind::Unknown
                 if self.catalog.composer_minimum(backend).is_some_and(
-                    |(min_rows, min_columns)| screen.rows < min_rows || columns < min_columns,
+                    |(min_rows, min_columns)| initial.rows < min_rows || initial.cols < min_columns,
                 ) =>
             {
                 return DirectorOutcome::Held(DirectorHold::ComposerTooSmall);
             }
             _ => return DirectorOutcome::Held(DirectorHold::ComposerBusy),
         }
-        let live = match detector.composer_geometry(&screen) {
-            Ok(live) => live.map(|live| crate::coding_agent::geometry::LiveComposer {
-                cols: columns,
-                ..live
-            }),
-            Err(cause) => return DirectorOutcome::Unavailable(cause.message().into_owned()),
-        };
         let line = match crate::runtime::preview::select_rung(
             &target.message,
             typings,
-            live.as_ref(),
+            initial.observation.live.as_ref(),
             crate::coding_agent::catalog::LiteralFraming::Plain,
-            &|literal| delivery.plain_literal_allowed(literal),
+            &|literal| pane.delivery.plain_literal_allowed(literal),
         ) {
             crate::runtime::preview::RungSelection::Selected { literal, .. } => literal,
             crate::runtime::preview::RungSelection::ComposerTooSmall => {
@@ -2226,7 +2399,7 @@ impl DirectorSweep {
         if stopped() {
             return DirectorOutcome::NotStarted;
         }
-        match mux.type_literal_until(pane, &literal, &stopped) {
+        match pane.mux.type_literal_until(pane.pane, &literal, &stopped) {
             Ok(true) => {}
             Ok(false) => return DirectorOutcome::Uncertain("runner_stopped"),
             Err(failure) if failure.submission_started() => {
@@ -2245,30 +2418,24 @@ impl DirectorSweep {
             .min(deadline - (DIRECTOR_VERIFICATION + DIRECTOR_WRITE_MARGIN));
         let mut saw_partial = false;
         let queue_literal = loop {
-            let screen = capture(mux.as_ref(), pane).ok();
-            let comparison = screen
+            let sample = pane
+                .sample(DirectorPhase::PreSubmit(&literal), &stopped)
+                .ok();
+            if stopped() {
+                return DirectorOutcome::Uncertain("runner_stopped");
+            }
+            let comparison = sample
                 .as_ref()
-                .and_then(|screen| detector.composer_text(screen).ok().flatten())
-                .map(|text| text.compare(&[literal.as_str()]));
+                .and_then(|sample| sample.observation.comparison);
             if comparison == Some(CompareOutcome::Complete) {
-                let screen = screen
-                    .as_ref()
-                    .expect("the complete literal came from a capture");
-                break detector
-                    .has_queued_preview(screen, &literal)
-                    .is_ok_and(|queued| !queued)
+                let sample = sample.expect("the complete literal came from a capture");
+                break (sample.observation.queue == DirectorQueueEvidence::Absent)
                     .then_some(literal.as_str());
             }
             saw_partial |= comparison == Some(CompareOutcome::Partial);
             if self.clock.now() + DIRECTOR_VERIFICATION_POLL > window_until {
-                let empty = screen.as_ref().is_some_and(|screen| {
-                    detector
-                        .observe_director(screen, delivery.rule_ids())
-                        .is_ok_and(|observed| {
-                            observed.kind == crate::coding_agent::ObservationKind::ComposerEmpty
-                                && observed.match_evidence
-                                    == crate::coding_agent::MatchEvidence::Complete
-                        })
+                let empty = sample.is_some_and(|sample| {
+                    sample.observation.kind == ObservationKind::ComposerEmpty
                 });
                 let cause = match comparison {
                     Some(CompareOutcome::Partial) => "composer_clipped",
@@ -2292,36 +2459,23 @@ impl DirectorSweep {
         if stopped() {
             return DirectorOutcome::Uncertain("runner_stopped");
         }
-        self.submit_and_verify(
-            mux.as_ref(),
-            pane,
-            &detector,
-            delivery,
-            &submit,
-            queue_literal,
-            deadline,
-            &stopped,
-        )
+        self.submit_and_verify(&pane, &submit, queue_literal, deadline, &stopped)
     }
 
     /// Writes the submit key and confirms it through a verified empty Director composer or a
     /// newly visible echo of the preview in Claude's native queue.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one locked Director attempt's state"
-    )]
     fn submit_and_verify(
         &self,
-        mux: &dyn crate::multiplexer::Multiplexer,
-        pane: &str,
-        detector: &crate::coding_agent::Detector,
-        delivery: &crate::coding_agent::catalog::DirectorDelivery,
+        pane: &DirectorPane<'_>,
         submit: &[u8],
         queue_literal: Option<&str>,
         deadline: Instant,
         stopped: &dyn Fn() -> bool,
     ) -> DirectorOutcome {
-        if mux.press_submit(pane, submit).is_err() {
+        if stopped() {
+            return DirectorOutcome::Uncertain("runner_stopped");
+        }
+        if pane.mux.press_submit(pane.pane, submit).is_err() {
             return DirectorOutcome::Uncertain("write_failed");
         }
         let verify_until = (self.clock.now() + DIRECTOR_VERIFICATION).min(deadline);
@@ -2329,20 +2483,15 @@ impl DirectorSweep {
             if stopped() {
                 return DirectorOutcome::Uncertain("runner_stopped");
             }
-            let confirmed = capture(mux, pane).is_ok_and(|screen| {
-                detector
-                    .observe_director(&screen, delivery.rule_ids())
-                    .is_ok_and(|observed| {
-                        observed.kind == crate::coding_agent::ObservationKind::ComposerEmpty
-                            && observed.match_evidence
-                                == crate::coding_agent::MatchEvidence::Complete
-                    })
-                    || queue_literal.is_some_and(|literal| {
-                        detector
-                            .has_queued_preview(&screen, literal)
-                            .is_ok_and(|queued| queued)
-                    })
-            });
+            let confirmed = pane
+                .sample(DirectorPhase::PostSubmit(queue_literal), stopped)
+                .is_ok_and(|sample| {
+                    sample.observation.kind == ObservationKind::ComposerEmpty
+                        || sample.observation.queue == DirectorQueueEvidence::Present
+                });
+            if stopped() {
+                return DirectorOutcome::Uncertain("runner_stopped");
+            }
             if confirmed {
                 return DirectorOutcome::Delivered;
             }
@@ -2388,10 +2537,8 @@ pub(crate) fn fit_columns(
 fn fitted_capture(
     mux: &dyn crate::multiplexer::Multiplexer,
     pane: &str,
-    backend: &str,
+    backend: MuxBackend,
 ) -> std::result::Result<(ScreenSnapshot, u16), String> {
-    let backend =
-        crate::multiplexer::MuxBackend::parse(backend).map_err(|cause| cause.to_string())?;
     let capture = mux
         .capture_screen(pane)
         .map_err(|cause| cause.to_string())?;
