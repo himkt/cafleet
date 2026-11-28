@@ -2367,6 +2367,48 @@ mod tests {
         }
 
         #[test]
+        fn codex_default_status_preserves_the_draft_above_the_native_queue_hint() {
+            let draft = [
+                "CFDRAFT7 probe00 probe01 probe02 probe03 probe04 probe05 probe06 probe07 probe08 probe09 probe10 probe11 probe12",
+                "probe13 probe14 probe15 probe16 probe17 probe18 probe19 probe20 probe21 probe22 probe23 probe24 probe25 probe26",
+                "probe27 probe28 probe29 probe30",
+            ];
+            let literal = draft.join(" ");
+            let mut rows = vec![String::new(); 44];
+            rows[36] = format!("{:85}\x1b[1m⚠ weekly limit: 10% left · /status\x1b[0m", "");
+            rows[38] = format!("\x1b[1m›\x1b[0m {}", draft[0]);
+            rows[39] = format!("  {}", draft[1]);
+            rows[40] = format!("  {}", draft[2]);
+            rows[42] = "  GPT-6.2-Sol medium · /tmp/work · Context 0% used".into();
+            for (name, footer, complete) in [
+                (
+                    "native queue hint",
+                    "  \x1b[1mtab\x1b[0m to queue message",
+                    true,
+                ),
+                ("unstyled queue hint", "  tab to queue message", false),
+                (
+                    "unrelated action",
+                    "  \x1b[1mtab\x1b[0m to open menu",
+                    false,
+                ),
+            ] {
+                rows[43] = footer.into();
+                let screen = replay(&rows, 44, 0, Some((40, 33)), Some(true));
+                let result = observe(CodingAgent::Codex, &screen, Some(&literal));
+                assert_eq!(
+                    result.comparison == Some(CompareOutcome::Complete),
+                    complete,
+                    "{name}"
+                );
+                if complete {
+                    assert_eq!(result.kind, ObservationKind::ComposerText, "{name}");
+                    assert_eq!(result.region, editable(38, 41), "{name}");
+                }
+            }
+        }
+
+        #[test]
         fn codex_continuation_cursor_keeps_blank_interior_rows_in_full_and_suffix_reads() {
             let mut rows = vec![String::new(); 60];
             rows[2] = "Earlier transcript".into();
@@ -2448,6 +2490,61 @@ mod tests {
                 assert_eq!(result.kind, ObservationKind::ComposerEmpty, "{fixture}");
                 assert_eq!(result.region, editable(top, top + 1), "{fixture}");
                 assert!(result.live.is_some(), "{fixture}");
+            }
+        }
+
+        #[test]
+        fn opencode_warmed_editor_distinguishes_native_blank_padding_from_typed_spaces() {
+            let padding_style = "\x1b[38;2;255;255;255m";
+            let input_style = "\x1b[38;2;238;238;238m";
+            for (mux, editor, painted_width, cursor, alternate) in [
+                ("tmux", 9, 120, Some((9, 2)), Some(false)),
+                ("herdr", 13, 117, None, None),
+            ] {
+                let mut rows = vec![String::new(); if cursor.is_some() { 44 } else { editor + 3 }];
+                rows[editor - 2] = "Build · GPT-6 Luna · 1.3s".into();
+                let inset = format!("{padding_style}{:painted_width$}\x1b[0m", "");
+                rows[editor - 1] = inset.clone();
+                rows[editor + 1] = inset;
+                let footer = "\x1b[38;2;92;156;245mBuild\x1b[38;2;128;128;128m · \
+                              \x1b[38;2;238;238;238mGPT-6 Luna\x1b[38;2;128;128;128m · \
+                              11.9K (1%) · OpenCode Go · \x1b[38;2;238;238;238mctrl+p\
+                              \x1b[38;2;128;128;128m menu";
+                let footer_width = "Build · GPT-6 Luna · 11.9K (1%) · OpenCode Go · ctrl+p menu"
+                    .chars()
+                    .count();
+                rows[editor + 2] = format!(
+                    "{footer}{padding_style}{:width$}\x1b[0m",
+                    "",
+                    width = painted_width - footer_width
+                );
+                for (name, paint, expected_empty) in [
+                    ("native empty padding", padding_style, true),
+                    ("four typed spaces", input_style, false),
+                    ("missing editable cells", "", false),
+                ] {
+                    let prefix = "\x1b[38;2;92;156;245m┃";
+                    rows[editor] = if paint.is_empty() {
+                        format!("{prefix}{padding_style} \x1b[0m")
+                    } else {
+                        format!(
+                            "{prefix}{padding_style} {paint}    {padding_style}{:width$}\x1b[0m",
+                            "",
+                            width = painted_width - 6
+                        )
+                    };
+                    let screen = replay(&rows, 44, 0, cursor, alternate);
+                    let result = observe(CodingAgent::Opencode, &screen, None);
+                    assert_eq!(
+                        result.kind == ObservationKind::ComposerEmpty,
+                        expected_empty,
+                        "{mux}: {name}"
+                    );
+                    if expected_empty {
+                        let top = u16::try_from(editor).unwrap();
+                        assert_eq!(result.region, editable(top, top + 1), "{mux}: {name}");
+                    }
+                }
             }
         }
 
