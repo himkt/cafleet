@@ -2362,13 +2362,19 @@ mod tests {
         }
 
         #[test]
-        fn claude_bare_editor_needs_a_native_empty_hint_even_at_the_editable_start() {
+        fn claude_idle_editor_requires_a_styled_placeholder_for_empty_evidence() {
             let editor = CLAUDE_EDIT - 1;
             for tmux in [true, false] {
                 let mut lines = vec![String::new(); usize::from(CLAUDE_ROWS)];
                 paint_claude_status_slots(&mut lines, editor);
                 for (name, content, hint, expected) in [
-                    ("verified empty", "", " · ← for agents", true),
+                    (
+                        "styled placeholder",
+                        "\x1b[2mTry \"fix a test\"\x1b[0m",
+                        "",
+                        true,
+                    ),
+                    ("bare prompt with agents hint", "", " · ← for agents", false),
                     ("home on a whitespace draft", "    ", "", false),
                     ("indistinguishable bare prompt", "", "", false),
                 ] {
@@ -2390,9 +2396,9 @@ mod tests {
         }
 
         #[test]
-        fn claude_working_editor_requires_the_styled_empty_hint_after_interrupt_controls() {
+        fn claude_working_editor_requires_a_styled_placeholder_for_empty_evidence() {
             let editor_row = CLAUDE_EDIT - 1;
-            let working_empty = [true, false].map(|tmux| {
+            let bare_empty = [true, false].map(|tmux| {
                 let mode_style = if tmux { "38;5;220" } else { "38;2;255;193;7" };
                 let text_style = if tmux { "38;5;246" } else { "38;2;153;153;153" };
                 let mut rows = vec![String::new(); usize::from(CLAUDE_ROWS)];
@@ -2434,16 +2440,43 @@ mod tests {
                     );
                 }
 
-                rows[editor] = format!("\x1b[{text_style}m❯\u{a0}\x1b[0m");
                 rows[59] = format!("{footer} · esc to interrupt · ← for agents\x1b[0m");
+                rows[editor] =
+                    format!("\x1b[{text_style}m❯\u{a0}\x1b[0m\x1b[2mTry \"fix a test\"\x1b[0m");
                 let result = observe(CodingAgent::Claude, &screen(&rows), None);
-                (result.kind, result.region)
+                assert_eq!(result.kind, ObservationKind::ComposerEmpty, "tmux={tmux}");
+
+                rows[editor] = format!("\x1b[{text_style}m❯\u{a0}\x1b[0m");
+                let result = observe(CodingAgent::Claude, &screen(&rows), None);
+                assert_eq!(
+                    result.region,
+                    editable(editor_row, editor_row + 1),
+                    "tmux={tmux}"
+                );
+                result.kind == ObservationKind::ComposerEmpty
             });
-            let empty = (
-                ObservationKind::ComposerEmpty,
-                editable(editor_row, editor_row + 1),
-            );
-            assert_eq!(working_empty, [empty; 2], "tmux and herdr");
+            assert_eq!(bare_empty, [false; 2], "tmux and herdr");
+        }
+
+        #[test]
+        fn claude_sixteenth_status_slot_cannot_certify_whitespace_draft() {
+            let empty = [true, false].map(|tmux| {
+                let mut rows = vec![String::new(); 40];
+                let width = if tmux { 120 } else { 118 };
+                rows[20] = format!("{:offset$}◐ medium · /effort", "", offset = width - 20);
+                rows[21] = "─".repeat(width);
+                rows[22] = "❯\u{a0}    ".into();
+                rows[23] = rows[21].clone();
+                for (index, row) in rows[24..39].iter_mut().enumerate() {
+                    *row = format!("  CFSTATUS {index:02} α color");
+                }
+                rows[39] = "  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents".into();
+                let screen = replay(&rows, 40, 0, tmux.then_some((22, 2)), tmux.then_some(true));
+                let result = observe(CodingAgent::Claude, &screen, None);
+                assert_eq!(result.region, editable(22, 23), "tmux={tmux}");
+                result.kind == ObservationKind::ComposerEmpty
+            });
+            assert_eq!(empty, [false; 2], "tmux and herdr");
         }
 
         #[test]
