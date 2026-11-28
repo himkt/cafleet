@@ -525,7 +525,14 @@ impl<'a> DirectorRows<'a> {
         let mut hints = (closure + 1..self.range().end).filter(|&row| {
             self.at(row)
                 .strip_prefix("  ⏵⏵ auto mode on (shift+tab to cycle)")
-                .is_some_and(|tail| matches!(tail, "" | " · ← for agents" | " · esc to interrupt"))
+                .is_some_and(|tail| {
+                    matches!(
+                        tail,
+                        "" | " · ← for agents"
+                            | " · esc to interrupt"
+                            | " · esc to interrupt · ← for agents"
+                    )
+                })
                 && match self.cell(row, 2).fgcolor() {
                     vt100::Color::Default => border == vt100::Color::Default,
                     vt100::Color::Idx(220) | vt100::Color::Rgb(255, 193, 7) => true,
