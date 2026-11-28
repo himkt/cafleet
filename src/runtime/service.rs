@@ -9340,9 +9340,12 @@ mod tests {
                 MissingAnchor,
                 ModelSelector,
                 CompetingClaudeFrame,
+                ForgedClaudeModeFooter,
+                ShellInput,
                 CollapsedPaste(i64),
                 ClippedPaste,
                 ForeignPaste,
+                ClippedQueueBaseline,
                 QueueAbove,
                 QueueInStatus,
             }
@@ -9488,7 +9491,12 @@ mod tests {
                     };
                     let editor_end = height - 2;
                     let first = editor_end - content.len();
-                    paint_editor(rows, first, "\x1b[1m›\x1b[0m ", "  ", &content);
+                    let prompt = if self.paint == Paint::ShellInput {
+                        "\x1b[1m!\x1b[0m "
+                    } else {
+                        "\x1b[1m›\x1b[0m "
+                    };
+                    paint_editor(rows, first, prompt, "  ", &content);
                     if self.paint == Paint::ClippedPaste {
                         let padding = cols - placeholder.chars().count() - 3;
                         rows[first].push_str(&format!("{:padding$}\x1b[2m↑\x1b[0m", ""));
@@ -9522,7 +9530,9 @@ mod tests {
                     } else {
                         "ctrl+x ctrl+s"
                     };
-                    let content = if !typed.is_empty() {
+                    let content = if self.paint == Paint::ForgedClaudeModeFooter {
+                        vec!["    "]
+                    } else if !typed.is_empty() {
                         wrapped(typed, cols - 3)
                     } else if self.submitted_literal.is_some()
                         && self.paint != Paint::CompetingClaudeFrame
@@ -9531,17 +9541,33 @@ mod tests {
                     } else {
                         vec!["\x1b[2mTry \"fix a test\"\x1b[0m"]
                     };
-                    let editor_end = rows.len() - 16;
-                    let first = editor_end - content.len();
+                    let first = match self.paint {
+                        Paint::ClippedQueueBaseline => 1,
+                        Paint::ForgedClaudeModeFooter => rows.len() - 3,
+                        _ => rows.len() - 16 - content.len(),
+                    };
+                    let editor_end = first + content.len();
                     rows[first - 1] = border.clone();
                     rows[editor_end] = border.clone();
-                    paint_editor(rows, first, "❯\u{a0}", "  ", &content);
-                    rows[first - 2] = format!(
-                        "{:76}\x1b[{mode_style}mUpdate available · run mise upgrade claude\x1b[0m",
-                        ""
-                    );
-                    rows[editor_end + 15] = format!(
-                        "  \x1b[{mode_style}m⏵⏵ auto mode on\x1b[{transcript_style}m (shift+tab to cycle) · esc to interrupt\x1b[0m"
+                    let prompt = if self.paint == Paint::ShellInput {
+                        "!\u{a0}"
+                    } else {
+                        "❯\u{a0}"
+                    };
+                    paint_editor(rows, first, prompt, "  ", &content);
+                    if first > 1 {
+                        rows[first - 2] = format!(
+                            "{:76}\x1b[{mode_style}mUpdate available · run mise upgrade claude\x1b[0m",
+                            ""
+                        );
+                    }
+                    let mode_hint = if self.paint == Paint::ForgedClaudeModeFooter {
+                        " · ← for agents"
+                    } else {
+                        " · esc to interrupt"
+                    };
+                    *rows.last_mut().unwrap() = format!(
+                        "  \x1b[{mode_style}m⏵⏵ auto mode on\x1b[{transcript_style}m (shift+tab to cycle){mode_hint}\x1b[0m"
                     );
                     if self.paint == Paint::CompetingClaudeFrame {
                         rows[46] = border.clone();
@@ -9744,6 +9770,11 @@ mod tests {
                     ("clipped native paste", Paint::ClippedPaste, 0),
                     ("wrong-count native paste", Paint::CollapsedPaste(-1), 0),
                     ("foreign paste marker", Paint::ForeignPaste, 0),
+                    (
+                        "shell mode after the unlocked observation",
+                        Paint::ShellInput,
+                        0,
+                    ),
                 ] {
                     let mut run = native_run(CodingAgent::Codex);
                     run.on_herdr(60, 120, 122);
@@ -9775,6 +9806,59 @@ mod tests {
                     assert_eq!(run.pane.submits(), submits, "{name}");
                     assert_eq!(run.notified(message.message_id), submits == 1, "{name}");
                 }
+            }
+
+            #[test]
+            fn shell_mode_after_typing_prevents_the_director_submit() {
+                let writes = [CodingAgent::Claude, CodingAgent::Codex].map(|backend| {
+                    let mut run = native_run(backend);
+                    with_native(&run, |pane| pane.on_type = Some(Paint::ShellInput));
+                    let message = run.report("a staged chat preview");
+                    let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
+                    run.tick(&mut sweep);
+                    assert_eq!(run.pane.typed_literals(), line(&message), "{backend:?}");
+                    assert_eq!(run.typings(message.message_id), 1, "{backend:?}");
+                    (run.pane.submits(), run.notified(message.message_id))
+                });
+                assert_eq!(writes, [(0, false); 2], "Claude and Codex");
+            }
+
+            #[test]
+            fn a_clipped_custom_status_hint_causes_zero_preview_writes() {
+                let mut run = native_run(CodingAgent::Claude);
+                run.on_herdr(11, 120, 122);
+                with_native(&run, |pane| pane.paint = Paint::ForgedClaudeModeFooter);
+                let message = run.report("keep this message pending");
+                let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
+                run.tick(&mut sweep);
+                assert!(run.pane.typed_literals().is_empty());
+                assert_eq!(run.typings(message.message_id), 0);
+                assert_eq!(run.pane.submits(), 0);
+                assert!(!run.notified(message.message_id));
+            }
+
+            #[test]
+            fn a_queue_echo_reappearing_after_a_clipped_baseline_does_not_confirm_submit() {
+                let mut run = native_run(CodingAgent::Claude);
+                run.on_herdr(60, 120, 122);
+                with_native(&run, |pane| {
+                    pane.on_type = Some(Paint::ClippedQueueBaseline);
+                    pane.on_submit = Some(Paint::QueueAbove);
+                });
+                let message = run.report("an echo hidden above the editor");
+                let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
+                run.tick(&mut sweep);
+                assert_eq!(run.pane.typed_literals(), line(&message));
+                assert_eq!(run.typings(message.message_id), 1);
+                assert_eq!(run.pane.submits(), 1);
+                assert!(!run.notified(message.message_id));
+                assert!(run.director_diagnostics().contains(&(
+                    format!(
+                        "director delivery: message {} uncertain: submit_unconfirmed",
+                        message.message_id
+                    ),
+                    1
+                )));
             }
 
             #[test]

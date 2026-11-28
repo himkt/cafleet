@@ -2397,6 +2397,27 @@ mod tests {
         }
 
         #[test]
+        fn claude_first_custom_status_row_cannot_certify_a_bare_editor() {
+            let mut rows = vec![String::new(); 11];
+            claude_frame(&mut rows, 8, false, "    ");
+            rows[10] = "  \x1b[38;2;255;193;7m⏵⏵ auto mode on\x1b[38;2;153;153;153m (shift+tab to cycle) · ← for agents\x1b[0m".into();
+            let screen = replay(&rows, 11, 0, None, None);
+            let result = observe(CodingAgent::Claude, &screen, None);
+            assert_ne!(result.kind, ObservationKind::ComposerEmpty);
+        }
+
+        #[test]
+        fn claude_queue_baseline_is_unavailable_when_the_editor_opens_at_the_viewport_top() {
+            let mut rows = vec![String::new(); usize::from(CLAUDE_ROWS)];
+            let literal = "staged chat preview";
+            claude_frame(&mut rows, 1, true, literal);
+            let screen = claude_sample(&rows, 1, true, 0);
+            let result = observe(CodingAgent::Claude, &screen, Some(literal));
+            assert_eq!(result.comparison, Some(CompareOutcome::Complete));
+            assert_eq!(result.queue, DirectorQueueEvidence::Unavailable);
+        }
+
+        #[test]
         fn claude_status_cannot_supply_a_replacement_editor() {
             let mut lines = vec![String::new(); usize::from(CLAUDE_ROWS)];
             claude_frame(&mut lines, CLAUDE_EDIT, false, "operator draft");
@@ -2500,7 +2521,7 @@ mod tests {
                         rows[43] = codex_footer();
                     }
                     let screen =
-                        replay(&rows, 44, 0, tmux.then_some((41, 2)), tmux.then_some(false));
+                        replay(&rows, 44, 0, tmux.then_some((41, 2)), tmux.then_some(true));
                     let result = observe(CodingAgent::Codex, &screen, None);
                     assert_eq!(
                         result.kind == ObservationKind::ComposerEmpty,
@@ -2513,6 +2534,70 @@ mod tests {
                     }
                 }
             }
+        }
+
+        #[test]
+        fn codex_empty_editor_requires_compatible_known_screen_mode() {
+            let mut rows = vec![String::new(); 44];
+            rows[41] = "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m".into();
+            rows[43] = codex_footer();
+            for (name, cursor, alternate, empty) in [
+                ("tmux alternate", Some((41, 2)), Some(true), true),
+                ("herdr has no screen mode", None, None, true),
+                ("tmux primary", Some((41, 2)), Some(false), false),
+            ] {
+                let screen = replay(&rows, 44, 0, cursor, alternate);
+                let result = observe(CodingAgent::Codex, &screen, None);
+                assert_eq!(
+                    result.kind == ObservationKind::ComposerEmpty,
+                    empty,
+                    "{name}"
+                );
+            }
+        }
+
+        #[test]
+        fn codex_quoted_approval_controls_leave_the_active_editor_eligible() {
+            let mut rows = vec![String::new(); 44];
+            rows[41] = "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m".into();
+            rows[43] = codex_footer();
+            let results = [
+                "Would you like to run the following command?",
+                "Press enter to confirm or esc to cancel",
+            ]
+            .map(|quote| {
+                rows[35] = format!("  {quote}");
+                rows[37] = "• The above text is an example.".into();
+                let screen = replay(&rows, 44, 0, Some((41, 2)), Some(true));
+                let result = observe(CodingAgent::Codex, &screen, None);
+                (result.kind, result.region)
+            });
+            let idle = (ObservationKind::ComposerEmpty, editable(41, 42));
+            assert_eq!(results, [idle; 2], "quoted heading and quoted footer");
+        }
+
+        #[test]
+        fn director_shell_prefixes_cannot_prove_a_staged_chat_literal() {
+            let literal = "staged chat preview";
+            let complete = [CodingAgent::Claude, CodingAgent::Codex].map(|backend| {
+                let mut rows = vec![String::new(); 44];
+                let top = 41;
+                match backend {
+                    CodingAgent::Claude => {
+                        claude_frame(&mut rows, top, true, literal);
+                        rows[usize::from(top)] = format!("!\u{a0}{literal}");
+                    }
+                    CodingAgent::Codex => {
+                        rows[usize::from(top)] = format!("\x1b[1m!\x1b[0m {literal}");
+                        rows[43] = codex_footer();
+                    }
+                    _ => unreachable!("this case paints Claude or Codex"),
+                }
+                let screen = replay(&rows, 44, 0, Some((top, 2)), Some(true));
+                let result = observe(backend, &screen, Some(literal));
+                result.comparison == Some(CompareOutcome::Complete)
+            });
+            assert_eq!(complete, [false; 2], "Claude and Codex");
         }
 
         #[test]
@@ -2668,7 +2753,7 @@ mod tests {
                 ),
             ] {
                 rows[41] = row;
-                let screen = replay(&rows, 44, 0, Some((41, 6)), Some(false));
+                let screen = replay(&rows, 44, 0, Some((41, 6)), Some(true));
                 let result = observe(CodingAgent::Codex, &screen, Some(literal));
                 assert_eq!(result.comparison, Some(expected), "{name}");
             }
