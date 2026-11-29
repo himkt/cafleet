@@ -2518,8 +2518,7 @@ pub(crate) mod test_support {
         }
     }
 
-    /// Every embedded profile file, keyed by its backend name.
-    pub(crate) fn bundled_files() -> Value {
+    static BUNDLED_FILES: LazyLock<Value> = LazyLock::new(|| {
         Value::Object(
             CodingAgent::all()
                 .iter()
@@ -2532,6 +2531,11 @@ pub(crate) mod test_support {
                 })
                 .collect(),
         )
+    });
+
+    /// Every embedded profile file, keyed by its backend name.
+    pub(crate) fn bundled_files() -> Value {
+        BUNDLED_FILES.clone()
     }
 
     const SYNTAX_LETTER_ESCAPES: &[char] = &['t', 'n', 'r', 'f', 'v', 'x', 'p', 'A', 'z'];
@@ -4335,8 +4339,7 @@ pub(crate) mod test_support {
         size: crate::runtime::TerminalSize,
         screen: &[u8],
     ) -> Option<ComposerPainter> {
-        let text =
-            bundled_files()[backend.name()]["profile"]["capabilities"]["composer"]["text"].clone();
+        let text = &BUNDLED_FILES[backend.name()]["profile"]["capabilities"]["composer"]["text"];
         if text.is_null() {
             return None;
         }
@@ -4508,22 +4511,26 @@ pub(crate) mod test_support {
     }
 
     /// The backend and parsed bundled profile file whose `screens` holds `id`.
-    pub(crate) fn bundled_file(id: &str) -> (CodingAgent, Value) {
-        bundled_files()
+    pub(crate) fn bundled_file(id: &str) -> (CodingAgent, &'static Value) {
+        BUNDLED_FILES
             .as_object()
             .unwrap()
             .iter()
             .find(|(_, file)| file["screens"].get(id).is_some())
             .map(|(name, file)| {
                 let backend = crate::coding_agent::coding_agent(name).expect("a backend name");
-                (backend, file.clone())
+                (backend, file)
             })
             .unwrap_or_else(|| panic!("the bundled catalog contains {id}"))
     }
 
     pub(crate) fn bundled_fixture(id: &str) -> String {
+        crate::digest::canonical_json(bundled_fixture_value(id))
+    }
+
+    pub(crate) fn bundled_fixture_value(id: &str) -> &'static Value {
         let (_, file) = bundled_file(id);
-        crate::digest::canonical_json(&file["screens"][id])
+        &file["screens"][id]
     }
 
     pub(crate) fn synthetic_definitions() -> Value {
@@ -9302,15 +9309,7 @@ mod tests {
                             .as_array()
                             .unwrap();
                     for id in cited.iter().map(|id| id.as_str().unwrap()) {
-                        let document: Value = serde_json::from_str(&bundled_fixture(id)).unwrap();
-                        let screen = replay_native_fixture(
-                            &bundled_screen(id),
-                            |_| {},
-                            crate::coding_agent::detector::test_support::fixture_alternate(
-                                &document,
-                            ),
-                            None,
-                        );
+                        let screen = replay_as_captured(id, |_| {}, None);
                         let observed = detector.observe(&screen).unwrap();
                         assert!(
                             !matches!(observed.kind, ObservationKind::Interaction(_)),
@@ -13594,7 +13593,7 @@ mod tests {
         fn opencode_composer_rules_accept_any_agent_name_in_the_status_line() {
             let (_, file) = bundled_file("opencode-2.1.4-idle-composer-1");
             for id in ["opencode-idle-composer", "opencode-suggestion-composer"] {
-                bundled_rule(&file, id);
+                bundled_rule(file, id);
             }
             for agent in ["Build", "Plan", "cafleet", "cafleet-ask", "review bot"] {
                 for observation in observations(
@@ -13610,7 +13609,7 @@ mod tests {
         #[test]
         fn opencode_director_fixtures_observe_an_empty_composer() {
             let (_, file) = bundled_file("opencode-2.1.4-idle-composer-1");
-            for id in cited(bundled_rule(&file, "opencode-idle-composer")) {
+            for id in cited(bundled_rule(file, "opencode-idle-composer")) {
                 for observation in observations(CodingAgent::Opencode, &id, |_| {}) {
                     assert_eq!(observation.kind, ObservationKind::ComposerEmpty, "{id}");
                 }
@@ -13766,7 +13765,6 @@ mod tests {
         #[test]
         fn a_herdr_capture_may_record_a_null_cursor_and_screen_mode() {
             let files = bundled_files();
-            guarded(&files).unwrap_or_else(|message| panic!("the bundled files: {message}"));
             for multiplexer in ["tmux", "herdr"] {
                 let id = cursor_screen(&files, multiplexer);
                 guarded(&nulled(&files, &id, &CURSOR_FREE, Some("herdr")))

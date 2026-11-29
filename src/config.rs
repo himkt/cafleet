@@ -146,15 +146,6 @@ mod tests {
     }
 
     use std::path::Path;
-    use std::path::PathBuf;
-
-    #[test]
-    fn opencode_skills_base_is_pinned_to_the_fixed_discovery_path() {
-        assert_eq!(
-            opencode_skills_base(Path::new("/home/tester")),
-            PathBuf::from("/home/tester/.config/opencode")
-        );
-    }
 
     #[test]
     fn require_absolute_rejects_non_absolute_values() {

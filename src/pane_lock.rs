@@ -754,9 +754,8 @@ mod tests {
         fn database() -> (tempfile::TempDir, String) {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("registry.db");
-            let mut conn = rusqlite::Connection::open(&path).unwrap();
+            std::fs::File::create(&path).unwrap();
             let url = format!("sqlite:///{}", path.display());
-            crate::db::initialize(&mut conn, &url).unwrap();
             (dir, url)
         }
 
@@ -814,6 +813,7 @@ mod tests {
             assert!(waited < Duration::from_secs(4), "{waited:?}");
             assert!(LayoutLock::try_acquire(&url, 1).unwrap().is_none());
             drop(acquired);
+            assert!(LayoutLock::try_acquire(&url, 1).unwrap().is_some());
         }
 
         #[test]
@@ -841,17 +841,6 @@ mod tests {
                 .expect("another fleet's layout lock is free");
             assert!(started.elapsed() < Duration::from_secs(1));
             drop(second);
-        }
-
-        #[test]
-        fn a_released_layout_lock_is_free_for_the_next_holder() {
-            let (_dir, url) = database();
-            drop(LayoutLock::try_acquire(&url, 1).unwrap().unwrap());
-            assert!(
-                LayoutLock::acquire_within(&url, 1, within(Duration::from_secs(2)))
-                    .unwrap()
-                    .is_some()
-            );
         }
     }
 }

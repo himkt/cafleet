@@ -2438,39 +2438,13 @@ mod tests {
         }
 
         #[test]
-        fn doctor_process_prints_json_for_a_healthy_home() {
-            let (home, database, stubs) = healthy_home();
-            let outcome = doctor_process(
-                home.path(),
-                &database,
-                &stubs,
-                &["doctor", "--json"],
-                None,
-                ChildPane::Own,
-            );
-            assert_eq!(outcome.code, Some(0), "{}", outcome.stderr);
-            assert_eq!(outcome.stderr, "");
-            let lines = check_lines(&outcome.stdout);
-            assert_eq!(
-                lines[..2],
-                [
-                    "ok multiplexer: tmux server=cafleet-test".to_owned(),
-                    "ok multiplexer.caller_pane: TMUX_PANE=%1 session=main window=@1".to_owned(),
-                ]
-            );
-            assert!(
-                lines.iter().all(|line| line.starts_with("ok ")),
-                "{lines:?}"
-            );
-        }
-
-        #[test]
         fn doctor_process_prints_the_json_array_rows_as_text_in_check_order() {
             let (home, database, stubs) = healthy_home();
             let run = |args: &[&str]| {
                 let outcome =
                     doctor_process(home.path(), &database, &stubs, args, None, ChildPane::Own);
                 assert_eq!(outcome.code, Some(0), "{}", outcome.stderr);
+                assert!(outcome.stderr.is_empty(), "{}", outcome.stderr);
                 outcome.stdout
             };
             let json = run(&["doctor", "--json"]);
@@ -2479,10 +2453,19 @@ mod tests {
             for entry in payload.as_array().unwrap() {
                 assert_key_order(entry, &["name", "status", "detail"]);
             }
-            assert_eq!(
-                text.lines().map(str::to_owned).collect::<Vec<_>>(),
-                check_lines(&json)
+            let lines = check_lines(&json);
+            assert!(
+                lines.iter().all(|line| line.starts_with("ok ")),
+                "{lines:?}"
             );
+            assert_eq!(
+                lines[..2],
+                [
+                    "ok multiplexer: tmux server=cafleet-test",
+                    "ok multiplexer.caller_pane: TMUX_PANE=%1 session=main window=@1",
+                ]
+            );
+            assert_eq!(text.lines().collect::<Vec<_>>(), lines);
         }
 
         #[test]

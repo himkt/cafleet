@@ -10344,7 +10344,7 @@ mod tests {
                 let catalog =
                     crate::coding_agent::catalog::test_support::composer_catalog(None, None);
                 let hooks = Arc::new(Hooks::default());
-                hooks.pause(WriterBoundary::Persist);
+                hooks.busy(WriterBoundary::Persist);
                 let mut writer = start(&fixture, hooks.clone());
                 let release = Release(hooks.clone());
                 let clock = fixture_clock();

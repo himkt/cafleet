@@ -409,7 +409,7 @@ mod tests {
     fn installation_prints_skills_then_presets_then_extensions() {
         let home = tempfile::tempdir().unwrap();
         for agent in CodingAgent::all() {
-            let custom = home.path().join(format!("custom-{}", agent.name()));
+            let custom = home.path().join(format!("custom {}", agent.name()));
             let paths = agent_paths(
                 &|name| Ok((name == agent.config_variable()).then(|| custom.display().to_string())),
                 home.path(),
@@ -615,27 +615,6 @@ mod tests {
                     .1
             );
             assert_executable_record(&base.join("extensions/cafleet.executable"));
-        }
-
-        #[test]
-        fn pi_installation_prints_the_skills_line_then_the_extension_line() {
-            let home = tempfile::tempdir().unwrap();
-            let base = home.path().join("pi agent");
-            let installed = install(home.path(), Some(&base));
-            installed.result.unwrap();
-            assert_eq!(installed.lines.len(), 2, "{:?}", installed.lines);
-            assert!(
-                skills_line_matches(&installed.lines[0], &base),
-                "{:?}",
-                installed.lines
-            );
-            assert_eq!(
-                installed.lines[1],
-                format!(
-                    "pi: installed extension (v{VERSION}) -> {}",
-                    extension_target(&base).display()
-                )
-            );
         }
 
         #[test]
