@@ -860,19 +860,19 @@ struct DeliveryFields {
     archive: Option<ArchiveReason>,
 }
 
-fn action_database_args(conn: &Connection) -> Result<Vec<String>, CafleetError> {
-    let path = conn.path().ok_or_else(|| {
-        invalid(
-            "database_url",
-            "a delivery action requires its database path",
-        )
-    })?;
-    let url = format!("sqlite:///{path}");
-    Ok(if url == crate::config::default_database_url()? {
-        Vec::new()
-    } else {
-        vec!["--database-url".into(), url]
+fn database_url_args(canonical_path: &str, default_url: &str) -> Result<Vec<String>, CafleetError> {
+    let url = crate::config::non_default_database_url(canonical_path, default_url)?;
+    Ok(match url {
+        Some(url) => vec!["--database-url".into(), url],
+        None => Vec::new(),
     })
+}
+
+fn action_database_args(run: &RunRecord) -> Result<Vec<String>, CafleetError> {
+    let canonical_path = run.database_identity_json["canonical_path"]
+        .as_str()
+        .expect("a loaded run's validated database identity carries its canonical path");
+    database_url_args(canonical_path, &crate::config::default_database_url()?)
 }
 
 /// The fields of a stalled event: a queued ordinary head of this run, a message addressed to
@@ -899,7 +899,7 @@ fn stalled_delivery(
             if !published && input.state != InputState::Ready {
                 archive = Some(ArchiveReason::HeadNotReady);
             }
-            review_stalled_delivery_action(conn, run)?
+            review_stalled_delivery_action(run)?
         }
         (None, Some(message_id), None) => {
             let message = crate::broker::messaging::get_message(conn, message_id)?;
@@ -908,7 +908,7 @@ fn stalled_delivery(
                 "message_id",
                 "a stalled preview addresses the run's member",
             )?;
-            review_stalled_delivery_action(conn, run)?
+            review_stalled_delivery_action(run)?
         }
         (None, None, Some(blocker)) => {
             require(
@@ -916,7 +916,7 @@ fn stalled_delivery(
                 "blocked_by_input_id",
                 "a stalled blocker is an input of this run",
             )?;
-            reconcile_uncertain_input_action(conn, blocker)?
+            reconcile_uncertain_input_action(run, blocker)?
         }
         _ => {
             return Err(invalid(
@@ -943,19 +943,13 @@ fn stalled_delivery(
     })
 }
 
-fn review_stalled_delivery_action(
-    conn: &Connection,
-    run: &RunRecord,
-) -> Result<Value, CafleetError> {
+fn review_stalled_delivery_action(run: &RunRecord) -> Result<Value, CafleetError> {
     Ok(json!({"kind":"review_stalled_delivery",
         "instruction":REVIEW_STALLED_DELIVERY_INSTRUCTION,
-        "inspect_argv":member_capture_argv(conn, run.member_id)?}))
+        "inspect_argv":member_capture_argv(run)?}))
 }
 
-fn reconcile_uncertain_input_action(
-    conn: &Connection,
-    blocker: i64,
-) -> Result<Value, CafleetError> {
+fn reconcile_uncertain_input_action(run: &RunRecord, blocker: i64) -> Result<Value, CafleetError> {
     let mut argv = vec![
         "cafleet".to_owned(),
         "input".into(),
@@ -963,22 +957,22 @@ fn reconcile_uncertain_input_action(
         blocker.to_string(),
         "--json".into(),
     ];
-    argv.extend(action_database_args(conn)?);
+    argv.extend(action_database_args(run)?);
     Ok(json!({"kind":"reconcile_uncertain_input",
         "instruction":RECONCILE_UNCERTAIN_INPUT_INSTRUCTION,"inspect_argv":argv}))
 }
 
 const RECONCILE_UNCERTAIN_INPUT_INSTRUCTION: &str = "Inspect the uncertain input and the member's pane, then settle the input with input reconcile from that evidence. Queued input and message previews resume once it settles.";
 
-fn member_capture_argv(conn: &Connection, member_id: i64) -> Result<Value, CafleetError> {
+fn member_capture_argv(run: &RunRecord) -> Result<Value, CafleetError> {
     let mut argv = vec![
         "cafleet".to_owned(),
         "member".into(),
         "capture".into(),
-        member_id.to_string(),
+        run.member_id.to_string(),
         "--json".into(),
     ];
-    argv.extend(action_database_args(conn)?);
+    argv.extend(action_database_args(run)?);
     Ok(json!(argv))
 }
 
@@ -1283,8 +1277,19 @@ fn director_action(
         "director_action",
         "allocated positive action identities required",
     )?;
-    Ok(json!({"kind":action,"instruction":instruction,
-        "inspect_argv":["cafleet","permission","inspect",interaction_id.to_string(),"--event-id",event_id.to_string(),"--from-member-id",run.director_member_id.to_string(),"--json"]}))
+    let mut argv = vec![
+        "cafleet".to_owned(),
+        "permission".into(),
+        "inspect".into(),
+        interaction_id.to_string(),
+        "--event-id".into(),
+        event_id.to_string(),
+        "--from-member-id".into(),
+        run.director_member_id.to_string(),
+        "--json".into(),
+    ];
+    argv.extend(action_database_args(run)?);
+    Ok(json!({"kind":action,"instruction":instruction,"inspect_argv":argv}))
 }
 
 #[cfg(test)]
@@ -1301,6 +1306,47 @@ mod tests {
 
     const REVIEW_INSTRUCTION: &str = "Verify this event and the current request. Evaluate the operation and its risk. In the Director session's effective auto mode, decide allow or deny; otherwise obtain the user's permission. Submit the selected answer through the request-bound CAFleet response command, or give that complete command to the user. Inspect the native result and continuation afterward.";
     const MULTI_ROW_SENTENCE: &str = "The operation is shown as its displayed rows, where a row break may be a wrap or a line break in the command, so confirm the command against the excerpt before deciding.";
+
+    fn run_database_url(run: &RunRecord) -> String {
+        let path = run.database_identity_json["canonical_path"]
+            .as_str()
+            .unwrap();
+        format!("sqlite:///{path}")
+    }
+
+    #[test]
+    fn database_url_args_render_the_shared_default_decision() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("fleet.db");
+        let other = dir.path().join("other.db");
+        std::fs::File::create(&database).unwrap();
+        std::fs::File::create(&other).unwrap();
+        let canonical = database.canonicalize().unwrap();
+        let canonical_path = canonical.to_str().unwrap();
+        let database_args = [
+            "--database-url".to_owned(),
+            format!("sqlite:///{canonical_path}"),
+        ];
+        let cases = [
+            ("same file", canonical.clone(), &[][..]),
+            ("another file", other, database_args.as_slice()),
+            (
+                "missing file",
+                dir.path().join("missing.db"),
+                database_args.as_slice(),
+            ),
+        ];
+        for (name, default_path, expected) in cases {
+            let default_url = format!("sqlite:///{}", default_path.display());
+            assert_eq!(
+                super::database_url_args(canonical_path, &default_url)
+                    .unwrap_or_else(|error| panic!("{name}: {error:?}")),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
     mod versioned_events {
         use crate::broker::runtime::events::tests::*;
 
@@ -1312,7 +1358,7 @@ mod tests {
             json!({
                 "kind":"review_permission_request",
                 "instruction":instruction,
-                "inspect_argv":["cafleet","permission","inspect",event.interaction_id.unwrap().to_string(),"--event-id",event.event_id.to_string(),"--from-member-id",fixture.director.to_string(),"--json"],
+                "inspect_argv":["cafleet","permission","inspect",event.interaction_id.unwrap().to_string(),"--event-id",event.event_id.to_string(),"--from-member-id",fixture.director.to_string(),"--json","--database-url",run_database_url(&fixture.run)],
             })
         }
 
@@ -1335,7 +1381,7 @@ mod tests {
             json!({
                 "kind":"review_question",
                 "instruction":QUESTION_INSTRUCTION,
-                "inspect_argv":["cafleet","permission","inspect",event.interaction_id.unwrap().to_string(),"--event-id",event.event_id.to_string(),"--from-member-id",fixture.director.to_string(),"--json"],
+                "inspect_argv":["cafleet","permission","inspect",event.interaction_id.unwrap().to_string(),"--event-id",event.event_id.to_string(),"--from-member-id",fixture.director.to_string(),"--json","--database-url",run_database_url(&fixture.run)],
             })
         }
 
@@ -2266,6 +2312,159 @@ mod tests {
             }
         }
 
+        fn action_events(
+            fixture: &mut Fixture,
+            owner: &RunOwner,
+            head: i64,
+        ) -> [(&'static str, &'static str, RuntimeEventRecord); 5] {
+            let permission = fixture.open(owner);
+            storage::persist_transition(
+                &mut fixture.conn,
+                owner,
+                &closure(owner.run_id, 2, 1),
+                PersistenceMode::Live,
+            )
+            .unwrap();
+            let preview = crate::broker::messaging::insert_message_validated(
+                &fixture.conn,
+                fixture.director,
+                fixture.member,
+                "stalled preview",
+            )
+            .unwrap();
+            let blocker = uncertain_blocker(fixture, owner, "prompt:blocker");
+            let cases = [
+                (
+                    "question opening",
+                    "review_question",
+                    ObservedTransition {
+                        classification: Some(InteractionClass::Question),
+                        ..opening(owner.run_id, 3, 2, metadata())
+                    },
+                ),
+                (
+                    "stalled head",
+                    "review_stalled_delivery",
+                    ObservedTransition {
+                        event_seq: 4,
+                        ..stalled_transition(owner, head)
+                    },
+                ),
+                (
+                    "stalled preview",
+                    "review_stalled_delivery",
+                    ObservedTransition {
+                        event_seq: 5,
+                        cause_json: Some(json!({
+                            "kind":"input_delivery_stalled", "input_id":null,
+                            "message_id":preview.message_id, "blocked_by_input_id":null,
+                            "waiting_since":NOW,
+                        })),
+                        ..stalled_transition(owner, head)
+                    },
+                ),
+                (
+                    "stalled blocker",
+                    "reconcile_uncertain_input",
+                    blocked_transition(owner, 6, json!(blocker)),
+                ),
+            ];
+            let [question, head, preview, blocker] = cases.map(|(name, kind, transition)| {
+                let (event, inserted) = storage::persist_transition(
+                    &mut fixture.conn,
+                    owner,
+                    &transition,
+                    PersistenceMode::Live,
+                )
+                .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+                assert!(inserted, "{name}");
+                (name, kind, event)
+            });
+            [
+                (
+                    "permission opening",
+                    "review_permission_request",
+                    permission,
+                ),
+                question,
+                head,
+                preview,
+                blocker,
+            ]
+        }
+
+        fn assert_action_argv_suffix(
+            event: &RuntimeEventRecord,
+            kind: &str,
+            url: &str,
+            name: &str,
+        ) {
+            let action = &event.payload_json["director_action"];
+            assert_eq!(action["kind"], kind, "{name}");
+            let argv = action["inspect_argv"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{name}: missing inspect_argv"));
+            assert!(
+                argv.ends_with(&[json!("--json"), json!("--database-url"), json!(url)]),
+                "{name}: {argv:?}"
+            );
+        }
+
+        #[test]
+        fn every_director_action_argv_ends_with_the_run_database_url() {
+            let (mut fixture, owner, head) = stalled_fixture();
+            let url = run_database_url(&fixture.run);
+            let cases = action_events(&mut fixture, &owner, head.input_id);
+            for (name, kind, event) in cases {
+                assert_action_argv_suffix(&event, kind, &url, name);
+            }
+        }
+
+        #[test]
+        fn events_revalidate_through_a_copied_or_moved_database_file() {
+            let cases = [("copied", false), ("moved", true)];
+            for (name, moved) in cases {
+                let (mut fixture, owner, head) = stalled_fixture();
+                let url = run_database_url(&fixture.run);
+                let events = action_events(&mut fixture, &owner, head.input_id);
+                let original = std::path::PathBuf::from(fixture.conn.path().unwrap());
+                let relocated = fixture._dir.path().join("relocated.db");
+                drop(fixture.conn);
+                if moved {
+                    std::fs::rename(&original, &relocated).unwrap();
+                } else {
+                    std::fs::copy(&original, &relocated).unwrap();
+                }
+                let conn =
+                    crate::db::connect(&format!("sqlite:///{}", relocated.display())).unwrap();
+                for (subject, kind, event) in events {
+                    let case = format!("{name}: {subject}");
+                    let view = storage::get_event(&conn, event.event_id)
+                        .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+                    assert_action_argv_suffix(&view.event, kind, &url, &case);
+                }
+            }
+        }
+
+        #[test]
+        fn an_event_persisted_through_a_non_canonical_path_carries_the_canonical_url() {
+            let (mut fixture, _, head) = stalled_fixture();
+            let owner = fixture.recoverer();
+            let url = run_database_url(&fixture.run);
+            let link = fixture._dir.path().join("alias.db");
+            std::os::unix::fs::symlink(fixture.conn.path().unwrap(), &link).unwrap();
+            let mut conn = crate::db::connect(&format!("sqlite:///{}", link.display())).unwrap();
+            let (event, inserted) = storage::persist_transition(
+                &mut conn,
+                &owner,
+                &stalled_transition(&owner, head.input_id),
+                PersistenceMode::Recovery,
+            )
+            .unwrap();
+            assert!(inserted, "symlink");
+            assert_action_argv_suffix(&event, "review_stalled_delivery", &url, "symlink");
+        }
+
         #[test]
         fn stalled_events_remain_readable_and_deduplicated_after_head_settlement() {
             for submitted in [false, true] {
@@ -2612,17 +2811,15 @@ mod tests {
                 assert_eq!(payload["message_id"], Value::Null, "{blocker_state}");
                 assert_eq!(payload["blocked_by_input_id"], blocker, "{blocker_state}");
                 assert_eq!(payload["waiting_since"], NOW, "{blocker_state}");
-                let mut argv = vec![
+                let argv = [
                     "cafleet".to_owned(),
                     "input".into(),
                     "show".into(),
                     blocker.to_string(),
                     "--json".into(),
+                    "--database-url".into(),
+                    run_database_url(&fixture.run),
                 ];
-                argv.extend([
-                    "--database-url".to_owned(),
-                    format!("sqlite:///{}", fixture.conn.path().unwrap()),
-                ]);
                 assert_eq!(
                     payload["director_action"],
                     json!({"kind":"reconcile_uncertain_input","instruction":RECONCILE_INSTRUCTION,"inspect_argv":argv}),

@@ -3487,27 +3487,35 @@ mod tests {
 
             #[test]
             fn permission_inspect_names_the_run_database_identity_field_on_a_mismatch() {
-                let case = Case::new();
-                let (event_id, interaction_id) = opened(&case);
-                let (settings, mut conn) = copied(&case);
-                let error = inspect(
-                    &mut conn,
-                    &settings,
-                    event_id,
-                    interaction_id,
-                    case.fixture.run.director_member_id,
-                );
-                assert!(
-                    matches!(&error, CafleetError::InvalidStoredValue { field, value }
-                    if field == "member_runs.database_identity_json"
-                        && value == "selected database identity mismatch"),
-                    "{error:?}"
-                );
-                assert_eq!(
-                    error.message(),
-                    "invalid stored value for member_runs.database_identity_json: selected database identity mismatch"
-                );
-                assert_eq!(error.exit_code(), 1);
+                let cases = [("copied", false), ("moved", true)];
+                for (name, moved) in cases {
+                    let case = Case::new();
+                    let (event_id, interaction_id) = opened(&case);
+                    let director = case.fixture.run.director_member_id;
+                    let original = std::path::PathBuf::from(case.fixture.conn.path().unwrap());
+                    let relocated = case.fixture._dir.path().join("relocated-inspection.db");
+                    drop(case.fixture.conn);
+                    if moved {
+                        std::fs::rename(&original, &relocated).unwrap();
+                    } else {
+                        std::fs::copy(&original, &relocated).unwrap();
+                    }
+                    let settings = Settings::for_database(&relocated);
+                    let mut conn = crate::db::connect(&settings.database_url).unwrap();
+                    let error = inspect(&mut conn, &settings, event_id, interaction_id, director);
+                    assert!(
+                        matches!(&error, CafleetError::InvalidStoredValue { field, value }
+                        if field == "member_runs.database_identity_json"
+                            && value == "selected database identity mismatch"),
+                        "{name}: {error:?}"
+                    );
+                    assert_eq!(
+                        error.message(),
+                        "invalid stored value for member_runs.database_identity_json: selected database identity mismatch",
+                        "{name}"
+                    );
+                    assert_eq!(error.exit_code(), 1, "{name}");
+                }
             }
         }
     }

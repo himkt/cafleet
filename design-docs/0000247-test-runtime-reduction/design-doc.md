@@ -1,6 +1,6 @@
 # Test Runtime Reduction
 
-**Status**: In Progress
+**Status**: Aborted
 **Progress**: 1/45 tasks complete
 **Last Updated**: 2026-11-29
 
@@ -688,3 +688,4 @@ Each step from Step 2 on is one PR that leaves the suite green and passes the §
 | 2026-11-27 | Reviewer round 1: Step vocabulary; database clock on writer and sweep threads; Gate construct for real children; `RealClockWithUnit` carrier; `DeletionHost::clock`; released-lock helpers sanctioned; exporter attribution; control fold rows; corrected counts; scoped rule text |
 | 2026-11-27 | Reviewer round 2: `DeletionHost::clock` for every host and the member layout wait; Gate on `YieldingClock` with the PTY storage phase ending on the observed reap; `ETXTBSY` retries sanctioned on `await_until`; orphaned table header removed |
 | 2026-11-27 | Reviewer round 3: member deletion takes an injected clock (`delete`, `lock_member_deletion`, `close_member_within`, `MultiplexerDeletionHost::with_clock`); CLI clock rows move to Step 5 |
+| 2026-11-29 | User decision: stop the remaining test-runtime reduction work. The unit-test speedups from PR #671 are already on main. |

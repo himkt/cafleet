@@ -39,7 +39,6 @@ use rusqlite::Connection;
 use serde_json::Value;
 use serde_json::json;
 use std::io::Write;
-use std::path::Path;
 use std::time::Duration;
 
 #[derive(Args)]
@@ -514,7 +513,8 @@ pub(crate) fn create_with_layout_wait(
     let canonical_path = identity["canonical_path"]
         .as_str()
         .expect("canonical database path");
-    let prompt_database_url = spawn_database_url(canonical_path)?;
+    let prompt_database_url =
+        spawn_database_url(canonical_path, &crate::config::default_database_url()?)?;
     let cites_database_url = prompt_cites_database_url(&prompt_body)?;
     if prompt_database_url != DEFAULT_DATABASE && !cites_database_url {
         return Err(CafleetError::App(
@@ -1128,16 +1128,9 @@ const DEFAULT_DATABASE: &str = "default";
 
 /// The `{database_url}` value: `default` when the fleet database is the default database,
 /// otherwise its canonical URL.
-fn spawn_database_url(canonical_path: &str) -> Result<String, CafleetError> {
-    let default_url = crate::config::default_database_url()?;
-    let default_path = crate::db::database_path(&default_url)?;
-    let is_default = std::fs::canonicalize(default_path)
-        .is_ok_and(|default| default == Path::new(canonical_path));
-    Ok(if is_default {
-        DEFAULT_DATABASE.to_owned()
-    } else {
-        format!("sqlite:///{canonical_path}")
-    })
+fn spawn_database_url(canonical_path: &str, default_url: &str) -> Result<String, CafleetError> {
+    let url = crate::config::non_default_database_url(canonical_path, default_url)?;
+    Ok(url.unwrap_or_else(|| DEFAULT_DATABASE.to_owned()))
 }
 
 const BRACE_HINT: &str = "Double literal braces ({{, }}) to keep them as text.";
@@ -3165,6 +3158,32 @@ mod tests {
                 }
                 assert_eq!(table_snapshot(&conn, |_| true), before, "{name}");
             }
+        }
+    }
+
+    #[test]
+    fn spawn_database_url_renders_the_shared_default_decision() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("fleet.db");
+        let other = dir.path().join("other.db");
+        std::fs::File::create(&database).unwrap();
+        std::fs::File::create(&other).unwrap();
+        let canonical = database.canonicalize().unwrap();
+        let canonical_path = canonical.to_str().unwrap();
+        let url = format!("sqlite:///{canonical_path}");
+        let cases = [
+            ("same file", canonical.clone(), "default"),
+            ("another file", other, url.as_str()),
+            ("missing file", dir.path().join("missing.db"), url.as_str()),
+        ];
+        for (name, default_path, expected) in cases {
+            let default_url = format!("sqlite:///{}", default_path.display());
+            assert_eq!(
+                spawn_database_url(canonical_path, &default_url)
+                    .unwrap_or_else(|error| panic!("{name}: {error:?}")),
+                expected,
+                "{name}"
+            );
         }
     }
 

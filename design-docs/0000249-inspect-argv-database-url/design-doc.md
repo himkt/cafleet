@@ -1,8 +1,8 @@
 # Database URL on every Director action argv
 
-**Status**: Approved
-**Progress**: 0/19 tasks complete
-**Last Updated**: 2026-11-27
+**Status**: Complete
+**Progress**: 19/19 tasks complete
+**Last Updated**: 2026-11-29
 
 ## Overview
 
@@ -10,14 +10,14 @@ For a non-default database, every runtime event's `director_action.inspect_argv`
 
 ## Success Criteria
 
-- [ ] For a non-default database, the `inspect_argv` of `review_permission_request`, `review_question`, `review_stalled_delivery` and `reconcile_uncertain_input` each ends with `"--json","--database-url","sqlite:///<canonical path>"`, where `<canonical path>` is the run's recorded `database_identity_json.canonical_path`.
-- [ ] For the default database, no `inspect_argv` carries `--database-url`.
-- [ ] The URL an action carries equals the `DATABASE URL:` value `member create` renders for the same database and default path, because both delegate to one shared default decision.
-- [ ] For a non-default database, `event show` (`get_event`) re-validates every action kind without error when the database is read through a copied file and through a moved (renamed) file.
-- [ ] An event persisted through a connection opened on a non-canonical path to the database (for example a symlink, as a recovery-publishing Director command may use) carries the canonical URL.
-- [ ] `permission inspect` against a copied file and against a moved file still fails with `invalid stored value for member_runs.database_identity_json: selected database identity mismatch`.
-- [ ] `SPEC.md` and `assets/skills/cafleet/reference/cli.md` describe the URL on every action argv and the `HOME` read it adds, with no remaining text saying permission/question argv omit it.
-- [ ] `mise //:test` and `mise //:lint` pass.
+- [x] For a non-default database, the `inspect_argv` of `review_permission_request`, `review_question`, `review_stalled_delivery` and `reconcile_uncertain_input` each ends with `"--json","--database-url","sqlite:///<canonical path>"`, where `<canonical path>` is the run's recorded `database_identity_json.canonical_path`.
+- [x] For the default database, no `inspect_argv` carries `--database-url`.
+- [x] The URL an action carries equals the `DATABASE URL:` value `member create` renders for the same database and default path, because both delegate to one shared default decision.
+- [x] For a non-default database, `event show` (`get_event`) re-validates every action kind without error when the database is read through a copied file and through a moved (renamed) file.
+- [x] An event persisted through a connection opened on a non-canonical path to the database (for example a symlink, as a recovery-publishing Director command may use) carries the canonical URL.
+- [x] `permission inspect` against a copied file and against a moved file still fails with `invalid stored value for member_runs.database_identity_json: selected database identity mismatch`.
+- [x] `SPEC.md` and `assets/skills/cafleet/reference/cli.md` describe the URL on every action argv and the `HOME` read it adds, with no remaining text saying permission/question argv omit it.
+- [x] `mise //:test` and `mise //:lint` pass.
 
 Criteria 2 and 3 are verified by the `src/config.rs` decision test plus the two caller tests in § Tests: both callers delegate to `non_default_database_url`, and each caller's test asserts its rendering of that function's result for the same default and non-default inputs.
 
@@ -126,6 +126,8 @@ The second limit is new for permission and question events. Today their argv car
 
 Building or re-validating any action now reads `HOME`. Permission and question events join the stalled-delivery events here, so a command with an explicit `--database-url` and no `HOME` fails with the existing `HOME` error when it builds or re-validates an event that carries an action. A runner without `HOME` takes the existing rejection path (`runner_degraded` with cause `event_rejected`) for such a transition. No new error string is introduced.
 
+Each release version has its own database (§6.3 Schema-version guard). When switching between development builds with the same package version, finish existing fleets with the build that wrote their events and use a fresh database for the updated build. Re-validation of an older action in a shared-version database reports the payload mismatch above when the stored argv differs from the canonical argv, including a non-default permission or question event written without the URL pair.
+
 ### Documentation changes
 
 The owner of the rule is SPEC.md §6.9 *Persistence, notification and read interfaces*; every other mention becomes a pointer.
@@ -172,37 +174,45 @@ Existing tests to update:
 
 ### Step 1: Specification and skill documentation
 
-- [ ] Update SPEC.md §6.9 *Persistence, notification and read interfaces* with the owning action-argv database URL rule, the non-default copy/move guarantee, the stated limits and the default-database example label <!-- completed: -->
-- [ ] Update SPEC.md §6.9 *Input delivery stalled event* (pointers and example label) and *Request-bound permission responses*, removing the "permission or question `inspect_argv` never carries it" sentence <!-- completed: -->
-- [ ] Update SPEC.md §6.3 *Database selection* (`HOME` read for action building and re-validation), the §6.3 *Error Messages* `HOME` row condition and §6.3 *Runtime event and input commands* (`director_action` re-derivation source) <!-- completed: -->
-- [ ] Update the `assets/skills/cafleet/reference/cli.md` database-selection paragraph with the `HOME` clause <!-- completed: -->
-- [ ] Update `assets/skills/cafleet/reference/cli.md` runtime event paragraphs so every `inspect_argv` carries the URL for a non-default database and the Director runs it as given <!-- completed: -->
+- [x] Update SPEC.md §6.9 *Persistence, notification and read interfaces* with the owning action-argv database URL rule, the non-default copy/move guarantee, the stated limits and the default-database example label <!-- completed: 2026-11-29T06:48 -->
+- [x] Update SPEC.md §6.9 *Input delivery stalled event* (pointers and example label) and *Request-bound permission responses*, removing the "permission or question `inspect_argv` never carries it" sentence <!-- completed: 2026-11-29T06:48 -->
+- [x] Update SPEC.md §6.3 *Database selection* (`HOME` read for action building and re-validation), the §6.3 *Error Messages* `HOME` row condition and §6.3 *Runtime event and input commands* (`director_action` re-derivation source) <!-- completed: 2026-11-29T06:48 -->
+- [x] Update the `assets/skills/cafleet/reference/cli.md` database-selection paragraph with the `HOME` clause <!-- completed: 2026-11-29T06:48 -->
+- [x] Update `assets/skills/cafleet/reference/cli.md` runtime event paragraphs so every `inspect_argv` carries the URL for a non-default database and the Director runs it as given <!-- completed: 2026-11-29T06:48 -->
 
 ### Step 2: Shared default decision
 
-- [ ] Add `config::non_default_database_url(canonical_path, default_url)` to `src/config.rs` with the table-driven test `non_default_database_url_is_none_only_for_the_canonical_default_path` <!-- completed: -->
-- [ ] Make `spawn_database_url(canonical_path, default_url)` in `src/cli/member.rs` delegate to `non_default_database_url`, pass `&default_database_url()?` at its call site and add `spawn_database_url_renders_the_shared_default_decision` <!-- completed: -->
+- [x] Add `config::non_default_database_url(canonical_path, default_url)` to `src/config.rs` with the table-driven test `non_default_database_url_is_none_only_for_the_canonical_default_path` <!-- completed: 2026-11-29T06:55 -->
+- [x] Make `spawn_database_url(canonical_path, default_url)` in `src/cli/member.rs` delegate to `non_default_database_url`, pass `&default_database_url()?` at its call site and add `spawn_database_url_renders_the_shared_default_decision` <!-- completed: 2026-11-29T06:55 -->
 
 ### Step 3: Action argv from the run identity
 
-- [ ] Add `database_url_args(canonical_path, default_url)` and change `action_database_args` to take `&RunRecord`, feeding it `database_identity_json.canonical_path` and `default_database_url()?` <!-- completed: -->
-- [ ] Update `member_capture_argv`, `review_stalled_delivery_action`, `reconcile_uncertain_input_action` and `stalled_delivery` to pass the run <!-- completed: -->
-- [ ] Append `action_database_args(run)?` to the permission/question `inspect_argv` in `director_action` <!-- completed: -->
+- [x] Add `database_url_args(canonical_path, default_url)` and change `action_database_args` to take `&RunRecord`, feeding it `database_identity_json.canonical_path` and `default_database_url()?` <!-- completed: 2026-11-29T06:55 -->
+- [x] Update `member_capture_argv`, `review_stalled_delivery_action`, `reconcile_uncertain_input_action` and `stalled_delivery` to pass the run <!-- completed: 2026-11-29T06:55 -->
+- [x] Append `action_database_args(run)?` to the permission/question `inspect_argv` in `director_action` <!-- completed: 2026-11-29T06:55 -->
 
 ### Step 4: Tests
 
-- [ ] Update the `versioned_events` `action` and `question_action` helpers and the blocker-record expected argv in `src/broker/runtime/events.rs` <!-- completed: -->
-- [ ] Add `database_url_args_render_the_shared_default_decision` <!-- completed: -->
-- [ ] Add `every_director_action_argv_ends_with_the_run_database_url` <!-- completed: -->
-- [ ] Add `events_revalidate_through_a_copied_or_moved_database_file` <!-- completed: -->
-- [ ] Add `an_event_persisted_through_a_non_canonical_path_carries_the_canonical_url` <!-- completed: -->
-- [ ] Convert `permission_inspect_names_the_run_database_identity_field_on_a_mismatch` in `src/runtime/input_client.rs` to a table over copied and moved files <!-- completed: -->
-- [ ] Fix any other expected action argv `mise //:test` reports <!-- completed: -->
+- [x] Update the `versioned_events` `action` and `question_action` helpers and the blocker-record expected argv in `src/broker/runtime/events.rs` <!-- completed: 2026-11-29T06:55 -->
+- [x] Add `database_url_args_render_the_shared_default_decision` <!-- completed: 2026-11-29T06:55 -->
+- [x] Add `every_director_action_argv_ends_with_the_run_database_url` <!-- completed: 2026-11-29T06:55 -->
+- [x] Add `events_revalidate_through_a_copied_or_moved_database_file` <!-- completed: 2026-11-29T06:55 -->
+- [x] Add `an_event_persisted_through_a_non_canonical_path_carries_the_canonical_url` <!-- completed: 2026-11-29T06:55 -->
+- [x] Convert `permission_inspect_names_the_run_database_identity_field_on_a_mismatch` in `src/runtime/input_client.rs` to a table over copied and moved files <!-- completed: 2026-11-29T06:55 -->
+- [x] Fix any other expected action argv `mise //:test` reports <!-- completed: 2026-11-29T06:55 -->
 
 ### Step 5: Verification
 
-- [ ] Run `mise //:test` and `mise //:lint` and confirm both pass <!-- completed: -->
-- [ ] Confirm no text in `SPEC.md` or `assets/skills/` still says a permission or question `inspect_argv` omits `--database-url` <!-- completed: -->
+- [x] Run `mise //:test` and `mise //:lint` and confirm both pass <!-- completed: 2026-11-29T06:57 -->
+- [x] Confirm no text in `SPEC.md` or `assets/skills/` still says a permission or question `inspect_argv` omits `--database-url` <!-- completed: 2026-11-29T06:57 -->
+
+---
+
+## Verification
+
+- `RUST_TEST_THREADS=8 mise //:test -- --quiet` passed with 1,555 passed and 11 ignored. An earlier concurrent run failed one existing Director pane delivery test. The test passed in isolation and in the full rerun.
+- `mise //:lint` passed.
+- Isolated CLI verification passed 16 `event show` checks, including copied, moved and symlinked databases. The stored argv and inbox bytes matched the event payload. The stored blocker argv opened the expected input receipt. Request-bound inspection refused both relocated databases, and action re-validation with an unset `HOME` reported the documented error.
 
 ---
 
