@@ -3416,6 +3416,8 @@ Terminal transport, classification and event storage are separate: database wait
 | Member/fleet deletion | Acquire the pane-input locks in the order §6.3 `member delete` and `fleet delete` specify, revalidate placement/run, request runner shutdown from a live recorded owner and finish pane/registry cleanup as those commands specify. Report any unconfirmed child cleanup explicitly. |
 | Restart or replacement | Create a fresh member/run after explicit reconciliation. Keep earlier episodes/events; a process generation never inherits an earlier pending request or causes automatic command re-execution. |
 
+Apply the same shutdown rules to descendants whose effective UID changes (for example, through `setuid`). Signal a descendant only when its process identity can be verified and the OS permits the signal. Report cleanup as incomplete when the runner cannot confirm termination.
+
 One shutdown clock starts at normal native-child exit, runner failure or termination request, and every wait shares its absolute deadlines:
 
 | Boundary | Action |
