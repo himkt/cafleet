@@ -1686,6 +1686,557 @@
     }
   },
   "screens": {
+    "claude-2.1.330-preview-stalls-staged-tmux-124-1": {
+      "native_version": "2.1.330",
+      "rows": 52,
+      "cols": 124,
+      "alternate_screen": true,
+      "screen_seq": 1,
+      "cursor_row": 48,
+      "cursor_col": 110,
+      "lines": [
+        "",
+        "\u001b[38;5;174m ▐\u001b[48;5;16m▛███▛█\u001b[39m\u001b[49m   \u001b[1mClaude Code\u001b[0m \u001b[38;5;246mv2.1.330\u001b[0m",
+        "\u001b[38;5;174m▝▜\u001b[48;5;16m█████\u001b[49m█▀\u001b[39m  \u001b[38;5;246mOpus 5.5 · Claude Enterprise\u001b[39m\u001b[0m",
+        "\u001b[38;5;174m ▝▝   ▝▝ \u001b[39m  \u001b[38;5;246m/tmp/work\u001b[39m\u001b[0m",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "                                                           \u001b[38;5;246m◐ medium · /effort ·\u001b[39m \u001b[38;5;220mUpdate available · run \u001b[1mmise upgrade claude\u001b[0m",
+        "\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+        "\u001b[39m❯ [cafleet msg 11 from 2 2026-11-29T04:34:09.027778+00:00] Synthetic delivery test. At your next turn, respond with\u001b[0m",
+        "  CLAUDE-REPRO-IDLE-COLOR-TMUX-RECHECK-1. Use text only. [cafleet] Resume your work if something was still running.",
+        "\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+        "\u001b[39m  \u001b[1m\u001b[38;5;231mOpus 5.5\u001b[0m\u001b[38;5;246m \u001b[2m|\u001b[0m\u001b[38;5;246m 📂 \u001b[38;5;221m/tmp/xxxxxxxxxxxxxxxxxxxxxxxxxxx\u001b[39m\u001b[0m",
+        "  \u001b[38;5;220m⏵⏵ auto mode on\u001b[38;5;246m (shift+tab to cycle)\u001b[39m\u001b[0m"
+      ],
+      "masked_rows": [],
+      "expected_observation": {
+        "observe": {
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "[cafleet msg 11 from 2 2026-11-29T04:34:09.027778+00:00] Synthetic delivery test. At your next turn, respond with",
+                {
+                  "break": true
+                },
+                "CLAUDE-REPRO-IDLE-COLOR-TMUX-RECHECK-1. Use text only. [cafleet] Resume your work if something was still running."
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      }
+    },
+    "claude-2.1.330-preview-stalls-submitted-tmux-124-1": {
+      "native_version": "2.1.330",
+      "rows": 52,
+      "cols": 124,
+      "alternate_screen": true,
+      "screen_seq": 1,
+      "cursor_row": 48,
+      "cursor_col": 2,
+      "lines": [
+        "",
+        "\u001b[38;5;174m ▐\u001b[48;5;16m▛███▛█\u001b[39m\u001b[49m   \u001b[1mClaude Code\u001b[0m \u001b[38;5;246mv2.1.330\u001b[0m",
+        "\u001b[38;5;174m▝▜\u001b[48;5;16m█████\u001b[49m█▀\u001b[39m  \u001b[38;5;246mOpus 5.5 · Claude Enterprise\u001b[39m\u001b[0m",
+        "\u001b[38;5;174m ▝▝   ▝▝ \u001b[39m  \u001b[38;5;246m/tmp/work\u001b[39m\u001b[0m",
+        "",
+        "",
+        "\u001b[38;5;246m\u001b[48;5;237m❯ \u001b[38;5;231m[cafleet msg 11 from 2 2026-11-29T04:34:09.027778+00:00] Synthetic delivery test. At your next turn, respond with \u001b[39m\u001b[0m",
+        "  \u001b[38;5;231mCLAUDE-REPRO-IDLE-COLOR-TMUX-RECHECK-1. Use text only. [cafleet] Resume your work if something was still running.\u001b[39m\u001b[0m",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "\u001b[38;5;174m\u001b[49m✢\u001b[39m \u001b[38;5;216mC\u001b[38;5;174momposing… \u001b[39m\u001b[0m",
+        "  \u001b[38;5;246mtmux focus-events off · add 'set -g focus-events on' to ~/.tmux.conf and r… ·\u001b[39m \u001b[38;5;220mUpdate available · run \u001b[1mmise upgrade claude\u001b[0m",
+        "\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+        "\u001b[38;5;246m❯ \u001b[39m\u001b[0m",
+        "\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+        "\u001b[39m  \u001b[1m\u001b[38;5;231mOpus 5.5\u001b[0m\u001b[38;5;246m \u001b[2m|\u001b[0m\u001b[38;5;246m 📂 \u001b[38;5;221m/tmp/xxxxxxxxxxxxxxxxxxxxxxxxxxx\u001b[39m\u001b[0m",
+        "  \u001b[38;5;220m⏵⏵ auto mode on\u001b[38;5;246m (shift+tab to cycle) · esc to interrupt\u001b[39m\u001b[0m"
+      ],
+      "masked_rows": [],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {}
+      }
+    },
+    "claude-2.1.330-preview-stalls-staged-herdr-117-1": {
+      "native_version": "2.1.330",
+      "rows": 38,
+      "cols": 117,
+      "alternate_screen": null,
+      "screen_seq": 1,
+      "cursor_row": null,
+      "cursor_col": null,
+      "lines": [
+        "",
+        "\u001b[0m\u001b[38;2;215;119;87m ▐\u001b[0m\u001b[38;2;215;119;87m\u001b[48;2;0;0;0m▛███▛█   \u001b[0m\u001b[1mClaude Code \u001b[0m\u001b[38;2;153;153;153mv2.1.330\u001b[0m",
+        "\u001b[0m\u001b[38;2;215;119;87m▝▜\u001b[0m\u001b[38;2;215;119;87m\u001b[48;2;0;0;0m█████\u001b[0m\u001b[38;2;215;119;87m█▀  \u001b[0m\u001b[38;2;153;153;153mOpus 5.5 · Claude Enterprise\u001b[0m",
+        "\u001b[0m\u001b[38;2;215;119;87m ▝▝   ▝▝   \u001b[0m\u001b[38;2;153;153;153m/tmp/work\u001b[0m",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "\u001b[0m\u001b[38;2;136;136;136m─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+        "❯ [cafleet msg 8 from 2 2026-11-29T04:35:56.770469+00:00] Synthetic delivery test. At your next turn, respond with",
+        "  CLAUDE-REPRO-IDLE-COLOR-HERDR-RECHECK-1. Use text only. [cafleet] Resume your work if something was still",
+        "  running.",
+        "\u001b[0m\u001b[38;2;136;136;136m─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+        "  \u001b[0m\u001b[1m\u001b[38;2;255;255;255mOpus 5.5\u001b[0m\u001b[38;2;153;153;153m \u001b[0m\u001b[2m\u001b[38;2;153;153;153m|\u001b[0m\u001b[38;2;153;153;153m 📂 \u001b[0m\u001b[38;2;255;200;60m/tmp/xxxxxxxxxxxxxxxxxxxxxxxxxxx\u001b[0m",
+        "  \u001b[0m\u001b[38;2;255;193;7m⏵⏵ auto mode on\u001b[0m\u001b[38;2;153;153;153m (shift+tab to cycle)\u001b[0m"
+      ],
+      "masked_rows": [],
+      "expected_observation": {
+        "observe": {
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "[cafleet msg 8 from 2 2026-11-29T04:35:56.770469+00:00] Synthetic delivery test. At your next turn, respond with",
+                {
+                  "break": true
+                },
+                "CLAUDE-REPRO-IDLE-COLOR-HERDR-RECHECK-1. Use text only. [cafleet] Resume your work if something was still",
+                {
+                  "break": true
+                },
+                "running."
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      },
+      "multiplexer": "herdr"
+    },
+    "claude-2.1.330-preview-stalls-submitted-herdr-117-1": {
+      "native_version": "2.1.330",
+      "rows": 38,
+      "cols": 117,
+      "alternate_screen": null,
+      "screen_seq": 1,
+      "cursor_row": null,
+      "cursor_col": null,
+      "lines": [
+        "",
+        "\u001b[0m\u001b[38;2;215;119;87m ▐\u001b[0m\u001b[38;2;215;119;87m\u001b[48;2;0;0;0m▛███▛█   \u001b[0m\u001b[1mClaude Code \u001b[0m\u001b[38;2;153;153;153mv2.1.330\u001b[0m",
+        "\u001b[0m\u001b[38;2;215;119;87m▝▜\u001b[0m\u001b[38;2;215;119;87m\u001b[48;2;0;0;0m█████\u001b[0m\u001b[38;2;215;119;87m█▀  \u001b[0m\u001b[38;2;153;153;153mOpus 5.5 · Claude Enterprise\u001b[0m",
+        "\u001b[0m\u001b[38;2;215;119;87m ▝▝   ▝▝   \u001b[0m\u001b[38;2;153;153;153m/tmp/work\u001b[0m",
+        "",
+        "",
+        "\u001b[0m\u001b[38;2;153;153;153m\u001b[48;2;55;55;55m❯ \u001b[0m\u001b[38;2;255;255;255m\u001b[48;2;55;55;55m[cafleet msg 8 from 2 2026-11-29T04:35:56.770469+00:00] Synthetic delivery test. At your next turn, respond with \u001b[0m\u001b[48;2;55;55;55m  \u001b[0m",
+        "\u001b[0m\u001b[48;2;55;55;55m  \u001b[0m\u001b[38;2;255;255;255m\u001b[48;2;55;55;55mCLAUDE-REPRO-IDLE-COLOR-HERDR-RECHECK-1. Use text only. [cafleet] Resume your work if something was still running.\u001b[0m\u001b[48;2;55;55;55m \u001b[0m",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "\u001b[0m\u001b[38;2;215;119;87m✽\u001b[0m \u001b[0m\u001b[38;2;215;119;87mP\u001b[0m\u001b[38;2;235;159;127mera\u001b[0m\u001b[38;2;215;119;87mmbulating… \u001b[0m",
+        "                                                                         \u001b[0m\u001b[38;2;255;193;7mUpdate available · run \u001b[0m\u001b[1m\u001b[38;2;255;193;7mmise upgrade claude\u001b[0m",
+        "\u001b[0m\u001b[38;2;136;136;136m─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+        "\u001b[0m\u001b[38;2;153;153;153m❯ \u001b[0m",
+        "\u001b[0m\u001b[38;2;136;136;136m─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+        "  \u001b[0m\u001b[1m\u001b[38;2;255;255;255mOpus 5.5\u001b[0m\u001b[38;2;153;153;153m \u001b[0m\u001b[2m\u001b[38;2;153;153;153m|\u001b[0m\u001b[38;2;153;153;153m 📂 \u001b[0m\u001b[38;2;255;200;60m/tmp/xxxxxxxxxxxxxxxxxxxxxxxxxxx\u001b[0m",
+        "  \u001b[0m\u001b[38;2;255;193;7m⏵⏵ auto mode on\u001b[0m\u001b[38;2;153;153;153m (shift+tab to cycle) · esc to interrupt\u001b[0m"
+      ],
+      "masked_rows": [],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {}
+      },
+      "multiplexer": "herdr"
+    },
+    "claude-2.1.330-preview-stalls-goal-queue-tmux-124-1": {
+      "native_version": "2.1.330",
+      "rows": 52,
+      "cols": 124,
+      "alternate_screen": true,
+      "screen_seq": 1,
+      "cursor_row": 48,
+      "cursor_col": 2,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "\u001b[38;5;246m❯ [cafleet msg 999 from 2 2026-11-29T04:30:02.962354+00:00] Synthetic replay preview. Keep writing.\u001b[39m\u001b[0m",
+        "\u001b[38;5;246m\u001b[49m  ⎿  Queued · ctrl+x ctrl+s to send now\u001b[39m\u001b[0m",
+        "                                                          \u001b[38;5;153m◎ /goal active (1m)\u001b[38;5;246m ·\u001b[39m \u001b[38;5;220mUpdate available · run \u001b[1mmise upgrade claude\u001b[0m",
+        "\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+        "\u001b[38;5;246m❯ \u001b[2m\u001b[39mPress up to edit queued messages\u001b[0m",
+        "\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+        "\u001b[39m  \u001b[1m\u001b[38;5;231mOpus 5.5\u001b[0m\u001b[38;5;246m \u001b[2m|\u001b[0m\u001b[38;5;246m 📂 \u001b[38;5;221m/tmp/xxxxxxxxxxxxxxxxxxxxxxxxxxx\u001b[38;5;246m \u001b[2m|\u001b[0m\u001b[38;5;246m \u001b[38;5;42m○ 31.1K/1M (3%)\u001b[39m\u001b[0m",
+        "  \u001b[38;5;220m⏵⏵ auto mode on\u001b[38;5;246m (shift+tab to cycle) · esc to interrupt\u001b[39m\u001b[0m"
+      ],
+      "masked_rows": [
+        {
+          "row": 0,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 4,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 14,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 16,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 17,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 19,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 20,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 22,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 23,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 25,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 26,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 28,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 29,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 30,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 32,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 33,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 35,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 37,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 39,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 41,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 42,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_empty",
+          "rule_id": "claude-suggestion-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_empty",
+          "rule_id": "claude-suggestion-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "Press up to edit queued messages"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      }
+    },
     "claude-2.1.302-default-permission-1": {
       "native_version": "2.1.302",
       "rows": 36,

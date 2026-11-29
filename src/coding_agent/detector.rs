@@ -94,12 +94,53 @@ pub(crate) enum DirectorQueueEvidence {
     Unavailable,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirectorTranscriptEvidence {
+    Absent,
+    Present,
+    Unavailable,
+}
+
+pub(crate) struct DirectorTranscriptAnchor {
+    viewport: (u16, u16, u16),
+    first_row: u16,
+    history: Vec<String>,
+    appended_rows: usize,
+}
+
+impl DirectorTranscriptAnchor {
+    fn continues(&self, before: &Self) -> bool {
+        if self.viewport != before.viewport || self.first_row > before.first_row {
+            return false;
+        }
+        let Some(clipped_rows) = before.history.len().checked_sub(self.history.len()) else {
+            return false;
+        };
+        let displacement = usize::from(before.first_row - self.first_row) + clipped_rows;
+        if displacement > self.appended_rows || !before.history.ends_with(&self.history) {
+            return false;
+        }
+        // The terminal can scroll old rows off the top. A repeated overlap cannot identify
+        // which occurrence preceded the newly painted input.
+        clipped_rows == 0
+            || (self.first_row == 0
+                && before
+                    .history
+                    .windows(self.history.len())
+                    .filter(|rows| *rows == self.history)
+                    .nth(1)
+                    .is_none())
+    }
+}
+
 pub(crate) struct DirectorComposerObservation {
     pub(crate) kind: ObservationKind,
     pub(crate) region: Option<ScreenRegion>,
     pub(crate) live: Option<LiveComposer>,
     pub(crate) comparison: Option<CompareOutcome>,
     pub(crate) queue: DirectorQueueEvidence,
+    pub(crate) transcript: DirectorTranscriptEvidence,
+    pub(crate) transcript_anchor: Option<DirectorTranscriptAnchor>,
 }
 
 impl DirectorComposerObservation {
@@ -110,7 +151,19 @@ impl DirectorComposerObservation {
             live: None,
             comparison: None,
             queue: DirectorQueueEvidence::Unavailable,
+            transcript: DirectorTranscriptEvidence::Unavailable,
+            transcript_anchor: None,
         }
+    }
+
+    pub(crate) fn transcript_confirms(&self, before: &Self) -> bool {
+        self.transcript == DirectorTranscriptEvidence::Present
+            && before.transcript == DirectorTranscriptEvidence::Absent
+            && self
+                .transcript_anchor
+                .as_ref()
+                .zip(before.transcript_anchor.as_ref())
+                .is_some_and(|(after, before)| after.continues(before))
     }
 }
 #[derive(Clone)]
@@ -395,6 +448,7 @@ fn codex_visible_rows_cap(rows: u16) -> u16 {
 
 const CODEX_MODAL_TAIL_ROWS: u16 = 24;
 const CLAUDE_QUEUE_GAP_ROWS: u16 = 11;
+const CLAUDE_UPDATE_HINT: &str = "Update available · run mise upgrade claude";
 
 struct DirectorRows<'a> {
     screen: &'a ScreenSnapshot,
@@ -438,6 +492,29 @@ impl<'a> DirectorRows<'a> {
         let (before, _) = self.at(row).split_once(needle)?;
         let column = unicode_width::UnicodeWidthStr::width(before);
         self.screen.screen.cell(row, u16::try_from(column).ok()?)
+    }
+
+    fn text_cells(&self, row: u16, before: &str, text: &str) -> impl Iterator<Item = &vt100::Cell> {
+        let start = before.len();
+        let end = start + text.len();
+        assert!(
+            end <= self.at(row).len(),
+            "style range fits the painted row"
+        );
+        (0..self.screen.cols)
+            .map(move |col| self.cell(row, col))
+            .filter(|cell| !cell.is_wide_continuation())
+            .scan(0, move |offset, cell| {
+                let at = *offset;
+                *offset += cell.contents().len().max(1);
+                (at < end).then_some((at, cell))
+            })
+            .filter_map(move |(at, cell)| (at >= start).then_some(cell))
+    }
+
+    fn has_foreground(&self, row: u16, before: &str, text: &str, color: vt100::Color) -> bool {
+        self.text_cells(row, before, text)
+            .all(|cell| cell.fgcolor() == color)
     }
 
     fn cursor_inside(&self, editable: ScreenRegion) -> bool {
@@ -570,11 +647,86 @@ impl<'a> DirectorRows<'a> {
             && self.cell_at_text(row, "f2").is_some_and(vt100::Cell::bold)
     }
 
-    fn codex_queue_hint(&self, row: u16) -> bool {
-        self.at(row)
+    fn codex_queue_hint(&self, row: u16) -> Option<bool> {
+        let text = self.at(row);
+        let key = text.trim_start_matches(' ').split(' ').next();
+        if !matches!(key, Some("t" | "ta" | "tab")) {
+            return None;
+        }
+        let tail = text
             .strip_prefix("  tab to queue message")
-            .is_some_and(|tail| tail.is_empty() || self.codex_warning_footer(row))
-            && self.cell(row, 2).bold()
+            .or_else(|| text.strip_prefix("  tab to queue"));
+        Some(tail.is_some_and(|tail| {
+            let label = tail.trim_start_matches(' ');
+            (2..5).all(|col| {
+                let key = self.cell(row, col);
+                key.bold() && !key.dim() && !key.inverse()
+            }) && (tail.is_empty()
+                || (label.len() < tail.len()
+                    && (label.starts_with("⚠ ") && self.codex_warning_footer(row)
+                        || self.codex_right_slot(row, text, label))))
+        }))
+    }
+
+    fn codex_right_slot(&self, row: u16, text: &str, label: &str) -> bool {
+        use unicode_width::UnicodeWidthStr;
+
+        const TOKENS: &str = r"(?:[0-9]+|[0-9]+(?:\.[0-9]{1,2})?[KMBT])";
+        static LABEL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            let time = r"(?:[0-9]+[sm]|[0-9]+h(?: [0-9]+m)?|[0-9]+d [0-9]+h [0-9]+m)";
+            regex::Regex::new(&format!(
+                r"\A(?:Pursuing goal(?: \((?:{time}|{TOKENS} / {TOKENS})\))?|Goal achieved(?: \((?:{time}|{TOKENS} tokens)\))?)\z"
+            ))
+            .expect("valid Codex goal label grammar")
+        });
+        static CONTEXT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(&format!(
+                r"\A(?:(?:0|[1-9][0-9]?|100)% context left|{TOKENS} used)\z"
+            ))
+            .expect("valid Codex context usage grammar")
+        });
+        let Some(inset @ 0..=2) = usize::from(self.screen.painted_cols).checked_sub(text.width())
+        else {
+            return false;
+        };
+        let context_inset =
+            inset <= 1 || (self.screen.cursor.is_none() && self.screen.alternate_screen.is_none());
+        let secondary = self.cell(row, 5).fgcolor();
+        let has_style = |before, field, foreground| {
+            self.text_cells(row, before, field).all(|cell| {
+                cell.fgcolor() == foreground
+                    && cell.bgcolor() == vt100::Color::Default
+                    && !cell.bold()
+                    && !cell.dim()
+                    && !cell.inverse()
+            })
+        };
+        let slot_start = text.len() - label.len();
+        if CONTEXT.is_match(label) {
+            return context_inset && has_style(&text[..slot_start], label, secondary);
+        }
+        let goal = if let Some((goal, context)) = label.split_once(" · ") {
+            if !context_inset
+                || !CONTEXT.is_match(context)
+                || !has_style(
+                    &text[..slot_start + goal.len()],
+                    &label[goal.len()..],
+                    secondary,
+                )
+            {
+                return false;
+            }
+            goal
+        } else {
+            if inset > 1 {
+                return false;
+            }
+            label
+        };
+        LABEL.is_match(goal)
+            && [vt100::Color::Default, vt100::Color::Idx(5)]
+                .into_iter()
+                .any(|foreground| has_style(&text[..slot_start], goal, foreground))
     }
 
     fn codex_status_items(&self, row: u16) -> bool {
@@ -607,10 +759,12 @@ impl<'a> DirectorRows<'a> {
         let mut items = false;
         let mut anchor = false;
         for row in first..self.range().end {
-            if self.codex_shortcuts(row)
-                || self.codex_warning_footer(row)
-                || self.codex_queue_hint(row)
-            {
+            if let Some(verified) = self.codex_queue_hint(row) {
+                if !verified {
+                    return false;
+                }
+                anchor = true;
+            } else if self.codex_shortcuts(row) || self.codex_warning_footer(row) {
                 anchor = true;
             } else if !anchor && self.codex_status_items(row) {
                 items = true;
@@ -687,15 +841,12 @@ impl<'a> DirectorRows<'a> {
             .filter_map(|top| {
                 let bottom = (top + 1..self.range().end).find(|&row| !edit(row))?;
                 let footer = bottom + 1;
+                let gutter = self.cell(top, 0).fgcolor();
                 if bottom - top > max_rows
                     || !self.range().contains(&footer)
                     || !self.at(bottom).is_empty()
-                    || !mode.is_match(self.at(footer))
-                    || !self.at(footer).ends_with(" · ctrl+p menu")
-                    || !self
-                        .cell_at_text(footer, "ctrl+p")
-                        .is_some_and(|cell| cell.fgcolor() == vt100::Color::Rgb(238, 238, 238))
-                    || !matches!(self.cell(top, 0).fgcolor(), vt100::Color::Rgb(..))
+                    || !matches!(gutter, vt100::Color::Rgb(..))
+                    || !self.opencode_mode_line(footer, mode, gutter)
                 {
                     return None;
                 }
@@ -705,6 +856,71 @@ impl<'a> DirectorRows<'a> {
                 })
             })
             .collect()
+    }
+
+    fn opencode_mode_line(&self, row: u16, mode: &regex::Regex, gutter: vt100::Color) -> bool {
+        const KEY: vt100::Color = vt100::Color::Rgb(238, 238, 238);
+        const SECONDARY: vt100::Color = vt100::Color::Rgb(128, 128, 128);
+        const SEPARATOR: &str = " · ";
+
+        let text = self.at(row);
+        if !mode.is_match(text) {
+            return false;
+        }
+        if text.ends_with(" · ctrl+p menu") {
+            return self
+                .cell_at_text(row, "ctrl+p")
+                .is_some_and(|cell| cell.fgcolor() == KEY);
+        }
+
+        let Some((busy, tail)) = text.split_once(SEPARATOR) else {
+            return false;
+        };
+        let Some((spinner, key)) = busy.split_once(' ') else {
+            return false;
+        };
+        if spinner.chars().count() != 1
+            || !matches!(key, "esc interrupt" | "esc stop")
+            || !self.has_foreground(row, &busy[..spinner.len() + 1], key, KEY)
+            || !self.has_foreground(row, busy, SEPARATOR, SECONDARY)
+        {
+            return false;
+        }
+        let (tail, prefix) = if let Some(pending) = tail.strip_prefix("ctrl+x q ") {
+            let Some((count, rest)) = pending.split_once(" pending · ") else {
+                return false;
+            };
+            let prefix = &text[..text.len() - tail.len()];
+            let key = "ctrl+x q";
+            let mode_start = text.len() - rest.len();
+            if count.is_empty()
+                || count.starts_with('0')
+                || !count.bytes().all(|byte| byte.is_ascii_digit())
+                || !self.has_foreground(row, prefix, key, KEY)
+                || !self.has_foreground(
+                    row,
+                    &text[..prefix.len() + key.len()],
+                    &text[prefix.len() + key.len()..mode_start],
+                    SECONDARY,
+                )
+            {
+                return false;
+            }
+            (rest, &text[..mode_start])
+        } else {
+            (tail, &text[..text.len() - tail.len()])
+        };
+        let Some((agent, _)) = tail.split_once(SEPARATOR) else {
+            return false;
+        };
+        mode.is_match(tail)
+            && self.has_foreground(row, prefix, agent, gutter)
+            && self.has_foreground(
+                row,
+                &text[..prefix.len() + agent.len()],
+                SEPARATOR,
+                SECONDARY,
+            )
     }
 
     fn codex_partial_approval(&self, mut rows: std::ops::Range<u16>) -> bool {
@@ -806,6 +1022,62 @@ impl<'a> DirectorRows<'a> {
             .collect()
     }
 
+    fn claude_update_hint(&self, row: u16, default_color: bool) -> Option<&str> {
+        let prefix = self.at(row).strip_suffix(CLAUDE_UPDATE_HINT)?;
+        let color = self
+            .text_cells(row, prefix, CLAUDE_UPDATE_HINT)
+            .next()
+            .expect("Claude update hint has painted cells")
+            .fgcolor();
+        (matches!(
+            color,
+            vt100::Color::Idx(220) | vt100::Color::Rgb(255, 193, 7)
+        ) || (default_color && color == vt100::Color::Default))
+            .then_some(prefix)
+    }
+
+    fn claude_queue_chrome(&self, row: u16, default_color: bool) -> bool {
+        let Some(prefix) = self.claude_update_hint(row, default_color) else {
+            return false;
+        };
+        if prefix.trim_start().is_empty() {
+            return true;
+        }
+        let Some(before_separator) = prefix.strip_suffix(" · ") else {
+            return false;
+        };
+        let badge = before_separator.trim_start_matches(' ');
+        let padding = &before_separator[..before_separator.len() - badge.len()];
+        static BADGE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"\A◎ /goal active(?: \([0-9]+[dhms](?: [0-9]+[hms])*\))?\z")
+                .expect("valid Claude goal badge grammar")
+        });
+        BADGE.is_match(badge)
+            && [
+                (
+                    vt100::Color::Idx(153),
+                    vt100::Color::Idx(246),
+                    vt100::Color::Idx(220),
+                ),
+                (
+                    vt100::Color::Rgb(161, 168, 227),
+                    vt100::Color::Rgb(153, 153, 153),
+                    vt100::Color::Rgb(255, 193, 7),
+                ),
+            ]
+            .into_iter()
+            .any(|(goal, separator, update)| {
+                self.has_foreground(row, padding, badge, goal)
+                    && self.has_foreground(
+                        row,
+                        &prefix[..before_separator.len() + 1],
+                        "·",
+                        separator,
+                    )
+                    && self.has_foreground(row, prefix, CLAUDE_UPDATE_HINT, update)
+            })
+    }
+
     fn claude_queue(&self, top: u16, literal: &str) -> DirectorQueueEvidence {
         use DirectorQueueEvidence::{Absent, Present, Unavailable};
 
@@ -814,15 +1086,11 @@ impl<'a> DirectorRows<'a> {
         }
         let default_color = self.cell(top - 1, 0).fgcolor() == vt100::Color::Default;
         let mut rows = (0..top - 1).rev();
-        if rows.clone().next().is_some_and(|row| {
-            self.at(row).trim_start() == "Update available · run mise upgrade claude"
-                && self.cell_at_text(row, "Update").is_some_and(|cell| {
-                    matches!(
-                        cell.fgcolor(),
-                        vt100::Color::Idx(220) | vt100::Color::Rgb(255, 193, 7)
-                    ) || (default_color && cell.fgcolor() == vt100::Color::Default)
-                })
-        }) {
+        if rows
+            .clone()
+            .next()
+            .is_some_and(|row| self.claude_queue_chrome(row, default_color))
+        {
             rows.next();
         }
         let mut gap = 0;
@@ -889,6 +1157,141 @@ impl<'a> DirectorRows<'a> {
             echo.push(continuation);
         }
         Unavailable
+    }
+
+    fn claude_transcript_chrome(&self, row: u16, opening: u16) -> bool {
+        use unicode_width::UnicodeWidthStr;
+        use vt100::Color::{Default, Idx, Rgb};
+
+        const EFFORT: &str = "◐ medium · /effort";
+        let text = self.at(row);
+        let content = text.trim_start_matches(' ');
+        let padding = &text[..text.len() - content.len()];
+        if padding.is_empty() || text.width() + 2 != self.at(opening).width() {
+            return false;
+        }
+        let (effort, update_prefix) = match content.strip_suffix(CLAUDE_UPDATE_HINT) {
+            None if content == EFFORT => (EFFORT, None),
+            Some("") => ("", Some(padding)),
+            Some(prefix) if prefix.strip_suffix(" · ") == Some(EFFORT) => {
+                let update_prefix = &text[..text.len() - CLAUDE_UPDATE_HINT.len()];
+                (&prefix[..prefix.len() - 1], Some(update_prefix))
+            }
+            _ => return false,
+        };
+        let native_style = |cell: &vt100::Cell, color| {
+            cell.fgcolor() == color && cell.bgcolor() == Default && !cell.dim() && !cell.inverse()
+        };
+        [(Idx(246), Idx(220)), (Rgb(153, 153, 153), Rgb(255, 193, 7))]
+            .into_iter()
+            .any(|(gray, yellow)| {
+                self.text_cells(row, padding, effort)
+                    .all(|cell| native_style(cell, gray) && !cell.bold())
+                    && update_prefix.is_none_or(|prefix| {
+                        (effort.is_empty()
+                            || self
+                                .text_cells(row, &prefix[..prefix.len() - 1], " ")
+                                .all(|cell| {
+                                    !cell.bold()
+                                        && (native_style(cell, Default) || native_style(cell, gray))
+                                }))
+                            && self
+                                .text_cells(row, prefix, CLAUDE_UPDATE_HINT)
+                                .all(|cell| native_style(cell, yellow))
+                    })
+            })
+    }
+
+    fn claude_transcript_anchor(
+        &self,
+        end: u16,
+        appended_rows: usize,
+    ) -> Option<DirectorTranscriptAnchor> {
+        let first_row = (0..end).find(|&row| !self.at(row).is_empty())?;
+        let last_row = (first_row..end).rfind(|&row| !self.at(row).is_empty())?;
+        Some(DirectorTranscriptAnchor {
+            viewport: (self.screen.rows, self.screen.cols, self.screen.painted_cols),
+            first_row,
+            history: self.text[usize::from(first_row)..=usize::from(last_row)].to_vec(),
+            appended_rows,
+        })
+    }
+
+    fn claude_transcript_input(&self, row: u16, end: u16) -> Option<Vec<&str>> {
+        use vt100::Color::{Default, Idx, Rgb};
+
+        let first = self.at(row).strip_prefix("❯ ")?;
+        let (payload, background) = match self.cell(row, 0).fgcolor() {
+            Idx(246) => (Idx(231), Idx(237)),
+            Rgb(153, 153, 153) => (Rgb(255, 255, 255), Rgb(55, 55, 55)),
+            _ => return None,
+        };
+        if first.is_empty()
+            || self.cell(row, 0).bgcolor() != background
+            || self.cell(row, 1).bgcolor() != background
+            || !self
+                .text_cells(row, "❯ ", first)
+                .all(|cell| cell.fgcolor() == payload && cell.bgcolor() == background)
+        {
+            return None;
+        }
+        let mut input = vec![first];
+        for row in row + 1..end {
+            let Some(continuation) = self.at(row).strip_prefix("  ") else {
+                break;
+            };
+            // tmux can leave the prior physical row's background implicit in its capture.
+            if continuation.is_empty()
+                || !self.text_cells(row, "  ", continuation).all(|cell| {
+                    cell.fgcolor() == payload
+                        && (cell.bgcolor() == background
+                            || (background == Idx(237) && cell.bgcolor() == Default))
+                })
+            {
+                break;
+            }
+            input.push(continuation);
+        }
+        Some(input)
+    }
+
+    fn claude_transcript(
+        &self,
+        top: u16,
+        literal: &str,
+        cleared: bool,
+    ) -> (DirectorTranscriptEvidence, Option<DirectorTranscriptAnchor>) {
+        use DirectorTranscriptEvidence::{Absent, Present, Unavailable};
+
+        if !self.whole() {
+            return (Unavailable, None);
+        }
+        let opening = top - 1;
+        let end = if opening > 0 && self.claude_transcript_chrome(opening - 1, opening) {
+            opening - 1
+        } else {
+            opening
+        };
+        let mut latest = true;
+        for row in (0..end).rev() {
+            if let Some(input) = self.claude_transcript_input(row, end) {
+                if matches_word_wrapped_rows(literal, &input) {
+                    let anchor = if latest && cleared {
+                        let appended_rows =
+                            (row..end).filter(|&row| !self.at(row).is_empty()).count();
+                        self.claude_transcript_anchor(row, appended_rows)
+                    } else {
+                        None
+                    };
+                    return (Present, anchor);
+                }
+                latest = false;
+            }
+        }
+        match self.claude_transcript_anchor(end, 0) {
+            Some(anchor) => (Absent, Some(anchor)),
+            None => (Unavailable, None),
+        }
     }
 }
 
@@ -1527,7 +1930,8 @@ impl Detector {
                     && rows.opencode_empty_padding(editable.top)));
         if empty
             && locator == DirectorComposerLocator::CodexEditor
-            && (editable.bottom + 1..screen.covered_rows.end).any(|row| rows.codex_queue_hint(row))
+            && (editable.bottom + 1..screen.covered_rows.end)
+                .any(|row| rows.codex_queue_hint(row) == Some(true))
         {
             return Ok(DirectorComposerObservation::without_editor(
                 ObservationKind::Unknown,
@@ -1565,11 +1969,17 @@ impl Detector {
                     other => other,
                 })
             });
-        let queue = match (locator, literal, clipped) {
+        let (queue, transcript, transcript_anchor) = match (locator, literal, clipped) {
             (DirectorComposerLocator::ClaudeFrame, Some(literal), false) => {
-                rows.claude_queue(editable.top, literal)
+                let (transcript, anchor) =
+                    rows.claude_transcript(editable.top, literal, empty || (single_row && bare));
+                (rows.claude_queue(editable.top, literal), transcript, anchor)
             }
-            _ => DirectorQueueEvidence::Unavailable,
+            _ => (
+                DirectorQueueEvidence::Unavailable,
+                DirectorTranscriptEvidence::Unavailable,
+                None,
+            ),
         };
         let kind = if empty {
             ObservationKind::ComposerEmpty
@@ -1584,6 +1994,8 @@ impl Detector {
             live: (!clipped).then_some(live),
             comparison,
             queue,
+            transcript,
+            transcript_anchor,
         })
     }
 
@@ -2227,8 +2639,11 @@ mod tests {
         use super::{codex_form, native_screen};
         use crate::broker::runtime::InteractionClass;
         use crate::coding_agent::CodingAgent;
+        use crate::coding_agent::catalog::test_support::bundled_fixture_value;
         use crate::coding_agent::catalog::{CompareOutcome, LiteralFraming, ProfileCatalog};
-        use crate::coding_agent::detector::test_support::replay_as_captured;
+        use crate::coding_agent::detector::test_support::{
+            fixture_alternate, fixture_cursor, fixture_lines, fixture_size, replay_as_captured,
+        };
         use crate::coding_agent::geometry::Headroom;
         use crate::multiplexer::{DirectorScreenCapture, ScreenCapture};
         use crate::runtime::{ScreenSnapshot, TerminalState};
@@ -2268,6 +2683,30 @@ mod tests {
                 },
                 first_row,
                 end_row: height,
+            })
+            .unwrap()
+        }
+
+        fn captured(
+            fixture: &str,
+            first_row: u16,
+            change: impl FnOnce(&mut Vec<String>),
+        ) -> ScreenSnapshot {
+            let mut lines = fixture_lines(fixture);
+            change(&mut lines);
+            let size = fixture_size(fixture);
+            let value = bundled_fixture_value(fixture);
+            let cursor = fixture_cursor(value);
+            TerminalState::replay_director(&DirectorScreenCapture {
+                screen: ScreenCapture {
+                    rows: size.rows,
+                    cols: size.cols,
+                    cursor,
+                    alternate_screen: cursor.map(|_| fixture_alternate(value)),
+                    body: format!("{}\n", lines[usize::from(first_row)..].join("\n")),
+                },
+                first_row,
+                end_row: size.rows,
             })
             .unwrap()
         }
@@ -2713,6 +3152,251 @@ mod tests {
         }
 
         #[test]
+        fn codex_goal_queue_hint_verifies_the_same_staged_literal_in_full_and_suffix_frames() {
+            let literal = "draft status probe";
+            let left = "  \x1b[1mtab\x1b[0m to queue message";
+            let cases = [
+                ("running", left, "Pursuing goal (1s)", true),
+                ("repainted", left, "Pursuing goal (5s)", true),
+                ("completed", left, "Goal achieved (6s)", true),
+                (
+                    "active token budget",
+                    left,
+                    "Pursuing goal (1.2K / 8K)",
+                    true,
+                ),
+                (
+                    "completed token budget",
+                    left,
+                    "Goal achieved (1.2K tokens)",
+                    true,
+                ),
+                (
+                    "compact queue",
+                    "  \x1b[1mtab\x1b[0m to queue",
+                    "Pursuing goal",
+                    true,
+                ),
+                ("unrelated suffix", left, "Running another command", false),
+                ("truncated goal", left, "Pursuing goal (1s", false),
+                (
+                    "truncated left",
+                    "  \x1b[1mtab\x1b[0m to queu",
+                    "Pursuing goal (1s)",
+                    false,
+                ),
+                (
+                    "unstyled left",
+                    "  tab to queue message",
+                    "Pursuing goal (1s)",
+                    false,
+                ),
+            ];
+            let fixture = "codex-0.171.0-preview-stalls-goal-staged-tmux-120-1";
+            for (name, left, right, complete) in cases {
+                let visible_left = left.replace("\x1b[1m", "").replace("\x1b[0m", "");
+                let padding = 119 - visible_left.len() - right.len();
+                for first_row in [0, 36] {
+                    let screen = captured(fixture, first_row, |rows| {
+                        rows[43] = format!("{left}{:padding$}{right} ", "");
+                    });
+                    let result = observe(CodingAgent::Codex, &screen, Some(literal));
+                    assert_eq!(
+                        result.comparison == Some(CompareOutcome::Complete),
+                        complete,
+                        "{name}, first row {first_row}"
+                    );
+                    if complete {
+                        assert_eq!(
+                            result.region,
+                            editable(40, 41),
+                            "{name}, first row {first_row}"
+                        );
+                    }
+                    let draft = observe(CodingAgent::Codex, &screen, None);
+                    assert_ne!(
+                        draft.kind,
+                        ObservationKind::ComposerEmpty,
+                        "{name}, first row {first_row}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn codex_queue_footer_uses_native_fields_for_initial_and_staged_checks() {
+            let literal = "review the changes";
+            let queue = "  tab to queue message";
+            let left = queue.replacen("tab", "\x1b[1mtab\x1b[0m", 1);
+            let right_width = 119 - queue.len();
+            let goal = "Goal achieved (1.2K tokens)";
+            let active_goal = "Pursuing goal (1s)";
+            let context = "100% context left";
+            let goal_padding = right_width - format!("{active_goal} · {context}").chars().count();
+            let clipped_queue = |key: &str| {
+                let right_width = 119 - 2 - key.len();
+                format!("  \x1b[1m{key}\x1b[0m{goal:>right_width$} ")
+            };
+            let cases = [
+                ("clipped key t", clipped_queue("t"), false, false),
+                ("clipped key ta", clipped_queue("ta"), false, false),
+                ("clipped key tab", clipped_queue("tab"), false, false),
+                (
+                    "unstyled tab with token suffix",
+                    format!("{queue}{goal:>right_width$} "),
+                    false,
+                    false,
+                ),
+                (
+                    "misplaced goal with token suffix",
+                    format!("{left}   {goal}"),
+                    false,
+                    false,
+                ),
+                (
+                    "right-aligned goal with token suffix",
+                    format!("{left}{goal:>right_width$} "),
+                    false,
+                    true,
+                ),
+                (
+                    "right-aligned context after goal",
+                    format!(
+                        "{left}{:goal_padding$}\x1b[38;5;5m{active_goal}\x1b[39m · {context} ",
+                        ""
+                    ),
+                    false,
+                    true,
+                ),
+                (
+                    "right-aligned context alone",
+                    format!("{left}{context:>right_width$} "),
+                    false,
+                    true,
+                ),
+                (
+                    "shortcut footer with context",
+                    format!("{}{context:>87} ", codex_footer()),
+                    true,
+                    true,
+                ),
+            ];
+            for (name, footer, empty, complete) in cases {
+                for start in [0, 36] {
+                    let mut rows = vec![String::new(); 44];
+                    rows[43] = footer.clone();
+                    rows[41] = "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m".into();
+                    let initial = replay(&rows, 44, start, Some((41, 2)), Some(true));
+                    assert_eq!(
+                        observe(CodingAgent::Codex, &initial, None).kind
+                            == ObservationKind::ComposerEmpty,
+                        empty,
+                        "{name}, first row {start}"
+                    );
+                    rows[41] = format!("\x1b[1m›\x1b[0m {literal}");
+                    let staged = replay(&rows, 44, start, Some((41, 20)), Some(true));
+                    assert_eq!(
+                        observe(CodingAgent::Codex, &staged, Some(literal)).comparison
+                            == Some(CompareOutcome::Complete),
+                        complete,
+                        "{name}, first row {start}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn codex_herdr_queue_context_accepts_the_measured_two_cell_inset() {
+            let literal = "review the changes";
+            let mut rows = vec![String::new(); 44];
+            rows[38] = format!("{:125}", "Earlier transcript");
+            rows[41] = format!("\x1b[1m›\x1b[0m {literal}");
+            rows[43] = format!(
+                "  \x1b[1mtab\x1b[0m to queue message{:>101}",
+                "100% context left"
+            );
+            let screen = TerminalState::replay_director(&DirectorScreenCapture {
+                screen: ScreenCapture {
+                    rows: 44,
+                    cols: 125,
+                    cursor: None,
+                    alternate_screen: None,
+                    body: format!("{}\n", rows.join("\n")),
+                },
+                first_row: 0,
+                end_row: 44,
+            })
+            .unwrap();
+            let staged = observe(CodingAgent::Codex, &screen, Some(literal));
+            assert_eq!(staged.region, editable(41, 42));
+            assert_eq!(staged.comparison, Some(CompareOutcome::Complete));
+        }
+
+        #[test]
+        fn codex_goal_delivery_localizes_each_native_herdr_editor_phase() {
+            let literal = concat!(
+                "[cafleet msg 1 from 2 2026-11-29T04:30:32.576196+00:00] ",
+                "Delivery probe goal. Continue the current task. [cafleet] ",
+                "Resume your work if something was still running."
+            );
+            for (fixture, kind, region, comparison) in [
+                (
+                    "codex-0.171.0-preview-stalls-control-tmux-120-1",
+                    ObservationKind::ComposerEmpty,
+                    editable(40, 41),
+                    None,
+                ),
+                (
+                    "codex-0.171.0-preview-stalls-goal-empty-herdr-117-1",
+                    ObservationKind::ComposerEmpty,
+                    editable(40, 41),
+                    None,
+                ),
+                (
+                    "codex-0.171.0-preview-stalls-goal-staged-herdr-117-1",
+                    ObservationKind::ComposerText,
+                    editable(39, 41),
+                    Some(CompareOutcome::Complete),
+                ),
+                (
+                    "codex-0.171.0-preview-stalls-goal-submitted-herdr-117-1",
+                    ObservationKind::ComposerEmpty,
+                    editable(40, 41),
+                    None,
+                ),
+            ] {
+                let screen = captured(fixture, 0, |_| {});
+                let result = observe(CodingAgent::Codex, &screen, Some(literal));
+                assert_eq!(result.kind, kind, "{fixture}");
+                assert_eq!(result.region, region, "{fixture}");
+                assert_eq!(result.comparison, comparison, "{fixture}");
+            }
+        }
+
+        #[test]
+        fn codex_goal_empty_and_submitted_tmux_frames_agree_with_their_suffix() {
+            for fixture in [
+                "codex-0.171.0-preview-stalls-goal-empty-tmux-124-1",
+                "codex-0.171.0-preview-stalls-goal-submitted-tmux-124-1",
+            ] {
+                for first_row in [0, 36] {
+                    let screen = captured(fixture, first_row, |_| {});
+                    let result = observe(CodingAgent::Codex, &screen, None);
+                    assert_eq!(
+                        result.kind,
+                        ObservationKind::ComposerEmpty,
+                        "{fixture}: first row {first_row}"
+                    );
+                    assert_eq!(
+                        result.region,
+                        editable(44, 45),
+                        "{fixture}: first row {first_row}"
+                    );
+                }
+            }
+        }
+
+        #[test]
         fn codex_status_item_order_and_absence_preserve_the_staged_draft() {
             let literal = "review the changes";
             for (name, status) in [
@@ -2962,6 +3646,79 @@ mod tests {
         }
 
         #[test]
+        fn opencode_compact_busy_footer_requires_complete_styled_control_and_chat_fields() {
+            let mut rows = vec![String::new(); 50];
+            let literal = "check the test results";
+            rows[45] = "\x1b[38;2;255;255;255m".into();
+            rows[46] = format!(
+                "\x1b[38;2;92;156;245m┃\x1b[38;2;255;255;255m \x1b[38;2;238;238;238m{literal}\x1b[0m"
+            );
+            let cases = [
+                (
+                    "compact pending",
+                    "esc stop",
+                    "ctrl+x q",
+                    " 1 pending · ",
+                    "Build",
+                    true,
+                ),
+                ("compact busy", "esc interrupt", "", "", "Plan", true),
+                (
+                    "clipped control",
+                    "esc stop",
+                    "ctrl+x",
+                    " 1 pending · ",
+                    "Build",
+                    false,
+                ),
+                (
+                    "invalid count",
+                    "esc stop",
+                    "ctrl+x q",
+                    " 0 pending · ",
+                    "Build",
+                    false,
+                ),
+                (
+                    "clipped mode",
+                    "esc stop",
+                    "ctrl+x q",
+                    " 1 pending · ",
+                    "Buil",
+                    false,
+                ),
+                (
+                    "shell mode",
+                    "esc stop",
+                    "ctrl+x q",
+                    " 1 pending · ",
+                    "Shell",
+                    false,
+                ),
+            ];
+            for (name, busy, queue, count, mode, complete) in cases {
+                rows[48] = format!(
+                    "\x1b[38;2;55;90;139m🯦\x1b[38;2;255;255;255m \x1b[38;2;238;238;238m{busy}\x1b[38;2;128;128;128m · \x1b[38;2;238;238;238m{queue}\x1b[38;2;128;128;128m{count}\x1b[38;2;92;156;245m{mode}\x1b[38;2;128;128;128m · \x1b[38;2;238;238;238mSeaglass Alpha Free\x1b[0m"
+                );
+                if name == "clipped mode" {
+                    let end = rows[48].find("Buil").unwrap() + "Buil".len();
+                    rows[48].truncate(end);
+                }
+                let screen = replay(&rows, 50, 0, Some((46, 23)), Some(false));
+                let result = observe(CodingAgent::Opencode, &screen, Some(literal));
+                assert_eq!(
+                    result.comparison == Some(CompareOutcome::Complete),
+                    complete,
+                    "{name}: {:?}",
+                    result.kind
+                );
+                if complete {
+                    assert_eq!(result.region, editable(46, 47), "{name}");
+                }
+            }
+        }
+
+        #[test]
         fn opencode_director_holds_when_chat_mode_or_positive_empty_evidence_is_missing() {
             let cases = [
                 (
@@ -3012,6 +3769,287 @@ mod tests {
             for (name, screen) in cases {
                 let result = observe(CodingAgent::Opencode, &screen, None);
                 assert_ne!(result.kind, ObservationKind::ComposerEmpty, "{name}");
+            }
+        }
+
+        #[test]
+        fn claude_native_transcript_requires_a_complete_fresh_echo() {
+            for (mux, message, timestamp, marker) in [
+                ("tmux-124", 11, "04:34:09.027778", "TMUX"),
+                ("herdr-117", 8, "04:35:56.770469", "HERDR"),
+            ] {
+                let staged = format!("claude-2.1.330-preview-stalls-staged-{mux}-1");
+                let submitted = format!("claude-2.1.330-preview-stalls-submitted-{mux}-1");
+                let literal = format!(
+                    "[cafleet msg {message} from 2 2026-11-29T{timestamp}+00:00] Synthetic delivery test. At your next turn, respond with CLAUDE-REPRO-IDLE-COLOR-{marker}-RECHECK-1. Use text only. [cafleet] Resume your work if something was still running."
+                );
+                let observation =
+                    |screen: &ScreenSnapshot| observe(CodingAgent::Claude, screen, Some(&literal));
+                let before = observation(&captured(&staged, 0, |_| {}));
+                let after = observation(&captured(&submitted, 0, |_| {}));
+                assert_eq!(before.comparison, Some(CompareOutcome::Complete), "{mux}");
+                assert_ne!(after.kind, ObservationKind::ComposerEmpty, "{mux}");
+                assert!(after.transcript_confirms(&before), "{mux}");
+
+                let effort_row = usize::from(before.region.unwrap().top - 2);
+                let effort = "◐ medium · /effort";
+                let (gray, trailing_spaces) = if mux == "tmux-124" {
+                    ("38;5;246", "  ")
+                } else {
+                    ("38;2;153;153;153", "")
+                };
+                let padding = usize::from(fixture_size(&staged).cols) - effort.chars().count() - 2;
+                let native_effort = format!(
+                    "{:padding$}\x1b[{gray}m{effort}\x1b[0m{trailing_spaces}",
+                    ""
+                );
+                let unstyled_effort = format!("{:padding$}{effort}{trailing_spaces}", "");
+                for (name, row, line, confirmed) in [
+                    (
+                        "native effort chrome",
+                        effort_row,
+                        native_effort.as_str(),
+                        true,
+                    ),
+                    (
+                        "unstyled effort text",
+                        effort_row,
+                        unstyled_effort.as_str(),
+                        false,
+                    ),
+                    (
+                        "relocated effort text",
+                        effort_row - 1,
+                        native_effort.as_str(),
+                        false,
+                    ),
+                ] {
+                    let baseline = observation(&captured(&staged, 0, |rows| {
+                        rows[effort_row].clear();
+                        rows[row] = line.into();
+                    }));
+                    assert_eq!(
+                        baseline.comparison,
+                        Some(CompareOutcome::Complete),
+                        "{mux}: {name}"
+                    );
+                    assert_eq!(
+                        after.transcript_confirms(&baseline),
+                        confirmed,
+                        "{mux}: {name}"
+                    );
+                }
+
+                if mux == "herdr-117" {
+                    let effort = "◐ medium · /effort ·";
+                    let update = "Update available · run mise upgrade claude";
+                    let padding = usize::from(fixture_size(&staged).cols)
+                        - effort.chars().count()
+                        - update.chars().count()
+                        - 3;
+                    for (name, separator_space) in [
+                        ("default space after effort separator", "\x1b[39m "),
+                        ("gray space after effort separator", " "),
+                    ] {
+                        let baseline = observation(&captured(&staged, 0, |rows| {
+                            rows[effort_row] = format!(
+                                "{:padding$}\x1b[{gray}m{effort}{separator_space}\x1b[38;2;255;193;7m{update}\x1b[0m",
+                                ""
+                            );
+                        }));
+                        assert_eq!(
+                            baseline.comparison,
+                            Some(CompareOutcome::Complete),
+                            "{name}"
+                        );
+                        assert!(after.transcript_confirms(&baseline), "{name}");
+                    }
+                }
+
+                let transcript = fixture_lines(&submitted);
+                let stale = observation(&captured(&staged, 0, |rows| {
+                    rows[6..8].clone_from_slice(&transcript[6..8]);
+                }));
+                assert!(!after.transcript_confirms(&stale), "{mux}: stale baseline");
+                let incomplete = observation(&captured(&submitted, 0, |rows| rows[7].clear()));
+                assert!(
+                    !incomplete.transcript_confirms(&before),
+                    "{mux}: incomplete echo"
+                );
+                let repainted = observation(&captured(&submitted, 0, |rows| rows[2].clear()));
+                assert!(
+                    !repainted.transcript_confirms(&before),
+                    "{mux}: changed transcript history"
+                );
+                if mux == "tmux-124" {
+                    let clipped = observation(&captured(&staged, 5, |_| {}));
+                    assert!(
+                        !after.transcript_confirms(&clipped),
+                        "{mux}: clipped baseline"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn claude_native_transcript_confirms_only_a_scroll_supported_by_new_rows() {
+            let literal = "review the changes";
+            let input = format!("\x1b[48;5;237;38;5;246m❯ \x1b[38;5;231m{literal}\x1b[0m");
+            let editor = usize::from(CLAUDE_EDIT);
+            let mut staged = vec![String::new(); usize::from(CLAUDE_ROWS)];
+            for (index, row) in staged[..editor - 3].iter_mut().enumerate() {
+                *row = format!("Earlier transcript row {index}");
+            }
+            staged[editor - 3] = "Done".into();
+            claude_frame(&mut staged, CLAUDE_EDIT, true, literal);
+            let observe_frame = |rows: &[String]| {
+                let screen = claude_sample(rows, CLAUDE_EDIT, true, 0);
+                observe(CodingAgent::Claude, &screen, Some(literal))
+            };
+            let before = observe_frame(&staged);
+            assert_eq!(before.comparison, Some(CompareOutcome::Complete));
+
+            for (name, displaced, output, confirmed) in [
+                ("new input scrolls out the oldest row", 1, "", true),
+                (
+                    "old viewport starts with the same final row",
+                    editor - 3,
+                    "Continuing the earlier turn",
+                    false,
+                ),
+            ] {
+                let mut submitted = staged.clone();
+                submitted[..editor - 1].fill(String::new());
+                let retained = &staged[displaced..editor - 2];
+                submitted[..retained.len()].clone_from_slice(retained);
+                submitted[retained.len()] = input.clone();
+                submitted[retained.len() + 1] = output.into();
+                claude_frame(&mut submitted, CLAUDE_EDIT, true, "");
+                assert_eq!(
+                    observe_frame(&submitted).transcript_confirms(&before),
+                    confirmed,
+                    "{name}"
+                );
+            }
+        }
+
+        #[test]
+        fn claude_native_transcript_retains_old_input_with_an_update_like_suffix() {
+            let literal = "review the changes";
+            let input = format!("\x1b[48;5;237;38;5;246m❯ \x1b[38;5;231m{literal}\x1b[0m");
+            let update = "Update available · run mise upgrade claude";
+            let styled_update =
+                "\x1b[38;5;220mUpdate available · run \x1b[1mmise upgrade claude\x1b[0m";
+            let padding = 118 - update.chars().count();
+            let editor = usize::from(CLAUDE_EDIT);
+            let mut submitted = vec![String::new(); usize::from(CLAUDE_ROWS)];
+            submitted[editor - 3] = "Done".into();
+            submitted[editor - 2] = input.clone();
+            claude_frame(&mut submitted, CLAUDE_EDIT, true, "");
+            let observe_frame = |rows: &[String]| {
+                let screen = claude_sample(rows, CLAUDE_EDIT, true, 0);
+                observe(CodingAgent::Claude, &screen, Some(literal))
+            };
+            let after = observe_frame(&submitted);
+            for (name, row, confirmed) in [
+                (
+                    "native update chrome",
+                    format!("{:padding$}{styled_update}", ""),
+                    true,
+                ),
+                (
+                    "effort and native update chrome",
+                    {
+                        let effort = "◐ medium · /effort ·";
+                        let padding = padding - effort.chars().count() - 1;
+                        format!(
+                            "{:padding$}\x1b[38;5;246m{effort}\x1b[39m {styled_update}",
+                            ""
+                        )
+                    },
+                    true,
+                ),
+                (
+                    "old input under an update-like suffix",
+                    format!(
+                        "{input}{:padding$}{styled_update}",
+                        "",
+                        padding = padding - 2 - literal.chars().count()
+                    ),
+                    false,
+                ),
+                (
+                    "right-aligned update with only the first letter painted",
+                    format!("{:padding$}\x1b[38;5;220mU\x1b[0m{}", "", &update[1..]),
+                    false,
+                ),
+            ] {
+                let mut staged = submitted.clone();
+                staged[editor - 2] = row;
+                claude_frame(&mut staged, CLAUDE_EDIT, true, literal);
+                let before = observe_frame(&staged);
+                assert_eq!(before.comparison, Some(CompareOutcome::Complete), "{name}");
+                assert_eq!(after.transcript_confirms(&before), confirmed, "{name}");
+            }
+        }
+
+        #[test]
+        fn claude_native_queue_accepts_only_the_measured_composite_chrome_row() {
+            let fixture = "claude-2.1.330-preview-stalls-goal-queue-tmux-124-1";
+            let literal = "[cafleet msg 999 from 2 2026-11-29T04:30:02.962354+00:00] Synthetic replay preview. Keep writing.";
+            for (name, old_badge, new_badge, expected) in [
+                ("native goal", "", "", true),
+                (
+                    "unrelated status",
+                    "◎ /goal active (1m)",
+                    "◎ build active (1m)",
+                    false,
+                ),
+                (
+                    "unterminated elapsed",
+                    "◎ /goal active (1m)",
+                    "◎ /goal active (1m",
+                    false,
+                ),
+            ] {
+                let screen = captured(fixture, 0, |rows| {
+                    rows[46] = rows[46].replacen(old_badge, new_badge, 1);
+                });
+                let result = observe(CodingAgent::Claude, &screen, Some(literal));
+                assert_eq!(result.kind, ObservationKind::ComposerEmpty, "{name}");
+                assert_eq!(
+                    result.queue == DirectorQueueEvidence::Present,
+                    expected,
+                    "{name}"
+                );
+            }
+        }
+
+        #[test]
+        fn opencode_native_full_and_compact_busy_footers_localize_a_staged_preview() {
+            let literal = "check the test results";
+            for (fixture, editor) in [
+                ("opencode-2.3.2-preview-stalls-full-busy-tmux-124-1", 22),
+                (
+                    "opencode-2.3.2-preview-stalls-compact-pending-tmux-80-1",
+                    47,
+                ),
+                ("opencode-2.3.2-preview-stalls-compact-busy-herdr-78-1", 44),
+            ] {
+                let screen = captured(fixture, 0, |rows| {
+                    rows[editor] = format!(
+                        "\x1b[38;2;92;156;245m┃\x1b[38;2;255;255;255m \x1b[38;2;238;238;238m{literal}\x1b[0m"
+                    );
+                });
+                let result = observe(CodingAgent::Opencode, &screen, Some(literal));
+                assert_eq!(result.kind, ObservationKind::ComposerText, "{fixture}");
+                let top = u16::try_from(editor).unwrap();
+                assert_eq!(result.region, editable(top, top + 1), "{fixture}");
+                assert_eq!(
+                    result.comparison,
+                    Some(CompareOutcome::Complete),
+                    "{fixture}"
+                );
             }
         }
     }

@@ -1,8 +1,8 @@
 # Test Runtime Reduction
 
-**Status**: Approved
-**Progress**: 0/45 tasks complete
-**Last Updated**: 2026-11-27
+**Status**: In Progress
+**Progress**: 1/45 tasks complete
+**Last Updated**: 2026-11-29
 
 ## Overview
 
@@ -48,7 +48,7 @@ The suite has 1473 tests: 1464 run and 9 are ignored child-process entries.
 
 ### Relationship to 0000222
 
-0000222 is Approved at 3/33 tasks, but none of its toolkit (`ThreadClock`, `HANG_GUARD`, `monotonic_now`, `writer_work_slice_ms`) exists in HEAD. This design keeps 0000222's timing rules: assert outcomes, expire by construction, wait for consequences, and assert absence at a barrier. It replaces 0000222's process-wide thread-local clock shim with explicit `Clock` injection, as § Clock injection describes. 0000222 is marked `Aborted`.
+[0000222](../0000222-deterministic-test-timing/design-doc.md) completed its initial fixes before this design superseded it. This design carries forward its timing rules. Assert outcomes, expire by construction, wait for consequences, and assert absence at a barrier. Use explicit `Clock` injection as described in § Clock injection.
 
 ---
 
@@ -616,7 +616,7 @@ Each step from Step 2 on is one PR that leaves the suite green and passes the §
 
 - [ ] Replace the runner-clock bullet and extend Forbidden patterns in `.claude/rules/code-quality.md` § Test placement per § Rule and documentation text <!-- completed: -->
 - [ ] Update the test sentence in `docs/docs/contributing.md` per § Rule and documentation text and run `mise //docs:build` <!-- completed: -->
-- [ ] Set `design-docs/0000222-deterministic-test-timing/design-doc.md` Status to `Aborted`, refresh Last Updated, and add the changelog row "User decision: superseded by 0000247-test-runtime-reduction; its timing rules carry over with explicit clock injection" <!-- completed: -->
+- [x] Set `design-docs/0000222-deterministic-test-timing/design-doc.md` Status to `Aborted`, refresh Last Updated, and add the changelog row "User decision: superseded by 0000247-test-runtime-reduction; its timing rules carry over with explicit clock injection" <!-- completed: 2026-11-29T06:37 -->
 
 ### Step 2: Baseline and fixture parse (PR 1)
 
