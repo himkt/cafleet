@@ -7,6 +7,7 @@ use crate::coding_agent::ObservationKind;
 use crate::coding_agent::catalog::CompareOutcome;
 use crate::coding_agent::catalog::DirectorDelivery;
 use crate::coding_agent::detector::DirectorComposerObservation;
+use crate::coding_agent::detector::DirectorTranscriptEvidence;
 use crate::coding_agent::detector::DirectorQueueEvidence;
 use crate::config::Settings;
 use crate::multiplexer::{DirectorCaptureWindow, Multiplexer, MuxBackend};
@@ -1719,6 +1720,8 @@ impl DirectorPane<'_> {
                 live,
                 comparison,
                 queue,
+                transcript: DirectorTranscriptEvidence::Unavailable,
+                transcript_anchor: None,
             },
         })
     }
@@ -2225,10 +2228,14 @@ impl DirectorSweep {
                 }
             }
         }
-        let queue_literal = (locked.observation.queue == DirectorQueueEvidence::Absent)
-            .then_some(park.literal.as_str());
-        let outcome =
-            self.submit_and_verify(&pane, &park.submit, queue_literal, deadline, &stopped);
+        let outcome = self.submit_and_verify(
+            &pane,
+            &park.submit,
+            &park.literal,
+            &locked.observation,
+            deadline,
+            &stopped,
+        );
         match outcome {
             DirectorOutcome::Delivered => {
                 self.parked = None;
@@ -2419,7 +2426,7 @@ impl DirectorSweep {
         let window_until = (self.clock.now() + DIRECTOR_PRE_SUBMIT_WINDOW)
             .min(deadline - (DIRECTOR_VERIFICATION + DIRECTOR_WRITE_MARGIN));
         let mut saw_partial = false;
-        let queue_literal = loop {
+        let baseline = loop {
             let sample = pane
                 .sample(DirectorPhase::PreSubmit(&literal), &stopped)
                 .ok();
@@ -2431,8 +2438,7 @@ impl DirectorSweep {
                 .and_then(|sample| sample.observation.comparison);
             if comparison == Some(CompareOutcome::Complete) {
                 let sample = sample.expect("the complete literal came from a capture");
-                break (sample.observation.queue == DirectorQueueEvidence::Absent)
-                    .then_some(literal.as_str());
+                break sample.observation;
             }
             saw_partial |= comparison == Some(CompareOutcome::Partial);
             if self.clock.now() + DIRECTOR_VERIFICATION_POLL > window_until {
@@ -2461,16 +2467,15 @@ impl DirectorSweep {
         if stopped() {
             return DirectorOutcome::Uncertain("runner_stopped");
         }
-        self.submit_and_verify(&pane, &submit, queue_literal, deadline, &stopped)
+        self.submit_and_verify(&pane, &submit, &literal, &baseline, deadline, &stopped)
     }
 
-    /// Writes the submit key and confirms it through a verified empty Director composer or a
-    /// newly visible echo of the preview in Claude's native queue.
     fn submit_and_verify(
         &self,
         pane: &DirectorPane<'_>,
         submit: &[u8],
-        queue_literal: Option<&str>,
+        literal: &str,
+        baseline: &DirectorComposerObservation,
         deadline: Instant,
         stopped: &dyn Fn() -> bool,
     ) -> DirectorOutcome {
@@ -2480,16 +2485,20 @@ impl DirectorSweep {
         if pane.mux.press_submit(pane.pane, submit).is_err() {
             return DirectorOutcome::Uncertain("write_failed");
         }
+        let check_queue = baseline.queue == DirectorQueueEvidence::Absent;
+        let read_literal = (check_queue || baseline.transcript == DirectorTranscriptEvidence::Absent)
+            .then_some(literal);
         let verify_until = (self.clock.now() + DIRECTOR_VERIFICATION).min(deadline);
         loop {
             if stopped() {
                 return DirectorOutcome::Uncertain("runner_stopped");
             }
             let confirmed = pane
-                .sample(DirectorPhase::PostSubmit(queue_literal), stopped)
+                .sample(DirectorPhase::PostSubmit(read_literal), stopped)
                 .is_ok_and(|sample| {
                     sample.observation.kind == ObservationKind::ComposerEmpty
-                        || sample.observation.queue == DirectorQueueEvidence::Present
+                        || (check_queue && sample.observation.queue == DirectorQueueEvidence::Present)
+                        || sample.observation.transcript_confirms(baseline)
                 });
             if stopped() {
                 return DirectorOutcome::Uncertain("runner_stopped");

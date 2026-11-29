@@ -94,12 +94,48 @@ pub(crate) enum DirectorQueueEvidence {
     Unavailable,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirectorTranscriptEvidence {
+    Absent,
+    Present,
+    Unavailable,
+}
+
+pub(crate) struct DirectorTranscriptAnchor {
+    viewport: (u16, u16, u16),
+    first_row: u16,
+    history: Vec<String>,
+}
+
+impl DirectorTranscriptAnchor {
+    fn continues(&self, before: &Self) -> bool {
+        if self.viewport != before.viewport || self.first_row > before.first_row {
+            return false;
+        }
+        if self.history == before.history {
+            return true;
+        }
+        // The terminal can scroll old rows off the top. A repeated overlap cannot identify
+        // which occurrence preceded the newly painted input.
+        self.first_row == 0
+            && before.history.ends_with(&self.history)
+            && before
+                .history
+                .windows(self.history.len())
+                .filter(|rows| *rows == self.history)
+                .nth(1)
+                .is_none()
+    }
+}
+
 pub(crate) struct DirectorComposerObservation {
     pub(crate) kind: ObservationKind,
     pub(crate) region: Option<ScreenRegion>,
     pub(crate) live: Option<LiveComposer>,
     pub(crate) comparison: Option<CompareOutcome>,
     pub(crate) queue: DirectorQueueEvidence,
+    pub(crate) transcript: DirectorTranscriptEvidence,
+    pub(crate) transcript_anchor: Option<DirectorTranscriptAnchor>,
 }
 
 impl DirectorComposerObservation {
@@ -110,7 +146,19 @@ impl DirectorComposerObservation {
             live: None,
             comparison: None,
             queue: DirectorQueueEvidence::Unavailable,
+            transcript: DirectorTranscriptEvidence::Unavailable,
+            transcript_anchor: None,
         }
+    }
+
+    pub(crate) fn transcript_confirms(&self, before: &Self) -> bool {
+        self.transcript == DirectorTranscriptEvidence::Present
+            && before.transcript == DirectorTranscriptEvidence::Absent
+            && self
+                .transcript_anchor
+                .as_ref()
+                .zip(before.transcript_anchor.as_ref())
+                .is_some_and(|(after, before)| after.continues(before))
     }
 }
 #[derive(Clone)]
@@ -395,6 +443,7 @@ fn codex_visible_rows_cap(rows: u16) -> u16 {
 
 const CODEX_MODAL_TAIL_ROWS: u16 = 24;
 const CLAUDE_QUEUE_GAP_ROWS: u16 = 11;
+const CLAUDE_UPDATE_HINT: &str = "Update available · run mise upgrade claude";
 
 struct DirectorRows<'a> {
     screen: &'a ScreenSnapshot,
@@ -438,6 +487,29 @@ impl<'a> DirectorRows<'a> {
         let (before, _) = self.at(row).split_once(needle)?;
         let column = unicode_width::UnicodeWidthStr::width(before);
         self.screen.screen.cell(row, u16::try_from(column).ok()?)
+    }
+
+    fn text_cells(&self, row: u16, before: &str, text: &str) -> impl Iterator<Item = &vt100::Cell> {
+        let start = before.len();
+        let end = start + text.len();
+        assert!(
+            end <= self.at(row).len(),
+            "style range fits the painted row"
+        );
+        (0..self.screen.cols)
+            .map(move |col| self.cell(row, col))
+            .filter(|cell| !cell.is_wide_continuation())
+            .scan(0, move |offset, cell| {
+                let at = *offset;
+                *offset += cell.contents().len().max(1);
+                (at < end).then_some((at, cell))
+            })
+            .filter_map(move |(at, cell)| (at >= start).then_some(cell))
+    }
+
+    fn has_foreground(&self, row: u16, before: &str, text: &str, color: vt100::Color) -> bool {
+        self.text_cells(row, before, text)
+            .all(|cell| cell.fgcolor() == color)
     }
 
     fn cursor_inside(&self, editable: ScreenRegion) -> bool {
@@ -571,10 +643,45 @@ impl<'a> DirectorRows<'a> {
     }
 
     fn codex_queue_hint(&self, row: u16) -> bool {
-        self.at(row)
+        let text = self.at(row);
+        let Some(tail) = text
             .strip_prefix("  tab to queue message")
-            .is_some_and(|tail| tail.is_empty() || self.codex_warning_footer(row))
-            && self.cell(row, 2).bold()
+            .or_else(|| text.strip_prefix("  tab to queue"))
+        else {
+            return false;
+        };
+        if !(2..5).all(|col| self.cell(row, col).bold()) {
+            return false;
+        }
+        let label = tail.trim_start_matches(' ');
+        tail.is_empty()
+            || (label.len() < tail.len()
+                && (label.starts_with("⚠ ") && self.codex_warning_footer(row)
+                    || self.codex_goal_slot(row, text, label)))
+    }
+
+    fn codex_goal_slot(&self, row: u16, text: &str, label: &str) -> bool {
+        static LABEL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            let time = r"(?:[0-9]+[sm]|[0-9]+h(?: [0-9]+m)?|[0-9]+d [0-9]+h [0-9]+m)";
+            let tokens = r"(?:[0-9]+|[0-9]+(?:\.[0-9]{1,2})?[KMBT])";
+            regex::Regex::new(&format!(
+                r"\A(?:Pursuing goal(?: \((?:{time}|{tokens} / {tokens})\))?|Goal achieved(?: \((?:{time}|{tokens} tokens)\))?)\z"
+            ))
+            .expect("valid Codex goal label grammar")
+        });
+        if !matches!(
+            usize::from(self.screen.painted_cols).checked_sub(text.len()),
+            Some(0 | 1)
+        ) || !LABEL.is_match(label)
+        {
+            return false;
+        }
+        let before = &text[..text.len() - label.len()];
+        let foreground = self.cell(row, before.len() as u16).fgcolor();
+        matches!(foreground, vt100::Color::Default | vt100::Color::Idx(5))
+            && self.text_cells(row, before, label).all(|cell| {
+                cell.fgcolor() == foreground && !cell.bold() && !cell.dim() && !cell.inverse()
+            })
     }
 
     fn codex_status_items(&self, row: u16) -> bool {
@@ -687,15 +794,12 @@ impl<'a> DirectorRows<'a> {
             .filter_map(|top| {
                 let bottom = (top + 1..self.range().end).find(|&row| !edit(row))?;
                 let footer = bottom + 1;
+                let gutter = self.cell(top, 0).fgcolor();
                 if bottom - top > max_rows
                     || !self.range().contains(&footer)
                     || !self.at(bottom).is_empty()
-                    || !mode.is_match(self.at(footer))
-                    || !self.at(footer).ends_with(" · ctrl+p menu")
-                    || !self
-                        .cell_at_text(footer, "ctrl+p")
-                        .is_some_and(|cell| cell.fgcolor() == vt100::Color::Rgb(238, 238, 238))
-                    || !matches!(self.cell(top, 0).fgcolor(), vt100::Color::Rgb(..))
+                    || !matches!(gutter, vt100::Color::Rgb(..))
+                    || !self.opencode_mode_line(footer, mode, gutter)
                 {
                     return None;
                 }
@@ -705,6 +809,71 @@ impl<'a> DirectorRows<'a> {
                 })
             })
             .collect()
+    }
+
+    fn opencode_mode_line(&self, row: u16, mode: &regex::Regex, gutter: vt100::Color) -> bool {
+        const KEY: vt100::Color = vt100::Color::Rgb(238, 238, 238);
+        const SECONDARY: vt100::Color = vt100::Color::Rgb(128, 128, 128);
+        const SEPARATOR: &str = " · ";
+
+        let text = self.at(row);
+        if !mode.is_match(text) {
+            return false;
+        }
+        if text.ends_with(" · ctrl+p menu") {
+            return self
+                .cell_at_text(row, "ctrl+p")
+                .is_some_and(|cell| cell.fgcolor() == KEY);
+        }
+
+        let Some((busy, tail)) = text.split_once(SEPARATOR) else {
+            return false;
+        };
+        let Some((spinner, key)) = busy.split_once(' ') else {
+            return false;
+        };
+        if spinner.chars().count() != 1
+            || !matches!(key, "esc interrupt" | "esc stop")
+            || !self.has_foreground(row, &busy[..spinner.len() + 1], key, KEY)
+            || !self.has_foreground(row, busy, SEPARATOR, SECONDARY)
+        {
+            return false;
+        }
+        let (tail, prefix) = if let Some(pending) = tail.strip_prefix("ctrl+x q ") {
+            let Some((count, rest)) = pending.split_once(" pending · ") else {
+                return false;
+            };
+            let prefix = &text[..text.len() - tail.len()];
+            let key = "ctrl+x q";
+            let mode_start = text.len() - rest.len();
+            if count.is_empty()
+                || count.starts_with('0')
+                || !count.bytes().all(|byte| byte.is_ascii_digit())
+                || !self.has_foreground(row, prefix, key, KEY)
+                || !self.has_foreground(
+                    row,
+                    &text[..prefix.len() + key.len()],
+                    &text[prefix.len() + key.len()..mode_start],
+                    SECONDARY,
+                )
+            {
+                return false;
+            }
+            (rest, &text[..mode_start])
+        } else {
+            (tail, &text[..text.len() - tail.len()])
+        };
+        let Some((agent, _)) = tail.split_once(SEPARATOR) else {
+            return false;
+        };
+        mode.is_match(tail)
+            && self.has_foreground(row, prefix, agent, gutter)
+            && self.has_foreground(
+                row,
+                &text[..prefix.len() + agent.len()],
+                SEPARATOR,
+                SECONDARY,
+            )
     }
 
     fn codex_partial_approval(&self, mut rows: std::ops::Range<u16>) -> bool {
@@ -806,6 +975,62 @@ impl<'a> DirectorRows<'a> {
             .collect()
     }
 
+    fn claude_update_hint(&self, row: u16, default_color: bool) -> Option<&str> {
+        let prefix = self.at(row).strip_suffix(CLAUDE_UPDATE_HINT)?;
+        let color = self
+            .text_cells(row, prefix, CLAUDE_UPDATE_HINT)
+            .next()
+            .expect("Claude update hint has painted cells")
+            .fgcolor();
+        (matches!(
+            color,
+            vt100::Color::Idx(220) | vt100::Color::Rgb(255, 193, 7)
+        ) || (default_color && color == vt100::Color::Default))
+            .then_some(prefix)
+    }
+
+    fn claude_queue_chrome(&self, row: u16, default_color: bool) -> bool {
+        let Some(prefix) = self.claude_update_hint(row, default_color) else {
+            return false;
+        };
+        if prefix.trim_start().is_empty() {
+            return true;
+        }
+        let Some(before_separator) = prefix.strip_suffix(" · ") else {
+            return false;
+        };
+        let badge = before_separator.trim_start_matches(' ');
+        let padding = &before_separator[..before_separator.len() - badge.len()];
+        static BADGE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"\A◎ /goal active(?: \([0-9]+[dhms](?: [0-9]+[hms])*\))?\z")
+                .expect("valid Claude goal badge grammar")
+        });
+        BADGE.is_match(badge)
+            && [
+                (
+                    vt100::Color::Idx(153),
+                    vt100::Color::Idx(246),
+                    vt100::Color::Idx(220),
+                ),
+                (
+                    vt100::Color::Rgb(161, 168, 227),
+                    vt100::Color::Rgb(153, 153, 153),
+                    vt100::Color::Rgb(255, 193, 7),
+                ),
+            ]
+            .into_iter()
+            .any(|(goal, separator, update)| {
+                self.has_foreground(row, padding, badge, goal)
+                    && self.has_foreground(
+                        row,
+                        &prefix[..before_separator.len() + 1],
+                        "·",
+                        separator,
+                    )
+                    && self.has_foreground(row, prefix, CLAUDE_UPDATE_HINT, update)
+            })
+    }
+
     fn claude_queue(&self, top: u16, literal: &str) -> DirectorQueueEvidence {
         use DirectorQueueEvidence::{Absent, Present, Unavailable};
 
@@ -814,15 +1039,11 @@ impl<'a> DirectorRows<'a> {
         }
         let default_color = self.cell(top - 1, 0).fgcolor() == vt100::Color::Default;
         let mut rows = (0..top - 1).rev();
-        if rows.clone().next().is_some_and(|row| {
-            self.at(row).trim_start() == "Update available · run mise upgrade claude"
-                && self.cell_at_text(row, "Update").is_some_and(|cell| {
-                    matches!(
-                        cell.fgcolor(),
-                        vt100::Color::Idx(220) | vt100::Color::Rgb(255, 193, 7)
-                    ) || (default_color && cell.fgcolor() == vt100::Color::Default)
-                })
-        }) {
+        if rows
+            .clone()
+            .next()
+            .is_some_and(|row| self.claude_queue_chrome(row, default_color))
+        {
             rows.next();
         }
         let mut gap = 0;
@@ -889,6 +1110,89 @@ impl<'a> DirectorRows<'a> {
             echo.push(continuation);
         }
         Unavailable
+    }
+
+    fn claude_transcript_anchor(&self, end: u16) -> Option<DirectorTranscriptAnchor> {
+        let first_row = (0..end).find(|&row| !self.at(row).is_empty())?;
+        let last_row = (first_row..end).rfind(|&row| !self.at(row).is_empty())?;
+        Some(DirectorTranscriptAnchor {
+            viewport: (self.screen.rows, self.screen.cols, self.screen.painted_cols),
+            first_row,
+            history: self.text[usize::from(first_row)..=usize::from(last_row)].to_vec(),
+        })
+    }
+
+    fn claude_transcript_input(&self, row: u16, end: u16) -> Option<Vec<&str>> {
+        use vt100::Color::{Default, Idx, Rgb};
+
+        let first = self.at(row).strip_prefix("❯ ")?;
+        let (payload, background) = match self.cell(row, 0).fgcolor() {
+            Idx(246) => (Idx(231), Idx(237)),
+            Rgb(153, 153, 153) => (Rgb(255, 255, 255), Rgb(55, 55, 55)),
+            _ => return None,
+        };
+        if first.is_empty()
+            || self.cell(row, 0).bgcolor() != background
+            || self.cell(row, 1).bgcolor() != background
+            || !self
+                .text_cells(row, "❯ ", first)
+                .all(|cell| cell.fgcolor() == payload && cell.bgcolor() == background)
+        {
+            return None;
+        }
+        let mut input = vec![first];
+        for row in row + 1..end {
+            let Some(continuation) = self.at(row).strip_prefix("  ") else {
+                break;
+            };
+            // tmux can leave the prior physical row's background implicit in its capture.
+            if continuation.is_empty()
+                || !self.text_cells(row, "  ", continuation).all(|cell| {
+                    cell.fgcolor() == payload
+                        && (cell.bgcolor() == background
+                            || (background == Idx(237) && cell.bgcolor() == Default))
+                })
+            {
+                break;
+            }
+            input.push(continuation);
+        }
+        Some(input)
+    }
+
+    fn claude_transcript(
+        &self,
+        top: u16,
+        literal: &str,
+        cleared: bool,
+    ) -> (DirectorTranscriptEvidence, Option<DirectorTranscriptAnchor>) {
+        use DirectorTranscriptEvidence::{Absent, Present, Unavailable};
+
+        if !self.whole() {
+            return (Unavailable, None);
+        }
+        let opening = top - 1;
+        let mut latest = true;
+        for row in (0..opening).rev() {
+            if let Some(input) = self.claude_transcript_input(row, opening) {
+                if matches_word_wrapped_rows(literal, &input) {
+                    let anchor = (latest && cleared)
+                        .then(|| self.claude_transcript_anchor(row))
+                        .flatten();
+                    return (Present, anchor);
+                }
+                latest = false;
+            }
+        }
+        let end = if opening > 0 && self.claude_update_hint(opening - 1, false).is_some() {
+            opening - 1
+        } else {
+            opening
+        };
+        match self.claude_transcript_anchor(end) {
+            Some(anchor) => (Absent, Some(anchor)),
+            None => (Unavailable, None),
+        }
     }
 }
 
@@ -1565,11 +1869,17 @@ impl Detector {
                     other => other,
                 })
             });
-        let queue = match (locator, literal, clipped) {
+        let (queue, transcript, transcript_anchor) = match (locator, literal, clipped) {
             (DirectorComposerLocator::ClaudeFrame, Some(literal), false) => {
-                rows.claude_queue(editable.top, literal)
+                let (transcript, anchor) =
+                    rows.claude_transcript(editable.top, literal, empty || (single_row && bare));
+                (rows.claude_queue(editable.top, literal), transcript, anchor)
             }
-            _ => DirectorQueueEvidence::Unavailable,
+            _ => (
+                DirectorQueueEvidence::Unavailable,
+                DirectorTranscriptEvidence::Unavailable,
+                None,
+            ),
         };
         let kind = if empty {
             ObservationKind::ComposerEmpty
@@ -1584,6 +1894,8 @@ impl Detector {
             live: (!clipped).then_some(live),
             comparison,
             queue,
+            transcript,
+            transcript_anchor,
         })
     }
 
