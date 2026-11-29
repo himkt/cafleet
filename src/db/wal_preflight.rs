@@ -2,10 +2,12 @@ use super::{Classification, classify_schema, with_database_budget};
 use crate::error::CafleetError;
 use crate::time::Deadline;
 use rusqlite::{Connection, OpenFlags, ffi};
+use std::fmt::Write as _;
 use std::fs::{self, Metadata, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub(super) fn classify(
     source: &Connection,
@@ -26,6 +28,28 @@ pub(super) fn classify(
     };
     let real_path = fs::canonicalize(path).map_err(snapshot_error)?;
     let wal_path = sidecar(&real_path, "-wal");
+    // The main-file lock prevents SQLite's last writer from removing the sidecars while the
+    // read-only connection opens them. It leaves ordinary WAL writes and checkpoints enabled.
+    source_file.lock_shared(deadline)?;
+    let had_wal = optional_stamp(&wal_path).map_err(snapshot_error)?.is_some();
+    if !had_wal {
+        let result = read_schema(&real_path, WalRead::MainFile, deadline);
+        if optional_stamp(&wal_path).map_err(snapshot_error)?.is_none()
+            && !source_file.has_moved()?
+        {
+            return result;
+        }
+    }
+    if optional_stamp(&wal_path).map_err(snapshot_error)?.is_some()
+        && optional_stamp(&sidecar(&real_path, "-shm"))
+            .map_err(snapshot_error)?
+            .is_some()
+        && let Some(result) = read_schema(&real_path, WalRead::SharedIndex, deadline)?
+        && !source_file.has_moved()?
+    {
+        return Ok(Some(result));
+    }
+
     let dir = tempfile::Builder::new()
         .permissions(Permissions::from_mode(0o700))
         .tempdir()
@@ -99,6 +123,110 @@ pub(super) fn classify(
                 .remaining()?
                 .min(std::time::Duration::from_millis(10)),
         );
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WalRead {
+    MainFile,
+    SharedIndex,
+}
+
+fn read_schema(
+    database: &Path,
+    mode: WalRead,
+    deadline: Deadline,
+) -> Result<Option<Classification>, CafleetError> {
+    let mut uri = String::from("file:");
+    for &byte in database.as_os_str().as_encoded_bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
+            uri.push(char::from(byte));
+        } else {
+            write!(&mut uri, "%{byte:02X}").expect("writing to a String succeeds");
+        }
+    }
+    uri.push_str(match mode {
+        WalRead::MainFile => "?immutable=1",
+        WalRead::SharedIndex => "?readonly_shm=1",
+    });
+
+    let conn = Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    conn.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )?;
+    let mapping = match mode {
+        WalRead::MainFile => None,
+        WalRead::SharedIndex => Some(DatabaseFile::for_connection(&conn)?.map_read_only()),
+    };
+    let mut reader = SchemaReader {
+        conn,
+        _mapping: mapping,
+    };
+    with_database_budget(&mut reader.conn, deadline, |conn| {
+        conn.execute_batch("BEGIN")?;
+        let probe = conn.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0));
+        match probe {
+            Ok(_) => classify_schema(conn).map(Some),
+            Err(error) if super::is_not_a_database(&error) => {
+                Ok(Some(Classification::Incompatible))
+            }
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if matches!(mode, WalRead::SharedIndex)
+                    && (error.code == rusqlite::ErrorCode::CannotOpen
+                        || matches!(
+                            error.extended_code,
+                            ffi::SQLITE_READONLY_CANTINIT
+                                | ffi::SQLITE_READONLY_CANTLOCK
+                                | ffi::SQLITE_READONLY_RECOVERY
+                                | ffi::SQLITE_IOERR_SHMOPEN
+                        )) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
+        }
+    })
+}
+
+struct SchemaReader {
+    // SQLite closes the connection before Rust drops the replacement method table.
+    conn: Connection,
+    _mapping: Option<Box<ReadOnlyMapping>>,
+}
+
+#[repr(C)]
+struct ReadOnlyMapping {
+    methods: ffi::sqlite3_io_methods,
+    original: ffi::sqlite3_io_methods,
+}
+
+#[allow(unsafe_code)]
+impl ReadOnlyMapping {
+    unsafe extern "C" fn map(
+        file: *mut ffi::sqlite3_file,
+        page: i32,
+        size: i32,
+        _extend: i32,
+        out: *mut *mut std::ffi::c_void,
+    ) -> i32 {
+        // The installed table is the first field of the live ReadOnlyMapping. Its original
+        // callback operates on the same SQLite-owned file, with extension explicitly disabled.
+        let result = unsafe {
+            let map = &*(*file).pMethods.cast::<Self>();
+            let original = map
+                .original
+                .xShmMap
+                .expect("the default SQLite VFS supports WAL");
+            original(file, page, size, 0, out)
+        };
+        match result {
+            ffi::SQLITE_OK => ffi::SQLITE_READONLY,
+            result => result,
+        }
     }
 }
 
@@ -205,6 +333,46 @@ impl<'a> DatabaseFile<'a> {
             "SQLite exposes the open main database file"
         );
         Ok(Self { file, connection })
+    }
+
+    fn lock_shared(&self, deadline: Deadline) -> Result<(), CafleetError> {
+        loop {
+            deadline.remaining()?;
+            // The source connection owns the open file and releases the lock when it closes.
+            let result = unsafe {
+                let lock = (*(*self.file).pMethods)
+                    .xLock
+                    .expect("SQLite provides VFS locking");
+                lock(self.file, ffi::SQLITE_LOCK_SHARED)
+            };
+            match result {
+                ffi::SQLITE_OK => return Ok(()),
+                ffi::SQLITE_BUSY => {
+                    std::thread::sleep(deadline.remaining()?.min(Duration::from_millis(1)))
+                }
+                _ => {
+                    return Err(
+                        rusqlite::Error::SqliteFailure(ffi::Error::new(result), None).into(),
+                    );
+                }
+            }
+        }
+    }
+
+    fn map_read_only(&self) -> Box<ReadOnlyMapping> {
+        // The caller closes the connection before dropping the table. Its other VFS methods
+        // retain their existing addresses and its file stays owned by SQLite.
+        unsafe {
+            let original = *(*self.file).pMethods;
+            assert!(original.xShmMap.is_some(), "SQLite provides WAL mapping");
+            let mut mapping = Box::new(ReadOnlyMapping {
+                methods: original,
+                original,
+            });
+            mapping.methods.xShmMap = Some(ReadOnlyMapping::map);
+            (*self.file).pMethods = &mapping.methods;
+            mapping
+        }
     }
 
     fn has_moved(&self) -> Result<bool, CafleetError> {
