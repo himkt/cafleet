@@ -3967,36 +3967,8 @@ pub(crate) mod test_support {
     /// The prompt plan of every profile with an executable composer cites, on each multiplexer,
     /// the §12 matrix for each of its composers: at every size of that multiplexer's axis and
     /// in each state, either a `hold` screen or, at a typeable size, the `empty`, `one`, `v0`
-    /// and `partial` screens, `v0` waived when the window holds one row. Each composer state in
-    /// [`UNCAPTURED_COMPOSER_STATES`] is exempt.
+    /// and `partial` screens, with `v0` waived when the window holds one row.
     pub(crate) fn validate_geometry_matrix(files: &Value, catalog: &ProfileCatalog) -> Result<()> {
-        validate_geometry_matrix_except(files, catalog, UNCAPTURED_COMPOSER_STATES)
-    }
-
-    /// A composer state no native capture produced, which the §12 matrix check exempts on
-    /// every multiplexer and size.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(crate) struct UncapturedState {
-        pub(crate) backend: &'static str,
-        pub(crate) composer: &'static str,
-        pub(crate) state: &'static str,
-        pub(crate) reason: &'static str,
-    }
-
-    pub(crate) const UNCAPTURED_COMPOSER_STATES: &[UncapturedState] = &[UncapturedState {
-        backend: "hermes",
-        composer: "tui",
-        state: "working",
-        reason: "the geometry capture run hit a gateway error before collecting working-state \
-                 screens across the required sizes; transient_rows stays unmeasured",
-    }];
-
-    /// [`validate_geometry_matrix`] with `exempt` in place of the recorded uncaptured states.
-    pub(crate) fn validate_geometry_matrix_except(
-        files: &Value,
-        catalog: &ProfileCatalog,
-        exempt: &[UncapturedState],
-    ) -> Result<()> {
         for (name, file) in files
             .as_object()
             .ok_or_else(|| invalid("object required"))?
@@ -4086,13 +4058,6 @@ pub(crate) mod test_support {
                     sizes.dedup();
                     for (rows, cols) in sizes {
                         for state in ["idle", "working"] {
-                            if exempt.iter().any(|uncaptured| {
-                                uncaptured.backend == name
-                                    && uncaptured.composer == composer_name
-                                    && uncaptured.state == state
-                            }) {
-                                continue;
-                            }
                             let here = cells
                                 .iter()
                                 .filter(|(_, cell)| {
@@ -12035,66 +12000,6 @@ mod tests {
                     && message.contains("at 9x80"),
                 "tmux at 9x79: {message}"
             );
-        }
-
-        #[test]
-        fn an_uncaptured_composer_state_is_exempt_and_no_other() {
-            const WORKING: UncapturedState = UncapturedState {
-                backend: "codex",
-                composer: "",
-                state: "working",
-                reason: "the box composer has no working state",
-            };
-            let mut files = matrix_files();
-            let plan =
-                &mut files["codex"]["profile"]["capabilities"]["composer"]["submission"]["prompt"];
-            let cited = plan["fixture_ids"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|id| !id.as_str().unwrap().contains("-composer-geometry-working-"))
-                .cloned()
-                .collect::<Vec<_>>();
-            plan["fixture_ids"] = json!(cited);
-            let catalog = load(&files).unwrap_or_else(|error| panic!("{}", error.message()));
-            validate_geometry_matrix_except(&files, &catalog, &[WORKING])
-                .unwrap_or_else(|error| panic!("the exempt working state: {}", error.message()));
-            for (name, exempt) in [
-                ("no exemption", None),
-                (
-                    "the idle state exempt",
-                    Some(UncapturedState {
-                        state: "idle",
-                        ..WORKING
-                    }),
-                ),
-                (
-                    "another composer exempt",
-                    Some(UncapturedState {
-                        composer: "tui",
-                        ..WORKING
-                    }),
-                ),
-                (
-                    "another backend exempt",
-                    Some(UncapturedState {
-                        backend: "claude",
-                        ..WORKING
-                    }),
-                ),
-            ] {
-                let exempt = exempt.as_slice();
-                let message = match validate_geometry_matrix_except(&files, &catalog, exempt) {
-                    Ok(()) => panic!("{name}: the working cells are required"),
-                    Err(error) => error.message().into_owned(),
-                };
-                assert!(
-                    message.contains(
-                        "composer geometry for codex requires measured fixtures on tmux:  working at"
-                    ),
-                    "{name}: {message}"
-                );
-            }
         }
 
         #[test]

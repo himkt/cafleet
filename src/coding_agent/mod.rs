@@ -790,12 +790,6 @@ mod tests {
     use crate::coding_agent::*;
     use std::time::Duration;
 
-    const CWD: &str = "/fixture/member work dir";
-
-    fn cwd() -> &'static Path {
-        Path::new(CWD)
-    }
-
     fn only(var: &str, value: &str) -> impl Fn(&str) -> Result<Option<String>, CafleetError> {
         let (var, value) = (var.to_owned(), value.to_owned());
         move |name: &str| Ok((name == var).then(|| value.clone()))
@@ -871,7 +865,6 @@ mod tests {
                         .build_spawn_argv_with_policy(
                             prompt,
                             "display name",
-                            cwd(),
                             configured.then_some("provider/model with spaces"),
                             effort,
                             &agent.resolve_policy(None).unwrap()
@@ -1185,14 +1178,7 @@ mod tests {
         );
         let policy = backend.resolve_policy(None).unwrap();
         let bare = backend
-            .build_spawn_argv_with_policy(
-                "assignment",
-                "worker",
-                cwd(),
-                None,
-                Some("high"),
-                &policy,
-            )
+            .build_spawn_argv_with_policy("assignment", "worker", None, Some("high"), &policy)
             .unwrap();
         assert_eq!(bare[0], "claude");
         let launched = backend
@@ -1200,7 +1186,6 @@ mod tests {
                 &resolved,
                 "assignment",
                 "worker",
-                cwd(),
                 None,
                 Some("high"),
                 &policy,
@@ -1218,7 +1203,6 @@ mod tests {
                     Path::new("claude"),
                     "assignment",
                     "worker",
-                    cwd(),
                     None,
                     None,
                     &policy
@@ -1562,7 +1546,6 @@ mod tests {
                         .build_spawn_argv_with_policy(
                             "literal '$x' `text` assignment",
                             "fixture name",
-                            cwd(),
                             Some("provider/model"),
                             effort,
                             &selection
