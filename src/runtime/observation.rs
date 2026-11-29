@@ -5912,7 +5912,6 @@ pub(crate) mod native_capture {
             let mut argv = approved.backend.build_spawn_argv_with_policy(
                 &prompt,
                 &approved.member_name(),
-                &case.cwd,
                 None,
                 None,
                 &policy,

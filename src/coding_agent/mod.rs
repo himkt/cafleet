@@ -855,9 +855,8 @@ mod tests {
                     }
                     _ => {}
                 }
-                match agent {
-                    CodingAgent::Opencode => expected.push("--prompt".into()),
-                    _ => {}
+                if agent == CodingAgent::Opencode {
+                    expected.push("--prompt".into());
                 }
                 expected.push(prompt.into());
                 assert_eq!(
