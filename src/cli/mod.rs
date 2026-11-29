@@ -567,6 +567,19 @@ mod tests {
     }
 
     #[test]
+    fn guarded_command_preserves_prior_version_wal_with_older_reader() {
+        let fixture = crate::db::test_support::PriorVersionWal::new();
+        let settings = Settings::for_database(&fixture.path);
+        let error = dispatch(&settings, parse(&["fleet", "list", "--json"])).unwrap_err();
+        assert_eq!(error.exit_code(), 1);
+        assert_eq!(
+            error.message(),
+            crate::db::incompatible_format(fixture.path.to_str().unwrap()).message()
+        );
+        fixture.assert_unchanged();
+    }
+
+    #[test]
     fn ordinary_commands_give_a_non_sqlite_file_the_incompatible_refusal_untouched() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("foreign.db");

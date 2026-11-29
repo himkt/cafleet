@@ -1425,6 +1425,28 @@ mod tests {
         }
     }
     #[test]
+    fn setup_preserves_prior_version_wal_with_older_reader() {
+        let fixture = crate::db::test_support::PriorVersionWal::new();
+        let settings = Settings::for_database(&fixture.path);
+        let home = fixture.path.parent().unwrap().to_str().unwrap();
+        let mut environment = vec![("HOME", home), ("XDG_CONFIG_HOME", home)];
+        environment.extend(
+            CodingAgent::all()
+                .iter()
+                .map(|agent| (agent.config_variable(), home)),
+        );
+        let (output, _) =
+            crate::cli::test_support::isolated_cli_with(&settings, &["setup"], &[], &environment);
+        let expected = crate::db::incompatible_format(fixture.path.to_str().unwrap());
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            format!("Error: {expected}\n")
+        );
+        fixture.assert_unchanged();
+    }
+
+    #[test]
     fn setup_rejects_unknown_options_positionals_and_agent_values() {
         let cases: &[(&[&str], ErrorKind, &str)] = &[
             (&["setup", "extra"], ErrorKind::UnknownArgument, "extra"),
@@ -2287,6 +2309,28 @@ mod tests {
                 },
             );
             assert_caller_pane_warning(&outcome, &detail);
+        }
+
+        #[test]
+        fn doctor_preserves_prior_version_wal_with_older_reader() {
+            let fixture = crate::db::test_support::PriorVersionWal::new();
+            let outcome = doctor_process(
+                fixture.path.parent().unwrap(),
+                &fixture.path,
+                &[],
+                &["doctor", "--json"],
+                None,
+                ChildPane::Own,
+            );
+            assert_eq!(outcome.code, Some(1), "{}", outcome.stderr);
+            assert_eq!(outcome.stderr, "Error: doctor found errors\n");
+            let lines = check_lines(&outcome.stdout);
+            let expected = crate::db::incompatible_format(fixture.path.to_str().unwrap());
+            assert_eq!(
+                named_row(&lines, "database"),
+                format!("error database: {expected}")
+            );
+            fixture.assert_unchanged();
         }
 
         #[test]

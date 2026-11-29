@@ -860,6 +860,66 @@ pub(crate) mod test_support {
             (path, bytes)
         })
     }
+
+    pub(crate) struct PriorVersionWal {
+        _reader: Connection,
+        _writer: Connection,
+        _dir: TempDir,
+        pub(crate) path: PathBuf,
+        before: [(PathBuf, Vec<u8>); 3],
+    }
+
+    impl PriorVersionWal {
+        pub(crate) fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("prior %23 #?.db");
+            let settings = crate::config::Settings::for_database(&path);
+            let url = &settings.database_url;
+            let mut writer = crate::db::connect(url).unwrap();
+            crate::db::initialize(&mut writer, url).unwrap();
+            writer
+                .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0")
+                .unwrap();
+            crate::broker::fleets::test_support::create_fleet_fixture(&mut writer, "prior-fleet");
+            let reader = crate::db::connect_read_only(url).unwrap();
+            reader.execute_batch("BEGIN").unwrap();
+            let current_version = |conn: &Connection| {
+                conn.query_row("SELECT cafleet_version FROM cafleet_database", [], |row| {
+                    row.get::<_, String>(0)
+                })
+                .unwrap()
+            };
+            assert_eq!(current_version(&reader), crate::cli::VERSION);
+            let previous_snapshot = wal_snapshot(&path);
+
+            // The main file still records the current version while the WAL commits the prior version.
+            writer
+                .execute("UPDATE cafleet_database SET cafleet_version='0.0.0'", [])
+                .unwrap();
+            assert_eq!(current_version(&reader), crate::cli::VERSION);
+            let before = wal_snapshot(&path);
+            assert!(before[0].1 == previous_snapshot[0].1);
+            assert!(before[1].1.len() > previous_snapshot[1].1.len());
+
+            Self {
+                _reader: reader,
+                _writer: writer,
+                _dir: dir,
+                path,
+                before,
+            }
+        }
+
+        pub(crate) fn assert_unchanged(&self) {
+            for (path, bytes) in &self.before {
+                assert!(
+                    std::fs::read(path).unwrap() == *bytes,
+                    "{} changed while the earlier WAL snapshot was held",
+                    path.display()
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
