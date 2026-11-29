@@ -42,7 +42,7 @@ The global `--database-url <url>`, before or after the subcommand, selects the S
 
 A member whose `DATABASE URL:` names a URL passes `--database-url <url>` on every `cafleet` command; without it, the command reaches the default database and fails with `no cafleet database; run 'cafleet setup'` or matches another fleet's IDs.
 
-Config overrides `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `OPENCODE_CONFIG_DIR`, `HERMES_HOME` (default `~/.hermes`) and `PI_CODING_AGENT_DIR` (default `~/.pi/agent`) must be absolute, `Error: <VAR> must be an absolute path (got '<value>')`; a set override or `HOME` that is not UTF-8 fails with `Error: <VAR> is not valid UTF-8`; both exit 1. Creation forwards only the selected backend's set override and launches the runner with `--database-url sqlite:///<canonical path>`.
+Config overrides `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `OPENCODE_CONFIG_DIR` must be absolute, `Error: <VAR> must be an absolute path (got '<value>')`; a set override or `HOME` that is not UTF-8 fails with `Error: <VAR> is not valid UTF-8`; both exit 1. Creation forwards only the selected backend's set override and launches the runner with `--database-url sqlite:///<canonical path>`.
 
 ## Output shapes
 
@@ -75,7 +75,8 @@ Send and create take exactly one positional body or `--file PATH` (`--file -` re
 
 ## Fleet commands
 
-`cafleet fleet create --name NAME --coding-agent AGENT [--pane PANE_ID [--mux-server SERVER]] [--json]` registers the calling Director's pane and multiplexer server as the root Director's placement without spawning; every later command targets that recorded server. Outside tmux and herdr it fails with `cafleet fleet create must be run inside a tmux or herdr session`. Without `--pane`, it refuses a caller under a shared server (`codex app-server`, `hermes gateway run`) and registers `TMUX_PANE` / `HERDR_PANE_ID` only when that pane's process is an ancestor of `cafleet`. With `--pane`, it reads no process ancestry and accepts an environment naming either multiplexer.
+The CLI derives `--coding-agent` choices for `fleet create`, `member create` and `setup` from the backend registry. An unsupported value exits 2 during argument parsing, before database or multiplexer access.
+`cafleet fleet create --name NAME --coding-agent AGENT [--pane PANE_ID [--mux-server SERVER]] [--json]` registers the calling Director's pane and multiplexer server as the root Director's placement without spawning; every later command targets that recorded server. Outside tmux and herdr it fails with `cafleet fleet create must be run inside a tmux or herdr session`. Without `--pane`, it refuses a caller under the shared `codex app-server` and registers `TMUX_PANE` / `HERDR_PANE_ID` only when that pane's process is an ancestor of `cafleet`. With `--pane`, it reads no process ancestry and accepts an environment naming either multiplexer.
 
 | Input | Source, first match wins |
 |---|---|
@@ -203,9 +204,9 @@ Pane operations require active placement. Individual deletion protects the Direc
 
 `cafleet member create --fleet-id ID --name NAME --description DESCRIPTION [--coding-agent AGENT] [--model MODEL] [--permission-mode MODE] [--effort LEVEL] (PROMPT | --file PATH) [--json]`
 
-Registers and spawns under the fleet's Director; an omitted backend inherits the Director's placement backend. Description is one sentence. Each member pane is named `<member_id> - <name>`, such as `12 - drafter`; `member list` `window` and `pane_id` locate it. `--model` forwards to the native CLI: OpenCode requires `<provider-id>/<model-id>`, Hermes passes any value, and pi any value without a `:<thinking>` suffix. Hermes runs `hermes chat --cli --source tool --in <cwd> [--model MODEL] [--reasoning LEVEL] -q PROMPT`. pi runs a fresh session `pi --cafleet-gate MODE --no-approve --tui-mode fullscreen --name "<member_id> - <name>" [--model MODEL] [--thinking LEVEL] -- PROMPT`.
+Registers and spawns under the fleet's Director; an omitted backend inherits the Director's placement backend. Description is one sentence. Each member pane is named `<member_id> - <name>`, such as `12 - drafter`; `member list` `window` and `pane_id` locate it. `--model` forwards to the native CLI: OpenCode requires `<provider-id>/<model-id>`.
 
-Permission choices: `claude: default, manual, dontAsk, acceptEdits, auto, bypassPermissions, plan (default auto); codex: on-request, never, approve-for-me (default approve-for-me); opencode: cafleet, cafleet-ask (default cafleet-ask); hermes: smart (default smart); pi: cafleet, cafleet-ask (default cafleet-ask)`. Invalid selection: `--permission-mode for BACKEND must be one of CHOICES (got 'VALUE')`, exit 2. Class `auto` (automatic review or a fixed policy) is claude `auto`, `dontAsk`, `bypassPermissions`; codex `approve-for-me`, `never`; opencode `cafleet`; hermes `smart`; pi `cafleet`. Class `manual` (interactive approval) is claude `default`, `manual`, `acceptEdits`, `plan`; codex `on-request`; opencode `cafleet-ask`; pi `cafleet-ask`. The Hermes choice emits no permission argv (`permission_argv_json` `[]`); the operator's `approvals.mode` governs.
+Permission choices: `claude: default, manual, dontAsk, acceptEdits, auto, bypassPermissions, plan (default auto); codex: on-request, never, approve-for-me (default approve-for-me); opencode: cafleet, cafleet-ask (default cafleet-ask)`. Invalid selection: `--permission-mode for BACKEND must be one of CHOICES (got 'VALUE')`, exit 2. Class `auto` (automatic review or a fixed policy) is claude `auto`, `dontAsk`, `bypassPermissions`; codex `approve-for-me`, `never`; opencode `cafleet`. Class `manual` (interactive approval) is claude `default`, `manual`, `acceptEdits`, `plan`; codex `on-request`; opencode `cafleet-ask`.
 
 Effort validation precedes side effects. An unlisted level exits 2 with `Error: --effort for the BACKEND backend must be one of LEVELS (got '<value>').`; any `--effort` for opencode exits 2 with `Error: opencode does not support reasoning effort.`
 
@@ -213,16 +214,12 @@ Effort validation precedes side effects. An unlisted level exits 2 with `Error: 
 |---|---|
 | claude | low, medium, high, xhigh, max |
 | codex | minimal, low, medium, high, xhigh |
-| hermes | none, minimal, low, medium, high, xhigh, max, ultra |
-| pi | off, minimal, low, medium, high, xhigh, max |
 
 Exit 2 errors before registration:
 
 | Condition | Error |
 |---|---|
 | OpenCode model not `<provider-id>/<model-id>` | `Error: --model for the opencode backend must be '<provider-id>/<model-id>' (got '<value>').` |
-| pi model ending in `:` plus a pi LEVEL (`:free` and other text pass) | `Error: --model for the pi backend names a model without a ':<thinking>' suffix; pass the thinking level with --effort (got '<value>').` |
-| pi prompt beginning with `@` | `Error: a pi spawn prompt begins with text, not '@' (pi reads a leading '@' argument as a file attachment).` |
 
 Substitute exactly `{fleet_id}`, `{member_id}`, `{director_member_id}`, `{coding_agent}` and `{database_url}`; `{database_url}` renders `default` or `sqlite:///<canonical path>`. Double literal braces `{{`/`}}`; malformed or unknown placeholders exit 2 (§ Error messages). A placeholder name is the exact text between the braces, so `{}` and `{ fleet_id }` are unknown. The malformed `<detail>` is `unexpected '{' in placeholder name`, `expected '}' before end of string` or `single '}' encountered outside a placeholder`. A non-default database with a prompt lacking `{database_url}` exits 1 before registration: `Error: the fleet database is not the default; the spawn prompt must include {database_url} so the member passes --database-url`.
 
@@ -243,11 +240,6 @@ Backend preflights exit 1 before registration:
 
 | Condition | Error |
 |---|---|
-| `hermes config path` fails or times out, run with `HERMES_HOME` set to the resolved Hermes base (`~/.hermes` when unset) | `Error: cannot read hermes configuration through 'hermes config path': <cause>` |
-| `hermes config path` prints no absolute file path | `Error: cannot read hermes configuration through 'hermes config path': printed no absolute file path: <stdout>` |
-| The pi extension `<pi base>/extensions/cafleet.ts` is unreadable | `Error: cannot read the CAFleet pi extension at <path>: <cause>; run 'cafleet setup --coding-agent pi' first` |
-
-A gated pi member whose extension cannot register `--cafleet-gate` exits at startup with `Error: Unknown option: --cafleet-gate`, reported as `runner_exited`.
 
 Creation records the native `--version` as the run's `native_version`; it selects nothing, and every member launches with its backend's bundled profile. A failed probe warns `Warning: native version unavailable for BACKEND: CAUSE.`, records null and continues.
 
@@ -255,7 +247,7 @@ A failed creation shuts down its runner and child, closes the pane, marks the ru
 
 ### `member delete`
 
-`cafleet member delete MEMBER_ID [--json]` shuts down the member's runner, closes its pane and deregisters. Rerun the delete after `member runtime: ECONNREFUSED`. A `hermes` member's session work is first stopped through pane input (`Ctrl+C` when busy, then `/stop` and `/exit`) and its background processes verified stopped, within 20 seconds per Hermes member, also in `fleet delete`. Deleting the Director fails per § Error messages.
+`cafleet member delete MEMBER_ID [--json]` shuts down the member's runner, closes its pane and deregisters. Rerun the delete after `member runtime: ECONNREFUSED`. Deleting the Director fails per § Error messages.
 
 The first three outcomes exit 1 and keep the member; retry after inspecting the cause.
 
@@ -263,8 +255,6 @@ The first three outcomes exit 1 and keep the member; retry after inspecting the 
 |---|---|
 | Busy pane input | `member ID's pane input remained busy for 5 seconds; member was not deleted.` |
 | Fleet layout lock busy for 60 seconds | `Error: fleet <fleet-id> pane layout remained busy for 60 seconds; member was not deleted.` |
-| Unverified Hermes stop | `Error: hermes work for member ID could not be verified as stopped: CAUSE; member was not deleted.`, CAUSE being `the Hermes turn did not stop after Ctrl-C`, `the Hermes composer still holds text after clearing`, `Hermes did not report /stop`, `Hermes printed no exit summary after /exit`, `the Hermes client did not exit after /exit`, `background processes of session <id> are still running: <pids>` or `member run <run-id> has no Hermes session record` |
-| Hermes client already exited | Deletion completes with `warning: hermes client for member ID had already exited; its session work may still be running in the Hermes gateway` |
 
 Other deletion causes exit 1 and keep the member; rerun the delete after inspecting with `cafleet doctor`:
 
@@ -441,14 +431,9 @@ A wrong-kind answer is a zero-byte `rejected` response (exit 1): `choice answers
 
 ## `setup` and `doctor`
 
-`cafleet setup [--coding-agent AGENT...]` initializes the version's database, then installs embedded skills, presets and extensions offline for each named backend, default every backend. The first failure exits 1: `failed to install skills into <skills_dir>: <error>`, `failed to install preset into <target>: <error>`, `failed to install extension into <target>: <error>` or a config-path error.
+`cafleet setup [--coding-agent AGENT...]` initializes the version's database, then installs embedded skills, presets and extensions offline for each named backend, defaulting to every backend in registry order. The first failure exits 1: `failed to install skills into <skills_dir>: <error>`, `failed to install preset into <target>: <error>`, `failed to install extension into <target>: <error>` or a config-path error.
 
-Setup installs Codex `<codex home>/rules/cafleet.rules`, allowing every `cafleet` command; the OpenCode `cafleet` and `cafleet-ask` presets (shell rules for the four member broker commands, `"cafleet": "deny"` tool permission) and plugin `<preset base>/plugins/cafleet.ts`; and the pi extension `<pi base>/extensions/cafleet.ts` with its `cafleet.executable` record. Each plugin and extension runs only the `cafleet` its record names. Setup runs no backend command; Claude and Hermes print only the skills line. `cafleet setup --coding-agent pi` prints:
-
-```
-pi: installed cafleet-design-doc, cafleet (v<version>) -> <pi base>/skills
-pi: installed extension (v<version>) -> <pi base>/extensions/cafleet.ts
-```
+Setup installs Codex `<codex home>/rules/cafleet.rules`, allowing every `cafleet` command; the OpenCode `cafleet` and `cafleet-ask` presets (shell rules for the four member broker commands, `"cafleet": "deny"` tool permission) and plugin `<preset base>/plugins/cafleet.ts` with its `cafleet.executable` record. The plugin runs the CAFleet executable named in that record. Setup runs no backend command. Claude prints a skills line, Codex adds a preset line, and OpenCode prints preset and extension lines.
 
 `cafleet doctor [--json]` runs every check, printing `<status> <name>: <detail>` rows or a JSON array of `name,status,detail` objects. Statuses are `ok`, `info`, `warn` and `error`; any `error` makes doctor exit 1 with `Error: doctor found errors` after printing.
 
@@ -497,7 +482,7 @@ Each backend reports `<agent>.configuration`, `<agent>.executable`, its preset a
 
 An extension check is `info` `unavailable: configuration failed: <cause>` when its backend configuration fails. It is `ok` only when every embedded file equals its installed copy and the executable record names an existing executable.
 
-`opencode.extension` and `pi.extension` report `ok` with the installed path, or `error` `<path>: <cause or "differs from the embedded copy">; run 'cafleet setup --coding-agent <agent>'` or `<record path>: <cause>; run 'cafleet setup --coding-agent <agent>'`.
+`opencode.extension` reports `ok` with the installed path, or `error` `<path>: <cause or "differs from the embedded copy">; run 'cafleet setup --coding-agent <agent>'` or `<record path>: <cause>; run 'cafleet setup --coding-agent <agent>'`.
 
 ## Error messages
 

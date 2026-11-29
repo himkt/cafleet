@@ -154,7 +154,7 @@ Preserve the validation boundary and explicit cause. Missing member/message, ina
 
 The global option `--database-url <url>` selects the SQLite database. It is accepted before or after the subcommand, so a prefix allow rule such as `Bash(cafleet message *)` matches `cafleet message poll 7 --database-url <url>`. The option may appear once on each level of the command path: after `cafleet`, after a command group such as `fleet`, and after the leaf subcommand. A repeat on one level is a parse error (exit 2); when several levels carry it, the deepest level's value wins, so `cafleet --database-url A fleet list --database-url B` selects `B`. Omitted, the default `sqlite:///` + `~/.local/share/cafleet/cafleet_<VERSION>.db` applies, `<VERSION>` being the release version (§7.6), e.g. `0.31.1`.
 
-The default expands HOME once, before any command runs, `setup` and `doctor` included. An unset `HOME` fails with `HOME is not set; cannot derive the default database path` and a `HOME` that is not valid UTF-8 with `HOME is not valid UTF-8; cannot derive the default database path`, both exit 1; an explicit `--database-url` reads no `HOME` for selection. `member create` still reads `HOME` to decide whether `{database_url}` renders `default` (§ Spawn-prompt substitution), after its Hermes preflight and before the placeholder check, failing with the unset-`HOME` error above.
+The default expands HOME once, before any command runs, `setup` and `doctor` included. An unset `HOME` fails with `HOME is not set; cannot derive the default database path` and a `HOME` that is not valid UTF-8 with `HOME is not valid UTF-8; cannot derive the default database path`, both exit 1; an explicit `--database-url` reads no `HOME` for selection. `member create` still reads `HOME` to decide whether `{database_url}` renders `default` (§ Spawn-prompt substitution), after the native version probe and before the placeholder check, failing with the unset-`HOME` error above.
 
 An explicit URL has the form `sqlite:///<path>`: the path is the text after the literal prefix `sqlite:///`, so `sqlite:///etc/x` names the relative path `etc/x` and an absolute path needs four slashes (`sqlite:////var/x.db`). Any other prefix fails with `database URL must use the sqlite scheme (sqlite:///<path>); got '<url>'`, exit 1. The path is a plain filesystem filename: it is never interpreted as an SQLite `file:` URI, so `sqlite:///file:x?mode=memory` names the relative file `file:x?mode=memory`. An empty path (`sqlite:///`) and the path `:memory:` fail with `database URL has no file path`, exit 1. Resolve a relative file path against the invoking working directory (§6.5 Pane spawn working directory) before canonicalizing the database file for shared pane-lock identity. A literal tilde in an explicit URL is not expanded.
 
@@ -182,11 +182,12 @@ Argument parsing completes before any other step (§ Validation order):
 
 | Option | Help shows | Source |
 |---|---|---|
+| `--coding-agent AGENT` on `fleet create`, `member create` and `setup` | Possible values: `claude`, `codex`, `opencode` | `CodingAgent` in `src/coding_agent/mod.rs` |
 | `member create --permission-mode MODE` | Each backend's accepted modes and its omitted default, in backend registry order, as `BACKEND: MODE, MODE (default MODE)` joined by `; ` | The backend policy catalog (§6.9 Launch policy and capability registry) |
 | `permission respond --decision` | Its possible values | The decision enum of §6.3 Permission commands |
 | `input reconcile --disposition` | Its possible values | Its command enum |
 
-An invalid value for an option with possible values exits 2 with a usage error that lists those values. `member create` resolves its backend at run time, so a `--permission-mode` value outside that backend's catalog keeps its run-time usage error `--permission-mode for BACKEND must be one of CHOICES (got 'VALUE')`, also with exit 2. Help reads `Launch-only native permission policy for the resolved backend — claude: default, manual, dontAsk, acceptEdits, auto, bypassPermissions, plan (default auto); codex: on-request, never, approve-for-me (default approve-for-me); opencode: cafleet, cafleet-ask (default cafleet-ask); hermes: smart (default smart); pi: cafleet, cafleet-ask (default cafleet-ask)`.
+An invalid value for an option with possible values exits 2 with a usage error that lists those values. `member create` resolves its backend at run time, so a `--permission-mode` value outside that backend's catalog keeps its run-time usage error `--permission-mode for BACKEND must be one of CHOICES (got 'VALUE')`, also with exit 2. Help reads `Launch-only native permission policy for the resolved backend — claude: default, manual, dontAsk, acceptEdits, auto, bypassPermissions, plan (default auto); codex: on-request, never, approve-for-me (default approve-for-me); opencode: cafleet, cafleet-ask (default cafleet-ask)`.
 
 #### Output shapes
 
@@ -317,12 +318,12 @@ Each command applies its checks in the order below. The first failing check deci
 2. Without `--coding-agent`, the live-fleet guard and the Director's recorded backend.
 3. `--model`, then `--effort` (§6.7 Model selection; §6.7 Reasoning effort), exit 2.
 4. `--permission-mode` (§ Help text), exit 2.
-5. The body source (§ Text bodies), then the pi leading-`@` refusal (§6.7 Per-backend spawn argv), exit 2.
+5. The body source (§ Text bodies), exit 2.
 6. The fleet layout lock (§ `member create`), then termination deferral (§6.5 Termination during pane input).
 7. The Director placement (`fleet <fleet-id> has no recorded Director placement; re-create the fleet with 'cafleet fleet create'.`), then the recorded multiplexer backend and its binary on `PATH` (§6.5 Backend selection).
-8. Backend availability: the backend's config-dir resolution (§ Config-dir resolution), its binary on `PATH`, then the opencode agent preset or the pi extension (§ `member create`).
-9. Slot selection (§6.5 Slot selection); a slot-selection error therefore follows every availability error and precedes every Hermes preflight error.
-10. `hermes` only: the Hermes availability preflight (§6.7 Hermes availability preflight), which runs concurrently with the native version probe; the probe only warns.
+8. Backend availability: the backend's config-dir resolution (§ Config-dir resolution), its binary on `PATH`, then the OpenCode agent preset when selected (§ `member create`).
+9. Slot selection (§6.5 Slot selection); a slot-selection error therefore follows every availability error.
+10. The bounded native version probe (§6.9 Native version probe), which only warns.
 11. Spawn-prompt placeholders (§ Spawn-prompt substitution), exit 2, then the `{database_url}` requirement of a non-default database.
 12. The forwarded config-location variable (§ Member environment), the runtime artifact paths (§6.9 Runner boundary and creation transaction), the working directory and the launch nonce.
 13. Registration, whose live-fleet guard runs here when step 2 did not run it, then the steps of § Creation failure compensation.
@@ -343,8 +344,6 @@ Every surface that installs to or checks a backend's user-level config directory
 | codex | `$CODEX_HOME`, else `~/.codex` | `<base>/skills` | `<base>/rules/cafleet.rules` |
 | opencode (skills) | `~/.config/opencode` (fixed discovery path) | `<base>/skills` | — |
 | opencode (preset) | `$OPENCODE_CONFIG_DIR`, else `~/.config/opencode` | — | `<base>/agents/cafleet.md`, `<base>/agents/cafleet-ask.md` |
-| hermes | `$HERMES_HOME`, else `~/.hermes` | `<base>/skills` | — |
-| pi | `$PI_CODING_AGENT_DIR`, else `~/.pi/agent` | `<base>/skills` | — (setup installs the CAFleet pi extension under `<base>/extensions`; § Asset installation) |
 
 OpenCode discovers skills only at the fixed path but loads agent definitions from `OPENCODE_CONFIG_DIR`, so only its presets follow the variable.
 
@@ -370,30 +369,21 @@ Each agent's presets and extensions, where they exist, are static files embedded
 | claude | — | — | — |
 | codex | `assets/presets/codex/cafleet.rules` → `<codex base>/rules/cafleet.rules` | — | — |
 | opencode | `assets/presets/opencode/cafleet.md` → `<preset base>/agents/cafleet.md`; `assets/presets/opencode/cafleet-ask.md` → `<preset base>/agents/cafleet-ask.md` | `assets/extensions/opencode/cafleet.ts` → `<preset base>/plugins/cafleet.ts` | `<preset base>/plugins/cafleet.executable` |
-| hermes | — | — | — |
-| pi | — | `assets/extensions/pi/cafleet.ts` → `<pi base>/extensions/cafleet.ts` | `<pi base>/extensions/cafleet.executable` |
 
 Existing targets are deleted before their replacements are written; a symlink target is unlinked as an entry, keeping its referent. Unrelated skills and plugins remain untouched.
 
-`<preset base>` is the opencode preset base (`$OPENCODE_CONFIG_DIR`, else `~/.config/opencode`). `<pi base>` is the pi base (`$PI_CODING_AGENT_DIR`, else `~/.pi/agent`). Setup runs no backend command, so it needs no backend executable on `PATH`. Extension files are embedded verbatim, so the embedded bytes equal the installed bytes.
+`<preset base>` is the opencode preset base (`$OPENCODE_CONFIG_DIR`, else `~/.config/opencode`). Setup runs no backend command, so it needs no backend executable on `PATH`. Extension files are embedded verbatim, so the embedded bytes equal the installed bytes.
 
-The *executable record* is a one-line file holding the absolute path of the running `cafleet` executable as the OS reports it (Linux: the target of `/proc/self/exe`; macOS: the kernel-reported image path), with every symbolic link resolved, written after the extension files. It is neither an embedded asset nor byte-compared; OpenCode plugin discovery loads only `.ts`/`.js` files and directories, and pi extension discovery loads only `*.ts`, `*.js`, `*/index.ts` and `*/package.json` entries, so both ignore the record. The plugins and extensions execute only the recorded path.
+The *executable record* is a one-line file holding the absolute path of the running `cafleet` executable as the OS reports it (Linux: the target of `/proc/self/exe`, macOS: the kernel-reported image path), with every symbolic link resolved. Setup writes it after the plugin. OpenCode discovers only plugin modules and directories, so it leaves the record for the CAFleet plugin to read. The record is generated by setup and checked for usability rather than byte equality. The plugin executes the recorded path.
 
 Skills-operation errors retain `failed to install skills into <skills_dir>: <error>`, preset-operation errors `failed to install preset into <target>: <error>`, and extension-operation errors, including the executable record, `failed to install extension into <target>: <error>`. A failure on any preset or extension step fails setup.
 
-Setup prints each success line after its operation completes: the skills line, which lists the skill names in bytewise order of their full relative paths, one preset line per installed preset target in install order, then one extension line per extension target once the target and its executable record are written. Claude and Hermes print only the skills line; pi prints the skills line and the extension line:
+Setup prints each success line after its operation completes: the skills line, which lists the skill names in bytewise order of their full relative paths, one preset line per installed preset target in install order, then one extension line per extension target once the target and its executable record are written. Claude prints the skills line, Codex adds its preset line, and OpenCode prints its preset and extension lines:
 
 ```
 <agent>: installed cafleet-design-doc, cafleet (v<version>) -> <skills dir>
 <agent>: installed preset (v<version>) -> <target>
 <agent>: installed extension (v<version>) -> <target>
-```
-
-`cafleet setup --coding-agent pi` prints:
-
-```
-pi: installed cafleet-design-doc, cafleet (v<version>) -> <pi base>/skills
-pi: installed extension (v<version>) -> <pi base>/extensions/cafleet.ts
 ```
 
 #### Schema-version guard
@@ -581,7 +571,7 @@ Error: cafleet fleet create cannot verify this session's pane: a shared codex ap
 
 ##### `fleet delete`
 
-`cafleet fleet delete FLEET_ID [--json]` ends every active ordinary member that owns a concrete pane, then deregisters the fleet. It retains messages and is idempotent; an unknown ID fails with `fleet 'X' not found.`, exit 1. One operation-wide five-second deadline bounds the whole command, extended by the time each Hermes work settlement takes (§6.3 `member delete`).
+`cafleet fleet delete FLEET_ID [--json]` ends every active ordinary member that owns a concrete pane, then deregisters the fleet. It retains messages and is idempotent; an unknown ID fails with `fleet 'X' not found.`, exit 1. One five-second operation budget applies, extended by the time spent waiting for the fleet layout lock.
 
 1. **Lock.** Lock every active concrete placement in sorted key order and revalidate the placement set, retrying contention every 50 milliseconds; a set change releases every acquired lock and restarts within the same deadline. Contention until the deadline releases every acquired lock, leaves every pane and registry row unchanged and exits 1 with `fleet ID pane input remained busy for 5 seconds at member MEMBER_ID; fleet was not deleted.` After all pane locks, acquire the fleet layout lock once within the layout lock wait (60 s) (§6.5 Fleet window layout), moving the deadline later by the wait's duration; expiry exits 1 with the fleet delete busy error (§6.3 Error Messages) and leaves every member unchanged.
 2. **End members.** Under the held locks, end each active ordinary member with a concrete pane, in lock-key order, through the `member delete` procedure with the held layout lock: runner shutdown when its recorded owner is alive and recovery for a wrapped member, pane close in the placement's recorded window, that member's deregistration, then optional layout restoration of that window. The root Director's pane stays open.
@@ -627,7 +617,7 @@ Each check has a stable `name`, a `status` and a one-line `detail`. Checks run i
 | `<agent>.configuration` | The resolved config path (§ Config-dir resolution) | — | — | The config-path validation error, or `HOME is not set` |
 | `<agent>.executable` | `<binary> is on PATH` | `<binary> is optional and absent from PATH` | — | — |
 | `opencode.preset[.<mode>]` | § OpenCode preset checks | § OpenCode preset checks | — | § OpenCode preset checks |
-| `opencode.extension`, `pi.extension` | § Extension checks | § Extension checks | — | § Extension checks |
+| `opencode.extension` | § Extension checks | § Extension checks | — | § Extension checks |
 | `<agent>.skills` | The skills dir, when every embedded skill file equals its installed copy | `unavailable: configuration failed: <cause>`; `unavailable: executable is absent` | `skills not installed at <skills dir>; run 'cafleet setup --coding-agent <agent>'` | `<path>: <cause or "differs from the embedded copy">; run 'cafleet setup --coding-agent <agent>'` |
 
 The multiplexer rows follow the `fleet create` steps without `--pane` (§ Caller pane verification), and `<VAR>` is the verified pane variable:
@@ -682,7 +672,7 @@ OpenCode presets installed only at another base are not the resolved installatio
 
 ###### Extension checks
 
-Each extension check is read-only. An executable record is usable when it names an existing executable file. `opencode.extension` checks `<preset base>/plugins/cafleet.ts` and `<preset base>/plugins/cafleet.executable`; `pi.extension` follows `pi.executable`, precedes `pi.skills` and checks `<pi base>/extensions/cafleet.ts` and `<pi base>/extensions/cafleet.executable`.
+The OpenCode extension check is read-only. An executable record is usable when it names an existing executable file. The check reads `<preset base>/plugins/cafleet.ts` and `<preset base>/plugins/cafleet.executable`.
 
 A preset or extension check reports the first matching state:
 
@@ -690,9 +680,9 @@ A preset or extension check reports the first matching state:
 |---|---|---|---|
 | Every preset, extension and skills check | The backend configuration failed | `info` | `unavailable: configuration failed: <cause>` |
 | Every preset, extension and skills check | The backend executable is absent from `PATH` | `info` | `unavailable: executable is absent` |
-| `opencode.extension`, `pi.extension` | An embedded file's installed copy is missing, unreadable or differs | `error` | `<path>: <cause or "differs from the embedded copy">; run 'cafleet setup --coding-agent <agent>'` |
-| `opencode.extension`, `pi.extension` | The executable record is missing, unreadable or names no executable file | `error` | `<record path>: <cause>; run 'cafleet setup --coding-agent <agent>'` |
-| `opencode.extension`, `pi.extension` | Otherwise | `ok` | The plugin path; for pi, the extension path |
+| `opencode.extension` | An embedded file's installed copy is missing, unreadable or differs | `error` | `<path>: <cause or "differs from the embedded copy">; run 'cafleet setup --coding-agent <agent>'` |
+| `opencode.extension` | The executable record is missing, unreadable or names no executable file | `error` | `<record path>: <cause>; run 'cafleet setup --coding-agent <agent>'` |
+| `opencode.extension` | Otherwise | `ok` | The plugin path |
 
 #### `cafleet message` — Message Broker
 
@@ -736,14 +726,14 @@ Register a member **and** spawn its coding-agent pane. A fleet has exactly one r
 | `--name` | yes | Display name; the member pane name derives from it (§6.5 Window and pane naming). Per-backend pane-title behavior: §6.7 Backend capabilities. |
 | `--description` | yes | One-sentence purpose. |
 | `--coding-agent` | no | A backend registry token; when omitted, the member inherits the spawning Director's placement backend. Availability failures exit 1 (below). |
-| `--model` | no | Forwarded to the backend binary's own `--model` flag; opencode requires `<provider-id>/<model-id>`, and pi refuses a `:<thinking>` suffix. Per-backend formats and create-time validation: §6.7 Model selection. |
+| `--model` | no | Forwarded to the backend binary's own `--model` flag; opencode requires `<provider-id>/<model-id>`. Per-backend formats and create-time validation: §6.7 Model selection. |
 | `--permission-mode MODE` | no | Launch-only selection from the resolved backend’s policy catalog; omission selects the backend's default mode (§6.9 Launch policy and capability registry). |
 | `--effort` | no | Reasoning-effort level forwarded to the backend binary, validated per backend before any side effect (levels, forwarding forms and rejection strings: §6.7 Reasoning effort). |
 | positional `PROMPT` | one of | Inline spawn prompt (backend-neutral template). |
 | `--file PATH` | one of | UTF-8 spawn-prompt file (`-` = stdin) under the shared body-input and transport contract (§6.3 Text bodies (positional `TEXT` / `--file`)). |
 | `--json` | no | Output as JSON |
 
-A missing backend binary exits 1 with `Error: binary <name> not found on PATH`. The opencode backend also requires the selected launch policy's agent preset `<preset base>/agents/<mode>.md` at the resolved preset path (§ Config-dir resolution); a missing or unreadable preset or an invalid config-location variable exits 1 (§6.3 Error Messages). The hermes backend also resolves its effective home through `hermes config path`, concurrently with the native version probe (§6.7 Hermes availability preflight). The pi backend also requires the CAFleet pi extension `<pi base>/extensions/cafleet.ts`; a missing or unreadable extension exits 1 (§6.7 Contract error strings), and a pi prompt beginning with `@` exits 2 before registration (§6.7 Per-backend spawn argv).
+A missing backend binary exits 1 with `Error: binary <name> not found on PATH`. The opencode backend also requires the selected launch policy's agent preset `<preset base>/agents/<mode>.md` at the resolved preset path (§ Config-dir resolution); a missing or unreadable preset or an invalid config-location variable exits 1 (§6.3 Error Messages).
 
 After its argument and body checks (§ Validation order), `member create` acquires the fleet layout lock within the layout lock wait (60 s) (§6.5 Fleet window layout) and only then captures its ten-second creation deadline, so the native version probe, spawn, `prepared` handshake, publication and `start` keep their full budget. A busy lock exits 1 with the create busy error (§6.3 Error Messages) and registers nothing. Under the lock it resolves the Director placement, reads occupancy and each scanned window's live height, chooses the slot (§6.5 Fleet window layout) and registers the member with that slot (§6.2 Members). The lock is held until creation returns, after `started` or after compensation.
 
@@ -784,8 +774,6 @@ After registration, compensation ends with the descriptor/run/member rollback: r
 
 Closing an overflow window's only pane closes that window. A new-window ordinal consumed at registration stays consumed after compensation (§6.5 Fleet window layout).
 
-For a `hermes` run whose child started, compensation runs the Hermes work settlement (§6.7 Hermes work settlement) before the owned runner shutdown, under its own 20-second budget; an unverified settlement appends its cause as a cleanup diagnostic.
-
 Compensation continues past a failed cleanup and never re-closes a pane the backend already tried to close. Creation keeps the primary cause and its exit category and appends each cleanup diagnostic on its own stderr line:
 
 | Cleanup outcome | Appended diagnostic |
@@ -803,9 +791,7 @@ Once the runner reports `started` under the matching identity, creation removes 
 
 Request owned runner shutdown under the member's recorded run identity before pane/registry cleanup only while the run is non-terminal and its recorded owner process is alive (§6.9 Storage pressure and durability boundary liveness rule), retaining explicit unconfirmed-child diagnostics and recoverable runtime records. A non-terminal run whose recorded owner process is no longer alive receives no shutdown request and goes directly to recovery, which records its loss. An owner alive at that check that exits before the shutdown request connects fails deletion with the shutdown's connection error and leaves the member registered; a rerun finds the owner no longer alive and completes through recovery. Run recovery (§6.9 Storage pressure and durability boundary) before deregistration only within the remaining operation deadline. Lock a concrete placement before kill/deregistration (a member without a concrete pane needs no lock), retrying contention every 50 milliseconds against one five-second deadline; expiry exits 1 with `member ID's pane input remained busy for 5 seconds; member was not deleted.` and leaves state unchanged. Preserve pane/registry errors and layout cleanup ownership.
 
-After the pane lock and before any cleanup step (Hermes settlement, runner shutdown, pane close), acquire the fleet layout lock within the layout lock wait (60 s) (§6.5 Fleet window layout) and hold it through deregistration and layout restoration. The deletion deadline moves later by the wait's duration, as it does for Hermes settlement. Expiry exits 1 with the delete busy error (§6.3 Error Messages) and leaves the run, pane and row unchanged.
-
-For a `hermes` run, after the pane lock is held and before runner shutdown, run the Hermes work settlement (§6.7 Hermes work settlement) under its own 20-second budget; the deletion deadline moves later by the settlement's duration, so lock acquisition stays bounded by the original five seconds and the remaining steps keep the time they had when settlement began. An unverified stop exits 1 (§6.3 Error Messages) and retains the runner's cleanup records and the member row; a retry re-runs the settlement.
+After the pane lock and before any cleanup step (runner shutdown, pane close), acquire the fleet layout lock within the layout lock wait (60 s) (§6.5 Fleet window layout) and hold it through deregistration and layout restoration. The deletion deadline moves later by the wait's duration. Expiry exits 1 with the delete busy error (§6.3 Error Messages) and leaves the run, pane and row unchanged.
 
 Revalidate pending placement and deregister atomically. For a concrete pane, retain input ownership while closing it outside a SQLite write transaction, then revalidate and finalize the registry. After successful close, mandatory registry finalization uses the later of the original deadline and one second after finalization begins; actual database failures report that the pane was closed and preserve the database cause. The close passes the placement's recorded `mux_window_id`, and optional layout restoration of that window follows mandatory finalization within the original deadline (§6.5 Delete-time pane layout). A failed or expired restoration emits a stderr diagnostic while preserving successful deregistration.
 
@@ -1086,9 +1072,7 @@ Application errors print to stderr even with `--json`, which selects only succes
 | `member prompt` / `member exec` | Above the plain-input limit and profile framing is `plain`; CAUSE in the command's pre-write error | `the input is N UNIT, above the BACKEND plain-input limit of MAX UNIT, and the BACKEND profile has no bracketed-paste delivery` | 1 |
 | `member prompt` / `member exec` | Above the plain-input limit and profile framing is `bracketed_paste`, but mode 2004 is off; CAUSE in the pre-write error | `the input is N UNIT, above the BACKEND plain-input limit of MAX UNIT, and the native CLI has not enabled bracketed paste` | 1 |
 | `fleet create` | No tmux server, the pane is not on the chosen server, a malformed `--pane`, or without `--pane` a shared-server caller or an unset or unverifiable env pane; before any write | §6.3 `fleet create` | 1 |
-| `member create` | `--coding-agent hermes` with an unreadable `hermes config path`, before registration or multiplexer effects | §6.7 Hermes availability preflight | 1 |
 | `member create` | A non-default database and a spawn prompt without `{database_url}`, before registration (§6.3 Spawn-prompt substitution) | `Error: the fleet database is not the default; the spawn prompt must include {database_url} so the member passes --database-url` | 1 |
-| `member delete` | A `hermes` run whose work settlement cannot be verified; the member row and runner cleanup records are kept | `Error: hermes work for member <ID> could not be verified as stopped: <cause>; member was not deleted.` | 1 |
 | `fleet create` | Director window naming, exact name read-back or pane-context verification fails; active uncommitted registration rolls back (§6.5 Backend operations) | The cause and attempted target diagnostics of § `fleet create` | 1 |
 | `fleet create` | Registration or commit fails after naming is attempted | The registration cause, attempted target diagnostics and transaction-resolution outcome of § `fleet create`; rollback failures accompany the original error | 1 |
 | `member create` | The fleet layout lock stays busy for the layout lock wait (60 s); nothing is registered (§6.5 Fleet window layout) | `Error: fleet <fleet-id> pane layout remained busy for 60 seconds; member was not created.` | 1 |
@@ -1236,7 +1220,7 @@ CAFleet hosts coding-agent sessions in tmux or herdr panes. Both backends are dr
 | unset or empty | non-empty | tmux |
 | unset or empty | unset or empty | Error `no supported multiplexer detected: neither HERDR_ENV nor TMUX is set; run cafleet inside a tmux or herdr session` |
 
-An explicit `fleet create --pane` selects the backend by its ID form instead of this resolver (§6.3 Caller pane verification). `fleet create` records the backend, its server and the Director's pane context (§6.3 `fleet create`); `cafleet doctor` reports the detected backend, its server and the caller pane verification (§6.3 `cafleet doctor` — Environment Diagnosis). Every other multiplexer-driving command — `member create`, `member delete`, `fleet delete`, `member prompt`, `member exec`, `member press`, `member capture`, runner recovery and Hermes work settlement — builds it from the fleet Director's placement row (backend, `mux_server`, session, window, pane) and targets the recorded server explicitly (§ Multiplexer context).
+An explicit `fleet create --pane` selects the backend by its ID form instead of this resolver (§6.3 Caller pane verification). `fleet create` records the backend, its server and the Director's pane context (§6.3 `fleet create`); `cafleet doctor` reports the detected backend, its server and the caller pane verification (§6.3 `cafleet doctor` — Environment Diagnosis). Every other multiplexer-driving command — `member create`, `member delete`, `fleet delete`, `member prompt`, `member exec`, `member press`, `member capture`, and runner recovery — builds it from the fleet Director's placement row (backend, `mux_server`, session, window, pane) and targets the recorded server explicitly (§ Multiplexer context).
 
 #### Error taxonomy
 
@@ -1273,13 +1257,13 @@ The shared subprocess runner starts each process with null stdin and the caller'
 - An operation interrupted by a signal is retried against the same deadline.
 - A timeout that is zero, or a deadline already passed, starts no process and fails with `command deadline expired before launch` (§ Error taxonomy).
 
-The read sizes and poll intervals that achieve these guarantees are implementation-defined. A call without a timeout waits for the child's exit and both pipes' end of file without a bound. These multiplexer processes run without a deadline: every multiplexer process of `fleet create` and of `doctor`'s `multiplexer` and `multiplexer.caller_pane` rows (server discovery, pane context, pane process, window rename and its read-back) the `member capture` capture, and the captures of a Hermes work settlement that creation compensation runs (its keys stay bounded). Every other multiplexer process runs under its operation's deadline.
+The read sizes and poll intervals that achieve these guarantees are implementation-defined. A call without a timeout waits for the child's exit and both pipes' end of file without a bound. These multiplexer processes run without a deadline: every multiplexer process of `fleet create` and of `doctor`'s `multiplexer` and `multiplexer.caller_pane` rows (server discovery, pane context, pane process, window rename and its read-back) and the `member capture` capture. Every other multiplexer process runs under its operation's deadline.
 
 At the deadline, including when the direct child has exited but a descendant still holds a pipe open, the runner kills and reaps the direct child, closes both read pipes and reports a timeout; descendant termination is outside this contract. FD setup, read, poll and child-status failures also release the pipes and kill/reap the child; cleanup failures accompany the primary error instead of replacing it: a failed kill or wait appends `cleanup failed for child <pid> kill: <io error>` or `cleanup failed for child <pid> wait: <io error>` as a further line of a command-failure's stderr, and for a timeout or start failure writes that line to the CLI's stderr. The deadline bounds observation and the start of cleanup; an unresponsive operating system can delay cleanup itself.
 
 #### Pane spawn working directory
 
-A member pane spawned by `cafleet member create` starts in the invoking process's working directory (the Director's pane cwd): a tmux split inherits it from the splitting pane and a tmux overflow window receives it as `new-window -c <cwd>`, and herdr receives it verbatim as `--cwd` rather than relying on herdr's own inheritance, which spawns `/bin/sh` instead of the passwd login shell when `SHELL` is unset ([herdr discussion #1517](https://github.com/ogulcancelik/herdr/discussions/1517)). The invoking working directory is the physical path `getcwd(3)` reports, never `$PWD`; the same directory governs `--cwd`, relative database paths (§6.3 Database selection), tmux `-c` and Hermes `--in` (§6.7 Per-backend spawn argv). An unresolvable cwd fails the spawn with `cannot resolve the working directory for pane spawn: <cause>`, and a cwd that is not valid UTF-8 with `cannot resolve the working directory for pane spawn: <path> is not valid UTF-8`; there is no fallback directory.
+A member pane spawned by `cafleet member create` starts in the invoking process's working directory (the Director's pane cwd): a tmux split inherits it from the splitting pane and a tmux overflow window receives it as `new-window -c <cwd>`, and herdr receives it verbatim as `--cwd` rather than relying on herdr's own inheritance, which spawns `/bin/sh` instead of the passwd login shell when `SHELL` is unset ([herdr discussion #1517](https://github.com/ogulcancelik/herdr/discussions/1517)). The invoking working directory is the physical path `getcwd(3)` reports, never `$PWD`; the same directory governs `--cwd`, relative database paths (§6.3 Database selection), and tmux `-c`. An unresolvable cwd fails the spawn with `cannot resolve the working directory for pane spawn: <cause>`, and a cwd that is not valid UTF-8 with `cannot resolve the working directory for pane spawn: <path> is not valid UTF-8`; there is no fallback directory.
 
 #### Delete-time pane layout
 
@@ -1509,7 +1493,7 @@ A column of a window whose live height is `H` rows, holding members of backends 
 
 Occupancy comes from the registry: the fleet's active members whose placement is concrete, grouped by `window_ordinal` and `column_side` with each member's `coding_agent`, excluding the Director's own row (ordinal 0, `left`). A pending placement holds no slot: every creation holds the fleet layout lock until it completes or compensates, so a pending row seen under the lock belongs to a killed creation (§ Termination during pane input), which `member delete` removes. An overflow ordinal with no concrete member is a closed window and is not scanned.
 
-Each scanned window's height is read live before registration (§ Backend operations Window height). The anchors are the Director pane for ordinal 0 and every concrete member pane of the window, in registry order, for an overflow window, so one member whose pane died does not make a live herdr tab unreadable. A failed Director-window read propagates the multiplexer error unchanged. A failed or unparsable overflow-window read (the user closed the window, or every member pane in it died while the members stayed registered) fails `member create` with the unreadable-window error (§6.3 Error Messages), whose `<member-ids>` lists the window's active member IDs ascending, separated by `, `. Neither failure registers anything. Slot selection runs after the backend availability check and before the Hermes preflight (§6.3 Validation order).
+Each scanned window's height is read live before registration (§ Backend operations Window height). The anchors are the Director pane for ordinal 0 and every concrete member pane of the window, in registry order, for an overflow window, so one member whose pane died does not make a live herdr tab unreadable. A failed Director-window read propagates the multiplexer error unchanged. A failed or unparsable overflow-window read (the user closed the window, or every member pane in it died while the members stayed registered) fails `member create` with the unreadable-window error (§6.3 Error Messages), whose `<member-ids>` lists the window's active member IDs ascending, separated by `, `. Neither failure registers anything. Slot selection runs after the backend availability check and before the native version probe (§6.3 Validation order).
 
 ##### Placement policy
 
@@ -1723,8 +1707,6 @@ A backend meets the pane delivery requirement when its bundled profile declares 
 | claude | Launch the Director with `--permission-mode default`; ask it to run a Bash command outside its allow rules |
 | codex | Launch with `-s read-only -a on-request -c approvals_reviewer="user"`; ask it to run a command that writes a file |
 | opencode | A project `opencode.json` with `"permission": {"bash": "ask"}` (`OPENCODE_PERMISSION` has no effect); ask it to run a shell command |
-| hermes | A probe Hermes home with `approvals.mode: manual`; ask it to run a command matching Hermes's dangerous-command patterns, such as recursively deleting a temporary directory |
-| pi | — : pi has no native approval dialog (the CAFleet pi gate is member-only) |
 
 The interaction-hold step records `—` only for a backend with no native approval dialog; a dialog that cannot be reproduced fails the step. Each run records backend, native version, multiplexer and its version, pane geometry, message IDs and the check date in § Role eligibility.
 
@@ -1760,14 +1742,6 @@ Native outranks extension. **Extension-goal minimum bar**, each item verified li
 | `opencode` | Director | `pane delivery` | — | `yes` | Director delivery probe on build 9b1db8c6 passed idle, busy, draft hold, interaction hold, burst, long preview and settle race on tmux 3.8 (160×38, messages 1–18) and herdr 0.9.5 (131×37 and 271×37, messages 1–3 and 5–19), OpenCode Mini 2.3.2, checked 2026-11-28. The profile declares `director_delivery` `tested` on both multiplexers. |
 | `opencode` | Director | `verdict` | — | `yes` | `goal and pane delivery rows` |
 | `opencode` | Member | — | — | `yes` | PTY lifecycle and coverage declaration: live runner acceptance on herdr only (`coverage=tested`), 2.1.4, checked 2026-10-29. Default-mode approval-prompt coverage: the omitted `cafleet-ask` preset's shell permission form, whose detection and allow and deny answers the bundled OpenCode profile declares `tested` (§6.9 Bundled profiles and native screen fixtures). Bundled support: the bundled OpenCode profile. |
-| `hermes` | Director | `goal` | `native` | `yes` | Native `/goal` set, status, pause, resume and clear on the TUI client, 2026.9.24, checked 2026-11-06. |
-| `hermes` | Director | `pane delivery` | — | `yes` | Hermes TUI 2026.9.24 passed idle, busy, draft hold, burst, long preview and settle race on tmux 3.8 (150×40) and herdr 0.9.5 (144×43), messages 1–17 on each multiplexer. Manual interaction hold and recovery passed in isolated fixtures on build 3e473383 at 150×40 and 130×41, message 1 in each fixture, checked 2026-11-28. The profile declares `director_delivery` `tested` on both multiplexers. |
-| `hermes` | Director | `verdict` | — | `yes` | `goal and pane delivery rows` |
-| `hermes` | Member | — | — | `yes` | PTY lifecycle, coverage declaration and default `smart` approval-prompt coverage (ESCALATE and override, allow-once and deny): live runner acceptance on tmux and herdr, 2026.9.24, checked 2026-11-02. Bundled support: the bundled Hermes profile. |
-| `pi` | Director | `goal` | `extension` | `yes` | CAFleet pi extension `/cafleet-goal` and goal tools under plain `pi`: set, status, pause, resume, clear, complete, automatic continuation, the no-progress stop, an interrupt pausing, manual `/compact` and `/quit` then `pi --continue` on the same session, 1.5.0 (minimum), checked 2026-11-08. A threshold compaction inside a continuation chain and a continuation by the first turn after restart were not separately observed. |
-| `pi` | Director | `pane delivery` | — | `yes` | Director delivery probe on build 9b1db8c6 passed idle, busy, draft hold, burst, long preview and settle race (interaction hold `—`, no native approval dialog) on tmux 3.8 (160×38) and herdr 0.9.5 (132×37), messages 1–2, 5–18 and 20 on each multiplexer, 1.5.2, checked 2026-11-28. The profile declares `director_delivery` `tested` on both multiplexers. |
-| `pi` | Director | `verdict` | — | `yes` | `goal and pane delivery rows` |
-| `pi` | Member | — | — | `yes` | PTY lifecycle, coverage declaration and the omitted `cafleet-ask` gate mode's approval form: live runner acceptance on tmux and herdr (protected directories, routed command and `member exec`, busy delivery, and `cafleet-ask` allow and deny answers), 1.5.0, checked 2026-11-08. Bundled support: the bundled pi profile. |
 
 | Column | Values |
 |---|---|
@@ -1778,15 +1752,15 @@ Native outranks extension. **Extension-goal minimum bar**, each item verified li
 
 #### Interface
 
-Each backend has a registry token (its `--coding-agent` value, stored `placement.coding_agent` value and executable name) and zero or more shared-server signatures (§ Shared-server signatures). `member create` checks, in order, model, effort, prompt body, availability (config directory, executable on `PATH`, the backend's own prerequisite), then builds argv. A model, effort or prompt failure is a usage error (exit 2) with the backend's message and precedes every side effect; an availability failure exits 1. An omitted `--model` or `--effort` is always valid.
+Each backend has a registry token (its `--coding-agent` value, stored `placement.coding_agent` value and executable name) and zero or more shared-server signatures (§ Shared-server signatures). `member create` follows §6.3 Validation order before building argv. A model, effort or prompt failure is a usage error (exit 2) with the backend's message and precedes every side effect; an availability failure exits 1. An omitted `--model` or `--effort` is always valid.
 
-The availability check resolves the config directory per §6.3 Config-dir resolution (an invalid config-location variable fails first), resolves the executable per §6.9 Native executable resolution, failing with `binary <name> not found on PATH`, then runs the backend's own check: opencode reads the selected preset file, hermes passes § Hermes availability preflight, and pi reads the CAFleet pi extension `<pi base>/extensions/cafleet.ts`. A backend without a reasoning-effort control rejects every given `--effort`. The prompt check reads the raw body, before placeholder substitution, Director placement lookup and registration; only pi rejects a body (§ Per-backend spawn argv). Argv construction takes the prompt, the member pane name `<display_name>` (§6.5 Window and pane naming), the member's resolved absolute working directory `<cwd>` (§6.5 Pane spawn working directory; only hermes emits it), the model and the effort. Its leading token is the executable name; the launched `argv[0]` follows §6.9 Native executable resolution. Broker value-errors (§7.2) exit 1.
+The availability check resolves the config directory per §6.3 Config-dir resolution, resolves the executable per §6.9 Native executable resolution, and reads the selected OpenCode preset for an OpenCode member. An invalid config-location variable fails before executable lookup. A missing executable fails with `binary <name> not found on PATH`. A backend without a reasoning-effort control rejects every given `--effort`. Argv construction takes the rendered prompt, the member pane name `<display_name>` (§6.5 Window and pane naming), the model and the effort. Its leading token is the executable name. The launched `argv[0]` follows §6.9 Native executable resolution. Broker value-errors (§7.2) exit 1.
 
 An omitted `--model` emits no `--model` tokens (never an empty `--model ""`) and an omitted `--effort` emits no effort tokens, so each argv is byte-identical to its omitted form. An invalid effort never reaches argv construction.
 
 #### Registry resolution
 
-The backend registry is the fixed set of supported backends in registry order, each keyed by its `name`. Resolution exactly matches the persisted `placement.coding_agent` token, with no fuzzy matching or default; a token with no entry fails with `invalid stored value for member_placements.coding_agent: VALUE`, exit 1.
+The `CodingAgent` registry (`src/coding_agent/mod.rs`) supplies backend tokens in order to the CLI value-enum parser, default setup, doctor and runtime profile selection. Resolution exactly matches the persisted `placement.coding_agent` token, with no fuzzy matching or default; a token with no entry fails with `invalid stored value for member_placements.coding_agent: VALUE`, exit 1.
 
 #### Shared-server signatures
 
@@ -1795,8 +1769,7 @@ A shared-server signature identifies a long-lived backend server whose tool comm
 | Backend | `programs` | `subcommand` | Label |
 |---|---|---|---|
 | `codex` | `codex` | `app-server` | `codex app-server` |
-| `hermes` | `hermes`, `hermes_cli.main` | `gateway`, `run` | `hermes gateway run` |
-| `claude`, `opencode`, `pi` | — | — | — |
+| `claude`, `opencode` | — | — | — |
 
 An argv matches when some token `argv[i]`, whose final `/`-separated component equals one of `programs`, is followed somewhere after `i` by the `subcommand` tokens as a contiguous run; options may sit between the program token and the run. The label is the backend name followed by the `subcommand` tokens joined by spaces. §6.3 Caller pane verification row 1 tests every ancestor against the signatures of every backend in registry order, whatever `--coding-agent` declares. OpenCode has no signature; the ancestry check refuses a second client of `opencode serve --service`.
 
@@ -1845,31 +1818,6 @@ Every launch policy keeps `"--no-daemon"`, so the member runs its own Codex sess
 
 The pane runs `opencode mini --standalone`, the long-lived minimal interactive interface with a private server per pane; `mini` takes no positional message. The `--agent` value is the only argv difference between the two launch policies. Spawn, preset loading, broker input and native shell input are validated against opencode 2.1.4.
 
-**hermes** — Availability resolves the Hermes home per §6.3 *Config-dir resolution* (`HERMES_HOME`, default `~/.hermes`), checks `hermes` on `PATH`, then runs § Hermes availability preflight. The member pane name is ignored; Hermes has no `--name` analog.
-
-```
-["hermes", "chat", "--cli", "--source", "tool", "--in", <cwd>]
-  (+ ["--model", <model>]       when --model is given)
-  (+ ["--reasoning", <effort>]  when --effort is given)
-  (+ ["-q", <prompt>])                               # prompt via flag — TWO tokens
-```
-
-The argv carries no permission tokens (the operator configuration's `approvals.mode` governs the native session) and never `--provider` (the operator's configuration selects the provider). Every spawn starts a fresh conversation: the argv never contains `--resume`, `--continue` or `--create-if-missing`. `--source tool` keeps member sessions out of the operator's default session lists, and `-q` on a terminal seeds the interactive session with the prompt as its literal first turn.
-
-**pi** — Availability resolves the pi base per §6.3 *Config-dir resolution* (`PI_CODING_AGENT_DIR`, default `~/.pi/agent`), checks `pi` on `PATH`, then reads the CAFleet pi extension `<pi base>/extensions/cafleet.ts` in every launch mode, because every pi member depends on its gate (§ pi member gate). The member pane name becomes `--name`; the working directory is unused.
-
-```
-["pi", "--cafleet-gate", "cafleet", "--no-approve", "--tui-mode", "fullscreen", "--name", <display_name>]
-                                                     # explicit selection replaces "cafleet" with <mode>
-  (+ ["--model", <model>]     when --model is given)
-  (+ ["--thinking", <effort>] when --effort is given)
-  (+ ["--", <prompt>])                               # bare trailing positional after --
-```
-
-The permission argv is the `--cafleet-gate <mode>` pair, where `<mode>` is `cafleet` or `cafleet-ask`. `--no-approve` ignores trust-gated project-local configuration and resources, so no project-trust dialog blocks a member; CAFleet skills load from `<pi base>/skills`, and `AGENTS.md` and `CLAUDE.md` still load. `--tui-mode fullscreen` pins the layout the pi profile matches, whatever the operator's `tuiMode` setting. `--` keeps a prompt that begins with `-` positional. Every spawn starts a fresh session: the argv never contains `--continue`, `--resume`, `--session`, `--session-id` or `--fork`. Spawn is validated against pi 1.5.0.
-
-**Prompt rule.** pi reads a positional argument beginning with `@` as a file attachment, so pi's prompt check rejects a prompt body whose first character is `@` with usage exit 2 and `Error: a pi spawn prompt begins with text, not '@' (pi reads a leading '@' argument as a file attachment).`, before registration: no member row, run or pane is created. Checking the raw body is equivalent to checking the rendered prompt, because a leading placeholder renders to digits, `default`, a backend token or `sqlite:///…`. No pi argv carries a prompt that begins with `@`.
-
 #### Model selection
 
 `member create --model <m>` inserts `--model <m>` immediately before the prompt tokens; omitted, no model tokens are emitted and the binary uses its configured default.
@@ -1879,8 +1827,6 @@ The permission argv is the `--cafleet-gate <mode>` pair, where `<mode>` is `cafl
 | `claude` | Passes through verbatim | None; the binary rejects unknown models, so newly released models need no CAFleet release |
 | `codex` | Passes through verbatim | None; the binary rejects unknown models |
 | `opencode` | `<provider-id>/<model-id>`, split on the **first** `/` into two non-empty segments; model ids may contain further slashes | Exit 2 with `Error: --model for the opencode backend must be '<provider-id>/<model-id>' (got '<value>').` |
-| `hermes` | Passes through verbatim, including provider-prefixed ids; omitted, the operator's configured default model and provider apply | None; the binary rejects unknown models |
-| `pi` | Passes through verbatim: `provider/id`, an exact id or a fuzzy name; omitted, pi's `defaultProvider` and `defaultModel` settings apply | The value names a model without a thinking suffix: when the text after its last `:` equals one of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, exit 2 with `Error: --model for the pi backend names a model without a ':<thinking>' suffix; pass the thinking level with --effort (got '<value>').` Any other text after a `:`, such as a `:free` variant, passes through; the binary rejects unknown models |
 
 #### Reasoning effort
 
@@ -1891,10 +1837,6 @@ The permission argv is the `--cafleet-gate <mode>` pair, where `<mode>` is `cafl
 | `claude` | `low`, `medium`, `high`, `xhigh`, `max` | `--effort <level>` | `Error: --effort for the claude backend must be one of low, medium, high, xhigh, max (got '<value>').` |
 | `codex` | `minimal`, `low`, `medium`, `high`, `xhigh` | The single token `--config=model_reasoning_effort=<level>` | `Error: --effort for the codex backend must be one of minimal, low, medium, high, xhigh (got '<value>').` |
 | `opencode` | None; the backend exposes no reasoning-effort control | — | `Error: opencode does not support reasoning effort.` |
-| `hermes` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra` | `--reasoning <level>` | `Error: --effort for the hermes backend must be one of none, minimal, low, medium, high, xhigh, max, ultra (got '<value>').` |
-| `pi` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | `--thinking <level>` | `Error: --effort for the pi backend must be one of off, minimal, low, medium, high, xhigh, max (got '<value>').` |
-
-pi clamps a thinking level to the model's capability, and a non-reasoning model runs `off`; CAFleet performs no per-model check.
 
 #### Backend capabilities
 
@@ -1903,12 +1845,10 @@ pi clamps a thinking level to the model's capability, and a non-reasoning model 
 | `claude` | None | Yes, via `--name <member pane name>` | Runs its spawn-time allow rules and every command matching `permissions.allow`; auto mode's classifier reviews the rest, and a refused command routes to the Director | A Claude Code permission profile and native directory consent when requested; a permission posture, not a spawn dependency |
 | `codex` | Kernel-enforced workspace-write sandbox; matching allow rules and approved escalations authorize commands outside it | No; `member list` `window` and `pane_id` locate the pane | Runs commands its workspace/host rules permit; automatic review decides escalations, and a refused required command routes to the Director | `<codex home>/rules/cafleet.rules`, applicable sandbox access below and native directory consent when requested; a permission posture, not a spawn dependency |
 | `opencode` | None | No; `member list` `window` and `pane_id` locate the pane | `cafleet-ask` (default): the member broker commands run and every other shell command opens a native permission form; `cafleet`: the same broker commands, every other command denied | The selected policy's preset `<preset base>/agents/<mode>.md`; a spawn precondition |
-| `hermes` | None | No; `member list` `window` and `pane_id` locate the pane | `smart`: commands outside Hermes's dangerous-command patterns run unreviewed, and the guardian model reviews the rest and may open an approval prompt. Hardline floors, the sudo guard and `approvals.deny` block before any review | The operator configuration's `approvals.mode` |
-| `pi` | None | Yes, via `--name <member pane name>`; pi titles the terminal `π - <member pane name> - <cwd basename>` | `cafleet-ask` (default): the member broker commands run and every other bash command opens a native permission form, the gate's approval form for a command without a control character (§ pi member gate); `cafleet`: the same broker commands, every other command denied | The CAFleet pi extension `<pi base>/extensions/cafleet.ts`; a spawn precondition |
 
 "Sets the pane title" is the backend's own title mechanism. Independently of it, CAFleet names every member pane with the member pane name on the multiplexer, as a tmux pane title or a herdr pane label (§6.5 Window and pane naming); a backend that sets its own title can retitle the tmux pane, while the herdr label stays independent of the agent's terminal title.
 
-The omitted claude and codex policies are native automatic approval modes (§6.9 Launch policy and capability registry). The omitted hermes policy `smart` is also an `auto` mode: an ESCALATE or a guardian DENY opens a native approval prompt that the Director answers allow once or deny through the permission commands (§6.9 Bundled profiles and native screen fixtures), and an unanswered prompt fails closed after the configuration's `approvals.timeout`. Every session that reads a Hermes configuration applies its `approvals.deny`, so an operator glob there that matches a Director-only command also blocks it in a Hermes Director's own session, reported as `BLOCKED: this command matches the user-defined deny rule '<glob>' …`. CAFleet needs no `approvals.deny` entry, because the runner guard covers members (§6.3 Director-only command guard). The omitted OpenCode and pi policy `cafleet-ask` is a `manual` mode whose form the Director answers; explicit `cafleet` is an `auto` mode with a fixed allow/deny policy that renders no approval form (§ opencode preset, § pi member gate).
+The omitted claude and codex policies are native automatic approval modes (§6.9 Launch policy and capability registry). The omitted OpenCode policy `cafleet-ask` is a manual mode whose form the Director answers. Explicit `cafleet` is an auto mode with a fixed allow/deny policy (§ opencode preset).
 
 #### Claude permission posture
 
@@ -2001,163 +1941,6 @@ and the shell `"*"` value, and its body differs only in the first paragraph.
 
 Each preset body has three blank-line-separated paragraphs after the heading, with no internal hard line breaks, and each file ends with exactly one trailing newline.
 
-#### Hermes availability preflight
-
-After the config-dir and PATH checks, `member create` for hermes runs one concurrent batch: `hermes config path`, which resolves the effective Hermes home for settlement (§ Hermes work settlement), and the native version probe (§6.9 Native version probe). Both run the resolved executable with null stdin and output captured like the native version probe. `hermes config path` always runs with `HERMES_HOME` set to the resolved Hermes base (§6.3 Config-dir resolution), `$HOME/.hermes` when the variable is unset, while the version probe inherits the caller's environment unchanged. `hermes config path` runs under the smaller of five seconds and the remaining ten-second creation deadline; the version probe keeps its own bound of the smaller of two seconds and that deadline. The `config path` result is evaluated first, then the version probe. Each `config path` failure exits 1 before registration with its § Contract error strings error.
-
-#### Hermes work settlement
-
-A Hermes member's session can keep accepted work and background processes running after its pane's client exits. Deletion and creation compensation for a `hermes` run stop that work and verify the stop:
-
-| Requirement | Mechanism |
-|---|---|
-| Session identity | `member create` stores `{"hermes_home": <effective Hermes home>}` in `member_runs.native_session_json`, the directory of the file `hermes config path` names under the resolved Hermes base (§ Hermes availability preflight); settlement adds `session_id`, the full `local-<hex>` ID from the exit summary `Session: <id>` that `/exit` prints |
-| In-flight session work | While the client runs, settlement sends native input to the member's pane under the deletion's pane lock: `Ctrl+C` only when one of the last 8 non-blank lines of the ANSI-stripped capture contains `type to redirect this turn` (a running turn) or `↑/↓ to select` (an open form), because `Ctrl+C` on an idle composer ends the client without stopping its session. It then enters `/stop` and then `/exit` (entry steps below the table) |
-| Registered background processes | `/stop` stops the session's registered processes; settlement counts the matches of <code>Stopped [0-9]+ process\(es\)\.&#124;No running background processes\.</code> in the ANSI-stripped capture before typing `/stop` and waits until the count rises |
-| Exit summary | After `/exit`, settlement waits for a capture with a line matching `^Session:[\t\n\v\f\r ]+(local-[0-9a-f]+)[\t\n\v\f\r ]*$` (multi-line mode, ANSI-stripped); the last match's capture is the session ID |
-| Verification | The client printed its exit summary and the run's native child exited; no `<home>/processes.json` entry whose `owner_task_id` is the session ID has a live `pid` with its `host_start_time` (the `/proc/<pid>/stat` start field), where `<home>` is the directory of `hermes config path` under the stored base. On a platform without a comparable start time, a live `pid` counts as running. |
-
-Each capture reads the member pane's last 400 lines (§6.5 Capture windowing). The client counts as exited when the run's status is terminal. Settlement pauses for the poll interval (200 ms) between successive captures of a wait.
-
-To enter each command, settlement clears the composer by the bounded loop below, then sends the command as one explicit-key invocation with one key argument per character (`/`, `s`, `t`, `o`, `p`; `/`, `e`, `x`, `i`, `t`), pauses 200 ms, closes the completion menu with `Escape` and presses `Enter` until the command takes effect: before each of at most three `Enter` presses it pauses 200 ms and stops pressing once the client has exited, and after each press it waits up to one second for the effect; it then keeps waiting until the settlement budget expires.
-
-`processes.json` is a JSON array of objects, each requiring `pid` (an unsigned 32-bit integer), `host_start_time` (an unsigned 64-bit integer) and `owner_task_id` (a string), with unknown fields ignored. A missing file counts as verified-stopped. One malformed entry, or a file that is not such an array, fails with `<home>/processes.json is not a Hermes process registry: <cause>`, and any other read failure with `cannot read <home>/processes.json: <io error>`.
-
-Each check reads one SGR-preserving capture and indexes its rows identically to the ANSI-stripped view. The bottom border is the last non-empty stripped row consisting only of `─`; its width is its own length in Unicode scalars. The top border is the nearest preceding stripped row of that same width that begins and ends with `─`, with an embedded title allowed; the composer region is strictly between them. Empty means exactly one region row whose stripped text starts `❯ ` and whose remaining scalars after those two are blank or italic placeholder text. Italic is tracked through the row's SGR sequences: each `;`-separated parameter `3` sets it and `0`, `23` or an empty parameter clears it; after `38`, `48` or `58` the next parameter is consumed, together with one more after `5` and three more after `2`; an SGR sequence containing `:` is ignored whole. Multiple region rows, including blank ones, mean nonempty. Progress compares stripped region text, retaining SGR only for the placeholder decision.
-
-1. Capture and inspect the region; an empty composer completes clearing.
-2. Send exactly 16 batches back to back, each one explicit-key invocation: `Escape` plus 63 `Backspace` keys, then 15 batches of 64 `Backspace` keys. Pause once for the settlement poll interval (200 ms), then capture again.
-3. Fail with `the Hermes composer still holds text after clearing` if stripped region text is unchanged; otherwise repeat until empty or the settlement budget expires.
-
-Each round sends 1023 Backspace keys. A draft of 8192 scalars clears within 9 rounds (144 batches) and 10 seconds on tmux and herdr, leaving at least 10 seconds of the 20-second settlement budget for `/stop` and `/exit`; their clear steps complete after one empty capture. Complete nine-round native measurements took 2.676 seconds on tmux and 2.782 seconds on herdr, with the composer first observed empty after round 3; the loop stops after its first verified empty capture. Excess Backspace on an empty composer had no effect. `Ctrl+U` and `Ctrl+A` followed by `Ctrl+K` cleared a visually wrapped single logical line, but the latter retained a multi-line draft after an ineffective submit, so the fixed clear rounds cover both layouts. The total measured clear time satisfies the bound independently of any individual batch duration.
-
-Deletion runs settlement for a `hermes` run before the runner shutdown. Each `hermes` member's settlement, in `member delete` and in `fleet delete`, has its own 20-second budget, and the time it takes extends the 5-second deletion deadline for the remaining cleanup and for later fleet members. A step that does not complete within the settlement budget, or a running registered process, fails with `Error: hermes work for member <ID> could not be verified as stopped: <cause>; member was not deleted.` and keeps the member row. `<cause>` is one of:
-
-| Step | Cause |
-|---|---|
-| `Ctrl+C` did not end the running turn | `the Hermes turn did not stop after Ctrl-C` |
-| Clearing made no progress or ran out of budget | `the Hermes composer still holds text after clearing` |
-| `/stop` printed no new report | `Hermes did not report /stop` |
-| `/exit` printed no exit summary | `Hermes printed no exit summary after /exit` |
-| The client stayed live after its summary | `the Hermes client did not exit after /exit` |
-| A registered process still runs | `background processes of session <session-id> are still running: <pids>`, the PIDs joined by `, ` |
-| The run has no stored session record | `member run <run-id> has no Hermes session record` |
-| A registry or pane failure | Its own error | A retry after a recorded session ID and an exited client re-runs only the verification. When the client had already exited before settlement recorded a session ID, deletion prints `warning: hermes client for member <ID> had already exited; its session work may still be running in the Hermes gateway` to stderr and completes. Creation compensation runs the same settlement for a started `hermes` run, and a failure becomes a compensation diagnostic.
-
-CAFleet never stops or restarts a Hermes gateway, kills by process name or
-touches a session it does not own.
-
-#### pi member gate
-
-The CAFleet pi extension (§6.3 Asset installation) auto-loads in every pi session and holds both the Director extension (§ Director extensions) and the member gate, a `tool_call` handler that enforces each pi launch mode (§6.9 Launch policy and capability registry). pi 1.5.0 has no per-tool approval and no OS sandbox, so the gate is the member's whole permission posture.
-
-**Activation.** The extension registers the string flag `--cafleet-gate`, and on `session_start` the gate reads `pi.getFlag("cafleet-gate")`:
-
-| Flag value | Gate |
-|---|---|
-| Absent (a Director or an operator session) | Inert: every `tool_call` passes through the gate untouched |
-| `cafleet` | Enforces the tool policy, with the bash allowlist for bash |
-| `cafleet-ask` | Enforces the tool policy, and opens the approval form for a bash command the allowlist does not allow |
-| Any other value | Blocks every tool call with `the CAFleet member gate received an unknown --cafleet-gate value '<value>'` |
-| Reading the flag fails | Blocks every tool call with `the CAFleet member gate could not read --cafleet-gate: <cause>` |
-
-An active gate sets the status `ctx.ui.setStatus("cafleet-gate", "cafleet gate: <mode>")`, so a pane capture shows the posture. The `tool_call` handler awaits a mode promise that the `session_start` handler settles in a `finally` block with the resolved mode or the read failure, so no tool call is evaluated before the mode is known, waits forever or runs ungated after a failed read.
-
-The permission argv stays independent of the pi base, so runtime observation re-derives it from the stored launch policy (§6.9 Launch policy and capability registry). pi 1.5.0 rejects a long option that no loaded extension registers, printing `Error: Unknown option: --cafleet-gate`: a gated member whose extension cannot register the flag (excluded from loading, a stale copy or a load failure) exits at startup, and the runner reports `runner_exited` with the native exit code instead of running the member ungated.
-
-**Tool policy.** Both launch modes apply:
-
-| Tool | `cafleet` | `cafleet-ask` |
-|---|---|---|
-| `bash` | A command holding a control character is blocked; an allowlist match runs; otherwise blocked | A command holding a control character is blocked without a form; an allowlist match runs; otherwise the approval form |
-| `read` | Allowed for a path that is not a `.env` file | Same |
-| `grep`, `find`, `ls` | Allowed for a path that is not a `.env` file; a missing or empty `path` is `.`, pi's documented default | Same |
-| `edit`, `write` | Allowed for a path inside `ctx.cwd` that is not a `.env` file and not below a protected directory | Same |
-| A tool whose name begins with `cafleet_` | Blocked | Same |
-| Any other tool, MCP and extension tools included | Blocked | Same |
-
-`read`, `edit` and `write` require a non-empty string `path`; without one the call is blocked, because the gate cannot evaluate a path it cannot read. A path resolves in the order pi 1.5.0's file tools apply (`resolveToCwd`), so each rule judges the file the tool touches: U+00A0, U+2000–U+200A, U+202F, U+205F and U+3000 each become an ASCII space without trimming, and one leading `@` is removed. A text that then begins with `file:`, compared case-insensitively, is blocked, because pi percent-decodes a `file://` URL (`%2Egit` names `.git`) that `path.resolve` reads as a literal relative path. Otherwise `~` becomes the home directory, `~/<rest>` is joined to it, and the result resolves against `ctx.cwd` with `path.resolve`, following no symbolic link. A path is a `.env` file when its final component, compared case-insensitively, is `.env` or begins with `.env.`. A path is inside `ctx.cwd` when its path relative to `ctx.cwd` is not absolute, not `..` and does not begin with `..` and the path separator, so a component that only begins with two dots, such as `..foo`, stays inside. `edit` and `write` are blocked for a path any of whose components relative to `ctx.cwd`, compared case-insensitively, is `.git`, `.pi`, `.agents`, `.claude`, `.codex` or `.opencode`: `.git/hooks` runs whenever a Git command such as `git commit` runs in the working directory, including one the Director allows or dispatches, `.pi/extensions`, `.pi/settings.json`, `.pi/SYSTEM.md` and `.agents/skills` load into a later trusted-project pi session from the same directory, and `.claude`, `.codex` and `.opencode` hold the project configuration, such as Claude Code hooks and permission rules, that a later Claude Code, Codex or OpenCode session from the same directory loads. The rule governs the `edit` and `write` tools only; code that a command the Director allows or dispatches runs writes outside it (Limits below). The case-insensitive comparison covers a case-insensitive file system, such as the macOS default, where `.Git/hooks` names `.git/hooks`. Leading-`!` input runs as pi's `user_bash`, outside `tool_call`, so Director-dispatched `member exec` commands stay under the Director's authorization.
-
-**Block reasons.** A block reason reaches the member as the tool's error result. Besides the activation failures above, the gate returns exactly these reasons, where `<tool>` is the tool name; a file tool checks the path input, then the `file:` rule, then the `.env` rule, then the working directory, then the protected directories:
-
-| Case | Reason |
-|---|---|
-| Bash command holding a control character, either mode | `the CAFleet member gate refuses a command holding a control character; route the command to the Director if it is required` |
-| Bash command not allowlisted, `cafleet` mode | `the CAFleet member gate runs only cafleet message send, poll and show; route the command to the Director if it is required` |
-| Bash command not allowlisted, `cafleet-ask` mode in a session without the interactive TUI | `the approval form needs the interactive pi TUI; route the command to the Director if it is required` |
-| Form answered `Deny` | `the operator denied this command` |
-| Form dismissed | `the approval form was dismissed; the command did not run` |
-| `read` without a path input | `the CAFleet member gate cannot read the path input of read; route the read to the Director if it is required` |
-| `read`, `grep`, `find` or `ls` on a `file:` path | `the CAFleet member gate refuses a file: URL path for <tool>; route the read to the Director if it is required` |
-| `read`, `grep`, `find` or `ls` on a `.env` file | `the CAFleet member gate protects .env files from <tool>; route the read to the Director if it is required` |
-| `edit` or `write` without a path input | `the CAFleet member gate cannot read the path input of <tool>; route the change to the Director if it is required` |
-| `edit` or `write` on a `file:` path | `the CAFleet member gate refuses a file: URL path for <tool>; route the change to the Director if it is required` |
-| `edit` or `write` on a `.env` file | `the CAFleet member gate protects .env files from <tool>; route the change to the Director if it is required` |
-| `edit` or `write` outside `ctx.cwd` | `the CAFleet member gate allows edit and write only inside the working directory; route the change to the Director if it is required` |
-| `edit` or `write` below a protected directory | `the CAFleet member gate protects .git, .pi, .agents, .claude, .codex and .opencode from edit and write; route the change to the Director if it is required` |
-| A tool whose name begins with `cafleet_` | `cafleet tools run only in a Director session` |
-| Any other tool | `the CAFleet member gate allows only bash, read, grep, find, ls, edit and write` |
-
-**File-tool cases.** With `ctx.cwd` `/work/proj` outside the home directory, both launch modes return:
-
-| Call | Outcome | Rule |
-|---|---|---|
-| `write` to `.Git/hooks/x` | Blocked | Protected directory; `.Git` compares equal to `.git` |
-| `read` of `.ENV` | Blocked | `.env` file |
-| `write` to `src/.Github/x.yml` | Allowed | `.github` is no protected directory |
-| `write` to `file:///work/proj/%2Egit/hooks/pre-commit` | Blocked | `file:` path; pi would write `.git/hooks/pre-commit` |
-| `read` of `file:///work/proj/%2Eenv` | Blocked | `file:` path |
-| `write` to `FILE:///tmp/x` | Blocked | `file:` path; `FILE:` compares equal to `file:` |
-| `write` to `@file:///tmp/x` | Blocked | `file:` path; the leading `@` is removed first |
-| `write` to `.git<U+00A0>/x` | Allowed | U+00A0 becomes a space, so the gate and pi both name `.git /x` |
-| `write` to `@.git/hooks/x` | Blocked | Protected directory; the leading `@` is removed first |
-| `write` to `~/x` | Blocked | Outside `ctx.cwd`; `~/x` names a path in the home directory |
-
-**Bash allowlist.** The gate's patterns are a constant in the extension and its content contract:
-
-```ts
-const MEMBER_ALLOWLIST = [
-  "cafleet message send *", "cafleet message poll *", "cafleet message show *",
-];
-```
-
-The patterns admit exactly the member role's broker commands, with every word after the subcommand free, so a member passes `--database-url <url>` after the subcommand; every other command, other `cafleet` commands and Director-owned lifecycle and pane-input commands included, matches no pattern.
-
-A command is allowlisted when both hold:
-
-1. **Simple.** The command holds no control character: in both launch modes, a bash command holding a C0 control character other than tab (U+0000–U+0008, U+000A–U+001F), DEL (U+007F) or a C1 control (U+0080–U+009F), anywhere and quoted or not, is blocked with the control-character reason before any allowlist check or approval form. A newline or carriage return separates commands, and bash removes a backslash-newline pair even inside double quotes; an escape sequence or carriage return would make the form render an operation other than the command bash runs. The command, trimmed of surrounding whitespace, is then one simple command. A lexer tracks single quotes, double quotes and backslash escapes; single-quoted text is literal. The command is not simple when an unquoted `;`, `&`, `|`, `<`, `>`, `(`, `)` or backtick, or a backtick inside double quotes, appears; when a quote is unterminated; or when it ends in an unquoted backslash. An unescaped `$` outside single quotes, unquoted or inside double quotes, is accepted only when the next character starts a name (`A-Z`, `a-z` or `_`); any other `$`, such as `$(`, `${`, `$[`, `$((`, `$'`, `$"`, `$?`, `$1`, `$$` or a trailing `$`, makes the command not simple.
-2. **Matching.** The whole trimmed command matches at least one pattern, where `*` matches any character sequence, spaces included, and every other character matches itself.
-
-A leading `NAME=value` assignment matches no pattern, so a member passes `--database-url <url>` after the broker subcommand instead.
-
-**Approval form.** Under `cafleet-ask` the gate calls `ctx.ui.select(title, ["Allow once", "Deny"])` for a command that holds no control character and is not allowlisted, with the title:
-
-```
-CAFleet member gate: allow this bash command?
-
-$ <command>
-```
-
-| Result | Gate action |
-|---|---|
-| `Allow once` | The command runs once |
-| `Deny` | Blocked: `the operator denied this command` |
-| `undefined` (Escape, Ctrl+C) | Blocked: `the approval form was dismissed; the command did not run` |
-
-The form has no timeout. Concurrent bash calls of one assistant message are evaluated in sequence through one promise chain, so one form is open at a time, and `Allow once` grants no persistent approval. The title, the two choice labels and pi's select hint line anchor the pi profile's request rule (§6.9 Bundled profiles and native screen fixtures).
-
-**Limits.**
-
-| Surface | Limit |
-|---|---|
-| Allowed tooling | The gate constrains a cooperative member's tool calls and is not containment. A command the Director allows on the form or dispatches with `member exec` runs the workspace code it executes, which a member can edit (test code, build scripts, task-runner definitions), and that code can write anywhere the user can, protected directories included |
-| No sandbox | `read`, `grep`, `find` and `ls` reach any path, and a symbolic link inside the cwd can target a path outside it |
-| `.env` files | The `.env` rule refuses only a `read`, `grep`, `find`, `ls`, `edit` or `write` call whose path names a `.env` file; a directory search (`grep` on `.`), an allowlisted broker `message send --file` naming a `.env` file, which copies its contents into a broker message, and a command the Director allows or dispatches still read `.env` contents |
-| Protected directories | The rule covers only `edit` and `write`, and its path check follows no symbolic link, so a link elsewhere in the cwd that targets a protected directory stays writable; a command the Director allows or dispatches writes where its own tool writes, as `git` does under `.git/`, and workspace code it runs writes these directories like any other path |
-| Project files | Project-root configuration files such as `opencode.json` and context files such as `AGENTS.md` and `CLAUDE.md` stay writable, because members edit them as ordinary work; a later session of any backend loads what a member writes there |
-| Delivery fallback | Escape interrupts a running pi turn and cancels an open form. While coverage is `tested`, profile delivery queues instead of falling back to Escape; a `coverage=unknown` member's Escape-first delivery interrupts its run or dismisses the form |
-| Multi-line commands | Every command holding a newline is blocked in both launch modes without a form, including `cafleet message send` with a multi-line positional body; a member sends a multi-line body with `--file PATH` from a file written inside the cwd |
-
 #### Native suggestions
 
 A native suggestion is text the native CLI draws in the composer that is not part of its input buffer. A composer showing only a suggestion is empty for every purpose: deferred delivery and held-composer clearing.
@@ -2169,27 +1952,22 @@ A `composer_empty` rule may declare an optional `suggestion` object, `{"style": 
 | `claude` | 2.1.322 on tmux and Herdr 0.9.5 | A startup hint `Try "…"` and, while a message is queued, `Press up to edit queued messages`, both after `❯` followed by U+00A0. The post-turn suggestion was not reproduced in 4 runs, with and without `--prompt-suggestions false` | `{"faint": true}` |
 | `codex` | 0.166.0 and 0.167.0 | `Ask Codex to do anything` at startup and after every turn | `{"faint": true}` |
 | `opencode` | 2.2.7 | `Ask anything, / for commands, @ for context…` at startup only | `{"foreground": {"kind": "rgb", "r": 128, "g": 128, "b": 128}}` |
-| `hermes` | 2026.9.24 | A rotating italic placeholder at startup and after a failed turn; post-turn rendering after a completed turn is not researched, because the checked installation has no provider token | `{"foreground": {"kind": "indexed", "index": 136}}` |
-| `pi` | 1.5.2 | None | — |
 
-The bundled claude, codex and opencode profiles pair their suggestion rule with a strict idle rule: the backend's idle `composer_empty` rule requires a blank remainder after the prompt marker (its prompt matcher ends in ` *$`), so a hint is empty only through the style-checked suggestion rule, and a typed draft with the cursor moved back to the marker is not empty. These rules rest on the cell-styled captures of the checked versions in the table above. The bundled hermes profile (its continuation and submitted evidence needs a completed model turn, which the checked installation cannot run) and the bundled pi profile keep an idle rule that accepts any text after the marker while the cursor sits on it, so for those backends a typed draft with the cursor moved back to the marker reads as an empty composer. Of the two, only hermes also declares a suggestion rule.
+The bundled claude, codex and opencode profiles pair their suggestion rule with a strict idle rule: the backend's idle `composer_empty` rule requires a blank remainder after the prompt marker (its prompt matcher ends in ` *$`), so a hint is empty only through the style-checked suggestion rule, and a typed draft with the cursor moved back to the marker is not empty. These rules rest on the cell-styled captures of the checked versions in the table above.
 
 The OpenCode `composer_empty` rule's region spans the composer row through the footer row and ends on the normal-mode footer, which names the member's agent (`cafleet` or `cafleet-ask`). Shell mode keeps the `┃` marker and replaces that footer with an `esc normal` footer, so a shell-mode composer never counts as empty.
 
 #### Contract error strings
 
-Model and effort rejections are in § Model selection and § Reasoning effort, and the hermes deletion error in § Hermes work settlement. The availability errors are:
+Model and effort rejections are in § Model selection and § Reasoning effort. The availability errors are:
 
 | Condition | Error |
 |---|---|
 | PATH miss | `binary <name> not found on PATH` |
 | Selected opencode preset missing or unreadable | `cannot read opencode agent preset at <preset>: <cause>; run 'cafleet setup --coding-agent opencode' first` |
-| CAFleet pi extension missing or unreadable | `cannot read the CAFleet pi extension at <path>: <cause>; run 'cafleet setup --coding-agent pi' first` |
 | Invalid config-path variable (§6.3 *Config-dir resolution*) | `<VAR> must be an absolute path (got '<value>')` |
 | Non-UTF-8 config-path variable or `HOME` (§6.3 *Config-dir resolution*) | `<VAR> is not valid UTF-8` |
 | `HOME` is unset; the availability check reads it even when the backend's config variable is set | `HOME is not set` |
-| `hermes config path` cannot start, times out or exits nonzero | `cannot read hermes configuration through 'hermes config path': <cause>`, where `<cause>` is the trimmed stderr of a nonzero exit (`exited with code <code>` when it is blank), `hermes config path ended by <status>` for an exit without a code, `hermes config path printed non-UTF-8 output`, or a native-run failure of § Native version probe; `<status>` is the operating system's exit-status description, implementation-defined |
-| `hermes config path` prints no absolute file path | `cannot read hermes configuration through 'hermes config path': printed no absolute file path: <stdout>` |
 
 #### Host evidence and native-input authorization
 
@@ -2207,22 +1985,18 @@ A native shell probe displayed the actual command, exit code, duration and outpu
 
 **opencode**: OpenCode members perform supplied assignments with their selected provider/model, workspace reads/edits, permitted tools and broker communication; the Director coordinates next steps and routed native shell commands and owns explicit pane input dispatch. Leading-`!` input runs a native shell command in `mini`; its effective permission boundary and any second member-tool permission check remain unestablished, so the preset's member-tool permissions and the Director's command authorization stay in force. An OpenCode Director runs OpenCode 2.2.0 or later as `opencode mini --standalone` from the project directory with the default agent, so plugins load in its private server with the launcher's environment; the shared background service passes no client environment to plugins and is not a supported Director launch. The `cafleet` plugin supplies the goal extension (§ Director extensions). OpenCode 2.2.0 gives every agent a base policy whose first rule allows every action, so the plugin's `cafleet` action resolves to allow on a default Director; a configuration whose broad `ask` or `deny` rule overrides that base allow restores it with `{ "action": "cafleet", "resource": "*", "effect": "allow" }`.
 
-**hermes**: Hermes 2026.9.24 ships a user-operated `/goal` command with `status`, `show`, `pause`, `resume`, `clear`, `wait <pid>`, `unwait` and `gate` subcommands. A Hermes Director runs the TUI client (`hermes chat --tui`, or `display.interface: tui`), whose screen the Hermes profile's TUI rules classify for Director delivery (§6.9 Bundled profiles and native screen fixtures); members keep `--cli`. A preview typed into the Director pane during a busy turn runs after that turn ends without interrupting it. Native `/goal` set, status, pause, resume and clear work in the TUI client, and continuation turns already queued before `/goal clear` still run after it. In the classic REPL and the TUI client, leading-`!` input runs a native shell command locally; the Director authorizes each routed command under its host rules. A Hermes Director's terminal tools run in the per-home gateway (`hermes gateway run`), so its `fleet create` without `--pane` always refuses at the shared-server check (§6.3 Caller pane verification). CAFleet makes no goal lifecycle calls and preserves activation, pause, completion and gate/wait authority.
-
-**pi**: pi 1.5.0 has no native goal and no per-tool approval; the CAFleet pi extension supplies the goal extension and the `cafleet_ask` decision surface (§ Director extensions), and the member gate (§ pi member gate). A pi Director runs plain `pi` (the fullscreen TUI) from the project directory, so the extension auto-loads; pi's bash tool runs under the pane's `pi` process, so `fleet create` verifies and registers the pane without `--pane`. A pi Director runs its own tool calls without approval, and the member gate is inert in its session. A preview typed into the Director pane during a running turn is queued behind that turn without interrupting it. Leading-`!` input runs a shell command as `user_bash` outside the member gate, stores its output for the next prompt and starts no turn, so after `member exec` the Director sends an explicit continuation; the Director authorizes each routed command under its host rules. Enter while a member works queues the text as a steering message.
-
 #### Director extensions
 
-The extensions §6.3 Asset installation installs supply the `opencode` and `pi` goal extensions and the pi `cafleet_ask` decision surface. Each runs only the `cafleet` executable its executable record names, never a path from a tool argument, adding `--database-url <url>` when the tool received a `database_url` (§6.3 Database selection).
+The OpenCode plugin runs the executable named in its record, adding `--database-url <url>` when the tool received a `database_url` (§6.3 Database selection).
 
 **Director verification.** Each Director-only tool verifies its `director_id` itself: it runs `<recorded cafleet> member show <director_id> --json`, adding `--database-url <url>` when given, and requires exit 0 with `"kind": "director"`; any other outcome returns the tool's member-refusal error with the CLI's stderr appended. Like the Director-only command guard (§6.3 Director-only command guard), the check is cooperative: it stops a member that passes its own ID.
 
-| Surface | OpenCode plugin | pi extension |
-|---|---|---|
-| Verified tools | `cafleet_goal_status`, `cafleet_goal_progress` and `cafleet_goal_complete`, each with a required `director_id` and an optional `database_url` | `cafleet_ask`, `cafleet_goal_status`, `cafleet_goal_progress` and `cafleet_goal_complete`, each with a required `director_id` and an optional `database_url` |
-| Member refusal | A failed Director verification refuses the tool with `cafleet tools run only in a Director session: <stderr>` | A failed Director verification returns `{"ok": false, "error": "cafleet tools run only in a Director session: <stderr>"}` with `isError: true`. An active member gate blocks every `cafleet_*` tool first (§ pi member gate) |
-| Executable record error | `ok: false` with the record path and `run 'cafleet setup --coding-agent opencode'` | `{"ok": false, "error": "executable record <path>: <cause>; run 'cafleet setup --coding-agent pi'"}` |
-| Verification child environment | The server's environment | The pi process's environment |
+| Surface | OpenCode plugin |
+|---|---|
+| Verified tools | `cafleet_goal_status`, `cafleet_goal_progress` and `cafleet_goal_complete`, each with a required `director_id` and an optional `database_url` |
+| Member refusal | A failed Director verification refuses the tool with `cafleet tools run only in a Director session: <stderr>` |
+| Executable record error | `ok: false` with the record path and `run 'cafleet setup --coding-agent opencode'` |
+| Verification child environment | The server's environment |
 
 **OpenCode plugin.** One V2 plugin file defines `Plugin.define({ id: "cafleet", setup })`. Each tool calls `ctx.permission.assert({ sessionID, agent, source, action: "cafleet", resources: [<tool name>] })` before any work, then verifies its `director_id` (Director verification above). The `context` hook registers in every session; it and the event loop act only on a session holding a goal stored by the operator-typed `/cafleet-goal` command or by a goal tool whose `director_id` verified. Its goal extension stores `{objective, status, generation, continuations, idle_streak}` under storage key `goal/<sessionID>` and mirrors it in the session instruction entry `cafleet-goal`, which first appears in 2.2.0:
 
@@ -2244,38 +2018,6 @@ The extensions §6.3 Asset installation installs supply the `opencode` and `pi` 
 - **No-progress stop.** A continuation turn that ends without a `cafleet_goal_progress` or `cafleet_goal_complete` call increments `idle_streak`. At 3 the goal pauses and the plugin queues `[cafleet goal] paused: no progress in 3 consecutive continuation turns; the operator resumes it with /cafleet-goal resume` with `resume: false`. The 50-continuation cap also pauses the goal and queues `[cafleet goal] paused: reached 50 continuations; the operator resumes it with /cafleet-goal resume` with `resume: false`; resume starts a fresh budget of 50.
 - **Persistence.** The instruction entry carries the goal across compaction. A stored `active` goal for a `sessionID` is restored on the server's first event, tool call or command for that `sessionID`, so after a restart the session's next event restores it and the next `session.execution.succeeded` queues the continuation. Storage is shared by every server on the same OpenCode data directory, while restoration stays scoped to the sessions a server serves; setup scans no storage, so a member server or any other server sharing the config directory never restores the Director's goal.
 
-**pi extension.** One file loads in every pi session, members included, and holds the member gate (§ pi member gate) beside the Director tools. Each tool reads the executable record at `new URL("./cafleet.executable", import.meta.url)` and runs Director verification through `node:child_process` `execFile` before any work; its result text is its JSON object. The goal hooks act only on a session holding a goal set by the operator-typed `/cafleet-goal` command or by a goal tool whose `director_id` verified, so they stay inert in members.
-
-**pi goal extension.** The state `{objective, status, generation, continuations, idle_streak}` is persisted with `pi.appendEntry("cafleet-goal", state)` after every change, outside LLM context, and restored on `session_start` from the last `cafleet-goal` entry on `ctx.sessionManager.getBranch()`. `status` is `active`, `paused`, `complete` or `cleared`.
-
-| Operation | Surface | Effect |
-|---|---|---|
-| set | `/cafleet-goal <objective>` | Status `active`, next generation, both counters 0; sends the first continuation |
-| status | `/cafleet-goal status`; tool `cafleet_goal_status` | The command shows `[cafleet goal] status: <json>` through `ctx.ui.notify`; the tool returns the stored JSON |
-| pause | `/cafleet-goal pause` | Status `paused`, bump `generation` |
-| resume | `/cafleet-goal resume` | Status `active`, bump `generation`, reset both counters; sends a continuation |
-| clear | `/cafleet-goal clear` | Status `cleared`, bump `generation`; the objective is dropped |
-| complete | tool `cafleet_goal_complete(director_id, summary, database_url?)` | Status `complete`, bump `generation` |
-| progress | tool `cafleet_goal_progress(director_id, note, database_url?)` | Reset `idle_streak` |
-
-- **Generations.** Generations increase monotonically per session; the `cleared` entry keeps the last generation, and set uses that value plus one.
-- **Continuation message.** A `custom_message` with `customType` `cafleet-goal`, `details: {generation}`, `display: true` and the content `[cafleet goal] Continue working toward the active goal: <objective>. Call cafleet_goal_progress after each step and cafleet_goal_complete when it is achieved.` Set and resume send it with `pi.sendMessage(..., {triggerTurn: true, deliverAs: "followUp"})`.
-- **Automatic continuation.** For an `active` goal, `agent_before_settle` (1) increments `idle_streak` when the run was a continuation run without a `cafleet_goal_progress` or `cafleet_goal_complete` call; (2) at 3, pauses and returns the entry `[cafleet goal] paused: no progress in 3 consecutive continuation turns; the operator resumes it with /cafleet-goal resume` with `continue: false`; (3) at 50 continuations, pauses and returns `[cafleet goal] paused: reached 50 continuations; the operator resumes it with /cafleet-goal resume`; (4) otherwise increments `continuations`, persists and returns the continuation entry with `continue: true`.
-- **Tracking.** pi 1.5.0 skips `before_agent_start` for a continuation that `agent_before_settle` requests, so the extension tracks runs with two in-memory flags. `pendingContinuation` is set whenever the extension starts a continuation (a returned `continue: true`, or the set and resume messages); `progressed` is set by every `cafleet_goal_progress` or `cafleet_goal_complete` execution. Each `agent_before_settle` reads both flags and clears them before it returns, a returned continuation sets `pendingContinuation` again, and an aborted run clears both at `agent_settled`.
-- **Interrupt.** `agent_settled` with `event.aborted` on an `active` goal pauses it and shows `[cafleet goal] paused: the run was interrupted; the operator resumes it with /cafleet-goal resume` through `ctx.ui.notify`.
-- **Stale continuations.** The `context` hook removes each `cafleet-goal` continuation after the last assistant message whose generation differs from the stored one or whose goal is not `active`; earlier history stays intact.
-- **Goal context.** The `context` hook runs before every model request, inside a continuation chain too. While the goal is `active`, it appends one transient user-role message, `[cafleet goal] Active CAFleet goal: <objective>`, after the last message of `event.messages`; the message is never persisted and is rebuilt on every request, so it survives manual and threshold compaction and keeps the provider's cached prefix intact. A `paused`, `complete` or `cleared` goal appends nothing, so a paused goal gives the model no standing instruction; resume sends the objective again in its continuation message.
-- **Restart.** `pi --continue` (or `--session <id>`) on the same session restores the state at `session_start`; the session's next turn then ends at `agent_before_settle`, which continues an active goal without further input.
-- **Failures.** Each handler is wrapped in `try`/`catch` and logs a failure's cause. While the goal is `active`, a failure also pauses the goal and shows `[cafleet goal] paused: the goal cannot continue (<cause>); the operator resumes it with /cafleet-goal resume`.
-
-**pi decision surface.** `cafleet_ask(director_id, question, choices, database_url?)` registers with `executionMode: "sequential"`. After Director verification it requires `ctx.hasUI`, otherwise returning `{"ok": false, "error": "cafleet_ask needs the interactive pi TUI"}`, and requires `choices` to be 1–9 non-empty, distinct strings, none equal to `Other`, otherwise returning `ok: false` naming the violated rule. It calls `ctx.ui.select(question, [...choices, "Other"])`, and for `Other` then `ctx.ui.input(question, "")`:
-
-| Outcome | Result |
-|---|---|
-| A listed choice | `{"ok": true, "status": "answered", "answer": "<choice>", "choice": <1-based index>}` |
-| `Other` with non-empty text | `{"ok": true, "status": "answered", "answer": "<text>", "choice": null}` |
-| Cancelled, or `Other` with empty text | `{"ok": true, "status": "cancelled"}`, which records no decision |
-
 ### 6.8 Configuration
 
 Settings retain only the selected SQLite URL, built from `--database-url` (§6.3 Database selection). CAFleet reads no `CAFLEET_*` environment variable; it reads the backend config-location variables and `HOME` (§6.3 Config-dir resolution), and only `fleet create` and doctor's `multiplexer` and `multiplexer.caller_pane` rows read the caller's multiplexer environment, verified against the caller's process ancestry (§6.5 Backend selection, §6.3 Caller pane verification). Spawned members receive, when the creator sets it, the selected backend's config-location variable (§6.3 *Member environment*); identity and the database are rendered into prompt literals (§6.3 Spawn-prompt substitution).
@@ -2291,8 +2033,6 @@ Settings retain only the selected SQLite URL, built from `--database-url` (§6.3
 | Claude | `auto` (default), `dontAsk`, `bypassPermissions` | `default`, `manual`, `acceptEdits`, `plan` | The native permission-mode value through `--permission-mode`; retain broker-tool allowance, prompt suggestions, name and model/effort boundaries. |
 | Codex | `approve-for-me` (default), `never` | `on-request` | `on-request` and `never` map to `--ask-for-approval <mode> --sandbox workspace-write`; `approve-for-me` maps to the single `--approve-for-me` flag, which selects the workspace-write sandbox itself. |
 | OpenCode | `cafleet` preset | `cafleet-ask` preset (default) | `--agent <mode>`, selecting the agent preset of that name; explicit `cafleet` records `mode_source=explicit`. |
-| Hermes | `smart` (default) | — | No permission argv for any native version; the choice is recorded only, and the operator configuration's `approvals.mode` governs the native session. |
-| pi | `cafleet` | `cafleet-ask` (default) | `--cafleet-gate <mode>`, selecting the CAFleet member gate's mode (§6.7 pi member gate); explicit `cafleet` records `mode_source=explicit`. |
 
 Each backend has one default (omitted) mode, marked in the table above. Every launch mode carries an `auto` or `manual` class, a documentation and catalog property: `--permission-mode` values stay backend-native, and the class changes no argv, run-record field or CLI contract.
 
@@ -2305,7 +2045,7 @@ Claude `dontAsk` denies tools that are not pre-approved without prompting, Claud
 
 The omitted Claude and Codex selections are each backend's native automatic approval mode: an automatic reviewer decides the operations that no native rule settles, and a refused operation returns to the member, which routes it to the Director like any denial. A native version that rejects `auto` or `--approve-for-me` exits immediately with `runner_exited` (below).
 
-The bundled backend policy catalog is the single source of truth for each backend's launch-policy catalog, default, exact argv mapping and detector/composer/answer profiles; help and usage errors report its choices, and each backend accepts them for every native version. Claude accepts the native `--permission-mode` values, documented aliases included, verified from installed help and parser evidence: the verified Claude Code 2.1.302 and 2.1.312 accept canonical `default` and its `manual` alias, help displays `manual`, and the [official permission-mode reference](https://code.claude.com/docs/en/permission-modes) documents both. Preserve the explicitly requested spelling in argv and launch intent. The Codex choices are verified from the installed `codex --help` of Codex 0.163.0; `approve-for-me` names the native `--approve-for-me` flag, which routes approval requests through automatic review, and explicit `on-request` and `never` inherit the user's Codex configuration, including an `approvals_reviewer` setting that can answer escalations without a native form. The OpenCode choices select agent presets rather than a native permission flag: `cafleet` resolves every shell check to `allow` or `deny`, and `cafleet-ask` asks for every shell command outside the member broker commands, so OpenCode opens a native permission form. Hermes emits no argv because no Hermes launch flag selects an approval mode. The pi choices select the mode of the CAFleet member gate, because pi 1.5.0 has no native per-tool approval: `cafleet` runs the member broker commands and blocks every other bash command without a form, so it renders no approval form, and `cafleet-ask` opens the gate's approval form for every bash command outside the member broker commands.
+The bundled backend policy catalog is the single source of truth for each backend's launch-policy catalog, default, exact argv mapping and detector/composer/answer profiles; help and usage errors report its choices, and each backend accepts them for every native version. Claude accepts the native `--permission-mode` values, documented aliases included, verified from installed help and parser evidence: the verified Claude Code 2.1.302 and 2.1.312 accept canonical `default` and its `manual` alias, help displays `manual`, and the [official permission-mode reference](https://code.claude.com/docs/en/permission-modes) documents both. Preserve the explicitly requested spelling in argv and launch intent. The Codex choices are verified from the installed `codex --help` of Codex 0.163.0; `approve-for-me` names the native `--approve-for-me` flag, which routes approval requests through automatic review, and explicit `on-request` and `never` inherit the user's Codex configuration, including an `approvals_reviewer` setting that can answer escalations without a native form. The OpenCode choices select agent presets rather than a native permission flag: `cafleet` resolves every shell check to `allow` or `deny`, and `cafleet-ask` asks for every shell command outside the member broker commands, so OpenCode opens a native permission form.
 
 Creation success establishes that the child was spawned, not that its native policy was accepted. A fast native exit after spawning, including policy rejection, produces `runner_exited` with the actual code/signal and a Director inbox event; the runner preserves the chosen mode rather than retrying with another one. An error from the spawn operation itself still fails creation and follows compensation. There is no post-spawn liveness window.
 
@@ -2316,9 +2056,6 @@ Record `requested_mode` as nullable text, `resolved_mode` as required text, `mod
 | Omitted Claude | `null` | `auto` | `default` | `["--permission-mode","auto"]` |
 | Omitted Codex | `null` | `approve-for-me` | `default` | `["--approve-for-me"]` |
 | Explicit Codex `never` | `never` | `never` | `explicit` | `["--ask-for-approval","never","--sandbox","workspace-write"]` |
-| Omitted Hermes | `null` | `smart` | `default` | `[]` |
-| Omitted pi | `null` | `cafleet-ask` | `default` | `["--cafleet-gate","cafleet-ask"]` |
-| Explicit pi `cafleet` | `cafleet` | `cafleet` | `explicit` | `["--cafleet-gate","cafleet"]` |
 
 An installed version, argv or the backend's bundled profile alone proves no effective authorization decision.
 
@@ -2332,7 +2069,7 @@ The version probe below runs that exact path, and the same path is `argv[0]` of 
 
 ##### Native version probe
 
-`member create` records the installed native version of the resolved backend as diagnostic metadata: the version appears in the run record, the event evidence object and `permission inspect`, and it selects nothing. After launch-policy validation and the backend availability check, and before registration, it runs the resolved executable (§ Native executable resolution) with exactly the argument `--version`, so each backend reports its own version. The probe has null stdin and captures at most 4096 bytes each of stdout and stderr. It ends within two seconds, and those two seconds belong to the command's ten-second creation budget, which starts before the probe. A probe still running at its bound is killed.
+`member create` records the installed native version of the resolved backend as diagnostic metadata: the version appears in the run record, the event evidence object and `permission inspect`, and it selects nothing. After launch-policy validation and the backend availability check, and before registration, it runs the resolved executable (§ Native executable resolution) with exactly the argument `--version`, so each backend reports its own version. The probe has null stdin and captures at most 4096 bytes each of stdout and stderr. It runs after slot selection and before spawn-prompt validation, under the smaller of two seconds and the remaining ten-second creation budget. A probe still running at its bound is killed.
 
 The probe yields a version only when it exits with status `0` and the first stdout line has exactly one whitespace-separated token that, after stripping one leading `v`, parses as canonical SemVer `major.minor.patch` with optional prerelease and build metadata. That stripped token is recorded as the run's `native_version`. An incomplete version such as `2.1` is not a version token and is never normalized into one:
 
@@ -2341,21 +2078,10 @@ The probe yields a version only when it exits with status `0` and the first stdo
 | `2.1.302 (Claude Code)` | `2.1.302` |
 | `codex-cli 0.163.0` | `0.163.0` |
 | `opencode v2.1.4` | `2.1.4` |
-| `1.5.0` | `1.5.0` |
+| `2.1.4` | `2.1.4` |
 | `claude 2.1.310-beta.1+build.7` | `2.1.310-beta.1+build.7` |
 | `v2.1.4 2.1.5` | Probe failure: several version tokens |
 | `tool 2.1` | Probe failure: no version token |
-
-Hermes replaces the one-token rule with its own first-line rule. The first stdout line must match `^Hermes Agent v[^\t\n\v\f\r ]+ \((?P<version>[^)]+)\)$` (§ Pattern syntax), and the captured value must parse as canonical SemVer; that value is the recorded `native_version`. A non-matching line, or a capture that is not canonical SemVer, is a probe failure:
-
-| First stdout line (hermes) | Recorded `native_version` |
-|---|---|
-| `Hermes Agent vunknown (2026.9.24)` | `2026.9.24` |
-| `Hermes Agent v0.22.4 (2026.9.24)` | `2026.9.24` |
-| `Hermes Agent 2026.9.24` | Probe failure: no Hermes version line |
-| `Hermes Agent vunknown (2026.09.24)` | Probe failure: not canonical SemVer |
-
-For hermes the probe runs concurrently with `hermes config path`, which has its own bound (§6.7 Hermes availability preflight).
 
 A probe that fails a rule above, cannot start, times out or prints non-UTF-8 output records `native_version` null, and creation continues with the backend's bundled profile and its coverage. The command writes one stderr line, `Warning: native version unavailable for BACKEND: CAUSE.`, and leaves its stdout text and JSON unchanged. `CAUSE` is `<backend> --version <detail>`:
 
@@ -2370,7 +2096,6 @@ A probe that fails a rule above, cannot start, times out or prints non-UTF-8 out
 | Non-UTF-8 stdout | `printed non-UTF-8 output` |
 | No stdout line | `printed no output` |
 | No version token, or several | `printed no version token`, `printed several version tokens` |
-| hermes: no matching line, or a capture that is not canonical SemVer | `printed no Hermes version line`, `printed a non-SemVer Hermes version` |
 
 `<status>` is the operating system's exit-status description, implementation-defined.
 
@@ -2404,7 +2129,7 @@ A *typeable* cell is a captured size and state at which the empty composer verif
 | tmux | 9×80, 9×120, 12×80, 12×120, `min_rows`×`min_columns`, 5×40 and 2×10 |
 | herdr | 9×80, 9×120, 12×80, 12×120 and the smallest size a rendered client split reaches |
 
-At a typeable cell the fixtures are an `empty` screen with `geometry`, and pre-submit screens with `geometry` and `unsubmitted_literal`: `one`, a one-row literal; `v0`, a wrapped literal of exactly `V₀` rows, required only when `V₀` exceeds 1; and `partial`, a literal of `V₀ + 1` or more rows, or an unreadable partial screen. Every other cell has one empty `hold` screen with `geometry_hold`. A missing citation fails with `composer geometry for <backend> requires measured fixtures on <multiplexer>`. A herdr fixture records the pane's PTY size, so a herdr cell of a backend that draws on the primary screen (opencode and the Hermes classic CLI) is one column narrower than its axis size, such as 9×79 for 9×80, and that narrowing satisfies the axis. The matrix exempts exactly one composer and state, the `hermes-tui-composer-text` composer working: no native working-state capture of it exists, because every turn submitted to it on 2026-11-28 ended with a gateway error, so its `transient_rows` of 4 is unmeasured. Geometry fixtures use `<backend>-<version>-composer-geometry-[<composer>-]<state>-<kind>-<mux>-<rows>x<cols>-<n>`, where `<composer>` is empty for the member composer and `tui` for the Hermes TUI composer, `<state>` is `idle` or `working`, and `<kind>` names the screen.
+At a typeable cell the fixtures are an `empty` screen with `geometry`, and pre-submit screens with `geometry` and `unsubmitted_literal`: `one`, a one-row literal; `v0`, a wrapped literal of exactly `V₀` rows, required only when `V₀` exceeds 1; and `partial`, a literal of `V₀ + 1` or more rows, or an unreadable partial screen. Every other cell has one empty `hold` screen with `geometry_hold`. A missing citation fails with `composer geometry for <backend> requires measured fixtures on <multiplexer>`. A herdr fixture records the pane's PTY size, so a herdr cell of a backend that draws on the primary screen (OpenCode) is one column narrower than its axis size, such as 9×79 for 9×80, and that narrowing satisfies the axis. Geometry fixtures use `<backend>-<version>-composer-geometry-<state>-<kind>-<mux>-<rows>x<cols>-<n>`, where `<state>` is `idle` or `working` and `<kind>` names the screen.
 
 A *pre-submit fixture* is a screen with an `unsubmitted_literal` record: the literal is typed and the submit key is not. `expected_literal` is the exact literal written before the screen was captured, including the operation prefix such as `! `, as a JSON string; fixture literals are synthetic measurement text. The object `{"repeat": "<unit>", "count": N, "prefix": "<text>"}` stands for a long literal: `prefix` followed by `unit` repeated `count` times. Provenance validation rejects an `unsubmitted_literal` record without `expected_literal`, an `expected_literal` on a `framing`, `plain_limit` or `post_submit` record, a malformed repeat object, and a pre-submit fixture whose composer region (the rows its `composer.text` rule bounds, § Composer-text extraction) overlaps a masked row. Every pre-submit fixture's extracted composer text matches its `expected_literal` under § Composer-text extraction.
 
@@ -2421,10 +2146,8 @@ Each bundled profile's measured plans use these declarations. The native evidenc
 | `claude` | `2.1.322` | `plain` | `plain` | `{"unit":"scalars","max":456}` | `{"unit":"scalars","max":456}` |
 | `codex` | `0.167.0` | `bracketed_paste` | `bracketed_paste` | `{"unit":"bytes","max":1024}` | `{"unit":"bytes","max":1000}` |
 | `opencode` | `2.2.7` | `plain` | `plain` | `{"unit":"scalars","max":380}` | `{"unit":"scalars","max":380}` |
-| `pi` | `1.5.0` | `plain` | `plain` | `{"unit":"scalars","max":474}` | `{"unit":"scalars","max":474}` |
-| `hermes` | `2026.9.24` | `bracketed_paste` | `plain` | `{"unit":"scalars","max":558}` | `{"unit":"scalars","max":558}` |
 
-Each composer's window, text width and wrap are its measured geometry (§ Composer geometry and fit), and a plain limit bounds a literal only on a pane tall and wide enough to show it. Claude's 456-scalar limit is six rows at 80 columns; above 800 characters Claude Code 2.1.322 also collapses a single burst, prompt or exec on tmux and herdr, into a count-less `[Pasted text #N]` placeholder that pre-submit verification cannot match, so a longer preview takes the pointer form; the exec limit counts the `! ` prefix. The Hermes classic CLI's 558-scalar limit is seven of its eight window rows at 80 columns, and a longer prompt keeps its bracketed-paste plan. pi's 474-scalar limit is six rows at 80 columns. opencode consumes the leading `!` of an exec literal as a mode switch; its 380-scalar limit is five of its six window rows at 80 columns. Codex keeps 1024: near that length a single burst sometimes renders as `[Pasted Content N chars]`, which its scalars placeholder matches as well as the literal rendering. Codex's plain prompt boundary is 1024 submitting bytes and 1025 retained bytes on both multiplexers. Its faithful plain native-exec boundary is 1000 bytes: 1001 bytes enters chat instead of executing the command, while the selected bracketed exec remains faithful through the maximum preview. Hermes's 558-scalar limit is also a conservative tested cap: its Enter guard depends on the 50 ms since the last processed text change, so larger inputs can submit and size alone establishes no adjacent deterministic boundary. Maximum plain Japanese input remains retained or unverified, which rules out a null limit. Bracketed Hermes prompts submit, while large bracketed exec input collapses to a paste placeholder that is dispatched instead of the original command; its exec plan therefore uses plain input within the tested cap. Native command output or independently checked output artifacts establish original-literal execution separately from an empty composer.
+Each composer's window, text width and wrap are its measured geometry (§ Composer geometry and fit), and a plain limit bounds a literal only on a pane tall and wide enough to show it. Claude's 456-scalar limit is six rows at 80 columns; above 800 characters Claude Code 2.1.322 also collapses a single burst, prompt or exec on tmux and herdr, into a count-less `[Pasted text #N]` placeholder that pre-submit verification cannot match, so a longer preview takes the pointer form; the exec limit counts the `! ` prefix. OpenCode consumes the leading `!` of an exec literal as a mode switch; its 380-scalar limit is five of its six window rows at 80 columns. Codex keeps 1024: near that length a single burst sometimes renders as `[Pasted Content N chars]`, which its scalars placeholder matches as well as the literal rendering. Codex's plain prompt boundary is 1024 submitting bytes and 1025 retained bytes on both multiplexers. Its faithful plain native-exec boundary is 1000 bytes: 1001 bytes enters chat instead of executing the command, while the selected bracketed exec remains faithful through the maximum preview. Native command output or independently checked output artifacts establish original-literal execution separately from an empty composer.
 
 | Composer evidence | Required observation on each multiplexer and operation |
 |---|---|
@@ -2435,7 +2158,7 @@ Each composer's window, text width and wrap are its measured geometry (§ Compos
 | Unsubmitted literal | Ineffective-key or over-limit plain input remains distinguishable from a verified empty composer |
 | Long literal | Chunked 4000-scalar Japanese body (4085 rendered scalars, 12085 bytes in the maximum measured preview), with literal-to-submit and submit-to-empty timings within 5 s; native exec output independently proves literal fidelity |
 
-Before each pinned native process's capture series, verify its evidence version from actual `--version` output in a pane of the capturing multiplexer server or from that process's original native startup output recorded before the first frame. Record the absolute executable path, process/series identity and raw-output offsets that bind every frame to this version evidence. An echoed command supplies launch intent; the program's output establishes its version. Evidence supplies each operation's measured framing/limit values and fixture citations. Hermes additionally records 2057-character and 8192-scalar composers and clear-sequence candidates for §6.7 Hermes work settlement.
+Before each pinned native process's capture series, verify its evidence version from actual `--version` output in a pane of the capturing multiplexer server or from that process's original native startup output recorded before the first frame. Record the absolute executable path, process/series identity and raw-output offsets that bind every frame to this version evidence. An echoed command supplies launch intent; the program's output establishes its version. Evidence supplies each operation's measured framing/limit values and fixture citations.
 
 Every decision answer plan selects a single-request choice, and every choice answer plan selects a declared dismissal choice of a question; other broadened, persistent or session-wide choices have no answer plan, and a focus on a choice without a choice entry satisfies no gate. Native lines a capture shows after an answer or a timeout are decision evidence for the Director's continuation check, not bundled rules. Codex 0.163.0 shows no startup notice or opt-in dialog for `approve-for-me`, so its profile declares no startup rule.
 
@@ -2745,102 +2468,6 @@ A capture whose compact control text sits on row 35 masks row 0, a transcript ro
 | A non-shell permission | Never asks under the `cafleet-ask` preset |
 | A typed reason identical to the placeholder | Cannot be told from an empty textarea; such typing is human input, which fails the deny stage-3 gate inside a response |
 
-The bundled Hermes profile applies to `hermes chat --cli` under its `smart` launch choice; its request rules and answers come from captures under the operator configuration's `approvals.mode: smart`. An approval prompt shown under `approvals.mode: manual` is detected only when its screen matches a request rule; otherwise it is an `unknown` frame answered manually:
-
-| Capability | Status | Declaration |
-|---|---|---|
-| Detection | `tested` | Request rule `hermes-approval-escalate` for the guardian ESCALATE form (choices `1. Allow once`, `2. Allow for this session`, `3. Add to permanent allowlist`, `4. Deny`) and `hermes-approval-override` for the guardian-DENY owner-override form (`1. Allow once`, `2. Deny`), on the primary screen from the box's `╭` row to the `↑/↓ to select` footer. The operation is the box's command rows. `smart` reached no `execute_code` or action gate and no other native form in the captures. |
-| Allow answer | `tested` | One stage `1` (`31`) on both forms, as `allow-once` |
-| Deny answer | `tested` | One stage `4` (`34`) on the ESCALATE form and `2` (`32`) on the override form, as `deny-once` |
-| Empty-composer observation | `tested` | `hermes-idle-composer` observes the idle `❯ ` prefix; `hermes-working-composer` observes the complete working placeholder at `☤ ❯ `, with the terminal cursor immediately after its prefix. Both are verified non-interaction boundaries |
-| Prompt submission | `tested` | Composer plan `prompt`, submit `0d` |
-| Native-exec submission | `tested` | Composer plan `exec`, submit `0d` |
-
-A digit selects and confirms its choice whatever the focus, so the answer stages have no focus gate. The focused choice carries the `❯ ` marker, and choices carry no background colour. Recorded layout limits: the ESCALATE form is detected at 37 columns and above, below which `3. Add to permanent allowlist` wraps; the override form is detected at 28 columns and above, below which the box border wraps. A command too long for the box adds `5. Show full command` and is answered manually.
-
-The idle rule keeps its classic REPL prefix and rotating placeholder. The working rule has priority 50, uses a primary-screen single-row region with `cursor=at_end`, starts at `^☤ ❯ type to redirect this turn · Tab queues it for after *$` and ends at the prefix pattern `^☤ ❯ `; its line matcher `prompt` requires the same full placeholder as the start pattern. This binds the cursor to prefix column 4 while requiring the measured working placeholder, independently of submitted `❯ ...` history above it. A typed suffix, paste token, arbitrary working literal, cursor away from the prefix or multi-row retained draft supplies no empty-composer observation. Both operations cite native working/idle post-submit and unsubmitted-literal fixtures under § Bundled profiles and native screen fixtures.
-
-The classic-CLI composer-text rule `hermes-composer-text` reads from the `❯ ` row to the next row that begins with the `─` separator or with the ` ☤ ` status line; a narrow pane, such as 30 columns, draws the status line directly below the composer without a closing separator. Its text wraps by `word`: the classic CLI wraps by character, and a space it writes into a row's last column is removed with that row's trailing blanks, while a `word` row break also matches a word split across rows. Its fit uses `fit_wrap` `char` with `first_row_margin_columns` 4, the working `☤ ❯ ` first row.
-
-The Director answers single-request choices only: allow once or deny, on both the ESCALATE and the override prompt. The session and always choices have no choice entry. When the guardian model is unavailable, Hermes shows the same human prompt, detected by the same rule. An unanswered prompt fails closed after `approvals.timeout` (default 300 seconds): Hermes prints its timeout notice and returns a BLOCKED result to the model, the form disappears, and the runner closes the episode with the `not_visible` close reason. A later bound response then fails request-token revalidation.
-
-A Hermes Director runs the TUI client (§6.7 Host evidence and native-input authorization), whose screen differs from the classic CLI that members run. Members keep the classic CLI rules; the TUI rules serve Director delivery (§ Director delivery capability):
-
-| Rule | Class | Declaration |
-|---|---|---|
-| `hermes-tui-idle-composer` | Empty composer | Alternate screen, cursor `any`, a one-row region whose start, end and line matcher are the whole composer line <code>^ ❯(?: (?:Ask me anything…&#124;Try "[^"]*"&#124;Ctrl\+C to interrupt…))? *(?:┃ *)?$</code> |
-| `hermes-tui-composer-text` | Composer text | Alternate screen, cursor `inside`, a region from the ` ─ ` status row, which `text_framed` skips, to the screen's bottom edge; `text_prefixes` `^ ❯ ` and `^   ` for the TUI's one-column margin and `text_wrap` `word` |
-| `hermes-tui-approval` | Permission request | Alternate screen, the `╔` to `╚` form with the `⚠ approval required` heading, detection only with no answer plans; the form is answered on the native surface |
-
-The classic-CLI request rules match only the primary-screen `╭` box, so `hermes-tui-approval` keeps a TUI approval form from leaving the composer line verified empty, which would let a preview be typed into the form. The TUI rules rest on Director-pane captures under `approvals.mode: manual`.
-
-The bundled pi profile applies to pi under every pi launch mode; only `cafleet-ask` shows an approval form, the CAFleet member gate's form (§6.7 pi member gate), and the argv pins `--tui-mode fullscreen`:
-
-| Capability | Status | Declaration |
-|---|---|---|
-| Detection | `tested` | Request rule `pi-gate-approval`: the gate's form on the alternate screen, from the `CAFleet member gate: allow this bash command?` title row to pi's select hint row within 24 rows, with the `$ ` operation row, the focused choice and the `Allow once` and `Deny` choice rows. The operation is the single `$ ` row |
-| Allow answer | `tested` | Answer rule `pi-gate-allow-once`: one stage, Enter (`0d`) gated on focus `allow-once`, as `allow-once` |
-| Deny answer | `tested` | Answer rule `pi-gate-deny-once`: two stages, `j` (`6a`) gated on focus `allow-once`, then Enter (`0d`) gated on focus `deny-once`, as `deny-once` |
-| Empty-composer observation | `tested` | `pi-idle-composer` observes an empty editor between plain `─` borders; `pi-working-composer` observes an empty editor below its measured `Working` border. Both require the terminal cursor inside the alternate-screen editor region and establish a verified non-interaction boundary |
-| Prompt submission | `tested` | Composer plan `prompt`, submit `0d` (§ Executable native plans) |
-| Native-exec submission | `tested` | Composer plan `exec` for `! COMMAND`, submit `0d` (§ Executable native plans) |
-
-The title, the `Allow once` and `Deny` labels and the `$ ` operation prefix are CAFleet-authored, so they stay fixed across pi versions; pi renders the select list, its focus marker and its hint row. The form sits between two full-width `─` rules in place of the editor:
-
-```text
- CAFleet member gate: allow this bash command?
-
- $ <command>
-
- → Allow once
-   Deny
-
- ↑↓ navigate  enter select  escape/ctrl+c cancel
-```
-
-`Allow once` is the first choice and holds the initial focus. The focused choice carries the `→ ` marker in the accent colour, so the `focus` matcher uses `focus_style` `marker` (§ Focused-choice resolution). The list moves with Up/Down and with `j`/`k`, and stops at either end. The deny answer moves the focus with `j`, because the Down key's bytes begin with Escape. It sends no Escape, because Escape dismisses the form and the gate then blocks the command with the dismissal reason. pi hides the terminal cursor and places it on the footer or the focused choice row while the form shows, so the request rule matches with cursor `any`.
-
-| Rule | Element | Pattern |
-|---|---|---|
-| `pi-gate-approval` | Region | Start `^ CAFleet member gate: allow this bash command\? *$`, end `^ ↑↓ navigate  enter select  escape/ctrl\+c cancel *$`, 24 rows, cursor `any` |
-| `pi-gate-approval` | `heading`, `footer` (line) | The region's start and end patterns |
-| `pi-gate-approval` | `operation` (region) | <code>(?m)^ CAFleet member gate: allow this bash command\? *\n *\n \$ (?P&lt;operation&gt;[^\n]*?) *\n *\n (?:→ &#124;  )Allow once *$</code> |
-| `pi-gate-approval` | `focus`, `allow`, `deny` (line) | <code>^ → (?:Allow once&#124;Deny) *$</code> with `focus_style` `marker`, <code>^ (?:→ &#124;  )(?P&lt;label&gt;Allow once) *$</code>, <code>^ (?:→ &#124;  )(?P&lt;label&gt;Deny) *$</code> |
-| `pi-idle-composer` | Region | Start and end `^─+ *$`, 3 rows, cursor `inside` |
-| `pi-idle-composer` | `editor` (region) | `\A─+ *\n *\n─+ *\z` |
-| `pi-working-composer` | Region | Start `^── [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Working ─+ *$`, end `^─+ *$`, 3 rows, cursor `inside` |
-| `pi-working-composer` | `editor` (region) | `\A── [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Working ─+ *\n *\n─+ *\z` |
-
-The operation is the single row after `$ `: the gate blocks a command holding a control character, a newline included, before the form opens (§6.7 pi member gate), so the form shows one command line. A command line too long for its row wraps onto a further row, which the operation matcher does not accept. The `operation` evidence reports that command line.
-
-Both composer rules have priority 50, require exactly one blank editor row between the matched borders and preserve the alternate-screen/cursor constraint. The working rule accepts only the measured spinner frames in the table and the `Working` title; its empty editor can confirm submission during a running native command or model turn. A typed row or paste token remains nonempty, a multi-row draft exceeds the three-row region, and the measured `↑ N more` overflow title supplies no working-empty match. The transcript draws command results between `─` borders too, with the cursor in the live editor below them; history alone establishes no empty composer. Each operation cites its native idle/working post-submit and retained-literal fixtures under § Bundled profiles and native screen fixtures.
-
-| Answer | Native surface in the captures | Continuation |
-|---|---|---|
-| Allow | The form closes and pi runs the command once; the tool result shows its output | The member continues on its own |
-| Deny | The form closes and nothing runs; the tool result reads `the operator denied this command` | The member continues its run with that result |
-
-| Operation | Native result in the captures |
-|---|---|
-| Prompt | The literal fills the editor; Enter clears it and starts a turn |
-| Native exec | `! COMMAND` fills the editor; Enter runs the command locally, adds a `$ COMMAND` block with its output to the transcript, starts no turn and leaves the editor idle |
-
-`W_min` is 49 columns, the narrowest width at which the hint row stays on one row. A resize while the form is open redraws it at the new width. The fixtures are native 36-row captures with rows 0–19 and 34 masked, covering the startup header with the installed skill list, earlier transcript and the token, cost and model footer:
-
-| Fixtures (each `pi-1.5.0-<screen>-<multiplexer>-<width>-1`) | Geometry | Supports |
-|---|---|---|
-| `allow-pre-stage`, `deny-pre-stage-1`, `deny-pre-stage-2` | 36x120 and 36x49, `tmux` and `herdr` | Detection with `Allow once` or `Deny` focused, and each answer stage |
-| `idle-composer`, `exec-empty-composer`, `allow-continuation`, `deny-continuation`, `exec-post-submit` | Same | The empty editor, including after each answer and after a native exec |
-| `prompt-typed-literal`, `prompt-post-submit`, `exec-typed-literal` | Same | The submission plans' literal and post-submit screens |
-
-The `herdr` fixtures were captured with herdr's terminal identity (`TERM`, `COLORTERM`, `TERM_PROGRAM`, `TERM_PROGRAM_VERSION` and `HERDR_ENV`) in the native child's environment. The pi limits apply as follows:
-
-| Limit | Behavior |
-|---|---|
-| A pane narrower than `W_min`; a command line that wraps; a form taller than `max_rows` or the pane | No request matches and the form is answered manually on the native surface |
-| A command line equal to a choice label, such as `Deny` | The label matchers match twice, so no request matches |
-| The `cafleet` launch mode | Shows no approval form; the profile supplies the composer and submission plans only |
-
 A profile file has exactly these required fields:
 
 | Field | Requirement |
@@ -2932,13 +2559,12 @@ The comparison classifies the screen against the written literal:
 | Contradicting | Any other extracted text, including text that extends beyond the literal | Withheld |
 | Unreadable | The composer text is unextractable | Withheld |
 
-A region that is both clipped and scrolled is classified as scrolled. Only a complete comparison authorizes a submit key; the other classes select the stop cause (§ Measured submission plans and settle intervals). A pi editor that overflows its window without its scroll marker draws no bottom border and runs into its status rows, so its region does not close and the comparison is contradicting, or, when no pi region remains on screen, the composer text is unreadable; Fit uses the observed pane. A resize or a native queue that takes additional rows can expose either outcome during a delivery. Examples from the bundled native screens:
+A region that is both clipped and scrolled is classified as scrolled. Only a complete comparison authorizes a submit key; the other classes select the stop cause (§ Measured submission plans and settle intervals). Fit uses the observed pane. A resize or a native queue that takes additional rows can expose either outcome during a delivery. Examples from the bundled native screens:
 
 | Native screen | Segments | Literal |
 |---|---|---|
 | codex `› [Pasted Content 1024 chars]a` | placeholder (1024 scalars), text `a` | 1025 scalars |
 | codex `!  true aaaa…` followed by `  aaaa…` continuation rows, with `mode_prefix` `!` | text ` true aaaa…aaaa…` (mode prompt `! ` and margin stripped, word wrap) | `! ` followed by the command, matched without its `!` |
-| Hermes classic CLI `❯ [Pasted text #5: 1 lines → /root/.hermes/pastes/…]` with `first_prefix` `^(?:☤ )?❯ `, whose `☤ ` is drawn only during a working turn | placeholder (1 line) | One one-line paste write |
 
 ###### Composer geometry and fit
 
@@ -3017,19 +2643,14 @@ Each bundled profile declares these measured values, multiplexer-independent bec
 | `claude-composer-text` | 4 | `{"fraction": 0.5, "offset": 5, "min": 3}` | `{"steps": [[9, 8], [12, 4]]}` | 4 | The `─── ↑ N more ───` top border |
 | `codex-composer-text` | 3 | `{"steps": [[5, 3], [6, 4], [7, 5], [8, 6], [14, 7], [15, 8], [18, 10]], "uncapped_from": 21}` | 2 | 2 | The `↑` at the end of the first visible row |
 | `opencode-composer-text` | 4 | `{"fraction": 0, "offset": 0, "min": 6}` | 2 | 0 | — |
-| `pi-composer-text` | 1 | `{"fraction": 0.3, "offset": 0, "min": 5}` | `{"steps": [[5, 3], [6, 4], [7, 6]]}` | 0 | The `─── ↑ N more ───` top border, after the working label while working |
-| `hermes-composer-text` | 0, with `first_row_margin_columns` 4 | `{"fraction": 0, "offset": 0, "min": 8}` | `{"steps": [[5, 2]]}` | 0 | — |
-| `hermes-tui-composer-text` | 6 | `null` | 3 | 4 | — |
 
 | Profile | `min_rows` | `min_columns` |
 |---|---|---|
 | `claude` | 9 | 80 |
 | `codex` | 5 | 40 |
 | `opencode` | 4 | 40 |
-| `pi` | 5 | 40 |
-| `hermes` | 5 | 64 |
 
-The pi `wrap_slack_rows` is 1 and every other profile's is 0. `carried_space` is true on `hermes-tui-composer-text` and false on every other rule. `fit_wrap` is `char` on `hermes-composer-text` and equals the text wrap on every other rule. Every profile's `collapsed_paste` is `null`. The `hermes-tui-composer-text` `transient_rows` of 4 is the largest measured chrome, Claude's four rows of spinner, tip and blank row; no Hermes TUI working screen is bundled.
+Every bundled composer uses zero for `wrap_slack_rows` and false for `carried_space`. Its `fit_wrap` equals its text wrap and its `collapsed_paste` is null.
 
 ###### Director delivery capability
 
@@ -3080,13 +2701,13 @@ For Director captures with a locator, use the unique, structurally verified edit
 
 A `composer_text` rule keeps its bottom-most-candidate selection (§ Composer-text extraction) in place of the uniqueness check.
 
-On a cursor-free screen a `composer_empty` rule likewise takes its bottom-most candidate that satisfies its matchers, and only the composer matches, of either kind, whose region ends lowest on the screen compete; the live composer is the lowest composer region, and a composer-shaped box above it, such as pi's `Update Available` box, belongs to the transcript. Interaction rules are unaffected.
+On a cursor-free screen a `composer_empty` rule likewise takes its bottom-most candidate that satisfies its matchers, and only the composer matches, of either kind, whose region ends lowest on the screen compete; the live composer is the lowest composer region, and a composer-shaped box above it, belongs to the transcript. Interaction rules are unaffected.
 
 Every observation that carries both keeps the cursor and screen conditions and the uniqueness check before matching unchanged.
 
 ###### Pattern syntax
 
-Profile patterns, frame guards and region matchers of the bundled catalog and the built-in patterns this specification quotes (the Hermes version line, the ANSI CSI pattern) use this syntax: literals, and a backslash before any ASCII punctuation character matching that character literally (`\.`, `\?`, `\(`, `\[`, `\$`, …); `.` (any scalar except `\n`); bracket classes with ranges, negation, POSIX `[:name:]` classes and `\p{…}` general-category or script names; the escapes `\t \n \r \f \v` and `\xHH` / `\x{H…}` for a code point; `^ $` (line anchors under `(?m)`, text anchors otherwise), `\A`, `\z`; groups `(…)`, `(?:…)`, `(?P<name>…)`; alternation; greedy and lazy quantifiers `* + ? {n} {n,} {n,m}` with counts up to 1000; and flags `i m s U` in `(?flags)` and `(?flags:…)`. POSIX `[:name:]` classes match ASCII scalars only, and `(?i)` compares under Unicode simple case folding. Matching is leftmost-first over Unicode scalar values, and match offsets are UTF-8 byte offsets. Whether a pattern outside this syntax is accepted, and how it matches, is implementation-defined.
+Profile patterns, frame guards and region matchers of the bundled catalog and the built-in patterns this specification quotes (such as the ANSI CSI pattern) use this syntax: literals, and a backslash before any ASCII punctuation character matching that character literally (`\.`, `\?`, `\(`, `\[`, `\$`, …); `.` (any scalar except `\n`); bracket classes with ranges, negation, POSIX `[:name:]` classes and `\p{…}` general-category or script names; the escapes `\t \n \r \f \v` and `\xHH` / `\x{H…}` for a code point; `^ $` (line anchors under `(?m)`, text anchors otherwise), `\A`, `\z`; groups `(…)`, `(?:…)`, `(?P<name>…)`; alternation; greedy and lazy quantifiers `* + ? {n} {n,} {n,m}` with counts up to 1000; and flags `i m s U` in `(?flags)` and `(?flags:…)`. POSIX `[:name:]` classes match ASCII scalars only, and `(?i)` compares under Unicode simple case folding. Matching is leftmost-first over Unicode scalar values, and match offsets are UTF-8 byte offsets. Whether a pattern outside this syntax is accepted, and how it matches, is implementation-defined.
 
 ##### Profile rule object
 
@@ -3255,7 +2876,7 @@ An answer definition retains its validated `choice_id`, `focus_matcher_id` and o
 | `required_focus_choice_id` | The plan's focus matcher resolves this choice id as focused on the request form |
 | `required_screen_rule_id` | This `permission_continuation` rule matches as the continuation of the bound request (§ Continuation screens) |
 
-A stage without a gate is focus-independent; every bundled stage is ungated except the two `claude-auto-default-decline` stages, the OpenCode stages and the pi stages. The catalog fails to load unless:
+A stage without a gate is focus-independent; every bundled stage is ungated except the two `claude-auto-default-decline` stages and the OpenCode stages. The catalog fails to load unless:
 
 - every focus gate names a choice of the request rule;
 - every screen gate names a `permission_continuation` rule whose `continues_rule_id` is the answer's request rule, and the stage immediately before it is gated on that rule's `continues_choice_id`;
@@ -3902,7 +3523,7 @@ Recovery follows this sequence:
 3. Under that exclusive ownership, derive the terminal outcome from the original status and the durable terminal records. If neither establishes an exit/failure/loss, close a pending interaction with `monitor_lost` and then commit `runner_lost`; otherwise finish the recorded terminal outcome without inventing a loss. Repeated passes detect existing closure/loss records instead of regenerating them. Settle every deferred `ready` receipt as `not_submitted` with reason `runner_lost`, and publish each durable first deferred or immediate-stopped result that has no `input_delivery_result` event yet, deduplicated by run and input (§ Input delivery result event). Choose inbox or archived insertion from current member/fleet/Director status within each transaction.
 4. Persist the final `lost`, `exited` or `failed` status, ended/cleanup evidence and notification disposition, then release ownership. Reconcile verified descendants under the bounded cleanup rules; unknown ownership remains a diagnostic. Retain archived events permanently under database retention.
 
-Recovery and deletion count a recorded process as alive only while its PID/start identity matches and it has not exited. A process that has exited but is not yet reaped (state `Z`; macOS `SZOMB`) is terminated evidence for the run owner's process evidence, for deletion's runner shutdown gate, for deletion's wait for a `hermes` runner to exit after its work settlement, and for recovery's descendant-group checks, which count only non-zombie group members. Closing a herdr pane by hand kills the pane shell and reparents its runner, which shuts down, exits and stays a zombie when the reparenting process never reaps; recovery settles that run like any exited runner, so `member delete` and `fleet delete` complete.
+Recovery and deletion count a recorded process as alive only while its PID/start identity matches and it has not exited. A process that has exited but is not yet reaped (state `Z`; macOS `SZOMB`) is terminated evidence for the run owner's process evidence, for deletion's runner shutdown gate, and for recovery's descendant-group checks, which count only non-zombie group members. Closing a herdr pane by hand kills the pane shell and reparents its runner, which shuts down, exits and stays a zombie when the reparenting process never reaps; recovery settles that run like any exited runner, so `member delete` and `fleet delete` complete.
 
 For a missing directory/lock or identity mismatch, a recorded owner still alive under its PID/start identity, or an owner whose process identity cannot be read, returns `live_or_unreachable` and preserves the recorded run status and the open interaction. An owner may hold an unlinked original lock, so creating/acquiring a new pathname supplies no death proof; `member delete` resolves such a runner by force-closing its pane, after which recovery observes a terminated owner. Startup without a registered runner requires reconciling the creator, pinned pane and any started process before treating ownership as stopped.
 
@@ -4390,7 +4011,7 @@ Runner and runtime-client operations fail with the texts below, exit 1 when they
 | A concurrent cafleet process changed a row, an identity, a placement or an ownership | `episode is closed or classification changed`, `deferred input state changed`, `input state changed`, `input CAS failed`, `settlement CAS failed`, `preview recipient changed`, `director preview recipient changed`, `stale ownership token`, `database identity changed`, `runtime artifact changed while opening`, `runtime database identity changed`, `runtime directory or owner lock identity changed; explicit recovery required`, `artifact ownership changed during allocation`, `descriptor identity changed before unlink`, `recovery ownership changed before CAS`, `stale runtime owner`, `creator ownership transfer lost CAS`, `descriptor runtime ownership changed`, `descriptor pathname changed`, `descriptor appeared after absence was pinned`, `descriptor content changed before unlink`, `descriptor remains after unlink`, `shutdown ownership changed`, `permission Director is inactive`, `permission fleet/Director changed`, `composer stage selection changed`, `permission stage selection changed`, `permission inspection durable episode changed`, `permission continuation binding changed`, `permission request token or current plan binding changed`, `selected permission plan changed`, `permission stage target changed`, `input or observation changed between answer stages`, `the permission episode changed between answer stages`, `the request changed other than to the next stage's focus`, `the request changed instead of opening its continuation`, `permission response current association changed`, `permission response token identity changed`, `manual accounting failure fenced input`, `input coordinator current run changed`, `input member placement changed`, `receipt current run identity changed`, `receipt cache identity changed`, `settled input disposition changed`, `input database identity changed`, `sweep preview state changed`, `input coordinator no longer owns a running run`, `input manual generation changed`, `input reservation changed before write`, `permission retained selection changed`, `permission stage rule or choice changed`, `zero-byte selection receipt changed`, `ordinary writer selection changed`, `paste cleanup receipt changed`, `input coordinator run identity changed`, `submission run identity changed`, `submission member placement changed`, `submission health ownership changed`, `receipt run identity changed`, `receipt member placement changed`, `receipt immutable input identity changed`, `receipt changed after retirement`, `permission owner epoch changed`, `permission response association changed`, `permission inspection association changed`, `input member is inactive`, `pending member became inactive`, `prepared publication lost run ownership`, `pending placement vanished or changed before start`, `published placement vanished`, `native exit identity changed`, `descendant ownership lost its recorded process generation`, `recovery descendant PID generation changed`, `owned process group lost its pinned generation`, `owned PID was replaced by another generation`, `process generation changed before termination`, `owned PID generation changed during cleanup`, `recorded runtime disappeared during recovery`, `runtime ownership or placement changed during recovery`, `recovery takeover lost CAS`, `launch creator process identity changed`, `prepared member became inactive`, `start placement changed`, `native spawn storage lost ownership`, `selected database was replaced; input fenced`, `input drain pointer binding changed`, `input drain binding changed` |
 | A lock, an input queue or a bound is busy or full | `unresolved input limit reached`, `launch descriptor exceeds private size limit`, `control frame exceeds size limit`, `native composer payload exceeds 65536 bytes`, `another programmatic input is pending`, `input receipt cache is at capacity`, `pane input remained busy before submission`, `pane input lock remained busy after the runner reported <value>; inspect the result with cafleet input show <input-id> --json`, `pane input lock remained busy after the runner reported <value>`, `receipt pane input remained busy`, `permission pane input lock is busy`, `too many control requests per tick`, `control reply buffer is full`, `runtime observation channel is full or unavailable` |
 | Process identity, spawn, termination or cleanup could not be confirmed | `native exit remains unconfirmed`, `absolute CAFleet executable required`, `CAFleet executable requires UTF-8 path`, `runner pane spawn failed: <cause>`, `owned runner termination remains unconfirmed`, `runner pane cleanup failed: <cause>`, `current process identity unavailable`, `missing process birth time`, `cannot establish process start identity: <cause>`, `kern.proc.pgrp kept growing during the read`, `descendant ownership cannot be anchored to the recorded child generation`, `verified descendants remain after the original cleanup deadline`, `native child spawn failed`, `native child start identity unavailable`, `owned descendants remain unconfirmed`, `native start identity unavailable; descendant cleanup remains unverified`, `native child reaping remains unconfirmed`, `PTY is closed`, `human input tail remains undelivered after native termination`, `runner loop unwound`, `creator disconnected before native start`, `native startup failed; owned compensation required: <cause>` |
-| The control endpoint, the event writer or the storage path failed | `new input requires an active running member`, `cannot identify runtime database: <io error>`, `cannot inspect runtime database: <io error>`, `member_runs.native_session_json of run <run-id> is invalid: <cause>`, `descriptor unlink failed: <cause>`, `control endpoint disconnected during write`, `control endpoint disconnected before reply`, `current inspection observation unavailable`, `current executable permission request unavailable`, `current permission token unavailable`, `current permission request unavailable`, `the next stage's gate did not hold before the response deadline`, `an unexpected continuation screen appeared between answer stages`, `a different continuation screen appeared`, `permission member placement unavailable`, `shutdown exceeded its original storage deadline`, `display truncated: <bytes> undelivered bytes`, `pending events=<count> unsaved observation gap=<count>`, `owned recovery cleanup remains incomplete`, `run ownership lock is held`, `cannot bind private runtime control socket: <cause>`, `creator control disconnected before start`, `event writer is fenced`, `event writer is stopped` |
+| The control endpoint, the event writer or the storage path failed | `new input requires an active running member`, `cannot identify runtime database: <io error>`, `cannot inspect runtime database: <io error>`, `descriptor unlink failed: <cause>`, `control endpoint disconnected during write`, `control endpoint disconnected before reply`, `current inspection observation unavailable`, `current executable permission request unavailable`, `current permission token unavailable`, `current permission request unavailable`, `the next stage's gate did not hold before the response deadline`, `an unexpected continuation screen appeared between answer stages`, `a different continuation screen appeared`, `permission member placement unavailable`, `shutdown exceeded its original storage deadline`, `display truncated: <bytes> undelivered bytes`, `pending events=<count> unsaved observation gap=<count>`, `owned recovery cleanup remains incomplete`, `run ownership lock is held`, `cannot bind private runtime control socket: <cause>`, `creator control disconnected before start`, `event writer is fenced`, `event writer is stopped` |
 
 ## 7. Cross-cutting concerns
 
@@ -4511,7 +4132,7 @@ CREATE TABLE member_runs (
     member_id INTEGER NOT NULL REFERENCES members(member_id) ON DELETE RESTRICT,
     fleet_id INTEGER NOT NULL REFERENCES fleets(fleet_id) ON DELETE RESTRICT,
     director_member_id INTEGER NOT NULL REFERENCES members(member_id) ON DELETE RESTRICT,
-    backend TEXT NOT NULL CHECK(backend IN ('claude','codex','opencode','hermes','pi')),
+    backend TEXT NOT NULL CHECK(backend IN ('claude','codex','opencode')),
     database_identity_json TEXT NOT NULL CHECK(json_valid(database_identity_json) AND json_type(database_identity_json) = 'object'),
     launch_nonce TEXT NOT NULL CHECK(length(launch_nonce) = 64 AND launch_nonce NOT GLOB '*[^0-9a-f]*'),
     runtime_path TEXT NOT NULL CHECK(length(trim(runtime_path)) > 0),
@@ -4539,7 +4160,6 @@ CREATE TABLE member_runs (
     exit_code INTEGER,
     cleanup_diagnostics_json TEXT CHECK(cleanup_diagnostics_json IS NULL OR (json_valid(cleanup_diagnostics_json) AND json_type(cleanup_diagnostics_json) = 'array')),
     recovery_origin_status TEXT CHECK(recovery_origin_status IS NULL OR recovery_origin_status IN ('starting','prepared','running','degraded','recovering','exited','failed','lost')),
-    native_session_json TEXT CHECK(native_session_json IS NULL OR (json_valid(native_session_json) AND json_type(native_session_json) = 'object')),
     CHECK((mode_source = 'default' AND requested_mode IS NULL) OR (mode_source = 'explicit' AND requested_mode IS NOT NULL))
 );
 CREATE UNIQUE INDEX idx_member_runs_active ON member_runs(member_id) WHERE status NOT IN ('exited','failed','lost');
@@ -4646,8 +4266,6 @@ Initialization runs in one `BEGIN IMMEDIATE` transaction, so concurrent initiali
 | Other | Every other file | Writes nothing and fails with the §6.3 incompatible-format error naming the database path |
 
 A read error during that classification fails initialization with its cause and writes nothing. A failed initialization leaves no identity, table or version row, and two concurrent initializations of one empty file both succeed with exactly one version row.
-
-`native_session_json` records a `hermes` run's native session identity for work settlement (§6.7 Hermes work settlement) and is null for every other backend and for a run whose identity is not yet captured.
 
 The DDL above owns every runtime table column, type, enum, nullability constraint, foreign key, uniqueness invariant and partial unique index. Section 6.9 specifies their runtime semantics, including database-instance identity and privacy. Runtime validates the free-text defer/outcome reasons of §6.9 Delivery reporting.
 

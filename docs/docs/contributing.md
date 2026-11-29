@@ -105,8 +105,6 @@ The Director delivery probe establishes `pane delivery` as [SPEC Role requiremen
 | claude | Launch the Director with `--permission-mode default`, then ask it to run a Bash command outside its allow rules |
 | codex | Launch with `-s read-only -a on-request -c approvals_reviewer="user"`, then ask it to run a command that writes a file |
 | opencode | Add a project `opencode.json` with `"permission": {"bash": "ask"}` (`OPENCODE_PERMISSION` has no effect), then ask it to run a shell command |
-| hermes | Use a probe Hermes home with `approvals.mode: manual`, then ask it to run a command matching Hermes's dangerous-command patterns, such as recursively deleting a temporary directory |
-| pi | Record `—`: pi has no native approval dialog, because the CAFleet pi gate runs only in members |
 
 Record `—` only for a backend with no native approval dialog; a dialog you cannot reproduce fails the step.
 
@@ -174,11 +172,10 @@ Composer-submit acceptance uses the installed evidence versions on both tmux and
 |---|---|
 | Pointer at 0.3 s | Hover, wheel and click during the settle or between literal chunks leave the write running and it submits; permission tokens/stages are revoked |
 | Keyboard `x` at 0.3 s | The write continues and the mixed literal is submitted; post-submit verification records the outcome |
-| Plain threshold | Codex previews of 1007 and 1037 bytes and Hermes previews of 2027 and 2057 characters submit using measured framing or pointer rendering |
+| Plain threshold | Codex previews of 1007 and 1037 bytes submit using measured framing or pointer rendering |
 | Positive short writes | Japanese previews of 7987 and 12085 bytes continue chunks and submit within 5 s |
 | Ineffective submit key | Post-submit verification ends as `uncertain/submit_unconfirmed`, stage `submitted` |
 | FIFO stop | After an uncertain prompt or exec, neither a queued exec nor a sweep preview writes a byte until `input reconcile` settles it, on runs with and without composer verification |
-| Hermes deletion | Drafts of 2057 characters and 8192 scalars clear and work settlement completes; the larger draft clears within 10 s |
 
 Unit coverage replays each unsubmitted-literal fixture through post-submit verification and obtains `submit_unconfirmed`, and exercises interaction stops, close-stage failures, schema constraints and projection/recovery actions. Measurements establish submitted native input separately from model consumption, permission decisions and command completion.
 

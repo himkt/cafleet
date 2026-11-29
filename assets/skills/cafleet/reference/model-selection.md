@@ -22,7 +22,7 @@ When the operator names a model but no backend ("please create a member with son
 | 4 | Key equals the key of exactly one OpenCode candidate ID (`glm-5.3`, `kimi-k3.1-pro`) | `opencode` | `--coding-agent opencode --model <token>` via OpenCode token selection |
 | 5 | Anything else (`o3-mini`, `gemini`) | none | Request an explicit backend/model pair through routing failures |
 
-Claude and GPT names select their native backends even when an OpenCode table lists them. Inference never selects `hermes` or `pi`; they require an operator-named or fleet backend ([backend-resolution](../roles/director.md#model-selection) steps 1 and 3). Keys match by equality: `glm-5.3` never matches `glm-5.3-flash`.
+Claude and GPT names select their native backends even when an OpenCode table lists them. Keys match by equality: `glm-5.3` never matches `glm-5.3-flash`.
 
 ## Worked resolutions
 
@@ -69,14 +69,6 @@ Each Role-default and family-word token must exist in the Console table and each
 | No model, or the backend's family word (`claude` / `gpt`) | That backend's Role default |
 | The backend's own family (inference row 2 / 3) | Normalization steps 2–4 against that backend ("opus 4.8 with Claude Code" → `claude-opus-4-8`) |
 | Another family, or a provider-prefixed token | none — a mismatched pair; routing failures |
-
-**Hermes and pi.** Neither has a maintained catalog; their Role defaults are `—`.
-
-| Reference | Resolved `--model` |
-|---|---|
-| No model, a family word or a backend-only request | None: omit `--model` and `--effort` so the operator's configured default applies |
-| pi token ending in `:<thinking>` (`off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max` after its last `:`) | The token without the suffix, with the level as `--effort`; `member create` refuses the suffix in `--model` |
-| Any other token | The token, verbatim; the backend rejects an unknown model at launch |
 
 ## OpenCode token selection
 

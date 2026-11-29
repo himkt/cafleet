@@ -21,8 +21,6 @@ Launch these backends with the model below for development sessions, experiments
 | Backend | Launch |
 |---|---|
 | `opencode` | `--model opencode-go/gpt-6-luna` |
-| `hermes` | `--provider openrouter -m openai/gpt-6-luna` |
-| `pi` | `--provider openrouter --model openai/gpt-6-luna` |
 
 ## Tests
 
