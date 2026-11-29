@@ -149,13 +149,11 @@ mod tests {
 
     #[test]
     fn require_absolute_rejects_non_absolute_values() {
-        require_absolute("HERMES_HOME", "/srv/hermes").unwrap();
-        for value in ["relative", "", "./hermes", "~/hermes"] {
+        require_absolute("CODEX_HOME", "/srv/codex").unwrap();
+        for value in ["relative", "", "./codex", "~/codex"] {
             assert_eq!(
-                require_absolute("HERMES_HOME", value)
-                    .unwrap_err()
-                    .message(),
-                format!("HERMES_HOME must be an absolute path (got '{value}')")
+                require_absolute("CODEX_HOME", value).unwrap_err().message(),
+                format!("CODEX_HOME must be an absolute path (got '{value}')")
             );
         }
     }

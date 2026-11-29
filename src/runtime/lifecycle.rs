@@ -1170,7 +1170,6 @@ mod tests {
         corrupt: Option<&'static str>,
         fast_exit: bool,
         cleanup_failure: bool,
-        hermes_failure: Option<&'static str>,
         lock: Option<RunLock>,
         closed: Vec<SpawnedPane>,
     }
@@ -1194,7 +1193,6 @@ mod tests {
                 corrupt: None,
                 fast_exit: false,
                 cleanup_failure: false,
-                hermes_failure: None,
                 lock: None,
                 closed: Vec::new(),
             }
@@ -1400,21 +1398,6 @@ mod tests {
             }
             self.lock.take();
             Ok(ShutdownOutcome::complete(None))
-        }
-        fn settle_hermes(
-            &mut self,
-            _conn: &Connection,
-            run: &RunRecord,
-            pane_id: &str,
-            _deadline: Instant,
-        ) -> Result<(), CafleetError> {
-            self.calls.push("settle");
-            assert_eq!(run.backend, "hermes");
-            assert_eq!(pane_id, "%9");
-            match self.hermes_failure {
-                Some(cause) => Err(CafleetError::App(cause.into())),
-                None => Ok(()),
-            }
         }
         fn close_pane(
             &mut self,
@@ -1769,7 +1752,6 @@ mod tests {
         delay: Duration,
         cleanup_failure: bool,
         registration_cleanup_fails: bool,
-        hermes_failure: Option<&'static str>,
         calls: &'static [&'static str],
         spawns: usize,
         /// Text the first line of the error carries: the primary failure.
@@ -1790,7 +1772,6 @@ mod tests {
         delay: Duration::ZERO,
         cleanup_failure: false,
         registration_cleanup_fails: false,
-        hermes_failure: None,
         calls: &[],
         spawns: 0,
         primary: "",
@@ -1911,35 +1892,6 @@ mod tests {
             cleanup_state: CleanupState::Incomplete,
             ..COMPENSATION
         },
-        CompensationCase {
-            name: "a hermes run whose child started settles its client before runner shutdown",
-            backend: "hermes",
-            fail: Some("started-reply"),
-            calls: &["split", "prepared", "start", "settle", "shutdown", "close"],
-            spawns: 1,
-            primary: "fixture started reply lost after spawn",
-            ..COMPENSATION
-        },
-        CompensationCase {
-            name: "a failed hermes settlement keeps its diagnostic and still fails the run",
-            backend: "hermes",
-            fail: Some("started-reply"),
-            hermes_failure: Some("fixture hermes settlement failed"),
-            calls: &["split", "prepared", "start", "settle", "shutdown", "close"],
-            spawns: 1,
-            primary: "fixture started reply lost after spawn",
-            diagnostics: &["fixture hermes settlement failed"],
-            cleanup_state: CleanupState::Incomplete,
-            ..COMPENSATION
-        },
-        CompensationCase {
-            name: "a hermes run whose spawn failed has no client to settle",
-            backend: "hermes",
-            fail: Some("start"),
-            calls: SPAWNED,
-            primary: "fixture start failure",
-            ..COMPENSATION
-        },
     ];
 
     #[test]
@@ -1956,7 +1908,6 @@ mod tests {
             host.publication_failure = case.publication;
             host.delay = case.delay;
             host.cleanup_failure = case.cleanup_failure;
-            host.hermes_failure = case.hermes_failure;
             let error = require_launch_error(launch_backend(
                 &mut fixture,
                 &mut host,

@@ -5123,10 +5123,7 @@ mod tests {
                 (ComposerOperation::Exec, "あ".repeat(1023)),
             ] {
                 for (framing, cause) in [
-                    (
-                        "plain",
-                        "the hermes profile has no bracketed-paste delivery",
-                    ),
+                    ("plain", "the codex profile has no bracketed-paste delivery"),
                     (
                         "bracketed_paste",
                         "the native CLI has not enabled bracketed paste",
@@ -5140,9 +5137,9 @@ mod tests {
                     let plan = plan(&catalog, operation);
                     assert!(!plan.plain_literal_allowed(&literal));
                     assert_eq!(
-                        plan.plain_limit_refusal(&literal, "hermes"),
+                        plan.plain_limit_refusal(&literal, "codex"),
                         format!(
-                            "the input is 1025 characters, above the hermes plain-input limit of 1024 characters, and {cause}"
+                            "the input is 1025 characters, above the codex plain-input limit of 1024 characters, and {cause}"
                         ),
                     );
                 }
@@ -9236,55 +9233,6 @@ mod tests {
         use crate::coding_agent::catalog::tests::*;
 
         #[test]
-        fn hermes_composer_plans_submit_a_prompt_and_a_native_exec_in_separate_stages() {
-            let bundled = ProfileCatalog::bundled();
-            for (operation, name, literal, typed) in [
-                (ComposerOperation::Prompt, "prompt", "ok", b"ok".to_vec()),
-                (
-                    ComposerOperation::Exec,
-                    "exec",
-                    "echo x",
-                    b"! echo x".to_vec(),
-                ),
-            ] {
-                let plan = bundled
-                    .composer_plan(CodingAgent::Hermes, operation)
-                    .unwrap_or_else(|| panic!("{name} plan"));
-                assert_eq!(
-                    plan.stages(literal, LiteralFraming::Plain).unwrap(),
-                    [typed, b"\r".to_vec()]
-                );
-            }
-        }
-
-        #[test]
-        fn pi_composer_plans_submit_a_prompt_and_a_native_exec_in_separate_stages() {
-            let bundled = ProfileCatalog::bundled();
-            for (operation, name, literal, typed) in [
-                (
-                    ComposerOperation::Prompt,
-                    "prompt",
-                    "-leading dash",
-                    b"-leading dash".to_vec(),
-                ),
-                (
-                    ComposerOperation::Exec,
-                    "exec",
-                    "echo cafleet-220-exec",
-                    b"! echo cafleet-220-exec".to_vec(),
-                ),
-            ] {
-                let plan = bundled
-                    .composer_plan(CodingAgent::Pi, operation)
-                    .unwrap_or_else(|| panic!("{name} plan"));
-                assert_eq!(
-                    plan.stages(literal, LiteralFraming::Plain).unwrap(),
-                    [typed, b"\r".to_vec()]
-                );
-            }
-        }
-
-        #[test]
         fn bundled_submission_fixtures_replay_their_composer_stages_through_the_production_catalog()
         {
             let bundled = ProfileCatalog::bundled();
@@ -9293,7 +9241,6 @@ mod tests {
                 (CodingAgent::Claude, "2.1.308"),
                 (CodingAgent::Codex, "0.163.0"),
                 (CodingAgent::Opencode, "2.1.4"),
-                (CodingAgent::Pi, "1.5.0"),
             ] {
                 let detector = Detector::new(bundled, backend, Some(run));
                 let profile = &files[backend.name()]["profile"];
@@ -10101,8 +10048,6 @@ mod tests {
                 (CodingAgent::Codex, Some("codex-only")),
                 (CodingAgent::Claude, Some("claude-only")),
                 (CodingAgent::Opencode, None),
-                (CodingAgent::Hermes, None),
-                (CodingAgent::Pi, None),
             ] {
                 assert_eq!(label(&catalog, backend).as_deref(), expected, "{backend:?}");
                 let tested = if expected.is_some() {
@@ -12040,10 +11985,6 @@ mod tests {
                     "claude-2.1.327-composer-geometry-idle-v0-tmux-12x80-1",
                     Some(("", "idle", "v0", "tmux", 12, 80)),
                 ),
-                (
-                    "hermes-2026.9.24-composer-geometry-tui-working-empty-herdr-9x120-2",
-                    Some(("tui", "working", "empty", "herdr", 9, 120)),
-                ),
                 ("codex-0.170.0-composer-prompt-plain-1", None),
             ] {
                 let cell = matrix_cell(id).map(|cell| {
@@ -12097,21 +12038,6 @@ mod tests {
         }
 
         #[test]
-        fn the_only_uncaptured_composer_state_is_the_hermes_tui_working_state() {
-            let exempt = UNCAPTURED_COMPOSER_STATES
-                .iter()
-                .map(|uncaptured| (uncaptured.backend, uncaptured.composer, uncaptured.state))
-                .collect::<Vec<_>>();
-            assert_eq!(exempt, [("hermes", "tui", "working")]);
-            assert!(
-                UNCAPTURED_COMPOSER_STATES
-                    .iter()
-                    .all(|uncaptured| !uncaptured.reason.trim().is_empty()),
-                "every exemption states its reason"
-            );
-        }
-
-        #[test]
         fn an_uncaptured_composer_state_is_exempt_and_no_other() {
             const WORKING: UncapturedState = UncapturedState {
                 backend: "codex",
@@ -12152,7 +12078,7 @@ mod tests {
                 (
                     "another backend exempt",
                     Some(UncapturedState {
-                        backend: "hermes",
+                        backend: "claude",
                         ..WORKING
                     }),
                 ),
@@ -12877,20 +12803,13 @@ mod tests {
                                 .composer_text(&cut(screen, rows))
                                 .unwrap()
                                 .map(|text| text.compare(&[literal]));
-                            if backend == crate::coding_agent::CodingAgent::Pi {
-                                assert!(
-                                    matches!(outcome, Some(CompareOutcome::Contradicts) | None),
-                                    "{id} cut to {rows} rows: an unmarked pi cut never compares Partial: {outcome:?}"
-                                );
-                            } else {
-                                assert!(
-                                    matches!(
-                                        outcome,
-                                        Some(CompareOutcome::Partial | CompareOutcome::Complete)
-                                    ),
-                                    "{id} cut to {rows} rows: {outcome:?}"
-                                );
-                            }
+                            assert!(
+                                matches!(
+                                    outcome,
+                                    Some(CompareOutcome::Partial | CompareOutcome::Complete)
+                                ),
+                                "{id} cut to {rows} rows: {outcome:?}"
+                            );
                         }
                     }
                 }
@@ -13000,7 +12919,6 @@ mod tests {
                     CodingAgent::Claude => Some(DirectorComposerLocator::ClaudeFrame),
                     CodingAgent::Codex => Some(DirectorComposerLocator::CodexEditor),
                     CodingAgent::Opencode => Some(DirectorComposerLocator::OpencodeMini),
-                    CodingAgent::Hermes | CodingAgent::Pi => None,
                 };
                 let delivery = ProfileCatalog::bundled().director_delivery(backend);
                 assert_eq!(
@@ -13475,120 +13393,6 @@ mod tests {
             ]
         }
 
-        /// The rules a hermes Director screen is classified with: the TUI composer rules and,
-        /// through the Director classification, every interaction rule.
-        fn hermes_director_rules() -> Vec<String> {
-            ["hermes-tui-idle-composer", "hermes-tui-composer-text"]
-                .map(String::from)
-                .to_vec()
-        }
-
-        /// `text` split at spaces into rows of at most `width` characters, the space at each
-        /// break dropped, as the hermes TUI wraps its composer.
-        fn word_wrapped(text: &str, width: usize) -> Vec<String> {
-            let mut rows: Vec<String> = Vec::new();
-            for word in text.split(' ') {
-                match rows.last_mut() {
-                    Some(row) if row.chars().count() + 1 + word.chars().count() <= width => {
-                        row.push(' ');
-                        row.push_str(word);
-                    }
-                    _ => rows.push(word.to_owned()),
-                }
-            }
-            rows
-        }
-
-        /// A hermes TUI Director screen: a prior user turn and the status line above a
-        /// composer holding `composer` rows, the cursor after the last one.
-        fn hermes_tui_screen(composer: &[String]) -> ScreenSnapshot {
-            let mut bytes = b"\x1b[?1049h\x1b[2J".to_vec();
-            let transcript = [
-                " ❯ an earlier prompt from the operator",
-                "",
-                "   The earlier answer.",
-                "",
-                " ─ ready · gpt-6-luna · 12% context",
-            ];
-            let lines = transcript.iter().copied().map(str::to_owned).chain(
-                composer.iter().enumerate().map(|(index, text)| {
-                    if index == 0 {
-                        format!(" ❯ {text}")
-                    } else {
-                        format!("   {text}")
-                    }
-                }),
-            );
-            for (offset, line) in lines.enumerate() {
-                bytes.extend(format!("\x1b[{};1H{line}", 30 + offset).into_bytes());
-            }
-            let mut terminal = TerminalState::new(TerminalSize {
-                rows: 39,
-                cols: 120,
-            })
-            .unwrap();
-            terminal.feed(&bytes).unwrap();
-            terminal.snapshot()
-        }
-
-        #[test]
-        fn hermes_tui_composer_text_reads_a_word_wrapped_preview_below_the_transcript_and_status_line()
-         {
-            let message = crate::broker::MessageRecord::fixture(
-                12,
-                3,
-                1,
-                "the results of the review are ready for the director to read",
-            );
-            let preview = crate::runtime::preview::canonical_preview_line(&message);
-            let rows = word_wrapped(&preview, 117);
-            assert!(rows.len() > 1, "the preview wraps: {rows:?}");
-            let detector = Detector::new(ProfileCatalog::bundled(), CodingAgent::Hermes, None);
-            for (name, screen) in [
-                ("as captured", hermes_tui_screen(&rows)),
-                ("cursor-free", cursor_free(hermes_tui_screen(&rows))),
-            ] {
-                let composer = detector
-                    .composer_text(&screen)
-                    .unwrap()
-                    .unwrap_or_else(|| panic!("{name}: the TUI composer is extractable"));
-                assert!(
-                    composer.compare(&[&preview]) == CompareOutcome::Complete,
-                    "{name}: {rows:?}"
-                );
-                assert!(
-                    composer.compare(&["an earlier prompt from the operator"])
-                        != CompareOutcome::Complete,
-                    "{name}: the transcript turn is not the composer"
-                );
-                let observation = detector
-                    .observe_director(&screen, &hermes_director_rules())
-                    .unwrap();
-                assert_ne!(
-                    observation.kind,
-                    ObservationKind::ComposerEmpty,
-                    "{name}: a typed preview is not an empty composer"
-                );
-            }
-        }
-
-        /// The Director classification of a bundled fixture as captured and cursor-free.
-        fn director_observations(
-            backend: CodingAgent,
-            rules: &[String],
-            id: &str,
-            change: impl Fn(&mut Vec<String>),
-        ) -> [ScreenObservation; 2] {
-            let detector = Detector::new(ProfileCatalog::bundled(), backend, None);
-            let captured = replay_as_captured(id, &change, None);
-            [
-                detector.observe_director(&captured, rules).unwrap(),
-                detector
-                    .observe_director(&cursor_free(captured), rules)
-                    .unwrap(),
-            ]
-        }
-
         #[test]
         fn opencode_composer_rules_accept_any_agent_name_in_the_status_line() {
             let (_, file) = bundled_file("opencode-2.1.4-idle-composer-1");
@@ -13613,91 +13417,6 @@ mod tests {
                 for observation in observations(CodingAgent::Opencode, &id, |_| {}) {
                     assert_eq!(observation.kind, ObservationKind::ComposerEmpty, "{id}");
                 }
-            }
-        }
-
-        fn hermes_file() -> Value {
-            bundled_files()["hermes"].clone()
-        }
-
-        fn composer_row(lines: &[String]) -> usize {
-            lines
-                .iter()
-                .rposition(|line| line.starts_with(" ❯"))
-                .expect("a Hermes TUI composer row")
-        }
-
-        #[test]
-        fn hermes_tui_idle_composer_observes_empty_and_a_draft_stays_not_empty() {
-            let file = hermes_file();
-            let rule = bundled_rule(&file, "hermes-tui-idle-composer");
-            assert_eq!(rule["observation"], "composer_empty");
-            assert_eq!(rule["region"]["screen"], "alternate");
-            assert_eq!(rule["region"]["cursor"], "any");
-            assert_eq!(rule["region"]["max_rows"], 1);
-            let rules = hermes_director_rules();
-            for id in cited(rule) {
-                for observation in director_observations(CodingAgent::Hermes, &rules, &id, |_| {}) {
-                    assert_eq!(observation.kind, ObservationKind::ComposerEmpty, "{id}");
-                    assert_eq!(observation.rule_id, "hermes-tui-idle-composer", "{id}");
-                }
-                for observation in
-                    director_observations(CodingAgent::Hermes, &rules, &id, |lines| {
-                        let row = composer_row(lines);
-                        lines[row] = " ❯ draft text".into();
-                    })
-                {
-                    assert_ne!(
-                        observation.kind,
-                        ObservationKind::ComposerEmpty,
-                        "{id}: a drafted TUI composer"
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn hermes_tui_approval_form_is_detected_with_no_answer_plan() {
-            let file = hermes_file();
-            let rule = bundled_rule(&file, "hermes-tui-approval");
-            let expected = ObservationKind::parse(rule["observation"].as_str().unwrap()).unwrap();
-            assert!(matches!(expected, ObservationKind::Interaction(_)));
-            let rules = hermes_director_rules();
-            for id in cited(rule) {
-                for observation in director_observations(CodingAgent::Hermes, &rules, &id, |_| {}) {
-                    assert_eq!(observation.kind, expected, "{id}");
-                    assert_eq!(observation.rule_id, "hermes-tui-approval", "{id}");
-                }
-            }
-            assert!(
-                ProfileCatalog::bundled()
-                    .answer_plans(CodingAgent::Hermes, "hermes-tui-approval")
-                    .is_empty()
-            );
-        }
-
-        #[test]
-        fn hermes_composer_text_reads_a_tui_composer_rule_and_members_keep_the_classic_rules() {
-            let file = hermes_file();
-            let text = &file["profile"]["capabilities"]["composer"]["text"];
-            let tui_text_rule = text["rule_ids"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|id| bundled_rule(&file, id.as_str().unwrap()))
-                .any(|rule| {
-                    rule["observation"] == "composer_text"
-                        && rule["region"]["screen"] == "alternate"
-                });
-            assert!(
-                tui_text_rule,
-                "a TUI composer_text rule bounds the TUI composer"
-            );
-            let composer = file["profile"]["capabilities"]["composer"]["rule_ids"]
-                .as_array()
-                .unwrap();
-            for classic in ["hermes-idle-composer", "hermes-working-composer"] {
-                assert!(composer.contains(&json!(classic)), "{classic}");
             }
         }
     }

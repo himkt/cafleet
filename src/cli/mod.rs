@@ -513,12 +513,21 @@ mod tests {
 
     #[test]
     fn ordinary_commands_preserve_refused_wal_database_and_sidecar_bytes() {
-        let mutation = "PRAGMA application_id=42";
+        for mutation in [
+            "PRAGMA application_id=42",
+            "UPDATE cafleet_database SET cafleet_version='0.0.0'",
+        ] {
+            assert_ordinary_commands_preserve_refused_wal_database(mutation);
+        }
+    }
+
+    fn assert_ordinary_commands_preserve_refused_wal_database(mutation: &str) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("registry.db");
         let settings = Settings::for_database(&path);
         let mut conn = crate::db::connect(&settings.database_url).unwrap();
         crate::db::initialize(&mut conn, &settings.database_url).unwrap();
+        crate::broker::fleets::test_support::create_fleet_fixture(&mut conn, "old-fleet");
         conn.execute_batch("PRAGMA journal_mode=WAL").unwrap();
         conn.execute_batch(mutation).unwrap();
         conn.execute_batch("BEGIN; SELECT * FROM cafleet_database")
@@ -537,9 +546,13 @@ mod tests {
                 "1",
             ],
         ] {
+            let error = dispatch(&settings, parse(args)).unwrap_err();
+            assert_eq!(error.exit_code(), 1, "{mutation}: {args:?}");
+            let expected = crate::db::incompatible_format(path.to_str().unwrap());
+            let message = error.message();
             assert!(
-                dispatch(&settings, parse(args)).is_err(),
-                "{mutation}: {args:?}"
+                message.lines().any(|line| line == expected.message()),
+                "{mutation}: {args:?}: {message}"
             );
             for (file, bytes) in &before {
                 assert_eq!(
@@ -605,6 +618,21 @@ mod tests {
 
     fn parse(args: &[&str]) -> Command {
         parse_cli(args).unwrap_or_else(|error| panic!("{args:?}: {error}"))
+    }
+
+    #[test]
+    fn backend_selection_uses_the_same_choices_in_every_command() {
+        for command in [&["fleet", "create"][..], &["member", "create"], &["setup"]] {
+            let args = [command, &["--coding-agent", "unregistered"]].concat();
+            let error = usage_error(&args);
+            assert_eq!(error.kind(), ErrorKind::InvalidValue, "{command:?}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("[possible values: claude, codex, opencode]"),
+                "{command:?}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -716,7 +744,7 @@ mod tests {
             "--name",
             "alpha",
             "--coding-agent",
-            "hermes",
+            "opencode",
             "--pane",
             "%3",
             "--mux-server",

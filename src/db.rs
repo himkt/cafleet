@@ -1374,28 +1374,23 @@ mod tests {
             }
 
             fn run(&self, status: &str) -> rusqlite::Result<i64> {
-                self.backend_run("codex", status, None)
+                self.backend_run("codex", status)
             }
 
-            fn backend_run(
-                &self,
-                backend: &str,
-                status: &str,
-                native_session_json: Option<&str>,
-            ) -> rusqlite::Result<i64> {
+            fn backend_run(&self, backend: &str, status: &str) -> rusqlite::Result<i64> {
                 self.conn.execute(
             "INSERT INTO member_runs(member_id,fleet_id,director_member_id,backend,
              database_identity_json,launch_nonce,runtime_path,resolved_mode,mode_source,
              permission_argv_json,coverage,status,
              owner_epoch,owner_kind,owner_pid,owner_start_identity,
-             cleanup_state,native_session_json)
+             cleanup_state)
              VALUES(?1,?2,?3,?7,?4,?5,'/isolated/runtime','never','default',
              '[\"--ask-for-approval\",\"never\",\"--sandbox\",\"workspace-write\"]',
              'unknown',?6,1,'creator',1234,'fixture-owner',
-             'incomplete',?8)",
+             'incomplete')",
             params![self.member,self.fleet,self.director,
                 json!({"canonical_path": self.conn.path().unwrap(), "instance_id": "a".repeat(32), "device":1,"inode":2}).to_string(),
-                "b".repeat(64),status,backend,native_session_json],
+                "b".repeat(64),status,backend],
         )?;
                 Ok(self.conn.last_insert_rowid())
             }
@@ -1557,54 +1552,46 @@ mod tests {
         }
 
         #[test]
-        fn run_backend_check_accepts_every_supported_backend_only() {
+        fn run_backend_check_matches_the_supported_registry() {
             let fixture = Fixture::new();
-            for backend in crate::coding_agent::CodingAgent::all() {
-                fixture
-                    .backend_run(backend.name(), "exited", None)
-                    .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
-            }
-            for backend in ["gemini", "Hermes"] {
-                assert!(
-                    fixture.backend_run(backend, "exited", None).is_err(),
-                    "{backend:?}"
-                );
-            }
-        }
-
-        #[test]
-        fn native_session_column_accepts_only_null_or_a_json_object() {
-            let fixture = Fixture::new();
-            for session in ["{}", "{\"session_key\":\"tool:abc\",\"pid\":12}"] {
-                fixture
-                    .backend_run("hermes", "exited", Some(session))
-                    .unwrap_or_else(|error| panic!("{session}: {error}"));
-            }
-            for session in ["[]", "not json"] {
-                assert!(
-                    fixture
-                        .backend_run("hermes", "exited", Some(session))
-                        .is_err(),
-                    "{session:?}"
-                );
-            }
-            let run = fixture.backend_run("hermes", "exited", None).unwrap();
-            fixture
+            let backends = crate::coding_agent::CodingAgent::all();
+            let names = backends
+                .iter()
+                .map(|backend| backend.name())
+                .collect::<Vec<_>>();
+            let expected = names
+                .iter()
+                .map(|name| format!("'{name}'"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let schema: String = fixture
                 .conn
-                .execute(
-                    "UPDATE member_runs SET native_session_json='{\"session_key\":\"k\"}' WHERE run_id=?1",
-                    [run],
+                .query_row(
+                    "SELECT sql FROM sqlite_schema WHERE type='table' AND name='member_runs'",
+                    [],
+                    |row| row.get(0),
                 )
                 .unwrap();
             assert!(
-                fixture
-                    .conn
-                    .execute(
-                        "UPDATE member_runs SET native_session_json='[1]' WHERE run_id=?1",
-                        [run]
-                    )
-                    .is_err()
+                schema.contains(&format!("CHECK(backend IN ({expected}))")),
+                "{schema}"
             );
+            for name in names {
+                fixture
+                    .backend_run(name, "exited")
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+            }
+            for name in ["gemini", "Codex"] {
+                let error = fixture.backend_run(name, "exited").unwrap_err();
+                let rusqlite::Error::SqliteFailure(failure, _) = error else {
+                    panic!("{name}: expected a backend CHECK failure, got {error}");
+                };
+                assert_eq!(
+                    failure.extended_code,
+                    rusqlite::ffi::SQLITE_CONSTRAINT_CHECK,
+                    "{name}"
+                );
+            }
         }
 
         #[test]
