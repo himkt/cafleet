@@ -1,6 +1,6 @@
 # Platform Runtime Abstractions and Native CI Coverage
 
-**Status**: In Progress
+**Status**: Aborted
 **Progress**: 6/8 tasks complete
 **Last Updated**: 2026-11-29
 
@@ -198,3 +198,9 @@ GitHub's `GET /repos/himkt/cafleet/rules/branches/main` reports Copilot review, 
 The fork workflow approval policy is `first_time_contributors`. The rollout trial still needs to cover forks, fresh commits, base changes, and missing or failed native results under an enforced required check. [The baseline push to main](https://github.com/himkt/cafleet/actions/runs/46205716676/job/141167818801) ran the full macOS job and exposed failures in sweep deadlines and fleet-change recovery. Maintainer receipt of the failure notification remains unverified.
 
 The [push to main for merge commit `19adc861`](https://github.com/himkt/cafleet/actions/runs/46220992647) ran the four expected jobs. Both lint jobs and the Ubuntu suite passed. The first macOS execution passed both corrected regression tests and failed `live_receipt_cli_reconciles_real_exec_history_and_preserves_repeat_evidence` with a missing value at `src/cli/runtime.rs:377`. A macOS retry was requested on the same commit. The [documentation build and deployment](https://github.com/himkt/cafleet/actions/runs/46220992620) passed.
+
+## Changelog
+
+| Date | Changes |
+|------|---------|
+| 2026-11-29 | User decision: end the Ubuntu-only PR qualification effort. The merged pathname preflight and full Ubuntu and macOS CI remain in effect. |
