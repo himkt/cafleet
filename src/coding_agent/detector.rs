@@ -3233,7 +3233,14 @@ mod tests {
             let active_goal = "Pursuing goal (1s)";
             let context = "100% context left";
             let goal_padding = right_width - format!("{active_goal} · {context}").chars().count();
+            let clipped_queue = |key: &str| {
+                let right_width = 119 - 2 - key.len();
+                format!("  \x1b[1m{key}\x1b[0m{goal:>right_width$} ")
+            };
             let cases = [
+                ("clipped key t", clipped_queue("t"), false, false),
+                ("clipped key ta", clipped_queue("ta"), false, false),
+                ("clipped key tab", clipped_queue("tab"), false, false),
                 (
                     "unstyled tab with token suffix",
                     format!("{queue}{goal:>right_width$} "),
