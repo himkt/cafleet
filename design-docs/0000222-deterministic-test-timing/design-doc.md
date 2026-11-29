@@ -1,8 +1,8 @@
 # Deterministic Test Timing
 
-**Status**: Approved
+**Status**: Aborted
 **Progress**: 3/33 tasks complete
-**Last Updated**: 2026-11-08
+**Last Updated**: 2026-11-29
 
 ## Overview
 
@@ -364,3 +364,4 @@ Delivered with this design document on `feat/0000222-deterministic-test-timing`;
 | 2026-11-08 | Reviewer round: test-thread clock read by production deadline checks; per-site expiry constructs; writer slice and shutdown unit defaults; recovery clock and database-scope conversions; full audit searches and exact phase filters |
 | 2026-11-08 | Thread clock installs `HANG_GUARD` ahead of real time so a missed production read fails loudly; signed `RealInputDeadlineClock` offset; `SocketHost::expire_retirement` fails at the host's `ControlClient::connect` entry check |
 | 2026-11-08 | Install-first rule for `ThreadClock`; harness constructors capture deadlines with `monotonic_now()`; ordering stated per site |
+| 2026-11-29 | User decision: superseded by 0000247-test-runtime-reduction; its timing rules carry over with explicit clock injection |

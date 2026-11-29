@@ -1,8 +1,10 @@
 # Director Window and Pane Naming
 
-**Status**: Approved
+**Status**: Aborted
 **Progress**: 0/8 tasks complete
-**Last Updated**: 2026-11-14
+**Last Updated**: 2026-11-29
+
+The [Fleet Window Naming design](../0000232-fleet-window-naming/design-doc.md) superseded this proposal and shipped in PR #612.
 
 ## Overview
 
