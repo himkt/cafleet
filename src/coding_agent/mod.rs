@@ -1,7 +1,6 @@
 pub(crate) mod catalog;
 pub(crate) mod detector;
 pub(crate) mod geometry;
-pub(crate) mod hermes;
 
 use crate::broker::runtime::Coverage;
 use crate::broker::runtime::ModeSource;
@@ -36,11 +35,7 @@ pub(crate) enum CodingAgent {
     Claude,
     Codex,
     Opencode,
-    Hermes,
-    Pi,
 }
-
-const PI_THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 impl CodingAgent {
     pub(crate) fn all() -> &'static [Self] {
@@ -52,8 +47,6 @@ impl CodingAgent {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Opencode => "opencode",
-            Self::Hermes => "hermes",
-            Self::Pi => "pi",
         }
     }
 
@@ -62,8 +55,6 @@ impl CodingAgent {
             Self::Claude => "CLAUDE_CONFIG_DIR",
             Self::Codex => "CODEX_HOME",
             Self::Opencode => "OPENCODE_CONFIG_DIR",
-            Self::Hermes => "HERMES_HOME",
-            Self::Pi => "PI_CODING_AGENT_DIR",
         }
     }
 
@@ -76,8 +67,6 @@ impl CodingAgent {
             Self::Claude => home.join(".claude"),
             Self::Codex => home.join(".codex"),
             Self::Opencode => crate::config::opencode_skills_base(home),
-            Self::Hermes => home.join(".hermes"),
-            Self::Pi => home.join(".pi/agent"),
         };
         crate::config::resolve(self.config_variable(), env, default)
     }
@@ -109,25 +98,6 @@ impl CodingAgent {
                 "--model for the opencode backend must be '<provider-id>/<model-id>' (got '{model}')."
             )));
         }
-        if self == Self::Pi
-            && let Some(model) = model
-            && model
-                .rsplit_once(':')
-                .is_some_and(|(_, suffix)| PI_THINKING_LEVELS.contains(&suffix))
-        {
-            return Err(CafleetError::Usage(format!(
-                "--model for the pi backend names a model without a ':<thinking>' suffix; pass the thinking level with --effort (got '{model}')."
-            )));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn validate_prompt(self, prompt: &str) -> Result<(), CafleetError> {
-        if self == Self::Pi && prompt.starts_with('@') {
-            return Err(CafleetError::Usage(
-                "a pi spawn prompt begins with text, not '@' (pi reads a leading '@' argument as a file attachment).".into(),
-            ));
-        }
         Ok(())
     }
 
@@ -136,10 +106,6 @@ impl CodingAgent {
         let choices = match self {
             Self::Claude => &["low", "medium", "high", "xhigh", "max"][..],
             Self::Codex => &["minimal", "low", "medium", "high", "xhigh"][..],
-            Self::Hermes => &[
-                "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
-            ][..],
-            Self::Pi => &PI_THINKING_LEVELS[..],
             Self::Opencode => {
                 return Err(CafleetError::Usage(
                     "opencode does not support reasoning effort.".into(),
@@ -171,26 +137,14 @@ impl CodingAgent {
                 "cannot read opencode agent preset at {}: {error}; run 'cafleet setup --coding-agent opencode' first", preset.display()
             )))?;
         }
-        if self == Self::Pi {
-            for (relative, _) in
-                crate::assets::embedded_extension(crate::assets::PI_EXTENSION_PREFIX)
-            {
-                let extension = crate::assets::pi_extensions_dir(&config).join(relative);
-                std::fs::read(&extension).map_err(|error| CafleetError::App(format!(
-                    "cannot read the CAFleet pi extension at {}: {error}; run 'cafleet setup --coding-agent pi' first", extension.display()
-                )))?;
-            }
-        }
         Ok(executable)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn launch_argv(
         self,
         executable: &Path,
         prompt: &str,
         display_name: &str,
-        cwd: &Path,
         model: Option<&str>,
         effort: Option<&str>,
         policy: &LaunchPolicySelection,
@@ -205,7 +159,7 @@ impl CodingAgent {
                 ))
             })?;
         let mut argv =
-            self.build_spawn_argv_with_policy(prompt, display_name, cwd, model, effort, policy)?;
+            self.build_spawn_argv_with_policy(prompt, display_name, model, effort, policy)?;
         argv[0] = program.into();
         Ok(argv)
     }
@@ -247,17 +201,11 @@ const CODEX_SHARED_SERVERS: &[SharedServerSignature] = &[SharedServerSignature {
     subcommand: &["app-server"],
 }];
 
-const HERMES_SHARED_SERVERS: &[SharedServerSignature] = &[SharedServerSignature {
-    programs: &["hermes", "hermes_cli.main"],
-    subcommand: &["gateway", "run"],
-}];
-
 impl CodingAgent {
     pub(crate) fn shared_server_signatures(self) -> &'static [SharedServerSignature] {
         match self {
             Self::Codex => CODEX_SHARED_SERVERS,
-            Self::Hermes => HERMES_SHARED_SERVERS,
-            Self::Claude | Self::Opencode | Self::Pi => &[],
+            Self::Claude | Self::Opencode => &[],
         }
     }
 }
@@ -297,8 +245,6 @@ impl CodingAgent {
             Self::Claude => "auto",
             Self::Codex => "approve-for-me",
             Self::Opencode => "cafleet-ask",
-            Self::Hermes => "smart",
-            Self::Pi => "cafleet-ask",
         }
     }
     pub(crate) fn permission_mode_help() -> String {
@@ -329,8 +275,6 @@ impl CodingAgent {
             ],
             Self::Codex => &["on-request", "never", "approve-for-me"],
             Self::Opencode => &["cafleet", "cafleet-ask"],
-            Self::Hermes => &["smart"],
-            Self::Pi => &["cafleet", "cafleet-ask"],
         }
     }
     fn permission_arguments(self, mode: &str) -> Vec<String> {
@@ -344,8 +288,6 @@ impl CodingAgent {
                 "workspace-write".into(),
             ],
             Self::Opencode => vec!["--agent".into(), mode.into()],
-            Self::Hermes => vec![],
-            Self::Pi => vec!["--cafleet-gate".into(), mode.into()],
         }
     }
     pub(crate) fn resolve_policy(
@@ -382,7 +324,6 @@ impl CodingAgent {
         self,
         prompt: &str,
         display_name: &str,
-        cwd: &Path,
         model: Option<&str>,
         effort: Option<&str>,
         policy: &LaunchPolicySelection,
@@ -391,24 +332,11 @@ impl CodingAgent {
             self.validate_model(model).is_ok() && self.validate_effort(effort).is_ok(),
             "member create validates model and effort before argv construction"
         );
-        assert!(
-            self.validate_prompt(prompt).is_ok(),
-            "member create validates the spawn prompt before argv construction"
-        );
         let mut argv = vec![self.name().into()];
         match self {
             Self::Opencode => argv.extend(["mini".into(), "--standalone".into()]),
             Self::Codex => argv.push("--no-daemon".into()),
-            Self::Hermes => {
-                let cwd = cwd.to_str().ok_or_else(|| {
-                    CafleetError::App(format!(
-                        "member working directory must be UTF-8 (got {})",
-                        cwd.display()
-                    ))
-                })?;
-                argv.extend(["chat", "--cli", "--source", "tool", "--in", cwd].map(String::from));
-            }
-            Self::Claude | Self::Pi => {}
+            Self::Claude => {}
         }
         argv.extend(policy.permission_argv.clone());
         if self == Self::Claude {
@@ -421,15 +349,6 @@ impl CodingAgent {
                 display_name.into(),
             ]);
         }
-        if self == Self::Pi {
-            argv.extend([
-                "--no-approve".into(),
-                "--tui-mode".into(),
-                "fullscreen".into(),
-                "--name".into(),
-                display_name.into(),
-            ]);
-        }
         if let Some(model) = model {
             argv.extend(["--model".into(), model.into()]);
         }
@@ -437,15 +356,11 @@ impl CodingAgent {
             match self {
                 Self::Claude => argv.extend(["--effort".into(), effort.into()]),
                 Self::Codex => argv.push(format!("--config=model_reasoning_effort={effort}")),
-                Self::Hermes => argv.extend(["--reasoning".into(), effort.into()]),
-                Self::Pi => argv.extend(["--thinking".into(), effort.into()]),
                 Self::Opencode => unreachable!("effort validated before argv construction"),
             }
         }
         match self {
             Self::Opencode => argv.push("--prompt".into()),
-            Self::Hermes => argv.push("-q".into()),
-            Self::Pi => argv.push("--".into()),
             Self::Claude | Self::Codex => {}
         }
         argv.push(prompt.into());
@@ -461,23 +376,13 @@ impl CodingAgent {
         policy: &LaunchPolicySelection,
     ) -> Result<(), CafleetError> {
         let invalid = || CafleetError::App("capture emitted permission argv mismatch".into());
-        let cwd = match self {
-            Self::Hermes => {
-                let index = argv
-                    .iter()
-                    .position(|value| value == "--in")
-                    .ok_or_else(invalid)?;
-                Path::new(argv.get(index + 1).ok_or_else(invalid)?)
-            }
-            _ => Path::new("/"),
-        };
-        let flag_prompt = usize::from(matches!(self, Self::Opencode | Self::Hermes | Self::Pi));
-        let baseline = self.build_spawn_argv_with_policy("", "", cwd, None, None, policy)?;
-        let name_index = matches!(self, Self::Claude | Self::Pi).then(|| {
+        let flag_prompt = usize::from(self == Self::Opencode);
+        let baseline = self.build_spawn_argv_with_policy("", "", None, None, policy)?;
+        let name_index = (self == Self::Claude).then(|| {
             baseline
                 .iter()
                 .position(|value| value == "--name")
-                .expect("Claude and pi name option")
+                .expect("Claude name option")
                 + 1
         });
         let display_name = match name_index {
@@ -499,16 +404,6 @@ impl CodingAgent {
                     cursor += 2;
                     Some(value.as_str())
                 }
-                Self::Pi if argv[cursor] == "--thinking" => {
-                    let value = argv.get(cursor + 1).ok_or_else(invalid)?;
-                    cursor += 2;
-                    Some(value.as_str())
-                }
-                Self::Hermes if argv[cursor] == "--reasoning" => {
-                    let value = argv.get(cursor + 1).ok_or_else(invalid)?;
-                    cursor += 2;
-                    Some(value.as_str())
-                }
                 Self::Codex => {
                     let value = argv[cursor].strip_prefix("--config=model_reasoning_effort=");
                     if value.is_some() {
@@ -525,15 +420,12 @@ impl CodingAgent {
         let prompt = match (self, tail) {
             (_, []) => None,
             (Self::Opencode, [flag, prompt]) if flag == "--prompt" => Some(prompt.as_str()),
-            (Self::Hermes, [flag, prompt]) if flag == "-q" => Some(prompt.as_str()),
-            (Self::Pi, [flag, prompt]) if flag == "--" => Some(prompt.as_str()),
             (Self::Claude | Self::Codex, [prompt]) => Some(prompt.as_str()),
             _ => return Err(invalid()),
         };
         let mut expected = self.build_spawn_argv_with_policy(
             prompt.unwrap_or(""),
             display_name,
-            cwd,
             model,
             effort,
             policy,
@@ -660,33 +552,10 @@ impl CodingAgent {
             .lines()
             .next()
             .ok_or_else(|| fail("printed no output".into()))?;
-        self.version_from_line(first)
+        version_token(first)
             .map(str::to_owned)
             .map_err(|cause| fail(cause.into()))
     }
-
-    pub(crate) fn version_from_line(self, line: &str) -> Result<&str, &'static str> {
-        match self {
-            Self::Hermes => hermes_version(line),
-            Self::Claude | Self::Codex | Self::Opencode | Self::Pi => version_token(line),
-        }
-    }
-}
-
-fn hermes_version(line: &str) -> Result<&str, &'static str> {
-    static RULE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"^Hermes Agent v[^\t\n\v\f\r ]+ \((?P<version>[^)]+)\)$")
-            .expect("the Hermes version rule is a valid pattern")
-    });
-    let version = RULE
-        .captures(line)
-        .ok_or("printed no Hermes version line")?
-        .name("version")
-        .expect("the Hermes version rule captures its version")
-        .as_str();
-    NativeVersion::parse(version)
-        .map(|_| version)
-        .ok_or("printed a non-SemVer Hermes version")
 }
 
 pub(crate) fn version_token(line: &str) -> Result<&str, &'static str> {

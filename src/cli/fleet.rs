@@ -339,21 +339,12 @@ pub(crate) trait DeletionHost {
     ) -> Result<crate::runtime::ShutdownOutcome, CafleetError> {
         crate::runtime::request_shutdown(conn, run, deadline.instant(), &crate::time::SystemClock)
     }
-    fn settle_hermes(
-        &mut self,
-        conn: &Connection,
-        run: &crate::broker::runtime::RunRecord,
-        pane_id: &str,
-        deadline: Deadline,
-    ) -> Result<(), CafleetError>;
     fn close_pane(&mut self, placement: &Placement, deadline: Deadline)
     -> Result<(), CafleetError>;
     /// Restores the layout after the preceding `close_pane`.
     fn restore_layout(&mut self) -> Result<(), CafleetError>;
 }
 
-/// Runs each deletion step through `mux` bounded by that step's deadline, so a Hermes
-/// settlement's budget never shortens the pane close that follows it.
 pub(crate) struct MultiplexerDeletionHost<M> {
     mux: M,
     /// The bounded multiplexer of the last pane close; layout restoration reads the window it
@@ -368,16 +359,6 @@ impl<M: std::ops::Deref<Target: Multiplexer>> MultiplexerDeletionHost<M> {
 }
 
 impl<M: std::ops::Deref<Target: Multiplexer>> DeletionHost for MultiplexerDeletionHost<M> {
-    fn settle_hermes(
-        &mut self,
-        conn: &Connection,
-        run: &crate::broker::runtime::RunRecord,
-        pane_id: &str,
-        deadline: Deadline,
-    ) -> Result<(), CafleetError> {
-        let mux = self.mux.bounded(deadline);
-        crate::coding_agent::hermes::settle_run(conn, &*mux, run, pane_id, deadline)
-    }
     fn close_pane(
         &mut self,
         placement: &Placement,
@@ -424,15 +405,6 @@ impl NativeFleetDeletionHost {
 }
 
 impl DeletionHost for NativeFleetDeletionHost {
-    fn settle_hermes(
-        &mut self,
-        conn: &Connection,
-        run: &crate::broker::runtime::RunRecord,
-        pane_id: &str,
-        deadline: Deadline,
-    ) -> Result<(), CafleetError> {
-        self.host()?.settle_hermes(conn, run, pane_id, deadline)
-    }
     fn close_pane(
         &mut self,
         placement: &Placement,
@@ -475,24 +447,6 @@ fn revalidate_member(
     }
 }
 
-/// Waits within `deadline` for the runner to finish once a settlement has ended its client: until
-/// it exits or settles the run it still holds the run, and recovery would read the member as live.
-fn await_runner_exit(
-    conn: &mut Connection,
-    run_id: i64,
-    deadline: Deadline,
-) -> Result<(), CafleetError> {
-    loop {
-        let run = with_database_budget(conn, deadline, |conn| {
-            crate::broker::runtime::get_run(conn, run_id)
-        })?;
-        if !run.status.terminal() || run.is_settled() || !run.owner_process().is_alive()? {
-            return Ok(());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-}
-
 /// `scope` revalidates the caller's wider deletion state, such as a fleet's
 /// placement set, before each irreversible step up to the pane close. The caller holds the
 /// fleet layout lock for the whole call.
@@ -504,7 +458,7 @@ pub(crate) fn end_member(
     held: &PaneLock,
     _layout: &crate::pane_lock::LayoutLock,
     host: &mut impl DeletionHost,
-    deadline: &mut Deadline,
+    deadline: Deadline,
     scope: &mut dyn FnMut(&Connection) -> Result<(), CafleetError>,
 ) -> Result<String, CafleetError> {
     use crate::broker::runtime::CleanupState;
@@ -514,26 +468,6 @@ pub(crate) fn end_member(
         .mux_pane_id
         .clone()
         .expect("an ended member has a concrete pane");
-    let hermes_run = with_database_budget(conn, *deadline, |conn| {
-        revalidate_member(conn, snapshot, "before cleanup")?;
-        scope(conn)?;
-        Ok(crate::broker::runtime::member_runtime(conn, member_id)?
-            .map(|runtime| runtime.run)
-            .filter(|run| run.backend == crate::coding_agent::CodingAgent::Hermes.name()))
-    })?;
-    if let Some(run) = hermes_run {
-        // Settlement has its own budget; the time it takes is added to the deletion deadline.
-        let started = std::time::Instant::now();
-        host.settle_hermes(
-            conn,
-            &run,
-            &pane_id,
-            crate::coding_agent::hermes::settlement_deadline(),
-        )?;
-        *deadline = Deadline::until(deadline.instant() + started.elapsed());
-        await_runner_exit(conn, run.run_id, *deadline)?;
-    }
-    let deadline = *deadline;
     with_database_budget(conn, deadline, |conn| {
         revalidate_member(conn, snapshot, "before cleanup")?;
         scope(conn)?;
@@ -716,7 +650,7 @@ pub(crate) fn delete_fleet_with_layout_wait(
             ))
         },
     )?;
-    let (layout, mut deadline) =
+    let (layout, deadline) =
         acquire_deletion_layout(settings, fleet_id, deadline, layout_wait, "fleet")?;
     let mut remaining = locked.snapshot.clone();
     let mut members = std::mem::take(&mut locked.value);
@@ -735,14 +669,7 @@ pub(crate) fn delete_fleet_with_layout_wait(
             }
         };
         match end_member(
-            conn,
-            settings,
-            member,
-            held,
-            &layout,
-            host,
-            &mut deadline,
-            &mut scope,
+            conn, settings, member, held, &layout, host, deadline, &mut scope,
         ) {
             Ok(pane_status) => {
                 ended.push(DeletedMember {

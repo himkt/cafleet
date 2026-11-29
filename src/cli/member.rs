@@ -12,7 +12,6 @@ use crate::coding_agent::CodingAgent;
 use crate::coding_agent::ProfileCatalog;
 use crate::coding_agent::SpawnProbe;
 use crate::coding_agent::coding_agent;
-use crate::coding_agent::hermes::{HermesConfig, effective_home};
 use crate::config::Settings;
 use crate::error::CafleetError;
 use crate::multiplexer::Multiplexer;
@@ -449,33 +448,6 @@ fn slot_target(slot: &ChosenSlot, session: &str) -> SlotTarget {
     }
 }
 
-struct MemberNativeProbe {
-    hermes_home: Option<std::path::PathBuf>,
-    version: Result<String, CafleetError>,
-}
-
-fn probe_member_native(
-    hermes: Option<&dyn HermesConfig>,
-    start: std::time::Instant,
-    deadline: std::time::Instant,
-    probe: impl FnOnce(std::time::Instant) -> Result<String, CafleetError>,
-) -> Result<MemberNativeProbe, CafleetError> {
-    use std::time::Duration;
-
-    let probe_deadline = deadline.min(start + Duration::from_secs(2));
-    let config_path_deadline = deadline.min(start + Duration::from_secs(5));
-    std::thread::scope(|scope| {
-        let home =
-            hermes.map(|hermes| scope.spawn(move || effective_home(hermes, config_path_deadline)));
-        let version = probe(probe_deadline);
-        let hermes_home = home.map(crate::coding_agent::hermes::joined).transpose()?;
-        Ok(MemberNativeProbe {
-            hermes_home,
-            version,
-        })
-    })
-}
-
 pub(crate) fn create_with_layout_wait(
     conn: &mut Connection,
     args: &CreateArgs,
@@ -499,7 +471,6 @@ pub(crate) fn create_with_layout_wait(
     let catalog = ProfileCatalog::bundled();
 
     let prompt_body = resolve_body(args.body.prompt.as_deref(), args.body.file.as_deref())?;
-    backend.validate_prompt(&prompt_body)?;
 
     use crate::runtime as runner;
     use std::io::IsTerminal;
@@ -533,23 +504,8 @@ pub(crate) fn create_with_layout_wait(
         backend,
     )?;
     let target = slot_target(&slot, &director.mux_session);
-    let hermes = (backend == crate::coding_agent::CodingAgent::Hermes)
-        .then(|| {
-            SystemProbe
-                .home_dir()
-                .and_then(|home| backend.config_dir(&|name| SystemProbe.env_var(name), &home))
-                .map(|base| crate::coding_agent::hermes::HermesCli::new(executable.clone(), base))
-        })
-        .transpose()?;
-    let MemberNativeProbe {
-        hermes_home,
-        version,
-    } = probe_member_native(
-        hermes.as_ref().map(|cli| cli as &dyn HermesConfig),
-        Instant::now(),
-        deadline,
-        |until| backend.probe_native_version(&executable, until),
-    )?;
+    let version_deadline = deadline.min(Instant::now() + Duration::from_secs(2));
+    let version = backend.probe_native_version(&executable, version_deadline);
     let native = crate::coding_agent::native_launch_identity(backend, version, catalog);
     if let Some(warning) = &native.warning {
         eprintln!("{warning}");
@@ -634,16 +590,6 @@ pub(crate) fn create_with_layout_wait(
         |conn, pending| {
             let artifacts =
                 runner::RunArtifacts::create_with_deadline(conn, pending.run.run_id, deadline)?;
-            if let Some(hermes_home) = &hermes_home {
-                broker::runtime::set_native_session(
-                    conn,
-                    pending.run.run_id,
-                    &crate::coding_agent::hermes::NativeSession {
-                        hermes_home: hermes_home.clone(),
-                        session_id: None,
-                    },
-                )?;
-            }
             let prompt = substitute_spawn_placeholders(
                 &prompt_body,
                 fleet_id,
@@ -656,7 +602,6 @@ pub(crate) fn create_with_layout_wait(
                 &executable,
                 &prompt,
                 &member_pane_name(pending.member.member_id, name),
-                &cwd,
                 model,
                 effort,
                 &policy,
@@ -814,7 +759,7 @@ fn close_member_within(
         "pane close requires a concrete input-locked placement"
     );
     assert_eq!(locked.snapshot.member_id, member_id);
-    let (layout, mut deadline) = crate::cli::fleet::acquire_deletion_layout(
+    let (layout, deadline) = crate::cli::fleet::acquire_deletion_layout(
         settings,
         locked.snapshot.fleet_id,
         deadline,
@@ -830,7 +775,7 @@ fn close_member_within(
         held,
         &layout,
         &mut crate::cli::fleet::MultiplexerDeletionHost::new(mux),
-        &mut deadline,
+        deadline,
         &mut |_| Ok(()),
     )
 }

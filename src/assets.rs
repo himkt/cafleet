@@ -21,8 +21,6 @@ struct FileExtension {
 
 pub(crate) const OPENCODE_EXTENSION_PREFIX: &str = "opencode/";
 pub(crate) const OPENCODE_EXECUTABLE_RECORD: &str = "cafleet.executable";
-pub(crate) const PI_EXTENSION_PREFIX: &str = "pi/";
-pub(crate) const PI_EXECUTABLE_RECORD: &str = "cafleet.executable";
 
 pub(crate) fn agent_paths(
     env: EnvLookup<'_>,
@@ -47,7 +45,6 @@ pub(crate) fn agent_paths(
                 (format!("opencode/{mode}.md"), target)
             })
             .collect(),
-        CodingAgent::Hermes | CodingAgent::Pi => vec![],
     };
     let extension = match agent {
         CodingAgent::Opencode => Some(FileExtension {
@@ -55,12 +52,7 @@ pub(crate) fn agent_paths(
             dir: opencode_plugins_dir(&base),
             record: OPENCODE_EXECUTABLE_RECORD,
         }),
-        CodingAgent::Pi => Some(FileExtension {
-            prefix: PI_EXTENSION_PREFIX,
-            dir: pi_extensions_dir(&base),
-            record: PI_EXECUTABLE_RECORD,
-        }),
-        CodingAgent::Claude | CodingAgent::Codex | CodingAgent::Hermes => None,
+        CodingAgent::Claude | CodingAgent::Codex => None,
     };
     Ok(AgentPaths {
         skills_dir,
@@ -79,10 +71,6 @@ pub(crate) fn skills_dir(agent: CodingAgent, base: &Path, home: &Path) -> PathBu
 
 pub(crate) fn opencode_plugins_dir(preset_base: &Path) -> PathBuf {
     preset_base.join("plugins")
-}
-
-pub(crate) fn pi_extensions_dir(pi_base: &Path) -> PathBuf {
-    pi_base.join("extensions")
 }
 
 /// Every embedded extension file under `prefix`, with its path relative to the extension root.

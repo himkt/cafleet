@@ -391,13 +391,6 @@ pub(crate) trait LaunchHost {
         clock: ShutdownDeadlines,
     ) -> Result<ShutdownOutcome>;
     fn close_pane(&mut self, pane: &SpawnedPane, deadline: Instant) -> Result<()>;
-    fn settle_hermes(
-        &mut self,
-        conn: &Connection,
-        run: &RunRecord,
-        pane_id: &str,
-        deadline: Instant,
-    ) -> Result<()>;
 }
 pub(crate) struct LaunchOutcome {
     pub(crate) member: RegisteredMember,
@@ -665,16 +658,6 @@ fn launch_registered(
     let mut notes = Vec::new();
     match storage::get_run(guard.conn, pending.run.run_id) {
         Ok(current) if current.owner_kind == OwnerKind::Runner => {
-            if current.backend == crate::coding_agent::CodingAgent::Hermes.name()
-                && current.child_pid.is_some()
-                && let Some(pane_id) = pane.as_ref().map(|spawned| spawned.pane_id.as_str())
-            {
-                let until = crate::coding_agent::hermes::settlement_deadline().instant();
-                note(
-                    &mut notes,
-                    host.settle_hermes(guard.conn, &current, pane_id, until),
-                );
-            }
             let panicked = "owned child cleanup panicked; explicit reconciliation required";
             if let Some(outcome) = guarded(&mut notes, panicked, || {
                 host.shutdown_owned(&current, deadlines)
@@ -790,21 +773,6 @@ impl LaunchHost for NativeLaunchHost<'_> {
         };
         let value = client.exchange(&request, deadline, self.clock.as_ref())?;
         serde_json::from_value(value).map_err(io_error)
-    }
-    fn settle_hermes(
-        &mut self,
-        conn: &Connection,
-        run: &RunRecord,
-        pane_id: &str,
-        deadline: Instant,
-    ) -> Result<()> {
-        crate::coding_agent::hermes::settle_run(
-            conn,
-            self.mux,
-            run,
-            pane_id,
-            crate::time::Deadline::until(deadline),
-        )
     }
     fn shutdown_owned(
         &mut self,

@@ -762,9 +762,6 @@ fn agent_checks(backends: &[Backend]) -> Vec<Check> {
             }
             checks.push(opencode_extension_check(paths, available));
         }
-        if agent == CodingAgent::Pi {
-            checks.push(pi_extension_check(paths, available));
-        }
         checks.push(skills_check(name, &backend.skills, available));
     }
     checks
@@ -835,81 +832,38 @@ fn preset_check(
     }
 }
 
-/// Compares installed extension files with the embedded copies, then checks the executable record.
-fn extension_check(
-    name: &str,
-    files: &[(PathBuf, &'static [u8])],
-    record: &Path,
-    ok_detail: String,
-) -> Check {
-    for (target, embedded) in files {
-        if let Some(cause) = crate::assets::installed_file_problem(target, embedded) {
+fn opencode_extension_check(paths: &Result<PathBuf, CafleetError>, available: bool) -> Check {
+    use crate::assets::{
+        OPENCODE_EXECUTABLE_RECORD, OPENCODE_EXTENSION_PREFIX, embedded_extension,
+        executable_record_problem, installed_file_problem, opencode_plugins_dir,
+    };
+
+    let name = "opencode.extension";
+    if let Some(row) = unavailable(name, paths, available) {
+        return row;
+    }
+    let dir = opencode_plugins_dir(paths.as_ref().expect("an available backend has a base"));
+    let mut installed_paths = Vec::new();
+    for (relative, embedded) in embedded_extension(OPENCODE_EXTENSION_PREFIX) {
+        let target = dir.join(relative);
+        if let Some(cause) = installed_file_problem(&target, embedded) {
             return Check::fixable(
                 name,
                 CheckStatus::Error,
                 format!("{}: {cause}", target.display()),
             );
         }
+        installed_paths.push(target.display().to_string());
     }
-    if let Some(cause) = crate::assets::executable_record_problem(record) {
+    let record = dir.join(OPENCODE_EXECUTABLE_RECORD);
+    if let Some(cause) = executable_record_problem(&record) {
         return Check::fixable(
             name,
             CheckStatus::Error,
             format!("{}: {cause}", record.display()),
         );
     }
-    Check::new(name, CheckStatus::Ok, ok_detail)
-}
-
-fn extension_files(root: &Path, prefix: &str) -> Vec<(PathBuf, &'static [u8])> {
-    crate::assets::embedded_extension(prefix)
-        .into_iter()
-        .map(|(relative, bytes)| (root.join(relative), bytes))
-        .collect()
-}
-
-fn opencode_extension_check(paths: &Result<PathBuf, CafleetError>, available: bool) -> Check {
-    file_extension_check(
-        "opencode.extension",
-        paths,
-        available,
-        crate::assets::opencode_plugins_dir,
-        crate::assets::OPENCODE_EXTENSION_PREFIX,
-        crate::assets::OPENCODE_EXECUTABLE_RECORD,
-    )
-}
-
-fn pi_extension_check(paths: &Result<PathBuf, CafleetError>, available: bool) -> Check {
-    file_extension_check(
-        "pi.extension",
-        paths,
-        available,
-        crate::assets::pi_extensions_dir,
-        crate::assets::PI_EXTENSION_PREFIX,
-        crate::assets::PI_EXECUTABLE_RECORD,
-    )
-}
-
-/// Checks an extension installed as embedded files beside one executable record under its base.
-fn file_extension_check(
-    name: &str,
-    paths: &Result<PathBuf, CafleetError>,
-    available: bool,
-    extension_dir: fn(&Path) -> PathBuf,
-    prefix: &str,
-    record: &str,
-) -> Check {
-    if let Some(row) = unavailable(name, paths, available) {
-        return row;
-    }
-    let dir = extension_dir(paths.as_ref().expect("an available backend has a base"));
-    let files = extension_files(&dir, prefix);
-    let ok_detail = files
-        .iter()
-        .map(|(target, _)| target.display().to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    extension_check(name, &files, &dir.join(record), ok_detail)
+    Check::new(name, CheckStatus::Ok, installed_paths.join(", "))
 }
 
 #[cfg(test)]

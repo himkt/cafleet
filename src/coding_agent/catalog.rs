@@ -2105,8 +2105,6 @@ fn bundled_profile_text(agent: CodingAgent) -> Option<&'static str> {
         CodingAgent::Claude => Some(include_str!("../../assets/profiles/claude.json")),
         CodingAgent::Codex => Some(include_str!("../../assets/profiles/codex.json")),
         CodingAgent::Opencode => Some(include_str!("../../assets/profiles/opencode.json")),
-        CodingAgent::Hermes => Some(include_str!("../../assets/profiles/hermes.json")),
-        CodingAgent::Pi => Some(include_str!("../../assets/profiles/pi.json")),
     }
 }
 
