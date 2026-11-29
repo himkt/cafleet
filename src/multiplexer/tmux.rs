@@ -1094,6 +1094,14 @@ mod tests {
                     vec![kill("%5"), list("@1")],
                 ),
                 (
+                    "an alternate gone-pane error still restores the window",
+                    "%5",
+                    "@1",
+                    vec![failed("can't find pane: %5"), Ok("%0|0\n".into())],
+                    true,
+                    vec![kill("%5"), list("@1")],
+                ),
+                (
                     "another close failure is refused before restoration",
                     "%5",
                     "@1",
@@ -1157,27 +1165,6 @@ mod tests {
                     tmux(&["select-layout", "-E", "-t", "%20"]),
                 ]
             );
-        }
-
-        #[test]
-        fn restoring_a_closed_window_does_nothing_more() {
-            let runner = FakeRunner::with_binary("tmux");
-            runner.succeed(1);
-            let mux = on_server(runner.clone());
-            mux.close_pane("%12", "@6").unwrap();
-            runner.respond(failed("can't find window: @6"));
-            mux.restore_after_close().unwrap();
-            assert_eq!(runner.run_argvs().len(), 2);
-        }
-
-        #[test]
-        fn close_pane_tolerates_a_pane_gone_failure_and_refuses_others() {
-            let runner = FakeRunner::with_binary("tmux");
-            runner.respond(failed("can't find pane: %7"));
-            on_server(runner).close_pane("%7", "@4").unwrap();
-            let runner = FakeRunner::with_binary("tmux");
-            runner.respond(failed("server exited unexpectedly"));
-            assert!(on_server(runner).close_pane("%7", "@4").is_err());
         }
     }
 

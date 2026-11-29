@@ -6472,8 +6472,8 @@ mod tests {
                     crate::coding_agent::detector::test_support::observe_bundled(
                         backend,
                         native_version,
-                        &crate::coding_agent::detector::test_support::replay_native_fixture(
-                            &crate::digest::canonical_json(screen),
+                        &crate::coding_agent::detector::test_support::replay_fixture_value(
+                            screen,
                             |_| {},
                             crate::coding_agent::detector::test_support::fixture_alternate(screen),
                             None,

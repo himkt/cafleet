@@ -836,7 +836,6 @@ mod tests {
                 if let Some(holder) = holder {
                     holder.execute_batch("ROLLBACK").unwrap();
                 }
-                std::thread::sleep(Duration::from_millis(50));
                 assert_eq!(
                     committed(&fixture),
                     0,
@@ -1145,6 +1144,11 @@ mod tests {
             assert_eq!(status.gap_count, 0, "{status:?}");
         }
 
+        fn wait_for_completed_worker_turn(hooks: &Hooks) {
+            let calls = hooks.state.lock().unwrap().calls[index(WriterBoundary::Receive)];
+            hooks.wait(WriterBoundary::Receive, calls + 2);
+        }
+
         #[test]
         fn writer_flushes_buffered_diagnostics_and_merges_a_repeat_into_its_row() {
             let clock = clock();
@@ -1182,32 +1186,28 @@ mod tests {
 
         #[test]
         fn writer_keeps_the_buffer_through_a_transient_flush_failure() {
+            let clock = clock();
             let fixture = WriterFixture::new();
             let diagnostics = RunnerDiagnostics::default();
-            let mut writer = start_with(&fixture, Arc::new(Hooks::default()), diagnostics.clone());
-            let holder = crate::db::connect(&format!(
-                "sqlite:///{}",
-                fixture.fixture.conn.path().unwrap()
-            ))
-            .unwrap();
-            holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let hooks = Arc::new(Hooks::default());
+            hooks.fail_once(WriterBoundary::Flush);
+            let mut writer = start_on_with(&fixture, hooks.clone(), &clock, diagnostics.clone());
             diagnostics.record(RunnerDiagnosticSource::DeferredInput, "label: held", STAMP);
-            std::thread::sleep(Duration::from_millis(800));
+            hooks.wait(WriterBoundary::Flush, 1);
+            wait_for_completed_worker_turn(&hooks);
             let (held, dropped) = diagnostics.snapshot();
             assert_eq!(held.len(), 1, "a busy flush keeps its entries: {held:?}");
             assert_eq!(dropped, 0);
             assert!(stored(&fixture).is_empty());
             assert_writer_healthy(&writer);
-            holder.execute_batch("ROLLBACK").unwrap();
-            wait_until_within(Duration::from_secs(5), || {
-                stored(&fixture).len() == 1 && diagnostics.snapshot().0.is_empty()
-            });
+            clock.advance(Duration::from_secs(1));
+            yield_until(|| stored(&fixture).len() == 1 && diagnostics.snapshot().0.is_empty());
             assert_eq!(
                 stored(&fixture),
                 [("deferred_input".into(), "label: held".into(), 1)]
             );
             assert_writer_healthy(&writer);
-            assert_eq!(writer.finish(deadline()), (0, 0));
+            assert_eq!(writer.finish(until(&clock)), (0, 0));
         }
 
         #[test]
@@ -1216,17 +1216,15 @@ mod tests {
             let mut fixture = WriterFixture::new();
             REJECT_DIAGNOSTICS.arm(&mut fixture.fixture.conn);
             let diagnostics = RunnerDiagnostics::default();
-            let mut writer = start_on_with(
-                &fixture,
-                Arc::new(Hooks::default()),
-                &clock,
-                diagnostics.clone(),
-            );
+            let hooks = Arc::new(Hooks::default());
+            let mut writer = start_on_with(&fixture, hooks.clone(), &clock, diagnostics.clone());
             diagnostics.record(RunnerDiagnosticSource::PreviewSweep, "label: lost", STAMP);
-            yield_until(|| diagnostics.snapshot() == (Vec::new(), 1));
+            hooks.wait(WriterBoundary::Flush, 1);
+            wait_for_completed_worker_turn(&hooks);
+            assert_eq!(diagnostics.snapshot(), (Vec::new(), 1));
             REJECT_DIAGNOSTICS.clear(&mut fixture.fixture.conn);
             clock.advance(Duration::from_millis(999));
-            std::thread::sleep(Duration::from_millis(200));
+            wait_for_completed_worker_turn(&hooks);
             assert!(
                 stored(&fixture).is_empty(),
                 "the next flush waits one second after the failure"

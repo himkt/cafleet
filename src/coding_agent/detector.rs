@@ -1882,6 +1882,7 @@ impl Detector {
 pub(crate) mod test_support {
     use crate::coding_agent::catalog::test_support::VERSION;
     use crate::coding_agent::catalog::test_support::bundled_fixture;
+    use crate::coding_agent::catalog::test_support::bundled_fixture_value;
     use crate::coding_agent::catalog::test_support::simple_definition;
     use crate::coding_agent::catalog::test_support::synthetic_definitions;
     use crate::coding_agent::detector::*;
@@ -1946,12 +1947,8 @@ pub(crate) mod test_support {
         state.snapshot()
     }
 
-    fn document(id: &str) -> Value {
-        serde_json::from_str(&bundled_screen(id)).unwrap()
-    }
-
     pub(crate) fn fixture_lines(id: &str) -> Vec<String> {
-        document(id)["lines"]
+        bundled_fixture_value(id)["lines"]
             .as_array()
             .unwrap()
             .iter()
@@ -1960,7 +1957,7 @@ pub(crate) mod test_support {
     }
 
     pub(crate) fn fixture_size(id: &str) -> TerminalSize {
-        size_of(&document(id))
+        size_of(bundled_fixture_value(id))
     }
 
     /// Replays a bundled screen on the screen it was captured on.
@@ -1969,8 +1966,8 @@ pub(crate) mod test_support {
         change: impl FnOnce(&mut Vec<String>),
         cursor: Option<(u16, u16)>,
     ) -> ScreenSnapshot {
-        let alternate = fixture_alternate(&document(id));
-        replay_native_fixture(&bundled_screen(id), change, alternate, cursor)
+        let screen = bundled_fixture_value(id);
+        replay_fixture_value(screen, change, fixture_alternate(screen), cursor)
     }
 
     /// The screen mode a replay paints a fixture on. A herdr capture records no screen mode
@@ -2027,12 +2024,21 @@ pub(crate) mod test_support {
         cursor: Option<(u16, u16)>,
     ) -> ScreenSnapshot {
         let screen: Value = serde_json::from_str(fixture).unwrap();
-        let mut terminal = TerminalState::new(size_of(&screen)).unwrap();
+        replay_fixture_value(&screen, change, alternate, cursor)
+    }
+
+    pub(crate) fn replay_fixture_value(
+        screen: &Value,
+        change: impl FnOnce(&mut Vec<String>),
+        alternate: bool,
+        cursor: Option<(u16, u16)>,
+    ) -> ScreenSnapshot {
+        let mut terminal = TerminalState::new(size_of(screen)).unwrap();
         terminal
-            .feed(&fixture_bytes(&screen, change, alternate, cursor))
+            .feed(&fixture_bytes(screen, change, alternate, cursor))
             .unwrap();
         let mut snapshot = terminal.snapshot();
-        if cursor.is_none() && fixture_cursor(&screen).is_none() {
+        if cursor.is_none() && fixture_cursor(screen).is_none() {
             snapshot.cursor = None;
             snapshot.alternate_screen = None;
         }

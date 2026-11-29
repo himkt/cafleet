@@ -12,6 +12,7 @@ use crate::coding_agent::CodingAgent;
 use crate::coding_agent::ProfileCatalog;
 use crate::coding_agent::SpawnProbe;
 use crate::coding_agent::coding_agent;
+use crate::coding_agent::hermes::{HermesConfig, effective_home};
 use crate::config::Settings;
 use crate::error::CafleetError;
 use crate::multiplexer::Multiplexer;
@@ -448,6 +449,33 @@ fn slot_target(slot: &ChosenSlot, session: &str) -> SlotTarget {
     }
 }
 
+struct MemberNativeProbe {
+    hermes_home: Option<std::path::PathBuf>,
+    version: Result<String, CafleetError>,
+}
+
+fn probe_member_native(
+    hermes: Option<&dyn HermesConfig>,
+    start: std::time::Instant,
+    deadline: std::time::Instant,
+    probe: impl FnOnce(std::time::Instant) -> Result<String, CafleetError>,
+) -> Result<MemberNativeProbe, CafleetError> {
+    use std::time::Duration;
+
+    let probe_deadline = deadline.min(start + Duration::from_secs(2));
+    let config_path_deadline = deadline.min(start + Duration::from_secs(5));
+    std::thread::scope(|scope| {
+        let home =
+            hermes.map(|hermes| scope.spawn(move || effective_home(hermes, config_path_deadline)));
+        let version = probe(probe_deadline);
+        let hermes_home = home.map(crate::coding_agent::hermes::joined).transpose()?;
+        Ok(MemberNativeProbe {
+            hermes_home,
+            version,
+        })
+    })
+}
+
 pub(crate) fn create_with_layout_wait(
     conn: &mut Connection,
     args: &CreateArgs,
@@ -513,20 +541,16 @@ pub(crate) fn create_with_layout_wait(
                 .map(|base| crate::coding_agent::hermes::HermesCli::new(executable.clone(), base))
         })
         .transpose()?;
-    let preflight_start = Instant::now();
-    let probe_deadline = deadline.min(preflight_start + Duration::from_secs(2));
-    let config_path_deadline = deadline.min(preflight_start + Duration::from_secs(5));
-    let (hermes_home, probe) = std::thread::scope(|scope| {
-        let home = hermes.as_ref().map(|hermes| {
-            scope.spawn(move || {
-                crate::coding_agent::hermes::effective_home(hermes, config_path_deadline)
-            })
-        });
-        let probe = backend.probe_native_version(&executable, probe_deadline);
-        (home.map(crate::coding_agent::hermes::joined), probe)
-    });
-    let hermes_home = hermes_home.transpose()?;
-    let native = crate::coding_agent::native_launch_identity(backend, probe, catalog);
+    let MemberNativeProbe {
+        hermes_home,
+        version,
+    } = probe_member_native(
+        hermes.as_ref().map(|cli| cli as &dyn HermesConfig),
+        Instant::now(),
+        deadline,
+        |until| backend.probe_native_version(&executable, until),
+    )?;
+    let native = crate::coding_agent::native_launch_identity(backend, version, catalog);
     if let Some(warning) = &native.warning {
         eprintln!("{warning}");
     }
@@ -1619,67 +1643,79 @@ mod tests {
     }
 
     #[test]
-    fn hermes_member_create_bounds_config_path_by_five_seconds_and_the_version_probe_by_two() {
-        enum Outcome {
-            ReachesPaneSpawn { warning: Option<&'static str> },
-            Refused(&'static str),
+    fn native_probe_uses_separate_budgets_clipped_to_the_member_create_deadline() {
+        use std::time::{Duration, Instant};
+
+        struct Config {
+            expected_deadline: Instant,
+            result: Result<String, String>,
         }
-        struct Case {
-            name: &'static str,
-            version: &'static str,
-            config_path: &'static str,
-            outcome: Outcome,
+        impl HermesConfig for Config {
+            fn config_path(&self, deadline: Instant) -> Result<String, String> {
+                assert_eq!(deadline, self.expected_deadline);
+                self.result.clone()
+            }
         }
-        let version_line = "printf 'Hermes Agent vunknown (2026.9.24)\\n'";
-        let home_config = "printf '%s/config.yaml\\n' \"$HERMES_HOME\"";
-        let cases = [
-            Case {
-                name: "both probes answer at once",
-                version: version_line,
-                config_path: home_config,
-                outcome: Outcome::ReachesPaneSpawn { warning: None },
-            },
-            Case {
-                name: "config path answers after three seconds",
-                version: version_line,
-                config_path: "/bin/sleep 3\n    printf '%s/config.yaml\\n' \"$HERMES_HOME\"",
-                outcome: Outcome::ReachesPaneSpawn { warning: None },
-            },
-            Case {
-                name: "config path runs past five seconds",
-                version: version_line,
-                config_path: "exec /bin/sleep 8",
-                outcome: Outcome::Refused(
-                    "Error: cannot read hermes configuration through 'hermes config path': did not finish within its deadline\n",
-                ),
-            },
-            Case {
-                name: "version probe runs past two seconds",
-                version: "exec /bin/sleep 8",
-                config_path: home_config,
-                outcome: Outcome::ReachesPaneSpawn {
-                    warning: Some(
-                        "Warning: native version unavailable for hermes: hermes --version did not finish within its deadline.\n",
-                    ),
+        let start = Instant::now();
+        for (total, version, config) in [(10, 2, 5), (3, 2, 3), (1, 1, 1)] {
+            let home = Config {
+                expected_deadline: start + Duration::from_secs(config),
+                result: Ok("/active/profile/config.yaml".into()),
+            };
+            let probe = probe_member_native(
+                Some(&home),
+                start,
+                start + Duration::from_secs(total),
+                |deadline| {
+                    assert_eq!(deadline, start + Duration::from_secs(version));
+                    Err(CafleetError::App("version probe timed out".into()))
                 },
-            },
-        ];
-        for case in cases {
-            let name = case.name;
+            )
+            .unwrap();
+            assert_eq!(
+                probe.hermes_home.unwrap(),
+                std::path::Path::new("/active/profile")
+            );
+            assert_eq!(
+                probe.version.unwrap_err().message(),
+                "version probe timed out"
+            );
+        }
+        let expired = Config {
+            expected_deadline: start,
+            result: Err("did not finish within its deadline".into()),
+        };
+        let error = probe_member_native(Some(&expired), start, start, |_| Ok("2026.9.24".into()))
+            .err()
+            .expect("a failed config probe blocks creation");
+        assert_eq!(
+            error.message(),
+            "cannot read hermes configuration through 'hermes config path': did not finish within its deadline"
+        );
+    }
+
+    #[test]
+    fn hermes_member_create_reaches_pane_spawn_even_when_the_version_is_unavailable() {
+        for (name, version, expected_warning) in [
+            (
+                "known version",
+                "printf 'Hermes Agent vunknown (2026.9.24)\\n'",
+                None,
+            ),
+            (
+                "unavailable version",
+                "exit 0",
+                Some(
+                    "Warning: native version unavailable for hermes: hermes --version printed no output.\n",
+                ),
+            ),
+        ] {
             let dir = crate::runtime::test_support::short_tempdir();
             let mut conn = initialized_file_conn(&dir);
             let (fleet, _) = create_fleet_fixture(&mut conn, "hermes-probe-bounds");
             let settings = Settings::for_database(std::path::Path::new(conn.path().unwrap()));
-            let members = |conn: &Connection| {
-                conn.query_row("SELECT COUNT(*) FROM members", [], |row| {
-                    row.get::<_, i64>(0)
-                })
-                .unwrap()
-            };
-            let before = members(&conn);
             let hermes = format!(
-                "case \"$*\" in\n  --version)\n    {} ;;\n  'config path')\n    {} ;;\n  *) exit 3 ;;\nesac",
-                case.version, case.config_path
+                "case \"$*\" in\n  --version)\n    {version} ;;\n  'config path')\n    printf '%s/config.yaml\\n' \"$HERMES_HOME\" ;;\n  *) exit 3 ;;\nesac",
             );
             let tmux = "printf '%s\\n' \"$*\" >> \"$CAFLEET_TEST_PANE_LOG\"\ncase \" $* \" in *' #{window_height} '*) printf '120\\n' ;; *' display-message '*) printf 'main|@1|%%1\\n' ;; *' split-window '*) exit 1 ;; esac";
             let fleet = fleet.to_string();
@@ -1706,37 +1742,18 @@ mod tests {
             );
             let stderr = String::from_utf8(output.stderr).unwrap();
             assert_eq!(output.status.code(), Some(1), "{name}: {stderr}");
-            match case.outcome {
-                Outcome::ReachesPaneSpawn { warning } => {
-                    assert!(
-                        !stderr.contains("hermes configuration"),
-                        "{name}: the config path probe finished within its bound: {stderr}"
-                    );
-                    assert!(
-                        pane_calls.contains("split-window"),
-                        "{name}: creation reached the pane spawn: {pane_calls}"
-                    );
-                    assert!(
-                        stderr.contains("runner pane spawn failed"),
-                        "{name}: {stderr}"
-                    );
-                    match warning {
-                        Some(warning) => assert!(
-                            stderr.contains(warning),
-                            "{name}: the version probe stopped at its two-second bound: {stderr}"
-                        ),
-                        None => assert!(
-                            !stderr.contains("native version unavailable"),
-                            "{name}: {stderr}"
-                        ),
-                    }
-                }
-                Outcome::Refused(expected) => {
-                    assert_eq!(stderr, expected, "{name}");
-                    assert!(!pane_calls.contains("split-window"), "{name}: {pane_calls}");
-                    assert_eq!(members(&conn), before, "{name}");
-                }
-            }
+            assert!(pane_calls.contains("split-window"), "{name}: {pane_calls}");
+            assert!(
+                stderr.contains("runner pane spawn failed"),
+                "{name}: {stderr}"
+            );
+            assert_eq!(
+                stderr
+                    .lines()
+                    .find(|line| line.contains("native version unavailable")),
+                expected_warning.map(str::trim_end),
+                "{name}: {stderr}"
+            );
         }
     }
 
