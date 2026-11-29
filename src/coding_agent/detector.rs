@@ -1112,6 +1112,32 @@ impl<'a> DirectorRows<'a> {
         Unavailable
     }
 
+    fn claude_effort_chrome(&self, row: u16, opening: u16) -> bool {
+        use unicode_width::UnicodeWidthStr;
+        use vt100::Color::{Default, Idx, Rgb};
+
+        const EFFORT: &str = "◐ medium · /effort";
+        let text = self.at(row);
+        let Some(padding) = text.strip_suffix(EFFORT) else {
+            return false;
+        };
+        if padding.is_empty()
+            || !padding.bytes().all(|byte| byte == b' ')
+            || text.width() + 2 != self.at(opening).width()
+        {
+            return false;
+        }
+        [Idx(246), Rgb(153, 153, 153)].into_iter().any(|color| {
+            self.text_cells(row, padding, EFFORT).all(|cell| {
+                cell.fgcolor() == color
+                    && cell.bgcolor() == Default
+                    && !cell.bold()
+                    && !cell.dim()
+                    && !cell.inverse()
+            })
+        })
+    }
+
     fn claude_transcript_anchor(&self, end: u16) -> Option<DirectorTranscriptAnchor> {
         let first_row = (0..end).find(|&row| !self.at(row).is_empty())?;
         let last_row = (first_row..end).rfind(|&row| !self.at(row).is_empty())?;
@@ -1184,7 +1210,10 @@ impl<'a> DirectorRows<'a> {
                 latest = false;
             }
         }
-        let end = if opening > 0 && self.claude_update_hint(opening - 1, false).is_some() {
+        let end = if opening > 0
+            && (self.claude_update_hint(opening - 1, false).is_some()
+                || self.claude_effort_chrome(opening - 1, opening))
+        {
             opening - 1
         } else {
             opening
