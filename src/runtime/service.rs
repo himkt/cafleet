@@ -6164,6 +6164,7 @@ mod tests {
                         reported.contains("fixture running persistence blocked"),
                         "{reported}"
                     );
+                    assert_shutdown_diagnostics(&fixture.fixture.conn, &run);
                 }
                 assert!(!fixture._artifacts.paths.descriptor.exists());
                 assert!(
@@ -6174,24 +6175,14 @@ mod tests {
             }
         }
 
-        #[test]
-        fn control_shutdown_outcome_diagnostics_are_stored_as_shutdown_rows() {
-            let mut fixture = ServiceFixture::new(false);
-            fixture.prepare();
-            fixture.publish();
-            fixture.fixture.conn.execute_batch("CREATE TRIGGER reject_review_running BEFORE UPDATE OF status ON member_runs WHEN NEW.status='running' BEGIN SELECT RAISE(ABORT,'fixture running persistence blocked'); END").unwrap();
-            assert_rejected(&fixture.start());
-            assert_eq!(fixture.wait().code(), Some(1));
-            let run = storage::get_run(&fixture.fixture.conn, fixture.fixture.run.run_id).unwrap();
+        fn assert_shutdown_diagnostics(conn: &rusqlite::Connection, run: &RunRecord) {
             let outcome: Vec<String> =
                 serde_json::from_value(run.cleanup_diagnostics_json.clone().unwrap()).unwrap();
             assert!(!outcome.is_empty(), "the failed start reports its cause");
-            let rows: Vec<(String, String, i64)> = fixture
-                .fixture
-                .conn
-                .prepare("SELECT source,message,count FROM member_runner_diagnostics WHERE run_id=?1 AND source='shutdown' ORDER BY diagnostic_id")
+            let rows: Vec<(String, i64)> = conn
+                .prepare("SELECT message,count FROM member_runner_diagnostics WHERE run_id=?1 AND source='shutdown' ORDER BY diagnostic_id")
                 .unwrap()
-                .query_map([run.run_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .query_map([run.run_id], |row| Ok((row.get(0)?, row.get(1)?)))
                 .unwrap()
                 .collect::<rusqlite::Result<_>>()
                 .unwrap();
@@ -6199,7 +6190,7 @@ mod tests {
                 let sanitized = crate::broker::runtime::diagnostic_text(diagnostic);
                 assert!(
                     rows.iter()
-                        .any(|(_, message, count)| message.contains(&sanitized) && *count > 0),
+                        .any(|(message, count)| message.contains(&sanitized) && *count > 0),
                     "{diagnostic:?} has a shutdown row: {rows:?}"
                 );
             }
@@ -10353,6 +10344,9 @@ mod tests {
         fn a_verified_empty_composer_receives_the_canonical_preview_then_its_message_is_stamped() {
             let mut run = DirectorRun::new();
             let message = run.report("results are ready");
+            run.clock.advance(Duration::from_secs(60));
+            assert!(!run.notified(message.message_id));
+            assert!(run.pane.events().is_empty());
             let mut sweep = run.sweep(delivering());
             run.tick(&mut sweep);
             assert_eq!(run.pane.typed_literals(), line(&message));
@@ -10819,40 +10813,6 @@ mod tests {
                 !run.director_diagnostics()
                     .iter()
                     .any(|(text, _)| text.contains("literal_mismatch")),
-                "{:?}",
-                run.director_diagnostics()
-            );
-        }
-
-        #[test]
-        fn an_appended_key_records_literal_mismatch_when_the_pre_submit_window_closes() {
-            let mut run = DirectorRun::new();
-            let message = run.report("races a human key past the window");
-            run.pane.state().human_key_after_type = Some("x");
-            let mut sweep = run.sweep(delivering());
-            let started = run.clock.elapsed();
-            run.tick(&mut sweep);
-            let waited = run.clock.elapsed() - started;
-            assert!(
-                waited
-                    >= super::super::DIRECTOR_SETTLE + super::super::DIRECTOR_PRE_SUBMIT_WINDOW
-                        - super::super::DIRECTOR_VERIFICATION_POLL,
-                "the mismatch waits for the window to close: {waited:?}"
-            );
-            assert!(
-                pre_submit_captures(&run.pane) > 1,
-                "the composer is re-observed inside the window"
-            );
-            assert_eq!(run.pane.submits(), 0, "no submit key after the mismatch");
-            assert!(!run.notified(message.message_id));
-            assert!(
-                run.director_diagnostics().contains(&(
-                    format!(
-                        "director delivery: message {} uncertain: literal_mismatch",
-                        message.message_id
-                    ),
-                    1
-                )),
                 "{:?}",
                 run.director_diagnostics()
             );
@@ -11582,7 +11542,19 @@ mod tests {
             let message = run.report("races a human key");
             run.pane.state().human_key_after_type = Some("x");
             let mut sweep = run.sweep(delivering());
+            let started = run.clock.elapsed();
             run.tick(&mut sweep);
+            let waited = run.clock.elapsed() - started;
+            assert!(
+                waited
+                    >= super::super::DIRECTOR_SETTLE + super::super::DIRECTOR_PRE_SUBMIT_WINDOW
+                        - super::super::DIRECTOR_VERIFICATION_POLL,
+                "the mismatch waits for the window to close: {waited:?}"
+            );
+            assert!(
+                pre_submit_captures(&run.pane) > 1,
+                "the composer is re-observed inside the window"
+            );
             assert_eq!(run.pane.submits(), 0, "no submit key after the mismatch");
             assert!(!run.notified(message.message_id));
             assert!(
@@ -11691,22 +11663,6 @@ mod tests {
                 "the 500 ms settle cannot finish in time"
             );
             assert!(!run.notified(message.message_id));
-        }
-
-        #[test]
-        fn a_message_sent_while_no_runner_is_live_is_delivered_by_a_later_runner() {
-            let mut run = DirectorRun::new();
-            let message = run.report("sent while no runner sweeps");
-            run.clock.advance(Duration::from_secs(60));
-            assert!(
-                !run.notified(message.message_id),
-                "nothing delivers without a live runner"
-            );
-            assert!(run.pane.events().is_empty());
-            let mut later = run.sweep(delivering());
-            run.tick(&mut later);
-            assert_eq!(run.pane.typed_literals(), line(&message));
-            assert!(run.notified(message.message_id));
         }
     }
 }

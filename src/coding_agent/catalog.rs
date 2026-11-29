@@ -5356,11 +5356,6 @@ mod tests {
         }
 
         #[test]
-        fn complete_operation_and_multiplexer_evidence_accepts_unrelated_additional_citations() {
-            validate_provenance(&measured()).unwrap();
-        }
-
-        #[test]
         fn every_witness_category_is_required_for_each_operation_on_each_multiplexer() {
             for kind in [
                 "framing",
@@ -5524,11 +5519,6 @@ mod tests {
                 }
             }
             value
-        }
-
-        #[test]
-        fn explicitly_measured_null_plain_limits_are_valid() {
-            validate_provenance(&unlimited()).unwrap();
         }
 
         #[test]

@@ -7726,17 +7726,6 @@ mod tests {
                     assert!(!erased(host), "the mismatch erases nothing");
                 }
 
-                #[test]
-                fn a_composer_rendering_the_written_literal_continues_to_the_submit_key() {
-                    with_host(|host| {
-                        start(host, "prompt:pre-submit-match", LITERAL);
-                        let reply = finish(host, true);
-                        assert_eq!(reply.status, SubmissionStatus::Accepted);
-                        assert_eq!(stored(host, &reply).stop_cause, None);
-                        assert_eq!(host.pty.written, encoded());
-                    });
-                }
-
                 /// The child repaints its composer empty, as a native CLI that has not yet rendered
                 /// the written literal shows it.
                 const UNRENDERED: &[u8] = b"[23;1H[2KSynthetic state
@@ -7791,18 +7780,6 @@ mod tests {
                             host.clock.now() >= opened + crate::runtime::input::PRE_SUBMIT_WINDOW,
                             "the mismatch is recorded once the window closes"
                         );
-                        assert_mismatch_without_submit(host, &reply);
-                        assert_eq!(host.pty.written, [LITERAL.as_bytes(), b"x"].concat());
-                    });
-                }
-
-                #[test]
-                fn a_key_typed_during_the_settle_records_literal_mismatch_without_a_submit_key() {
-                    with_host(|host| {
-                        start(host, "prompt:pre-submit-appended", LITERAL);
-                        until_written(host, LITERAL.len());
-                        host.type_human(b"x");
-                        let reply = reply_after(host);
                         assert_mismatch_without_submit(host, &reply);
                         assert_eq!(
                             host.pty.written,

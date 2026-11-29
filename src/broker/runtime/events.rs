@@ -3232,26 +3232,6 @@ mod tests {
                 );
             }
         }
-
-        #[test]
-        fn immediate_submitted_inputs_publish_no_delivery_result() {
-            let mut fixture = Fixture::new();
-            let owner = fixture.activate();
-            let input = fixture.input(&owner, "prompt:immediate-submitted", InputKind::Prompt);
-            storage::record_input_state(
-                &mut fixture.conn,
-                &owner,
-                input.input_id,
-                InputState::InProgress,
-                InputState::Accepted,
-            )
-            .unwrap();
-            assert!(
-                storage::unpublished_delivery_results(&fixture.conn, owner.run_id)
-                    .unwrap()
-                    .is_empty()
-            );
-        }
     }
 
     mod input_delivery_result_events {

@@ -3421,17 +3421,6 @@ mod tests {
         reject_reply(&good, &bytes(&missing), &request);
     }
     #[test]
-    fn reply_inspection_supported_and_unknown_preserve_complete_public_object() {
-        let case = Case::new();
-        let request = case.request("permission_inspect", None);
-        for supported in [false, true] {
-            let good = reply("inspection", "request", case.inspection(supported));
-            let actual = decoded_reply(&good, &request);
-            assert!(matches!(actual, InputControlReply::Inspection(_)));
-            assert_frame(&encode_input_reply(Ok(&actual)).unwrap(), &good);
-        }
-    }
-    #[test]
     fn reply_permission_response_flattens_submission_into_public_shape() {
         let case = Case::new();
         let request = case.request("permission_respond", None);
@@ -3991,8 +3980,9 @@ mod tests {
     #[test]
     fn reply_encoding_matches_independent_shapes_public_order_and_body_cap() {
         let case = Case::new();
-        for (request, expected) in [
+        let cases = [
             (
+                "accepted submission",
                 case.request("submit_prompt", None),
                 reply(
                     "submission",
@@ -4001,14 +3991,22 @@ mod tests {
                 ),
             ),
             (
+                "unsupported inspection",
                 case.request("permission_inspect", None),
                 reply("inspection", "request", case.inspection(false)),
             ),
             (
+                "supported inspection",
+                case.request("permission_inspect", None),
+                reply("inspection", "request", case.inspection(true)),
+            ),
+            (
+                "permission response",
                 case.request("permission_respond", None),
                 reply("permission_response", "response", case.response()),
             ),
             (
+                "missing receipt",
                 case.request("receipt", Some("query")),
                 reply(
                     "receipt",
@@ -4016,15 +4014,17 @@ mod tests {
                     json!({"status":"missing","input_id":null,"submission":null}),
                 ),
             ),
-        ] {
+        ];
+        for (name, request, expected) in cases {
             let actual = decoded_reply(&expected, &request);
             let encoded = encode_input_reply(Ok(&actual)).unwrap();
             assert_frame(&encoded, &expected);
             if request["kind"] == "permission_inspect" {
-                assert_eq!(result_keys(&encoded, "request"),"event_id,message_id,member_id,fleet_id,director_member_id,run_id,owner_epoch,interaction_id,episode_seq,classification,visibility,backend,native_version,answer_rule_id,answer_capability,capability_reason,supported_decisions,supported_choices,request_token,output_seq,evidence,missing_evidence".split(',').collect::<Vec<_>>());
+                assert!(matches!(actual, InputControlReply::Inspection(_)), "{name}");
+                assert_eq!(result_keys(&encoded, "request"),"event_id,message_id,member_id,fleet_id,director_member_id,run_id,owner_epoch,interaction_id,episode_seq,classification,visibility,backend,native_version,answer_rule_id,answer_capability,capability_reason,supported_decisions,supported_choices,request_token,output_seq,evidence,missing_evidence".split(',').collect::<Vec<_>>(), "{name}");
             }
             if request["kind"] == "permission_respond" {
-                assert_eq!(result_keys(&encoded, "response"),"status,member_id,run_id,owner_epoch,interaction_id,event_id,decision,choice,stage,output_seq,reason".split(',').collect::<Vec<_>>());
+                assert_eq!(result_keys(&encoded, "response"),"status,member_id,run_id,owner_epoch,interaction_id,event_id,decision,choice,stage,output_seq,reason".split(',').collect::<Vec<_>>(), "{name}");
             }
         }
         let expected = json!({"protocol_version":1,"error":"fixture failure"});

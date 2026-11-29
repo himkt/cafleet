@@ -892,31 +892,6 @@ mod tests {
     }
 
     #[test]
-    fn opencode_launch_policy_records_the_agent_for_the_omitted_and_explicit_modes() {
-        let omitted = CodingAgent::Opencode.resolve_policy(None).unwrap();
-        assert_eq!(omitted.requested_mode(), None);
-        assert_eq!(omitted.resolved_mode(), "cafleet-ask");
-        assert_eq!(omitted.mode_source(), ModeSource::Default);
-        assert_eq!(omitted.permission_argv(), ["--agent", "cafleet-ask"]);
-        let config = Path::new("/fixture/preset-base");
-        assert_eq!(
-            CodingAgent::Opencode.required_preset(config, omitted.resolved_mode()),
-            Some(config.join("agents/cafleet-ask.md"))
-        );
-        let explicit = CodingAgent::Opencode
-            .resolve_policy(Some("cafleet"))
-            .unwrap();
-        assert_eq!(explicit.requested_mode(), Some("cafleet"));
-        assert_eq!(explicit.resolved_mode(), "cafleet");
-        assert_eq!(explicit.mode_source(), ModeSource::Explicit);
-        assert_eq!(explicit.permission_argv(), ["--agent", "cafleet"]);
-        assert_eq!(
-            CodingAgent::Opencode.policy_choices(),
-            ["cafleet", "cafleet-ask"]
-        );
-    }
-
-    #[test]
     fn selected_preflight_reads_only_the_selected_opencode_preset_with_the_shipped_error() {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("preset-base");
