@@ -2713,6 +2713,42 @@ mod tests {
         }
 
         #[test]
+        fn codex_goal_queue_hint_verifies_the_same_staged_literal_in_full_and_suffix_frames() {
+            let literal = "draft status probe";
+            let left = "  \x1b[1mtab\x1b[0m to queue message";
+            let cases = [
+                ("running", left, "Pursuing goal (1s)", true),
+                ("repainted", left, "Pursuing goal (5s)", true),
+                ("completed", left, "Goal achieved (6s)", true),
+                ("unrelated suffix", left, "Running another command", false),
+                ("truncated left", "  \x1b[1mtab\x1b[0m to queu", "Pursuing goal (1s)", false),
+                ("unstyled left", "  tab to queue message", "Pursuing goal (1s)", false),
+            ];
+            let mut rows = vec![String::new(); 44];
+            rows[40] = format!("\x1b[1m›\x1b[0m {literal}");
+            rows[42] = "  GPT-6.2-Sol medium · /tmp/work · Context 0% used".into();
+            for (name, left, right, complete) in cases {
+                let visible_left = left.replace("\x1b[1m", "").replace("\x1b[0m", "");
+                let padding = 119 - visible_left.len() - right.len();
+                rows[43] = format!("{left}{:padding$}{right} ", "");
+                for first_row in [0, 36] {
+                    let screen = replay(&rows, 44, first_row, Some((40, 20)), Some(true));
+                    let result = observe(CodingAgent::Codex, &screen, Some(literal));
+                    assert_eq!(
+                        result.comparison == Some(CompareOutcome::Complete),
+                        complete,
+                        "{name}, first row {first_row}"
+                    );
+                    if complete {
+                        assert_eq!(result.region, editable(40, 41), "{name}, first row {first_row}");
+                    }
+                    let draft = observe(CodingAgent::Codex, &screen, None);
+                    assert_ne!(draft.kind, ObservationKind::ComposerEmpty, "{name}, first row {first_row}");
+                }
+            }
+        }
+
+        #[test]
         fn codex_status_item_order_and_absence_preserve_the_staged_draft() {
             let literal = "review the changes";
             for (name, status) in [
@@ -2959,6 +2995,35 @@ mod tests {
             assert_eq!(result.kind, ObservationKind::ComposerText);
             assert_eq!(result.region, editable(35, 37));
             assert_eq!(result.comparison, Some(CompareOutcome::Complete));
+        }
+
+        #[test]
+        fn opencode_compact_busy_footer_requires_complete_styled_control_and_chat_fields() {
+            let mut rows = vec![String::new(); 50];
+            let literal = "check the test results";
+            rows[45] = "\x1b[38;2;255;255;255m".into();
+            rows[46] = format!("\x1b[38;2;92;156;245m┃\x1b[38;2;255;255;255m \x1b[38;2;238;238;238m{literal}\x1b[0m");
+            let cases = [
+                ("compact pending", "esc stop", "ctrl+x q", " 1 pending · ", "Build", true),
+                ("compact busy", "esc interrupt", "", "", "Plan", true),
+                ("clipped control", "esc stop", "ctrl+x", " 1 pending · ", "Build", false),
+                ("invalid count", "esc stop", "ctrl+x q", " 0 pending · ", "Build", false),
+                ("clipped mode", "esc stop", "ctrl+x q", " 1 pending · ", "Buil", false),
+                ("shell mode", "esc stop", "ctrl+x q", " 1 pending · ", "Shell", false),
+            ];
+            for (name, busy, queue, count, mode, complete) in cases {
+                rows[48] = format!("\x1b[38;2;55;90;139m🯦\x1b[38;2;255;255;255m \x1b[38;2;238;238;238m{busy}\x1b[38;2;128;128;128m · \x1b[38;2;238;238;238m{queue}\x1b[38;2;128;128;128m{count}\x1b[38;2;92;156;245m{mode}\x1b[38;2;128;128;128m · \x1b[38;2;238;238;238mSeaglass Alpha Free\x1b[0m");
+                let screen = replay(&rows, 50, 0, Some((46, 23)), Some(false));
+                let result = observe(CodingAgent::Opencode, &screen, Some(literal));
+                assert_eq!(
+                    result.comparison == Some(CompareOutcome::Complete),
+                    complete,
+                    "{name}: {result:?}"
+                );
+                if complete {
+                    assert_eq!(result.region, editable(46, 47), "{name}");
+                }
+            }
         }
 
         #[test]
