@@ -19,9 +19,11 @@ use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::net::SocketAddr;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -76,11 +78,12 @@ impl RuntimePaths {
         let namespace_dir = parent.join(".cafleet-runs").join(namespace(identity));
         let run_dir = namespace_dir.join(run_id.to_string());
         let control_socket = run_dir.join("control.sock");
-        let maximum = if cfg!(target_os = "macos") { 103 } else { 107 };
         ensure(
-            control_socket.as_os_str().as_encoded_bytes().len() <= maximum,
-            "complete runtime socket path exceeds platform limit",
+            !control_socket.as_os_str().as_bytes().contains(&0),
+            "complete runtime socket path contains a NUL byte",
         )?;
+        SocketAddr::from_pathname(&control_socket)
+            .map_err(|_| error("complete runtime socket path exceeds platform limit"))?;
         Ok(Self {
             namespace_manifest: namespace_dir.join("identity.json"),
             descriptor: run_dir.join("launch.json"),
