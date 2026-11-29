@@ -649,7 +649,8 @@ impl<'a> DirectorRows<'a> {
 
     fn codex_queue_hint(&self, row: u16) -> Option<bool> {
         let text = self.at(row);
-        if !text.trim_start_matches(' ').starts_with("tab to ") {
+        let key = text.trim_start_matches(' ').split(' ').next();
+        if !matches!(key, Some("t" | "ta" | "tab")) {
             return None;
         }
         let tail = text
