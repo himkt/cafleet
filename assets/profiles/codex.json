@@ -528,6 +528,1176 @@
     }
   },
   "screens": {
+    "codex-0.171.0-preview-stalls-goal-empty-tmux-124-1": {
+      "native_version": "0.171.0",
+      "rows": 48,
+      "cols": 124,
+      "alternate_screen": true,
+      "screen_seq": 1,
+      "cursor_row": 44,
+      "cursor_col": 2,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "                               ",
+        "                               ",
+        "",
+        "",
+        "                               ",
+        "",
+        "                               ",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "                                                                                                                            ",
+        "",
+        "",
+        "                                                                                                                            ",
+        "                                                                                                                            ",
+        "                                                                                                                            ",
+        "                                                                                                                            ",
+        "                                                                                                                            ",
+        "                                                                                                                            ",
+        "                                                                                                                            ",
+        "                                                                                                                            ",
+        "                                                                                                                            ",
+        "                                                                                                                            ",
+        "                               ",
+        "                               ",
+        "                               ",
+        "                               ",
+        "                               ",
+        "                               ",
+        "                               ",
+        "                               ",
+        "                               ",
+        "",
+        "                               ",
+        "                                                                                                                            ",
+        "\u001b[1m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m                                                                                                  \u001b[0m",
+        "                                                                                                                            ",
+        "  \u001b[38;2;246;226;183mGPT-6.2-Sol medium\u001b[39m · \u001b[38;2;242;181;144mContext 0% used\u001b[39m · \u001b[38;2;171;223;167m/tmp/xxxxxxxxxxxxxxxxxxxxxxxxxxxx\u001b[39m                                                  \u001b[0m",
+        "  \u001b[1m←\u001b[0m for agents · \u001b[1m?\u001b[0m for shortcuts                                              \u001b[38;5;5mPursuing goal (0s)\u001b[39m · ⚠ \u001b[38;2;196;167;103m1 warning\u001b[39m · \u001b[1mf2\u001b[0m to view \u001b[0m"
+      ],
+      "masked_rows": [
+        {
+          "row": 0,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 4,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 5,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 9,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 14,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 15,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 16,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 17,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 18,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 20,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 21,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 41,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_empty",
+          "rule_id": "codex-suggestion-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_empty",
+          "rule_id": "codex-suggestion-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "Ask Codex to do anything"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      }
+    },
+    "codex-0.171.0-preview-stalls-goal-submitted-tmux-124-1": {
+      "native_version": "0.171.0",
+      "rows": 48,
+      "cols": 124,
+      "alternate_screen": true,
+      "screen_seq": 1,
+      "cursor_row": 44,
+      "cursor_col": 2,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "                               ",
+        "                               ",
+        "",
+        "",
+        "                               ",
+        "",
+        "                               ",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "                                                                                                                            ",
+        "",
+        "",
+        "                                                                                                                            ",
+        "",
+        "\u001b[1;2m\u001b[38;2;238;238;238m› \u001b[0m\u001b[38;2;238;238;238m\u001b[48;2;68;68;68m[cafleet msg 1 from 2 2026-11-29T05:35:08.262337+00:00] Synthetic preview probe goal 1. Continue the test in text only.\u001b[39m   \u001b[0m",
+        "\u001b[38;2;238;238;238m  [cafleet] Resume your work if something was still running.\u001b[39m                                                                \u001b[0m",
+        "",
+        "",
+        "",
+        "                                                                                                                            ",
+        "                                                                                                                            ",
+        "                                                                                                                            ",
+        "                               ",
+        "                               ",
+        "                               ",
+        "                               ",
+        "                               ",
+        "                               ",
+        "                                                                                                                            ",
+        "\u001b[2m• \u001b[0mMessages to be submitted after next tool call\u001b[2m (press \u001b[0;1mesc\u001b[0;2m to interrupt and send immediately)\u001b[0m                               \u001b[0m",
+        "\u001b[2m  ↳ [cafleet msg 2 from 2 2026-11-29T05:35:08.269848+00:00] Synthetic preview probe goal 2. Continue the test in text only.\u001b[0m \u001b[0m",
+        "    \u001b[2m[cafleet] Resume your work if something was still running.\u001b[0m",
+        "",
+        "                                                                                                                            ",
+        "\u001b[1m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m                                                                                                  \u001b[0m",
+        "                                                                                                                            ",
+        "  \u001b[38;2;246;226;183mGPT-6.2-Sol medium\u001b[39m · \u001b[38;2;242;181;144mContext 2% used\u001b[39m · \u001b[38;2;171;223;167m/tmp/xxxxxxxxxxxxxxxxxxxxxxxxxxxx\u001b[39m                                                  \u001b[0m",
+        "  \u001b[1m←\u001b[0m for agents · \u001b[1m?\u001b[0m for shortcuts                                              \u001b[38;5;5mPursuing goal (3s)\u001b[39m · ⚠ \u001b[38;2;196;167;103m1 warning\u001b[39m · \u001b[1mf2\u001b[0m to view \u001b[0m"
+      ],
+      "masked_rows": [
+        {
+          "row": 0,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 4,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 5,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 9,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 14,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 15,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 16,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 17,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 18,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 20,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 21,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 23,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 26,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 27,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 28,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 42,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_empty",
+          "rule_id": "codex-suggestion-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_empty",
+          "rule_id": "codex-suggestion-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "Ask Codex to do anything"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      }
+    },
+    "codex-0.171.0-preview-stalls-control-tmux-120-1": {
+      "native_version": "0.171.0",
+      "rows": 44,
+      "cols": 120,
+      "alternate_screen": true,
+      "screen_seq": 1,
+      "cursor_row": 40,
+      "cursor_col": 2,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "                              ",
+        "                              ",
+        "",
+        "",
+        "                              ",
+        "",
+        "                              ",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "                              ",
+        "",
+        "                              ",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "\u001b[1m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m    \u001b[0m",
+        "",
+        "  GPT-6.2-Sol medium · /tmp/xxxxxxxxxxxxxxxxxxxxxxxxxxxx · Context 0% used                                              ",
+        "  \u001b[1m←\u001b[0m for agents · \u001b[1m?\u001b[0m for shortcuts                                                              ⚠ 2 warnings · \u001b[1mf2\u001b[0m to view \u001b[0m"
+      ],
+      "masked_rows": [
+        {
+          "row": 0,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 4,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 5,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 9,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 14,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 15,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 16,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 17,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 18,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 20,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 38,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_empty",
+          "rule_id": "codex-suggestion-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_empty",
+          "rule_id": "codex-suggestion-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "Ask Codex to do anything"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      }
+    },
+    "codex-0.171.0-preview-stalls-goal-staged-tmux-120-1": {
+      "native_version": "0.171.0",
+      "rows": 44,
+      "cols": 120,
+      "alternate_screen": true,
+      "screen_seq": 1,
+      "cursor_row": 40,
+      "cursor_col": 20,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "                              ",
+        "                              ",
+        "",
+        "",
+        "                              ",
+        "",
+        "                                                                                                                        ",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "                                                                                                                        ",
+        "",
+        "",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                              ",
+        "                              ",
+        "                              ",
+        "                              ",
+        "                              ",
+        "                              ",
+        "                              ",
+        "",
+        "                              ",
+        "                                                                                                                        ",
+        "\u001b[1m›\u001b[0m draft status probe                                                                                                    \u001b[0m",
+        "                                                                                                                        ",
+        "  GPT-6.2-Sol medium · /tmp/xxxxxxxxxxxxxxxxxxxxxxxxxxxx · Context 0% used                                              ",
+        "  \u001b[1mtab\u001b[0m to queue message                                                                               Pursuing goal (0s) \u001b[0m"
+      ],
+      "masked_rows": [
+        {
+          "row": 0,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 4,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 5,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 9,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 14,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 15,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 16,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 17,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 18,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 20,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 21,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 37,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "codex-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "draft status probe"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      }
+    },
+    "codex-0.171.0-preview-stalls-goal-empty-herdr-117-1": {
+      "native_version": "0.171.0",
+      "rows": 44,
+      "cols": 117,
+      "alternate_screen": null,
+      "screen_seq": 1,
+      "cursor_row": null,
+      "cursor_col": null,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        " ",
+        " ",
+        "",
+        "",
+        " ",
+        "",
+        " ",
+        "",
+        "",
+        "",
+        "",
+        "",
+        " ",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        " ",
+        "\u001b[0m\u001b[1m› \u001b[0m\u001b[2mAsk Codex to do anything\u001b[0m",
+        "",
+        "  GPT-6.2-Sol medium · /tmp/xxxxxxxxxxxxxxxxxxxxxxxxxxxx · Context 0% used",
+        "  \u001b[0m\u001b[1m←\u001b[0m for agents · \u001b[0m\u001b[1m?\u001b[0m for shortcuts                                        Pursuing goal (0s) · ⚠ 1 warning · \u001b[0m\u001b[1mf2 \u001b[0mto view\u001b[0m"
+      ],
+      "masked_rows": [
+        {
+          "row": 0,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 4,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 5,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 9,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 14,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 15,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 16,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 17,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 18,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 20,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 21,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 37,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_empty",
+          "rule_id": "codex-suggestion-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_empty",
+          "rule_id": "codex-suggestion-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "Ask Codex to do anything"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      },
+      "multiplexer": "herdr"
+    },
+    "codex-0.171.0-preview-stalls-goal-staged-herdr-117-1": {
+      "native_version": "0.171.0",
+      "rows": 44,
+      "cols": 117,
+      "alternate_screen": null,
+      "screen_seq": 1,
+      "cursor_row": null,
+      "cursor_col": null,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        " ",
+        " ",
+        "",
+        "",
+        " ",
+        "",
+        " ",
+        "",
+        "",
+        "",
+        "",
+        "",
+        " ",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        " ",
+        "",
+        "\u001b[0m\u001b[1m› \u001b[0m[cafleet msg 1 from 2 2026-11-29T04:30:32.576196+00:00] Delivery probe goal. Continue the current task. [cafleet]\u001b[0m",
+        "  Resume your work if something was still running.",
+        "",
+        "  GPT-6.2-Sol medium · /tmp/xxxxxxxxxxxxxxxxxxxxxxxxxxxx · Context 0% used",
+        "  \u001b[0m\u001b[1mtab\u001b[0m to queue message                                                                             Pursuing goal (1s)\u001b[0m"
+      ],
+      "masked_rows": [
+        {
+          "row": 0,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 4,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 5,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 9,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 14,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 15,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 16,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 17,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 18,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 20,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 21,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 36,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "codex-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "[cafleet msg 1 from 2 2026-11-29T04:30:32.576196+00:00] Delivery probe goal. Continue the current task. [cafleet]",
+                {
+                  "break": true
+                },
+                "Resume your work if something was still running."
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      },
+      "multiplexer": "herdr"
+    },
+    "codex-0.171.0-preview-stalls-goal-submitted-herdr-117-1": {
+      "native_version": "0.171.0",
+      "rows": 44,
+      "cols": 117,
+      "alternate_screen": null,
+      "screen_seq": 1,
+      "cursor_row": null,
+      "cursor_col": null,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        " ",
+        " ",
+        "",
+        "",
+        " ",
+        "",
+        " ",
+        "",
+        "",
+        "",
+        "",
+        "",
+        " ",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "\u001b[0m\u001b[1m\u001b[2m› \u001b[0m[cafleet msg 1 from 2 2026-11-29T04:30:32.576196+00:00] Delivery probe goal. Continue the current task. [cafleet]\u001b[0m",
+        "  Resume your work if something was still running.",
+        "",
+        "",
+        " ",
+        " ",
+        " ",
+        "",
+        " ",
+        "\u001b[0m\u001b[1m› \u001b[0m\u001b[2mAsk Codex to do anything\u001b[0m",
+        "",
+        "  GPT-6.2-Sol medium · /tmp/xxxxxxxxxxxxxxxxxxxxxxxxxxxx · Context 2% used",
+        "  \u001b[0m\u001b[1m←\u001b[0m for agents · \u001b[0m\u001b[1m?\u001b[0m for shortcuts                                        Goal achieved (6s) · ⚠ 1 warning · \u001b[0m\u001b[1mf2\u001b[0m to view\u001b[0m"
+      ],
+      "masked_rows": [
+        {
+          "row": 0,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 4,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 5,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 9,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 14,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 15,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 16,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 17,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 18,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 20,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 21,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 23,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 25,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 27,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 28,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 34,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_empty",
+          "rule_id": "codex-suggestion-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_empty",
+          "rule_id": "codex-suggestion-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "Ask Codex to do anything"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      },
+      "multiplexer": "herdr"
+    },
     "codex-0.163.0-on-request-permission-1": {
       "native_version": "0.163.0",
       "rows": 36,

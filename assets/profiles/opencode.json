@@ -718,6 +718,647 @@
     }
   },
   "screens": {
+    "opencode-2.3.2-preview-stalls-full-busy-tmux-124-1": {
+      "native_version": "2.3.2",
+      "rows": 50,
+      "cols": 124,
+      "alternate_screen": false,
+      "screen_seq": 1,
+      "cursor_row": 22,
+      "cursor_col": 2,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "d they be in Japanese or English? The rule says conversation responses in Japanese. But \"every other text in\u001b[39m\u001b[0m",
+        "\u001b[38;2;255;255;255m\u001b[0m",
+        "\u001b[38;2;92;156;245m┃\u001b[38;2;255;255;255m\u001b[0m",
+        "",
+        "\u001b[38;2;80;134;210m🯧\u001b[38;2;255;255;255m \u001b[38;2;238;238;238mesc interrupt\u001b[38;2;128;128;128m · \u001b[38;2;238;238;238mctrl+x q\u001b[38;2;128;128;128m 2 pending · \u001b[38;2;92;156;245mBuild\u001b[38;2;128;128;128m · \u001b[38;2;238;238;238mSeaglass Alpha Free\u001b[38;2;128;128;128m · 26.1K (2%) · OpenCode · \u001b[38;2;238;238;238mctrl+p\u001b[38;2;128;128;128m menu\u001b[38;2;255;255;255m\u001b[0m",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        ""
+      ],
+      "masked_rows": [
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 4,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 7,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 14,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 16,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 17,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 18,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 19,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {}
+      }
+    },
+    "opencode-2.3.2-preview-stalls-compact-pending-tmux-80-1": {
+      "native_version": "2.3.2",
+      "rows": 50,
+      "cols": 80,
+      "alternate_screen": false,
+      "screen_seq": 1,
+      "cursor_row": 47,
+      "cursor_col": 2,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "\u001b[38;5;255mnovels; fine, fictional.\u001b[39m\u001b[0m",
+        "\u001b[38;2;255;255;255m\u001b[0m",
+        "\u001b[38;2;92;156;245m┃\u001b[38;2;255;255;255m\u001b[0m",
+        "",
+        "\u001b[38;2;55;90;139m🯦\u001b[38;2;255;255;255m \u001b[38;2;238;238;238mesc stop\u001b[38;2;128;128;128m · \u001b[38;2;238;238;238mctrl+x q\u001b[38;2;128;128;128m 1 pending · \u001b[38;2;92;156;245mBuild\u001b[38;2;128;128;128m · \u001b[38;2;238;238;238mSeaglass Alpha Free\u001b[38;2;128;128;128m · OpenCode\u001b[38;2;255;255;255m\u001b[0m"
+      ],
+      "masked_rows": [
+        {
+          "row": 0,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 4,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 5,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 7,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 9,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 11,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 14,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 16,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 17,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 18,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 19,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 20,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 21,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 22,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 23,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 24,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 25,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 26,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 27,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 28,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 29,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 30,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 31,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 32,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 33,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 34,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 35,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 36,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 37,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 38,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 39,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 40,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 41,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 42,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 43,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 44,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {}
+      }
+    },
+    "opencode-2.3.2-preview-stalls-compact-busy-herdr-78-1": {
+      "native_version": "2.3.2",
+      "rows": 47,
+      "cols": 78,
+      "alternate_screen": null,
+      "screen_seq": 1,
+      "cursor_row": null,
+      "cursor_col": null,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "\u001b[0m\u001b[38;5;255mt's invoke skill.\u001b[0m",
+        "\u001b[0m\u001b[38;2;255;255;255m                                                                             \u001b[0m",
+        "\u001b[0m\u001b[38;2;92;156;245m┃\u001b[0m\u001b[38;2;255;255;255m                                                                            \u001b[0m",
+        "\u001b[0m\u001b[38;2;255;255;255m                                                                             \u001b[0m",
+        "\u001b[0m\u001b[38;2;92;156;245m🯦\u001b[0m\u001b[38;2;255;255;255m \u001b[0m\u001b[38;2;238;238;238mesc stop\u001b[0m\u001b[38;2;128;128;128m · \u001b[0m\u001b[38;2;92;156;245mBuild\u001b[0m\u001b[38;2;128;128;128m · \u001b[0m\u001b[38;2;238;238;238mSeaglass Alpha Free\u001b[0m\u001b[38;2;128;128;128m · 38.3K (4%) · OpenCode\u001b[0m\u001b[38;2;255;255;255m             \u001b[0m"
+      ],
+      "masked_rows": [
+        {
+          "row": 0,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 4,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 5,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 7,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 9,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 11,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 13,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 14,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 15,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 16,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 17,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 18,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 19,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 20,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 21,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 22,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 23,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 24,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 25,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 26,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 27,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 28,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 29,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 30,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 31,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 32,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 33,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 34,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 35,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 37,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 38,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 39,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 40,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 41,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_empty",
+          "rule_id": "opencode-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_empty",
+          "rule_id": "opencode-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {}
+      },
+      "multiplexer": "herdr"
+    },
     "opencode-2.1.4-ask-permission-1": {
       "native_version": "2.1.4",
       "rows": 36,

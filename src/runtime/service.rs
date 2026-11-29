@@ -9379,6 +9379,7 @@ mod tests {
                 ClaudeTranscript,
                 ClaudeAssistantLookalike,
                 ClaudeStatusLookalike,
+                OpencodeCompact,
                 MissingAnchor,
                 ModelSelector,
                 CompetingClaudeFrame,
@@ -9409,6 +9410,7 @@ mod tests {
                 after_read: Option<Paint>,
                 submitted_literal: Option<String>,
                 submitted_literals: Vec<String>,
+                transcript_history: bool,
                 lock_probe: Option<(String, crate::broker::Placement)>,
                 reads: Vec<Read>,
             }
@@ -9423,6 +9425,7 @@ mod tests {
                         after_read: None,
                         submitted_literal: None,
                         submitted_literals: Vec::new(),
+                        transcript_history: false,
                         lock_probe: None,
                         reads: Vec::new(),
                     }
@@ -9432,7 +9435,9 @@ mod tests {
                     let (cursor_row, cursor_column) = match self.backend {
                         CodingAgent::Claude => (height - 17, 2),
                         CodingAgent::Codex => (height - 3, 2),
-                        other => panic!("no native sweep harness paint for {other:?}"),
+                        CodingAgent::Opencode => {
+                            return format!("{height} {cols} {} 2 0\n", height - 12);
+                        }
                     };
                     format!("{height} {cols} {cursor_row} {cursor_column} 1\n")
                 }
@@ -9463,7 +9468,7 @@ mod tests {
                             self.claude(&mut rows, usize::from(cols), typed, cursor_free)
                         }
                         CodingAgent::Codex => self.codex(&mut rows, usize::from(cols), typed),
-                        other => panic!("no native sweep harness paint for {other:?}"),
+                        CodingAgent::Opencode => self.opencode(&mut rows, usize::from(cols), typed),
                     }
                     let body = format!(
                         "{}\n",
@@ -9564,6 +9569,9 @@ mod tests {
                 }
 
                 fn claude(&self, rows: &mut [String], cols: usize, typed: &str, cursor_free: bool) {
+                    if self.transcript_history {
+                        rows[29] = "Claude Code transcript from the previous turn".into();
+                    }
                     let mode_style = if cursor_free {
                         "38;2;255;193;7"
                     } else {
@@ -9631,7 +9639,9 @@ mod tests {
                     }
                     if matches!(
                         self.paint,
-                        Paint::ClaudeTranscript | Paint::ClaudeAssistantLookalike | Paint::ClaudeStatusLookalike
+                        Paint::ClaudeTranscript
+                            | Paint::ClaudeAssistantLookalike
+                            | Paint::ClaudeStatusLookalike
                     ) {
                         let (text, background) = if cursor_free {
                             ("38;2;255;255;255", "48;2;55;55;55")
@@ -9650,7 +9660,18 @@ mod tests {
                         } else {
                             format!("\x1b[{transcript_style};{background}m❯ \x1b[{text}m")
                         };
-                        paint_editor(rows, first, &marker, "  ", &[literal]);
+                        let continuation = if background.is_empty() {
+                            format!("  \x1b[{text}m")
+                        } else {
+                            format!("\x1b[{text};{background}m  ")
+                        };
+                        paint_editor(
+                            rows,
+                            first,
+                            &marker,
+                            &continuation,
+                            &wrapped(literal, cols - 3),
+                        );
                         return;
                     }
                     let queue = match self.paint {
@@ -9669,6 +9690,45 @@ mod tests {
                     );
                     rows[queue + echo.len()] = format!(
                         "  \x1b[{transcript_style}m⎿  Queued · {queue_keys} to send now\x1b[0m"
+                    );
+                }
+
+                fn opencode(&self, rows: &mut [String], cols: usize, typed: &str) {
+                    let gutter = "\x1b[38;2;92;156;245m┃";
+                    let padding = "\x1b[38;2;255;255;255m";
+                    let text = "\x1b[38;2;238;238;238m";
+                    let secondary = "\x1b[38;2;128;128;128m";
+                    let top = rows.len() - 12;
+                    rows[top - 1] = format!("{padding}{}\x1b[0m", " ".repeat(cols));
+                    let contents = if typed.is_empty() {
+                        vec![""]
+                    } else {
+                        wrapped(typed, cols - 3)
+                    };
+                    for (offset, content) in contents.iter().enumerate() {
+                        let pad = cols - 2 - content.len();
+                        rows[top + offset] = format!(
+                            "{gutter}{padding} {text}{content}{padding}{:pad$}\x1b[0m",
+                            ""
+                        );
+                    }
+                    let bottom = top + contents.len();
+                    rows[bottom] = format!("{padding}{}\x1b[0m", " ".repeat(cols));
+                    let pending = if self.paint == Paint::OpencodeCompact {
+                        format!(
+                            "{text}ctrl+x q{secondary} {} pending · ",
+                            self.submitted_literals.len()
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let menu = if self.paint == Paint::OpencodeCompact {
+                        String::new()
+                    } else {
+                        format!("{secondary} · {text}ctrl+p{secondary} menu")
+                    };
+                    rows[bottom + 1] = format!(
+                        "\x1b[38;2;55;90;139m🯦{padding} {text}esc stop{secondary} · {pending}\x1b[38;2;92;156;245mBuild{secondary} · {text}Seaglass{secondary} · OpenCode{menu}\x1b[0m"
                     );
                 }
             }
@@ -9747,29 +9807,52 @@ mod tests {
                     let second = run.report("goal preview two");
                     let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
                     run.tick(&mut sweep);
-                    assert!(run.notified(first.message_id), "{mux}: {:?}", run.director_diagnostics());
+                    assert!(
+                        run.notified(first.message_id),
+                        "{mux}: {:?}",
+                        run.director_diagnostics()
+                    );
                     assert!(!run.notified(second.message_id), "{mux}");
                     with_native(&run, |pane| pane.on_type = Some(Paint::CodexGoal));
                     run.clock.advance(Duration::from_secs(1));
                     run.tick(&mut sweep);
-                    assert!(run.notified(second.message_id), "{mux}: {:?}", run.director_diagnostics());
+                    assert!(
+                        run.notified(second.message_id),
+                        "{mux}: {:?}",
+                        run.director_diagnostics()
+                    );
                     for message in [&first, &second] {
                         assert_eq!(run.typings(message.message_id), 1, "{mux}");
                         assert_eq!(run.parked_until(message.message_id), None, "{mux}");
                     }
-                    let writes: Vec<_> = run.pane.events().into_iter()
+                    let writes: Vec<_> = run
+                        .pane
+                        .events()
+                        .into_iter()
                         .filter(|event| matches!(event, PaneEvent::Type(_) | PaneEvent::Submit(_)))
                         .collect();
-                    assert_eq!(writes, [
-                        PaneEvent::Type(line(&first)),
-                        PaneEvent::Submit(vec![13]),
-                        PaneEvent::Type(line(&second)),
-                        PaneEvent::Submit(vec![13]),
-                    ], "{mux}");
+                    assert_eq!(
+                        writes,
+                        [
+                            PaneEvent::Type(line(&first)),
+                            PaneEvent::Submit(vec![13]),
+                            PaneEvent::Type(line(&second)),
+                            PaneEvent::Submit(vec![13]),
+                        ],
+                        "{mux}"
+                    );
                     with_native(&run, |pane| {
-                        assert_eq!(pane.submitted_literals, [line(&first), line(&second)], "{mux}");
+                        assert_eq!(
+                            pane.submitted_literals,
+                            [line(&first), line(&second)],
+                            "{mux}"
+                        );
                     });
-                    assert!(run.director_diagnostics().is_empty(), "{mux}: {:?}", run.director_diagnostics());
+                    assert!(
+                        run.director_diagnostics().is_empty(),
+                        "{mux}: {:?}",
+                        run.director_diagnostics()
+                    );
                 }
             }
 
@@ -9777,9 +9860,24 @@ mod tests {
             fn claude_bare_editor_confirms_only_fresh_native_transcript_input() {
                 let cases = [
                     ("fresh input", None, Paint::ClaudeTranscript, true),
-                    ("stale input", Some(Paint::ClaudeTranscript), Paint::ClaudeTranscript, false),
-                    ("assistant lookalike", None, Paint::ClaudeAssistantLookalike, false),
-                    ("status lookalike", None, Paint::ClaudeStatusLookalike, false),
+                    (
+                        "stale input",
+                        Some(Paint::ClaudeTranscript),
+                        Paint::ClaudeTranscript,
+                        false,
+                    ),
+                    (
+                        "assistant lookalike",
+                        None,
+                        Paint::ClaudeAssistantLookalike,
+                        false,
+                    ),
+                    (
+                        "status lookalike",
+                        None,
+                        Paint::ClaudeStatusLookalike,
+                        false,
+                    ),
                 ];
                 for mux in ["tmux", "herdr"] {
                     for (name, pre_submit, post_submit, confirmed) in cases {
@@ -9788,6 +9886,7 @@ mod tests {
                             run.on_herdr(60, 120, 120);
                         }
                         with_native(&run, |pane| {
+                            pane.transcript_history = true;
                             pane.on_type = pre_submit;
                             pane.on_submit = Some(post_submit);
                         });
@@ -9797,11 +9896,70 @@ mod tests {
                         assert_eq!(run.pane.typed_literals(), line(&message), "{mux}: {name}");
                         assert_eq!(run.typings(message.message_id), 1, "{mux}: {name}");
                         assert_eq!(run.pane.submits(), 1, "{mux}: {name}");
-                        assert_eq!(run.notified(message.message_id), confirmed, "{mux}: {name}: {:?}", run.director_diagnostics());
-                        let uncertain = run.director_diagnostics().iter()
+                        assert_eq!(
+                            run.notified(message.message_id),
+                            confirmed,
+                            "{mux}: {name}: {:?}",
+                            run.director_diagnostics()
+                        );
+                        let uncertain = run
+                            .director_diagnostics()
+                            .iter()
                             .any(|(diagnostic, _)| diagnostic.ends_with("submit_unconfirmed"));
                         assert_eq!(uncertain, !confirmed, "{mux}: {name}");
                     }
+                }
+            }
+
+            #[test]
+            fn opencode_confirms_after_the_pending_footer_compacts_and_delivers_the_next_preview() {
+                for mux in ["tmux", "herdr"] {
+                    let mut run = native_run(CodingAgent::Opencode);
+                    if mux == "herdr" {
+                        run.on_herdr(60, 78, 78);
+                    } else {
+                        run.pane.state().cols = 80;
+                    }
+                    with_native(&run, |pane| pane.on_submit = Some(Paint::OpencodeCompact));
+                    let first = run.report("first inbox preview");
+                    let second = run.report("second inbox preview");
+                    let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
+                    run.tick(&mut sweep);
+                    assert!(
+                        run.notified(first.message_id),
+                        "{mux}: {:?}",
+                        run.director_diagnostics()
+                    );
+                    assert!(!run.notified(second.message_id), "{mux}");
+                    run.clock.advance(Duration::from_secs(1));
+                    run.tick(&mut sweep);
+                    assert!(
+                        run.notified(second.message_id),
+                        "{mux}: {:?}",
+                        run.director_diagnostics()
+                    );
+                    assert_eq!(
+                        run.pane.typed_literals(),
+                        format!("{}{}", line(&first), line(&second)),
+                        "{mux}"
+                    );
+                    assert_eq!(run.pane.submits(), 2, "{mux}");
+                    for message in [&first, &second] {
+                        assert_eq!(run.typings(message.message_id), 1, "{mux}");
+                        assert_eq!(run.parked_until(message.message_id), None, "{mux}");
+                    }
+                    with_native(&run, |pane| {
+                        assert_eq!(
+                            pane.submitted_literals,
+                            [line(&first), line(&second)],
+                            "{mux}"
+                        );
+                    });
+                    assert!(
+                        run.director_diagnostics().is_empty(),
+                        "{mux}: {:?}",
+                        run.director_diagnostics()
+                    );
                 }
             }
 
@@ -9856,9 +10014,21 @@ mod tests {
             fn scoped_initial_draft_modal_and_ambiguous_editor_leave_both_messages_pending() {
                 for (name, backend, paint, existing_draft) in [
                     (
-                        "draft",
+                        "Codex goal draft",
                         CodingAgent::Codex,
+                        Paint::CodexGoal,
+                        "operator draft",
+                    ),
+                    (
+                        "Claude draft",
+                        CodingAgent::Claude,
                         Paint::Composer,
+                        "operator draft",
+                    ),
+                    (
+                        "OpenCode compact draft",
+                        CodingAgent::Opencode,
+                        Paint::OpencodeCompact,
                         "operator draft",
                     ),
                     ("modal", CodingAgent::Codex, Paint::ModelSelector, ""),
@@ -9872,7 +10042,12 @@ mod tests {
                     let mut run = native_run(backend);
                     run.on_herdr(60, 120, 122);
                     run.pane.state().typed = existing_draft.into();
-                    with_native(&run, |pane| pane.paint = paint);
+                    with_native(&run, |pane| {
+                        pane.paint = paint;
+                        if paint == Paint::OpencodeCompact {
+                            pane.submitted_literals.push("earlier pending input".into());
+                        }
+                    });
                     let head = run.report("head");
                     let newer = run.report("newer");
                     let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
@@ -9970,6 +10145,31 @@ mod tests {
                     (run.pane.submits(), run.notified(message.message_id))
                 });
                 assert_eq!(writes, [(0, false); 2], "Claude and Codex");
+            }
+
+            #[test]
+            fn a_changed_staged_preview_gets_no_automatic_enter() {
+                for (backend, paint) in [
+                    (CodingAgent::Codex, Paint::CodexGoal),
+                    (CodingAgent::Claude, Paint::Composer),
+                    (CodingAgent::Opencode, Paint::OpencodeCompact),
+                ] {
+                    let mut run = native_run(backend);
+                    run.pane.state().human_key_after_type = Some("x");
+                    with_native(&run, |pane| {
+                        pane.on_type = Some(paint);
+                        if paint == Paint::OpencodeCompact {
+                            pane.submitted_literals.push("earlier pending input".into());
+                        }
+                    });
+                    let message = run.report("the operator edits this staged preview");
+                    let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
+                    run.tick(&mut sweep);
+                    assert_eq!(run.pane.typed_literals(), line(&message), "{backend:?}");
+                    assert_eq!(run.typings(message.message_id), 1, "{backend:?}");
+                    assert_eq!(run.pane.submits(), 0, "{backend:?}");
+                    assert!(!run.notified(message.message_id), "{backend:?}");
+                }
             }
 
             #[test]

@@ -2539,8 +2539,11 @@ mod tests {
         use super::{codex_form, native_screen};
         use crate::broker::runtime::InteractionClass;
         use crate::coding_agent::CodingAgent;
+        use crate::coding_agent::catalog::test_support::bundled_fixture_value;
         use crate::coding_agent::catalog::{CompareOutcome, LiteralFraming, ProfileCatalog};
-        use crate::coding_agent::detector::test_support::replay_as_captured;
+        use crate::coding_agent::detector::test_support::{
+            fixture_alternate, fixture_cursor, fixture_lines, fixture_size, replay_as_captured,
+        };
         use crate::coding_agent::geometry::Headroom;
         use crate::multiplexer::{DirectorScreenCapture, ScreenCapture};
         use crate::runtime::{ScreenSnapshot, TerminalState};
@@ -2580,6 +2583,30 @@ mod tests {
                 },
                 first_row,
                 end_row: height,
+            })
+            .unwrap()
+        }
+
+        fn captured(
+            fixture: &str,
+            first_row: u16,
+            change: impl FnOnce(&mut Vec<String>),
+        ) -> ScreenSnapshot {
+            let mut lines = fixture_lines(fixture);
+            change(&mut lines);
+            let size = fixture_size(fixture);
+            let value = bundled_fixture_value(fixture);
+            let cursor = fixture_cursor(value);
+            TerminalState::replay_director(&DirectorScreenCapture {
+                screen: ScreenCapture {
+                    rows: size.rows,
+                    cols: size.cols,
+                    cursor,
+                    alternate_screen: cursor.map(|_| fixture_alternate(value)),
+                    body: format!("{}\n", lines[usize::from(first_row)..].join("\n")),
+                },
+                first_row,
+                end_row: size.rows,
             })
             .unwrap()
         }
@@ -3032,19 +3059,47 @@ mod tests {
                 ("running", left, "Pursuing goal (1s)", true),
                 ("repainted", left, "Pursuing goal (5s)", true),
                 ("completed", left, "Goal achieved (6s)", true),
+                (
+                    "active token budget",
+                    left,
+                    "Pursuing goal (1.2K / 8K)",
+                    true,
+                ),
+                (
+                    "completed token budget",
+                    left,
+                    "Goal achieved (1.2K tokens)",
+                    true,
+                ),
+                (
+                    "compact queue",
+                    "  \x1b[1mtab\x1b[0m to queue",
+                    "Pursuing goal",
+                    true,
+                ),
                 ("unrelated suffix", left, "Running another command", false),
-                ("truncated left", "  \x1b[1mtab\x1b[0m to queu", "Pursuing goal (1s)", false),
-                ("unstyled left", "  tab to queue message", "Pursuing goal (1s)", false),
+                ("truncated goal", left, "Pursuing goal (1s", false),
+                (
+                    "truncated left",
+                    "  \x1b[1mtab\x1b[0m to queu",
+                    "Pursuing goal (1s)",
+                    false,
+                ),
+                (
+                    "unstyled left",
+                    "  tab to queue message",
+                    "Pursuing goal (1s)",
+                    false,
+                ),
             ];
-            let mut rows = vec![String::new(); 44];
-            rows[40] = format!("\x1b[1m›\x1b[0m {literal}");
-            rows[42] = "  GPT-6.2-Sol medium · /tmp/work · Context 0% used".into();
+            let fixture = "codex-0.171.0-preview-stalls-goal-staged-tmux-120-1";
             for (name, left, right, complete) in cases {
                 let visible_left = left.replace("\x1b[1m", "").replace("\x1b[0m", "");
                 let padding = 119 - visible_left.len() - right.len();
-                rows[43] = format!("{left}{:padding$}{right} ", "");
                 for first_row in [0, 36] {
-                    let screen = replay(&rows, 44, first_row, Some((40, 20)), Some(true));
+                    let screen = captured(fixture, first_row, |rows| {
+                        rows[43] = format!("{left}{:padding$}{right} ", "");
+                    });
                     let result = observe(CodingAgent::Codex, &screen, Some(literal));
                     assert_eq!(
                         result.comparison == Some(CompareOutcome::Complete),
@@ -3052,10 +3107,82 @@ mod tests {
                         "{name}, first row {first_row}"
                     );
                     if complete {
-                        assert_eq!(result.region, editable(40, 41), "{name}, first row {first_row}");
+                        assert_eq!(
+                            result.region,
+                            editable(40, 41),
+                            "{name}, first row {first_row}"
+                        );
                     }
                     let draft = observe(CodingAgent::Codex, &screen, None);
-                    assert_ne!(draft.kind, ObservationKind::ComposerEmpty, "{name}, first row {first_row}");
+                    assert_ne!(
+                        draft.kind,
+                        ObservationKind::ComposerEmpty,
+                        "{name}, first row {first_row}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn codex_goal_delivery_localizes_each_native_herdr_editor_phase() {
+            let literal = concat!(
+                "[cafleet msg 1 from 2 2026-11-29T04:30:32.576196+00:00] ",
+                "Delivery probe goal. Continue the current task. [cafleet] ",
+                "Resume your work if something was still running."
+            );
+            for (fixture, kind, region, comparison) in [
+                (
+                    "codex-0.171.0-preview-stalls-control-tmux-120-1",
+                    ObservationKind::ComposerEmpty,
+                    editable(40, 41),
+                    None,
+                ),
+                (
+                    "codex-0.171.0-preview-stalls-goal-empty-herdr-117-1",
+                    ObservationKind::ComposerEmpty,
+                    editable(40, 41),
+                    None,
+                ),
+                (
+                    "codex-0.171.0-preview-stalls-goal-staged-herdr-117-1",
+                    ObservationKind::ComposerText,
+                    editable(39, 41),
+                    Some(CompareOutcome::Complete),
+                ),
+                (
+                    "codex-0.171.0-preview-stalls-goal-submitted-herdr-117-1",
+                    ObservationKind::ComposerEmpty,
+                    editable(40, 41),
+                    None,
+                ),
+            ] {
+                let screen = captured(fixture, 0, |_| {});
+                let result = observe(CodingAgent::Codex, &screen, Some(literal));
+                assert_eq!(result.kind, kind, "{fixture}");
+                assert_eq!(result.region, region, "{fixture}");
+                assert_eq!(result.comparison, comparison, "{fixture}");
+            }
+        }
+
+        #[test]
+        fn codex_goal_empty_and_submitted_tmux_frames_agree_with_their_suffix() {
+            for fixture in [
+                "codex-0.171.0-preview-stalls-goal-empty-tmux-124-1",
+                "codex-0.171.0-preview-stalls-goal-submitted-tmux-124-1",
+            ] {
+                for first_row in [0, 36] {
+                    let screen = captured(fixture, first_row, |_| {});
+                    let result = observe(CodingAgent::Codex, &screen, None);
+                    assert_eq!(
+                        result.kind,
+                        ObservationKind::ComposerEmpty,
+                        "{fixture}: first row {first_row}"
+                    );
+                    assert_eq!(
+                        result.region,
+                        editable(44, 45),
+                        "{fixture}: first row {first_row}"
+                    );
                 }
             }
         }
@@ -3314,23 +3441,67 @@ mod tests {
             let mut rows = vec![String::new(); 50];
             let literal = "check the test results";
             rows[45] = "\x1b[38;2;255;255;255m".into();
-            rows[46] = format!("\x1b[38;2;92;156;245m┃\x1b[38;2;255;255;255m \x1b[38;2;238;238;238m{literal}\x1b[0m");
+            rows[46] = format!(
+                "\x1b[38;2;92;156;245m┃\x1b[38;2;255;255;255m \x1b[38;2;238;238;238m{literal}\x1b[0m"
+            );
             let cases = [
-                ("compact pending", "esc stop", "ctrl+x q", " 1 pending · ", "Build", true),
+                (
+                    "compact pending",
+                    "esc stop",
+                    "ctrl+x q",
+                    " 1 pending · ",
+                    "Build",
+                    true,
+                ),
                 ("compact busy", "esc interrupt", "", "", "Plan", true),
-                ("clipped control", "esc stop", "ctrl+x", " 1 pending · ", "Build", false),
-                ("invalid count", "esc stop", "ctrl+x q", " 0 pending · ", "Build", false),
-                ("clipped mode", "esc stop", "ctrl+x q", " 1 pending · ", "Buil", false),
-                ("shell mode", "esc stop", "ctrl+x q", " 1 pending · ", "Shell", false),
+                (
+                    "clipped control",
+                    "esc stop",
+                    "ctrl+x",
+                    " 1 pending · ",
+                    "Build",
+                    false,
+                ),
+                (
+                    "invalid count",
+                    "esc stop",
+                    "ctrl+x q",
+                    " 0 pending · ",
+                    "Build",
+                    false,
+                ),
+                (
+                    "clipped mode",
+                    "esc stop",
+                    "ctrl+x q",
+                    " 1 pending · ",
+                    "Buil",
+                    false,
+                ),
+                (
+                    "shell mode",
+                    "esc stop",
+                    "ctrl+x q",
+                    " 1 pending · ",
+                    "Shell",
+                    false,
+                ),
             ];
             for (name, busy, queue, count, mode, complete) in cases {
-                rows[48] = format!("\x1b[38;2;55;90;139m🯦\x1b[38;2;255;255;255m \x1b[38;2;238;238;238m{busy}\x1b[38;2;128;128;128m · \x1b[38;2;238;238;238m{queue}\x1b[38;2;128;128;128m{count}\x1b[38;2;92;156;245m{mode}\x1b[38;2;128;128;128m · \x1b[38;2;238;238;238mSeaglass Alpha Free\x1b[0m");
+                rows[48] = format!(
+                    "\x1b[38;2;55;90;139m🯦\x1b[38;2;255;255;255m \x1b[38;2;238;238;238m{busy}\x1b[38;2;128;128;128m · \x1b[38;2;238;238;238m{queue}\x1b[38;2;128;128;128m{count}\x1b[38;2;92;156;245m{mode}\x1b[38;2;128;128;128m · \x1b[38;2;238;238;238mSeaglass Alpha Free\x1b[0m"
+                );
+                if name == "clipped mode" {
+                    let end = rows[48].find("Buil").unwrap() + "Buil".len();
+                    rows[48].truncate(end);
+                }
                 let screen = replay(&rows, 50, 0, Some((46, 23)), Some(false));
                 let result = observe(CodingAgent::Opencode, &screen, Some(literal));
                 assert_eq!(
                     result.comparison == Some(CompareOutcome::Complete),
                     complete,
-                    "{name}: {result:?}"
+                    "{name}: {:?}",
+                    result.kind
                 );
                 if complete {
                     assert_eq!(result.region, editable(46, 47), "{name}");
@@ -3389,6 +3560,110 @@ mod tests {
             for (name, screen) in cases {
                 let result = observe(CodingAgent::Opencode, &screen, None);
                 assert_ne!(result.kind, ObservationKind::ComposerEmpty, "{name}");
+            }
+        }
+
+        #[test]
+        fn claude_native_transcript_requires_a_complete_fresh_echo() {
+            for (mux, message, timestamp, marker) in [
+                ("tmux-124", 11, "04:34:09.027778", "TMUX"),
+                ("herdr-117", 8, "04:35:56.770469", "HERDR"),
+            ] {
+                let staged = format!("claude-2.1.330-preview-stalls-staged-{mux}-1");
+                let submitted = format!("claude-2.1.330-preview-stalls-submitted-{mux}-1");
+                let literal = format!(
+                    "[cafleet msg {message} from 2 2026-11-29T{timestamp}+00:00] Synthetic delivery test. At your next turn, respond with CLAUDE-REPRO-IDLE-COLOR-{marker}-RECHECK-1. Use text only. [cafleet] Resume your work if something was still running."
+                );
+                let observation =
+                    |screen: &ScreenSnapshot| observe(CodingAgent::Claude, screen, Some(&literal));
+                let before = observation(&captured(&staged, 0, |_| {}));
+                let after = observation(&captured(&submitted, 0, |_| {}));
+                assert_eq!(before.comparison, Some(CompareOutcome::Complete), "{mux}");
+                assert_ne!(after.kind, ObservationKind::ComposerEmpty, "{mux}");
+                assert!(after.transcript_confirms(&before), "{mux}");
+
+                let transcript = fixture_lines(&submitted);
+                let stale = observation(&captured(&staged, 0, |rows| {
+                    rows[6..8].clone_from_slice(&transcript[6..8]);
+                }));
+                assert!(!after.transcript_confirms(&stale), "{mux}: stale baseline");
+                let incomplete = observation(&captured(&submitted, 0, |rows| rows[7].clear()));
+                assert!(
+                    !incomplete.transcript_confirms(&before),
+                    "{mux}: incomplete echo"
+                );
+                let repainted = observation(&captured(&submitted, 0, |rows| rows[2].clear()));
+                assert!(
+                    !repainted.transcript_confirms(&before),
+                    "{mux}: changed transcript history"
+                );
+                if mux == "tmux-124" {
+                    let clipped = observation(&captured(&staged, 5, |_| {}));
+                    assert!(
+                        !after.transcript_confirms(&clipped),
+                        "{mux}: clipped baseline"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn claude_native_queue_accepts_only_the_measured_composite_chrome_row() {
+            let fixture = "claude-2.1.330-preview-stalls-goal-queue-tmux-124-1";
+            let literal = "[cafleet msg 999 from 2 2026-11-29T04:30:02.962354+00:00] Synthetic replay preview. Keep writing.";
+            for (name, old_badge, new_badge, expected) in [
+                ("native goal", "", "", true),
+                (
+                    "unrelated status",
+                    "◎ /goal active (1m)",
+                    "◎ build active (1m)",
+                    false,
+                ),
+                (
+                    "unterminated elapsed",
+                    "◎ /goal active (1m)",
+                    "◎ /goal active (1m",
+                    false,
+                ),
+            ] {
+                let screen = captured(fixture, 0, |rows| {
+                    rows[46] = rows[46].replacen(old_badge, new_badge, 1);
+                });
+                let result = observe(CodingAgent::Claude, &screen, Some(literal));
+                assert_eq!(result.kind, ObservationKind::ComposerEmpty, "{name}");
+                assert_eq!(
+                    result.queue == DirectorQueueEvidence::Present,
+                    expected,
+                    "{name}"
+                );
+            }
+        }
+
+        #[test]
+        fn opencode_native_full_and_compact_busy_footers_localize_a_staged_preview() {
+            let literal = "check the test results";
+            for (fixture, editor) in [
+                ("opencode-2.3.2-preview-stalls-full-busy-tmux-124-1", 22),
+                (
+                    "opencode-2.3.2-preview-stalls-compact-pending-tmux-80-1",
+                    47,
+                ),
+                ("opencode-2.3.2-preview-stalls-compact-busy-herdr-78-1", 44),
+            ] {
+                let screen = captured(fixture, 0, |rows| {
+                    rows[editor] = format!(
+                        "\x1b[38;2;92;156;245m┃\x1b[38;2;255;255;255m \x1b[38;2;238;238;238m{literal}\x1b[0m"
+                    );
+                });
+                let result = observe(CodingAgent::Opencode, &screen, Some(literal));
+                assert_eq!(result.kind, ObservationKind::ComposerText, "{fixture}");
+                let top = u16::try_from(editor).unwrap();
+                assert_eq!(result.region, editable(top, top + 1), "{fixture}");
+                assert_eq!(
+                    result.comparison,
+                    Some(CompareOutcome::Complete),
+                    "{fixture}"
+                );
             }
         }
     }
