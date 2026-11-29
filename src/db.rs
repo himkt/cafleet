@@ -2026,6 +2026,66 @@ mod tests {
     }
 
     #[test]
+    fn current_wal_database_stays_compatible_during_sustained_commits() {
+        use std::sync::mpsc::{self, RecvTimeoutError};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let settings = crate::config::Settings::for_database(&dir.path().join("ongoing.db"));
+        let url = &settings.database_url;
+        let mut writer = connect(url).unwrap();
+        initialize(&mut writer, url).unwrap();
+        writer
+            .execute_batch(
+                "CREATE TABLE payload(bytes BLOB);
+                 INSERT INTO payload VALUES(zeroblob(32 * 1024 * 1024));
+                 CREATE TABLE progress(commits INTEGER);
+                 INSERT INTO progress VALUES(0);
+                 PRAGMA journal_mode=WAL;
+                 PRAGMA synchronous=OFF;
+                 PRAGMA wal_autocheckpoint=0;",
+            )
+            .unwrap();
+
+        let (started, first_commit) = mpsc::sync_channel(0);
+        let (stop, stopped) = mpsc::channel::<()>();
+        let (state, commits) = std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                for commits in 1..=3 {
+                    assert_eq!(
+                        writer
+                            .execute("UPDATE progress SET commits=?1", [commits])
+                            .unwrap(),
+                        1
+                    );
+                }
+                started.send(()).unwrap();
+                let mut commits = 3;
+                while let Err(RecvTimeoutError::Timeout) =
+                    stopped.recv_timeout(Duration::from_millis(1))
+                {
+                    writer
+                        .execute("UPDATE progress SET commits=commits+1", [])
+                        .unwrap();
+                    commits += 1;
+                }
+                commits
+            });
+            first_commit.recv().unwrap();
+            let state = classify_existing_schema(
+                url,
+                Deadline::until(Instant::now() + Duration::from_secs(1)),
+            );
+            stop.send(()).unwrap();
+            (state, worker.join().unwrap())
+        });
+        assert!(
+            matches!(state, SchemaState::Current),
+            "{state:?} after {commits} commits"
+        );
+    }
+
+    #[test]
     fn classification_distinguishes_missing_current_and_foreign_identity() {
         let mut conn = memory_conn();
         assert_eq!(classify_schema(&conn).unwrap(), Classification::Missing);
