@@ -7,8 +7,8 @@ use crate::coding_agent::ObservationKind;
 use crate::coding_agent::catalog::CompareOutcome;
 use crate::coding_agent::catalog::DirectorDelivery;
 use crate::coding_agent::detector::DirectorComposerObservation;
-use crate::coding_agent::detector::DirectorTranscriptEvidence;
 use crate::coding_agent::detector::DirectorQueueEvidence;
+use crate::coding_agent::detector::DirectorTranscriptEvidence;
 use crate::config::Settings;
 use crate::multiplexer::{DirectorCaptureWindow, Multiplexer, MuxBackend};
 use crate::runtime::control::AdmittedControlFrame;
@@ -2486,7 +2486,8 @@ impl DirectorSweep {
             return DirectorOutcome::Uncertain("write_failed");
         }
         let check_queue = baseline.queue == DirectorQueueEvidence::Absent;
-        let read_literal = (check_queue || baseline.transcript == DirectorTranscriptEvidence::Absent)
+        let read_literal = (check_queue
+            || baseline.transcript == DirectorTranscriptEvidence::Absent)
             .then_some(literal);
         let verify_until = (self.clock.now() + DIRECTOR_VERIFICATION).min(deadline);
         loop {
@@ -2497,7 +2498,8 @@ impl DirectorSweep {
                 .sample(DirectorPhase::PostSubmit(read_literal), stopped)
                 .is_ok_and(|sample| {
                     sample.observation.kind == ObservationKind::ComposerEmpty
-                        || (check_queue && sample.observation.queue == DirectorQueueEvidence::Present)
+                        || (check_queue
+                            && sample.observation.queue == DirectorQueueEvidence::Present)
                         || sample.observation.transcript_confirms(baseline)
                 });
             if stopped() {
