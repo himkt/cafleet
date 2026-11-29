@@ -3611,6 +3611,55 @@ mod tests {
                 assert_ne!(after.kind, ObservationKind::ComposerEmpty, "{mux}");
                 assert!(after.transcript_confirms(&before), "{mux}");
 
+                let effort_row = usize::from(before.region.unwrap().top - 2);
+                let effort = "◐ medium · /effort";
+                let (gray, trailing_spaces) = if mux == "tmux-124" {
+                    ("38;5;246", "  ")
+                } else {
+                    ("38;2;153;153;153", "")
+                };
+                let padding = usize::from(fixture_size(&staged).cols) - effort.chars().count() - 2;
+                let native_effort = format!(
+                    "{:padding$}\x1b[{gray}m{effort}\x1b[0m{trailing_spaces}",
+                    ""
+                );
+                let unstyled_effort = format!("{:padding$}{effort}{trailing_spaces}", "");
+                for (name, row, line, confirmed) in [
+                    (
+                        "native effort chrome",
+                        effort_row,
+                        native_effort.as_str(),
+                        true,
+                    ),
+                    (
+                        "unstyled effort text",
+                        effort_row,
+                        unstyled_effort.as_str(),
+                        false,
+                    ),
+                    (
+                        "relocated effort text",
+                        effort_row - 1,
+                        native_effort.as_str(),
+                        false,
+                    ),
+                ] {
+                    let baseline = observation(&captured(&staged, 0, |rows| {
+                        rows[effort_row].clear();
+                        rows[row] = line.into();
+                    }));
+                    assert_eq!(
+                        baseline.comparison,
+                        Some(CompareOutcome::Complete),
+                        "{mux}: {name}"
+                    );
+                    assert_eq!(
+                        after.transcript_confirms(&baseline),
+                        confirmed,
+                        "{mux}: {name}"
+                    );
+                }
+
                 let transcript = fixture_lines(&submitted);
                 let stale = observation(&captured(&staged, 0, |rows| {
                     rows[6..8].clone_from_slice(&transcript[6..8]);

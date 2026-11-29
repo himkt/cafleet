@@ -9376,6 +9376,7 @@ mod tests {
             enum Paint {
                 Composer,
                 CodexGoal,
+                ClaudeEffort,
                 ClaudeTranscript,
                 ClaudeAssistantLookalike,
                 ClaudeStatusLookalike,
@@ -9619,10 +9620,20 @@ mod tests {
                     };
                     paint_editor(rows, first, prompt, "  ", &content);
                     if first > 1 {
-                        rows[first - 2] = format!(
-                            "{:76}\x1b[{mode_style}mUpdate available · run mise upgrade claude\x1b[0m",
-                            ""
-                        );
+                        rows[first - 2] = if self.paint == Paint::ClaudeEffort {
+                            let status = "◐ medium · /effort";
+                            let padding = cols - status.chars().count() - 2;
+                            let trailing_spaces = if cursor_free { "" } else { "  " };
+                            format!(
+                                "{:padding$}\x1b[{transcript_style}m{status}\x1b[0m{trailing_spaces}",
+                                ""
+                            )
+                        } else {
+                            format!(
+                                "{:76}\x1b[{mode_style}mUpdate available · run mise upgrade claude\x1b[0m",
+                                ""
+                            )
+                        };
                     }
                     let mode_hint = if self.paint == Paint::ForgedClaudeModeFooter {
                         " · ← for agents"
@@ -9860,6 +9871,12 @@ mod tests {
             fn claude_bare_editor_confirms_only_fresh_native_transcript_input() {
                 let cases = [
                     ("fresh input", None, Paint::ClaudeTranscript, true),
+                    (
+                        "fresh input after the effort status clears",
+                        Some(Paint::ClaudeEffort),
+                        Paint::ClaudeTranscript,
+                        true,
+                    ),
                     (
                         "stale input",
                         Some(Paint::ClaudeTranscript),
