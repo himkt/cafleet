@@ -36,7 +36,9 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ matrix.task }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-${{ matrix.task }}-
       - if: matrix.task == 'lint'
-        run: mise //:lint
+        run: mise exec -- cargo clippy --all-targets -- -D warnings
+      - if: matrix.task == 'lint' && runner.os == 'Linux'
+        run: mise exec -- cargo fmt --check
       - if: matrix.task == 'test'
         run: mise //:test
         env:

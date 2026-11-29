@@ -33,7 +33,7 @@ mise //:install
 cafleet setup
 ```
 
-Use `mise tasks --all` as the task registry. The root `mise.toml` pins tools, owns the Rust tasks and selects the documentation site's task file through `monorepo.config_roots`. Run Rust validation with `mise //:test` and `mise //:lint`; `mise //:coverage` reports line coverage of the inline unit tests. CI runs `mise //:lint` and `mise //:test` on Linux and macOS, with `CARGO_PROFILE_TEST_OPT_LEVEL=1` on its test runs; local runs keep opt-level 0 for faster incremental rebuilds. The release build needs Rust and embedded skills/presets. Reinstall the binary after Rust changes to use them.
+Use `mise tasks --all` as the task registry. The root `mise.toml` pins tools, owns the Rust tasks and selects the documentation site's task file through `monorepo.config_roots`. Run Rust validation with `mise //:test` and `mise //:lint`. Use `mise //:coverage` to report line coverage of the inline unit tests. CI runs Clippy and `mise //:test` on Linux and macOS, and checks formatting on Linux. CI sets `CARGO_PROFILE_TEST_OPT_LEVEL=1` for tests. Local tests use opt-level 0 for faster incremental rebuilds. The release build needs Rust and embedded skills/presets. Reinstall the binary after Rust changes to use them.
 
 ### Installing the skills from your checkout
 
