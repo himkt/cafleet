@@ -105,6 +105,7 @@ pub(crate) struct DirectorTranscriptAnchor {
     viewport: (u16, u16, u16),
     first_row: u16,
     history: Vec<String>,
+    appended_rows: usize,
 }
 
 impl DirectorTranscriptAnchor {
@@ -112,19 +113,23 @@ impl DirectorTranscriptAnchor {
         if self.viewport != before.viewport || self.first_row > before.first_row {
             return false;
         }
-        if self.history == before.history {
-            return true;
+        let Some(clipped_rows) = before.history.len().checked_sub(self.history.len()) else {
+            return false;
+        };
+        let displacement = usize::from(before.first_row - self.first_row) + clipped_rows;
+        if displacement > self.appended_rows || !before.history.ends_with(&self.history) {
+            return false;
         }
         // The terminal can scroll old rows off the top. A repeated overlap cannot identify
         // which occurrence preceded the newly painted input.
-        self.first_row == 0
-            && before.history.ends_with(&self.history)
-            && before
-                .history
-                .windows(self.history.len())
-                .filter(|rows| *rows == self.history)
-                .nth(1)
-                .is_none()
+        clipped_rows == 0
+            || (self.first_row == 0
+                && before
+                    .history
+                    .windows(self.history.len())
+                    .filter(|rows| *rows == self.history)
+                    .nth(1)
+                    .is_none())
     }
 }
 
@@ -642,46 +647,81 @@ impl<'a> DirectorRows<'a> {
             && self.cell_at_text(row, "f2").is_some_and(vt100::Cell::bold)
     }
 
-    fn codex_queue_hint(&self, row: u16) -> bool {
+    fn codex_queue_hint(&self, row: u16) -> Option<bool> {
         let text = self.at(row);
-        let Some(tail) = text
-            .strip_prefix("  tab to queue message")
-            .or_else(|| text.strip_prefix("  tab to queue"))
-        else {
-            return false;
-        };
-        if !(2..5).all(|col| self.cell(row, col).bold()) {
-            return false;
+        if !text.trim_start_matches(' ').starts_with("tab to ") {
+            return None;
         }
-        let label = tail.trim_start_matches(' ');
-        tail.is_empty()
-            || (label.len() < tail.len()
-                && (label.starts_with("⚠ ") && self.codex_warning_footer(row)
-                    || self.codex_goal_slot(row, text, label)))
+        let tail = text
+            .strip_prefix("  tab to queue message")
+            .or_else(|| text.strip_prefix("  tab to queue"));
+        Some(tail.is_some_and(|tail| {
+            let label = tail.trim_start_matches(' ');
+            (2..5).all(|col| {
+                let key = self.cell(row, col);
+                key.bold() && !key.dim() && !key.inverse()
+            }) && (tail.is_empty()
+                || (label.len() < tail.len()
+                    && (label.starts_with("⚠ ") && self.codex_warning_footer(row)
+                        || self.codex_right_slot(row, text, label))))
+        }))
     }
 
-    fn codex_goal_slot(&self, row: u16, text: &str, label: &str) -> bool {
+    fn codex_right_slot(&self, row: u16, text: &str, label: &str) -> bool {
+        use unicode_width::UnicodeWidthStr;
+
+        const TOKENS: &str = r"(?:[0-9]+|[0-9]+(?:\.[0-9]{1,2})?[KMBT])";
         static LABEL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             let time = r"(?:[0-9]+[sm]|[0-9]+h(?: [0-9]+m)?|[0-9]+d [0-9]+h [0-9]+m)";
-            let tokens = r"(?:[0-9]+|[0-9]+(?:\.[0-9]{1,2})?[KMBT])";
             regex::Regex::new(&format!(
-                r"\A(?:Pursuing goal(?: \((?:{time}|{tokens} / {tokens})\))?|Goal achieved(?: \((?:{time}|{tokens} tokens)\))?)\z"
+                r"\A(?:Pursuing goal(?: \((?:{time}|{TOKENS} / {TOKENS})\))?|Goal achieved(?: \((?:{time}|{TOKENS} tokens)\))?)\z"
             ))
             .expect("valid Codex goal label grammar")
         });
+        static CONTEXT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(&format!(
+                r"\A(?:(?:0|[1-9][0-9]?|100)% context left|{TOKENS} used)\z"
+            ))
+            .expect("valid Codex context usage grammar")
+        });
         if !matches!(
-            usize::from(self.screen.painted_cols).checked_sub(text.len()),
+            usize::from(self.screen.painted_cols).checked_sub(text.width()),
             Some(0 | 1)
-        ) || !LABEL.is_match(label)
-        {
+        ) {
             return false;
         }
-        let before = &text[..text.len() - label.len()];
-        let foreground = self.cell(row, before.len() as u16).fgcolor();
-        matches!(foreground, vt100::Color::Default | vt100::Color::Idx(5))
-            && self.text_cells(row, before, label).all(|cell| {
-                cell.fgcolor() == foreground && !cell.bold() && !cell.dim() && !cell.inverse()
+        let secondary = self.cell(row, 5).fgcolor();
+        let has_style = |before, field, foreground| {
+            self.text_cells(row, before, field).all(|cell| {
+                cell.fgcolor() == foreground
+                    && cell.bgcolor() == vt100::Color::Default
+                    && !cell.bold()
+                    && !cell.dim()
+                    && !cell.inverse()
             })
+        };
+        let slot_start = text.len() - label.len();
+        if CONTEXT.is_match(label) {
+            return has_style(&text[..slot_start], label, secondary);
+        }
+        let goal = if let Some((goal, context)) = label.split_once(" · ") {
+            if !CONTEXT.is_match(context)
+                || !has_style(
+                    &text[..slot_start + goal.len()],
+                    &label[goal.len()..],
+                    secondary,
+                )
+            {
+                return false;
+            }
+            goal
+        } else {
+            label
+        };
+        LABEL.is_match(goal)
+            && [vt100::Color::Default, vt100::Color::Idx(5)]
+                .into_iter()
+                .any(|foreground| has_style(&text[..slot_start], goal, foreground))
     }
 
     fn codex_status_items(&self, row: u16) -> bool {
@@ -714,10 +754,12 @@ impl<'a> DirectorRows<'a> {
         let mut items = false;
         let mut anchor = false;
         for row in first..self.range().end {
-            if self.codex_shortcuts(row)
-                || self.codex_warning_footer(row)
-                || self.codex_queue_hint(row)
-            {
+            if let Some(verified) = self.codex_queue_hint(row) {
+                if !verified {
+                    return false;
+                }
+                anchor = true;
+            } else if self.codex_shortcuts(row) || self.codex_warning_footer(row) {
                 anchor = true;
             } else if !anchor && self.codex_status_items(row) {
                 items = true;
@@ -1112,39 +1154,58 @@ impl<'a> DirectorRows<'a> {
         Unavailable
     }
 
-    fn claude_effort_chrome(&self, row: u16, opening: u16) -> bool {
+    fn claude_transcript_chrome(&self, row: u16, opening: u16) -> bool {
         use unicode_width::UnicodeWidthStr;
         use vt100::Color::{Default, Idx, Rgb};
 
         const EFFORT: &str = "◐ medium · /effort";
         let text = self.at(row);
-        let Some(padding) = text.strip_suffix(EFFORT) else {
-            return false;
-        };
-        if padding.is_empty()
-            || !padding.bytes().all(|byte| byte == b' ')
-            || text.width() + 2 != self.at(opening).width()
-        {
+        let content = text.trim_start_matches(' ');
+        let padding = &text[..text.len() - content.len()];
+        if padding.is_empty() || text.width() + 2 != self.at(opening).width() {
             return false;
         }
-        [Idx(246), Rgb(153, 153, 153)].into_iter().any(|color| {
-            self.text_cells(row, padding, EFFORT).all(|cell| {
-                cell.fgcolor() == color
-                    && cell.bgcolor() == Default
-                    && !cell.bold()
-                    && !cell.dim()
-                    && !cell.inverse()
+        let (effort, update_prefix) = match content.strip_suffix(CLAUDE_UPDATE_HINT) {
+            None if content == EFFORT => (EFFORT, None),
+            Some("") => ("", Some(padding)),
+            Some(prefix) if prefix.strip_suffix(" · ") == Some(EFFORT) => {
+                let update_prefix = &text[..text.len() - CLAUDE_UPDATE_HINT.len()];
+                (&prefix[..prefix.len() - 1], Some(update_prefix))
+            }
+            _ => return false,
+        };
+        let native_style = |cell: &vt100::Cell, color| {
+            cell.fgcolor() == color && cell.bgcolor() == Default && !cell.dim() && !cell.inverse()
+        };
+        [(Idx(246), Idx(220)), (Rgb(153, 153, 153), Rgb(255, 193, 7))]
+            .into_iter()
+            .any(|(gray, yellow)| {
+                self.text_cells(row, padding, effort)
+                    .all(|cell| native_style(cell, gray) && !cell.bold())
+                    && update_prefix.is_none_or(|prefix| {
+                        (effort.is_empty()
+                            || self
+                                .text_cells(row, &prefix[..prefix.len() - 1], " ")
+                                .all(|cell| native_style(cell, Default) && !cell.bold()))
+                            && self
+                                .text_cells(row, prefix, CLAUDE_UPDATE_HINT)
+                                .all(|cell| native_style(cell, yellow))
+                    })
             })
-        })
     }
 
-    fn claude_transcript_anchor(&self, end: u16) -> Option<DirectorTranscriptAnchor> {
+    fn claude_transcript_anchor(
+        &self,
+        end: u16,
+        appended_rows: usize,
+    ) -> Option<DirectorTranscriptAnchor> {
         let first_row = (0..end).find(|&row| !self.at(row).is_empty())?;
         let last_row = (first_row..end).rfind(|&row| !self.at(row).is_empty())?;
         Some(DirectorTranscriptAnchor {
             viewport: (self.screen.rows, self.screen.cols, self.screen.painted_cols),
             first_row,
             history: self.text[usize::from(first_row)..=usize::from(last_row)].to_vec(),
+            appended_rows,
         })
     }
 
@@ -1198,27 +1259,28 @@ impl<'a> DirectorRows<'a> {
             return (Unavailable, None);
         }
         let opening = top - 1;
+        let end = if opening > 0 && self.claude_transcript_chrome(opening - 1, opening) {
+            opening - 1
+        } else {
+            opening
+        };
         let mut latest = true;
-        for row in (0..opening).rev() {
-            if let Some(input) = self.claude_transcript_input(row, opening) {
+        for row in (0..end).rev() {
+            if let Some(input) = self.claude_transcript_input(row, end) {
                 if matches_word_wrapped_rows(literal, &input) {
-                    let anchor = (latest && cleared)
-                        .then(|| self.claude_transcript_anchor(row))
-                        .flatten();
+                    let anchor = if latest && cleared {
+                        let appended_rows =
+                            (row..end).filter(|&row| !self.at(row).is_empty()).count();
+                        self.claude_transcript_anchor(row, appended_rows)
+                    } else {
+                        None
+                    };
                     return (Present, anchor);
                 }
                 latest = false;
             }
         }
-        let end = if opening > 0
-            && (self.claude_update_hint(opening - 1, false).is_some()
-                || self.claude_effort_chrome(opening - 1, opening))
-        {
-            opening - 1
-        } else {
-            opening
-        };
-        match self.claude_transcript_anchor(end) {
+        match self.claude_transcript_anchor(end, 0) {
             Some(anchor) => (Absent, Some(anchor)),
             None => (Unavailable, None),
         }
@@ -1860,7 +1922,8 @@ impl Detector {
                     && rows.opencode_empty_padding(editable.top)));
         if empty
             && locator == DirectorComposerLocator::CodexEditor
-            && (editable.bottom + 1..screen.covered_rows.end).any(|row| rows.codex_queue_hint(row))
+            && (editable.bottom + 1..screen.covered_rows.end)
+                .any(|row| rows.codex_queue_hint(row) == Some(true))
         {
             return Ok(DirectorComposerObservation::without_editor(
                 ObservationKind::Unknown,
