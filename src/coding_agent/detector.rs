@@ -684,12 +684,12 @@ impl<'a> DirectorRows<'a> {
             ))
             .expect("valid Codex context usage grammar")
         });
-        if !matches!(
-            usize::from(self.screen.painted_cols).checked_sub(text.width()),
-            Some(0 | 1)
-        ) {
+        let Some(inset @ 0..=2) = usize::from(self.screen.painted_cols).checked_sub(text.width())
+        else {
             return false;
-        }
+        };
+        let context_inset =
+            inset <= 1 || (self.screen.cursor.is_none() && self.screen.alternate_screen.is_none());
         let secondary = self.cell(row, 5).fgcolor();
         let has_style = |before, field, foreground| {
             self.text_cells(row, before, field).all(|cell| {
@@ -702,10 +702,11 @@ impl<'a> DirectorRows<'a> {
         };
         let slot_start = text.len() - label.len();
         if CONTEXT.is_match(label) {
-            return has_style(&text[..slot_start], label, secondary);
+            return context_inset && has_style(&text[..slot_start], label, secondary);
         }
         let goal = if let Some((goal, context)) = label.split_once(" · ") {
-            if !CONTEXT.is_match(context)
+            if !context_inset
+                || !CONTEXT.is_match(context)
                 || !has_style(
                     &text[..slot_start + goal.len()],
                     &label[goal.len()..],
@@ -716,6 +717,9 @@ impl<'a> DirectorRows<'a> {
             }
             goal
         } else {
+            if inset > 1 {
+                return false;
+            }
             label
         };
         LABEL.is_match(goal)
@@ -1186,7 +1190,10 @@ impl<'a> DirectorRows<'a> {
                         (effort.is_empty()
                             || self
                                 .text_cells(row, &prefix[..prefix.len() - 1], " ")
-                                .all(|cell| native_style(cell, Default) && !cell.bold()))
+                                .all(|cell| {
+                                    !cell.bold()
+                                        && (native_style(cell, Default) || native_style(cell, gray))
+                                }))
                             && self
                                 .text_cells(row, prefix, CLAUDE_UPDATE_HINT)
                                 .all(|cell| native_style(cell, yellow))
