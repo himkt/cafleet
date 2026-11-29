@@ -1386,7 +1386,9 @@ impl DirectorSweepThread {
                 {
                     sweep.storage_unavailable(&cause);
                 }
-                clock.sleep(DIRECTOR_SWEEP_IDLE);
+                if !stopping.load(Ordering::Acquire) {
+                    clock.sleep(DIRECTOR_SWEEP_IDLE);
+                }
             }
         });
         Self {
@@ -5307,6 +5309,29 @@ pub(crate) mod test_support {
                 Self::synthetic_with(paint, |_| {})
             }
 
+            pub(crate) fn unverified_with_interrupt(marker: &str) -> Self {
+                let catalog = crate::coding_agent::catalog::test_support::load(
+                    &crate::coding_agent::catalog::test_support::synthetic_definitions(),
+                )
+                .unwrap();
+                let native = NativeScreen {
+                    backend: CodingAgent::Codex,
+                    version: crate::coding_agent::catalog::test_support::VERSION.into(),
+                    size: TerminalSize { rows: 24, cols: 80 },
+                };
+                let mut runner =
+                    Self::build(&catalog, native, SYNTHETIC_EMPTY.to_vec(), None, None);
+                runner.child.interrupt = Some((
+                    marker.as_bytes().to_vec(),
+                    crate::runtime::service::test_support::input_service::FORM.to_vec(),
+                ));
+                runner
+            }
+
+            pub(crate) fn clear_synthetic_screen(&mut self) {
+                self.child.draw(SYNTHETIC_EMPTY.to_vec());
+            }
+
             /// [`Runner::synthetic`] with its composer capability adjusted by `change`.
             pub(crate) fn synthetic_with(
                 paint: Rc<Cell<Paint>>,
@@ -5965,6 +5990,50 @@ mod tests {
                 }
             }
         }
+        #[test]
+        fn control_client_exchanges_health_over_the_private_runner_socket() {
+            let mut fixture = ServiceFixture::new(false);
+            let started = fixture.start_running();
+            let run = storage::get_run(&fixture.fixture.conn, fixture.fixture.run.run_id).unwrap();
+            let health = crate::runtime::control::probe_health(
+                &run,
+                Instant::now() + Duration::from_secs(2),
+                &crate::time::SystemClock,
+            )
+            .unwrap();
+            assert_eq!(health.child, Some(started.child));
+            fixture.finish();
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn darwin_child_start_identity_preserves_raw_timeval_precision() {
+            use crate::runtime::process::test_support::raw_darwin_start_time;
+
+            for _ in 0..3 {
+                let mut fixture = ServiceFixture::new(false);
+                let started = fixture.start_running();
+                let pid = started.child.pid;
+                let (seconds, micros) = raw_darwin_start_time(pid);
+                if micros == 0 {
+                    fixture.finish();
+                    continue;
+                }
+
+                let expected = format!("{seconds}:{micros}");
+                let run =
+                    storage::get_run(&fixture.fixture.conn, fixture.fixture.run.run_id).unwrap();
+                assert_eq!(run.child_pid, Some(pid));
+                assert_eq!(run.child_start_identity.as_deref(), Some(expected.as_str()));
+                let child = fixture.health().child.expect("the fixture child is live");
+                assert_eq!(child.pid, pid);
+                assert_eq!(child.start_identity, expected);
+                fixture.finish();
+                return;
+            }
+            panic!("three Darwin fixture children started on an exact second");
+        }
+
         #[test]
         fn control_invalid_protocol_versions_leave_the_running_child_available() {
             let mut fixture = ServiceFixture::new(false);
@@ -6684,36 +6753,11 @@ mod tests {
                 .collect()
         }
 
-        fn typed_count(fixture: &ServiceFixture, text: &str) -> usize {
-            lines(fixture)
-                .iter()
-                .filter(|typed| typed.contains(text))
-                .count()
-        }
-
         fn wait_for(until: Instant, what: &str, mut done: impl FnMut() -> bool) {
             while !done() {
                 assert!(Instant::now() < until, "{what}");
                 std::thread::sleep(Duration::from_millis(5));
             }
-        }
-
-        /// The receipt-free delivery results the run published for `message_id`.
-        fn preview_results(fixture: &ServiceFixture, message_id: i64) -> Vec<Value> {
-            fixture
-                .fixture
-                .conn
-                .prepare(
-                    "SELECT payload_json FROM member_runtime_events WHERE run_id=?1 AND kind='input_delivery_result' AND json_extract(payload_json,'$.message_id')=?2 AND json_type(payload_json,'$.input_id')='null' ORDER BY event_seq",
-                )
-                .unwrap()
-                .query_map(
-                    rusqlite::params![fixture.fixture.run.run_id, message_id],
-                    |row| row.get::<_, String>(0),
-                )
-                .unwrap()
-                .map(|text| serde_json::from_str(&text.unwrap()).unwrap())
-                .collect()
         }
 
         /// Types `barrier` and waits for its journal line, which also carries any literal the
@@ -6758,30 +6802,40 @@ mod tests {
         #[test]
         fn an_unverified_run_stamps_an_uncertain_preview_before_publishing_it_and_never_retypes_it()
         {
-            with_sweeping_input_service_catalog(
-                Duration::from_secs(120),
-                true,
-                without_composer_verification,
-                |fixture, until| {
-                    let message = send(fixture, &format!("unverified preview {FORM_MID_WRITE}"));
-                    wait_for(until, "the stopped preview publishes its result", || {
-                        !preview_results(fixture, message.message_id).is_empty()
-                    });
-                    assert!(
-                        notified_at(fixture, message.message_id).is_some(),
-                        "the stamp precedes the published result"
-                    );
-                    clear_with_barrier(fixture, until);
-                    std::thread::sleep(SWEEP_WINDOW);
-                    assert_eq!(
-                        typed_count(fixture, &line(&message)),
-                        1,
-                        "{:?}",
-                        lines(fixture)
-                    );
-                    assert_eq!(preview_results(fixture, message.message_id).len(), 1);
-                },
+            use crate::runtime::service::test_support::scenario::{Runner, Step};
+
+            const BODY: &str = FORM_MID_WRITE;
+            let mut runner = Runner::unverified_with_interrupt(FORM_MID_WRITE);
+            runner
+                .fixture
+                .conn
+                .execute_batch(
+                    "CREATE TRIGGER require_preview_stamp BEFORE UPDATE OF payload_json ON member_runtime_events
+                 WHEN NEW.kind = 'input_delivery_result' AND (
+                     SELECT notified_at FROM messages
+                     WHERE message_id = json_extract(NEW.payload_json, '$.message_id')
+                 ) IS NULL
+                 BEGIN SELECT RAISE(ABORT, 'preview result requires an existing stamp'); END;",
+                )
+                .unwrap();
+            runner.settle();
+            runner.step(Step::Message(BODY));
+            runner.run_for(SWEEP_WINDOW);
+            assert!(
+                runner.notified(BODY),
+                "the stamp precedes the published result"
             );
+            let results = runner.payloads("input_delivery_result");
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0]["message_id"], runner.message(BODY).message_id);
+            assert_eq!(results[0]["input_id"], Value::Null);
+            assert_eq!(results[0]["delivery"]["status"], "uncertain");
+            runner.clear_synthetic_screen();
+            runner.run_for(SWEEP_WINDOW);
+            assert_eq!(runner.typed(&runner.preview_line(BODY)), 1);
+            assert_eq!(runner.typings(BODY), 1);
+            assert_eq!(runner.payloads("input_delivery_result"), results);
+            runner.finish();
         }
 
         /// Stops a prompt mid-write with a detected form, clears the form, then checks that
@@ -9036,7 +9090,8 @@ mod tests {
                 pane: FakePane,
                 entered: RefCell<Option<mpsc::Sender<()>>>,
                 release: mpsc::Receiver<()>,
-                timeouts: Arc<Mutex<Vec<(String, Duration)>>>,
+                capture_timeout: Arc<Mutex<Option<Duration>>>,
+                clock: Arc<TestClock>,
             }
 
             impl CommandRunner for HungPane {
@@ -9049,12 +9104,7 @@ mod tests {
                 }
 
                 fn run_for(&self, argv: &[String], timeout: Duration) -> Result<String, RunError> {
-                    let command = argv[3].clone();
-                    self.timeouts
-                        .lock()
-                        .unwrap()
-                        .push((command.clone(), timeout));
-                    match command.as_str() {
+                    match argv[3].as_str() {
                         "display-message" => {
                             if let Some(entered) = self.entered.borrow_mut().take() {
                                 entered.send(()).unwrap();
@@ -9063,7 +9113,14 @@ mod tests {
                             self.pane.run(argv)
                         }
                         "capture-pane" => {
-                            std::thread::sleep(timeout);
+                            assert!(
+                                self.capture_timeout
+                                    .lock()
+                                    .unwrap()
+                                    .replace(timeout)
+                                    .is_none()
+                            );
+                            self.clock.advance(timeout);
                             Err(RunError::Timeout)
                         }
                         _ => self.pane.run(argv),
@@ -9083,92 +9140,62 @@ mod tests {
                     .expect("the sweep thread stops and joins");
             }
 
-            /// The capture timeout and join instant of a sweep handed the shutdown deadline
-            /// `shutdown` builds while its first capture is in flight: the pane's first metadata
-            /// read blocks until after the handoff, then its capture hangs for its timeout.
-            fn shutdown_mid_capture(
-                run: &DirectorRun,
-                clock: Arc<dyn Clock>,
-                shutdown: impl FnOnce() -> Instant,
-            ) -> (Duration, Instant) {
+            #[test]
+            fn stop_and_join_returns_by_the_shutdown_deadline_with_the_in_flight_attempt_clipped() {
+                let mut run = DirectorRun::new();
+                let message = run.report("in flight at shutdown");
+                let clock = run.clock.clone();
                 let (entered_tx, entered) = mpsc::channel();
                 let (release, release_rx) = mpsc::channel();
-                let timeouts = Arc::new(Mutex::new(Vec::new()));
-                let recorded = timeouts.clone();
+                let capture_timeout = Arc::new(Mutex::new(None));
+                let recorded = capture_timeout.clone();
+                let pane_clock = clock.clone();
                 let thread = DirectorSweepThread::start_with_runner(
-                    format!("sqlite:///{}", database_path(run)),
+                    format!("sqlite:///{}", database_path(&run)),
                     run.fixture.run.clone(),
                     delivering(),
-                    clock,
+                    clock.clone(),
                     run.diagnostics.clone(),
                     move || {
                         Rc::new(HungPane {
                             pane: FakePane::new(),
                             entered: RefCell::new(Some(entered_tx)),
                             release: release_rx,
-                            timeouts: recorded,
+                            capture_timeout: recorded,
+                            clock: pane_clock,
                         }) as Rc<dyn CommandRunner>
                     },
                 );
                 entered
                     .recv_timeout(Duration::from_secs(10))
                     .expect("the attempt reaches its first capture");
-                let shutdown = shutdown();
+                let shutdown = clock.now() + Duration::from_millis(600);
+                let stopping = thread.stop.clone();
                 let (joined, done) = mpsc::channel();
                 std::thread::spawn(move || {
                     thread.stop_and_join(shutdown);
-                    joined.send(Instant::now()).unwrap();
+                    joined.send(()).unwrap();
                 });
-                std::thread::sleep(Duration::from_millis(100));
+                let handoff_limit = Instant::now() + Duration::from_secs(10);
+                while !stopping.load(Ordering::Acquire) {
+                    assert!(
+                        Instant::now() < handoff_limit,
+                        "the stop request is published"
+                    );
+                    std::thread::yield_now();
+                }
+                clock.advance(Duration::from_millis(100));
                 release.send(()).unwrap();
-                let joined_at = done
-                    .recv_timeout(Duration::from_secs(10))
+                done.recv_timeout(Duration::from_secs(10))
                     .expect("the sweep thread stops and joins");
-                let capture = timeouts
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .find(|(command, _)| command == "capture-pane")
-                    .map(|(_, timeout)| *timeout)
-                    .expect("the in-flight capture ran");
-                (capture, joined_at)
-            }
-
-            #[test]
-            fn stop_and_join_returns_by_the_shutdown_deadline_with_the_in_flight_attempt_clipped() {
-                let mut run = DirectorRun::new();
-                let message = run.report("in flight at shutdown");
-                let shutdown = Instant::now() + Duration::from_millis(600);
-                let (capture, joined_at) = shutdown_mid_capture(
-                    &run,
-                    Arc::new(crate::time::SystemClock) as Arc<dyn Clock>,
-                    || shutdown,
+                assert_eq!(
+                    *capture_timeout.lock().unwrap(),
+                    Some(Duration::from_millis(500))
                 );
-                assert!(
-                    joined_at <= shutdown + Duration::from_millis(250),
-                    "joined {:?} after the shutdown deadline",
-                    joined_at.saturating_duration_since(shutdown)
-                );
-                assert!(
-                    capture <= Duration::from_millis(500),
-                    "the in-flight capture runs under the clipped deadline: {capture:?}"
-                );
-                assert!(!run.notified(message.message_id));
-            }
-
-            #[test]
-            fn the_subprocess_clip_measures_the_shutdown_deadline_on_the_injected_clock() {
-                let mut run = DirectorRun::new();
-                let message = run.report("in flight at a virtual shutdown");
-                let clock = run.clock.clone();
-                let (capture, _) =
-                    shutdown_mid_capture(&run, run.clock.clone() as Arc<dyn Clock>, move || {
-                        clock.now() + Duration::from_millis(600)
-                    });
-                assert!(
-                    !capture.is_zero() && capture <= Duration::from_millis(600),
-                    "the capture timeout is the virtual time left before the shutdown deadline: \
-                     {capture:?}"
+                assert_eq!(
+                    clock.now(),
+                    shutdown,
+                    "the timed-out sweep joins at the deadline without an idle sleep"
                 );
                 assert!(!run.notified(message.message_id));
             }
