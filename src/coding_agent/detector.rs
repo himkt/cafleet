@@ -3216,6 +3216,81 @@ mod tests {
         }
 
         #[test]
+        fn codex_queue_footer_uses_native_fields_for_initial_and_staged_checks() {
+            let literal = "review the changes";
+            let queue = "  tab to queue message";
+            let left = queue.replacen("tab", "\x1b[1mtab\x1b[0m", 1);
+            let right_width = 119 - queue.len();
+            let goal = "Goal achieved (1.2K tokens)";
+            let active_goal = "Pursuing goal (1s)";
+            let context = "100% context left";
+            let goal_padding = right_width - format!("{active_goal} · {context}").chars().count();
+            let cases = [
+                (
+                    "unstyled tab with token suffix",
+                    format!("{queue}{goal:>right_width$} "),
+                    false,
+                    false,
+                ),
+                (
+                    "misplaced goal with token suffix",
+                    format!("{left}   {goal}"),
+                    false,
+                    false,
+                ),
+                (
+                    "right-aligned goal with token suffix",
+                    format!("{left}{goal:>right_width$} "),
+                    false,
+                    true,
+                ),
+                (
+                    "right-aligned context after goal",
+                    format!(
+                        "{left}{:goal_padding$}\x1b[38;5;5m{active_goal}\x1b[39m · {context} ",
+                        ""
+                    ),
+                    false,
+                    true,
+                ),
+                (
+                    "right-aligned context alone",
+                    format!("{left}{context:>right_width$} "),
+                    false,
+                    true,
+                ),
+                (
+                    "shortcut footer with context",
+                    format!("{}{context:>87} ", codex_footer()),
+                    true,
+                    true,
+                ),
+            ];
+            for (name, footer, empty, complete) in cases {
+                for start in [0, 36] {
+                    let mut rows = vec![String::new(); 44];
+                    rows[43] = footer.clone();
+                    rows[41] = "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m".into();
+                    let initial = replay(&rows, 44, start, Some((41, 2)), Some(true));
+                    assert_eq!(
+                        observe(CodingAgent::Codex, &initial, None).kind
+                            == ObservationKind::ComposerEmpty,
+                        empty,
+                        "{name}, first row {start}"
+                    );
+                    rows[41] = format!("\x1b[1m›\x1b[0m {literal}");
+                    let staged = replay(&rows, 44, start, Some((41, 20)), Some(true));
+                    assert_eq!(
+                        observe(CodingAgent::Codex, &staged, Some(literal)).comparison
+                            == Some(CompareOutcome::Complete),
+                        complete,
+                        "{name}, first row {start}"
+                    );
+                }
+            }
+        }
+
+        #[test]
         fn codex_goal_delivery_localizes_each_native_herdr_editor_phase() {
             let literal = concat!(
                 "[cafleet msg 1 from 2 2026-11-29T04:30:32.576196+00:00] ",
@@ -3745,6 +3820,108 @@ mod tests {
                         "{mux}: clipped baseline"
                     );
                 }
+            }
+        }
+
+        #[test]
+        fn claude_native_transcript_confirms_only_a_scroll_supported_by_new_rows() {
+            let literal = "review the changes";
+            let input = format!("\x1b[48;5;237;38;5;246m❯ \x1b[38;5;231m{literal}\x1b[0m");
+            let editor = usize::from(CLAUDE_EDIT);
+            let mut staged = vec![String::new(); usize::from(CLAUDE_ROWS)];
+            for (index, row) in staged[..editor - 3].iter_mut().enumerate() {
+                *row = format!("Earlier transcript row {index}");
+            }
+            staged[editor - 3] = "Done".into();
+            claude_frame(&mut staged, CLAUDE_EDIT, true, literal);
+            let observe_frame = |rows: &[String]| {
+                let screen = claude_sample(rows, CLAUDE_EDIT, true, 0);
+                observe(CodingAgent::Claude, &screen, Some(literal))
+            };
+            let before = observe_frame(&staged);
+            assert_eq!(before.comparison, Some(CompareOutcome::Complete));
+
+            for (name, displaced, output, confirmed) in [
+                ("new input scrolls out the oldest row", 1, "", true),
+                (
+                    "old viewport starts with the same final row",
+                    editor - 3,
+                    "Continuing the earlier turn",
+                    false,
+                ),
+            ] {
+                let mut submitted = staged.clone();
+                submitted[..editor - 1].fill(String::new());
+                let retained = &staged[displaced..editor - 2];
+                submitted[..retained.len()].clone_from_slice(retained);
+                submitted[retained.len()] = input.clone();
+                submitted[retained.len() + 1] = output.into();
+                claude_frame(&mut submitted, CLAUDE_EDIT, true, "");
+                assert_eq!(
+                    observe_frame(&submitted).transcript_confirms(&before),
+                    confirmed,
+                    "{name}"
+                );
+            }
+        }
+
+        #[test]
+        fn claude_native_transcript_retains_old_input_with_an_update_like_suffix() {
+            let literal = "review the changes";
+            let input = format!("\x1b[48;5;237;38;5;246m❯ \x1b[38;5;231m{literal}\x1b[0m");
+            let update = "Update available · run mise upgrade claude";
+            let styled_update =
+                "\x1b[38;5;220mUpdate available · run \x1b[1mmise upgrade claude\x1b[0m";
+            let padding = 118 - update.chars().count();
+            let editor = usize::from(CLAUDE_EDIT);
+            let mut submitted = vec![String::new(); usize::from(CLAUDE_ROWS)];
+            submitted[editor - 3] = "Done".into();
+            submitted[editor - 2] = input.clone();
+            claude_frame(&mut submitted, CLAUDE_EDIT, true, "");
+            let observe_frame = |rows: &[String]| {
+                let screen = claude_sample(rows, CLAUDE_EDIT, true, 0);
+                observe(CodingAgent::Claude, &screen, Some(literal))
+            };
+            let after = observe_frame(&submitted);
+            for (name, row, confirmed) in [
+                (
+                    "native update chrome",
+                    format!("{:padding$}{styled_update}", ""),
+                    true,
+                ),
+                (
+                    "effort and native update chrome",
+                    {
+                        let effort = "◐ medium · /effort ·";
+                        let padding = padding - effort.chars().count() - 1;
+                        format!(
+                            "{:padding$}\x1b[38;5;246m{effort}\x1b[39m {styled_update}",
+                            ""
+                        )
+                    },
+                    true,
+                ),
+                (
+                    "old input under an update-like suffix",
+                    format!(
+                        "{input}{:padding$}{styled_update}",
+                        "",
+                        padding = padding - 2 - literal.chars().count()
+                    ),
+                    false,
+                ),
+                (
+                    "right-aligned update with only the first letter painted",
+                    format!("{:padding$}\x1b[38;5;220mU\x1b[0m{}", "", &update[1..]),
+                    false,
+                ),
+            ] {
+                let mut staged = submitted.clone();
+                staged[editor - 2] = row;
+                claude_frame(&mut staged, CLAUDE_EDIT, true, literal);
+                let before = observe_frame(&staged);
+                assert_eq!(before.comparison, Some(CompareOutcome::Complete), "{name}");
+                assert_eq!(after.transcript_confirms(&before), confirmed, "{name}");
             }
         }
 
