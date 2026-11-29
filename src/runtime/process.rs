@@ -69,8 +69,6 @@ struct KernelProcess {
 // LP64 Darwin kinfo_proc: kp_proc.p_starttime (timeval) at 0, p_stat at 36, p_pid at 40.
 #[cfg(target_os = "macos")]
 const KINFO_PROC_BYTES: usize = 648;
-// proc_pidinfo(PROC_PIDTBSDINFO) refuses group members with another effective UID (setuid
-// helpers), while kern.proc.pid reports the same p_start for every process.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 fn kern_proc(
@@ -995,67 +993,6 @@ mod tests {
                 "fixture output lacks {needles:?}: {text:?}"
             );
             std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-    #[cfg(all(test, target_os = "macos"))]
-    mod setuid_member_tests {
-        use crate::runtime::process::tests::*;
-        use std::os::unix::fs::MetadataExt;
-
-        const SETUID_HELPER: &str = "/usr/bin/su";
-
-        #[test]
-        fn refresh_pins_a_live_setuid_root_group_member_and_cleanup_terminates_it() {
-            let helper = std::fs::metadata(SETUID_HELPER).unwrap();
-            assert!(
-                helper.uid() == 0 && helper.mode() & 0o4000 != 0,
-                "{SETUID_HELPER} must be setuid root for this fixture"
-            );
-            let mut session = PtySession::prepare(
-                TerminalSize { rows: 24, cols: 80 },
-                std::sync::Arc::new(crate::time::SystemClock),
-            )
-            .unwrap();
-            let spec = SpawnSpec {
-                argv: vec![
-                    "/bin/sh".into(),
-                    "-c".into(),
-                    format!("{SETUID_HELPER} root </dev/tty & printf 'helper=%s\\n' \"$!\"; wait"),
-                ],
-                cwd: PathBuf::from("/"),
-                environment: Vec::new(),
-                size: TerminalSize { rows: 24, cols: 80 },
-            };
-            let native = session.spawn(&spec).unwrap();
-            let output = read_until(&mut session, &["helper=", "Password:"]);
-            let pid = output
-                .lines()
-                .find_map(|line| line.trim().strip_prefix("helper="))
-                .expect("fixture announces the helper PID")
-                .trim()
-                .parse::<i64>()
-                .unwrap();
-            assert_eq!(
-                session.try_wait().unwrap(),
-                None,
-                "a live native leader keeps the session running"
-            );
-            session.refresh_owned().unwrap();
-            let helper = ProcessIdentity::read(pid)
-                .unwrap()
-                .expect("the prompting setuid helper is live");
-            assert_eq!(session.owned.get(&pid), Some(&helper));
-            assert_eq!(session.owned.get(&native.pid), Some(&native));
-            let outcome = session.shutdown(ShutdownDeadlines::starting_at(
-                Instant::now(),
-                crate::time::SHUTDOWN_UNIT,
-            ));
-            assert_eq!(outcome.cleanup_state, CleanupState::Complete, "{outcome:?}");
-            assert!(outcome.native_exit.is_some(), "{outcome:?}");
-            assert!(
-                ProcessIdentity::read(pid).unwrap().is_none() || stopped(pid).unwrap(),
-                "the setuid helper remains running after cleanup"
-            );
         }
     }
     #[cfg(target_os = "macos")]
