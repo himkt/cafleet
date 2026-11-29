@@ -177,10 +177,7 @@ fn invocation_connection(
             crate::db::classify_selected_schema(conn, database_url).require_current()
         })
     };
-    let mut preflight =
-        crate::db::open_existing(database_url, true)?.ok_or_else(missing_database)?;
-    validate(&mut preflight)?;
-    drop(preflight);
+    crate::db::classify_existing_schema(database_url, deadline).require_current()?;
     let mut conn = crate::db::open_existing(database_url, false)?.ok_or_else(missing_database)?;
     validate(&mut conn)?;
     Ok(conn)

@@ -51,12 +51,11 @@ fn prepare_database(settings: &Settings) -> Result<(), CafleetError> {
             CafleetError::App(format!("cannot create {}: {error}", parent.display()))
         })?;
     }
-    if let Some(conn) = crate::db::open_existing(&settings.database_url, true)? {
-        let schema = crate::db::classify_selected_schema(&conn, &settings.database_url);
-        match schema {
-            SchemaState::Missing | SchemaState::Current => {}
-            _ => schema.require_current()?,
-        }
+    let preflight =
+        db::classify_existing_schema(&settings.database_url, crate::time::Deadline::new());
+    match preflight {
+        SchemaState::Missing | SchemaState::Current => {}
+        _ => preflight.require_current()?,
     }
     let mut conn = crate::db::connect(&settings.database_url)?;
     let schema = crate::db::classify_selected_schema(&conn, &settings.database_url);
@@ -424,6 +423,11 @@ struct DirectorPane {
 
 /// The `database` row, and the runs and Director panes that get rows when that row is `ok`.
 fn database(settings: &Settings) -> (Check, Vec<RunRecord>, Vec<DirectorPane>) {
+    let preflight =
+        db::classify_existing_schema(&settings.database_url, crate::time::Deadline::new());
+    if !matches!(preflight, SchemaState::Current) {
+        return (database_row(settings, &preflight), Vec::new(), Vec::new());
+    }
     let conn = match crate::db::open_existing(&settings.database_url, true) {
         Ok(Some(conn)) => conn,
         Ok(None) => {

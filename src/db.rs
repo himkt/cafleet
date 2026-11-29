@@ -1,3 +1,5 @@
+mod wal_preflight;
+
 use crate::error::CafleetError;
 use crate::time::Deadline;
 use rusqlite::Connection;
@@ -352,8 +354,29 @@ fn classify_schema(conn: &Connection) -> Result<Classification, CafleetError> {
     Ok(Classification::Current)
 }
 
+pub(crate) fn classify_existing_schema(database_url: &str, deadline: Deadline) -> SchemaState {
+    let result = (|| {
+        let Some(mut conn) = open_existing(database_url, true)? else {
+            return Ok(Classification::Missing);
+        };
+        let path = database_path(database_url)?;
+        if let Some(classification) = wal_preflight::classify(&conn, path, deadline)? {
+            return Ok(classification);
+        }
+        with_database_budget(&mut conn, deadline, |conn| classify_schema(conn))
+    })();
+    selected_schema(result, database_url)
+}
+
 pub(crate) fn classify_selected_schema(conn: &Connection, database_url: &str) -> SchemaState {
-    match classify_schema(conn) {
+    selected_schema(classify_schema(conn), database_url)
+}
+
+fn selected_schema(
+    classification: Result<Classification, CafleetError>,
+    database_url: &str,
+) -> SchemaState {
+    match classification {
         Ok(Classification::Missing) => SchemaState::Missing,
         Ok(Classification::Current) => SchemaState::Current,
         Ok(Classification::Incompatible) => match crate::db::database_path(database_url) {

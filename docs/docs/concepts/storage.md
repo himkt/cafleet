@@ -14,7 +14,7 @@ Typed columns store every routing field and required enum. The [database schema]
 
 ## Schema management
 
-A compatible file has CAFleet's application identity and records that the running CLI's cafleet version initialized it. An incompatible selected file is preserved unchanged: diagnosis runs before any database content write or asset installation.
+A compatible file has CAFleet's application identity and records that the running CLI's cafleet version initialized it. The compatibility check preserves an incompatible database and its existing WAL and SHM files byte for byte. It runs before setup installs assets.
 
 | Selected state | Setup behavior |
 |---|---|
