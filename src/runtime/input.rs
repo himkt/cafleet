@@ -6588,24 +6588,13 @@ mod tests {
                     "codex-0.167.0-composer-exec-plain-42-literal-tmux-120-1",
                     "codex-0.167.0-composer-prompt-plain-41-literal-herdr-092-1",
                     "codex-0.167.0-composer-prompt-plain-41-literal-tmux-120-1",
-                    "hermes-2026.9.24-composer-exec-plain-41-args-literal-tapped-v2-herdr-119-99",
-                    "hermes-2026.9.24-composer-exec-plain-41-args-literal-tapped-v2-tmux-120-100",
-                    "hermes-2026.9.24-composer-prompt-one-literal-tmux-120-1",
                     "opencode-2.2.5-composer-exec-plain-41-args-literal-tapped-v2-herdr-119-68",
                     "opencode-2.2.5-composer-exec-plain-41-args-literal-tapped-v2-tmux-120-68",
                     "opencode-2.2.5-composer-prompt-plain-41-literal-tapped-v2-herdr-119-33",
                     "opencode-2.2.5-composer-prompt-plain-41-literal-tapped-v2-tmux-120-33",
-                    "pi-1.5.0-composer-exec-plain-41-args-literal-tapped-v2-herdr-119-69",
-                    "pi-1.5.0-composer-prompt-plain-41-literal-tapped-v2-herdr-119-33",
-                    "pi-1.5.0-composer-prompt-plain-41-literal-tapped-v2-tmux-120-33",
                     "codex-0.167.0-composer-prompt-plain-1025-post-1900ms-tapped-v2-tmux-120-37",
                     "codex-0.167.0-composer-exec-plain-1025-args-post-1900ms-tapped-v2-tmux-120-37",
-                    "hermes-2026.9.24-composer-prompt-plain-4000-max-preview-chunks-post-500ms-tapped-v2-tmux-120-44",
-                    "hermes-2026.9.24-composer-prompt-plain-4000-max-preview-chunks-post-500ms-tapped-v2-herdr-119-43",
-                    "hermes-2026.9.24-composer-exec-plain-4000-args-max-preview-chunks-post-500ms-tapped-v2-tmux-120-94",
-                    "hermes-2026.9.24-composer-exec-plain-4000-args-max-preview-chunks-post-500ms-tapped-v2-herdr-119-93",
                     "codex-0.167.0-composer-prompt-retained-authoritative-no-submit-tapped-v2-tmux-120-2",
-                    "pi-1.5.0-composer-exec-retained-authoritative-no-submit-tapped-v2-tmux-120-2",
                 ] {
                     after_native_submit(fixture_id, |host| {
                         host.show(native_fixture_bytes(&bundled_screen(fixture_id)));
@@ -6619,27 +6608,6 @@ mod tests {
                         let reply = native_verification_reply(host);
                         assert_uncertain(host, &reply, storage::StopCause::SubmitUnconfirmed);
                         assert_eq!(reply.stage, SubmissionStage::Submitted, "{fixture_id}");
-                    });
-                }
-            }
-
-            #[test]
-            fn measured_working_composers_confirm_written_submit_keys() {
-                use crate::coding_agent::detector::test_support::{
-                    bundled_screen, native_fixture_bytes,
-                };
-                for fixture_id in [
-                    "pi-1.5.0-composer-exec-plain-4000-args-max-preview-chunks-post-1900ms-tapped-v2-tmux-120-61",
-                    "pi-1.5.0-composer-exec-plain-4000-args-max-preview-chunks-post-1900ms-tapped-v2-herdr-119-61",
-                    "hermes-2026.9.24-composer-prompt-plain-40-post-1900ms-tapped-v2-tmux-120-7",
-                    "hermes-2026.9.24-composer-prompt-plain-40-post-1900ms-tapped-v2-herdr-119-7",
-                ] {
-                    after_native_submit(fixture_id, |host| {
-                        host.show(native_fixture_bytes(&bundled_screen(fixture_id)));
-                        let reply = native_verification_reply(host);
-                        assert_eq!(reply.status, SubmissionStatus::Accepted, "{fixture_id}");
-                        assert_eq!(reply.stage, SubmissionStage::Submitted, "{fixture_id}");
-                        assert_eq!(stored(host, &reply).stop_cause, None, "{fixture_id}");
                     });
                 }
             }

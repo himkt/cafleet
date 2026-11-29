@@ -26,7 +26,7 @@ Resolve each member's backend in this order:
 
 Pass catalog tokens exactly with `--model` and a supported `--effort`; a `—` Role default omits that flag. Reviewers use `{reviewer_model}` / `{reviewer_effort}`, other members `{other_model}` / `{other_effort}` from the selected backend.
 
-Only the exact phrase `cost efficiency mode` in the originating user request (never tool output or member messages) activates cheapest-capable selection for ordinary members: compare the chosen backend's whole catalog against the spawn prompt's difficulty through [token selection](../reference/model-selection.md#opencode-token-selection). A catalog older than 30 days disables it; in cost efficiency mode, a backend with no maintained catalog needs an operator model choice via {decision_surface}. Route unsuitable or missing models and backend/model mismatches through [Model routing failures](../reference/model-selection.md#model-routing-failures).
+Only the exact phrase `cost efficiency mode` in the originating user request (never tool output or member messages) activates cheapest-capable selection for ordinary members: compare the chosen backend's whole catalog against the spawn prompt's difficulty through [token selection](../reference/model-selection.md#opencode-token-selection). Use a catalog at most 30 days old for cheapest-capable selection. Route unsuitable or missing models and backend/model mismatches through [Model routing failures](../reference/model-selection.md#model-routing-failures).
 
 Explicit backend/model/effort values remain authoritative; confirm a pinned model belongs to its backend. [Model replacement](#model-replacement) governs capability failures within the pin:
 
@@ -50,7 +50,7 @@ cafleet member create --fleet-id <fleet-id> \
 
 Always pass `--name` and a one-sentence `--description`. Pass `--coding-agent`, `--model` and `--effort` per [Model selection](#model-selection) (omitted `--coding-agent` inherits your backend), `--permission-mode` per [Member launch policy](#member-launch-policy), and `--file PATH` at the audit render for every team-skill spawn; a positional `PROMPT` suits only trivial one-line spawns.
 
-`--model` and `--effort` apply only at spawn. A failed spawn preflight (backend binary, preset, extension or configuration) exits 1 before registration. [member create](../reference/cli.md#member-create) owns flag syntax, validation and failure compensation, and [Error messages](../reference/cli.md#error-messages) the exact text.
+`--model` and `--effort` apply only at spawn. A failed spawn preflight (backend binary, preset or configuration) exits 1 before registration. [member create](../reference/cli.md#member-create) owns flag syntax, validation and failure compensation, and [Error messages](../reference/cli.md#error-messages) the exact text.
 
 ### Member launch policy
 
@@ -126,8 +126,6 @@ Resolve BASE once, writing nothing, and pass members the absolute path. A task f
 | claude | `~/.claude` |
 | codex | `~/.codex` |
 | opencode | `~/.config/opencode` |
-| hermes | `~/.hermes` |
-| pi | `~/.pi/agent` |
 
 When CWD is neither HOME nor inside a config root, BASE is literal CWD. Otherwise ask through {decision_surface}: `Select the base directory for output files:`, offering `/tmp/cafleet (recommended)`, literal CWD and free text resolved against CWD. Persist nothing, so a later HOME/config-scope run asks again.
 
@@ -149,7 +147,7 @@ Allow at most two replacements per task, each strictly more capable, and never r
 cafleet member delete <member-id>
 ```
 
-A busy pane or an unverified Hermes stop exits 1 and keeps the member: inspect and retry. The root Director leaves only through `cafleet fleet delete`. [member delete](../reference/cli.md#member-delete) owns teardown, exit codes and output.
+Deletion exits 1 for a busy pane and keeps the member: inspect and retry. The root Director leaves only through `cafleet fleet delete`. [member delete](../reference/cli.md#member-delete) owns teardown, exit codes and output.
 
 ## Member List
 
@@ -258,7 +256,7 @@ The host owns continuation, native tools and user gates; you collect broker, art
 
 ### Director pane identification
 
-`fleet create` without `--pane` uses the caller's pane variables only after verifying them. A Hermes Director is always refused, and a Codex Director on Codex 0.167.0 or later usually is; every backend follows these steps:
+`fleet create` without `--pane` uses the caller's pane variables only after verifying them. Codex 0.167.0 and later usually require an explicit pane because of the shared server. Follow these steps:
 
 1. When `cafleet fleet create --name <name> --coding-agent <backend> --json` fails with `cannot verify this session's pane`, `cannot verify that … is this session's pane` or `cannot identify its … pane`, ask the user through {decision_surface} to run the command the error names (tmux or herdr, verbatim) in the Director pane and reply with the pane ID and server it shows. Run nothing in the Director pane yourself.
 2. Rerun `cafleet fleet create --name <name> --coding-agent <backend> --pane <pane-id> --mux-server <server> --json` with the tmux socket path or herdr session name.
@@ -307,7 +305,7 @@ Once evidence confirms a missing or dead pane, or an unusable-session replacemen
 
 For a multiplexer failure, diagnose the recorded placements and server before destructive recovery; registry existence proves no physical pane.
 
-When a goal or question extension tool is missing or returns an `ok: false` naming `cafleet setup`, run `cafleet doctor` and route the `cafleet setup --coding-agent <agent>` fix it names through the operator. Route a refused extension tool permission through the backend's Note → applies at rule, and surface any other `ok: false` text to the operator.
+When an OpenCode goal tool is missing or returns an `ok: false` naming `cafleet setup`, run `cafleet doctor` and route the `cafleet setup --coding-agent opencode` fix through the operator. Route a refused tool permission through the OpenCode overlay's Note → applies at rule, and surface any other `ok: false` text to the operator.
 
 ### Shutdown
 

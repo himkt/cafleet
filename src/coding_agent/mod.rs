@@ -1,7 +1,6 @@
 pub(crate) mod catalog;
 pub(crate) mod detector;
 pub(crate) mod geometry;
-pub(crate) mod hermes;
 
 use crate::broker::runtime::Coverage;
 use crate::broker::runtime::ModeSource;
@@ -36,11 +35,7 @@ pub(crate) enum CodingAgent {
     Claude,
     Codex,
     Opencode,
-    Hermes,
-    Pi,
 }
-
-const PI_THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 impl CodingAgent {
     pub(crate) fn all() -> &'static [Self] {
@@ -52,8 +47,6 @@ impl CodingAgent {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Opencode => "opencode",
-            Self::Hermes => "hermes",
-            Self::Pi => "pi",
         }
     }
 
@@ -62,8 +55,6 @@ impl CodingAgent {
             Self::Claude => "CLAUDE_CONFIG_DIR",
             Self::Codex => "CODEX_HOME",
             Self::Opencode => "OPENCODE_CONFIG_DIR",
-            Self::Hermes => "HERMES_HOME",
-            Self::Pi => "PI_CODING_AGENT_DIR",
         }
     }
 
@@ -76,8 +67,6 @@ impl CodingAgent {
             Self::Claude => home.join(".claude"),
             Self::Codex => home.join(".codex"),
             Self::Opencode => crate::config::opencode_skills_base(home),
-            Self::Hermes => home.join(".hermes"),
-            Self::Pi => home.join(".pi/agent"),
         };
         crate::config::resolve(self.config_variable(), env, default)
     }
@@ -109,25 +98,6 @@ impl CodingAgent {
                 "--model for the opencode backend must be '<provider-id>/<model-id>' (got '{model}')."
             )));
         }
-        if self == Self::Pi
-            && let Some(model) = model
-            && model
-                .rsplit_once(':')
-                .is_some_and(|(_, suffix)| PI_THINKING_LEVELS.contains(&suffix))
-        {
-            return Err(CafleetError::Usage(format!(
-                "--model for the pi backend names a model without a ':<thinking>' suffix; pass the thinking level with --effort (got '{model}')."
-            )));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn validate_prompt(self, prompt: &str) -> Result<(), CafleetError> {
-        if self == Self::Pi && prompt.starts_with('@') {
-            return Err(CafleetError::Usage(
-                "a pi spawn prompt begins with text, not '@' (pi reads a leading '@' argument as a file attachment).".into(),
-            ));
-        }
         Ok(())
     }
 
@@ -136,10 +106,6 @@ impl CodingAgent {
         let choices = match self {
             Self::Claude => &["low", "medium", "high", "xhigh", "max"][..],
             Self::Codex => &["minimal", "low", "medium", "high", "xhigh"][..],
-            Self::Hermes => &[
-                "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
-            ][..],
-            Self::Pi => &PI_THINKING_LEVELS[..],
             Self::Opencode => {
                 return Err(CafleetError::Usage(
                     "opencode does not support reasoning effort.".into(),
@@ -171,26 +137,14 @@ impl CodingAgent {
                 "cannot read opencode agent preset at {}: {error}; run 'cafleet setup --coding-agent opencode' first", preset.display()
             )))?;
         }
-        if self == Self::Pi {
-            for (relative, _) in
-                crate::assets::embedded_extension(crate::assets::PI_EXTENSION_PREFIX)
-            {
-                let extension = crate::assets::pi_extensions_dir(&config).join(relative);
-                std::fs::read(&extension).map_err(|error| CafleetError::App(format!(
-                    "cannot read the CAFleet pi extension at {}: {error}; run 'cafleet setup --coding-agent pi' first", extension.display()
-                )))?;
-            }
-        }
         Ok(executable)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn launch_argv(
         self,
         executable: &Path,
         prompt: &str,
         display_name: &str,
-        cwd: &Path,
         model: Option<&str>,
         effort: Option<&str>,
         policy: &LaunchPolicySelection,
@@ -205,7 +159,7 @@ impl CodingAgent {
                 ))
             })?;
         let mut argv =
-            self.build_spawn_argv_with_policy(prompt, display_name, cwd, model, effort, policy)?;
+            self.build_spawn_argv_with_policy(prompt, display_name, model, effort, policy)?;
         argv[0] = program.into();
         Ok(argv)
     }
@@ -247,17 +201,11 @@ const CODEX_SHARED_SERVERS: &[SharedServerSignature] = &[SharedServerSignature {
     subcommand: &["app-server"],
 }];
 
-const HERMES_SHARED_SERVERS: &[SharedServerSignature] = &[SharedServerSignature {
-    programs: &["hermes", "hermes_cli.main"],
-    subcommand: &["gateway", "run"],
-}];
-
 impl CodingAgent {
     pub(crate) fn shared_server_signatures(self) -> &'static [SharedServerSignature] {
         match self {
             Self::Codex => CODEX_SHARED_SERVERS,
-            Self::Hermes => HERMES_SHARED_SERVERS,
-            Self::Claude | Self::Opencode | Self::Pi => &[],
+            Self::Claude | Self::Opencode => &[],
         }
     }
 }
@@ -297,8 +245,6 @@ impl CodingAgent {
             Self::Claude => "auto",
             Self::Codex => "approve-for-me",
             Self::Opencode => "cafleet-ask",
-            Self::Hermes => "smart",
-            Self::Pi => "cafleet-ask",
         }
     }
     pub(crate) fn permission_mode_help() -> String {
@@ -329,8 +275,6 @@ impl CodingAgent {
             ],
             Self::Codex => &["on-request", "never", "approve-for-me"],
             Self::Opencode => &["cafleet", "cafleet-ask"],
-            Self::Hermes => &["smart"],
-            Self::Pi => &["cafleet", "cafleet-ask"],
         }
     }
     fn permission_arguments(self, mode: &str) -> Vec<String> {
@@ -344,8 +288,6 @@ impl CodingAgent {
                 "workspace-write".into(),
             ],
             Self::Opencode => vec!["--agent".into(), mode.into()],
-            Self::Hermes => vec![],
-            Self::Pi => vec!["--cafleet-gate".into(), mode.into()],
         }
     }
     pub(crate) fn resolve_policy(
@@ -382,7 +324,6 @@ impl CodingAgent {
         self,
         prompt: &str,
         display_name: &str,
-        cwd: &Path,
         model: Option<&str>,
         effort: Option<&str>,
         policy: &LaunchPolicySelection,
@@ -391,24 +332,11 @@ impl CodingAgent {
             self.validate_model(model).is_ok() && self.validate_effort(effort).is_ok(),
             "member create validates model and effort before argv construction"
         );
-        assert!(
-            self.validate_prompt(prompt).is_ok(),
-            "member create validates the spawn prompt before argv construction"
-        );
         let mut argv = vec![self.name().into()];
         match self {
             Self::Opencode => argv.extend(["mini".into(), "--standalone".into()]),
             Self::Codex => argv.push("--no-daemon".into()),
-            Self::Hermes => {
-                let cwd = cwd.to_str().ok_or_else(|| {
-                    CafleetError::App(format!(
-                        "member working directory must be UTF-8 (got {})",
-                        cwd.display()
-                    ))
-                })?;
-                argv.extend(["chat", "--cli", "--source", "tool", "--in", cwd].map(String::from));
-            }
-            Self::Claude | Self::Pi => {}
+            Self::Claude => {}
         }
         argv.extend(policy.permission_argv.clone());
         if self == Self::Claude {
@@ -421,15 +349,6 @@ impl CodingAgent {
                 display_name.into(),
             ]);
         }
-        if self == Self::Pi {
-            argv.extend([
-                "--no-approve".into(),
-                "--tui-mode".into(),
-                "fullscreen".into(),
-                "--name".into(),
-                display_name.into(),
-            ]);
-        }
         if let Some(model) = model {
             argv.extend(["--model".into(), model.into()]);
         }
@@ -437,15 +356,11 @@ impl CodingAgent {
             match self {
                 Self::Claude => argv.extend(["--effort".into(), effort.into()]),
                 Self::Codex => argv.push(format!("--config=model_reasoning_effort={effort}")),
-                Self::Hermes => argv.extend(["--reasoning".into(), effort.into()]),
-                Self::Pi => argv.extend(["--thinking".into(), effort.into()]),
                 Self::Opencode => unreachable!("effort validated before argv construction"),
             }
         }
         match self {
             Self::Opencode => argv.push("--prompt".into()),
-            Self::Hermes => argv.push("-q".into()),
-            Self::Pi => argv.push("--".into()),
             Self::Claude | Self::Codex => {}
         }
         argv.push(prompt.into());
@@ -461,23 +376,13 @@ impl CodingAgent {
         policy: &LaunchPolicySelection,
     ) -> Result<(), CafleetError> {
         let invalid = || CafleetError::App("capture emitted permission argv mismatch".into());
-        let cwd = match self {
-            Self::Hermes => {
-                let index = argv
-                    .iter()
-                    .position(|value| value == "--in")
-                    .ok_or_else(invalid)?;
-                Path::new(argv.get(index + 1).ok_or_else(invalid)?)
-            }
-            _ => Path::new("/"),
-        };
-        let flag_prompt = usize::from(matches!(self, Self::Opencode | Self::Hermes | Self::Pi));
-        let baseline = self.build_spawn_argv_with_policy("", "", cwd, None, None, policy)?;
-        let name_index = matches!(self, Self::Claude | Self::Pi).then(|| {
+        let flag_prompt = usize::from(self == Self::Opencode);
+        let baseline = self.build_spawn_argv_with_policy("", "", None, None, policy)?;
+        let name_index = (self == Self::Claude).then(|| {
             baseline
                 .iter()
                 .position(|value| value == "--name")
-                .expect("Claude and pi name option")
+                .expect("Claude name option")
                 + 1
         });
         let display_name = match name_index {
@@ -499,16 +404,6 @@ impl CodingAgent {
                     cursor += 2;
                     Some(value.as_str())
                 }
-                Self::Pi if argv[cursor] == "--thinking" => {
-                    let value = argv.get(cursor + 1).ok_or_else(invalid)?;
-                    cursor += 2;
-                    Some(value.as_str())
-                }
-                Self::Hermes if argv[cursor] == "--reasoning" => {
-                    let value = argv.get(cursor + 1).ok_or_else(invalid)?;
-                    cursor += 2;
-                    Some(value.as_str())
-                }
                 Self::Codex => {
                     let value = argv[cursor].strip_prefix("--config=model_reasoning_effort=");
                     if value.is_some() {
@@ -525,15 +420,12 @@ impl CodingAgent {
         let prompt = match (self, tail) {
             (_, []) => None,
             (Self::Opencode, [flag, prompt]) if flag == "--prompt" => Some(prompt.as_str()),
-            (Self::Hermes, [flag, prompt]) if flag == "-q" => Some(prompt.as_str()),
-            (Self::Pi, [flag, prompt]) if flag == "--" => Some(prompt.as_str()),
             (Self::Claude | Self::Codex, [prompt]) => Some(prompt.as_str()),
             _ => return Err(invalid()),
         };
         let mut expected = self.build_spawn_argv_with_policy(
             prompt.unwrap_or(""),
             display_name,
-            cwd,
             model,
             effort,
             policy,
@@ -660,33 +552,10 @@ impl CodingAgent {
             .lines()
             .next()
             .ok_or_else(|| fail("printed no output".into()))?;
-        self.version_from_line(first)
+        version_token(first)
             .map(str::to_owned)
             .map_err(|cause| fail(cause.into()))
     }
-
-    pub(crate) fn version_from_line(self, line: &str) -> Result<&str, &'static str> {
-        match self {
-            Self::Hermes => hermes_version(line),
-            Self::Claude | Self::Codex | Self::Opencode | Self::Pi => version_token(line),
-        }
-    }
-}
-
-fn hermes_version(line: &str) -> Result<&str, &'static str> {
-    static RULE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"^Hermes Agent v[^\t\n\v\f\r ]+ \((?P<version>[^)]+)\)$")
-            .expect("the Hermes version rule is a valid pattern")
-    });
-    let version = RULE
-        .captures(line)
-        .ok_or("printed no Hermes version line")?
-        .name("version")
-        .expect("the Hermes version rule captures its version")
-        .as_str();
-    NativeVersion::parse(version)
-        .map(|_| version)
-        .ok_or("printed a non-SemVer Hermes version")
 }
 
 pub(crate) fn version_token(line: &str) -> Result<&str, &'static str> {
@@ -790,15 +659,20 @@ mod tests {
     use crate::coding_agent::*;
     use std::time::Duration;
 
-    const CWD: &str = "/fixture/member work dir";
-
-    fn cwd() -> &'static Path {
-        Path::new(CWD)
-    }
-
     fn only(var: &str, value: &str) -> impl Fn(&str) -> Result<Option<String>, CafleetError> {
         let (var, value) = (var.to_owned(), value.to_owned());
         move |name: &str| Ok((name == var).then(|| value.clone()))
+    }
+
+    #[test]
+    fn supported_backends_have_the_public_registry_order() {
+        assert_eq!(
+            CodingAgent::all()
+                .iter()
+                .map(|agent| agent.name())
+                .collect::<Vec<_>>(),
+            ["claude", "codex", "opencode"]
+        );
     }
 
     #[test]
@@ -827,23 +701,6 @@ mod tests {
                 CodingAgent::Opencode,
                 vec!["opencode", "mini", "--standalone", "--agent", "cafleet-ask"],
             ),
-            (
-                CodingAgent::Hermes,
-                vec!["hermes", "chat", "--cli", "--source", "tool", "--in", CWD],
-            ),
-            (
-                CodingAgent::Pi,
-                vec![
-                    "pi",
-                    "--cafleet-gate",
-                    "cafleet-ask",
-                    "--no-approve",
-                    "--tui-mode",
-                    "fullscreen",
-                    "--name",
-                    "display name",
-                ],
-            ),
         ] {
             for configured in [false, true] {
                 let mut expected = base
@@ -865,19 +722,10 @@ mod tests {
                     (CodingAgent::Codex, Some(value)) => {
                         expected.push(format!("--config=model_reasoning_effort={value}"))
                     }
-                    (CodingAgent::Hermes, Some(value)) => {
-                        expected.extend(["--reasoning".into(), value.into()])
-                    }
-                    (CodingAgent::Pi, Some(value)) => {
-                        expected.extend(["--thinking".into(), value.into()])
-                    }
                     _ => {}
                 }
-                match agent {
-                    CodingAgent::Opencode => expected.push("--prompt".into()),
-                    CodingAgent::Hermes => expected.push("-q".into()),
-                    CodingAgent::Pi => expected.push("--".into()),
-                    _ => {}
+                if agent == CodingAgent::Opencode {
+                    expected.push("--prompt".into());
                 }
                 expected.push(prompt.into());
                 assert_eq!(
@@ -885,7 +733,6 @@ mod tests {
                         .build_spawn_argv_with_policy(
                             prompt,
                             "display name",
-                            cwd(),
                             configured.then_some("provider/model with spaces"),
                             effort,
                             &agent.resolve_policy(None).unwrap()
@@ -921,18 +768,6 @@ mod tests {
                 &["minimal", "low", "medium", "high", "xhigh"][..],
                 "max",
             ),
-            (
-                CodingAgent::Hermes,
-                &[
-                    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
-                ][..],
-                "HIGH",
-            ),
-            (
-                CodingAgent::Pi,
-                &["off", "minimal", "low", "medium", "high", "xhigh", "max"][..],
-                "none",
-            ),
         ] {
             for effort in valid {
                 agent.validate_effort(Some(effort)).unwrap();
@@ -940,14 +775,6 @@ mod tests {
             assert!(agent.validate_effort(Some(invalid)).is_err());
             agent.validate_model(Some("arbitrary model")).unwrap();
         }
-        let failure = CodingAgent::Hermes
-            .validate_effort(Some("HIGH"))
-            .expect_err("an unknown hermes effort fails");
-        assert!(matches!(failure, CafleetError::Usage(_)));
-        assert_eq!(
-            failure.message(),
-            "--effort for the hermes backend must be one of none, minimal, low, medium, high, xhigh, max, ultra (got 'HIGH')."
-        );
         assert!(CodingAgent::Opencode.validate_effort(Some("high")).is_err());
     }
 
@@ -981,11 +808,6 @@ mod tests {
                 std::fs::create_dir_all(preset.parent().unwrap()).unwrap();
                 std::fs::write(&preset, "preset").unwrap();
             }
-            if *agent == CodingAgent::Pi {
-                let extension = config.join("extensions/cafleet.ts");
-                std::fs::create_dir_all(extension.parent().unwrap()).unwrap();
-                std::fs::write(&extension, "extension").unwrap();
-            }
             assert_eq!(agent.ensure_available(&probe, mode).unwrap(), installed);
         }
         assert!(coding_agent("Claude").is_none());
@@ -997,8 +819,6 @@ mod tests {
             "CLAUDE_CONFIG_DIR" => Some("/cfg/claude dir/".into()),
             "CODEX_HOME" => Some("/cfg/codex".into()),
             "OPENCODE_CONFIG_DIR" => Some("/cfg/opencode".into()),
-            "HERMES_HOME" => Some("/cfg/hermes home".into()),
-            "PI_CODING_AGENT_DIR" => Some("/cfg/pi agent".into()),
             _ => None,
         })
     }
@@ -1064,7 +884,7 @@ mod tests {
                 Some(config.join(format!("agents/{mode}.md")))
             );
         }
-        for agent in [CodingAgent::Claude, CodingAgent::Codex, CodingAgent::Hermes] {
+        for agent in [CodingAgent::Claude, CodingAgent::Codex] {
             for mode in agent.policy_choices() {
                 assert_eq!(agent.required_preset(config, mode), None, "{mode}");
             }
@@ -1159,8 +979,6 @@ mod tests {
             CodingAgent::Claude => ".claude",
             CodingAgent::Codex => ".codex",
             CodingAgent::Opencode => ".config/opencode",
-            CodingAgent::Hermes => ".hermes",
-            CodingAgent::Pi => ".pi/agent",
         })
     }
 
@@ -1228,14 +1046,7 @@ mod tests {
         );
         let policy = backend.resolve_policy(None).unwrap();
         let bare = backend
-            .build_spawn_argv_with_policy(
-                "assignment",
-                "worker",
-                cwd(),
-                None,
-                Some("high"),
-                &policy,
-            )
+            .build_spawn_argv_with_policy("assignment", "worker", None, Some("high"), &policy)
             .unwrap();
         assert_eq!(bare[0], "claude");
         let launched = backend
@@ -1243,7 +1054,6 @@ mod tests {
                 &resolved,
                 "assignment",
                 "worker",
-                cwd(),
                 None,
                 Some("high"),
                 &policy,
@@ -1261,7 +1071,6 @@ mod tests {
                     Path::new("claude"),
                     "assignment",
                     "worker",
-                    cwd(),
                     None,
                     None,
                     &policy
@@ -1530,8 +1339,6 @@ mod tests {
                 "workspace-write".into(),
             ],
             CodingAgent::Opencode => vec!["--agent".into(), selected.into()],
-            CodingAgent::Hermes => vec![],
-            CodingAgent::Pi => vec!["--cafleet-gate".into(), selected.into()],
         }
     }
 
@@ -1543,8 +1350,6 @@ mod tests {
                 CodingAgent::Claude => "auto",
                 CodingAgent::Codex => "approve-for-me",
                 CodingAgent::Opencode => "cafleet-ask",
-                CodingAgent::Hermes => "smart",
-                CodingAgent::Pi => "cafleet-ask",
             };
             assert_eq!(selection.requested_mode(), None, "{backend:?}");
             assert_eq!(selection.resolved_mode(), expected_mode, "{backend:?}");
@@ -1593,25 +1398,6 @@ mod tests {
                         "--agent".into(),
                         mode.into(),
                     ],
-                    CodingAgent::Hermes => vec![
-                        "hermes".into(),
-                        "chat".into(),
-                        "--cli".into(),
-                        "--source".into(),
-                        "tool".into(),
-                        "--in".into(),
-                        CWD.into(),
-                    ],
-                    CodingAgent::Pi => vec![
-                        "pi".into(),
-                        "--cafleet-gate".into(),
-                        mode.into(),
-                        "--no-approve".into(),
-                        "--tui-mode".into(),
-                        "fullscreen".into(),
-                        "--name".into(),
-                        "fixture name".into(),
-                    ],
                 };
                 expected.extend(["--model".into(), "provider/model".into()]);
                 let effort = (backend != CodingAgent::Opencode).then_some("high");
@@ -1621,12 +1407,6 @@ mod tests {
                         expected.push("--config=model_reasoning_effort=high".into())
                     }
                     CodingAgent::Opencode => expected.push("--prompt".into()),
-                    CodingAgent::Hermes => {
-                        expected.extend(["--reasoning".into(), "high".into(), "-q".into()])
-                    }
-                    CodingAgent::Pi => {
-                        expected.extend(["--thinking".into(), "high".into(), "--".into()])
-                    }
                 }
                 expected.push("literal '$x' `text` assignment".into());
                 assert_eq!(
@@ -1634,7 +1414,6 @@ mod tests {
                         .build_spawn_argv_with_policy(
                             "literal '$x' `text` assignment",
                             "fixture name",
-                            cwd(),
                             Some("provider/model"),
                             effort,
                             &selection
@@ -1667,7 +1446,7 @@ mod tests {
     fn runtime_policy_help_lists_every_catalog_with_its_default() {
         assert_eq!(
             CodingAgent::permission_mode_help(),
-            "Launch-only native permission policy for the resolved backend — claude: default, manual, dontAsk, acceptEdits, auto, bypassPermissions, plan (default auto); codex: on-request, never, approve-for-me (default approve-for-me); opencode: cafleet, cafleet-ask (default cafleet-ask); hermes: smart (default smart); pi: cafleet, cafleet-ask (default cafleet-ask)"
+            "Launch-only native permission policy for the resolved backend — claude: default, manual, dontAsk, acceptEdits, auto, bypassPermissions, plan (default auto); codex: on-request, never, approve-for-me (default approve-for-me); opencode: cafleet, cafleet-ask (default cafleet-ask)"
         );
     }
 
@@ -1683,646 +1462,6 @@ mod tests {
             "--permission-mode for codex must be one of on-request, never, approve-for-me (got 'auto')"
         );
     }
-
-    pub(super) mod hermes {
-        use crate::coding_agent::test_support::executable_stub;
-        use crate::coding_agent::test_support::run_stub;
-        use crate::coding_agent::tests::*;
-        use std::time::Instant;
-
-        fn smart() -> LaunchPolicySelection {
-            CodingAgent::Hermes.resolve_policy(None).unwrap()
-        }
-
-        #[test]
-        fn hermes_capture_argv_validation_accepts_the_built_argv_and_rejects_an_added_flag() {
-            let built = CodingAgent::Hermes
-                .launch_argv(
-                    Path::new("/opt/hermes/bin/hermes"),
-                    "assignment",
-                    "worker",
-                    cwd(),
-                    Some("m"),
-                    Some("high"),
-                    &smart(),
-                )
-                .unwrap();
-            CodingAgent::Hermes
-                .validate_spawn_policy_argv(&built, &smart())
-                .unwrap();
-            let mut added = built.clone();
-            added.insert(1, "--resume".into());
-            assert!(
-                CodingAgent::Hermes
-                    .validate_spawn_policy_argv(&added, &smart())
-                    .is_err()
-            );
-        }
-
-        #[test]
-        fn hermes_version_rule_records_only_a_canonical_parenthesized_release_date() {
-            let no_line = Err("printed no Hermes version line");
-            let non_semver = Err("printed a non-SemVer Hermes version");
-            for (line, expected) in [
-                ("Hermes Agent vunknown (2026.9.24)", Ok("2026.9.24")),
-                ("Hermes Agent v0.22.4 (2026.9.24)", Ok("2026.9.24")),
-                ("Hermes Agent v(1) (2026.10.1)", Ok("2026.10.1")),
-                (
-                    "Hermes Agent vunknown (2026.9.24-rc.1)",
-                    Ok("2026.9.24-rc.1"),
-                ),
-                ("", no_line),
-                ("Hermes Agent v0.22.4", no_line),
-                ("Hermes Agent vunknown (2026.9.24) ", no_line),
-                (" Hermes Agent vunknown (2026.9.24)", no_line),
-                ("Hermes Agent vunknown (2026.9.24) (2026.9.25)", no_line),
-                ("Hermes Agent vunknown (2026.09.24)", non_semver),
-                ("Hermes Agent vunknown (unknown)", non_semver),
-            ] {
-                assert_eq!(
-                    CodingAgent::Hermes.version_from_line(line),
-                    expected,
-                    "{line:?}"
-                );
-            }
-        }
-
-        #[test]
-        fn hermes_version_rule_ends_the_package_token_only_at_ascii_whitespace() {
-            let no_line = Err("printed no Hermes version line");
-            for (name, line, expected) in [
-                (
-                    "no-break space inside the package token",
-                    "Hermes Agent v1.0\u{a0}beta (2026.9.24)",
-                    Ok("2026.9.24"),
-                ),
-                (
-                    "ideographic space inside the package token",
-                    "Hermes Agent v1.0\u{3000}beta (2026.9.24)",
-                    Ok("2026.9.24"),
-                ),
-                (
-                    "tab inside the package token",
-                    "Hermes Agent v1.0\tbeta (2026.9.24)",
-                    no_line,
-                ),
-                (
-                    "no-break space before the release date",
-                    "Hermes Agent vunknown\u{a0}(2026.9.24)",
-                    no_line,
-                ),
-            ] {
-                assert_eq!(
-                    CodingAgent::Hermes.version_from_line(line),
-                    expected,
-                    "{name}"
-                );
-            }
-        }
-
-        #[test]
-        fn hermes_native_version_probe_fails_when_only_the_package_semver_is_printed() {
-            let dir = tempfile::tempdir().unwrap();
-            let path = executable_stub(dir.path(), "hermes", "printf 'Hermes Agent v0.22.4\\n'");
-            let failure = run_stub(|| {
-                CodingAgent::Hermes
-                    .probe_native_version(&path, Instant::now() + Duration::from_secs(2))
-            })
-            .expect_err("the package version is not the native version");
-            assert_eq!(
-                failure.message(),
-                "hermes --version printed no Hermes version line"
-            );
-        }
-
-        fn availability_error(probe: &FakeProbe) -> CafleetError {
-            CodingAgent::Hermes
-                .ensure_available(probe, "smart")
-                .expect_err("the hermes preflight refuses the member")
-        }
-
-        #[test]
-        fn hermes_availability_checks_the_home_then_the_binary() {
-            let mut probe = FakeProbe::installed(&home());
-            for config in [None, Some("/srv/hermes")] {
-                if let Some(config) = config {
-                    probe = probe.with_env("HERMES_HOME", config);
-                }
-                assert_eq!(
-                    CodingAgent::Hermes
-                        .ensure_available(&probe, "smart")
-                        .unwrap(),
-                    PathBuf::from("/fixture/bin/hermes")
-                );
-            }
-            probe = probe.with_env("HERMES_HOME", "relative");
-            assert_eq!(
-                availability_error(&probe).message(),
-                "HERMES_HOME must be an absolute path (got 'relative')"
-            );
-            probe.env.clear();
-            probe.binaries.clear();
-            assert_eq!(
-                availability_error(&probe).message(),
-                "binary hermes not found on PATH"
-            );
-        }
-    }
-
-    mod pi {
-        use crate::coding_agent::tests::*;
-
-        const MODES: [&str; 2] = ["cafleet", "cafleet-ask"];
-        const THINKING: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-        const PROMPT_ERROR: &str = "a pi spawn prompt begins with text, not '@' (pi reads a leading '@' argument as a file attachment).";
-
-        fn policy(mode: Option<&str>) -> LaunchPolicySelection {
-            CodingAgent::Pi.resolve_policy(mode).unwrap()
-        }
-
-        fn argv(
-            prompt: &str,
-            model: Option<&str>,
-            effort: Option<&str>,
-            mode: Option<&str>,
-        ) -> Result<Vec<String>, CafleetError> {
-            CodingAgent::Pi.build_spawn_argv_with_policy(
-                prompt,
-                "pi worker",
-                cwd(),
-                model,
-                effort,
-                &policy(mode),
-            )
-        }
-
-        fn strings(values: &[&str]) -> Vec<String> {
-            values.iter().map(|value| (*value).to_owned()).collect()
-        }
-
-        fn pi_probe(base: &Path) -> FakeProbe {
-            FakeProbe::installed(&home()).with_env("PI_CODING_AGENT_DIR", base.to_str().unwrap())
-        }
-
-        fn install_extension(base: &Path) -> PathBuf {
-            let extension = base.join("extensions/cafleet.ts");
-            std::fs::create_dir_all(extension.parent().unwrap()).unwrap();
-            std::fs::write(&extension, "export default function () {}").unwrap();
-            extension
-        }
-
-        fn assert_missing_extension(failure: CafleetError, extension: &Path) {
-            assert!(
-                matches!(failure, CafleetError::App(_)),
-                "exit 1: {}",
-                failure.message()
-            );
-            let text = failure.message();
-            let cause = text
-                .strip_prefix(&format!(
-                    "cannot read the CAFleet pi extension at {}: ",
-                    extension.display()
-                ))
-                .and_then(|rest| rest.strip_suffix("; run 'cafleet setup --coding-agent pi' first"))
-                .unwrap_or_else(|| panic!("shipped missing-extension error: {text}"));
-            assert!(!cause.is_empty(), "the read cause is carried: {text}");
-        }
-
-        #[test]
-        fn pi_is_the_last_registry_token_with_its_config_variable() {
-            assert_eq!(CodingAgent::all().last(), Some(&CodingAgent::Pi));
-            assert_eq!(CodingAgent::Pi.name(), "pi");
-            assert_eq!(coding_agent("pi"), Some(CodingAgent::Pi));
-            assert_eq!(CodingAgent::Pi.config_variable(), "PI_CODING_AGENT_DIR");
-            assert_eq!(
-                CodingAgent::from_str("pi", false).unwrap(),
-                CodingAgent::Pi,
-                "--coding-agent pi parses"
-            );
-        }
-
-        #[test]
-        fn pi_argv_for_every_mode_carries_the_gate_trust_layout_and_name_then_the_prompt_after_a_separator()
-         {
-            let prompt = "assignment {member_id}\n'quoted'";
-            for (requested, mode) in [
-                (None, "cafleet-ask"),
-                (Some("cafleet"), "cafleet"),
-                (Some("cafleet-ask"), "cafleet-ask"),
-            ] {
-                let head = strings(&[
-                    "pi",
-                    "--cafleet-gate",
-                    mode,
-                    "--no-approve",
-                    "--tui-mode",
-                    "fullscreen",
-                    "--name",
-                    "pi worker",
-                ]);
-                for (model, effort) in [
-                    (None, None),
-                    (Some("openrouter/moonshotai/kimi-k2.6"), None),
-                    (None, Some("xhigh")),
-                    (Some("kimi k2"), Some("off")),
-                ] {
-                    let mut expected = head.clone();
-                    if let Some(model) = model {
-                        expected.extend(strings(&["--model", model]));
-                    }
-                    if let Some(effort) = effort {
-                        expected.extend(strings(&["--thinking", effort]));
-                    }
-                    expected.extend(strings(&["--", prompt]));
-                    assert_eq!(
-                        argv(prompt, model, effort, requested).unwrap(),
-                        expected,
-                        "{requested:?} {model:?} {effort:?}"
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn pi_argv_keeps_a_prompt_beginning_with_a_dash_positional_after_the_separator() {
-            for prompt in ["--model other", "-n", "--"] {
-                let built = argv(prompt, None, None, None).unwrap();
-                assert_eq!(
-                    built[built.len() - 2..],
-                    strings(&["--", prompt]),
-                    "{prompt}"
-                );
-                assert!(
-                    !built.iter().any(|value| value == "--model"),
-                    "the prompt adds no option token: {built:?}"
-                );
-            }
-        }
-
-        #[test]
-        fn pi_argv_starts_a_fresh_session_without_resume_options() {
-            let built = argv(
-                "assignment",
-                Some("provider/id"),
-                Some("high"),
-                Some("cafleet-ask"),
-            )
-            .unwrap();
-            for option in [
-                "--continue",
-                "-c",
-                "--resume",
-                "-r",
-                "--session",
-                "--session-id",
-                "--fork",
-            ] {
-                assert!(
-                    !built.iter().any(|value| value == option),
-                    "{option}: {built:?}"
-                );
-            }
-        }
-
-        #[test]
-        fn pi_launch_policy_records_the_gate_pair_for_the_omitted_and_explicit_modes() {
-            let omitted = policy(None);
-            assert_eq!(omitted.requested_mode(), None);
-            assert_eq!(omitted.resolved_mode(), "cafleet-ask");
-            assert_eq!(omitted.mode_source(), ModeSource::Default);
-            assert_eq!(
-                omitted.permission_argv(),
-                strings(&["--cafleet-gate", "cafleet-ask"])
-            );
-            let explicit = policy(Some("cafleet"));
-            assert_eq!(explicit.requested_mode(), Some("cafleet"));
-            assert_eq!(explicit.resolved_mode(), "cafleet");
-            assert_eq!(explicit.mode_source(), ModeSource::Explicit);
-            assert_eq!(
-                explicit.permission_argv(),
-                strings(&["--cafleet-gate", "cafleet"])
-            );
-            assert_eq!(CodingAgent::Pi.policy_choices(), MODES);
-        }
-
-        #[test]
-        fn pi_unknown_launch_mode_fails_with_the_exact_usage_error() {
-            let failure = CodingAgent::Pi
-                .resolve_policy(Some("auto"))
-                .expect_err("an unknown pi mode fails");
-            assert!(matches!(failure, CafleetError::Usage(_)));
-            assert_eq!(failure.exit_code(), 2);
-            assert_eq!(
-                failure.message(),
-                "--permission-mode for pi must be one of cafleet, cafleet-ask (got 'auto')"
-            );
-        }
-
-        #[test]
-        fn pi_model_is_refused_only_when_a_thinking_level_follows_its_last_colon() {
-            let suffixed = THINKING.map(|level| format!("openrouter/moonshotai/kimi-k2.6:{level}"));
-            let mut cases: Vec<(&str, bool)> = suffixed
-                .iter()
-                .map(|model| (model.as_str(), false))
-                .collect();
-            cases.extend([
-                ("kimi:high", false),
-                ("provider/model:free:max", false),
-                ("openrouter/meta-llama/llama-3.3-70b-instruct:free", true),
-                ("openrouter/moonshotai/kimi-k2.6", true),
-                ("claude-opus-5-5", true),
-                ("kimi k2", true),
-                ("provider/model:high:free", true),
-                ("model:", true),
-            ]);
-            for (model, accepted) in cases {
-                match CodingAgent::Pi.validate_model(Some(model)) {
-                    Ok(()) => {
-                        assert!(accepted, "{model} accepted");
-                        let built = argv("assignment", Some(model), None, None).unwrap();
-                        let index = built.iter().position(|value| value == "--model").unwrap();
-                        assert_eq!(built[index + 1], model, "{model}");
-                    }
-                    Err(failure) => {
-                        assert!(!accepted, "{model}: {}", failure.message());
-                        assert!(matches!(failure, CafleetError::Usage(_)), "{model}");
-                        assert_eq!(failure.exit_code(), 2, "{model}");
-                        assert_eq!(
-                            failure.message(),
-                            format!(
-                                "--model for the pi backend names a model without a ':<thinking>' suffix; pass the thinking level with --effort (got '{model}')."
-                            ),
-                            "{model}"
-                        );
-                    }
-                }
-            }
-        }
-
-        #[test]
-        fn pi_effort_forwards_only_a_thinking_level_as_the_thinking_option() {
-            let cases = THINKING.iter().map(|level| (*level, true)).chain([
-                ("none", false),
-                ("ultra", false),
-                ("HIGH", false),
-                ("", false),
-            ]);
-            for (value, accepted) in cases {
-                match CodingAgent::Pi.validate_effort(Some(value)) {
-                    Ok(()) => {
-                        assert!(accepted, "{value:?} accepted");
-                        let built = argv("assignment", None, Some(value), None).unwrap();
-                        let index = built
-                            .iter()
-                            .position(|token| token == "--thinking")
-                            .unwrap();
-                        assert_eq!(built[index + 1], value, "{value:?}");
-                        assert!(!built.iter().any(|token| token == "--effort"), "{built:?}");
-                    }
-                    Err(failure) => {
-                        assert!(!accepted, "{value:?}: {}", failure.message());
-                        assert!(matches!(failure, CafleetError::Usage(_)), "{value:?}");
-                        assert_eq!(failure.exit_code(), 2, "{value:?}");
-                        assert_eq!(
-                            failure.message(),
-                            format!(
-                                "--effort for the pi backend must be one of off, minimal, low, medium, high, xhigh, max (got '{value}')."
-                            ),
-                            "{value:?}"
-                        );
-                    }
-                }
-            }
-        }
-
-        #[test]
-        fn only_pi_refuses_a_prompt_whose_first_character_is_an_at_sign() {
-            let pi_refused = ["@notes.md", "@", "@{member_id} assignment"];
-            let pi_accepted = [
-                "assignment",
-                " @notes.md",
-                "\n@notes.md",
-                "mail me@example.com",
-                "-x",
-                "{member_id}",
-                "",
-            ];
-            for &agent in CodingAgent::all() {
-                let cases = pi_refused
-                    .iter()
-                    .map(|prompt| (*prompt, agent != CodingAgent::Pi))
-                    .chain(pi_accepted.iter().map(|prompt| (*prompt, true)));
-                for (prompt, accepted) in cases {
-                    match agent.validate_prompt(prompt) {
-                        Ok(()) => assert!(accepted, "{agent:?} {prompt:?} accepted"),
-                        Err(failure) => {
-                            assert!(!accepted, "{agent:?} {prompt:?}: {}", failure.message());
-                            assert!(matches!(failure, CafleetError::Usage(_)), "{prompt:?}");
-                            assert_eq!(failure.exit_code(), 2, "{prompt:?}");
-                            assert_eq!(failure.message(), PROMPT_ERROR, "{prompt:?}");
-                        }
-                    }
-                }
-            }
-        }
-
-        #[test]
-        #[should_panic]
-        fn pi_argv_construction_asserts_that_the_prompt_passed_validation() {
-            let _ = argv("@notes.md", None, None, None);
-        }
-
-        #[test]
-        fn pi_availability_checks_the_base_then_the_binary_then_the_extension() {
-            let dir = tempfile::tempdir().unwrap();
-            let base = dir.path().join("pi agent");
-            for mode in MODES {
-                let mut probe =
-                    FakeProbe::installed(&home()).with_env("PI_CODING_AGENT_DIR", "relative");
-                probe.binaries.clear();
-                assert_eq!(
-                    CodingAgent::Pi
-                        .ensure_available(&probe, mode)
-                        .unwrap_err()
-                        .message(),
-                    "PI_CODING_AGENT_DIR must be an absolute path (got 'relative')",
-                    "{mode}: the base resolves first"
-                );
-                probe = probe.with_env("PI_CODING_AGENT_DIR", base.to_str().unwrap());
-                assert_eq!(
-                    CodingAgent::Pi
-                        .ensure_available(&probe, mode)
-                        .unwrap_err()
-                        .message(),
-                    "binary pi not found on PATH",
-                    "{mode}: the binary precedes the extension"
-                );
-            }
-        }
-
-        #[test]
-        fn pi_availability_reads_the_extension_in_every_launch_mode() {
-            let dir = tempfile::tempdir().unwrap();
-            let base = dir.path().join("pi agent");
-            let probe = pi_probe(&base);
-            let extension = base.join("extensions/cafleet.ts");
-            for mode in MODES {
-                assert_missing_extension(
-                    CodingAgent::Pi
-                        .ensure_available(&probe, mode)
-                        .expect_err("a missing extension fails the preflight"),
-                    &extension,
-                );
-            }
-            install_extension(&base);
-            for mode in MODES {
-                assert_eq!(
-                    CodingAgent::Pi.ensure_available(&probe, mode).unwrap(),
-                    PathBuf::from("/fixture/bin/pi"),
-                    "{mode}"
-                );
-            }
-            std::fs::remove_file(&extension).unwrap();
-            std::fs::create_dir(&extension).unwrap();
-            for mode in MODES {
-                assert_missing_extension(
-                    CodingAgent::Pi
-                        .ensure_available(&probe, mode)
-                        .expect_err("an unreadable extension fails the preflight"),
-                    &extension,
-                );
-            }
-        }
-
-        #[test]
-        fn pi_availability_reads_the_extension_under_the_default_base() {
-            let dir = tempfile::tempdir().unwrap();
-            let probe = FakeProbe::installed(dir.path());
-            let base = dir.path().join(".pi/agent");
-            assert_missing_extension(
-                CodingAgent::Pi
-                    .ensure_available(&probe, "cafleet")
-                    .expect_err("the default base has no extension"),
-                &base.join("extensions/cafleet.ts"),
-            );
-            install_extension(&base);
-            CodingAgent::Pi.ensure_available(&probe, "cafleet").unwrap();
-        }
-
-        #[test]
-        fn pi_config_dir_defaults_to_the_pi_agent_directory_and_honors_the_override() {
-            assert_eq!(
-                CodingAgent::Pi.config_dir(&|_| Ok(None), &home()).unwrap(),
-                home().join(".pi/agent")
-            );
-            assert_eq!(
-                CodingAgent::Pi
-                    .config_dir(&only("PI_CODING_AGENT_DIR", "/srv/pi agent"), &home())
-                    .unwrap(),
-                PathBuf::from("/srv/pi agent")
-            );
-            assert_eq!(
-                CodingAgent::Pi
-                    .forwarded_config(&only("PI_CODING_AGENT_DIR", "/srv/pi agent"))
-                    .unwrap(),
-                Some(("PI_CODING_AGENT_DIR".to_owned(), "/srv/pi agent".to_owned()))
-            );
-            assert_eq!(
-                CodingAgent::Pi.forwarded_config(&|_| Ok(None)).unwrap(),
-                None
-            );
-        }
-
-        #[test]
-        fn pi_version_probe_records_the_single_version_token() {
-            assert_eq!(CodingAgent::Pi.version_from_line("1.5.0"), Ok("1.5.0"));
-            assert_eq!(CodingAgent::Pi.version_from_line("v1.5.0"), Ok("1.5.0"));
-            assert_eq!(
-                CodingAgent::Pi.version_from_line("pi"),
-                Err("printed no version token")
-            );
-        }
-
-        #[test]
-        fn pi_launch_argv_replaces_only_the_program_with_the_resolved_executable() {
-            let launched = CodingAgent::Pi
-                .launch_argv(
-                    Path::new("/opt/pi/bin/pi"),
-                    "assignment",
-                    "pi worker",
-                    cwd(),
-                    None,
-                    None,
-                    &policy(None),
-                )
-                .unwrap();
-            let bare = argv("assignment", None, None, None).unwrap();
-            assert_eq!(launched[0], "/opt/pi/bin/pi");
-            assert_eq!(launched[1..], bare[1..]);
-        }
-
-        #[test]
-        fn pi_capture_argv_validation_accepts_the_built_argv_with_or_without_the_prompt_tail() {
-            for mode in MODES {
-                let selection = policy(Some(mode));
-                for (model, effort) in [(None, None), (Some("provider/id"), Some("max"))] {
-                    let built = CodingAgent::Pi
-                        .launch_argv(
-                            Path::new("/opt/pi/bin/pi"),
-                            "-assignment",
-                            "pi worker",
-                            cwd(),
-                            model,
-                            effort,
-                            &selection,
-                        )
-                        .unwrap();
-                    CodingAgent::Pi
-                        .validate_spawn_policy_argv(&built, &selection)
-                        .unwrap();
-                    let without_prompt = &built[..built.len() - 2];
-                    assert_eq!(built[built.len() - 2], "--");
-                    CodingAgent::Pi
-                        .validate_spawn_policy_argv(without_prompt, &selection)
-                        .unwrap();
-                }
-            }
-        }
-
-        #[test]
-        fn pi_capture_argv_validation_rejects_an_added_flag_a_missing_separator_or_another_mode() {
-            let selection = policy(None);
-            let built = CodingAgent::Pi
-                .launch_argv(
-                    Path::new("/opt/pi/bin/pi"),
-                    "assignment",
-                    "pi worker",
-                    cwd(),
-                    None,
-                    None,
-                    &selection,
-                )
-                .unwrap();
-            let mut added = built.clone();
-            added.insert(1, "--continue".into());
-            let mut unseparated = built.clone();
-            unseparated.remove(built.len() - 2);
-            for argv in [added, unseparated] {
-                assert!(
-                    CodingAgent::Pi
-                        .validate_spawn_policy_argv(&argv, &selection)
-                        .is_err(),
-                    "{argv:?}"
-                );
-            }
-            assert!(
-                CodingAgent::Pi
-                    .validate_spawn_policy_argv(&built, &policy(Some("cafleet")))
-                    .is_err()
-            );
-        }
-    }
-
     mod shared_server_signatures {
         use crate::coding_agent::*;
 
@@ -2331,18 +1470,6 @@ mod tests {
             "app-server",
             "--list",
         ];
-        const HERMES_GATEWAY: &[&str] = &[
-            "/home/linuxbrew/.linuxbrew/Cellar/hermes-agent/0.22.4_1/libexec/bin/python",
-            "-m",
-            "hermes_cli.main",
-            "--profile",
-            "default",
-            "gateway",
-            "run",
-            "--quiet",
-            "--idle-exit",
-        ];
-
         fn matching_labels(argv: &[&str]) -> Vec<String> {
             let argv: Vec<String> = argv.iter().map(|token| (*token).to_owned()).collect();
             CodingAgent::all()
@@ -2361,20 +1488,9 @@ mod tests {
         #[test]
         fn an_argv_matches_a_signature_only_by_its_program_then_contiguous_subcommand() {
             let codex = &["codex app-server"][..];
-            let hermes = &["hermes gateway run"][..];
             let none: &[&str] = &[];
-            let cases: [(&str, &[&str], &[&str]); 16] = [
+            let cases: [(&str, &[&str], &[&str]); 12] = [
                 ("codex daemon", CODEX_DAEMON, codex),
-                (
-                    "hermes gateway with options before the subcommand",
-                    HERMES_GATEWAY,
-                    hermes,
-                ),
-                (
-                    "hermes program name",
-                    &["/usr/local/bin/hermes", "gateway", "run"],
-                    hermes,
-                ),
                 (
                     "codex without the daemon",
                     &[
@@ -2396,23 +1512,17 @@ mod tests {
                     ],
                     none,
                 ),
-                ("hermes chat", &["hermes", "chat", "--tui"], none),
-                (
-                    "hermes gateway status",
-                    &["hermes", "gateway", "status"],
-                    none,
-                ),
                 ("opencode serve", &["opencode", "serve", "--service"], none),
                 ("claude", &["claude"], none),
                 ("empty argv", &[], none),
                 (
-                    "an option between subcommand tokens",
-                    &["hermes", "gateway", "--quiet", "run"],
+                    "an option before a different subcommand",
+                    &["codex", "--quiet", "app-server-other"],
                     none,
                 ),
                 (
-                    "subcommand tokens out of order",
-                    &["hermes", "run", "gateway"],
+                    "separate tokens spelling a different subcommand",
+                    &["codex", "server", "app"],
                     none,
                 ),
                 (
@@ -2442,12 +1552,9 @@ mod tests {
         }
 
         #[test]
-        fn only_codex_and_hermes_declare_signatures() {
+        fn only_codex_declares_a_shared_server_signature() {
             for agent in CodingAgent::all() {
-                let expected = match agent {
-                    CodingAgent::Codex | CodingAgent::Hermes => 1,
-                    CodingAgent::Claude | CodingAgent::Opencode | CodingAgent::Pi => 0,
-                };
+                let expected = usize::from(*agent == CodingAgent::Codex);
                 assert_eq!(
                     agent.shared_server_signatures().len(),
                     expected,
@@ -2466,7 +1573,6 @@ mod tests {
                 signature.label(agent)
             };
             assert_eq!(label(CodingAgent::Codex), "codex app-server");
-            assert_eq!(label(CodingAgent::Hermes), "hermes gateway run");
         }
     }
 }

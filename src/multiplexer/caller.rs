@@ -450,16 +450,12 @@ mod tests {
                         30,
                         &[
                             (30, 20, &["cafleet"]),
-                            (
-                                20,
-                                15,
-                                &["python", "-m", "hermes_cli.main", "gateway", "run"],
-                            ),
+                            (20, 15, &["codex", "app-server"]),
                             (15, 10, &["/opt/bin/codex", "app-server", "--list"]),
                             (10, 1, &["tmux"]),
                         ],
                     ),
-                    Some(("hermes gateway run", 20)),
+                    Some(("codex app-server", 20)),
                 ),
                 ("no shared-server ancestor", plain_chain(), None),
                 (
@@ -832,17 +828,6 @@ mod tests {
                     expected: Expected::Verified,
                 },
                 Case {
-                    name: "pi",
-                    own_pid: 403373,
-                    chain: &[
-                        (403373, 403148, CAFLEET),
-                        (403148, TMUX_SERVER_PID, &["pi", "<prompt>"]),
-                    ],
-                    pane: "%8",
-                    pane_pid: Some(403148),
-                    expected: Expected::Verified,
-                },
-                Case {
                     name: "OpenCode --standalone",
                     own_pid: 403403,
                     chain: &[
@@ -950,102 +935,6 @@ mod tests {
                 verify_pane(&tmux_mux(&runner), &table, &walk(&table), case.pane).unwrap(),
                 Verification::Verified
             );
-        }
-
-        const HERMES_PYTHON: &str =
-            "/home/linuxbrew/.linuxbrew/Cellar/hermes-agent/0.22.4_1/libexec/bin/python";
-        const HERMES_GATEWAY: &[&str] = &[
-            HERMES_PYTHON,
-            "-m",
-            "hermes_cli.main",
-            "--profile",
-            "default",
-            "gateway",
-            "run",
-            "--quiet",
-            "--idle-exit",
-        ];
-        const HERMES_CHAT: &[&str] = &[
-            HERMES_PYTHON,
-            "/home/linuxbrew/.linuxbrew/Cellar/hermes-agent/0.22.4_1/libexec/bin/hermes",
-            "chat",
-            "--cli",
-            "--yolo",
-            "-q",
-            "<prompt>",
-        ];
-
-        #[test]
-        fn tmux_hermes_refuses_at_row_1_although_its_chat_pane_is_an_ancestor() {
-            let tmux_server = [
-                "tmux",
-                "-L",
-                "cafleet-probe",
-                "-f",
-                "/dev/null",
-                "new-session",
-                "-d",
-                "-s",
-                "probe",
-                "-x",
-                "220",
-                "-y",
-                "50",
-                "-c",
-                "/tmp/cafleet-env-probe/work",
-            ];
-            let table = table(
-                428897,
-                &[
-                    (
-                        428897,
-                        428895,
-                        &["sh", "/tmp/cafleet-env-probe/capture.sh", "hermes"],
-                    ),
-                    (428895, 428596, &["/usr/bin/bash", "-c", "<script>"]),
-                    (428596, 428571, HERMES_GATEWAY),
-                    (428571, 428475, HERMES_CHAT),
-                    (428475, 1, &tmux_server),
-                ],
-            );
-            let runner = FakeRunner::with_binary("tmux");
-            assert_eq!(
-                decide(&table, &tmux_mux(&runner), "%1"),
-                shared("hermes gateway run", 428596)
-            );
-            assert!(runner.run_argvs().is_empty());
-
-            answer_tmux(&runner, "%1", Some(428571));
-            assert_eq!(
-                verify_pane(&tmux_mux(&runner), &table, &walk(&table), "%1").unwrap(),
-                Verification::Verified,
-                "row 4 alone would accept the chat client pane"
-            );
-        }
-
-        #[test]
-        fn herdr_hermes_with_the_pane_shell_refuses_at_row_1() {
-            let table = table(
-                428897,
-                &[
-                    (
-                        428897,
-                        428895,
-                        &["sh", "/tmp/cafleet-env-probe/capture.sh", "hermes"],
-                    ),
-                    (428895, 428596, &["/usr/bin/bash", "-c", "<script>"]),
-                    (428596, 428571, HERMES_GATEWAY),
-                    (428571, 428572, HERMES_CHAT),
-                    (428572, HERDR_SERVER_PID, &["/bin/sh"]),
-                    (HERDR_SERVER_PID, 1, HERDR_SERVER),
-                ],
-            );
-            let runner = FakeRunner::with_binary("herdr");
-            assert_eq!(
-                decide(&table, &herdr_mux(&runner), "w5:p2"),
-                shared("hermes gateway run", 428596)
-            );
-            assert!(runner.run_argvs().is_empty());
         }
 
         #[test]
@@ -1467,15 +1356,6 @@ mod tests {
             assert_eq!(
                 format!("cafleet fleet create {}", shared_server_message(&refusal)),
                 "cafleet fleet create cannot verify this session's pane: a shared codex app-server server (pid 407596) runs this command, so its multiplexer environment can belong to another pane; ask the user to read the Director pane ID and server with the tmux command prompt (the user presses the tmux prefix key in the Director pane, then types :display-message -d 0 \"#{pane_id} #{socket_path}\" and Enter; the status line shows the pane ID, then the server socket) in tmux, or with ! env -u HERDR_PANE_ID herdr --session <session> pane current --current (typed by the user into the Director's composer while the Director pane is focused; <session> is the herdr session the user attached, default unless herdr was started with --session <name>, and herdr session list shows the running sessions; the pane ID is result.pane.pane_id and the server is <session>) in herdr, then run cafleet fleet create with --pane <pane-id> --mux-server <server>"
-            );
-            assert_eq!(
-                shared_server_message(&SharedServer {
-                    label: "hermes gateway run".to_string(),
-                    pid: 403471,
-                }),
-                format!(
-                    "cannot verify this session's pane: a shared hermes gateway run server (pid 403471) runs this command, so its multiplexer environment can belong to another pane; ask the user to read the Director pane ID and server with {TMUX_GUIDANCE} in tmux, or with {HERDR_GUIDANCE} in herdr, {RERUN}"
-                )
             );
         }
 

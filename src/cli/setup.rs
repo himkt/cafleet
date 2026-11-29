@@ -51,12 +51,11 @@ fn prepare_database(settings: &Settings) -> Result<(), CafleetError> {
             CafleetError::App(format!("cannot create {}: {error}", parent.display()))
         })?;
     }
-    if let Some(conn) = crate::db::open_existing(&settings.database_url, true)? {
-        let schema = crate::db::classify_selected_schema(&conn, &settings.database_url);
-        match schema {
-            SchemaState::Missing | SchemaState::Current => {}
-            _ => schema.require_current()?,
-        }
+    let preflight =
+        db::classify_existing_schema(&settings.database_url, crate::time::Deadline::new());
+    match preflight {
+        SchemaState::Missing | SchemaState::Current => {}
+        _ => preflight.require_current()?,
     }
     let mut conn = crate::db::connect(&settings.database_url)?;
     let schema = crate::db::classify_selected_schema(&conn, &settings.database_url);
@@ -424,6 +423,11 @@ struct DirectorPane {
 
 /// The `database` row, and the runs and Director panes that get rows when that row is `ok`.
 fn database(settings: &Settings) -> (Check, Vec<RunRecord>, Vec<DirectorPane>) {
+    let preflight =
+        db::classify_existing_schema(&settings.database_url, crate::time::Deadline::new());
+    if !matches!(preflight, SchemaState::Current) {
+        return (database_row(settings, &preflight), Vec::new(), Vec::new());
+    }
     let conn = match crate::db::open_existing(&settings.database_url, true) {
         Ok(Some(conn)) => conn,
         Ok(None) => {
@@ -762,9 +766,6 @@ fn agent_checks(backends: &[Backend]) -> Vec<Check> {
             }
             checks.push(opencode_extension_check(paths, available));
         }
-        if agent == CodingAgent::Pi {
-            checks.push(pi_extension_check(paths, available));
-        }
         checks.push(skills_check(name, &backend.skills, available));
     }
     checks
@@ -835,81 +836,38 @@ fn preset_check(
     }
 }
 
-/// Compares installed extension files with the embedded copies, then checks the executable record.
-fn extension_check(
-    name: &str,
-    files: &[(PathBuf, &'static [u8])],
-    record: &Path,
-    ok_detail: String,
-) -> Check {
-    for (target, embedded) in files {
-        if let Some(cause) = crate::assets::installed_file_problem(target, embedded) {
+fn opencode_extension_check(paths: &Result<PathBuf, CafleetError>, available: bool) -> Check {
+    use crate::assets::{
+        OPENCODE_EXECUTABLE_RECORD, OPENCODE_EXTENSION_PREFIX, embedded_extension,
+        executable_record_problem, installed_file_problem, opencode_plugins_dir,
+    };
+
+    let name = "opencode.extension";
+    if let Some(row) = unavailable(name, paths, available) {
+        return row;
+    }
+    let dir = opencode_plugins_dir(paths.as_ref().expect("an available backend has a base"));
+    let mut installed_paths = Vec::new();
+    for (relative, embedded) in embedded_extension(OPENCODE_EXTENSION_PREFIX) {
+        let target = dir.join(relative);
+        if let Some(cause) = installed_file_problem(&target, embedded) {
             return Check::fixable(
                 name,
                 CheckStatus::Error,
                 format!("{}: {cause}", target.display()),
             );
         }
+        installed_paths.push(target.display().to_string());
     }
-    if let Some(cause) = crate::assets::executable_record_problem(record) {
+    let record = dir.join(OPENCODE_EXECUTABLE_RECORD);
+    if let Some(cause) = executable_record_problem(&record) {
         return Check::fixable(
             name,
             CheckStatus::Error,
             format!("{}: {cause}", record.display()),
         );
     }
-    Check::new(name, CheckStatus::Ok, ok_detail)
-}
-
-fn extension_files(root: &Path, prefix: &str) -> Vec<(PathBuf, &'static [u8])> {
-    crate::assets::embedded_extension(prefix)
-        .into_iter()
-        .map(|(relative, bytes)| (root.join(relative), bytes))
-        .collect()
-}
-
-fn opencode_extension_check(paths: &Result<PathBuf, CafleetError>, available: bool) -> Check {
-    file_extension_check(
-        "opencode.extension",
-        paths,
-        available,
-        crate::assets::opencode_plugins_dir,
-        crate::assets::OPENCODE_EXTENSION_PREFIX,
-        crate::assets::OPENCODE_EXECUTABLE_RECORD,
-    )
-}
-
-fn pi_extension_check(paths: &Result<PathBuf, CafleetError>, available: bool) -> Check {
-    file_extension_check(
-        "pi.extension",
-        paths,
-        available,
-        crate::assets::pi_extensions_dir,
-        crate::assets::PI_EXTENSION_PREFIX,
-        crate::assets::PI_EXECUTABLE_RECORD,
-    )
-}
-
-/// Checks an extension installed as embedded files beside one executable record under its base.
-fn file_extension_check(
-    name: &str,
-    paths: &Result<PathBuf, CafleetError>,
-    available: bool,
-    extension_dir: fn(&Path) -> PathBuf,
-    prefix: &str,
-    record: &str,
-) -> Check {
-    if let Some(row) = unavailable(name, paths, available) {
-        return row;
-    }
-    let dir = extension_dir(paths.as_ref().expect("an available backend has a base"));
-    let files = extension_files(&dir, prefix);
-    let ok_detail = files
-        .iter()
-        .map(|(target, _)| target.display().to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    extension_check(name, &files, &dir.join(record), ok_detail)
+    Check::new(name, CheckStatus::Ok, installed_paths.join(", "))
 }
 
 #[cfg(test)]
@@ -1273,16 +1231,6 @@ mod tests {
         (plugin, record)
     }
 
-    /// Returns the extension file and its executable record.
-    fn install_pi_extension(base: &Path) -> (PathBuf, PathBuf) {
-        let extensions = base.join("extensions");
-        let record = extensions.join("cafleet.executable");
-        let installed = install_embedded_extension("pi/", &extensions, &record);
-        let extension = extensions.join("cafleet.ts");
-        assert!(installed.contains(&extension));
-        (extension, record)
-    }
-
     fn install_skills(skills_dir: &Path) {
         for (relative, bytes) in crate::assets::SKILLS {
             let target = skills_dir.join(relative);
@@ -1337,7 +1285,7 @@ mod tests {
         crate::db::classify_selected_schema(&conn, &settings.database_url)
             .require_current()
             .unwrap();
-        assert!(!home.path().join(".hermes").exists());
+        assert!(!home.path().join(".codex/skills").exists());
         assert!(!home.path().join(".config/opencode").exists());
     }
 
@@ -1352,9 +1300,36 @@ mod tests {
             )
             .unwrap();
             assert!(
-                !home.path().join(".hermes").exists(),
-                "an unselected hermes gets no assets"
+                !home.path().join(".codex").exists(),
+                "the unselected Codex installation stays absent"
             );
+        }
+    }
+
+    #[test]
+    fn default_setup_resolves_each_registered_backend_and_refreshes_installed_skills() {
+        let home = tempfile::tempdir().unwrap();
+        let shared = home.path().join("shared");
+        let target = shared.join("skills/cafleet/SKILL.md");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, b"previous installed copy").unwrap();
+        let observed = std::cell::RefCell::new(Vec::new());
+        install_selected(
+            &[],
+            &|name| {
+                observed.borrow_mut().push(name.to_owned());
+                Ok((name == "CODEX_HOME").then(|| shared.to_str().unwrap().to_owned()))
+            },
+            home.path(),
+        )
+        .unwrap();
+        let expected = CodingAgent::all()
+            .iter()
+            .map(|backend| backend.config_variable())
+            .collect::<Vec<_>>();
+        assert_eq!(observed.into_inner(), expected);
+        for (path, bytes) in crate::assets::skill_files(&shared.join("skills")) {
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "{}", path.display());
         }
     }
 
@@ -1426,20 +1401,55 @@ mod tests {
             let home = tempfile::tempdir().unwrap();
             let settings = settings(home.path());
             prepare_database(&settings).unwrap();
-            let conn = crate::db::connect(&settings.database_url).unwrap();
+            let mut conn = crate::db::connect(&settings.database_url).unwrap();
+            crate::broker::fleets::test_support::create_fleet_fixture(&mut conn, "old-fleet");
             conn.execute_batch("PRAGMA journal_mode=WAL").unwrap();
             conn.execute_batch(mutation).unwrap();
             conn.execute_batch("BEGIN; SELECT * FROM cafleet_database")
                 .unwrap();
             let path = crate::db::database_path(&settings.database_url).unwrap();
             let before = crate::db::test_support::wal_snapshot(Path::new(path));
-            assert!(prepare_database(&settings).is_err(), "{mutation}");
+            let error = run(
+                &settings,
+                SetupArgs {
+                    coding_agent: vec![],
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error.exit_code(), 1, "{mutation}");
+            assert_eq!(
+                error.message(),
+                crate::db::incompatible_format(path).message(),
+                "{mutation}"
+            );
             for (path, bytes) in before {
                 assert_eq!(std::fs::read(&path).unwrap(), bytes, "{}", path.display());
             }
             conn.execute_batch("ROLLBACK").unwrap();
         }
     }
+    #[test]
+    fn setup_preserves_prior_version_wal_with_older_reader() {
+        let fixture = crate::db::test_support::PriorVersionWal::new();
+        let settings = Settings::for_database(&fixture.path);
+        let home = fixture.path.parent().unwrap().to_str().unwrap();
+        let mut environment = vec![("HOME", home), ("XDG_CONFIG_HOME", home)];
+        environment.extend(
+            CodingAgent::all()
+                .iter()
+                .map(|agent| (agent.config_variable(), home)),
+        );
+        let (output, _) =
+            crate::cli::test_support::isolated_cli_with(&settings, &["setup"], &[], &environment);
+        let expected = crate::db::incompatible_format(fixture.path.to_str().unwrap());
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            format!("Error: {expected}\n")
+        );
+        fixture.assert_unchanged();
+    }
+
     #[test]
     fn setup_rejects_unknown_options_positionals_and_agent_values() {
         let cases: &[(&[&str], ErrorKind, &str)] = &[
@@ -1487,6 +1497,22 @@ mod tests {
     fn checks_for(probe: &FakeProbe, home: &Path) -> Vec<Check> {
         let backends = resolve_backends(probe, &Ok(home.to_path_buf()));
         agent_checks(&backends)
+    }
+
+    #[test]
+    fn doctor_checks_backends_in_registry_order() {
+        let home = tempfile::tempdir().unwrap();
+        let probe = probe(home.path(), false, None);
+        let checks = checks_for(&probe, home.path());
+        let agents = checks
+            .iter()
+            .filter_map(|check| check.name.strip_suffix(".configuration"))
+            .collect::<Vec<_>>();
+        let expected = CodingAgent::all()
+            .iter()
+            .map(|agent| agent.name())
+            .collect::<Vec<_>>();
+        assert_eq!(agents, expected);
     }
 
     #[test]
@@ -1757,269 +1783,6 @@ mod tests {
         );
     }
 
-    mod hermes {
-        use crate::cli::setup::tests::*;
-
-        #[test]
-        fn hermes_setup_installs_only_the_skills_into_the_resolved_home_without_hermes_on_path() {
-            for (name, selected) in [
-                ("plain setup", &[][..]),
-                ("explicit hermes setup", &[CodingAgent::Hermes][..]),
-            ] {
-                let home = tempfile::tempdir().unwrap();
-                let custom = home.path().join("hermes home");
-                install_selected(
-                    selected,
-                    &|variable| {
-                        Ok((variable == "HERMES_HOME").then(|| custom.display().to_string()))
-                    },
-                    home.path(),
-                )
-                .unwrap_or_else(|error| panic!("{name}: {}", error.message()));
-                for (relative, bytes) in crate::assets::SKILLS {
-                    assert_eq!(
-                        std::fs::read(custom.join("skills").join(relative)).unwrap(),
-                        *bytes,
-                        "{name}"
-                    );
-                }
-                let entries = std::fs::read_dir(&custom)
-                    .unwrap()
-                    .map(|entry| entry.unwrap().file_name())
-                    .collect::<Vec<_>>();
-                assert_eq!(entries, ["skills"], "{name}: only the skills directory");
-            }
-        }
-
-        #[test]
-        fn doctor_reports_only_the_configuration_executable_and_skills_rows_for_hermes() {
-            let home = tempfile::tempdir().unwrap();
-            for executable in [true, false] {
-                let checks = checks_for(&probe(home.path(), executable, None), home.path());
-                let names = checks
-                    .iter()
-                    .map(|check| check.name.as_str())
-                    .filter(|name| name.starts_with("hermes."))
-                    .collect::<Vec<_>>();
-                assert_eq!(
-                    names,
-                    ["hermes.configuration", "hermes.executable", "hermes.skills"],
-                    "executable={executable}"
-                );
-            }
-        }
-    }
-
-    mod pi {
-        use crate::cli::setup::tests::*;
-
-        fn pi_base(home: &Path) -> PathBuf {
-            home.join(".pi/agent")
-        }
-
-        fn pi_checks(probe: &FakeProbe, home: &Path) -> Vec<Check> {
-            checks_for(probe, home)
-                .into_iter()
-                .filter(|check| check.name.starts_with("pi."))
-                .collect()
-        }
-
-        fn assert_installed_pi_assets(base: &Path) {
-            for (relative, bytes) in crate::assets::embedded_extension("pi/") {
-                let target = base.join("extensions").join(relative);
-                assert_eq!(
-                    std::fs::read(&target).unwrap(),
-                    bytes,
-                    "{}",
-                    target.display()
-                );
-            }
-            assert_eq!(
-                std::fs::read_to_string(base.join("extensions/cafleet.executable")).unwrap(),
-                running_cafleet_record()
-            );
-            for (relative, bytes) in crate::assets::SKILLS {
-                assert_eq!(
-                    std::fs::read(base.join("skills").join(relative)).unwrap(),
-                    *bytes
-                );
-            }
-        }
-
-        #[test]
-        fn pi_setup_installs_skills_extension_and_record_without_pi_on_path_and_is_repeatable() {
-            let home = tempfile::tempdir().unwrap();
-            let base = home.path().join("pi agent");
-            for _ in 0..2 {
-                install_selected(
-                    &[CodingAgent::Pi],
-                    &|name| Ok((name == "PI_CODING_AGENT_DIR").then(|| base.display().to_string())),
-                    home.path(),
-                )
-                .unwrap();
-                assert_installed_pi_assets(&base);
-            }
-        }
-
-        #[test]
-        fn plain_setup_installs_pi_assets_under_the_default_base() {
-            let home = tempfile::tempdir().unwrap();
-            install_selected(&[], &|_| Ok(None), home.path()).unwrap();
-            assert_installed_pi_assets(&pi_base(home.path()));
-        }
-
-        #[test]
-        fn pi_setup_rejects_an_invalid_base_before_writing_pi_assets() {
-            let home = tempfile::tempdir().unwrap();
-            let failure = install_selected(
-                &[CodingAgent::Pi],
-                &|name| Ok((name == "PI_CODING_AGENT_DIR").then(|| "relative".into())),
-                home.path(),
-            )
-            .unwrap_err();
-            assert_eq!(
-                failure.message(),
-                "PI_CODING_AGENT_DIR must be an absolute path (got 'relative')"
-            );
-            assert!(!pi_base(home.path()).exists());
-        }
-
-        #[test]
-        fn pi_rows_follow_hermes_and_order_the_extension_between_executable_and_skills() {
-            let home = tempfile::tempdir().unwrap();
-            let checks = checks_for(&probe(home.path(), true, None), home.path());
-            let names = checks
-                .iter()
-                .map(|check| check.name.as_str())
-                .collect::<Vec<_>>();
-            let pi = names
-                .iter()
-                .position(|name| name.starts_with("pi."))
-                .unwrap();
-            assert!(
-                names[..pi].iter().any(|name| name.starts_with("hermes.")),
-                "{names:?}"
-            );
-            assert_eq!(
-                names[pi..],
-                [
-                    "pi.configuration",
-                    "pi.executable",
-                    "pi.extension",
-                    "pi.skills"
-                ]
-            );
-        }
-
-        #[test]
-        fn pi_extension_check_reports_each_extension_and_record_state() {
-            type Mutation = fn(&Path, &Path);
-            let cases: [(&str, Mutation, ExtensionState); 8] = [
-                ("installed", |_, _| {}, ExtensionState::Installed),
-                (
-                    "missing extension",
-                    |extension, _| std::fs::remove_file(extension).unwrap(),
-                    ExtensionState::Plugin(None),
-                ),
-                (
-                    "unreadable extension",
-                    |extension, _| {
-                        std::fs::remove_file(extension).unwrap();
-                        std::fs::create_dir(extension).unwrap();
-                    },
-                    ExtensionState::Plugin(None),
-                ),
-                (
-                    "tampered extension",
-                    |extension, _| std::fs::write(extension, "tampered").unwrap(),
-                    ExtensionState::Plugin(Some("differs from the embedded copy")),
-                ),
-                (
-                    "missing record",
-                    |_, record| std::fs::remove_file(record).unwrap(),
-                    ExtensionState::Record,
-                ),
-                (
-                    "record names a missing file",
-                    |_, record| std::fs::write(record, "/nonexistent/cafleet\n").unwrap(),
-                    ExtensionState::Record,
-                ),
-                (
-                    "record names a file that is not executable",
-                    |_, record| {
-                        let plain = record.with_file_name("not-executable");
-                        std::fs::write(&plain, "plain").unwrap();
-                        std::fs::write(record, format!("{}\n", plain.display())).unwrap();
-                    },
-                    ExtensionState::Record,
-                ),
-                (
-                    "empty record",
-                    |_, record| std::fs::write(record, "").unwrap(),
-                    ExtensionState::Record,
-                ),
-            ];
-            for (context, mutate, state) in &cases {
-                let home = tempfile::tempdir().unwrap();
-                let (extension, record) = install_pi_extension(&pi_base(home.path()));
-                mutate(&extension, &record);
-                let checks = pi_checks(&probe(home.path(), true, None), home.path());
-                assert_extension_check(
-                    find(&checks, "pi.extension"),
-                    state,
-                    "pi",
-                    &extension,
-                    &record,
-                    context,
-                );
-            }
-        }
-
-        #[test]
-        fn pi_extension_check_is_unavailable_without_the_executable_or_configuration() {
-            let home = tempfile::tempdir().unwrap();
-            install_pi_extension(&pi_base(home.path()));
-            let absent = pi_checks(&probe(home.path(), false, None), home.path());
-            let check = find(&absent, "pi.extension");
-            assert_eq!(check.status, CheckStatus::Info);
-            assert_eq!(check.detail, "unavailable: executable is absent");
-            let invalid = pi_checks(
-                &probe(home.path(), true, Some("PI_CODING_AGENT_DIR")),
-                home.path(),
-            );
-            let configuration = find(&invalid, "pi.configuration");
-            assert_eq!(configuration.status, CheckStatus::Error);
-            assert_eq!(
-                configuration.detail,
-                "PI_CODING_AGENT_DIR must be an absolute path (got 'relative')"
-            );
-            let check = find(&invalid, "pi.extension");
-            assert_eq!(check.status, CheckStatus::Info);
-            assert_eq!(
-                check.detail,
-                "unavailable: configuration failed: PI_CODING_AGENT_DIR must be an absolute path (got 'relative')"
-            );
-        }
-
-        #[test]
-        fn pi_extension_check_reads_a_relocated_base() {
-            let home = tempfile::tempdir().unwrap();
-            let base = home.path().join("relocated pi");
-            let (extension, record) = install_pi_extension(&base);
-            let probe = probe(home.path(), true, None)
-                .with_env("PI_CODING_AGENT_DIR", base.to_str().unwrap());
-            let checks = pi_checks(&probe, home.path());
-            assert_extension_check(
-                find(&checks, "pi.extension"),
-                &ExtensionState::Installed,
-                "pi",
-                &extension,
-                &record,
-                "relocated",
-            );
-        }
-    }
-
     mod doctor_summary {
         use crate::broker::runtime::test_support::assert_key_order;
         use crate::cli::setup::tests::*;
@@ -2148,10 +1911,6 @@ mod tests {
 
             fn seed_opencode_extension(&self) -> (PathBuf, PathBuf) {
                 install_opencode_extension(&self.path("opencode"))
-            }
-
-            fn seed_pi_extension(&self) -> (PathBuf, PathBuf) {
-                install_pi_extension(&self.path("pi"))
             }
 
             fn probe(&self) -> FakeProbe {
@@ -2421,14 +2180,14 @@ mod tests {
                 std::fs::write(agents.join(preset), "preset").unwrap();
             }
             install_opencode_extension(&opencode);
-            install_pi_extension(&home.path().join("pi"));
             for agent in CodingAgent::all() {
                 install_skills(&home.path().join(agent.name()).join("skills"));
             }
             install_skills(&crate::config::opencode_skills_base(home.path()).join("skills"));
-            let stubs = ["claude", "codex", "opencode", "hermes", "pi"]
-                .map(|name| (name, "exit 0".to_owned()))
-                .to_vec();
+            let stubs = CodingAgent::all()
+                .iter()
+                .map(|agent| (agent.name(), "exit 0".to_owned()))
+                .collect();
             (home, database, stubs)
         }
 
@@ -2557,7 +2316,29 @@ mod tests {
         }
 
         #[test]
-        fn doctor_process_without_hermes_or_a_database_prints_json_and_fails() {
+        fn doctor_preserves_prior_version_wal_with_older_reader() {
+            let fixture = crate::db::test_support::PriorVersionWal::new();
+            let outcome = doctor_process(
+                fixture.path.parent().unwrap(),
+                &fixture.path,
+                &[],
+                &["doctor", "--json"],
+                None,
+                ChildPane::Own,
+            );
+            assert_eq!(outcome.code, Some(1), "{}", outcome.stderr);
+            assert_eq!(outcome.stderr, "Error: doctor found errors\n");
+            let lines = check_lines(&outcome.stdout);
+            let expected = crate::db::incompatible_format(fixture.path.to_str().unwrap());
+            assert_eq!(
+                named_row(&lines, "database"),
+                format!("error database: {expected}")
+            );
+            fixture.assert_unchanged();
+        }
+
+        #[test]
+        fn doctor_process_without_a_database_prints_json_and_fails() {
             let home = crate::runtime::test_support::short_tempdir();
             let database = home.path().join("absent.db");
             let outcome = doctor_process(
@@ -2576,22 +2357,19 @@ mod tests {
                 "{lines:?}"
             );
             assert_eq!(
-                named_row(&lines, "hermes.executable"),
-                "info hermes.executable: hermes is optional and absent from PATH"
+                named_row(&lines, "claude.executable"),
+                "info claude.executable: claude is optional and absent from PATH"
             );
             assert!(!database.exists(), "doctor creates no database");
         }
 
         fn healthy_backends(scenario: &mut Scenario) {
-            for name in ["claude", "codex", "opencode", "hermes", "pi"] {
-                scenario.executable(name);
+            for agent in CodingAgent::all() {
+                scenario.executable(agent.name());
             }
             scenario.opencode_presets();
             scenario.seed_opencode_extension();
-            scenario.seed_pi_extension();
-            for agent in [CodingAgent::Claude, CodingAgent::Hermes, CodingAgent::Pi] {
-                install_skills(&Path::new(&scenario.config(agent)).join("skills"));
-            }
+            install_skills(&scenario.path("claude").join("skills"));
             install_skills(
                 &crate::config::opencode_skills_base(scenario.home.path()).join("skills"),
             );
@@ -2860,10 +2638,10 @@ mod tests {
                 )
             );
             assert_eq!(
-                named_row(&views.text, "hermes.skills"),
+                named_row(&views.text, "claude.skills"),
                 format!(
-                    "ok hermes.skills: {}",
-                    Path::new(&scenario.config(CodingAgent::Hermes))
+                    "ok claude.skills: {}",
+                    Path::new(&scenario.config(CodingAgent::Claude))
                         .join("skills")
                         .display()
                 )
@@ -2962,47 +2740,6 @@ mod tests {
         }
 
         #[test]
-        fn doctor_reports_a_tampered_pi_extension_on_its_row() {
-            let (scenario, _conn) = healthy_scenario();
-            let (extension, _) = scenario.seed_pi_extension();
-            std::fs::write(&extension, "tampered").unwrap();
-            let rows = scenario.rows(1);
-            assert_eq!(
-                named_row(&rows, "pi.extension"),
-                format!(
-                    "error pi.extension: {}: differs from the embedded copy; run 'cafleet setup --coding-agent pi'",
-                    extension.display()
-                )
-            );
-        }
-
-        #[test]
-        fn doctor_reports_an_unusable_pi_record_and_a_missing_installation_on_their_rows() {
-            let mut scenario = Scenario::new();
-            let _conn = scenario.connect();
-            scenario.executable("pi");
-            let (_, record) = scenario.seed_pi_extension();
-            std::fs::write(&record, "").unwrap();
-            let rows = scenario.rows(1);
-            assert_eq!(
-                named_row(&rows, "pi.extension"),
-                format!(
-                    "error pi.extension: {}: the record is empty; run 'cafleet setup --coding-agent pi'",
-                    record.display()
-                )
-            );
-            assert_eq!(
-                named_row(&rows, "pi.skills"),
-                format!(
-                    "warn pi.skills: skills not installed at {}; run 'cafleet setup --coding-agent pi'",
-                    Path::new(&scenario.config(CodingAgent::Pi))
-                        .join("skills")
-                        .display()
-                )
-            );
-        }
-
-        #[test]
         fn doctor_prints_each_check_as_one_escaped_row_and_one_json_object() {
             let mut scenario = Scenario::new();
             scenario.connect();
@@ -3033,10 +2770,10 @@ mod tests {
                     r"error claude.configuration: CLAUDE_CONFIG_DIR must be an absolute path (got 'rel\nat\rive')".to_owned(),
                 ),
                 (
-                    "hermes.executable",
+                    "codex.executable",
                     "ok",
-                    "hermes is on PATH".to_owned(),
-                    "ok hermes.executable: hermes is on PATH".to_owned(),
+                    "codex is on PATH".to_owned(),
+                    "ok codex.executable: codex is on PATH".to_owned(),
                 ),
             ] {
                 assert_eq!(named_row(&views.text, name), row, "{name}");
@@ -3050,20 +2787,6 @@ mod tests {
                     "{name}"
                 );
             }
-        }
-
-        #[test]
-        fn doctor_reports_a_healthy_pi_backend_with_its_extension_path() {
-            let (scenario, _conn) = healthy_scenario();
-            let views = scenario.views();
-            views.assert_exit(0);
-            assert_eq!(
-                named_row(&views.text, "pi.extension"),
-                format!(
-                    "ok pi.extension: {}",
-                    scenario.path("pi").join("extensions/cafleet.ts").display()
-                )
-            );
         }
     }
 }

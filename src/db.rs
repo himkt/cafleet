@@ -1,3 +1,5 @@
+mod wal_preflight;
+
 use crate::error::CafleetError;
 use crate::time::Deadline;
 use rusqlite::Connection;
@@ -74,7 +76,7 @@ CREATE TABLE member_runs (
     member_id INTEGER NOT NULL REFERENCES members(member_id) ON DELETE RESTRICT,
     fleet_id INTEGER NOT NULL REFERENCES fleets(fleet_id) ON DELETE RESTRICT,
     director_member_id INTEGER NOT NULL REFERENCES members(member_id) ON DELETE RESTRICT,
-    backend TEXT NOT NULL CHECK(backend IN ('claude','codex','opencode','hermes','pi')),
+    backend TEXT NOT NULL CHECK(backend IN ('claude','codex','opencode')),
     database_identity_json TEXT NOT NULL CHECK(json_valid(database_identity_json) AND json_type(database_identity_json) = 'object'),
     launch_nonce TEXT NOT NULL CHECK(length(launch_nonce) = 64 AND launch_nonce NOT GLOB '*[^0-9a-f]*'),
     runtime_path TEXT NOT NULL CHECK(length(trim(runtime_path)) > 0),
@@ -102,7 +104,6 @@ CREATE TABLE member_runs (
     exit_code INTEGER,
     cleanup_diagnostics_json TEXT CHECK(cleanup_diagnostics_json IS NULL OR (json_valid(cleanup_diagnostics_json) AND json_type(cleanup_diagnostics_json) = 'array')),
     recovery_origin_status TEXT CHECK(recovery_origin_status IS NULL OR recovery_origin_status IN ('starting','prepared','running','degraded','recovering','exited','failed','lost')),
-    native_session_json TEXT CHECK(native_session_json IS NULL OR (json_valid(native_session_json) AND json_type(native_session_json) = 'object')),
     CHECK((mode_source = 'default' AND requested_mode IS NULL) OR (mode_source = 'explicit' AND requested_mode IS NOT NULL))
 );
 CREATE UNIQUE INDEX idx_member_runs_active ON member_runs(member_id) WHERE status NOT IN ('exited','failed','lost');
@@ -353,8 +354,29 @@ fn classify_schema(conn: &Connection) -> Result<Classification, CafleetError> {
     Ok(Classification::Current)
 }
 
+pub(crate) fn classify_existing_schema(database_url: &str, deadline: Deadline) -> SchemaState {
+    let result = (|| {
+        let Some(mut conn) = open_existing(database_url, true)? else {
+            return Ok(Classification::Missing);
+        };
+        let path = database_path(database_url)?;
+        if let Some(classification) = wal_preflight::classify(&conn, path, deadline)? {
+            return Ok(classification);
+        }
+        with_database_budget(&mut conn, deadline, |conn| classify_schema(conn))
+    })();
+    selected_schema(result, database_url)
+}
+
 pub(crate) fn classify_selected_schema(conn: &Connection, database_url: &str) -> SchemaState {
-    match classify_schema(conn) {
+    selected_schema(classify_schema(conn), database_url)
+}
+
+fn selected_schema(
+    classification: Result<Classification, CafleetError>,
+    database_url: &str,
+) -> SchemaState {
+    match classification {
         Ok(Classification::Missing) => SchemaState::Missing,
         Ok(Classification::Current) => SchemaState::Current,
         Ok(Classification::Incompatible) => match crate::db::database_path(database_url) {
@@ -860,6 +882,66 @@ pub(crate) mod test_support {
             let bytes = std::fs::read(&path).unwrap();
             (path, bytes)
         })
+    }
+
+    pub(crate) struct PriorVersionWal {
+        _reader: Connection,
+        _writer: Connection,
+        _dir: TempDir,
+        pub(crate) path: PathBuf,
+        before: [(PathBuf, Vec<u8>); 3],
+    }
+
+    impl PriorVersionWal {
+        pub(crate) fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("prior %23 #?.db");
+            let settings = crate::config::Settings::for_database(&path);
+            let url = &settings.database_url;
+            let mut writer = crate::db::connect(url).unwrap();
+            crate::db::initialize(&mut writer, url).unwrap();
+            writer
+                .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0")
+                .unwrap();
+            crate::broker::fleets::test_support::create_fleet_fixture(&mut writer, "prior-fleet");
+            let reader = crate::db::connect_read_only(url).unwrap();
+            reader.execute_batch("BEGIN").unwrap();
+            let current_version = |conn: &Connection| {
+                conn.query_row("SELECT cafleet_version FROM cafleet_database", [], |row| {
+                    row.get::<_, String>(0)
+                })
+                .unwrap()
+            };
+            assert_eq!(current_version(&reader), crate::cli::VERSION);
+            let previous_snapshot = wal_snapshot(&path);
+
+            // The main file still records the current version while the WAL commits the prior version.
+            writer
+                .execute("UPDATE cafleet_database SET cafleet_version='0.0.0'", [])
+                .unwrap();
+            assert_eq!(current_version(&reader), crate::cli::VERSION);
+            let before = wal_snapshot(&path);
+            assert!(before[0].1 == previous_snapshot[0].1);
+            assert!(before[1].1.len() > previous_snapshot[1].1.len());
+
+            Self {
+                _reader: reader,
+                _writer: writer,
+                _dir: dir,
+                path,
+                before,
+            }
+        }
+
+        pub(crate) fn assert_unchanged(&self) {
+            for (path, bytes) in &self.before {
+                assert!(
+                    std::fs::read(path).unwrap() == *bytes,
+                    "{} changed while the earlier WAL snapshot was held",
+                    path.display()
+                );
+            }
+        }
     }
 }
 
@@ -1374,28 +1456,23 @@ mod tests {
             }
 
             fn run(&self, status: &str) -> rusqlite::Result<i64> {
-                self.backend_run("codex", status, None)
+                self.backend_run("codex", status)
             }
 
-            fn backend_run(
-                &self,
-                backend: &str,
-                status: &str,
-                native_session_json: Option<&str>,
-            ) -> rusqlite::Result<i64> {
+            fn backend_run(&self, backend: &str, status: &str) -> rusqlite::Result<i64> {
                 self.conn.execute(
             "INSERT INTO member_runs(member_id,fleet_id,director_member_id,backend,
              database_identity_json,launch_nonce,runtime_path,resolved_mode,mode_source,
              permission_argv_json,coverage,status,
              owner_epoch,owner_kind,owner_pid,owner_start_identity,
-             cleanup_state,native_session_json)
+             cleanup_state)
              VALUES(?1,?2,?3,?7,?4,?5,'/isolated/runtime','never','default',
              '[\"--ask-for-approval\",\"never\",\"--sandbox\",\"workspace-write\"]',
              'unknown',?6,1,'creator',1234,'fixture-owner',
-             'incomplete',?8)",
+             'incomplete')",
             params![self.member,self.fleet,self.director,
                 json!({"canonical_path": self.conn.path().unwrap(), "instance_id": "a".repeat(32), "device":1,"inode":2}).to_string(),
-                "b".repeat(64),status,backend,native_session_json],
+                "b".repeat(64),status,backend],
         )?;
                 Ok(self.conn.last_insert_rowid())
             }
@@ -1557,54 +1634,46 @@ mod tests {
         }
 
         #[test]
-        fn run_backend_check_accepts_every_supported_backend_only() {
+        fn run_backend_check_matches_the_supported_registry() {
             let fixture = Fixture::new();
-            for backend in crate::coding_agent::CodingAgent::all() {
-                fixture
-                    .backend_run(backend.name(), "exited", None)
-                    .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
-            }
-            for backend in ["gemini", "Hermes"] {
-                assert!(
-                    fixture.backend_run(backend, "exited", None).is_err(),
-                    "{backend:?}"
-                );
-            }
-        }
-
-        #[test]
-        fn native_session_column_accepts_only_null_or_a_json_object() {
-            let fixture = Fixture::new();
-            for session in ["{}", "{\"session_key\":\"tool:abc\",\"pid\":12}"] {
-                fixture
-                    .backend_run("hermes", "exited", Some(session))
-                    .unwrap_or_else(|error| panic!("{session}: {error}"));
-            }
-            for session in ["[]", "not json"] {
-                assert!(
-                    fixture
-                        .backend_run("hermes", "exited", Some(session))
-                        .is_err(),
-                    "{session:?}"
-                );
-            }
-            let run = fixture.backend_run("hermes", "exited", None).unwrap();
-            fixture
+            let backends = crate::coding_agent::CodingAgent::all();
+            let names = backends
+                .iter()
+                .map(|backend| backend.name())
+                .collect::<Vec<_>>();
+            let expected = names
+                .iter()
+                .map(|name| format!("'{name}'"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let schema: String = fixture
                 .conn
-                .execute(
-                    "UPDATE member_runs SET native_session_json='{\"session_key\":\"k\"}' WHERE run_id=?1",
-                    [run],
+                .query_row(
+                    "SELECT sql FROM sqlite_schema WHERE type='table' AND name='member_runs'",
+                    [],
+                    |row| row.get(0),
                 )
                 .unwrap();
             assert!(
-                fixture
-                    .conn
-                    .execute(
-                        "UPDATE member_runs SET native_session_json='[1]' WHERE run_id=?1",
-                        [run]
-                    )
-                    .is_err()
+                schema.contains(&format!("CHECK(backend IN ({expected}))")),
+                "{schema}"
             );
+            for name in names {
+                fixture
+                    .backend_run(name, "exited")
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+            }
+            for name in ["gemini", "Codex"] {
+                let error = fixture.backend_run(name, "exited").unwrap_err();
+                let rusqlite::Error::SqliteFailure(failure, _) = error else {
+                    panic!("{name}: expected a backend CHECK failure, got {error}");
+                };
+                assert_eq!(
+                    failure.extended_code,
+                    rusqlite::ffi::SQLITE_CONSTRAINT_CHECK,
+                    "{name}"
+                );
+            }
         }
 
         #[test]
@@ -1954,6 +2023,66 @@ mod tests {
             );
             assert_eq!(count(&fixture.conn, "member_runs"), 1);
         }
+    }
+
+    #[test]
+    fn current_wal_database_stays_compatible_during_sustained_commits() {
+        use std::sync::mpsc::{self, RecvTimeoutError};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let settings = crate::config::Settings::for_database(&dir.path().join("ongoing.db"));
+        let url = &settings.database_url;
+        let mut writer = connect(url).unwrap();
+        initialize(&mut writer, url).unwrap();
+        writer
+            .execute_batch(
+                "CREATE TABLE payload(bytes BLOB);
+                 INSERT INTO payload VALUES(zeroblob(32 * 1024 * 1024));
+                 CREATE TABLE progress(commits INTEGER);
+                 INSERT INTO progress VALUES(0);
+                 PRAGMA journal_mode=WAL;
+                 PRAGMA synchronous=OFF;
+                 PRAGMA wal_autocheckpoint=0;",
+            )
+            .unwrap();
+
+        let (started, first_commit) = mpsc::sync_channel(0);
+        let (stop, stopped) = mpsc::channel::<()>();
+        let (state, commits) = std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                for commits in 1..=3 {
+                    assert_eq!(
+                        writer
+                            .execute("UPDATE progress SET commits=?1", [commits])
+                            .unwrap(),
+                        1
+                    );
+                }
+                started.send(()).unwrap();
+                let mut commits = 3;
+                while let Err(RecvTimeoutError::Timeout) =
+                    stopped.recv_timeout(Duration::from_millis(1))
+                {
+                    writer
+                        .execute("UPDATE progress SET commits=commits+1", [])
+                        .unwrap();
+                    commits += 1;
+                }
+                commits
+            });
+            first_commit.recv().unwrap();
+            let state = classify_existing_schema(
+                url,
+                Deadline::until(Instant::now() + Duration::from_secs(1)),
+            );
+            stop.send(()).unwrap();
+            (state, worker.join().unwrap())
+        });
+        assert!(
+            matches!(state, SchemaState::Current),
+            "{state:?} after {commits} commits"
+        );
     }
 
     #[test]

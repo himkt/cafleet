@@ -12,7 +12,6 @@ use crate::coding_agent::CodingAgent;
 use crate::coding_agent::ProfileCatalog;
 use crate::coding_agent::SpawnProbe;
 use crate::coding_agent::coding_agent;
-use crate::coding_agent::hermes::{HermesConfig, effective_home};
 use crate::config::Settings;
 use crate::error::CafleetError;
 use crate::multiplexer::Multiplexer;
@@ -449,33 +448,6 @@ fn slot_target(slot: &ChosenSlot, session: &str) -> SlotTarget {
     }
 }
 
-struct MemberNativeProbe {
-    hermes_home: Option<std::path::PathBuf>,
-    version: Result<String, CafleetError>,
-}
-
-fn probe_member_native(
-    hermes: Option<&dyn HermesConfig>,
-    start: std::time::Instant,
-    deadline: std::time::Instant,
-    probe: impl FnOnce(std::time::Instant) -> Result<String, CafleetError>,
-) -> Result<MemberNativeProbe, CafleetError> {
-    use std::time::Duration;
-
-    let probe_deadline = deadline.min(start + Duration::from_secs(2));
-    let config_path_deadline = deadline.min(start + Duration::from_secs(5));
-    std::thread::scope(|scope| {
-        let home =
-            hermes.map(|hermes| scope.spawn(move || effective_home(hermes, config_path_deadline)));
-        let version = probe(probe_deadline);
-        let hermes_home = home.map(crate::coding_agent::hermes::joined).transpose()?;
-        Ok(MemberNativeProbe {
-            hermes_home,
-            version,
-        })
-    })
-}
-
 pub(crate) fn create_with_layout_wait(
     conn: &mut Connection,
     args: &CreateArgs,
@@ -499,7 +471,6 @@ pub(crate) fn create_with_layout_wait(
     let catalog = ProfileCatalog::bundled();
 
     let prompt_body = resolve_body(args.body.prompt.as_deref(), args.body.file.as_deref())?;
-    backend.validate_prompt(&prompt_body)?;
 
     use crate::runtime as runner;
     use std::io::IsTerminal;
@@ -533,23 +504,8 @@ pub(crate) fn create_with_layout_wait(
         backend,
     )?;
     let target = slot_target(&slot, &director.mux_session);
-    let hermes = (backend == crate::coding_agent::CodingAgent::Hermes)
-        .then(|| {
-            SystemProbe
-                .home_dir()
-                .and_then(|home| backend.config_dir(&|name| SystemProbe.env_var(name), &home))
-                .map(|base| crate::coding_agent::hermes::HermesCli::new(executable.clone(), base))
-        })
-        .transpose()?;
-    let MemberNativeProbe {
-        hermes_home,
-        version,
-    } = probe_member_native(
-        hermes.as_ref().map(|cli| cli as &dyn HermesConfig),
-        Instant::now(),
-        deadline,
-        |until| backend.probe_native_version(&executable, until),
-    )?;
+    let version_deadline = deadline.min(Instant::now() + Duration::from_secs(2));
+    let version = backend.probe_native_version(&executable, version_deadline);
     let native = crate::coding_agent::native_launch_identity(backend, version, catalog);
     if let Some(warning) = &native.warning {
         eprintln!("{warning}");
@@ -634,16 +590,6 @@ pub(crate) fn create_with_layout_wait(
         |conn, pending| {
             let artifacts =
                 runner::RunArtifacts::create_with_deadline(conn, pending.run.run_id, deadline)?;
-            if let Some(hermes_home) = &hermes_home {
-                broker::runtime::set_native_session(
-                    conn,
-                    pending.run.run_id,
-                    &crate::coding_agent::hermes::NativeSession {
-                        hermes_home: hermes_home.clone(),
-                        session_id: None,
-                    },
-                )?;
-            }
             let prompt = substitute_spawn_placeholders(
                 &prompt_body,
                 fleet_id,
@@ -656,7 +602,6 @@ pub(crate) fn create_with_layout_wait(
                 &executable,
                 &prompt,
                 &member_pane_name(pending.member.member_id, name),
-                &cwd,
                 model,
                 effort,
                 &policy,
@@ -814,7 +759,7 @@ fn close_member_within(
         "pane close requires a concrete input-locked placement"
     );
     assert_eq!(locked.snapshot.member_id, member_id);
-    let (layout, mut deadline) = crate::cli::fleet::acquire_deletion_layout(
+    let (layout, deadline) = crate::cli::fleet::acquire_deletion_layout(
         settings,
         locked.snapshot.fleet_id,
         deadline,
@@ -830,7 +775,7 @@ fn close_member_within(
         held,
         &layout,
         &mut crate::cli::fleet::MultiplexerDeletionHost::new(mux),
-        &mut deadline,
+        deadline,
         &mut |_| Ok(()),
     )
 }
@@ -1347,26 +1292,23 @@ mod tests {
         use std::process::Stdio;
 
         #[test]
-        fn hermes_member_deletion_waits_for_busy_pane_input_only_within_the_command_deadline() {
+        fn member_deletion_waits_for_busy_pane_input_only_within_the_command_deadline() {
             let _dir = crate::runtime::test_support::short_tempdir();
             let mut conn = initialized_file_conn(&_dir);
             let settings = Settings::for_database(std::path::Path::new(conn.path().unwrap()));
-            let (fleet, director) = create_fleet_fixture(&mut conn, "hermes-busy");
+            let (fleet, director) = create_fleet_fixture(&mut conn, "member-busy");
             let worker = register(&mut conn, fleet, "worker", Some("%9"));
             crate::broker::members::test_support::publish_placement_pane(&mut conn, worker, "%9")
                 .unwrap();
             let identity = storage::database_identity(&conn).unwrap();
             let process = ProcessIdentity::current().unwrap();
             let spec = NewRun {
-                backend: "hermes".into(),
                 runtime_path: RuntimePaths::for_run(&identity, 1)
                     .unwrap()
                     .run_dir
                     .to_str()
                     .unwrap()
                     .into(),
-                resolved_mode: "smart".into(),
-                permission_argv_json: json!([]),
                 native_version: None,
                 coverage: Coverage::Unknown,
                 owner_pid: process.pid,
@@ -1583,140 +1525,23 @@ mod tests {
     use std::time::Instant;
 
     #[test]
-    fn hermes_member_create_fails_before_registration_when_the_hermes_home_cannot_be_resolved() {
-        for (config_path, expected) in [
-            (
-                "printf 'config.yaml\\n'",
-                "Error: cannot read hermes configuration through 'hermes config path': printed no absolute file path: config.yaml\n",
-            ),
-            (
-                "echo 'no profile' >&2\n    exit 4",
-                "Error: cannot read hermes configuration through 'hermes config path': no profile\n",
-            ),
-        ] {
-            let dir = crate::runtime::test_support::short_tempdir();
-            let mut conn = initialized_file_conn(&dir);
-            let (fleet, _) = create_fleet_fixture(&mut conn, "hermes-home");
-            let settings = Settings::for_database(std::path::Path::new(conn.path().unwrap()));
-            let members = |conn: &Connection| {
-                conn.query_row("SELECT COUNT(*) FROM members", [], |row| {
-                    row.get::<_, i64>(0)
-                })
-                .unwrap()
-            };
-            let before = members(&conn);
-            let hermes = format!(
-                "case \"$*\" in\n  --version) printf 'Hermes Agent vunknown (2026.9.24)\\n' ;;\n  'config path')\n    {config_path} ;;\n  *) exit 3 ;;\nesac"
-            );
-            let tmux = "printf '%s\\n' \"$*\" >> \"$CAFLEET_TEST_PANE_LOG\"\ncase \" $* \" in *' #{window_height} '*) printf '120\\n' ;; *' display-message '*) printf 'main|@1|%%1\\n' ;; esac";
-            let fleet = fleet.to_string();
-            let (output, pane_calls) = crate::cli::test_support::isolated_cli_with(
-                &settings,
-                &[
-                    "member",
-                    "create",
-                    "--fleet-id",
-                    &fleet,
-                    "--name",
-                    "worker",
-                    "--description",
-                    "hermes home fixture",
-                    "--coding-agent",
-                    "hermes",
-                    "literal assignment on {database_url}",
-                ],
-                &[("tmux", tmux), ("hermes", &hermes)],
-                &[
-                    ("TMUX_PANE", "%1"),
-                    ("HERMES_HOME", dir.path().to_str().unwrap()),
-                ],
-            );
-            assert_eq!(
-                String::from_utf8(output.stderr).unwrap(),
-                expected,
-                "{config_path}"
-            );
-            assert_eq!(output.status.code(), Some(1));
-            assert!(!pane_calls.contains("split-window"), "{pane_calls}");
-            assert_eq!(members(&conn), before);
-        }
-    }
-
-    #[test]
-    fn native_probe_uses_separate_budgets_clipped_to_the_member_create_deadline() {
-        use std::time::{Duration, Instant};
-
-        struct Config {
-            expected_deadline: Instant,
-            result: Result<String, String>,
-        }
-        impl HermesConfig for Config {
-            fn config_path(&self, deadline: Instant) -> Result<String, String> {
-                assert_eq!(deadline, self.expected_deadline);
-                self.result.clone()
-            }
-        }
-        let start = Instant::now();
-        for (total, version, config) in [(10, 2, 5), (3, 2, 3), (1, 1, 1)] {
-            let home = Config {
-                expected_deadline: start + Duration::from_secs(config),
-                result: Ok("/active/profile/config.yaml".into()),
-            };
-            let probe = probe_member_native(
-                Some(&home),
-                start,
-                start + Duration::from_secs(total),
-                |deadline| {
-                    assert_eq!(deadline, start + Duration::from_secs(version));
-                    Err(CafleetError::App("version probe timed out".into()))
-                },
-            )
-            .unwrap();
-            assert_eq!(
-                probe.hermes_home.unwrap(),
-                std::path::Path::new("/active/profile")
-            );
-            assert_eq!(
-                probe.version.unwrap_err().message(),
-                "version probe timed out"
-            );
-        }
-        let expired = Config {
-            expected_deadline: start,
-            result: Err("did not finish within its deadline".into()),
-        };
-        let error = probe_member_native(Some(&expired), start, start, |_| Ok("2026.9.24".into()))
-            .err()
-            .expect("a failed config probe blocks creation");
-        assert_eq!(
-            error.message(),
-            "cannot read hermes configuration through 'hermes config path': did not finish within its deadline"
-        );
-    }
-
-    #[test]
-    fn hermes_member_create_reaches_pane_spawn_even_when_the_version_is_unavailable() {
+    fn codex_member_create_reaches_pane_spawn_even_when_the_version_is_unavailable() {
         for (name, version, expected_warning) in [
-            (
-                "known version",
-                "printf 'Hermes Agent vunknown (2026.9.24)\\n'",
-                None,
-            ),
+            ("known version", "printf 'codex-cli 0.167.0\\n'", None),
             (
                 "unavailable version",
                 "exit 0",
                 Some(
-                    "Warning: native version unavailable for hermes: hermes --version printed no output.\n",
+                    "Warning: native version unavailable for codex: codex --version printed no output.\n",
                 ),
             ),
         ] {
             let dir = crate::runtime::test_support::short_tempdir();
             let mut conn = initialized_file_conn(&dir);
-            let (fleet, _) = create_fleet_fixture(&mut conn, "hermes-probe-bounds");
+            let (fleet, _) = create_fleet_fixture(&mut conn, "codex-probe-bounds");
             let settings = Settings::for_database(std::path::Path::new(conn.path().unwrap()));
-            let hermes = format!(
-                "case \"$*\" in\n  --version)\n    {version} ;;\n  'config path')\n    printf '%s/config.yaml\\n' \"$HERMES_HOME\" ;;\n  *) exit 3 ;;\nesac",
-            );
+            let codex =
+                format!("case \"$*\" in\n  --version)\n    {version} ;;\n  *) exit 3 ;;\nesac",);
             let tmux = "printf '%s\\n' \"$*\" >> \"$CAFLEET_TEST_PANE_LOG\"\ncase \" $* \" in *' #{window_height} '*) printf '120\\n' ;; *' display-message '*) printf 'main|@1|%%1\\n' ;; *' split-window '*) exit 1 ;; esac";
             let fleet = fleet.to_string();
             let (output, pane_calls) = crate::cli::test_support::isolated_cli_with(
@@ -1729,16 +1554,13 @@ mod tests {
                     "--name",
                     "worker",
                     "--description",
-                    "hermes probe bound fixture",
+                    "native version fixture",
                     "--coding-agent",
-                    "hermes",
+                    "codex",
                     "literal assignment on {database_url}",
                 ],
-                &[("tmux", tmux), ("hermes", &hermes)],
-                &[
-                    ("TMUX_PANE", "%1"),
-                    ("HERMES_HOME", dir.path().to_str().unwrap()),
-                ],
+                &[("tmux", tmux), ("codex", &codex)],
+                &[("TMUX_PANE", "%1")],
             );
             let stderr = String::from_utf8(output.stderr).unwrap();
             assert_eq!(output.status.code(), Some(1), "{name}: {stderr}");
@@ -2892,39 +2714,6 @@ mod tests {
         }
 
         #[test]
-        fn pi_prompt_beginning_with_an_at_sign_fails_before_any_creation_effect() {
-            let dir = tempfile::tempdir().unwrap();
-            let file = dir.path().join("prompt.txt");
-            std::fs::write(&file, "@notes.md review this").unwrap();
-            for extra in [
-                vec!["@notes.md review this".to_owned()],
-                vec!["--file".to_owned(), file.to_str().unwrap().to_owned()],
-            ] {
-                let failure = invalid_creation_with_body(CodingAgent::Pi, &extra);
-                assert_eq!(failure.exit_code(), 2);
-                assert_eq!(
-                    failure.message(),
-                    "a pi spawn prompt begins with text, not '@' (pi reads a leading '@' argument as a file attachment)."
-                );
-            }
-        }
-
-        #[test]
-        fn pi_model_with_a_thinking_suffix_fails_before_any_creation_effect() {
-            let failure = invalid_creation(
-                CodingAgent::Pi,
-                &[
-                    "--model".into(),
-                    "openrouter/moonshotai/kimi-k2.6:high".into(),
-                ],
-            );
-            assert_eq!(
-                failure.message(),
-                "--model for the pi backend names a model without a ':<thinking>' suffix; pass the thinking level with --effort (got 'openrouter/moonshotai/kimi-k2.6:high')."
-            );
-        }
-
-        #[test]
         fn unknown_fleet_fails_like_other_fleet_commands_before_multiplexer_resolution() {
             let dir = crate::runtime::test_support::short_tempdir();
             let mut conn = initialized_file_conn(&dir);
@@ -3055,7 +2844,7 @@ mod tests {
             }
         }
 
-        const IN_PROCESS_CASES: [InProcessCase; 8] = [
+        const IN_PROCESS_CASES: [InProcessCase; 7] = [
             InProcessCase {
                 name: "an unknown fleet precedes model validation",
                 fleet: FleetState::Unknown,
@@ -3145,17 +2934,6 @@ mod tests {
                 exit_code: 2,
             },
             InProcessCase {
-                name: "the backend's prompt check precedes the fleet layout lock",
-                fleet: FleetState::Live,
-                hold_layout: true,
-                arguments: &["--coding-agent", "pi", "@notes.md review this"],
-                expected: |_| {
-                    "a pi spawn prompt begins with text, not '@' (pi reads a leading '@' argument as a file attachment)."
-                        .into()
-                },
-                exit_code: 2,
-            },
-            InProcessCase {
                 name: "the fleet layout lock precedes placeholder validation",
                 fleet: FleetState::Live,
                 hold_layout: true,
@@ -3230,7 +3008,7 @@ mod tests {
         const LOGGING_FAILING_TMUX: &str =
             "printf 'tmux %s\\n' \"$*\" >> \"$CAFLEET_TEST_PANE_LOG\"\nexit 1";
         const LOGGING_WORKING_TMUX: &str = "printf 'tmux %s\\n' \"$*\" >> \"$CAFLEET_TEST_PANE_LOG\"\ncase \" $* \" in *' #{window_height} '*) printf '120\\n' ;; *' display-message '*) printf 'main|@1|%%1\\n' ;; *' split-window '*) exit 1 ;; esac";
-        const HERMES_WITHOUT_PROFILE: &str = "printf 'hermes %s\\n' \"$*\" >> \"$CAFLEET_TEST_PANE_LOG\"\ncase \"$*\" in\n  --version) printf 'Hermes Agent vunknown (2026.9.24)\\n' ;;\n  'config path') echo 'no profile' >&2\n    exit 4 ;;\n  *) exit 3 ;;\nesac";
+        const LOGGING_CLAUDE_VERSION: &str = "printf 'claude %s\n' \"$*\" >> \"$CAFLEET_TEST_PANE_LOG\"\nprintf '2.1.302 (Claude Code)\n'";
         const CLAUDE_VERSION: &str = "printf '2.1.302 (Claude Code)\\n'";
 
         enum Stderr {
@@ -3252,7 +3030,7 @@ mod tests {
             pane_log_excludes: &'static [&'static str],
         }
 
-        const CHILD_CASES: [ChildCase; 6] = [
+        const CHILD_CASES: [ChildCase; 5] = [
             ChildCase {
                 name: "the Director placement precedes backend availability",
                 director_placement: false,
@@ -3280,44 +3058,31 @@ mod tests {
                 pane_log_excludes: &["#{window_height}"],
             },
             ChildCase {
-                name: "slot selection precedes the Hermes home preflight",
+                name: "slot selection precedes the native-version probe",
                 director_placement: true,
-                backend: "hermes",
+                backend: "claude",
                 prompt: "literal assignment on {database_url}",
                 executables: &[
                     ("tmux", LOGGING_FAILING_TMUX),
-                    ("hermes", HERMES_WITHOUT_PROFILE),
+                    ("claude", LOGGING_CLAUDE_VERSION),
                 ],
-                stderr: Stderr::Excludes("hermes configuration"),
+                stderr: Stderr::Excludes("native version unavailable"),
                 exit_code: 1,
                 pane_log_contains: &["#{window_height}"],
-                pane_log_excludes: &["hermes config path"],
-            },
-            ChildCase {
-                name: "the Hermes home preflight precedes placeholder validation",
-                director_placement: true,
-                backend: "hermes",
-                prompt: "assignment {nope on {database_url}",
-                executables: &[
-                    ("tmux", LOGGING_WORKING_TMUX),
-                    ("hermes", HERMES_WITHOUT_PROFILE),
-                ],
-                stderr: Stderr::Exact(
-                    "Error: cannot read hermes configuration through 'hermes config path': no profile\n",
-                ),
-                exit_code: 1,
-                pane_log_contains: &["#{window_height}", "hermes config path"],
-                pane_log_excludes: &["split-window"],
+                pane_log_excludes: &["claude --version"],
             },
             ChildCase {
                 name: "an unknown placeholder precedes the database_url citation check",
                 director_placement: true,
                 backend: "claude",
                 prompt: "assignment {nope}",
-                executables: &[("tmux", LOGGING_WORKING_TMUX), ("claude", CLAUDE_VERSION)],
+                executables: &[
+                    ("tmux", LOGGING_WORKING_TMUX),
+                    ("claude", LOGGING_CLAUDE_VERSION),
+                ],
                 stderr: Stderr::Prefix("Error: Unknown placeholder 'nope' in custom prompt."),
                 exit_code: 2,
-                pane_log_contains: &["#{window_height}"],
+                pane_log_contains: &["#{window_height}", "claude --version"],
                 pane_log_excludes: &["split-window"],
             },
             ChildCase {
@@ -3374,7 +3139,6 @@ mod tests {
                     &[
                         ("TMUX_PANE", "%1"),
                         ("CLAUDE_CONFIG_DIR", config.to_str().unwrap()),
-                        ("HERMES_HOME", config.to_str().unwrap()),
                     ],
                 );
                 let stderr = String::from_utf8(output.stderr).unwrap();

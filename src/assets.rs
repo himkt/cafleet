@@ -21,8 +21,6 @@ struct FileExtension {
 
 pub(crate) const OPENCODE_EXTENSION_PREFIX: &str = "opencode/";
 pub(crate) const OPENCODE_EXECUTABLE_RECORD: &str = "cafleet.executable";
-pub(crate) const PI_EXTENSION_PREFIX: &str = "pi/";
-pub(crate) const PI_EXECUTABLE_RECORD: &str = "cafleet.executable";
 
 pub(crate) fn agent_paths(
     env: EnvLookup<'_>,
@@ -47,7 +45,6 @@ pub(crate) fn agent_paths(
                 (format!("opencode/{mode}.md"), target)
             })
             .collect(),
-        CodingAgent::Hermes | CodingAgent::Pi => vec![],
     };
     let extension = match agent {
         CodingAgent::Opencode => Some(FileExtension {
@@ -55,12 +52,7 @@ pub(crate) fn agent_paths(
             dir: opencode_plugins_dir(&base),
             record: OPENCODE_EXECUTABLE_RECORD,
         }),
-        CodingAgent::Pi => Some(FileExtension {
-            prefix: PI_EXTENSION_PREFIX,
-            dir: pi_extensions_dir(&base),
-            record: PI_EXECUTABLE_RECORD,
-        }),
-        CodingAgent::Claude | CodingAgent::Codex | CodingAgent::Hermes => None,
+        CodingAgent::Claude | CodingAgent::Codex => None,
     };
     Ok(AgentPaths {
         skills_dir,
@@ -79,10 +71,6 @@ pub(crate) fn skills_dir(agent: CodingAgent, base: &Path, home: &Path) -> PathBu
 
 pub(crate) fn opencode_plugins_dir(preset_base: &Path) -> PathBuf {
     preset_base.join("plugins")
-}
-
-pub(crate) fn pi_extensions_dir(pi_base: &Path) -> PathBuf {
-    pi_base.join("extensions")
 }
 
 /// Every embedded extension file under `prefix`, with its path relative to the extension root.
@@ -264,7 +252,7 @@ mod tests {
 
     fn expected_presets(agent: CodingAgent, base: &Path) -> Vec<(&'static str, PathBuf)> {
         match agent {
-            CodingAgent::Claude | CodingAgent::Hermes | CodingAgent::Pi => vec![],
+            CodingAgent::Claude => vec![],
             CodingAgent::Codex => vec![("codex/cafleet.rules", base.join("rules/cafleet.rules"))],
             CodingAgent::Opencode => vec![
                 ("opencode/cafleet.md", base.join("agents/cafleet.md")),
@@ -278,9 +266,8 @@ mod tests {
 
     fn extension_targets(agent: CodingAgent, base: &Path) -> Vec<(&'static [u8], PathBuf)> {
         let (prefix, root) = match agent {
-            CodingAgent::Claude | CodingAgent::Codex | CodingAgent::Hermes => return vec![],
+            CodingAgent::Claude | CodingAgent::Codex => return vec![],
             CodingAgent::Opencode => (OPENCODE_EXTENSION_PREFIX, base.join("plugins")),
-            CodingAgent::Pi => ("pi/", base.join("extensions")),
         };
         embedded_extension(prefix)
             .into_iter()
@@ -290,9 +277,8 @@ mod tests {
 
     fn extension_record(agent: CodingAgent, base: &Path) -> Option<PathBuf> {
         match agent {
-            CodingAgent::Claude | CodingAgent::Codex | CodingAgent::Hermes => None,
+            CodingAgent::Claude | CodingAgent::Codex => None,
             CodingAgent::Opencode => Some(base.join("plugins/cafleet.executable")),
-            CodingAgent::Pi => Some(base.join("extensions/cafleet.executable")),
         }
     }
 
@@ -552,175 +538,5 @@ mod tests {
         }
         assert_embedded_extensions(&extension_targets(CodingAgent::Opencode, &base));
         assert_executable_record(&base.join("plugins/cafleet.executable"));
-    }
-
-    mod pi {
-        use crate::assets::tests::*;
-
-        struct Installed {
-            result: Result<(), CafleetError>,
-            lines: Vec<String>,
-        }
-
-        fn install(home: &Path, base: Option<&Path>) -> Installed {
-            let paths = agent_paths(
-                &|name| {
-                    Ok(base
-                        .filter(|_| name == "PI_CODING_AGENT_DIR")
-                        .map(|base| base.display().to_string()))
-                },
-                home,
-                CodingAgent::Pi,
-            )
-            .unwrap();
-            let mut output = Vec::new();
-            let result = install_agent(CodingAgent::Pi, &paths, &mut output);
-            Installed {
-                result,
-                lines: output_lines(output),
-            }
-        }
-
-        fn extension_target(base: &Path) -> PathBuf {
-            base.join("extensions/cafleet.ts")
-        }
-
-        fn skills_line_matches(line: &str, base: &Path) -> bool {
-            line.starts_with("pi: installed ")
-                && line.ends_with(&format!(
-                    " (v{VERSION}) -> {}",
-                    base.join("skills").display()
-                ))
-        }
-
-        #[test]
-        fn pi_default_installation_writes_skills_extension_and_record_under_the_pi_agent_directory()
-        {
-            let home = tempfile::tempdir().unwrap();
-            install(home.path(), None).result.unwrap();
-            let base = home.path().join(".pi/agent");
-            for (relative, bytes) in SKILLS {
-                assert_eq!(
-                    std::fs::read(base.join("skills").join(relative)).unwrap(),
-                    *bytes
-                );
-            }
-            assert_embedded_extensions(&extension_targets(CodingAgent::Pi, &base));
-            assert_eq!(
-                std::fs::read(extension_target(&base)).unwrap(),
-                EXTENSIONS
-                    .iter()
-                    .find(|(path, _)| *path == "pi/cafleet.ts")
-                    .unwrap()
-                    .1
-            );
-            assert_executable_record(&base.join("extensions/cafleet.executable"));
-        }
-
-        #[test]
-        fn pi_rerun_prints_the_same_lines_and_leaves_identical_bytes_and_one_record() {
-            let home = tempfile::tempdir().unwrap();
-            let base = home.path().join("pi agent");
-            let first = install(home.path(), Some(&base));
-            first.result.unwrap();
-            let extension = std::fs::read(extension_target(&base)).unwrap();
-            let record = std::fs::read(base.join("extensions/cafleet.executable")).unwrap();
-            let second = install(home.path(), Some(&base));
-            second.result.unwrap();
-            assert_eq!(second.lines, first.lines);
-            assert_eq!(std::fs::read(extension_target(&base)).unwrap(), extension);
-            assert_eq!(
-                std::fs::read(base.join("extensions/cafleet.executable")).unwrap(),
-                record
-            );
-        }
-
-        #[test]
-        fn pi_installation_keeps_operator_extensions_beside_the_cafleet_extension() {
-            let home = tempfile::tempdir().unwrap();
-            let base = home.path().join("pi agent");
-            let extensions = base.join("extensions");
-            std::fs::create_dir_all(extensions.join("tools")).unwrap();
-            std::fs::write(extensions.join("operator.ts"), "operator extension").unwrap();
-            std::fs::write(extensions.join("tools/index.ts"), "operator package").unwrap();
-            install(home.path(), Some(&base)).result.unwrap();
-            assert_eq!(
-                std::fs::read(extensions.join("operator.ts")).unwrap(),
-                b"operator extension"
-            );
-            assert_eq!(
-                std::fs::read(extensions.join("tools/index.ts")).unwrap(),
-                b"operator package"
-            );
-        }
-
-        #[test]
-        fn pi_extension_failure_fails_installation() {
-            let home = tempfile::tempdir().unwrap();
-            let base = home.path().join("pi agent");
-            std::fs::create_dir_all(&base).unwrap();
-            std::fs::write(base.join("extensions"), "blocked parent").unwrap();
-            let installed = install(home.path(), Some(&base));
-            let failure = installed
-                .result
-                .expect_err("a blocked extension target fails installation");
-            assert!(matches!(failure, CafleetError::App(_)));
-            assert_eq!(failure.exit_code(), 1);
-            assert!(
-                failure.message().starts_with(&format!(
-                    "failed to install extension into {}: ",
-                    extension_target(&base).display()
-                )),
-                "{}",
-                failure.message()
-            );
-            assert_eq!(installed.lines.len(), 1, "{:?}", installed.lines);
-            assert!(skills_line_matches(&installed.lines[0], &base));
-            assert_eq!(
-                std::fs::read(base.join("extensions")).unwrap(),
-                b"blocked parent"
-            );
-        }
-    }
-
-    mod hermes {
-        use crate::assets::tests::*;
-
-        #[test]
-        fn hermes_installation_writes_only_the_skills_and_prints_only_the_skills_line() {
-            let home = tempfile::tempdir().unwrap();
-            let paths = agent_paths(&|_| Ok(None), home.path(), CodingAgent::Hermes).unwrap();
-            let base = home.path().join(".hermes");
-            for round in 0..2 {
-                let mut output = Vec::new();
-                install_agent(CodingAgent::Hermes, &paths, &mut output).unwrap();
-                let lines = output_lines(output);
-                assert_eq!(lines.len(), 1, "round {round}: {lines:?}");
-                assert!(
-                    lines[0].starts_with("hermes: installed ")
-                        && lines[0].ends_with(&format!(
-                            " (v{VERSION}) -> {}",
-                            base.join("skills").display()
-                        )),
-                    "round {round}: {lines:?}"
-                );
-                for (relative, bytes) in SKILLS {
-                    assert_eq!(
-                        std::fs::read(base.join("skills").join(relative)).unwrap(),
-                        *bytes,
-                        "round {round}"
-                    );
-                }
-                let entries = std::fs::read_dir(&base)
-                    .unwrap()
-                    .map(|entry| entry.unwrap().file_name())
-                    .collect::<Vec<_>>();
-                assert_eq!(
-                    entries,
-                    ["skills"],
-                    "round {round}: only the skills directory"
-                );
-            }
-        }
     }
 }

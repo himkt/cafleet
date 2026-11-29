@@ -14,8 +14,7 @@ Alternatively, extract the binary for your platform from [GitHub Releases](https
 Install the native coding agents you intend to use, configure their default
 provider/model and complete native authentication. Choose any relocated
 [configuration directories](concepts/coding-agents.md#config-directories) before
-setup and keep those settings when launching members. Put `hermes` on `PATH`
-before setup if you use it.
+setup and keep those settings when launching members.
 
 Run the shared setup once to install embedded skills, presets and plugins offline:
 
@@ -88,26 +87,6 @@ Use OpenCode 2.2.0 or later and launch the Director with
 `opencode mini --standalone` from the project directory, with the default agent.
 [OpenCode configuration](concepts/coding-agents.md#opencode-configuration) covers
 member permissions and the installed plugin.
-
-### Hermes
-
-:::warning Start the Director with `hermes chat --tui`
-Previews of member messages are typed only into the Hermes TUI client, so a Director
-in the classic CLI **receives no previews in its pane** and reads messages
-only by manual poll. Run the Director in the TUI client: `hermes chat --tui`,
-or set `display.interface: tui`. Hermes members keep the classic CLI.
-:::
-
-Keep `approvals.mode` at its `smart` default.
-[Hermes configuration](concepts/coding-agents.md#hermes-configuration) covers troubleshooting.
-
-### pi
-
-Use pi 1.5.0 or later and launch the Director with plain `pi` from the project
-directory. Setup installs into `~/.pi/agent`, or `PI_CODING_AGENT_DIR` when set;
-use the same value where you run `cafleet member create`, which forwards it to
-members. [pi configuration](concepts/coding-agents.md#pi-configuration) covers
-the extension and member permissions.
 
 ## Simple example — invoke from a coding agent
 
