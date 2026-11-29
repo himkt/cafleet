@@ -1,7 +1,7 @@
 # End CAFleet Support for Hermes and pi
 
-**Status**: Approved
-**Progress**: 0/12 tasks complete
+**Status**: Complete
+**Progress**: 12/12 tasks complete
 **Last Updated**: 2026-11-29
 
 ## Overview
@@ -10,11 +10,11 @@ Remove Hermes and pi from both CAFleet roles in one release. Operators shut down
 
 ## Success Criteria
 
-- [ ] `fleet create`, `member create`, and `setup` expose only `claude`, `codex`, and `opencode` through `--coding-agent`. Passing either removed value yields the standard invalid-value error (exit 2) before any database, pane, or install side effect.
-- [ ] Default `setup` and `doctor` install or inspect only the supported integrations, including on hosts with the former executables, environment variables, and CAFleet assets still present. Setup updates paths shared with a supported integration and preserves files at distinct retired targets. The packaged binary ships only the supported profiles and extensions.
-- [ ] The new release initializes a fresh versioned database. Pointing it at a populated prior-release database reports the existing incompatibility and leaves the original database and existing sidecars intact.
-- [ ] Supported backend launch, message delivery, prompt and approval handling, goal tools, and orderly shutdown continue to work with the existing capabilities on tmux and herdr.
-- [ ] The change removes all live Hermes and pi references from the repository and preserves prior design documents as history.
+- [x] `fleet create`, `member create`, and `setup` expose only `claude`, `codex`, and `opencode` through `--coding-agent`. Passing either removed value yields the standard invalid-value error (exit 2) before any database, pane, or install side effect.
+- [x] Default `setup` and `doctor` install or inspect only the supported integrations, including on hosts with the former executables, environment variables, and CAFleet assets still present. Setup updates paths shared with a supported integration and preserves files at distinct retired targets. The packaged binary ships only the supported profiles and extensions.
+- [x] The new release initializes a fresh versioned database. Pointing it at a populated prior-release database reports the existing incompatibility and leaves the original database and existing sidecars intact.
+- [x] Supported backend launch, message delivery, prompt and approval handling, goal tools, and orderly shutdown continue to work with the existing capabilities on tmux and herdr.
+- [x] The change removes all live Hermes and pi references from the repository and preserves prior design documents as history.
 
 ---
 
@@ -59,24 +59,24 @@ Derive default installation targets and per-backend doctor rows from the support
 
 ### Step 1: Update the contract and maintained guidance
 
-- [ ] Update `SPEC.md` in place. Cover CLI choices and validation order, setup and doctor output, role eligibility and evidence, launch and pane verification, lifecycle and recovery, profile and fixture contracts, errors, and the exact schema. Preserve section numbering for retained sections. <!-- completed: -->
-- [ ] Update the affected documentation pages, then `README.md` if its entry-point content changes. Remove retired backend examples, links, and support claims, and check that the remaining setup and mixed-team examples work with supported choices. <!-- completed: -->
-- [ ] Update the bundled skills' backend overlays, CLI reference, model selection and Director workflow, then project instructions such as the development models in `CLAUDE.md`. Preserve supported backend evidence and settings. <!-- completed: -->
+- [x] Update `SPEC.md` in place. Cover CLI choices and validation order, setup and doctor output, role eligibility and evidence, launch and pane verification, lifecycle and recovery, profile and fixture contracts, errors, and the exact schema. Preserve section numbering for retained sections. <!-- completed: 2026-11-29T04:16 -->
+- [x] Update the affected documentation pages, then `README.md` if its entry-point content changes. Remove retired backend examples, links, and support claims, and check that the remaining setup and mixed-team examples work with supported choices. <!-- completed: 2026-11-29T04:16 -->
+- [x] Update the bundled skills' backend overlays, CLI reference, model selection and Director workflow, then project instructions such as the development models in `CLAUDE.md`. Preserve supported backend evidence and settings. <!-- completed: 2026-11-29T04:16 -->
 
 ### Step 2: Remove the launch and packaged integrations
 
-- [ ] Remove the obsolete `CodingAgent` variants and their branches in registry lookup, config, policy, model, effort, version parsing, argv and caller identification. Update shared CLI, placement and launch fixtures to exercise supported values. <!-- completed: -->
-- [ ] Remove the install paths, embedded extension and doctor checks specific to pi. Keep the shared install path for supported backends and the OpenCode extension checks. Update setup and doctor tests and mixed-backend fixtures against the supported registry. <!-- completed: -->
-- [ ] Delete the two bundled profiles and prune their catalog entries, captures, geometry cases and runtime scenarios. Retain shared profile validation and supported coverage, including composer state, preview delivery and permission-answer behavior. <!-- completed: -->
+- [x] Remove the obsolete `CodingAgent` variants and their branches in registry lookup, config, policy, model, effort, version parsing, argv and caller identification. Update shared CLI, placement and launch fixtures to exercise supported values. <!-- completed: 2026-11-29T04:31 -->
+- [x] Remove the install paths, embedded extension and doctor checks specific to pi. Keep the shared install path for supported backends and the OpenCode extension checks. Update setup and doctor tests and mixed-backend fixtures against the supported registry. <!-- completed: 2026-11-29T04:31 -->
+- [x] Delete the two bundled profiles and prune their catalog entries, captures, geometry cases and runtime scenarios. Retain shared profile validation and supported coverage, including composer state, preview delivery and permission-answer behavior. <!-- completed: 2026-11-29T04:31 -->
 
 ### Step 3: Remove Hermes lifecycle code and storage
 
-- [ ] Remove the Hermes home preflight and session capture from member creation and keep the bounded native-version probe in the existing launch order. <!-- completed: -->
-- [ ] Remove settlement from fleet/member deletion and creation compensation, then delete the Hermes module. Retain the common rollback, fencing, recovery, termination and cleanup paths and their regression scenarios. <!-- completed: -->
-- [ ] Edit `SCHEMA_SQL`, remove the broker accessors and diagnostic for `native_session_json`, and update the schema and runtime fixtures to match. Exercise the existing incompatible-database path and exact backend constraint using the in-file tests. <!-- completed: -->
+- [x] Remove the Hermes home preflight and session capture from member creation and keep the bounded native-version probe in the existing launch order. <!-- completed: 2026-11-29T04:31 -->
+- [x] Remove settlement from fleet/member deletion and creation compensation, then delete the Hermes module. Retain the common rollback, fencing, recovery, termination and cleanup paths and their regression scenarios. <!-- completed: 2026-11-29T04:31 -->
+- [x] Edit `SCHEMA_SQL`, remove the broker accessors and diagnostic for `native_session_json`, and update the schema and runtime fixtures to match. Exercise the existing incompatible-database path and exact backend constraint using the in-file tests. <!-- completed: 2026-11-29T04:31 -->
 
 ### Step 4: Verify the release boundary and supported behavior
 
-- [ ] Use a disposable host fixture to verify help and exit behavior for all three `--coding-agent` command paths. Check `setup` text output and successful installs, then `doctor` in text and `--json` modes. Seed retired executable stubs and old CAFleet assets at both distinct and shared targets. Verify setup refreshes shared supported targets, distinct retired targets stay byte-identical, and no retired integration is probed. <!-- completed: -->
-- [ ] Run `mise //:test`, `mise //:lint` and `mise //docs:build`. Use disposable tmux and herdr sessions to exercise registration, spawning, Director message delivery, a supported approval flow, the OpenCode Director goal tools, and shutdown. Cover each supported backend and both multiplexers according to their existing capabilities. <!-- completed: -->
-- [ ] Search tracked live source, assets, docs, skills, rules and release configuration for retired names, paths, environment keys, removed storage fields, and stale support counts or anchors. Keep historical design documents out of the search. Before publication, verify the release boundary using a binary built from the version-bumped release candidate and the previous shipped binary. If the verification precedes the release bump, build the removal change in a disposable checkout with a distinct test package version using the repository's version-bump procedure. Confirm the two binaries report different versions with `--version` before creating any fixture databases. Verify refusal and preservation of the old binary's populated database and existing sidecars, then verify setup and fleet creation against the candidate's fresh database. <!-- completed: -->
+- [x] Use a disposable host fixture to verify help and exit behavior for all three `--coding-agent` command paths. Check `setup` text output and successful installs, then `doctor` in text and `--json` modes. Seed retired executable stubs and old CAFleet assets at both distinct and shared targets. Verify setup refreshes shared supported targets, distinct retired targets stay byte-identical, and no retired integration is probed. <!-- completed: 2026-11-29T04:53 -->
+- [x] Run `mise //:test`, `mise //:lint` and `mise //docs:build`. Use disposable tmux and herdr sessions to exercise registration, spawning, Director message delivery, a supported approval flow, the OpenCode Director goal tools, and shutdown. Cover each supported backend and both multiplexers according to their existing capabilities. <!-- completed: 2026-11-29T04:53 -->
+- [x] Search tracked live source, assets, docs, skills, rules and release configuration for retired names, paths, environment keys, removed storage fields, and stale support counts or anchors. Keep historical design documents out of the search. Before publication, verify the release boundary using a binary built from the version-bumped release candidate and the previous shipped binary. If the verification precedes the release bump, build the removal change in a disposable checkout with a distinct test package version using the repository's version-bump procedure. Confirm the two binaries report different versions with `--version` before creating any fixture databases. Verify refusal and preservation of the old binary's populated database and existing sidecars, then verify setup and fleet creation against the candidate's fresh database. <!-- completed: 2026-11-29T04:53 -->
