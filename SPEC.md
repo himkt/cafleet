@@ -2930,7 +2930,8 @@ The runner uses these monotonic bounds within the original attempt deadline:
 | Bound | Duration |
 |---|---|
 | Attempt | 5 s |
-| Settle after a completed literal, and after fallback Escape | 500 ms |
+| Settle after a completed literal | 1 s for Codex, 500 ms for other backends |
+| Settle after fallback Escape | 500 ms |
 | Post-submit verification on a verified-composer run | 2 s |
 | Paste close reserve | 250 ms |
 | Stage write margin | 250 ms |
@@ -2950,11 +2951,11 @@ Before the first byte and on each zero-byte reselection, render the selected del
 
 Fallback applies the same selection to its literal stage. A run whose backend has no bundled profile writes plainly with no limit. The 4000-scalar inline limit remains unchanged; framing and inline/pointer rendering are outside the digest preimage and become pinned at the first byte.
 
-A verified-composer run is one whose recorded backend's bundled profile supplies empty-composer observation and an executable plan for the operation: `prompt` for previews/prompts, `exec` for native commands. The runner and every client derive this predicate from the same recorded identity. Such an attempt begins only when its remaining budget covers `500 ms × settles + 2 s + 250 ms`: one settle for profile delivery, two for fallback. A run without composer verification requires `500 ms × settles + 250 ms`, the stage write margin without the verification window. An immediate attempt below that bound queues with zero bytes and `defer_reason=delivery_budget_exhausted`; a deferred head waits with zero bytes under the same obstacle and retries with its own five-second attempt budget.
+A verified-composer run is one whose recorded backend's bundled profile supplies empty-composer observation and an executable plan for the operation: `prompt` for previews/prompts, `exec` for native commands. The runner and every client derive this predicate from the same recorded identity. The attempt budget must cover the literal settle, the Escape settle for fallback delivery, and the 250 ms stage write margin. A verified-composer run also requires the 2 s post-submit verification window. An immediate attempt below that bound queues with zero bytes and `defer_reason=delivery_budget_exhausted`; a deferred head waits with zero bytes under the same obstacle and retries with its own five-second attempt budget.
 
 1. Revalidate run, placement, observer and interaction state, then durably reserve the input before any child byte.
 2. Write the selected literal stage. A positive short write retains the unwritten suffix and cumulative count, stays `partial` and returns to the pre-write wait without settling; each further chunk needs a fresh write authorization after fresh ordinary draining and an interaction check.
-3. Start the 500 ms settle only after the last literal chunk, including any closing paste marker. Service child output, outer input and control traffic throughout it.
+3. Start the backend's literal settle after the last literal chunk, including any closing paste marker. Service child output, outer input and control traffic throughout it.
 4. Revalidate identity and interaction state; keyboard and pointer input and terminal replies during this settle preserve the submit stage. On a verified-composer run, reserve the full 2 s verification window plus the stage write margin (250 ms) before writing the submit key; insufficient budget records `uncertain/deadline_expired`, stage `partial`.
 5. On a run whose profile declares `composer.text`, observe the composer, extract its text and match it against the written literal (§ Composer-text extraction). A complete comparison continues to the submit key. Otherwise the composer is observed again, on every runner loop pass at an implementation-defined cadence, until the comparison is complete or a 1-second pre-submit window after the settle ends, whichever comes first; the attempt deadline ends the window earlier, and the stop signal ends the attempt with its own cause. A window that closes without a complete comparison writes no submit key and erases nothing, with stage `partial` and the cause of its last class: `composer_clipped` for a partial comparison, `literal_mismatch` for a contradicting one, including a text extending beyond the literal such as an appended human key, and `composer_unreadable` for unextractable text. A preview whose window closes with `composer_clipped` or `composer_unreadable` parks for late submission (§ Runner pending-preview sweep); every other attempt records `uncertain` with that cause.
 6. Write the submit-key stage once. A positive short submit key records `uncertain/write_failed`.
@@ -3634,12 +3635,12 @@ These ordered rules select the delivery of every sweep preview, `member prompt` 
 2. A candidate or open detected interaction queues ordinary input with zero bytes. An obscured interaction remains preserved, and `permission_request`, `question` and `unknown_interaction` are all blocking interactions.
 3. A verified empty composer with the operation's executable plan uses profile delivery without Escape (§ Measured submission plans and settle intervals). The literal must fit the live composer: a preview takes the first rung that fits or holds, and a prompt or exec queues with zero bytes under `composer_too_small`, or `composer_geometry_unavailable` when the screen selects no single `composer.text` rule, until it fits (§ Composer geometry and fit). This includes a working member whose composer row is empty: the native CLI queues the submitted input behind its current turn without interrupting it.
 4. With an executable plan and a busy composer, queue with zero bytes under `composer_busy` and drain by profile delivery when verified empty. On a verified-composer run every preview and queued input waits for a verified empty composer.
-5. Otherwise use delivery fallback: Escape, settle 500 ms, literal prefix and text, settle 500 ms, Enter (`0d`). This covers missing operation plans and missing profile coverage.
+5. Otherwise use delivery fallback: Escape, settle 500 ms, literal prefix and text, wait for the backend's literal settle, and send Enter (`0d`). This covers missing operation plans and missing profile coverage.
 
 | Selection | Bytes | `delivery.method` | Selection reason |
 |---|---|---|---|
 | Queued behind an interaction, composer, composer fit, earlier input or insufficient attempt budget | Zero | `null` until a later attempt selects one | `interaction_open`, `interaction_candidate`, `composer_busy`, `composer_too_small`, `composer_geometry_unavailable`, `earlier_input` or `delivery_budget_exhausted` |
-| Profile delivery | Literal stage, 500 ms settle, measured submit key | `profile` | `null` |
+| Profile delivery | Literal stage, backend's literal settle, measured submit key | `profile` | `null` |
 | Fallback | Escape, settle, literal stage, settle, `0d` | `fallback` | `submission_plan_unavailable` (rule 5) |
 
 The Director interrupts a working member explicitly with `cafleet member press MEMBER_ID --from-member-id DIRECTOR_ID Escape`; ordinary delivery sends a member whose profile has an executable plan no Escape.
@@ -3777,7 +3778,7 @@ Every member runner also delivers the root Director's unnotified pending message
 | Selection | In the same transaction, the oldest `to_member_id=<director> AND status_state='input_required' AND notified_at IS NULL` row by `(created_at, message_id)` |
 | Lock | The Director pane's input lock (§6.5 Pane input lock), acquired nonblockingly; a busy lock ends the tick with no backoff, because another runner is delivering |
 | Re-check | Under the lock, re-read the selected message and the Director placement; a stamped, consumed or missing message, or a changed placement, releases the lock and ends the tick |
-| Attempt | Capture, classify, select the rung, count the typing, write the plain literal, settle 500 ms, pre-submit verification re-captured every 100 ms for up to 2 s, submit key and post-submit verification (2 s), all under the lock, within a 5 s attempt deadline that starts when the lock is acquired |
+| Attempt | Capture, classify, select the rung, count the typing, write the plain literal, wait for the backend's literal settle (§ Measured submission plans and settle intervals), then verify the composer every 100 ms for up to 2 s, send the submit key, and verify submission for up to 2 s. Hold the lock throughout and enforce the 5 s deadline from lock acquisition. |
 | Stamp | `notified_at` is set in one write transaction after confirmed post-submit verification, while the lock is still held, and only while that column is still null |
 | Order | Strictly oldest first across every sender; a held or parked head blocks newer Director messages |
 
