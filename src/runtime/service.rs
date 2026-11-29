@@ -18,6 +18,7 @@ use crate::runtime::control::encode_input_reply;
 use crate::runtime::input::InputCoordinator;
 use crate::runtime::input::InputServices;
 use crate::runtime::input::RequestTokenSource;
+use crate::runtime::input::composer_submit_settle;
 use crate::runtime::input::receive_input_expiration;
 use crate::runtime::transport::TransportProgress;
 use crate::runtime::*;
@@ -533,6 +534,9 @@ pub(crate) struct RunnerDependencies {
     pub(crate) observation_hooks: Option<Arc<dyn ObservationHooks>>,
 
     #[cfg(test)]
+    pub(crate) input_stage_settle_override: Option<Duration>,
+
+    #[cfg(test)]
     pub(crate) preview_sweep: bool,
 }
 pub(crate) fn run(settings: &Settings, descriptor_path: &Path) -> Result<i32> {
@@ -552,6 +556,9 @@ pub(crate) fn run(settings: &Settings, descriptor_path: &Path) -> Result<i32> {
 
             #[cfg(test)]
             observation_hooks: None,
+
+            #[cfg(test)]
+            input_stage_settle_override: None,
 
             #[cfg(test)]
             preview_sweep: true,
@@ -691,6 +698,8 @@ pub(crate) fn run_service(
         clock: clock.clone(),
         #[cfg(test)]
         capture: services.capture.take(),
+        #[cfg(test)]
+        input_stage_settle_override: services.input_stage_settle_override,
         handshake_deadline,
         clients: Vec::new(),
         next_client: 1,
@@ -872,6 +881,8 @@ struct RunnerLoop<'a> {
     clock: Arc<dyn crate::time::Clock>,
     #[cfg(test)]
     capture: Option<crate::runtime::observation::native_capture::NativeCapturePort>,
+    #[cfg(test)]
+    input_stage_settle_override: Option<Duration>,
     handshake_deadline: Instant,
     clients: Vec<Client>,
     next_client: u64,
@@ -1158,7 +1169,7 @@ impl RunnerLoop<'_> {
                 token_source: Box::new(SystemRequestTokens),
                 clock: self.clock.clone(),
                 #[cfg(test)]
-                stage_settle: crate::runtime::input::STAGE_SETTLE,
+                stage_settle_override: self.input_stage_settle_override,
                 #[cfg(test)]
                 hooks: crate::runtime::input::test_support::default_input_hooks(),
             },
@@ -1524,7 +1535,6 @@ fn director_target(
 
 pub(crate) const DIRECTOR_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 const DIRECTOR_ATTEMPT: Duration = Duration::from_secs(5);
-const DIRECTOR_SETTLE: Duration = Duration::from_millis(500);
 const DIRECTOR_PRE_SUBMIT_WINDOW: Duration = Duration::from_secs(2);
 const DIRECTOR_VERIFICATION: Duration = Duration::from_secs(2);
 const DIRECTOR_VERIFICATION_POLL: Duration = Duration::from_millis(100);
@@ -2396,7 +2406,8 @@ impl DirectorSweep {
             .stages(&line, crate::coding_agent::catalog::LiteralFraming::Plain)
             .expect("a measured Director prompt plan encodes a plain preview line");
         let literal = String::from_utf8(literal).expect("an encoded preview is UTF-8");
-        let required = DIRECTOR_SETTLE + DIRECTOR_VERIFICATION + DIRECTOR_WRITE_MARGIN;
+        let settle = composer_submit_settle(backend);
+        let required = settle + DIRECTOR_VERIFICATION + DIRECTOR_WRITE_MARGIN;
         if stopped() || deadline.saturating_duration_since(self.clock.now()) < required {
             return DirectorOutcome::NotStarted;
         }
@@ -2419,7 +2430,7 @@ impl DirectorSweep {
         if stopped() {
             return DirectorOutcome::Uncertain("runner_stopped");
         }
-        self.clock.sleep(DIRECTOR_SETTLE);
+        self.clock.sleep(settle);
         if stopped() {
             return DirectorOutcome::Uncertain("runner_stopped");
         }
@@ -3909,7 +3920,7 @@ pub(crate) mod test_support {
                 .push((NATIVE_ENV.into(), config.to_str().unwrap().into()));
             private_write(
                 &fixture._dir.path().join("observation-services.json"),
-                &serde_json::to_vec(&json!({"catalog":catalog})).unwrap(),
+                &serde_json::to_vec(&json!({"catalog":catalog,"input_stage_settle_ms":0})).unwrap(),
             );
         }
 
@@ -4553,6 +4564,9 @@ pub(crate) mod test_support {
                     &value,
                     config.parent().unwrap(),
                 )?,
+                input_stage_settle_override: value.get("input_stage_settle_ms").map(|settle| {
+                    Duration::from_millis(settle.as_u64().expect("input settle in milliseconds"))
+                }),
                 preview_sweep: match value.get("preview_sweep") {
                     None => false,
                     Some(enabled) => enabled.as_bool().expect("preview_sweep is a boolean"),
@@ -5468,7 +5482,7 @@ pub(crate) mod test_support {
                         catalog: catalog.clone(),
                         token_source: Box::new(SystemRequestTokens),
                         clock: clock.clone(),
-                        stage_settle: crate::runtime::input::STAGE_SETTLE,
+                        stage_settle_override: None,
                         hooks: crate::runtime::input::test_support::default_input_hooks(),
                     },
                     clock.now() + Duration::from_secs(10),
@@ -7718,32 +7732,24 @@ mod tests {
         #[test]
         fn a_prompt_into_a_verified_empty_composer_writes_its_plan_and_is_accepted() {
             const LITERAL: &str = "scenario prompt";
-            const PROMPT: Scenario = Scenario {
-                name: "prompt",
-                screen: IDLE,
-                redraw: Some(IDLE),
-                interrupt: None,
-                steps: &[
-                    Step::Prompt {
-                        key: "scenario:prompt",
-                        literal: LITERAL,
-                    },
-                    Step::Run(Duration::from_secs(5)),
-                ],
-                events: &[],
-            };
-            let mut runner = PROMPT.run();
+            let mut runner = Runner::new(IDLE, Some(IDLE));
+            runner.settle();
+            runner.step(Step::Prompt {
+                key: "scenario:prompt",
+                literal: LITERAL,
+            });
+            runner.run_for(Duration::from_millis(999));
+            assert_eq!(runner.child.written, LITERAL.as_bytes());
+            assert!(runner.replies.is_empty());
+
+            runner.run_for(Duration::from_millis(100));
             assert_eq!(runner.child.written, prompt_program(LITERAL));
             let [Ok(InputControlReply::Submission(reply))] = runner.replies.as_slice() else {
                 panic!("one submission reply, got {}", runner.replies.len());
             };
             assert_eq!(reply.status, SubmissionStatus::Accepted);
             assert_eq!(reply.stage, SubmissionStage::Submitted);
-            assert!(
-                runner.clock.sleeps().iter().sum::<Duration>()
-                    >= crate::runtime::input::STAGE_SETTLE,
-                "the staged write settles on the virtual clock"
-            );
+            assert!(runner.event_kinds().is_empty());
             assert_eq!(runner.finish(), (0, 0));
         }
 
@@ -11545,10 +11551,12 @@ mod tests {
             let started = run.clock.elapsed();
             run.tick(&mut sweep);
             let waited = run.clock.elapsed() - started;
+            assert_eq!(run.clock.sleeps().first(), Some(&Duration::from_secs(1)));
+            let pre_submit_deadline = super::super::DIRECTOR_ATTEMPT
+                - super::super::DIRECTOR_VERIFICATION
+                - super::super::DIRECTOR_WRITE_MARGIN;
             assert!(
-                waited
-                    >= super::super::DIRECTOR_SETTLE + super::super::DIRECTOR_PRE_SUBMIT_WINDOW
-                        - super::super::DIRECTOR_VERIFICATION_POLL,
+                waited >= pre_submit_deadline - super::super::DIRECTOR_VERIFICATION_POLL,
                 "the mismatch waits for the window to close: {waited:?}"
             );
             assert!(
@@ -11657,11 +11665,7 @@ mod tests {
                 run.clock.now() <= shutdown,
                 "the attempt never outlives the shutdown deadline"
             );
-            assert_eq!(
-                run.pane.submits(),
-                0,
-                "the 500 ms settle cannot finish in time"
-            );
+            assert_eq!(run.pane.submits(), 0, "the settle cannot finish in time");
             assert!(!run.notified(message.message_id));
         }
     }

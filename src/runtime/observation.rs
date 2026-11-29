@@ -3921,6 +3921,7 @@ pub(crate) mod native_capture {
                     writer_hooks: crate::runtime::writer::test_support::default_writer_hooks(),
                     capture: Some(port),
                     observation_hooks: None,
+                    input_stage_settle_override: None,
                     preview_sweep: false,
                 },
             );
@@ -7299,6 +7300,7 @@ pub(crate) mod native_capture {
                                 crate::runtime::writer::test_support::default_writer_hooks(),
                             capture: Some(port),
                             observation_hooks: Some(observer.clone()),
+                            input_stage_settle_override: None,
                             preview_sweep: false,
                         },
                     );

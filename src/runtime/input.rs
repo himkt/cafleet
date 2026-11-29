@@ -37,7 +37,7 @@ pub(crate) trait RequestTokenSource: Send {
 }
 
 const RECEIPT_CACHE_CAPACITY: usize = 4096;
-pub(crate) const STAGE_SETTLE: Duration = Duration::from_millis(500);
+const STAGE_SETTLE: Duration = Duration::from_millis(500);
 const STAGE_WRITE_MARGIN: Duration = Duration::from_millis(250);
 const DEFERRED_ATTEMPT_BUDGET: Duration = Duration::from_secs(5);
 const DEFERRED_FINALIZATION: Duration = Duration::from_secs(1);
@@ -50,6 +50,13 @@ const PASTE_CLOSE: &[u8] = b"\x1b[201~";
 const FALLBACK_ESCAPE: u8 = 0x1b;
 const FALLBACK_ENTER: u8 = 0x0d;
 const ANSWER_ALREADY_SENT: &str = "an answer was already sent for this episode";
+
+pub(crate) fn composer_submit_settle(backend: CodingAgent) -> Duration {
+    match backend {
+        CodingAgent::Codex => Duration::from_secs(1),
+        _ => STAGE_SETTLE,
+    }
+}
 
 #[cfg(test)]
 pub(crate) enum InputBoundary {
@@ -153,7 +160,7 @@ pub(crate) struct InputServices {
     pub(crate) token_source: Box<dyn RequestTokenSource>,
     pub(crate) clock: Arc<dyn crate::time::Clock>,
     #[cfg(test)]
-    pub(crate) stage_settle: Duration,
+    pub(crate) stage_settle_override: Option<Duration>,
     #[cfg(test)]
     pub(crate) hooks: Arc<dyn InputHooks>,
 }
@@ -986,13 +993,16 @@ impl InputCoordinator {
 }
 
 impl InputCoordinator {
-    #[cfg(not(test))]
-    fn stage_settle(&self) -> Duration {
-        STAGE_SETTLE
-    }
-    #[cfg(test)]
-    fn stage_settle(&self) -> Duration {
-        self.services.stage_settle
+    fn stage_settle(&self, before_submit: bool) -> Duration {
+        #[cfg(test)]
+        if let Some(settle) = self.services.stage_settle_override {
+            return settle;
+        }
+        if before_submit {
+            composer_submit_settle(self.backend)
+        } else {
+            STAGE_SETTLE
+        }
     }
 
     pub(super) fn inspect_received(
@@ -1958,9 +1968,13 @@ impl InputCoordinator {
     }
 
     fn attempt_requirement(&self, operation: ComposerOperation, stages: usize) -> Result<Duration> {
-        let settles = u32::try_from(stages.checked_sub(1).expect("a delivery has stages"))
-            .expect("a delivery has bounded stages");
-        Ok(self.stage_settle() * settles
+        let submit_settle = self.stage_settle(true);
+        let settles = match stages {
+            2 => submit_settle,
+            3 => self.stage_settle(false) + submit_settle,
+            _ => unreachable!("a composer delivery has two or three stages"),
+        };
+        Ok(settles
             + STAGE_WRITE_MARGIN
             + if self.verified_composer(operation) {
                 POST_SUBMIT_VERIFICATION
@@ -4753,7 +4767,7 @@ impl InputCoordinator {
                 .expect("next stage retained")
                 .bytes
                 .clone();
-            let settle = self.stage_settle();
+            let settle = self.stage_settle(literal_stage);
             let pending = self.pending.as_mut().expect("pending multistage response");
             if let Some(composer) = pending.composer_mut() {
                 composer.written_stages += 1;
@@ -6048,7 +6062,7 @@ mod tests {
         #[test]
         fn prompt_reservation_and_each_hook_require_a_fresh_drain_before_one_real_write() {
             let profile = HostProfile {
-                stage_settle: crate::runtime::input::STAGE_SETTLE,
+                stage_settle: crate::runtime::input::composer_submit_settle(CodingAgent::Codex),
                 ..HostProfile::metadata()
             };
             with_profile_host(catalog(), encoded(), profile, |h| {
@@ -6081,7 +6095,7 @@ mod tests {
                 let gaps = h.pty.stage_gaps();
                 assert_eq!(gaps.len(), 1, "{gaps:?}");
                 assert!(
-                    gaps[0] >= crate::runtime::input::STAGE_SETTLE,
+                    gaps[0] >= Duration::from_secs(1),
                     "the submit key follows the production settle: {gaps:?}"
                 );
                 assert!(!h.pty.offers.iter().any(|offer| offer.contains(&0x1b)));
@@ -11029,7 +11043,7 @@ mod tests {
                     token_source: Box::new(PanicTokens(purpose)),
                     clock: clock.clone(),
                     hooks,
-                    stage_settle,
+                    stage_settle_override: Some(stage_settle),
                 }
             }
 
