@@ -3298,6 +3298,33 @@ mod tests {
         }
 
         #[test]
+        fn codex_herdr_queue_context_accepts_the_measured_two_cell_inset() {
+            let literal = "review the changes";
+            let mut rows = vec![String::new(); 44];
+            rows[38] = format!("{:125}", "Earlier transcript");
+            rows[41] = format!("\x1b[1m›\x1b[0m {literal}");
+            rows[43] = format!(
+                "  \x1b[1mtab\x1b[0m to queue message{:>101}",
+                "100% context left"
+            );
+            let screen = TerminalState::replay_director(&DirectorScreenCapture {
+                screen: ScreenCapture {
+                    rows: 44,
+                    cols: 125,
+                    cursor: None,
+                    alternate_screen: None,
+                    body: format!("{}\n", rows.join("\n")),
+                },
+                first_row: 0,
+                end_row: 44,
+            })
+            .unwrap();
+            let staged = observe(CodingAgent::Codex, &screen, Some(literal));
+            assert_eq!(staged.region, editable(41, 42));
+            assert_eq!(staged.comparison, Some(CompareOutcome::Complete));
+        }
+
+        #[test]
         fn codex_goal_delivery_localizes_each_native_herdr_editor_phase() {
             let literal = concat!(
                 "[cafleet msg 1 from 2 2026-11-29T04:30:32.576196+00:00] ",
@@ -3803,6 +3830,32 @@ mod tests {
                         confirmed,
                         "{mux}: {name}"
                     );
+                }
+
+                if mux == "herdr-117" {
+                    let effort = "◐ medium · /effort ·";
+                    let update = "Update available · run mise upgrade claude";
+                    let padding = usize::from(fixture_size(&staged).cols)
+                        - effort.chars().count()
+                        - update.chars().count()
+                        - 3;
+                    for (name, separator_space) in [
+                        ("default space after effort separator", "\x1b[39m "),
+                        ("gray space after effort separator", " "),
+                    ] {
+                        let baseline = observation(&captured(&staged, 0, |rows| {
+                            rows[effort_row] = format!(
+                                "{:padding$}\x1b[{gray}m{effort}{separator_space}\x1b[38;2;255;193;7m{update}\x1b[0m",
+                                ""
+                            );
+                        }));
+                        assert_eq!(
+                            baseline.comparison,
+                            Some(CompareOutcome::Complete),
+                            "{name}"
+                        );
+                        assert!(after.transcript_confirms(&baseline), "{name}");
+                    }
                 }
 
                 let transcript = fixture_lines(&submitted);
