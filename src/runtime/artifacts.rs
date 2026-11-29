@@ -1188,13 +1188,64 @@ mod tests {
 
     #[test]
     fn runner_artifact_paths_validate_complete_socket_length_before_creation() {
-        let fixture = Fixture::new();
-        let mut identity = fixture.run.database_identity_json.clone();
-        identity["canonical_path"] = json!(format!("/private/tmp/{}/registry.db", "x".repeat(240)));
-        assert!(RuntimePaths::for_run(&identity, 1).is_err());
-        for run in [0, -1] {
-            assert!(RuntimePaths::for_run(&fixture.run.database_identity_json, run).is_err());
+        let temp = test_support::short_tempdir();
+        let root = temp.path().canonicalize().unwrap();
+        let maximum = if cfg!(target_os = "macos") { 103 } else { 107 };
+        let socket_suffix = format!(".cafleet-runs/{}/1/control.sock", "x".repeat(26));
+        let component_bytes = maximum - root.as_os_str().len() - socket_suffix.len() - 2;
+
+        for name in [
+            "x".repeat(component_bytes),
+            format!("{}é", "x".repeat(component_bytes - 2)),
+        ] {
+            let parent = root.join(name);
+            fs::create_dir(&parent).unwrap();
+            let identity = json!({"canonical_path": parent.join("registry.db")});
+            let paths = RuntimePaths::for_run(&identity, 1).unwrap();
+            assert_eq!(
+                paths.control_socket,
+                parent
+                    .join(".cafleet-runs")
+                    .join(namespace(&identity))
+                    .join("1/control.sock")
+            );
+            assert_eq!(paths.control_socket.as_os_str().len(), maximum);
+            assert!(fs::read_dir(&parent).unwrap().next().is_none());
         }
+
+        let parent = root.join(format!("{}é", "x".repeat(component_bytes - 1)));
+        fs::create_dir(&parent).unwrap();
+        assert_eq!(parent.join(&socket_suffix).as_os_str().len(), maximum + 1);
+        let identity = json!({"canonical_path": parent.join("registry.db")});
+        let cause = RuntimePaths::for_run(&identity, 1).unwrap_err();
+        assert!(matches!(cause, CafleetError::App(_)));
+        assert_eq!(
+            cause.message(),
+            "complete runtime socket path exceeds platform limit"
+        );
+        assert!(fs::read_dir(&parent).unwrap().next().is_none());
+
+        let identity = json!({"canonical_path": root.join("registry.db")});
+        for run in [0, -1] {
+            assert!(RuntimePaths::for_run(&identity, run).is_err());
+        }
+    }
+
+    #[test]
+    fn runner_artifact_paths_reject_nul_before_creation() {
+        let temp = test_support::short_tempdir();
+        let root = temp.path().canonicalize().unwrap();
+        let mut identity = json!({"canonical_path": root.join("db/registry.db")});
+        RuntimePaths::for_run(&identity, 1).unwrap();
+        identity["canonical_path"] = json!(root.join("d\0b/registry.db"));
+        let result = RuntimePaths::for_run(&identity, 1);
+        assert!(fs::read_dir(&root).unwrap().next().is_none());
+        let cause = result.unwrap_err();
+        assert!(matches!(cause, CafleetError::App(_)));
+        assert_eq!(
+            cause.message(),
+            "complete runtime socket path contains a NUL byte"
+        );
     }
 
     #[test]

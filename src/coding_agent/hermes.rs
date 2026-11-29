@@ -1194,9 +1194,11 @@ mod tests {
             );
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         #[test]
-        fn pane_host_counts_a_registered_pid_as_running_only_with_its_recorded_start_time() {
+        fn pane_host_checks_the_same_registered_pid_live_and_reaped() {
+            use crate::runtime::system::test_support::TestChild;
+
             let conn = rusqlite::Connection::open_in_memory().unwrap();
             let mux = crate::multiplexer::TmuxMultiplexer::for_server(
                 std::rc::Rc::new(crate::runtime::system::SystemRunner),
@@ -1209,23 +1211,33 @@ mod tests {
                 run_id: 1,
                 deadline: settlement_deadline(),
             };
-            let current = crate::runtime::ProcessIdentity::current().unwrap();
-            let pid = u32::try_from(current.pid).unwrap();
-            let start: u64 = current
+            let mut child = TestChild::spawn(Path::new("/bin/cat"), &[]);
+            let pid = child.id();
+            #[cfg(target_os = "linux")]
+            let start: u64 = child
+                .identity()
                 .start_identity
                 .rsplit_once(':')
                 .unwrap()
                 .1
                 .parse()
                 .unwrap();
+            #[cfg(target_os = "macos")]
+            let start = u64::MAX;
+
             assert!(host.registered_process_running(pid, start).unwrap());
+            #[cfg(target_os = "linux")]
             assert!(
                 !host.registered_process_running(pid, start + 1).unwrap(),
                 "a live pid with another start time is a reused pid"
             );
-            let mut exited = std::process::Command::new("/bin/true").spawn().unwrap();
-            exited.wait().unwrap();
-            assert!(!host.registered_process_running(exited.id(), start).unwrap());
+            drop(child.stdin.take().expect("fixture stdin is piped"));
+            let status = child
+                .poll_until(Instant::now() + Duration::from_secs(5))
+                .unwrap()
+                .expect("fixture child exits when stdin closes");
+            assert!(status.success());
+            assert!(!host.registered_process_running(pid, start).unwrap());
         }
 
         #[test]

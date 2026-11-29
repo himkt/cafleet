@@ -5966,6 +5966,50 @@ mod tests {
             }
         }
         #[test]
+        fn control_client_exchanges_health_over_the_private_runner_socket() {
+            let mut fixture = ServiceFixture::new(false);
+            let started = fixture.start_running();
+            let run = storage::get_run(&fixture.fixture.conn, fixture.fixture.run.run_id).unwrap();
+            let health = crate::runtime::control::probe_health(
+                &run,
+                Instant::now() + Duration::from_secs(2),
+                &crate::time::SystemClock,
+            )
+            .unwrap();
+            assert_eq!(health.child, Some(started.child));
+            fixture.finish();
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn darwin_child_start_identity_preserves_raw_timeval_precision() {
+            use crate::runtime::process::test_support::raw_darwin_start_time;
+
+            for _ in 0..3 {
+                let mut fixture = ServiceFixture::new(false);
+                let started = fixture.start_running();
+                let pid = started.child.pid;
+                let (seconds, micros) = raw_darwin_start_time(pid);
+                if micros == 0 {
+                    fixture.finish();
+                    continue;
+                }
+
+                let expected = format!("{seconds}:{micros}");
+                let run =
+                    storage::get_run(&fixture.fixture.conn, fixture.fixture.run.run_id).unwrap();
+                assert_eq!(run.child_pid, Some(pid));
+                assert_eq!(run.child_start_identity.as_deref(), Some(expected.as_str()));
+                let child = fixture.health().child.expect("the fixture child is live");
+                assert_eq!(child.pid, pid);
+                assert_eq!(child.start_identity, expected);
+                fixture.finish();
+                return;
+            }
+            panic!("three Darwin fixture children started on an exact second");
+        }
+
+        #[test]
         fn control_invalid_protocol_versions_leave_the_running_child_available() {
             let mut fixture = ServiceFixture::new(false);
             let started = fixture.start_running();

@@ -840,6 +840,30 @@ pub(crate) mod test_support {
     use crate::runtime::process::ProcessEntry;
     use crate::runtime::process::ProcessTable;
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn raw_darwin_start_time(pid: i64) -> (i64, i32) {
+        let mut record = [0; 648];
+        let length = super::kern_proc(
+            nix::libc::KERN_PROC_PID,
+            i32::try_from(pid).unwrap(),
+            Some(&mut record),
+        )
+        .unwrap();
+        assert_eq!(
+            length,
+            record.len(),
+            "expected one kinfo_proc for PID {pid}"
+        );
+
+        // LP64 Darwin places p_pid at byte 40 and the p_starttime timeval at byte 0.
+        let reported_pid = i32::from_ne_bytes(record[40..44].try_into().unwrap());
+        assert_eq!(i64::from(reported_pid), pid);
+        let seconds = i64::from_ne_bytes(record[..8].try_into().unwrap());
+        let micros = i32::from_ne_bytes(record[8..12].try_into().unwrap());
+        assert!(seconds > 0 && (0..1_000_000).contains(&micros));
+        (seconds, micros)
+    }
+
     /// A literal process table: absent pids read as `None`, `unreadable` pids fail with their message.
     pub(crate) struct FixtureProcessTable {
         own_pid: i64,
