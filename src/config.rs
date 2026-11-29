@@ -38,6 +38,16 @@ pub(crate) fn default_database_url() -> Result<String, CafleetError> {
     ))
 }
 
+pub(crate) fn non_default_database_url(
+    canonical_path: &str,
+    default_url: &str,
+) -> Result<Option<String>, CafleetError> {
+    let default_path = crate::db::database_path(default_url)?;
+    let is_default = std::fs::canonicalize(default_path)
+        .is_ok_and(|default| default == Path::new(canonical_path));
+    Ok((!is_default).then(|| format!("sqlite:///{canonical_path}")))
+}
+
 #[cfg(test)]
 impl Settings {
     pub(crate) fn for_database(path: &std::path::Path) -> Settings {
@@ -96,6 +106,41 @@ pub(crate) fn resolve(
 #[cfg(test)]
 mod tests {
     use crate::config::*;
+
+    #[test]
+    fn non_default_database_url_is_none_only_for_the_canonical_default_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("fleet.db");
+        let other = dir.path().join("other.db");
+        std::fs::File::create(&database).unwrap();
+        std::fs::File::create(&other).unwrap();
+        let canonical = database.canonicalize().unwrap();
+        let canonical_path = canonical.to_str().unwrap();
+        let url = format!("sqlite:///{canonical_path}");
+        let cases = [
+            ("same file", database, None),
+            ("another file", other.clone(), Some(url.clone())),
+            (
+                "missing file",
+                dir.path().join("missing.db"),
+                Some(url.clone()),
+            ),
+            (
+                "non-directory component",
+                other.join("default.db"),
+                Some(url),
+            ),
+        ];
+        for (name, default_path, expected) in cases {
+            let default_url = format!("sqlite:///{}", default_path.display());
+            assert_eq!(
+                non_default_database_url(canonical_path, &default_url)
+                    .unwrap_or_else(|error| panic!("{name}: {error:?}")),
+                expected,
+                "{name}"
+            );
+        }
+    }
 
     #[test]
     fn settings_select_the_supplied_database_url_verbatim_or_the_running_versions_default() {
