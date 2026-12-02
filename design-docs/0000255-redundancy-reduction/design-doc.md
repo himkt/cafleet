@@ -1,7 +1,7 @@
 # Reduce duplicate maintenance in CAFleet
 
 **Status**: In Progress
-**Progress**: 9/12 tasks complete
+**Progress**: 10/12 tasks complete
 **Last Updated**: 2026-12-02
 
 ## Overview
@@ -13,7 +13,7 @@ Give each reviewed detector expectation, executable database schema and repeated
 - [x] Every regression case and independent assertion from the two Claude classification tables has a named surviving check. Replaying the original bundled data succeeds, a deliberately wrong expected key fails at the original path, and the recorder fills only missing expectations.
 - [x] Each reader journey in the prose ownership table reaches the same command, decision, evidence and recovery action. The site builds, its affected links resolve, and deployed agent instructions work from the installed skill tree alone.
 - [x] The executable DDL comes from SPEC §8. Its SQL body, schema records and application ID match the baseline, and malformed extraction boundaries fail the build with a diagnostic identifying the schema source.
-- [ ] The capture cases produce the same ordered records and command bytes. Park/shutdown and late-render scenarios preserve their distinct stimuli and outcomes. Planned and fallback delivery produce the baseline method, reason and byte sequence.
+- [x] The capture cases produce the same ordered records and command bytes. Park/shutdown and late-render scenarios preserve their distinct stimuli and outcomes. Planned and fallback delivery produce the baseline method, reason and byte sequence.
 - [ ] The required Rust tests, lint and site build pass. The final diff is within the paths and edits below and reports actual net lines and bytes by package, separately from this design record.
 
 ---
@@ -120,7 +120,7 @@ Record the implementation base commit. Use `git diff --name-only <base> <result>
 
 - [x] Replace the repeated capture literals, compare the before/after registry and derived commands, and exercise positive and negative bindings. <!-- completed: 2026-12-02T10:43 -->
 - [x] Factor the park-shutdown setup and table-drive the transient pre-submit screens, then exercise every distinct shutdown, recovery and permanent-stop outcome. <!-- completed: 2026-12-02T10:43 -->
-- [ ] Remove unreachable mixed staging and check the production selector's method, reason, byte ordering and refusal outcomes through the existing input harness. <!-- completed: -->
+- [x] Remove unreachable mixed staging and check the production selector's method, reason, byte ordering and refusal outcomes through the existing input harness. <!-- completed: 2026-12-02T10:47 -->
 
 ### Step 5: Verify the complete change
 
