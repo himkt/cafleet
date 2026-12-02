@@ -1,7 +1,7 @@
 # Runtime reliability and simplification
 
 **Status**: In Progress
-**Progress**: 9/16 tasks complete
+**Progress**: 11/16 tasks complete
 **Last Updated**: 2026-12-02
 
 ## Overview
@@ -147,8 +147,8 @@ The query counts apply to the named inventory phases. They exclude native pane c
 ### Step 1: Specify and reproduce deferred input failures
 
 - [x] Update SPEC and affected guidance for active deadline, receipt outcomes, storage retry and event identity. <!-- completed: 2026-12-02T13:19 -->
-- [ ] Add focused service scenarios for pending or failed drains through each phase deadline, contention during requeue, late commit confirmation and empty-FIFO settlement retry. Record the failing HEAD baseline for the proven deadline defect. <!-- completed: -->
-- [ ] Move deferred bookkeeping ahead of drainage, cap advancement by the retained deadline and verify release, FIFO fencing and publication. <!-- completed: -->
+- [x] Add focused service scenarios for pending or failed drains through each phase deadline, contention during requeue, late commit confirmation and empty-FIFO settlement retry. Record the failing HEAD baseline for the proven deadline defect. <!-- completed: 2026-12-02T13:44 -->
+- [x] Move deferred bookkeeping ahead of drainage, cap advancement by the retained deadline and verify release, FIFO fencing and publication. <!-- completed: 2026-12-02T13:48 -->
 
 ### Step 2: Bound post-insert fleet naming
 
