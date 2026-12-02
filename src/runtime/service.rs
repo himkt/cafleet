@@ -1844,6 +1844,14 @@ enum DirectorParkSettlement {
     Failed,
 }
 
+#[cfg(test)]
+type AfterParkWrite = std::cell::RefCell<Option<Box<dyn FnOnce(Instant)>>>;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_PARK_WRITE: AfterParkWrite = const { std::cell::RefCell::new(None) };
+}
+
 /// A held head's continuous hold, reported once when it reaches [`DIRECTOR_HELD_REPORT`].
 struct HeldHead {
     message_id: i64,
@@ -2120,8 +2128,16 @@ impl DirectorSweep {
                         + chrono::Duration::from_std(crate::runtime::input::LATE_SUBMISSION_WINDOW)
                             .expect("the late-submission window is representable"),
                 );
-                match with_database_deadline(conn, storage_until(deadline), |conn| {
-                    storage::park_preview(conn, message_id, &until)
+                let write_deadline = storage_until(deadline);
+                match with_database_deadline(conn, write_deadline, |conn| {
+                    let parked = storage::park_preview(conn, message_id, &until)?;
+                    #[cfg(test)]
+                    if parked
+                        && let Some(after_write) = AFTER_PARK_WRITE.with_borrow_mut(Option::take)
+                    {
+                        after_write(write_deadline);
+                    }
+                    Ok(parked)
                 }) {
                     Ok(true) => {
                         self.parked = Some(DirectorPark {
@@ -9396,6 +9412,7 @@ mod tests {
             use std::sync::mpsc;
 
             use super::*;
+            use crate::runtime::service::AFTER_PARK_WRITE;
             use crate::runtime::service::DirectorSweepThread;
 
             /// The Director pane whose first metadata read blocks until released and whose
@@ -9452,6 +9469,25 @@ mod tests {
                 });
                 done.recv_timeout(limit)
                     .expect("the sweep thread stops and joins");
+            }
+
+            fn stop_paused_worker(
+                thread: DirectorSweepThread,
+                shutdown: Instant,
+                release: mpsc::Sender<()>,
+            ) {
+                let stopping = thread.stop.clone();
+                std::thread::scope(|scope| {
+                    scope.spawn(move || {
+                        let limit = Instant::now() + Duration::from_secs(10);
+                        while !stopping.load(Ordering::Acquire) {
+                            assert!(Instant::now() < limit, "stop is published");
+                            std::thread::yield_now();
+                        }
+                        release.send(()).unwrap();
+                    });
+                    join_within(thread, shutdown, Duration::from_secs(2));
+                });
             }
 
             struct BetweenPasses {
@@ -9561,19 +9597,8 @@ mod tests {
                 let deadline = run.parked_until(id).expect("live park");
                 assert_eq!(run.typings(id), prior + 1);
                 let holder = blocked.then(|| exclusive_lock(&database_path(&run)));
-                let stopping = thread.stop.clone();
                 let shutdown = clock.now() + Duration::from_millis(300);
-                std::thread::scope(|scope| {
-                    scope.spawn(move || {
-                        let limit = Instant::now() + Duration::from_secs(10);
-                        while !stopping.load(Ordering::Acquire) {
-                            assert!(Instant::now() < limit, "stop is published");
-                            std::thread::yield_now();
-                        }
-                        release.send(()).unwrap();
-                    });
-                    join_within(thread, shutdown, Duration::from_secs(2));
-                });
+                stop_paused_worker(thread, shutdown, release);
                 drop(holder);
                 let events = recorded.recv_timeout(Duration::from_secs(2)).unwrap();
                 let literal: String = events
@@ -9622,6 +9647,72 @@ mod tests {
             #[test]
             fn park_release_preserves_the_second_typing_when_shutdown_storage_is_blocked() {
                 stop_between_passes(1, true);
+            }
+
+            #[test]
+            fn stop_and_join_settles_a_committed_park_after_its_write_deadline() {
+                let mut run = DirectorRun::new();
+                let message = run.report("park committed before the write deadline");
+                let id = message.message_id;
+                run.set_typings(id, 1);
+                let (parked, persisted) = mpsc::channel();
+                let (release, resume) = mpsc::channel();
+                let (expired, expiration) = mpsc::channel();
+                let (events, recorded) = mpsc::channel();
+                let clock = Arc::new(BetweenPasses {
+                    clock: run.clock.clone(),
+                    path: database_path(&run),
+                    message_id: id,
+                    parked,
+                    resume: Mutex::new(resume),
+                });
+                let thread = DirectorSweepThread::start_with_runner(
+                    run.url(),
+                    run.fixture.run.clone(),
+                    delivering(),
+                    clock.clone(),
+                    run.diagnostics.clone(),
+                    move || {
+                        AFTER_PARK_WRITE.with(|hook| {
+                            assert!(
+                                hook.replace(Some(Box::new(move |deadline| {
+                                    std::thread::sleep(
+                                        deadline.saturating_duration_since(Instant::now()),
+                                    );
+                                    assert!(Instant::now() >= deadline);
+                                    expired.send(()).unwrap();
+                                })))
+                                .is_none()
+                            );
+                        });
+                        let pane = FakePane::new();
+                        pane.state().visible_prefix = Some(20);
+                        pane.state().clip_footer = true;
+                        Rc::new(ThreadPane { pane, events })
+                    },
+                );
+                persisted
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("worker pauses after the park write's postcheck");
+                expiration.try_recv().expect("the write deadline elapsed");
+                let deadline = run.parked_until(id).expect("the second typing is parked");
+                assert!(clock.wall_stamp() < deadline);
+                assert_eq!(run.typings(id), 2);
+                assert!(!run.notified(id));
+
+                stop_paused_worker(thread, clock.now() + Duration::from_secs(1), release);
+
+                assert_eq!(run.parked_until(id), None);
+                assert_eq!(run.typings(id), 2);
+                assert!(run.notified(id));
+                let keys: Vec<_> = recorded
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap()
+                    .into_iter()
+                    .filter(|event| !matches!(event, PaneEvent::Capture))
+                    .collect();
+                let pointer = crate::runtime::preview::pointer_preview_line(&message);
+                assert_eq!(keys, [PaneEvent::Type(pointer)]);
             }
 
             #[test]
@@ -11757,6 +11848,8 @@ mod tests {
 
         mod late_submission {
             use super::*;
+            use crate::runtime::input::LATE_SUBMISSION_WINDOW;
+            use crate::runtime::service::DIRECTOR_SWEEP_INTERVAL;
 
             fn clip(state: &mut PaneState) {
                 state.visible_prefix = Some(20);
@@ -11909,11 +12002,9 @@ mod tests {
                 assert!(!has_uncertain(&run, &message));
             }
 
-            #[test]
-            fn a_failed_late_stamp_reports_one_uncertainty_and_retries_at_the_next_pass() {
-                use crate::runtime::input::LATE_SUBMISSION_WINDOW;
-                use crate::runtime::service::DIRECTOR_SWEEP_INTERVAL;
-
+            fn failed_late_stamp(
+                remaining: Duration,
+            ) -> (DirectorRun, DirectorSweep, crate::broker::MessageRecord) {
                 let (mut run, mut sweep, message) = parked("late stamp failure", clip);
                 let id = message.message_id;
                 let deadline = run.parked_until(id).expect("live park");
@@ -11924,8 +12015,7 @@ mod tests {
                          BEGIN SELECT RAISE(ABORT, 'late stamp failed'); END;",
                     )
                     .unwrap();
-                run.clock
-                    .advance(LATE_SUBMISSION_WINDOW - DIRECTOR_SWEEP_INTERVAL);
+                run.clock.advance(LATE_SUBMISSION_WINDOW - remaining);
                 reveal(&mut run.pane.state());
                 run.tick(&mut sweep);
 
@@ -11944,6 +12034,13 @@ mod tests {
                     .conn
                     .execute_batch("DROP TRIGGER refuse_late_stamp")
                     .unwrap();
+                (run, sweep, message)
+            }
+
+            #[test]
+            fn a_failed_late_stamp_reports_one_uncertainty_and_retries_at_the_next_pass() {
+                let (mut run, mut sweep, message) = failed_late_stamp(DIRECTOR_SWEEP_INTERVAL);
+                let id = message.message_id;
                 run.clock.advance(DIRECTOR_SWEEP_INTERVAL);
                 run.tick(&mut sweep);
 
@@ -11956,6 +12053,59 @@ mod tests {
                 assert_eq!(run.typings(id), 2);
                 assert!(run.notified(id));
                 assert_eq!(run.parked_until(id), None);
+            }
+
+            #[test]
+            fn a_poll_clears_the_park_after_a_failed_late_stamp_and_a_pending_probe() {
+                let (mut run, mut sweep, message) = failed_late_stamp(DIRECTOR_SWEEP_INTERVAL * 4);
+                let id = message.message_id;
+                let deadline = run
+                    .parked_until(id)
+                    .expect("the failed stamp leaves a park");
+                let typed = run.pane.typed_literals();
+                let uncertainty = uncertain(&message, "storage_unavailable");
+
+                run.clock.advance(DIRECTOR_SWEEP_INTERVAL);
+                run.tick(&mut sweep);
+                assert_eq!(
+                    crate::broker::get_message(&run.fixture.conn, id)
+                        .unwrap()
+                        .status,
+                    crate::broker::MessageStatus::InputRequired
+                );
+                assert_eq!(run.parked_until(id).as_deref(), Some(deadline.as_str()));
+                assert_eq!(run.director_diagnostics(), [uncertainty.clone()]);
+
+                let consumed = crate::broker::messaging::poll_messages(
+                    &run.fixture.conn,
+                    message.to_member_id,
+                )
+                .unwrap();
+                assert_eq!(consumed.len(), 1);
+                assert_eq!(consumed[0].message_id, id);
+                assert_eq!(consumed[0].status, crate::broker::MessageStatus::Completed);
+                assert_eq!(run.parked_until(id).as_deref(), Some(deadline.as_str()));
+
+                for _ in 0..2 {
+                    run.clock.advance(DIRECTOR_SWEEP_INTERVAL);
+                    run.tick(&mut sweep);
+                }
+                assert!(run.clock.wall_stamp() < deadline);
+                assert_eq!(run.parked_until(id), None);
+                assert_eq!(
+                    crate::broker::get_message(&run.fixture.conn, id).unwrap(),
+                    consumed[0]
+                );
+                assert!(!run.notified(id));
+                assert_eq!(run.typings(id), 1);
+                assert_eq!(run.pane.typed_literals(), typed);
+                assert_eq!(run.pane.submits(), 1);
+                let consumed_diagnostic =
+                    format!("director delivery: message {id} park ended: consumed");
+                assert_eq!(
+                    run.director_diagnostics(),
+                    [uncertainty, (consumed_diagnostic, 1)]
+                );
             }
 
             #[test]
