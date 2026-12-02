@@ -3456,7 +3456,7 @@ mod tests {
                     "{name}"
                 );
                 if unreadable {
-                    let error = result.err().expect("the unreadable window precedes a fit");
+                    let error = result.expect_err("the unreadable window precedes a fit");
                     assert!(
                         error.message().starts_with(&format!(
                             "window cafleet-{fleet}-1 (ordinal 1) of fleet {fleet} cannot be read:"
