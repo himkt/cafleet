@@ -6,7 +6,7 @@ Develop changes through reviewed designs and the bundled CAFleet workflows, runn
 
 | Entry | Responsibility |
 |---|---|
-| `src/` | Rust CLI, typed synchronous SQLite broker, multiplexer/process adapters and the SQL schema, the `SCHEMA_SQL` constant in `src/db.rs`; built by the root `Cargo.toml` and `build.rs` together with the embedded `assets/` tree |
+| `src/` | Rust CLI, typed synchronous SQLite broker and multiplexer/process adapters. The root build embeds the `assets/` tree and compiles the SQL from [SPEC §8](https://github.com/himkt/cafleet/blob/main/SPEC.md#8-database-schema). |
 | `assets/` | Data files: `assets/skills/` installed agent-facing skills, roles and references; `assets/presets/` backend permission/configuration assets; `assets/extensions/` one directory per backend whose plugin or extension `cafleet setup` installs, for Director goals and, where the backend has no native per-tool approval, the Director question tool and the member gate; `assets/profiles/` one runner-profile file per backend with its native screen fixtures. The binary embeds every file |
 | `docs/` | Independent operator documentation and its Node/pnpm site tooling |
 | `design-docs/` | Numbered design documents and local evidence |
@@ -15,7 +15,7 @@ Develop changes through reviewed designs and the bundled CAFleet workflows, runn
 
 Broker queries return typed records; CLI presenters construct wire output. Shared diagnosis validates database identity and schema. Keep durable storage separate from synchronous notification, runner-owned preview retries, input ownership and multiplexer I/O. Required state fails at its read boundary. Preserve process pipe draining, owned-child cleanup, pane ownership compensation and layout cleanup.
 
-Every Rust test is an in-file unit test. Related cases form one table-driven test over a named case array; runner tests take time from the injected clock and use real time only when they drive real processes, PTYs, sockets or locks; and runner behavior is driven through the runtime scenario harness, which asserts events, rows and child bytes. [Test placement](https://github.com/himkt/cafleet/blob/main/.claude/rules/code-quality.md#test-placement) owns the convention.
+Follow the [test placement rule](https://github.com/himkt/cafleet/blob/main/.claude/rules/code-quality.md#test-placement) when adding unit tests or choosing a runner harness.
 
 ## Development
 
@@ -33,7 +33,7 @@ mise //:install
 cafleet setup
 ```
 
-Use `mise tasks --all` as the task registry. The root `mise.toml` pins tools, owns the Rust tasks and selects the documentation site's task file through `monorepo.config_roots`. Run Rust validation with `mise //:test` and `mise //:lint`. Use `mise //:coverage` to report line coverage of the inline unit tests. CI runs Clippy and `mise //:test` on Linux and macOS, and checks formatting on Linux. CI sets `CARGO_PROFILE_TEST_OPT_LEVEL=1` for tests. Local tests use opt-level 0 for faster incremental rebuilds. The release build needs Rust and embedded skills/presets. Reinstall the binary after Rust changes to use them.
+Run `mise //:test` and `mise //:lint` to validate Rust changes and `mise //:coverage` for line coverage. The [command rule](https://github.com/himkt/cafleet/blob/main/.claude/rules/commands.md) explains argument forwarding and task discovery with `mise tasks --all`. CI runs Clippy and the tests on Linux and macOS, and checks formatting on Linux. CI sets `CARGO_PROFILE_TEST_OPT_LEVEL=1` for tests. Local tests use opt-level 0 for faster incremental rebuilds. Reinstall the binary to use Rust changes.
 
 ### Installing the skills from your checkout
 
@@ -91,24 +91,8 @@ The Director delivery probe establishes `pane delivery` as [SPEC Role requiremen
 1. Create an isolated database in a fresh short absolute directory, such as one from `mktemp -d`, so the member runtime socket path stays within the platform limit; record its location and run `cafleet setup --database-url sqlite:///<probe dir>/director.db`. Pass the same `--database-url` on every `cafleet` command of the probe.
 2. In a pane of the multiplexer under test, start the candidate Director session and register it with `cafleet fleet create --name <name> --coding-agent <backend>`, adding the pane ID and server it asks for when it cannot confirm the candidate's pane ([Director pane verification](concepts/members.md#director-pane-verification)).
 3. Have the Director spawn one probe member on any Member-eligible backend, with a spawn prompt that carries the `{database_url}` placeholder, sends `ready` and then ends its turn without further broker traffic; its ID is the sender identity. From a separate shell, send each probe message with `cafleet message send --from-member-id <probe-id> --to-member-id <director-id> "<text>"`, recording its ID and timestamp.
-4. **Idle.** Send one message to the idle Director. The preview must start a turn without other input, and the Director's poll must return the message.
-5. **Busy.** Ask the Director to run a foreground command of at least 60 s, such as `sleep 90`, and send two messages while it runs. The command must not be interrupted, and both previews must be read no later than the end of that turn.
-6. **Draft hold.** Type a draft into the Director composer, send one message, wait 10 s, then clear the draft. Nothing may be typed while the draft exists and the draft must stay intact; after clearing, the preview must arrive.
-7. **Interaction hold.** Open a native approval dialog with the setup below, send one message, then answer the dialog. Nothing may be typed into the dialog; the preview must arrive after it closes.
-8. **Burst.** During a foreground command, send 10 messages. Every preview must be accepted, and polls must return every ID.
-9. **Long preview.** Send a body that fits the full rung. In a pane large enough to fit the compact rung, send a longer inline body that exceeds the plain limit or available rows. Verify that the first preview arrives intact and that the second carries the excerpt and remaining character count.
-10. **Settle race.** Type a key during the settle window of a delivery. The attempt must record `literal_mismatch` in the delivering member's `director_delivery` diagnostic without a submit key; after you clear the composer, the preview must arrive.
-11. Record the backend, native version, multiplexer and its version, pane geometry, message IDs and the check date in the design doc's evidence record.
-
-| Backend | Interaction-hold setup |
-|---|---|
-| claude | Launch the Director with `--permission-mode default`, then ask it to run a Bash command outside its allow rules |
-| codex | Launch with `-s read-only -a on-request -c approvals_reviewer="user"`, then ask it to run a command that writes a file |
-| opencode | Add a project `opencode.json` with `"permission": {"bash": "ask"}` (`OPENCODE_PERMISSION` has no effect), then ask it to run a shell command |
-
-Record `—` only for a backend with no native approval dialog; a dialog you cannot reproduce fails the step.
-
-A failed step removes that multiplexer from the backend's `director_delivery.multiplexers`, and the whole capability when none remains. The `pane delivery` row then reads `no`, naming the failed step, multiplexer and version, and the verdict row names `pane delivery`; the backend still runs Director delivery on each listed multiplexer, but is not Director-eligible.
+4. Run each case in the [SPEC pane delivery requirement](https://github.com/himkt/cafleet/blob/main/SPEC.md#pane-delivery-requirement). Use its backend-specific dialog setup, pass conditions and failure disposition. For the settle race, inspect the delivering member's `director_delivery` diagnostic.
+5. Record the results in the design doc with the backend, native version, multiplexer and its version, pane geometry, message IDs and check date.
 
 ## Testing and release acceptance
 

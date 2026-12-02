@@ -30,7 +30,7 @@ brew install himkt/tap/cafleet
 cafleet setup
 ```
 
-Alternatively, download the archive for your platform from [GitHub Releases](https://github.com/himkt/cafleet/releases) — `cafleet-v<version>-<target>.tar.gz` for `aarch64-apple-darwin`, `x86_64-unknown-linux-musl`, or `aarch64-unknown-linux-musl` — then extract the single `cafleet` binary onto your `PATH` and run the same setup:
+Alternatively, choose the `cafleet-v<version>-<target>.tar.gz` archive for your platform from the [GitHub release assets](https://github.com/himkt/cafleet/releases). Extract the `cafleet` binary onto your `PATH` and run setup:
 
 ```bash
 tar -xzf cafleet-v<version>-<target>.tar.gz
@@ -38,16 +38,9 @@ mv cafleet ~/.local/bin/
 cafleet setup
 ```
 
-Full guide: <https://himkt.github.io/cafleet/quickstart>
-
 ## Documentation
 
-- [Quickstart](https://himkt.github.io/cafleet/quickstart) — install, configure, and run your first fleet.
-- [Run a fleet](https://himkt.github.io/cafleet/mixed-backend-team) — prompt-first fleet guide.
-- [Concepts](https://himkt.github.io/cafleet/concepts/overview) — architecture and the ideas behind it.
-- [Members](https://himkt.github.io/cafleet/concepts/members) — member lifecycle, command routing and permission handling.
-- [Specification](SPEC.md) — runtime, broker and CLI contracts.
-- [Contributing](https://himkt.github.io/cafleet/contributing) — project layout, local development loop, and the contribution flow.
+Follow the [Quickstart](https://himkt.github.io/cafleet/quickstart) to configure your backend and run your first fleet. Browse the [documentation site](https://www.himkt.dev/cafleet/) for guides and concepts, and read the [specification](SPEC.md) for the runtime, broker and CLI contracts.
 
 ## License
 

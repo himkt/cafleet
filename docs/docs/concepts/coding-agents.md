@@ -35,13 +35,9 @@ For OpenCode, `cafleet setup` installs the CAFleet plugin beside the skills and 
 
 ## Launch modes
 
-New members run through the CAFleet PTY runner with a declared detection-coverage state. Each launch mode is `auto` (native automatic review or a fixed allow/deny policy) or `manual` (a human answers on the native surface for operations its rules do not settle). Omitting `--permission-mode` selects the backend's default mode:
+New members run through the CAFleet PTY runner with declared detection coverage. Claude and Codex default to an `auto` mode, where native automatic review or a fixed policy decides requests. OpenCode defaults to a `manual` mode. For example, its `cafleet-ask` preset opens a native form when a command needs a decision.
 
-| Backend | Default mode | Other `auto` modes | Other `manual` modes |
-|---|---|---|---|
-| `claude` | `auto` (`auto`) | `dontAsk`, `bypassPermissions` | `default`, `manual`, `acceptEdits`, `plan` |
-| `codex` | `approve-for-me` (`auto`) | `never` | `on-request` |
-| `opencode` | `cafleet-ask` (`manual`) | `cafleet` | — |
+Run `cafleet member create --help` for the installed backend choices and defaults. The [SPEC launch policy and capability registry](https://github.com/himkt/cafleet/blob/main/SPEC.md#launch-policy-and-capability-registry) maps each mode to its class. To configure approvals, follow the [backend configuration](#backend-configuration) for your host.
 
 Every Codex member runs with `--no-daemon`, as its own Codex session outside the shared background server, so its commands always see the member's own pane.
 

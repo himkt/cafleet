@@ -54,7 +54,7 @@ Always pass `--name` and a one-sentence `--description`. Pass `--coding-agent`, 
 
 ### Member launch policy
 
-Omit `--permission-mode` (the backend's default mode) unless the user explicitly requests a mode for that member; [member create](../reference/cli.md#member-create) and each backend's `{permission_flags}` note list the modes and classes.
+Omit `--permission-mode` unless the user requests a mode for that member. Resolve its default and mode class from the selected [backend's Runtime bindings and notes](../reference/coding-agents.md).
 
 Every first-launch or nudge dialog, such as folder trust, and every `interaction_opened` permission request follows [Consume observed interactions](#consume-observed-interactions); a routed request with no event follows [dispatch](#director-side-dispatch).
 
@@ -143,27 +143,15 @@ Allow at most two replacements per task, each strictly more capable, and never r
 
 ## Member Delete
 
-```bash
-cafleet member delete <member-id>
-```
-
-Deletion exits 1 for a busy pane and keeps the member: inspect and retry. The root Director leaves only through `cafleet fleet delete`. [member delete](../reference/cli.md#member-delete) owns teardown, exit codes and output.
+Use [member delete](../reference/cli.md#member-delete) for an ordinary member. If pane input is busy, inspect the pane and retry. Remove the root Director through [fleet delete](../reference/cli.md#fleet-commands).
 
 ## Member List
 
-```bash
-cafleet member list <fleet-id>
-```
-
-Lists active members ([Member list output](../reference/cli.md#member-list-output)).
+Use [member list](../reference/cli.md#member-list) to locate active members and their panes.
 
 ## Member Capture
 
-```bash
-cafleet member capture <member-id> [--lines 200]
-```
-
-Read-only pane evidence, 20 lines by default; capture more when insufficient. Judge completion from messages and artifacts. [member capture](../reference/cli.md#member-capture) owns flags and output.
+Use [member capture](../reference/cli.md#member-capture) to inspect the pane. Request more lines with `--lines` when the first capture lacks context. Confirm completion from messages and artifacts.
 
 ## Director-side dispatch
 

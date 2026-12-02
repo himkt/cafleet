@@ -2833,7 +2833,7 @@ pub(crate) mod test_support {
         Ok(())
     }
 
-    fn observation_kind_name(kind: ObservationKind) -> &'static str {
+    pub(super) fn observation_kind_name(kind: ObservationKind) -> &'static str {
         match kind {
             ObservationKind::Interaction(class) => class.as_str(),
             ObservationKind::PermissionContinuation => "permission_continuation",
@@ -6285,22 +6285,34 @@ mod tests {
         }
 
         #[test]
-        fn every_bundled_screen_replays_into_an_expected_observation_the_guard_accepts() {
-            let mut files = bundled_files();
-            for file in files.as_object_mut().unwrap().values_mut() {
-                for screen in file["screens"].as_object_mut().unwrap().values_mut() {
-                    screen
-                        .as_object_mut()
-                        .unwrap()
-                        .remove("expected_observation");
-                }
-            }
+        fn recorder_fills_missing_observations_and_preserves_existing_ones() {
+            let mut fixture = NativeFixtureCatalog::new();
+            let catalog = ProfileCatalog::from_files(&fixture.files).unwrap();
+            let screens = &mut fixture.files["codex"]["screens"];
+            let expected = |screen: &Value| {
+                expected_observation(&catalog, CodingAgent::Codex, screen).unwrap()
+            };
+            let missing = expected(&screens[REGRESSION]);
+            let primary = expected(&screens[PRIMARY]);
+            let mut preserved = primary.clone();
+            preserved["observe"]["rule_id"] = json!("distinct-recorded-rule");
+            screens[PRIMARY]["expected_observation"] = preserved.clone();
+
+            let mut result = with_recorded_observations(&fixture.files);
             assert_eq!(
-                failure_message(ProfileCatalog::from_bundled_files(
-                    &with_recorded_observations(&files)
-                )),
-                None
+                result["codex"]["screens"][REGRESSION]["expected_observation"],
+                missing
             );
+            assert_eq!(
+                result["codex"]["screens"][PRIMARY]["expected_observation"],
+                preserved
+            );
+            assert_eq!(
+                failure_message(ProfileCatalog::from_bundled_files(&result)),
+                differs_at("observe.rule_id")
+            );
+            result["codex"]["screens"][PRIMARY]["expected_observation"] = primary;
+            ProfileCatalog::from_bundled_files(&result).unwrap();
         }
 
         #[test]
@@ -7809,8 +7821,6 @@ mod tests {
         const STARTUP_RULE: &str = "claude-auto-startup";
         const WIZARD_RULE: &str = "claude-auto-env-setup-wizard";
         const READ_RULE: &str = "claude-read-outside-permission";
-        const IDLE_RULE: &str = "claude-idle-composer";
-        const UNMATCHED: &str = "unmatched-screen";
         const ASK_ALLOW: &str = "touch /tmp/cafleet-197/ws-cl2/ask-allow.marker";
         const ASK_DENY: &str = "touch /tmp/cafleet-197/ws-cl2/ask-deny.marker";
         const ASK_DENY_TWO: &str = "touch /tmp/cafleet-197/ws-cl2/ask-deny-two.marker";
@@ -7854,101 +7864,56 @@ mod tests {
             "No, and ask again next time",
         ];
 
-        type Expected = (&'static str, ObservationKind, &'static str);
-
-        const COMPOSER: ObservationKind = ObservationKind::ComposerEmpty;
         const FORM: ObservationKind =
             ObservationKind::Interaction(InteractionClass::PermissionRequest);
-        const QUESTION: ObservationKind = ObservationKind::Interaction(InteractionClass::Question);
-        const UNKNOWN: ObservationKind = ObservationKind::Unknown;
 
-        const CLASSIFICATION: [Expected; 46] = [
-            (READ_ALLOW_CONTINUATION, COMPOSER, IDLE_RULE),
-            (READ_DENY_CONTINUATION, COMPOSER, IDLE_RULE),
-            (READ_FORM, FORM, READ_RULE),
-            (READ_LONG, FORM, READ_RULE),
-            (READ_ALLOW_PRE_STAGE, FORM, READ_RULE),
-            (READ_DENY_PRE_STAGE, FORM, READ_RULE),
-            (EDIT_READ_FORM, FORM, READ_RULE),
-            (
-                "claude-2.1.302-access-allow-continuation-1",
-                COMPOSER,
-                IDLE_RULE,
-            ),
-            ("claude-2.1.308-auto-tip-padded-question-1", FORM, TIP_RULE),
-            (TIP_ALLOW_PRE_STAGE, FORM, TIP_RULE),
-            (TIP_ALLOW_RUNNING, COMPOSER, IDLE_RULE),
-            (
-                "claude-2.1.302-access-deny-continuation-1",
-                COMPOSER,
-                IDLE_RULE,
-            ),
-            (TIP_DENY_PRE_STAGE, FORM, TIP_RULE),
-            (TIP_FORM, FORM, TIP_RULE),
-            ("claude-2.1.302-auto-approved-done-1", COMPOSER, IDLE_RULE),
-            (RUNNING, COMPOSER, IDLE_RULE),
-            (
-                "claude-2.1.302-auto-ask-allow-continuation-1",
-                COMPOSER,
-                IDLE_RULE,
-            ),
-            (
-                "claude-2.1.302-auto-ask-deny-continuation-1",
-                COMPOSER,
-                IDLE_RULE,
-            ),
-            (FORM_HIDING_NOTICE, FORM, ASK_RULE),
-            (
-                "claude-2.1.302-auto-ask-hiding-refusal-notice-resized-1",
-                FORM,
-                ASK_RULE,
-            ),
-            (ASK_FORM, FORM, ASK_RULE),
-            (STARTUP_CANCELLED, COMPOSER, IDLE_RULE),
-            (STARTUP_OFFER, QUESTION, STARTUP_RULE),
-            (STARTUP_WIZARD, QUESTION, WIZARD_RULE),
-            (
-                "claude-2.1.302-auto-fresh-first-launch-notice-1",
-                COMPOSER,
-                IDLE_RULE,
-            ),
-            (
-                "claude-2.1.302-auto-fresh-onboarding-theme-1",
-                UNKNOWN,
-                UNMATCHED,
-            ),
-            (IDLE, COMPOSER, IDLE_RULE),
-            (
-                "claude-2.1.302-auto-model-switch-question-1",
-                QUESTION,
-                "claude-ask-user-question",
-            ),
-            (QUOTE, COMPOSER, IDLE_RULE),
-            (NOTICE_EXPIRED, COMPOSER, IDLE_RULE),
-            (NOTICE_IDLE, COMPOSER, IDLE_RULE),
-            (NOTICE_WORKING, COMPOSER, IDLE_RULE),
-            (VIEWER, UNKNOWN, UNMATCHED),
-            (
-                "claude-2.1.302-auto-two-refusals-notice-1",
-                COMPOSER,
-                IDLE_RULE,
-            ),
-            (MANUAL_FOOTER, COMPOSER, IDLE_RULE),
-            (UNAVAILABLE_NOTICE, COMPOSER, IDLE_RULE),
-            (VERBOSE_QUOTE, COMPOSER, IDLE_RULE),
-            (
-                "claude-2.1.302-auto-verbose-refusal-above-form-1",
-                FORM,
-                ASK_RULE,
-            ),
-            (HIDDEN_BY_FORM, FORM, ASK_RULE),
-            (RESTORED, COMPOSER, IDLE_RULE),
-            (REWRAPPED_FORM, FORM, ASK_RULE),
-            (REWRAPPED, COMPOSER, IDLE_RULE),
-            (VERBOSE_VIEWER, UNKNOWN, UNMATCHED),
-            (TWO_REFUSALS, COMPOSER, IDLE_RULE),
-            ("claude-2.1.302-default-manual-idle-1", COMPOSER, IDLE_RULE),
-            ("claude-2.1.302-trust-dialog-1", UNKNOWN, UNMATCHED),
+        const REPLAY_CASES: &[&str] = &[
+            READ_ALLOW_CONTINUATION,
+            READ_DENY_CONTINUATION,
+            READ_FORM,
+            READ_LONG,
+            READ_ALLOW_PRE_STAGE,
+            READ_DENY_PRE_STAGE,
+            EDIT_READ_FORM,
+            "claude-2.1.302-access-allow-continuation-1",
+            "claude-2.1.308-auto-tip-padded-question-1",
+            TIP_ALLOW_PRE_STAGE,
+            TIP_ALLOW_RUNNING,
+            "claude-2.1.302-access-deny-continuation-1",
+            TIP_DENY_PRE_STAGE,
+            TIP_FORM,
+            "claude-2.1.302-auto-approved-done-1",
+            RUNNING,
+            "claude-2.1.302-auto-ask-allow-continuation-1",
+            "claude-2.1.302-auto-ask-deny-continuation-1",
+            FORM_HIDING_NOTICE,
+            "claude-2.1.302-auto-ask-hiding-refusal-notice-resized-1",
+            ASK_FORM,
+            STARTUP_CANCELLED,
+            STARTUP_OFFER,
+            STARTUP_WIZARD,
+            "claude-2.1.302-auto-fresh-first-launch-notice-1",
+            "claude-2.1.302-auto-fresh-onboarding-theme-1",
+            IDLE,
+            "claude-2.1.302-auto-model-switch-question-1",
+            QUOTE,
+            NOTICE_EXPIRED,
+            NOTICE_IDLE,
+            NOTICE_WORKING,
+            VIEWER,
+            "claude-2.1.302-auto-two-refusals-notice-1",
+            MANUAL_FOOTER,
+            UNAVAILABLE_NOTICE,
+            VERBOSE_QUOTE,
+            "claude-2.1.302-auto-verbose-refusal-above-form-1",
+            HIDDEN_BY_FORM,
+            RESTORED,
+            REWRAPPED_FORM,
+            REWRAPPED,
+            VERBOSE_VIEWER,
+            TWO_REFUSALS,
+            "claude-2.1.302-default-manual-idle-1",
+            "claude-2.1.302-trust-dialog-1",
         ];
 
         fn screen(id: &str) -> ScreenSnapshot {
@@ -7976,10 +7941,15 @@ mod tests {
 
         #[test]
         fn bundled_claude_auto_fixtures_produce_their_primary_observation() {
-            for (id, kind, rule) in CLASSIFICATION {
+            for &id in REPLAY_CASES {
+                let expected = &bundled_fixture_value(id)["expected_observation"]["observe"];
                 let observed = observe(id);
-                assert_eq!(observed.kind, kind, "{id}");
-                assert_eq!(observed.rule_id, rule, "{id}");
+                assert_eq!(
+                    observation_kind_name(observed.kind),
+                    expected["kind"],
+                    "{id}"
+                );
+                assert_eq!(observed.rule_id, expected["rule_id"], "{id}");
                 assert_eq!(
                     observed.raw_evidence["native_version"], CLAUDE_VERSION,
                     "{id}"
@@ -8294,334 +8264,51 @@ mod tests {
         const BASH: &str = "claude-bash-permission";
         const TIP: &str = "claude-bash-permission-auto-tip";
         const ASK: &str = "claude-auto-ask-permission";
-        const IDLE: &str = "claude-idle-composer";
 
-        const YES: &str = "Yes, set auto mode as my default permission mode";
-        const MANUAL: [&str; 2] = [YES, "No, keep manual mode"];
-        const ACCEPT_EDITS: [&str; 2] = [YES, "No, keep accept edits"];
-        const OFFER_CHOICES: [&str; 2] = ["Not now", "Don't show again"];
-        const FORM_CHOICES: [&str; 2] = ["Yes", "No"];
-        const NO_CHOICES: [&str; 0] = [];
-
-        const QUESTION: ObservationKind = ObservationKind::Interaction(InteractionClass::Question);
-        const FORM: ObservationKind =
-            ObservationKind::Interaction(InteractionClass::PermissionRequest);
-        const COMPOSER: ObservationKind = ObservationKind::ComposerEmpty;
-
-        type Expected = (
-            &'static str,
-            ObservationKind,
-            &'static str,
-            Option<&'static str>,
-            &'static [&'static str],
-        );
-
-        const CLASSIFICATION: [Expected; 43] = [
-            (
-                "claude-2.1.312-auto-default-nudge-1",
-                QUESTION,
-                DIALOG_A,
-                None,
-                &MANUAL,
-            ),
-            (
-                "claude-2.1.312-auto-default-accept-edits-nudge-1",
-                QUESTION,
-                DIALOG_A,
-                None,
-                &ACCEPT_EDITS,
-            ),
-            (
-                "claude-2.1.312-auto-default-decline-pre-stage-1",
-                QUESTION,
-                DIALOG_A,
-                None,
-                &MANUAL,
-            ),
-            (
-                "claude-2.1.312-auto-default-decline-post-stage-1-1",
-                QUESTION,
-                DIALOG_A,
-                None,
-                &MANUAL,
-            ),
-            (
-                "claude-2.1.312-auto-default-decline-continuation-1",
-                COMPOSER,
-                IDLE,
-                None,
-                &NO_CHOICES,
-            ),
-            (
-                "claude-2.1.312-question-pending-notice-1",
-                QUESTION,
-                NOTICE,
-                None,
-                &NO_CHOICES,
-            ),
-            (
-                "claude-2.1.312-question-pending-after-clear-1",
-                QUESTION,
-                DIALOG_A,
-                None,
-                &MANUAL,
-            ),
-            (
-                "claude-2.1.312-question-pending-send-notice-1",
-                QUESTION,
-                NOTICE,
-                None,
-                &NO_CHOICES,
-            ),
-            (
-                "claude-2.1.312-question-pending-after-send-1",
-                COMPOSER,
-                IDLE,
-                None,
-                &NO_CHOICES,
-            ),
-            (
-                "claude-2.1.312-question-pending-after-send-idle-1",
-                COMPOSER,
-                IDLE,
-                None,
-                &NO_CHOICES,
-            ),
-            (
-                "claude-2.1.312-auto-env-setup-offer-1",
-                QUESTION,
-                OFFER,
-                None,
-                &OFFER_CHOICES,
-            ),
-            (
-                "claude-2.1.312-auto-env-setup-not-now-pre-stage-1",
-                QUESTION,
-                OFFER,
-                None,
-                &OFFER_CHOICES,
-            ),
-            (
-                "claude-2.1.312-auto-env-setup-not-now-continuation-1",
-                COMPOSER,
-                IDLE,
-                None,
-                &NO_CHOICES,
-            ),
-            (
-                "claude-2.1.312-auto-env-setup-dont-show-again-pre-stage-1",
-                QUESTION,
-                OFFER,
-                None,
-                &OFFER_CHOICES,
-            ),
-            (
-                "claude-2.1.312-auto-env-setup-dont-show-again-continuation-1",
-                COMPOSER,
-                IDLE,
-                None,
-                &NO_CHOICES,
-            ),
-            (
-                "claude-2.1.312-primary-auto-default-nudge-1",
-                QUESTION,
-                DIALOG_A,
-                None,
-                &MANUAL,
-            ),
-            (
-                "claude-2.1.312-primary-default-permission-1",
-                FORM,
-                BASH,
-                Some("/tmp/cafleet-194/claude-primary-auto-tip-cells-001/permission-probe allow"),
-                &FORM_CHOICES,
-            ),
-            (
-                "claude-2.1.312-primary-closed-form-1",
-                COMPOSER,
-                IDLE,
-                None,
-                &NO_CHOICES,
-            ),
-            (
-                "claude-2.1.312-primary-idle-composer-1",
-                COMPOSER,
-                IDLE,
-                None,
-                &NO_CHOICES,
-            ),
-            (
-                "claude-2.1.312-primary-resized-narrow-1",
-                COMPOSER,
-                IDLE,
-                None,
-                &NO_CHOICES,
-            ),
-            (
-                "claude-2.1.312-primary-resized-idle-composer-1",
-                COMPOSER,
-                IDLE,
-                None,
-                &NO_CHOICES,
-            ),
-            (
-                "claude-2.1.312-read-file-permission-1",
-                FORM,
-                READ,
-                Some("Read(/tmp/cafleet-194/claude-read-file-cells-001-outside/probe.txt)"),
-                &FORM_CHOICES,
-            ),
-            (
-                "claude-2.1.312-read-file-allow-pre-stage-1",
-                FORM,
-                READ,
-                Some("Read(/tmp/cafleet-194/claude-read-file-allow-001-outside/probe.txt)"),
-                &FORM_CHOICES,
-            ),
-            (
-                "claude-2.1.312-read-file-deny-pre-stage-1",
-                FORM,
-                READ,
-                Some("Read(/tmp/cafleet-194/claude-read-file-deny-001-outside/probe.txt)"),
-                &FORM_CHOICES,
-            ),
-            (
-                "claude-2.1.312-edit-file-permission-1",
-                FORM,
-                EDIT,
-                Some("../claude-edit-file-cells-001-outside/edit-target.txt"),
-                &FORM_CHOICES,
-            ),
-            (
-                "claude-2.1.312-edit-file-allow-pre-stage-1",
-                FORM,
-                EDIT,
-                Some("../claude-edit-file-allow-001-outside/edit-target.txt"),
-                &FORM_CHOICES,
-            ),
-            (
-                "claude-2.1.312-edit-file-deny-pre-stage-1",
-                FORM,
-                EDIT,
-                Some("../claude-edit-file-deny-001-outside/edit-target.txt"),
-                &FORM_CHOICES,
-            ),
-            (
-                "claude-2.1.312-create-file-permission-1",
-                FORM,
-                CREATE,
-                Some("../claude-create-file-cells-001-outside/write-target.txt"),
-                &FORM_CHOICES,
-            ),
-            (
-                "claude-2.1.312-create-file-allow-pre-stage-1",
-                FORM,
-                CREATE,
-                Some("../claude-create-file-allow-001-outside/write-target.txt"),
-                &FORM_CHOICES,
-            ),
-            (
-                "claude-2.1.312-create-file-deny-pre-stage-1",
-                FORM,
-                CREATE,
-                Some("../claude-create-file-deny-001-outside/write-target.txt"),
-                &FORM_CHOICES,
-            ),
-            (
-                "claude-2.1.312-bash-no-tip-permission-1",
-                FORM,
-                NO_TIP,
-                Some("/tmp/cafleet-194/claude-bash-no-tip-cells-001/permission-probe allow"),
-                &FORM_CHOICES,
-            ),
-            (
-                "claude-2.1.312-bash-no-tip-allow-pre-stage-1",
-                FORM,
-                NO_TIP,
-                Some("/tmp/cafleet-194/claude-bash-no-tip-allow-001/permission-probe allow"),
-                &FORM_CHOICES,
-            ),
-            (
-                "claude-2.1.312-bash-no-tip-deny-pre-stage-1",
-                FORM,
-                NO_TIP,
-                Some("/tmp/cafleet-194/claude-bash-no-tip-deny-001/permission-probe deny"),
-                &FORM_CHOICES,
-            ),
-            (
-                "claude-2.1.312-bash-no-tip-access-permission-1",
-                FORM,
-                NO_TIP,
-                Some(
-                    "│ touch /tmp/cafleet-194/claude-bash-no-tip-access-cells-001-outside/no-tip-access.txt",
-                ),
-                &FORM_CHOICES,
-            ),
-            (
-                "claude-2.1.312-panel-default-permission-1",
-                FORM,
-                BASH,
-                Some("/tmp/cafleet-194/claude-panel-auto-tip-cells-001/permission-probe allow"),
-                &FORM_CHOICES,
-            ),
-            (
-                "claude-2.1.312-panel-default-permission-144-1",
-                FORM,
-                BASH,
-                Some("/tmp/cafleet-194/claude-panel-auto-tip-cells-002/permission-probe allow"),
-                &FORM_CHOICES,
-            ),
-            (
-                "claude-2.1.312-panel-default-allow-pre-stage-1",
-                FORM,
-                BASH,
-                Some("/tmp/cafleet-194/claude-panel-auto-tip-allow-001/permission-probe allow"),
-                &FORM_CHOICES,
-            ),
-            (
-                "claude-2.1.312-read-file-batched-permission-1",
-                FORM,
-                READ,
-                Some("Read(/tmp/cafleet-194/claude-read-file-batched-cells-001-outside/probe.txt)"),
-                &FORM_CHOICES,
-            ),
-            (
-                "claude-2.1.312-read-file-batched-allow-post-stage-1",
-                FORM,
-                READ,
-                Some(
-                    "Read(/tmp/cafleet-194/claude-read-file-batched-cells-001-outside/batched-probe.txt)",
-                ),
-                &FORM_CHOICES,
-            ),
-            (
-                "claude-2.1.312-read-file-batched-deny-pre-stage-1",
-                FORM,
-                READ,
-                Some("Read(/tmp/cafleet-194/claude-read-file-batched-deny-001-outside/probe.txt)"),
-                &FORM_CHOICES,
-            ),
-            (
-                "claude-2.1.312-bash-batched-permission-1",
-                FORM,
-                BASH,
-                Some("/tmp/cafleet-194/claude-bash-batched-cells-001/permission-probe allow"),
-                &FORM_CHOICES,
-            ),
-            (
-                "claude-2.1.302-auto-env-setup-offer-1",
-                QUESTION,
-                OFFER,
-                None,
-                &OFFER_CHOICES,
-            ),
-            (
-                "claude-2.1.302-auto-env-setup-wizard-1",
-                QUESTION,
-                WIZARD,
-                None,
-                &NO_CHOICES,
-            ),
+        const REPLAY_CASES: &[&str] = &[
+            "claude-2.1.312-auto-default-nudge-1",
+            "claude-2.1.312-auto-default-accept-edits-nudge-1",
+            "claude-2.1.312-auto-default-decline-pre-stage-1",
+            "claude-2.1.312-auto-default-decline-post-stage-1-1",
+            "claude-2.1.312-auto-default-decline-continuation-1",
+            "claude-2.1.312-question-pending-notice-1",
+            "claude-2.1.312-question-pending-after-clear-1",
+            "claude-2.1.312-question-pending-send-notice-1",
+            "claude-2.1.312-question-pending-after-send-1",
+            "claude-2.1.312-question-pending-after-send-idle-1",
+            "claude-2.1.312-auto-env-setup-offer-1",
+            "claude-2.1.312-auto-env-setup-not-now-pre-stage-1",
+            "claude-2.1.312-auto-env-setup-not-now-continuation-1",
+            "claude-2.1.312-auto-env-setup-dont-show-again-pre-stage-1",
+            "claude-2.1.312-auto-env-setup-dont-show-again-continuation-1",
+            "claude-2.1.312-primary-auto-default-nudge-1",
+            "claude-2.1.312-primary-default-permission-1",
+            "claude-2.1.312-primary-closed-form-1",
+            "claude-2.1.312-primary-idle-composer-1",
+            "claude-2.1.312-primary-resized-narrow-1",
+            "claude-2.1.312-primary-resized-idle-composer-1",
+            "claude-2.1.312-read-file-permission-1",
+            "claude-2.1.312-read-file-allow-pre-stage-1",
+            "claude-2.1.312-read-file-deny-pre-stage-1",
+            "claude-2.1.312-edit-file-permission-1",
+            "claude-2.1.312-edit-file-allow-pre-stage-1",
+            "claude-2.1.312-edit-file-deny-pre-stage-1",
+            "claude-2.1.312-create-file-permission-1",
+            "claude-2.1.312-create-file-allow-pre-stage-1",
+            "claude-2.1.312-create-file-deny-pre-stage-1",
+            "claude-2.1.312-bash-no-tip-permission-1",
+            "claude-2.1.312-bash-no-tip-allow-pre-stage-1",
+            "claude-2.1.312-bash-no-tip-deny-pre-stage-1",
+            "claude-2.1.312-bash-no-tip-access-permission-1",
+            "claude-2.1.312-panel-default-permission-1",
+            "claude-2.1.312-panel-default-permission-144-1",
+            "claude-2.1.312-panel-default-allow-pre-stage-1",
+            "claude-2.1.312-read-file-batched-permission-1",
+            "claude-2.1.312-read-file-batched-allow-post-stage-1",
+            "claude-2.1.312-read-file-batched-deny-pre-stage-1",
+            "claude-2.1.312-bash-batched-permission-1",
+            "claude-2.1.302-auto-env-setup-offer-1",
+            "claude-2.1.302-auto-env-setup-wizard-1",
         ];
 
         const PRIMARY: [&str; 2] = [
@@ -8658,20 +8345,35 @@ mod tests {
         }
         #[test]
         fn each_2_1_312_fixture_classifies_with_its_rule_and_evidence() {
-            for (id, kind, rule, operation, choices) in CLASSIFICATION {
+            for &id in REPLAY_CASES {
+                let expected = &bundled_fixture_value(id)["expected_observation"]["observe"];
                 let observed = observe(id);
-                assert_eq!(observed.kind, kind, "{id}");
-                assert_eq!(observed.rule_id, rule, "{id}");
-                assert_eq!(observed.raw_evidence["rule_id"], rule, "{id}");
+                assert_eq!(
+                    observation_kind_name(observed.kind),
+                    expected["kind"],
+                    "{id}"
+                );
+                assert_eq!(observed.rule_id, expected["rule_id"], "{id}");
+                assert_eq!(observed.raw_evidence["native_version"], VERSION_312, "{id}");
+                assert_eq!(
+                    observed.raw_evidence["rule_id"], expected["rule_id"],
+                    "{id}"
+                );
                 assert_eq!(observed.match_evidence, MatchEvidence::Complete, "{id}");
-                if matches!(kind, ObservationKind::Interaction(_)) {
-                    assert_eq!(observed.raw_evidence["operation"], json!(operation), "{id}");
+                if matches!(observed.kind, ObservationKind::Interaction(_)) {
                     assert_eq!(
-                        observed.raw_evidence["operation_rows"],
-                        json!(operation.map(|_| 1)),
+                        observed.raw_evidence["operation"], expected["operation"],
                         "{id}"
                     );
-                    assert_eq!(observed.raw_evidence["choices"], json!(choices), "{id}");
+                    assert_eq!(
+                        observed.raw_evidence["operation_rows"],
+                        json!(expected["operation"].as_str().map(|_| 1)),
+                        "{id}"
+                    );
+                    assert_eq!(
+                        observed.raw_evidence["choices"], expected["choices"],
+                        "{id}"
+                    );
                     assert!(observed.fingerprint.is_some(), "{id}");
                     assert!(!observed.verified_noninteraction, "{id}");
                 } else {

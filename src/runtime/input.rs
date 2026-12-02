@@ -2455,8 +2455,6 @@ impl InputCoordinator {
         result.map_err(|source| self.run_failure(source, None, known_input_id, known_key))
     }
 
-    /// Chooses profile delivery for a verified empty composer with an executable plan, and
-    /// delivery fallback otherwise, rendering a fallback preview with its dismissal clause.
     fn select_delivery(
         &self,
         conn: &mut Connection,
@@ -2471,111 +2469,88 @@ impl InputCoordinator {
         } = input;
         let backend =
             coding_agent(&self.run.backend).ok_or_else(|| error("unknown input backend"))?;
-        let composer = self.services.catalog.composer_plan(backend, operation);
-        let (method, reason) = match &composer {
-            Some(_) if Self::composer_eligible(observation) => {
-                (storage::DeliveryMethod::Profile, None)
-            }
-            Some(_)
-                if observation.status().eligibility
-                    == InputEligibility::Hold(GateReason::Geometry) =>
-            {
-                return Ok(DeliveryChoice::NoFit("composer_too_small"));
-            }
-            Some(_) => return Ok(DeliveryChoice::Waiting),
-            None => (
+        let Some(plan) = self.services.catalog.composer_plan(backend, operation) else {
+            let literal = if matches!(kind, AttemptKind::Preview { .. }) {
+                crate::runtime::preview::fallback_preview_line(literal)
+            } else {
+                literal.to_owned()
+            };
+            return Ok(DeliveryChoice::Ready((
                 storage::DeliveryMethod::Fallback,
                 Some("submission_plan_unavailable"),
-            ),
+                fallback_stages(operation.prefix(), &literal)?,
+            )));
         };
-        let render = |base: &str| {
-            if method == storage::DeliveryMethod::Fallback
-                && matches!(kind, AttemptKind::Preview { .. })
-            {
-                crate::runtime::preview::fallback_preview_line(base)
-            } else {
-                base.to_owned()
+        if !Self::composer_eligible(observation) {
+            if observation.status().eligibility == InputEligibility::Hold(GateReason::Geometry) {
+                return Ok(DeliveryChoice::NoFit("composer_too_small"));
             }
+            return Ok(DeliveryChoice::Waiting);
+        }
+        let framing = if self.bracketed_paste {
+            plan.literal_framing()
+        } else {
+            crate::coding_agent::catalog::LiteralFraming::Plain
         };
-        let mut literal = render(literal);
-        let mut framing = crate::coding_agent::catalog::LiteralFraming::Plain;
-        if let Some(plan) = &composer {
-            let bracketed = plan.literal_framing()
-                == crate::coding_agent::catalog::LiteralFraming::BracketedPaste
-                && self.bracketed_paste;
-            if bracketed {
-                framing = crate::coding_agent::catalog::LiteralFraming::BracketedPaste;
-            }
-            if let AttemptKind::Preview { message_id } = kind
-                && method == storage::DeliveryMethod::Profile
-                && self.verified_composer(operation)
-            {
-                let message = with_database_deadline(conn, deadline, |conn| {
-                    crate::broker::get_message(conn, message_id)
-                })?;
-                let counted = self
-                    .pending
-                    .as_ref()
-                    .and_then(PendingInput::composer)
-                    .is_some_and(|composer| composer.typing.is_some());
-                let typings = with_database_deadline(conn, deadline, |conn| {
-                    storage::preview_typings(conn, message_id)
-                })? - u8::from(counted);
-                let allowed = |literal: &str| bracketed || plan.plain_literal_allowed(literal);
-                literal = match crate::runtime::preview::select_rung(
-                    &message,
-                    typings,
-                    observation.live_composer(),
-                    framing,
-                    &allowed,
-                ) {
-                    RungSelection::Selected { literal, .. } => literal,
-                    RungSelection::ComposerTooSmall => {
-                        return Ok(DeliveryChoice::NoFit("composer_too_small"));
-                    }
-                    RungSelection::ComposerGeometryUnavailable => {
-                        return Ok(DeliveryChoice::NoFit("composer_geometry_unavailable"));
-                    }
-                };
-            } else if !bracketed && !plan.plain_literal_allowed(&literal) {
-                let AttemptKind::Preview { message_id } = kind else {
-                    return Ok(DeliveryChoice::PlainLimit(
-                        plan.plain_limit_refusal(&literal, &self.run.backend),
-                    ));
-                };
-                let message = with_database_deadline(conn, deadline, |conn| {
-                    crate::broker::get_message(conn, message_id)
-                })?;
-                literal = render(&crate::runtime::preview::pointer_preview_line(&message));
-            }
-            if !matches!(kind, AttemptKind::Preview { .. })
-                && method == storage::DeliveryMethod::Profile
-                && self.verified_composer(operation)
-            {
-                let Some(live) = observation.live_composer() else {
-                    return Ok(DeliveryChoice::NoFit("composer_geometry_unavailable"));
-                };
-                let prefix =
-                    std::str::from_utf8(operation.prefix()).expect("operation prefixes are UTF-8");
-                if !live.fits(&format!("{prefix}{literal}"), framing, Headroom::Transient) {
+        let bracketed = framing == crate::coding_agent::catalog::LiteralFraming::BracketedPaste;
+        let mut literal = literal.to_owned();
+        if let AttemptKind::Preview { message_id } = kind
+            && self.verified_composer(operation)
+        {
+            let message = with_database_deadline(conn, deadline, |conn| {
+                crate::broker::get_message(conn, message_id)
+            })?;
+            let counted = self
+                .pending
+                .as_ref()
+                .and_then(PendingInput::composer)
+                .is_some_and(|composer| composer.typing.is_some());
+            let typings = with_database_deadline(conn, deadline, |conn| {
+                storage::preview_typings(conn, message_id)
+            })? - u8::from(counted);
+            let allowed = |literal: &str| bracketed || plan.plain_literal_allowed(literal);
+            literal = match crate::runtime::preview::select_rung(
+                &message,
+                typings,
+                observation.live_composer(),
+                framing,
+                &allowed,
+            ) {
+                RungSelection::Selected { literal, .. } => literal,
+                RungSelection::ComposerTooSmall => {
                     return Ok(DeliveryChoice::NoFit("composer_too_small"));
                 }
+                RungSelection::ComposerGeometryUnavailable => {
+                    return Ok(DeliveryChoice::NoFit("composer_geometry_unavailable"));
+                }
+            };
+        } else if !bracketed && !plan.plain_literal_allowed(&literal) {
+            let AttemptKind::Preview { message_id } = kind else {
+                return Ok(DeliveryChoice::PlainLimit(
+                    plan.plain_limit_refusal(&literal, &self.run.backend),
+                ));
+            };
+            let message = with_database_deadline(conn, deadline, |conn| {
+                crate::broker::get_message(conn, message_id)
+            })?;
+            literal = crate::runtime::preview::pointer_preview_line(&message);
+        }
+        if !matches!(kind, AttemptKind::Preview { .. }) && self.verified_composer(operation) {
+            let Some(live) = observation.live_composer() else {
+                return Ok(DeliveryChoice::NoFit("composer_geometry_unavailable"));
+            };
+            let prefix =
+                std::str::from_utf8(operation.prefix()).expect("operation prefixes are UTF-8");
+            if !live.fits(&format!("{prefix}{literal}"), framing, Headroom::Transient) {
+                return Ok(DeliveryChoice::NoFit("composer_too_small"));
             }
         }
-        let stages = if let Some(plan) = &composer {
-            let [literal, submit] = plan.stages(&literal, framing)?;
-            let mut stages: Vec<Arc<[u8]>> = Vec::new();
-            if method == storage::DeliveryMethod::Fallback {
-                stages.push(Arc::from(&[FALLBACK_ESCAPE][..]));
-                stages.extend([Arc::from(literal), Arc::from(&[FALLBACK_ENTER][..])]);
-            } else {
-                stages.extend([Arc::from(literal), Arc::from(submit)]);
-            }
-            Arc::from(stages)
-        } else {
-            fallback_stages(operation.prefix(), &literal)?
-        };
-        Ok(DeliveryChoice::Ready((method, reason, stages)))
+        let [literal, submit] = plan.stages(&literal, framing)?;
+        Ok(DeliveryChoice::Ready((
+            storage::DeliveryMethod::Profile,
+            None,
+            Arc::from([Arc::from(literal), Arc::from(submit)]),
+        )))
     }
 
     /// A started deferred attempt holds the pane and advances its stages on every tick.
@@ -7760,22 +7735,29 @@ mod tests {
                 }
 
                 #[test]
-                fn a_literal_rendering_within_the_pre_submit_window_continues_to_the_submit_key() {
-                    with_host(|host| {
-                        start(host, "prompt:pre-submit-late-render", LITERAL);
-                        until_written(host, LITERAL.len());
-                        host.child_output(UNRENDERED);
-                        hold_for(host, crate::runtime::input::PRE_SUBMIT_WINDOW / 2);
-                        host.child_output(
-                            crate::coding_agent::catalog::test_support::synthetic_composer_echo(
-                                LITERAL,
-                            ),
-                        );
-                        let reply = finish(host, true);
-                        assert_eq!(reply.status, SubmissionStatus::Accepted);
-                        assert_eq!(stored(host, &reply).stop_cause, None);
-                        assert_eq!(host.pty.written, encoded());
-                    });
+                fn a_complete_echo_after_a_transient_pre_submit_screen_allows_submission() {
+                    let clipped = format!("\x1b[2J\x1b[24;1H{SHOWN_PREFIX}");
+                    let cases = [
+                        ("prompt:pre-submit-late-render", UNRENDERED),
+                        ("prompt:pre-submit-clipped-reveal", clipped.as_bytes()),
+                    ];
+                    for (case, screen) in cases {
+                        with_host(|host| {
+                            start(host, case, LITERAL);
+                            until_written(host, LITERAL.len());
+                            host.child_output(screen);
+                            hold_for(host, crate::runtime::input::PRE_SUBMIT_WINDOW / 2);
+                            host.child_output(
+                                crate::coding_agent::catalog::test_support::synthetic_composer_echo(
+                                    LITERAL,
+                                ),
+                            );
+                            let reply = finish(host, true);
+                            assert_eq!(reply.status, SubmissionStatus::Accepted, "{case}");
+                            assert_eq!(stored(host, &reply).stop_cause, None, "{case}");
+                            assert_eq!(host.pty.written, encoded(), "{case}");
+                        });
+                    }
                 }
 
                 #[test]
@@ -7866,25 +7848,6 @@ mod tests {
                             assert_eq!(host.pty.written, LITERAL.as_bytes(), "{name}");
                         });
                     }
-                }
-
-                #[test]
-                fn a_clipped_literal_revealed_within_the_pre_submit_window_is_submitted() {
-                    with_host(|host| {
-                        start(host, "prompt:pre-submit-clipped-reveal", LITERAL);
-                        until_written(host, LITERAL.len());
-                        host.child_output(format!("\x1b[2J\x1b[24;1H{SHOWN_PREFIX}").as_bytes());
-                        hold_for(host, crate::runtime::input::PRE_SUBMIT_WINDOW / 2);
-                        host.child_output(
-                            crate::coding_agent::catalog::test_support::synthetic_composer_echo(
-                                LITERAL,
-                            ),
-                        );
-                        let reply = finish(host, true);
-                        assert_eq!(reply.status, SubmissionStatus::Accepted);
-                        assert_eq!(stored(host, &reply).stop_cause, None);
-                        assert_eq!(host.pty.written, encoded());
-                    });
                 }
 
                 fn exec_request(host: &Host, key: &str) -> InputControlRequest {

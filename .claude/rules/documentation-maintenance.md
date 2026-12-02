@@ -4,34 +4,20 @@ Rules for keeping the project's documentation in sync with its code. These apply
 to every change that touches a user- or contract-facing surface; the design-doc
 numbering/format rules live in the shared [design-document guidelines](../../assets/skills/cafleet-design-doc/reference/guidelines.md#file-layout).
 
-## Three audiences
+## Documentation owners and update triggers
 
-| Audience | Home | Content |
-|---|---|---|
-| Everything (contract) | `SPEC.md` | Every contract: CLI, output, errors, environment, schema, runtime, multiplexer, backends, presets, wire. §6.7 Coding-agent backends covers role requirements, per-backend role eligibility, Director extensions, backend argv, model/effort validation, the permission posture contract (recommended user permission profiles are `docs/` content), presets and host evidence. |
-| Users | `docs/` site | Concepts, usage, setup and configuration steps a user performs, stated as user-visible behavior and the decisions a user makes; numbered Director procedures live in the skills, and mechanism and exact contract detail is a link to `SPEC.md`. `docs/docs/concepts/coding-agents.md` explains backend differences, selection and configuration. |
-| Agents | `assets/skills/` | Necessary-and-sufficient instructions to drive cafleet: `assets/skills/cafleet/reference/cli.md` carries the command facts an agent acts on (invocations, flags, outputs it reads, errors it must recognize, next commands), role files carry procedure and link `cli.md` for command behavior, and implementation timing, concurrency and internal mechanics stay in `SPEC.md`. `assets/skills/cafleet/reference/coding-agents.md` owns the runtime overlay. |
+Update each affected owner in the same design cycle. For implementation, edit `SPEC.md` first, then site pages, README, bundled skills and project rules. Begin code changes once those surfaces agree.
 
-`SPEC.md` specifies the `cafleet` binary's observable behavior in implementation-neutral terms, so any implementation can be built and conformance-tested from it alone. It names the contract's external parts — the SQLite storage format and its table names, the embedded `assets/` paths, external programs (tmux, herdr, each backend's executable) and the host APIs the bundled extensions use — and does not name the binary's implementation language, libraries, internal identifiers, build tools or test suite. Implementation, build, test and release facts live in `docs/docs/contributing.md`. A contract that a library defines incidentally is restated as the behavior itself.
+| Reader and owner | Content and update trigger |
+|---|---|
+| Reimplementers — `SPEC.md` | Update every changed observable contract, including CLI validation and output, errors, environment, storage, wire formats, runtime, multiplexer and backend behavior. §6.7 owns role requirements and eligibility, Director extensions, spawn argv, model and effort validation, permission posture, presets and host evidence. |
+| Users — `docs/` | Update features, concepts and the setup, configuration or decisions users perform. Give a new architectural axis its own Concepts page and keep recommended user permission profiles and backend differences in the site. |
+| New users — `README.md` | Use the `update-readme` skill when the pitch, installation steps, release assets, first-fleet guide, site landing page or specification destination changes. |
+| Agents — `assets/skills/` | Update the CLI reference when a command fact an agent acts on changes, including invocations, flags, required arguments, environment, output, errors and next commands. Role files own procedures and link the CLI reference for command behavior. |
+| Backend-specific agent instructions — `assets/skills/cafleet/reference/coding-agents.md` | Update the [runtime overlay](#coding-agent-overlay) when a backend-specific binding or capability changes. |
+| Contributors — `docs/docs/contributing.md` and `.claude/rules/` | Update the contributor guide for implementation, build, test and release changes, and the owning project rule for a changed convention. |
 
-Skills never link `docs/` or `SPEC.md`; they carry the facts they need. `SPEC.md` never links `docs/`.
-
-## Implementation Order
-
-When implementing a design document, ALWAYS update documentation FIRST before writing any code, in this order: `SPEC.md`, then `docs/` pages, then `README.md`, then the affected `assets/skills/` files, then project rules if needed. Only after documentation is complete should code implementation begin.
-
-## First-class documentation targets
-
-Every target below is updated in the same design-doc cycle as the change that touches its surface, with the smallest edit that removes the drift. **Drift on any target below is a blocker for "documentation complete".**
-
-| Target | Update trigger | Drift consequence |
-|---|---|---|
-| `SPEC.md` | Any change to a contract surface — CLI options, `CAFLEET_*` configuration, the SQLite schema, error strings, JSON key order, text layouts, runtime, multiplexer, backend or preset behavior (maintained via the `/update-readme` skill) | The single authoritative specification no longer matches the shipped contract |
-| `docs/` | Any change to features, architecture, usage, setup or configuration a user performs (a new architectural axis gets its own Concepts page) | The user documentation goes stale |
-| `README.md` | The thin entry point itself changes — the pitch drifts from `docs/docs/index.md`, the install commands change, or a docs-site section is added or removed (sync via the `/update-readme` skill) | The entry point misleads new users |
-| `assets/skills/*/SKILL.md` and skill references | Any change to CLI commands, flags, environment variables, required arguments, output formats, or the expected invocation workflow | Agents load stale skills as ground truth and produce broken tool calls |
-| `assets/skills/cafleet/reference/cli.md` | Any change to a `SPEC.md` fact that `cli.md` carries, updated in the same change | Agents run stale commands |
-| `.claude/rules/` | The project convention the rule captures changes | Agents follow outdated conventions |
+Use the `update-readme` skill to reconcile SPEC with the shipped CLI. SPEC stands alone for reimplementation and conformance testing. Specify external contracts such as SQLite tables, embedded asset paths, multiplexer and backend programs, and extension host APIs in implementation-neutral terms. Restate behavior that a library defines incidentally. Keep deployed skills self-contained within the installed skill tree and SPEC independent of the site.
 
 `SPEC.md` edits preserve its section numbering (an empty numbered section is removed without renumbering the others) and contract-level detail, and stay descriptive — specification only, no recommendations or implementation advice. Paths that are part of a specified contract (the embedded `assets/` tree, embedded preset paths and their install targets) are `SPEC.md` content.
 
@@ -74,54 +60,18 @@ user-visible artifacts, never in terms of where the implementation lives.
 
 ## Table conventions
 
-Rules for choosing between a table, a list, and prose in the documentation, and
-for keeping the resulting tables consistent. These apply to every page under
-`docs/`, and to any user-facing prose that enumerates parallel items.
+### Choosing a form
 
-### The tabulate rule
-
-Content becomes a table when **three or more parallel items each carry two or
-more of the same attributes**. Content stays prose when it is a single item, an
-ordered procedure, or rationale for one decision.
-
-The counted parallel items may sit on **either axis** — as rows or as columns.
-A two-subject comparison such as tmux vs herdr clears the bar when the counted
-items are the behaviors compared (rows), with the two subjects as columns; it
-does not clear the bar on the strength of the two subjects alone.
+Apply these rules to site pages and user-facing enumerations.
 
 | Content | Form |
 |---|---|
-| Three or more parallel items, two or more shared attributes | Table |
-| Ordered steps a reader performs in sequence | Numbered list |
-| Constraints or requirements with no shared attribute axis | Bulleted list |
-| One item, however many attributes | Prose |
-| Rationale, caveats, and "why" for a decision | Prose, adjacent to the table it qualifies |
+| Sequential actions or rules where an earlier match preempts a later one | Numbered list. Add an outcome table alongside when readers need a lookup. |
+| At least three parallel items with two or more shared attributes and incidental order | Table for lookup or comparison. Count items on either axis, including the behaviors compared across two subjects. |
+| Requirements without a shared attribute axis | Bulleted list |
+| One item, or rationale and caveats for a decision | Prose beside the material it qualifies |
 
-### Rule lists: which convert and which stay
-
-A rule list becomes a table when the reader uses it for **lookup or decision** —
-they arrive knowing one key and want the matching behavior, and the rules' order
-is incidental.
-
-A rule list stays a numbered list when the ordering is **genuinely
-load-bearing** — an earlier rule preempts a later one, so renumbering would
-change the outcome. When the outcomes of an ordered rule set are themselves
-worth scanning, add a truth table alongside the numbered list rather than
-replacing it.
-
-### The two anti-rules
-
-Both bind sitewide, including tables a given change never otherwise touches.
-
-- **A table has two or more data rows.** One data row costs a header row and
-  buys nothing over a sentence; write the sentence.
-- **A table cell holds at most two sentences.** More than that defeats the
-  vertical scan the table shape promises; move the overflow to prose beneath the
-  table.
-
-A verbatim quoted contract string — an error message, an output line — counts as
-one unit toward the cell cap regardless of its internal sentence count. Contract
-strings are preserved verbatim when they move into a cell.
+Use at least two data rows in every table and at most two sentences per cell. Move overflow into nearby prose. A verbatim contract quotation, including a multi-sentence error or output line, counts as one unit.
 
 ### One owner per enumeration
 
