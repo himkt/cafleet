@@ -229,7 +229,7 @@ Each layout failure below exits 1 with nothing registered; a failed herdr re-par
 | Fleet layout lock busy for 60 seconds | `Error: fleet <fleet-id> pane layout remained busy for 60 seconds; member was not created.` |
 | An overflow window cannot be read | `Error: window <window-name> (ordinal <ordinal>) of fleet <fleet-id> cannot be read: <cause>. Its active members <member-ids> may have lost their panes; run 'cafleet member delete MEMBER_ID' for each, then retry.` |
 | The window ordinal changed under the lock | `Error: fleet <fleet-id> window ordinal changed under the layout lock` |
-| A malformed tmux `new-window` or herdr `tab create` reply | `Error: unexpected tmux new-window output: <quoted>`, `Error: herdr tab create missing '<key>' field` or `Error: herdr tab create returned an empty pane ID`, then `pane ID unknown; pane cleanup unconfirmed` |
+| A malformed tmux `new-window` or herdr `tab create` reply | `Error: runner pane spawn failed: <cause>`, followed on the next line by `pane ID unknown; pane cleanup unconfirmed`. The cause is `unexpected tmux new-window output: <quoted>`, `herdr tab create missing '<key>' field` or `herdr tab create returned an empty pane ID` |
 
 Backend preflights exit 1 before registration:
 
