@@ -425,18 +425,27 @@ struct DatabaseWaits {
 }
 
 impl DatabaseWaits {
-    /// The tightest deadline from the innermost completion scope inward, so mandatory finalization
-    /// after an irreversible effect is not bounded by an enclosing, already expired budget.
-    fn innermost_deadline(&self) -> Option<Deadline> {
+    /// Mandatory finalization after an irreversible effect gets its own budget.
+    fn active_frames(&self) -> &[DatabaseWait] {
         let start = self
             .frames
             .iter()
             .rposition(|frame| frame.completion)
             .unwrap_or(0);
-        self.frames[start..]
+        &self.frames[start..]
+    }
+
+    fn innermost_deadline(&self) -> Option<Deadline> {
+        self.active_frames()
             .iter()
             .map(|frame| frame.deadline)
             .min_by_key(|deadline| deadline.instant())
+    }
+
+    fn cancellable(&self) -> bool {
+        self.active_frames()
+            .iter()
+            .any(|frame| frame.cancellation.is_some())
     }
 }
 
@@ -480,12 +489,8 @@ fn remaining_database_wait() -> Option<Duration> {
             waits.identity.is_some() && !waits.frames.is_empty(),
             "a busy handler has an owning connection scope"
         );
-        let start = waits
-            .frames
-            .iter()
-            .rposition(|wait| wait.completion)
-            .unwrap_or(0);
-        waits.frames[start..]
+        waits
+            .active_frames()
             .iter()
             .try_fold(Duration::MAX, |remaining, wait| {
                 Deadline::until(wait.lowered(wait.deadline.instant()))
@@ -500,7 +505,7 @@ fn database_cancelled() -> bool {
     DATABASE_WAITS.with(|waits| {
         let waits = waits.borrow();
         let until = waits
-            .frames
+            .active_frames()
             .iter()
             .filter_map(|frame| frame.cancellation.map(|until| frame.lowered(until)))
             .min();
@@ -516,10 +521,19 @@ fn wait_for_database_deadline(_: i32) -> bool {
     remaining_database_wait().is_some()
 }
 
+fn set_cancellation_handler(conn: &mut Connection, enabled: bool) -> rusqlite::Result<()> {
+    if enabled {
+        conn.progress_handler(1000, Some(database_cancelled))
+    } else {
+        conn.progress_handler(0, None::<fn() -> bool>)
+    }
+}
+
 struct DatabaseBudget<'a> {
     conn: &'a mut Connection,
     identity: usize,
-    previous_timeout: Duration,
+    previous_timeout: Option<Duration>,
+    cancellation_changed: bool,
     active: bool,
 }
 
@@ -531,18 +545,27 @@ impl<'a> DatabaseBudget<'a> {
         shared: Option<&SharedDeadline>,
     ) -> Result<Self, CafleetError> {
         let identity = std::ptr::from_ref(conn).addr();
-        DATABASE_WAITS.with(|waits| {
+        let nested = DATABASE_WAITS.with(|waits| {
             if let Some(owner) = waits.borrow().identity {
                 assert_eq!(
                     owner, identity,
                     "nested database scopes use the same connection"
                 );
+                true
+            } else {
+                false
             }
         });
-        let previous: u32 = conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
+        let previous_timeout = if nested {
+            None
+        } else {
+            let ms: u32 = conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
+            Some(Duration::from_millis(u64::from(ms)))
+        };
         conn.busy_handler(Some(wait_for_database_deadline))?;
-        DATABASE_WAITS.with(|waits| {
+        let (previous_cancellable, cancellable) = DATABASE_WAITS.with(|waits| {
             let mut waits = waits.borrow_mut();
+            let previous_cancellable = waits.cancellable();
             waits.identity = Some(identity);
             let inherited = waits
                 .innermost_deadline()
@@ -555,23 +578,26 @@ impl<'a> DatabaseBudget<'a> {
                 }),
                 shared: shared.cloned(),
             });
+            (previous_cancellable, waits.cancellable())
         });
-        if kind == ScopeKind::Cancellable {
-            conn.progress_handler(1000, Some(database_cancelled))?;
-        }
-        Ok(Self {
+        let budget = Self {
             conn,
             identity,
-            previous_timeout: Duration::from_millis(u64::from(previous)),
+            previous_timeout,
+            cancellation_changed: previous_cancellable != cancellable,
             active: true,
-        })
+        };
+        if budget.cancellation_changed {
+            set_cancellation_handler(budget.conn, cancellable)?;
+        }
+        Ok(budget)
     }
 
     fn restore(&mut self) -> Result<(), CafleetError> {
         if !self.active {
             return Ok(());
         }
-        let (nested, cancellable) = DATABASE_WAITS.with(|waits| {
+        let cancellable = DATABASE_WAITS.with(|waits| {
             let mut waits = waits.borrow_mut();
             assert_eq!(waits.identity, Some(self.identity));
             waits
@@ -581,22 +607,17 @@ impl<'a> DatabaseBudget<'a> {
             if waits.frames.is_empty() {
                 waits.identity = None;
             }
-            let cancellable = waits
-                .frames
-                .iter()
-                .any(|frame| frame.cancellation.is_some());
-            (!waits.frames.is_empty(), cancellable)
+            waits.cancellable()
         });
         self.active = false;
-        let restored = if nested {
-            self.conn.busy_handler(Some(wait_for_database_deadline))
-        } else {
-            self.conn.busy_timeout(self.previous_timeout)
+        let restored = match self.previous_timeout {
+            Some(timeout) => self.conn.busy_timeout(timeout),
+            None => self.conn.busy_handler(Some(wait_for_database_deadline)),
         };
-        let handler = if cancellable {
-            self.conn.progress_handler(1000, Some(database_cancelled))
+        let handler = if self.cancellation_changed {
+            set_cancellation_handler(self.conn, cancellable)
         } else {
-            self.conn.progress_handler(0, None::<fn() -> bool>)
+            Ok(())
         };
         CafleetError::merge_cleanup(
             restored.map_err(CafleetError::from),
