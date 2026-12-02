@@ -1,7 +1,7 @@
 # Runtime reliability and simplification
 
 **Status**: In Progress
-**Progress**: 14/16 tasks complete
+**Progress**: 16/16 tasks complete
 **Last Updated**: 2026-12-02
 
 ## Overview
@@ -10,12 +10,12 @@ Keep deferred input, fleet registration, member launch and explicit OpenCode goa
 
 ## Success Criteria
 
-- [ ] During sustained pending output, a deferred attempt stops at its original five-second deadline, releases its pane lock and reaches the correct receipt outcome for zero bytes, a possible partial write or a submit byte. The last zero-byte terminal transaction can recover with an empty FIFO. Each terminal result is published once under its existing identity.
-- [ ] The three post-insert fleet naming calls share one five-second budget. Injected timeouts leave no partial registration, release the SQLite writer after rollback and retain the potentially renamed window diagnostic.
-- [ ] Failed member launches retain the correct durable cleanup state for no launch, confirmed close, failed close and unknown pane identity. Compensation attempts at most one close of a known pane and persists bounded diagnostics without launch arguments.
-- [ ] A rejected explicit OpenCode goal set or resume pauses the goal in a new generation and reports the original failure. A later resume queues a current continuation. A transient first-touch restoration error can be retried. Both behaviors are covered through the shipping extension with fault-injected host I/O.
-- [ ] Both database recovery commands parse to the intended argv for omitted, explicit default, space-containing and apostrophe-containing database URLs.
-- [ ] Each of the three scalar screen-sequence sites avoids a full snapshot. Doctor Director inventory uses one ordered query, and placement occupancy uses one query without a secondary map. Existing selection, output order and corruption handling pass regression checks.
+- [x] During sustained pending output, a deferred attempt stops at its original five-second deadline, releases its pane lock and reaches the correct receipt outcome for zero bytes, a possible partial write or a submit byte. The last zero-byte terminal transaction can recover with an empty FIFO. Each terminal result is published once under its existing identity.
+- [x] The three post-insert fleet naming calls share one five-second budget. Injected timeouts leave no partial registration, release the SQLite writer after rollback and retain the potentially renamed window diagnostic.
+- [x] Failed member launches retain the correct durable cleanup state for no launch, confirmed close, failed close and unknown pane identity. Compensation attempts at most one close of a known pane and persists bounded diagnostics without launch arguments.
+- [x] A rejected explicit OpenCode goal set or resume pauses the goal in a new generation and reports the original failure. A later resume queues a current continuation. A transient first-touch restoration error can be retried. Both behaviors are covered through the shipping extension with fault-injected host I/O.
+- [x] Both database recovery commands parse to the intended argv for omitted, explicit default, space-containing and apostrophe-containing database URLs.
+- [x] Each of the three scalar screen-sequence sites avoids a full snapshot. Doctor Director inventory uses one ordered query, and placement occupancy uses one query without a secondary map. Existing selection, output order and corruption handling pass regression checks.
 
 ---
 
@@ -184,5 +184,13 @@ The query counts apply to the named inventory phases. They exclude native pane c
 
 ### Step 9: Verify the integrated change
 
-- [ ] Run the full Rust test and lint tasks, the documentation build for changed contracts and the installed-format extension test. Record commands and results. <!-- completed: -->
-- [ ] Compare runtime results, database and CLI compatibility, and measured structural operation counts against the audit baseline. Record any native normal-path smoke results separately from fake-host and adapter evidence. <!-- completed: -->
+- [x] Run the full Rust test and lint tasks, the documentation build for changed contracts and the installed-format extension test. Record commands and results. <!-- completed: 2026-12-02T13:54 -->
+- [x] Compare runtime results, database and CLI compatibility, and measured structural operation counts against the audit baseline. Record any native normal-path smoke results separately from fake-host and adapter evidence. <!-- completed: 2026-12-02T13:54 -->
+
+### Verification record
+
+- `mise //:test` passed 1,605 Rust tests with zero failures and 11 ignored. An initial full run failed the unchanged Director sweep test `a_busy_director_pane_lock_ends_the_tick_without_capture_or_backoff`. The test passed in isolation and on the full rerun.
+- `mise //:lint` passed Clippy and rustfmt. `mise //docs:build` passed. `mise //:test installed_opencode_extension_recovers` installed the embedded plugin in isolation and passed all ten fault-injected host cases under the pinned Node toolchain.
+- The verifier ran all 147 service tests and 165 input tests, including 14 deferred deadline and contention scenarios. The measured scalar paths went from one snapshot each to zero. The inventory fixture went from 19 Director statements to one, and placement selection went from two occupancy statements to one. Sequence, placement order and corruption checks passed.
+- The compiled CLI passed eight fleet naming cases and four member launch cleanup cases with isolated WAL registries and scripted multiplexer adapters. The shared-budget probe took about five seconds in total even after a 2.5-second rename. Each rollback cleared the write lock, and durable pane cleanup diagnostics omitted the launch arguments. Both doctor commands round-tripped to the expected argv in four database URL cases.
+- The multiplexer fault cases used scripted adapters. The OpenCode lifecycle checks used fake host services around the shipped plugin. Native OpenCode delivery metadata and filtered-turn ordering remain deferred as specified above.
