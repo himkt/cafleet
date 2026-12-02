@@ -319,13 +319,14 @@ fn collect_until_with(
     let mut out = Vec::new();
     let mut err = Vec::new();
     let mut status = None;
-    loop {
-        let left = deadline
+    let remaining = |exited| {
+        deadline
             .checked_duration_since(clock.now())
             .filter(|left| !left.is_zero())
-            .ok_or(BoundedFailure::Deadline {
-                exited: status.is_some(),
-            })?;
+            .ok_or(BoundedFailure::Deadline { exited })
+    };
+    loop {
+        remaining(status.is_some())?;
         if status.is_none() {
             status = retry_interrupted(|| owned.child.try_wait()).map_err(BoundedFailure::Io)?;
             owned.reaped = status.is_some();
@@ -355,10 +356,13 @@ fn collect_until_with(
         } else {
             Duration::from_millis(20)
         }
-        .min(left);
+        .min(remaining(status.is_some())?);
         // Floor the sub-millisecond remainder so poll never exceeds the budget.
-        retry_interrupted(|| wait_for_pipes(&mut fds, wait.as_millis() as u16))
-            .map_err(BoundedFailure::Io)?;
+        match wait_for_pipes(&mut fds, wait.as_millis() as u16) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(BoundedFailure::Io(error)),
+        }
         if fds.iter().any(|fd| {
             fd.revents()
                 .is_some_and(|events| events.contains(PollFlags::POLLNVAL))
