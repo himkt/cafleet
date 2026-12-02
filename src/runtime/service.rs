@@ -1837,6 +1837,13 @@ enum DirectorParkEnd {
     Consumed,
 }
 
+enum DirectorParkSettlement {
+    Pending,
+    Consumed,
+    Unchanged,
+    Failed,
+}
+
 /// A held head's continuous hold, reported once when it reaches [`DIRECTOR_HELD_REPORT`].
 struct HeldHead {
     message_id: i64,
@@ -1857,7 +1864,7 @@ pub(crate) struct DirectorSweep {
     backoff_until: Option<Instant>,
     held: Option<HeldHead>,
     parked: Option<DirectorPark>,
-    consumed_park: Option<storage::PreviewReservation>,
+    park_cleanup: Option<storage::PreviewReservation>,
     storage_shutdown: SharedDeadline,
 }
 
@@ -1880,7 +1887,7 @@ impl DirectorSweep {
             backoff_until: None,
             held: None,
             parked: None,
-            consumed_park: None,
+            park_cleanup: None,
             storage_shutdown: SharedDeadline::default(),
         }
     }
@@ -2019,13 +2026,13 @@ impl DirectorSweep {
                 typings,
                 parked_until,
             };
-            let pending = self.settle_park(
+            let settlement = self.settle_park(
                 conn,
                 storage_until(deadline),
                 reservation,
                 DirectorParkEnd::Uncertain("runner_stopped"),
             );
-            if !pending || typings == 2 {
+            if !matches!(settlement, DirectorParkSettlement::Pending) || typings == 2 {
                 return Ok(());
             }
         } else if typings == 2 {
@@ -2156,16 +2163,33 @@ impl DirectorSweep {
     }
 
     fn retry_consumed_park(&mut self, conn: &mut Connection, storage_deadline: Instant) -> bool {
-        let Some(reservation) = self.consumed_park.take() else {
+        let Some(reservation) = self.park_cleanup.take() else {
             return false;
         };
-        self.settle_park(
+        match with_shared_database_deadline(
+            conn,
+            storage_deadline,
+            &self.storage_shutdown,
+            |conn| reservation.status(conn),
+        ) {
+            Ok(Some(broker::MessageStatus::Completed)) => {}
+            Ok(Some(broker::MessageStatus::InputRequired) | None) => return false,
+            Err(cause) => {
+                self.park_cleanup = Some(reservation);
+                self.storage_unavailable(&cause);
+                return true;
+            }
+        }
+        let settlement = self.settle_park(
             conn,
             storage_deadline,
             reservation,
             DirectorParkEnd::Consumed,
         );
-        true
+        matches!(
+            settlement,
+            DirectorParkSettlement::Consumed | DirectorParkSettlement::Failed
+        )
     }
 
     fn end_park(&mut self, conn: &mut Connection, storage_deadline: Instant, end: DirectorParkEnd) {
@@ -2195,24 +2219,33 @@ impl DirectorSweep {
         }
     }
 
-    /// Returns true when this reservation settled a pending message.
     fn settle_park(
         &mut self,
         conn: &mut Connection,
         storage_deadline: Instant,
         reservation: storage::PreviewReservation,
         end: DirectorParkEnd,
-    ) -> bool {
+    ) -> DirectorParkSettlement {
         let message_id = reservation.message_id;
-        let stamp_pending = match end {
-            DirectorParkEnd::Uncertain(_) => reservation.typings == 2,
-            DirectorParkEnd::Confirmed => true,
-            DirectorParkEnd::Consumed => false,
+        let settlement = match end {
+            DirectorParkEnd::Uncertain(_) if reservation.typings == 2 => {
+                storage::PreviewSettlement::StampPending
+            }
+            DirectorParkEnd::Uncertain(_) => storage::PreviewSettlement::ClearPending,
+            DirectorParkEnd::Confirmed => storage::PreviewSettlement::StampPending,
+            DirectorParkEnd::Consumed => storage::PreviewSettlement::CompletedOnly,
         };
+        let stamp_pending = matches!(settlement, storage::PreviewSettlement::StampPending);
+        let mut observed_status = None;
         let mut committed = None;
         let result =
             with_shared_database_deadline(conn, storage_deadline, &self.storage_shutdown, |conn| {
-                let settled = reservation.settle(conn, &self.run.owner(), stamp_pending)?;
+                let settled = reservation.settle(
+                    conn,
+                    &self.run.owner(),
+                    settlement,
+                    &mut observed_status,
+                )?;
                 committed = Some(settled);
                 Ok(settled)
             });
@@ -2242,27 +2275,29 @@ impl DirectorSweep {
                     }
                     DirectorParkEnd::Consumed => unreachable!("consumption is irreversible"),
                 }
-                true
+                DirectorParkSettlement::Pending
             }
             Ok(Some(broker::MessageStatus::Completed)) => {
                 self.record(&format!(
                     "director delivery: message {message_id} park ended: consumed"
                 ));
-                false
+                DirectorParkSettlement::Consumed
             }
-            Ok(None) => false,
+            Ok(None) => DirectorParkSettlement::Unchanged,
             Err(cause) => {
-                match end {
-                    DirectorParkEnd::Confirmed => self.record(&format!(
-                        "director delivery: message {message_id} uncertain: storage_unavailable"
-                    )),
-                    DirectorParkEnd::Uncertain(_) => self.storage_unavailable(&cause),
-                    DirectorParkEnd::Consumed => {
-                        self.consumed_park = Some(reservation);
-                        self.storage_unavailable(&cause);
-                    }
+                if observed_status != Some(broker::MessageStatus::InputRequired) {
+                    self.park_cleanup = Some(reservation);
                 }
-                false
+                if matches!(end, DirectorParkEnd::Confirmed)
+                    && observed_status != Some(broker::MessageStatus::Completed)
+                {
+                    self.record(&format!(
+                        "director delivery: message {message_id} uncertain: storage_unavailable"
+                    ));
+                } else {
+                    self.storage_unavailable(&cause);
+                }
+                DirectorParkSettlement::Failed
             }
         }
     }

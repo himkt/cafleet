@@ -649,6 +649,12 @@ pub(crate) struct PreviewReservation {
     pub(crate) parked_until: String,
 }
 
+pub(crate) enum PreviewSettlement {
+    ClearPending,
+    StampPending,
+    CompletedOnly,
+}
+
 impl PreviewReservation {
     pub(crate) fn status(
         &self,
@@ -669,18 +675,43 @@ impl PreviewReservation {
         &self,
         conn: &mut Connection,
         owner: &RunOwner,
-        stamp_pending: bool,
+        settlement: PreviewSettlement,
+        observed_status: &mut Option<crate::broker::MessageStatus>,
     ) -> Result<Option<crate::broker::MessageStatus>, CafleetError> {
         use crate::broker::MessageStatus;
 
         owned_transaction(conn, owner, |conn, run| {
-            let message = crate::broker::messaging::get_message(conn, self.message_id)?;
+            let (recipient, status): (i64, Option<MessageStatus>) = conn
+                .query_row(
+                    "SELECT to_member_id,
+                            CASE WHEN preview_typings=?2 AND preview_parked_until=?3
+                                      AND (status_state='completed' OR notified_at IS NULL)
+                                 THEN status_state END
+                     FROM messages WHERE message_id=?1",
+                    params![self.message_id, self.typings, self.parked_until],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    CafleetError::App(format!("Message {} not found", self.message_id))
+                })?;
             require(
-                message.to_member_id == run.director_member_id,
+                recipient == run.director_member_id,
                 "message_id",
                 "director preview recipient changed",
             )?;
-            let changed = if stamp_pending && message.status == MessageStatus::InputRequired {
+            *observed_status = status;
+            let Some(status) = status else {
+                return Ok(None);
+            };
+            if matches!(settlement, PreviewSettlement::CompletedOnly)
+                && status == MessageStatus::InputRequired
+            {
+                return Ok(None);
+            }
+            let changed = if matches!(settlement, PreviewSettlement::StampPending)
+                && status == MessageStatus::InputRequired
+            {
                 conn.execute(
                     "UPDATE messages SET notified_at=?4, preview_parked_until=NULL
                      WHERE message_id=?1 AND preview_typings=?2 AND preview_parked_until=?3
@@ -700,7 +731,12 @@ impl PreviewReservation {
                     params![self.message_id, self.typings, self.parked_until],
                 )?
             };
-            Ok((changed == 1).then_some(message.status))
+            require(
+                changed == 1,
+                "preview_parked_until",
+                "matching preview reservation was not settled",
+            )?;
+            Ok(Some(status))
         })
     }
 }
