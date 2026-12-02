@@ -1,7 +1,7 @@
 # Runtime reliability and simplification
 
 **Status**: In Progress
-**Progress**: 5/16 tasks complete
+**Progress**: 8/16 tasks complete
 **Last Updated**: 2026-12-02
 
 ## Overview
@@ -162,12 +162,12 @@ The query counts apply to the named inventory phases. They exclude native pane c
 
 ### Step 4: Recover explicit OpenCode goal commands
 
-- [ ] Specify the explicit failure outcome and add the installed-format shipping-extension fault harness with the pinned Node development toolchain. <!-- completed: -->
-- [ ] Pause on rejected explicit set or resume, retain the primary error and verify recovery, stale metadata filtering and failed compensation. <!-- completed: -->
+- [x] Specify the explicit failure outcome and add the installed-format shipping-extension fault harness with the pinned Node development toolchain. <!-- completed: 2026-12-02T13:31 -->
+- [x] Pause on rejected explicit set or resume, retain the primary error and verify recovery, stale metadata filtering and failed compensation. <!-- completed: 2026-12-02T13:35 -->
 
 ### Step 5: Retry OpenCode first-touch restoration
 
-- [ ] Specify and implement completion of the first-touch marker after successful restoration. Use the fault harness to verify separate read and instruction-put retries and the inactive cases. <!-- completed: -->
+- [x] Specify and implement completion of the first-touch marker after successful restoration. Use the fault harness to verify separate read and instruction-put retries and the inactive cases. <!-- completed: 2026-12-02T13:35 -->
 
 ### Step 6: Quote database recovery URLs
 
