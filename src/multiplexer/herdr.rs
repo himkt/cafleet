@@ -58,6 +58,16 @@ fn str_field<'a>(value: &'a Value, context: &str, key: &str) -> Result<&'a str, 
         .ok_or_else(|| MultiplexerError::new(format!("herdr {context} missing '{key}' field")))
 }
 
+fn created_pane_id(pane: &Value, context: &str) -> Result<String, MultiplexerError> {
+    let id = str_field(pane, context, "pane_id")?;
+    if id.trim().is_empty() {
+        return Err(MultiplexerError::new(format!(
+            "herdr {context} returned an empty pane ID"
+        )));
+    }
+    Ok(id.to_owned())
+}
+
 fn f64_field(value: &Value, context: &str, key: &str) -> Result<f64, MultiplexerError> {
     value[key]
         .as_f64()
@@ -482,15 +492,8 @@ impl HerdrMultiplexer {
         ]);
         let result = parse_envelope(&self.core.run_creating_pane(&args)?)
             .map_err(|error| error.with_pane_cleanup(PaneCleanup::Unknown))?;
-        let id = str_field(&result["pane"], "pane split", "pane_id")
-            .map_err(|error| error.with_pane_cleanup(PaneCleanup::Unknown))?;
-        if id.trim().is_empty() {
-            return Err(
-                MultiplexerError::new("herdr pane split returned an empty pane ID")
-                    .with_pane_cleanup(PaneCleanup::Unknown),
-            );
-        }
-        Ok(id.to_string())
+        created_pane_id(&result["pane"], "pane split")
+            .map_err(|error| error.with_pane_cleanup(PaneCleanup::Unknown))
     }
 
     /// Splits the live column order read from the anchor's tab: the column's bottom pane
@@ -563,9 +566,9 @@ impl HerdrMultiplexer {
         ]);
         let result = parse_envelope(&self.core.run_creating_pane(&args)?).map_err(unknown)?;
         let window_id = str_field(&result["tab"], "tab create", "tab_id").map_err(unknown)?;
-        let pane_id = str_field(&result["root_pane"], "tab create", "pane_id").map_err(unknown)?;
+        let pane_id = created_pane_id(&result["root_pane"], "tab create").map_err(unknown)?;
         Ok(SpawnedPane {
-            pane_id: pane_id.to_owned(),
+            pane_id,
             window_id: window_id.to_owned(),
         })
     }

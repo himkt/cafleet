@@ -1082,6 +1082,7 @@ Application errors print to stderr even with `--json`, which selects only succes
 | `member create` | The conditional `last_window_ordinal` update changes a row count other than 1; the registration transaction rolls back (§6.2 Members) | `Error: fleet <fleet-id> window ordinal changed under the layout lock` | 1 |
 | `member create` | The tmux `new-window` reply is malformed; the cleanup diagnostic follows (§6.5 Member pane creation) | `Error: unexpected tmux new-window output: <quoted>` | 1 |
 | `member create` | The herdr `tab create` reply lacks `result.root_pane.pane_id` or `result.tab.tab_id`; the cleanup diagnostic follows | `Error: herdr tab create missing '<key>' field` | 1 |
+| `member create` | The herdr `tab create` reply has an empty or whitespace-only root pane ID; the cleanup diagnostic follows | `Error: herdr tab create returned an empty pane ID` | 1 |
 | `member create` | A herdr re-parenting move failed; a stderr diagnostic while the spawn continues (§6.5 herdr re-parenting) | `layout re-parenting incomplete: <cause>` | The command's own result |
 | `setup` | An extension file or its executable record cannot be installed (§6.3 Asset installation) | `failed to install extension into <target>: <error>` | 1 |
 | `member create` | `--coding-agent opencode` with the selected agent preset missing or unreadable at the resolved preset path, before registration or multiplexer effects. `<preset>` is the resolved `<preset base>/agents/<mode>.md` for the resolved launch policy, and `<cause>` is the read error | `Error: cannot read opencode agent preset at <preset>: <cause>; run 'cafleet setup --coding-agent opencode' first` | 1 |
@@ -1238,13 +1239,13 @@ Both backends report failures through one multiplexer error type carrying the ba
 
 #### Pane ownership during creation
 
-The member pane spawn owns a newly created pane until it returns successfully. The backend takes ownership as soon as it extracts the pane id from the split, `new-window` or `tab create` response; herdr closes that pane itself when the subsequent `pane run` fails, returning the original run error. An owned-pane close inside the spawn receives the Column target's window ID or the window ID parsed from the `new-window` / `tab create` reply. A creation error after the creation request carries one of these pane-cleanup outcomes; a herdr column spawn that fails before its split, because the column's layout read fails or lacks its anchor, carries none and appends nothing:
+The member pane spawn owns a newly created pane until it returns successfully. The backend takes ownership after it extracts a usable pane ID from the split, `new-window` or `tab create` response. A herdr root pane ID must contain a non-whitespace character. Herdr closes an owned pane itself when the subsequent `pane run` fails, returning the original run error. An owned-pane close inside the spawn receives the Column target's window ID or the window ID parsed from the `new-window` / `tab create` reply. A failure before the pane-creating subprocess starts carries no pane-cleanup outcome. A failure after it starts carries one of the following outcomes:
 
 | Outcome | Meaning and caller action |
 |---|---|
 | Closed | The backend already closed the known pane, tolerating an already-missing pane; the caller performs the remaining database compensation without another close |
 | Close failed | The backend tried to close the known pane and failed; the error keeps the pane id and the original error and appends `cleanup failed for pane <id>: <detail>`, and the caller performs the remaining compensation without retrying the close |
-| Unknown | A failed or malformed split, `new-window` or `tab create` response left no confirmed pane id; the error appends `pane ID unknown; pane cleanup unconfirmed`, and the caller closes no pane |
+| Unknown | A launched split, `new-window` or `tab create` command left no confirmed pane ID. The error appends `pane ID unknown; pane cleanup unconfirmed` and compensation continues with the remaining owned resources |
 
 On success, the spawn returns the pane ID and its window ID, and ownership transfers immediately to member creation, whose compensation follows the creation failure order (§6.3 Creation failure compensation) and closes only the pane owned by that operation, passing the spawned window ID with it. Pane naming, column equalization and herdr re-parenting are best effort (§ Member pane creation).
 
