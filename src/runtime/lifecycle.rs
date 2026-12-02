@@ -1730,7 +1730,8 @@ mod tests {
             let calls = runner.run_argvs();
             let operations: Vec<_> = calls.iter().map(|argv| argv[3..5].join(" ")).collect();
             assert_eq!(
-                run.cleanup_state, CleanupState::Incomplete,
+                run.cleanup_state,
+                CleanupState::Incomplete,
                 "root pane {pane_id:?}: {operations:?}, diagnostics={:?}, {error}",
                 run.cleanup_diagnostics_json
             );

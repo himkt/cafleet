@@ -1,6 +1,7 @@
 use crate::broker::MemberKind;
 use crate::broker::Placement;
 use crate::broker::runtime as storage;
+use crate::broker::runtime::DeferredChange;
 use crate::broker::runtime::OwnerKind;
 use crate::broker::runtime::RunRecord;
 use crate::broker::runtime::RunStatus;
@@ -226,62 +227,6 @@ pub(crate) struct PendingFinalization {
     receipt: storage::InputOperation,
     unresolved: Option<DeferredChange>,
     reason: &'static str,
-}
-
-#[derive(Clone, Copy)]
-enum DeferredChange {
-    Begin(storage::DeliveryMethod, Option<&'static str>),
-    Requeue,
-    Settle(&'static str),
-}
-
-impl DeferredChange {
-    fn matches(self, prior: &storage::InputOperation, current: &storage::InputOperation) -> bool {
-        let mut expected = prior.clone();
-        expected.updated_at.clone_from(&current.updated_at);
-        match self {
-            Self::Begin(method, reason) => {
-                expected.state = storage::InputState::InProgress;
-                expected.delivery_method = Some(method);
-                expected.delivery_reason = reason.map(str::to_owned);
-            }
-            Self::Requeue => {
-                expected.state = storage::InputState::Ready;
-                expected.delivery_method = None;
-                expected.delivery_reason = None;
-            }
-            Self::Settle(reason) => {
-                expected.state = storage::InputState::Settled;
-                expected.disposition = Some(storage::InputDisposition::NotSubmitted);
-                expected.delivery_method = None;
-                expected.delivery_reason = Some(reason.into());
-            }
-        }
-        expected == *current
-    }
-
-    fn apply(
-        self,
-        conn: &mut Connection,
-        owner: &storage::RunOwner,
-        prior: &storage::InputOperation,
-    ) -> Result<storage::InputOperation> {
-        match self {
-            Self::Begin(method, reason) => {
-                storage::begin_deferred_attempt(conn, owner, prior.input_id, method, reason)
-            }
-            Self::Requeue => storage::record_input_state(
-                conn,
-                owner,
-                prior.input_id,
-                storage::InputState::InProgress,
-                storage::InputState::Ready,
-            ),
-            Self::Settle(reason) => {
-                storage::settle_zero_byte_deferred(conn, owner, prior.input_id, prior.state, reason)
-            }
-        }
-    }
 }
 
 /// What a runner attempt delivers; only prompt and exec attempts reserve a durable receipt.
@@ -813,6 +758,7 @@ pub(crate) struct InputGuard<'a> {
     proof: Option<DrainedInput>,
     deadline: Instant,
     permit: GuardPermit,
+    pub(super) deferred: bool,
     clock: Arc<dyn crate::time::Clock>,
     exclusion: std::marker::PhantomData<(&'a mut InputCoordinator, std::rc::Rc<()>)>,
 }
@@ -1252,21 +1198,17 @@ impl InputCoordinator {
         }
         if !self.queue.is_empty() || self.finalization.is_some() {
             let mut conn = crate::db::connect(&self.database_url)?;
-            let owner = self.run.owner();
             if let Some(mut pending) = self.finalization.take() {
                 self.finalize_zero_bytes(&mut conn, &mut pending, deadline)?;
                 settled.push(pending.receipt.input_id);
             }
             while let Some(queued) = self.queue.pop_front() {
-                with_database_deadline(&mut conn, deadline, |conn| {
-                    storage::settle_zero_byte_deferred(
-                        conn,
-                        &owner,
-                        queued.receipt.input_id,
-                        storage::InputState::Ready,
-                        "runner_stopped",
-                    )
-                })?;
+                self.transition_receipt(
+                    &mut conn,
+                    &queued.receipt,
+                    DeferredChange::Settle("runner_stopped"),
+                    deadline,
+                )?;
                 settled.push(queued.receipt.input_id);
             }
         }
@@ -4020,6 +3962,12 @@ impl InputCoordinator {
         Ok(Some(InputGuard {
             retained: Some(retained),
             proof: Some(proof),
+            deferred: self
+                .pending
+                .as_ref()
+                .expect("guarded input is pending")
+                .deferred()
+                .is_some(),
             deadline,
             permit: GuardPermit::Fresh,
             clock: self.services.clock.clone(),
@@ -4902,26 +4850,9 @@ impl InputCoordinator {
             .as_ref()
             .expect("write guard retains its input")
             .written_bytes;
-        let mut write = transport.write_programmatic(pty, &bytes, &mut guard, write_deadline);
-        // The transport records the syscall count before checking its deadline on return.
-        if boundary.is_some() && matches!(write, Err(CafleetError::DeadlineExceeded)) {
-            if guard.permit != GuardPermit::ResultRecorded {
-                return Ok(None);
-            }
-            let count = guard
-                .retained
-                .as_ref()
-                .expect("a recorded write retains its receipt")
-                .written_bytes
-                - before_count;
-            let count = usize::try_from(count).expect("a single write fits usize");
-            if count > 0 {
-                write = Ok(if count == bytes.len() {
-                    ProgrammaticWrite::Complete { bytes: count }
-                } else {
-                    ProgrammaticWrite::Partial { bytes: count }
-                });
-            }
+        let write = transport.write_programmatic(pty, &bytes, &mut guard, write_deadline);
+        if guard.deferred && matches!(write, Err(CafleetError::DeadlineExceeded)) {
+            return Ok(None);
         }
         let attempted = matches!(
             guard.permit,
@@ -5467,7 +5398,14 @@ impl InputCoordinator {
             "paste cleanup requires exclusive input authority",
         )?;
         retained.leased = true;
+        let deferred = self
+            .pending
+            .as_ref()
+            .expect("closing input remains")
+            .deferred()
+            .is_some();
         let mut guard = InputGuard {
+            deferred,
             retained: Some(retained),
             proof: None,
             deadline: effective,
@@ -5477,6 +5415,11 @@ impl InputCoordinator {
         };
         let written = transport.write_programmatic(pty, PASTE_CLOSE, &mut guard, effective);
         drop(guard);
+        let effective = if deferred {
+            self.services.clock.now() + DEFERRED_FINALIZATION
+        } else {
+            effective
+        };
         let after = self.checkpoint(
             id,
             #[cfg(test)]

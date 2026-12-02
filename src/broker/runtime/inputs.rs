@@ -133,6 +133,73 @@ impl NewReservation<'_> {
     };
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum DeferredChange {
+    Begin(DeliveryMethod, Option<&'static str>),
+    Requeue,
+    Settle(&'static str),
+}
+
+impl DeferredChange {
+    pub(crate) fn matches(self, prior: &InputOperation, current: &InputOperation) -> bool {
+        let mut expected = prior.clone();
+        expected.updated_at.clone_from(&current.updated_at);
+        match self {
+            Self::Begin(method, reason) => {
+                expected.state = InputState::InProgress;
+                expected.delivery_method = Some(method);
+                expected.delivery_reason = reason.map(str::to_owned);
+            }
+            Self::Requeue => {
+                expected.state = InputState::Ready;
+                expected.delivery_method = None;
+                expected.delivery_reason = None;
+            }
+            Self::Settle(reason) => {
+                expected.state = InputState::Settled;
+                expected.disposition = Some(InputDisposition::NotSubmitted);
+                expected.delivery_method = None;
+                expected.delivery_reason = Some(reason.into());
+            }
+        }
+        expected == *current
+    }
+
+    pub(crate) fn apply(
+        self,
+        conn: &mut Connection,
+        owner: &RunOwner,
+        prior: &InputOperation,
+    ) -> Result<InputOperation, CafleetError> {
+        owned_transaction(conn, owner, |conn, run| {
+            let current = owned_input(conn, run, prior.input_id)?;
+            if current != *prior {
+                require(
+                    self.matches(prior, &current),
+                    "member_input_operations",
+                    "deferred receipt conflicts with its pending transition",
+                )?;
+                return Ok(current);
+            }
+            match self {
+                Self::Begin(method, reason) => {
+                    begin_deferred_attempt_in_transaction(conn, &current, method, reason)
+                }
+                Self::Requeue => record_input_state_in_transaction(
+                    conn,
+                    &current,
+                    InputState::InProgress,
+                    InputState::Ready,
+                ),
+                Self::Settle(reason) => {
+                    settle_zero_byte_deferred_in_transaction(conn, &current, prior.state, reason)
+                }
+            }
+        })
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn begin_deferred_attempt(
     conn: &mut Connection,
     owner: &RunOwner,
@@ -142,19 +209,28 @@ pub(crate) fn begin_deferred_attempt(
 ) -> Result<InputOperation, CafleetError> {
     owned_transaction(conn, owner, |conn, run| {
         let input = owned_input(conn, run, input_id)?;
-        require(
-            input.state == InputState::Ready && input.deferred_at.is_some(),
-            "member_input_operations.state",
-            "a deferred attempt starts from its queued receipt",
-        )?;
-        update_input(
-            conn,
-            input_id,
-            "UPDATE member_input_operations SET state='in_progress',updated_at=?1,delivery_method=?2,delivery_reason=?3 WHERE input_id=?4 AND state='ready'",
-            params![now_stamp(), method.as_str(), reason, input_id],
-            CAS_FAILED,
-        )
+        begin_deferred_attempt_in_transaction(conn, &input, method, reason)
     })
+}
+
+fn begin_deferred_attempt_in_transaction(
+    conn: &Connection,
+    input: &InputOperation,
+    method: DeliveryMethod,
+    reason: Option<&str>,
+) -> Result<InputOperation, CafleetError> {
+    require(
+        input.state == InputState::Ready && input.deferred_at.is_some(),
+        "member_input_operations.state",
+        "a deferred attempt starts from its queued receipt",
+    )?;
+    update_input(
+        conn,
+        input.input_id,
+        "UPDATE member_input_operations SET state='in_progress',updated_at=?1,delivery_method=?2,delivery_reason=?3 WHERE input_id=?4 AND state='ready'",
+        params![now_stamp(), method.as_str(), reason, input.input_id],
+        CAS_FAILED,
+    )
 }
 
 /// Whether an ordinary attempt of the run, deferred or immediate, may have written bytes and
@@ -268,11 +344,23 @@ pub(crate) fn settle_lost_deferred_in_transaction(
     Ok(())
 }
 
-/// Settles a queued input that wrote zero bytes as not submitted with its outcome reason.
+#[cfg(test)]
 pub(crate) fn settle_zero_byte_deferred(
     conn: &mut Connection,
     owner: &RunOwner,
     input_id: i64,
+    expected: InputState,
+    reason: &str,
+) -> Result<InputOperation, CafleetError> {
+    owned_transaction(conn, owner, |conn, run| {
+        let input = owned_input(conn, run, input_id)?;
+        settle_zero_byte_deferred_in_transaction(conn, &input, expected, reason)
+    })
+}
+
+fn settle_zero_byte_deferred_in_transaction(
+    conn: &Connection,
+    input: &InputOperation,
     expected: InputState,
     reason: &str,
 ) -> Result<InputOperation, CafleetError> {
@@ -281,21 +369,18 @@ pub(crate) fn settle_zero_byte_deferred(
         "member_input_operations.state",
         "only a zero-byte deferred input is cancelled",
     )?;
-    owned_transaction(conn, owner, |conn, run| {
-        let input = owned_input(conn, run, input_id)?;
-        require(
-            input.state == expected && input.deferred_at.is_some(),
-            "member_input_operations.state",
-            "deferred input state changed",
-        )?;
-        update_input(
-            conn,
-            input_id,
-            "UPDATE member_input_operations SET state='settled',disposition='not_submitted',updated_at=?1,delivery_method=NULL,delivery_reason=?2 WHERE input_id=?3 AND state=?4",
-            params![now_stamp(), reason, input_id, expected.as_str()],
-            CAS_FAILED,
-        )
-    })
+    require(
+        input.state == expected && input.deferred_at.is_some(),
+        "member_input_operations.state",
+        "deferred input state changed",
+    )?;
+    update_input(
+        conn,
+        input.input_id,
+        "UPDATE member_input_operations SET state='settled',disposition='not_submitted',updated_at=?1,delivery_method=NULL,delivery_reason=?2 WHERE input_id=?3 AND state=?4",
+        params![now_stamp(), reason, input.input_id, expected.as_str()],
+        CAS_FAILED,
+    )
 }
 
 pub(crate) fn get_input(conn: &Connection, input_id: i64) -> Result<InputOperation, CafleetError> {
@@ -421,24 +506,38 @@ pub(crate) fn record_input_state(
     )?;
     owned_transaction(conn, owner, |conn, run| {
         let input = owned_input(conn, run, input_id)?;
-        require(
-            input.state == expected,
-            "member_input_operations.state",
-            "input state changed",
-        )?;
-        let sql = if next == InputState::Ready {
-            "UPDATE member_input_operations SET state=?1,updated_at=?2,delivery_method=NULL,delivery_reason=NULL WHERE input_id=?3 AND state=?4"
-        } else {
-            "UPDATE member_input_operations SET state=?1,updated_at=?2 WHERE input_id=?3 AND state=?4"
-        };
-        update_input(
-            conn,
-            input_id,
-            sql,
-            params![next.as_str(), now_stamp(), input_id, expected.as_str()],
-            CAS_FAILED,
-        )
+        record_input_state_in_transaction(conn, &input, expected, next)
     })
+}
+
+fn record_input_state_in_transaction(
+    conn: &Connection,
+    input: &InputOperation,
+    expected: InputState,
+    next: InputState,
+) -> Result<InputOperation, CafleetError> {
+    require(
+        input.state == expected,
+        "member_input_operations.state",
+        "input state changed",
+    )?;
+    let sql = if next == InputState::Ready {
+        "UPDATE member_input_operations SET state=?1,updated_at=?2,delivery_method=NULL,delivery_reason=NULL WHERE input_id=?3 AND state=?4"
+    } else {
+        "UPDATE member_input_operations SET state=?1,updated_at=?2 WHERE input_id=?3 AND state=?4"
+    };
+    update_input(
+        conn,
+        input.input_id,
+        sql,
+        params![
+            next.as_str(),
+            now_stamp(),
+            input.input_id,
+            expected.as_str()
+        ],
+        CAS_FAILED,
+    )
 }
 
 const CAS_FAILED: &str = "input CAS failed";
