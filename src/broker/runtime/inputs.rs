@@ -1112,6 +1112,58 @@ mod tests {
         }
 
         #[test]
+        fn preview_result_replay_selects_only_the_unpublished_receipt_in_each_run() {
+            use crate::broker::members::test_support::register;
+
+            let mut fixture = Fixture::new();
+            let owner = fixture.activate();
+            let member = register(&mut fixture.conn, fixture.fleet, "other", Some("%3"));
+            let mut spec = Fixture::spec(&fixture.conn, fixture.fleet, fixture.director, member);
+            spec.launch_nonce = "b".repeat(64);
+            spec.runtime_path = spec.runtime_path.replace("/fixture/", "/other/");
+            let other = create_run(&mut fixture.conn, &spec).unwrap();
+            fixture.conn.execute(
+                "UPDATE member_runs SET status='running',owner_kind='runner',owner_epoch=2 WHERE run_id=?1",
+                [other.run_id],
+            ).unwrap();
+            let other = storage::get_run(&fixture.conn, other.run_id)
+                .unwrap()
+                .owner();
+            let mut stopped = |owner: &RunOwner, key: &str| {
+                let input = fixture.input(owner, key, InputKind::Prompt);
+                storage::record_input_uncertain(
+                    &mut fixture.conn,
+                    owner,
+                    input.input_id,
+                    StopCause::WriteFailed,
+                )
+                .unwrap();
+                input.input_id
+            };
+            let published = stopped(&owner, "prompt:published");
+            let missing = stopped(&owner, "prompt:missing");
+            let foreign = stopped(&other, "prompt:foreign");
+            persist_preview_result(&mut fixture.conn, &fixture.run, 1);
+            persist_result(
+                &mut fixture.conn,
+                &fixture.run,
+                2,
+                storage::input_delivery_result_cause(
+                    published,
+                    "unknown",
+                    Some(StopCause::WriteFailed),
+                ),
+            );
+            for (run_id, input_id) in [(other.run_id, foreign), (owner.run_id, missing)] {
+                assert_eq!(
+                    storage::unpublished_delivery_results(&fixture.conn, run_id).unwrap(),
+                    [(input_id, "unknown", Some(StopCause::WriteFailed))],
+                    "run {run_id}"
+                );
+            }
+        }
+
+        #[test]
         fn immediate_stopped_results_remain_unpublished_until_their_first_durable_event() {
             for kind in [InputKind::Prompt, InputKind::Exec] {
                 let mut fixture = Fixture::new();

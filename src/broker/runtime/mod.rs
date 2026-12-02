@@ -1004,6 +1004,66 @@ pub(crate) mod test_support {
         }
     }
 
+    pub(crate) fn persist_result(conn: &mut Connection, run: &RunRecord, seq: i64, cause: Value) {
+        let transition = ObservedTransition {
+            run_id: run.run_id,
+            event_seq: seq,
+            episode_seq: None,
+            kind: RuntimeEventKind::InputDeliveryResult,
+            classification: None,
+            observed_at: NOW.into(),
+            evidence_json: storage::run_evidence(run, "replay", seq.try_into().unwrap()).unwrap(),
+            close_reason: None,
+            cause_json: Some(cause),
+        };
+        let (_, inserted) =
+            storage::persist_transition(conn, &run.owner(), &transition, PersistenceMode::Live)
+                .unwrap();
+        assert!(inserted);
+    }
+
+    pub(crate) fn persist_preview_result(conn: &mut Connection, run: &RunRecord, seq: i64) {
+        let preview = crate::broker::send_message(
+            conn,
+            run.director_member_id,
+            run.member_id,
+            "preview before replay",
+        )
+        .unwrap();
+        persist_result(
+            conn,
+            run,
+            seq,
+            storage::preview_delivery_result_cause(
+                preview.message_id,
+                DeliveryMethod::Profile,
+                "unknown",
+                StopCause::WriteFailed,
+            ),
+        );
+    }
+
+    pub(crate) fn assert_one_inbox_result(conn: &Connection, run: &RunRecord, input_id: i64) {
+        let ids: Vec<i64> = conn.prepare(
+            "SELECT event_id FROM member_runtime_events WHERE run_id=?1 AND kind='input_delivery_result' AND json_extract(payload_json,'$.input_id')=?2",
+        ).unwrap().query_map(params![run.run_id, input_id], |row| row.get(0))
+            .unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(ids.len(), 1, "result event for input {input_id}");
+        let event = storage::get_event(conn, ids[0]).unwrap().event;
+        let mut statement = conn.prepare(
+            "SELECT message_id FROM messages WHERE from_member_id=?1 AND to_member_id=?2 AND CASE WHEN json_valid(text) THEN json_extract(text,'$.input_id')=?3 AND json_extract(text,'$.kind')='input_delivery_result' END",
+        ).unwrap();
+        let messages: Vec<i64> = statement
+            .query_map(
+                params![run.member_id, run.director_member_id, input_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(messages, [event.message_id.expect("inbox result")]);
+    }
+
     pub(crate) fn rows(conn: &Connection, table: &str) -> Vec<Vec<rusqlite::types::Value>> {
         table_rows(conn, &format!("SELECT * FROM {table} ORDER BY 1"))
     }

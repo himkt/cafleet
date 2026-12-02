@@ -7957,6 +7957,47 @@ mod tests {
         }
 
         #[test]
+        fn preview_result_replay_at_native_exit_publishes_the_queued_receipt_once() {
+            const REPLAY: Scenario = Scenario {
+                name: "queued prompt after an uncertain preview",
+                screen: IDLE,
+                redraw: Some(IDLE),
+                interrupt: Some(MID_WRITE),
+                steps: &[
+                    Step::Message("interrupted preview FORM_MID_WRITE"),
+                    Step::Run(Duration::from_secs(3)),
+                    Step::Prompt {
+                        key: "prompt:stopped",
+                        literal: "queued at exit",
+                    },
+                ],
+                events: &["input_delivery_result", "interaction_opened"],
+            };
+            let mut runner = REPLAY.run();
+            let [Ok(InputControlReply::Submission(reply))] = runner.replies.as_slice() else {
+                panic!("expected a single prompt receipt");
+            };
+            assert_eq!(reply.status, SubmissionStatus::Queued);
+            let input_id = reply.input_id.unwrap();
+            for _ in 0..2 {
+                crate::runtime::service::publish_stopped_results(
+                    &mut runner.coordinator,
+                    &mut runner.fixture.conn,
+                    runner.fixture.run.run_id,
+                    &runner.controller,
+                    runner.clock.as_ref(),
+                )
+                .unwrap();
+                runner.settle();
+                crate::broker::runtime::test_support::assert_one_inbox_result(
+                    &runner.fixture.conn,
+                    &runner.fixture.run,
+                    input_id,
+                );
+            }
+        }
+
+        #[test]
         fn an_uncertain_preview_publishes_one_receipt_free_result_and_is_retyped_as_its_pointer_once_verified_empty()
          {
             const UNCERTAIN: Scenario = Scenario {
