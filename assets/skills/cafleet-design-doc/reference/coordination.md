@@ -10,6 +10,7 @@ These exchanges send free-form complete payloads instead of verb + pointer:
 |---|---|---|
 | Create pre-draft clarification | Drafter questions and Director user-answer relay | Before design-document content exists; normal coordination resumes with the first draft. |
 | Execute Verifier tool discovery | Verifier's initial tool-and-MCP inventory to Director | First substantive payload after ready. |
+| Execute verification evidence without writable BASE | Verifier sends the Director a sanitized record of each criterion, command, result and observation. | The Director retains its message ID and gives the fresh Reviewer that ID and the complete sanitized content. |
 
 Send and read them complete under the cafleet skill's [Send and Poll rules](../../cafleet/SKILL.md#send-unicast) (`--json` reads, `--file` for long bodies). A fresh Drafter may write clarification payloads as hidden BASE-rooted artifacts; it receives the answers before writing the design document.
 
@@ -36,17 +37,17 @@ Use the tightest form that locates the target. A paired `COMMENT(role)` marker (
 
 | Form | Target | Marker placement |
 |---|---|---|
-| `paragraph-<HeadingPath>`, e.g. `paragraph-Implementation > Step 2` | A design-doc heading | Inline within that heading's section. |
+| `paragraph-<HeadingPath>`, e.g. `paragraph-Implementation > Step 2: Retry on timeout` | A design-doc heading | Inline within that heading's section. |
 | `<file>:<line>` or `<file>:<start>-<end>`, e.g. `src/cli/member.rs:142` | A line or range in a source, test or design-doc file | Above or on that line, in the file's comment syntax. |
 | `doc` | The whole design document | Doc-top: directly under the metadata block, before the first heading. |
 
-A `paragraph-` pointer uses the heading text verbatim, punctuation included, nested with ` > `.
+A `paragraph-` pointer joins the verbatim headings with ` > `. Copy the entire step heading, including its number, punctuation and title, on assignment, escalation and recheck.
 
 ## Message Format
 
 Outside [payload exemptions](#payload-exemptions) and [anchorless statuses](#anchorless-status), every body is `<verb> (<pointer>)`, optionally followed by ` — <one-line summary>`. The body is a single line. The summary should fit one terminal line (aim for ≤ 80 codepoints) and names at most 3 items; longer enumerations, reasoning and reports belong in a marker at the pointer.
 
-Examples: `ready (paragraph-Implementation > Step 1)`, `complete (paragraph-Implementation > Step 1) — 12 tests pass`, `addressed (src/cli/member.rs:142)`, `blocked (paragraph-Specification > Retry Strategy)`, `approved (doc)`.
+Examples: `ready (paragraph-Implementation > Step 2: Retry on timeout)`, `complete (paragraph-Implementation > Step 2: Retry on timeout) — 12 tests pass`, `addressed (src/cli/member.rs:142)`, `blocked (paragraph-Specification > Retry Strategy)`, `approved (doc)`.
 
 ## COMMENT(role) Marker
 
@@ -62,7 +63,7 @@ COMMENT(<role>): <substantive content>
 | `reviewer` | Reviewer | Design-doc and code-review findings, tagged `[COMPLIANCE]` / `[GAP]` / `[UNCLEAR]` / `[INCORRECT]` / `[IMPROVEMENT]` |
 | `programmer` | Programmer | Implementation notes, escalation rationales, blocking spec gaps |
 | `tester` | Tester | Test-spec gaps, escalation rationales, evaluation of routed test-defect reports |
-| `verifier` | Verifier | E2E findings, evidence pointers (`see file:line`), fix category (impl bug / test gap / spec issue) |
+| `verifier` | Verifier | E2E findings, supporting evidence pointers for issues, fix category (impl bug / test gap / spec issue) |
 
 Write one marker per logical issue, stating the issue and what should change: `COMMENT(reviewer): [GAP] Step 4 lacks a verification entry.` Markers carry issues only; status lives in message text. The resolver removes the marker as part of the fix, and the doc reaches `Status: Approved` / `Status: Complete` only when no `COMMENT(` marker remains ([Completeness Check](guidelines.md#completeness-check)). Each source-file `COMMENT(reviewer)` marker is removed in its fix commit, so finalize confirms only that the design doc is marker-free.
 

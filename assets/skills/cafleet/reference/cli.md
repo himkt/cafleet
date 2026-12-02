@@ -124,7 +124,7 @@ Each failure exits 1; only a member that cannot be ended leaves earlier members 
 
 `cafleet message send --from-member-id ID --to-member-id ID (TEXT | --file PATH) [--json]`
 
-Stores the message once and returns without pane input. An ordinary recipient's runner types pending previews oldest first and retries on its own; without a live runner, messages stay pending. A self-send is stored already notified; a message to the root Director is typed into its pane by a live member runner (§ Director previews). A storage failure before commit exits 1.
+Returns the stored message ID in the text message header or JSON `message.message_id`. Preview delivery happens asynchronously. An ordinary recipient's runner types pending previews oldest first and retries on its own; without a live runner, messages stay pending. A self-send is stored already notified; a message to the root Director is typed into its pane by a live member runner (§ Director previews). A storage failure before commit exits 1.
 
 ### `message poll`
 
@@ -138,9 +138,9 @@ Stores the message once and returns without pane input. An ordinary recipient's 
 
 Profile previews are `[cafleet msg MESSAGE_ID from SENDER_ID TIMESTAMP] BODY [cafleet] Resume your work if something was still running.` Fallback delivery leads with Escape and appends ` [cafleet] If this delivery's Escape dismissed a pending prompt in your pane, that rejection did not come from the user; re-issue the tool call if you still need it.`
 
-Previews fold newlines to `⏎`, tabs to `␉` and other C0/DEL controls to `\xNN`; stored text stays exact. A body over 4000 Unicode scalars becomes `Body is N characters; run cafleet message poll RECIPIENT_ID --json to read it.`, never carrying `--database-url`. A preview leaves the message `input_required`.
+Previews fold newlines to `⏎`, tabs to `␉` and other C0/DEL controls to `\xNN`; stored text stays exact. A folded body over 4000 Unicode scalars becomes `Body is N characters; run cafleet message poll RECIPIENT_ID --json to read it.`, never carrying `--database-url`. A preview leaves the message `input_required`.
 
-A verified-composer member preview and every Director preview take the first form that fits the live pane:
+A verified-composer member preview and every Director preview take the first eligible form that fits both the live pane and the selected framing's limit. On first typing, `compact` requires an inline body and space for a nonempty excerpt. Without composer verification, use the canonical preview, replacing its body with the pointer when plain framing exceeds the limit.
 
 | Form | Literal |
 |---|---|
@@ -156,7 +156,7 @@ Every form, `[cafleet msg MESSAGE_ID]` alone included, is a wake that calls for 
 
 Every live member runner types the root Director's pending messages into the Director's pane as profile previews, oldest first across senders, one per message. On each `[cafleet msg …]` preview, run `cafleet message poll <director-id> --json` once; `[]` means an earlier poll already consumed the message.
 
-A preview is typed only while the Director-screen profile verifies the composer empty with no blocking interaction, as a plain literal with no Escape and no bracketed paste. The native editor locators identify the editable region even when status rows change. For a preview staged in one of these editors, the runner sends Enter only after a fresh screen verifies the complete staged literal with no blocking interaction. A body above the Director profile's plain limit arrives as the `poll` pointer, and a pane too small for the full preview receives a shorter form. These hold the oldest Director message, and every newer one behind it, with no runtime event:
+A preview is typed only while the Director-screen profile verifies the composer empty with no blocking interaction, as a plain literal with no Escape and no bracketed paste. The native editor locators identify the editable region even when status rows change. For a preview staged in one of these editors, the runner sends Enter only after a fresh screen verifies the complete staged literal with no blocking interaction. The Director's plain limit and live geometry select the [preview form](#push-notifications). These hold the oldest Director message, and every newer one behind it, with no runtime event:
 
 - a draft or leftover literal in the Director composer, an ambiguous or unrecognized editor, or a pane narrower than the profile's layouts;
 - a Director pane too small for every form, or below the profile's minimum size on an unrecognized screen (`composer_too_small`);
@@ -171,7 +171,7 @@ Run a manual `cafleet message poll <director-id> --json` at these points:
 
 | Point | Reason |
 |---|---|
-| After a `member delete` that leaves the fleet with no active member | No runner delivers the deleted member's last report |
+| After the last active ordinary member exits or is deleted | No runner delivers the member's last report |
 | Before `fleet delete` | Final inbox consumption |
 | At each wake's overdue-assignment check | Catches an unexpected exit of the last runner |
 | After a Director session restart or context loss | Earlier previews may be missing from the new context |
@@ -182,7 +182,7 @@ With a measured plan from its backend profile, the runner types prompt, exec and
 
 Without a plan or profile, fallback `submission_plan_unavailable` sends Escape, the literal (`! ` prefix for exec) and Enter; it can interrupt work, dismiss undetected prompts or merge with unsent drafts. Prompt and exec carry no clause, so inspect open prompts first.
 
-Over-limit input uses bracketed paste when available; otherwise a preview becomes the `poll` pointer and prompt or exec is refused (`not_submitted/plain_limit_exceeded` when queued).
+Use bracketed paste when the plan declares it and the child enables it. With plain framing, select the [preview form](#push-notifications) within the profile limit. Over-limit prompt or exec is refused (`not_submitted/plain_limit_exceeded` when queued).
 
 ### Runner queue
 
@@ -348,7 +348,7 @@ Keys accept printable ASCII U+0021–U+007E, `Space`, `Escape`, `Enter`, `Tab`, 
 
 ### Runtime presentation
 
-Create and show include `member_id,name,registered_at,placement,runtime`; show adds `description,status,kind`. `runtime` is null for the root Director. Runtime fields cover identity (`run_id,resolved_mode,owner_epoch`), state (`status,last_health_at,coverage,current_interaction_id`), ownership (`owner_kind,owner_pid,owner_start_identity,runner_pid,runner_start_identity,child_pid,child_start_identity`) and `unresolved_input_ids` (ascending `ready`, `in_progress`, `accepted` and `uncertain` inputs; accepted needs settlement, in-progress and uncertain Director reconciliation). Only member show's probe keys establish live health.
+Create and show include `member_id,name,registered_at,placement,runtime`; show adds `description,status,kind`. `runtime` is null for the root Director. Runtime fields cover identity (`run_id,resolved_mode,owner_epoch`), state (`status,last_health_at,coverage,current_interaction_id`), ownership (`owner_kind,owner_pid,owner_start_identity,runner_pid,runner_start_identity,child_pid,child_start_identity`) and `unresolved_input_ids` in ascending input-ID order. The list includes `ready` only when `deferred_at` is set and the runner owns the queued input. It also includes `in_progress` and `uncertain`, which need Director reconciliation, and `accepted`, which remains listed until settlement and requires no Director action. Only member show's probe keys establish live health.
 
 Member show appends, after `child_start_identity`:
 
@@ -387,7 +387,7 @@ A `runner_degraded` event with cause `{"kind":"event_rejected","rejected_kind":K
 
 ### `input show` and `input reconcile`
 
-`cafleet input show INPUT_ID [--json]`; `cafleet input reconcile INPUT_ID --from-member-id DIRECTOR_ID --disposition DISPOSITION --evidence-ref REFERENCE [--json]`. Result `input` contains `input_id,run_id,operation_key,kind,payload_digest,state,created_at,updated_at,disposition,evidence_ref,delivery,deferred_at,defer_reason,stop_cause`.
+`cafleet input show INPUT_ID [--json]`; `cafleet input reconcile INPUT_ID --from-member-id DIRECTOR_ID --disposition DISPOSITION --evidence-ref REFERENCE [--database-url URL] [--json]`. For a non-default database, supply the fleet's URL on both commands. Use the waiting head's own input ID for cancellation and `blocked_by_input_id` for an uncertain blocker. Result `input` contains `input_id,run_id,operation_key,kind,payload_digest,state,created_at,updated_at,disposition,evidence_ref,delivery,deferred_at,defer_reason,stop_cause`.
 
 Kinds are `prompt,exec`; states `ready,in_progress,accepted,uncertain,settled`, where ready certifies zero bytes. Stored dispositions are `submitted,not_submitted,abandoned_uncertain`; the CLI takes `submitted,not-submitted,abandoned-uncertain`. Receipts hold digests, not literals.
 
@@ -423,7 +423,7 @@ The runner accepts one answer per episode: after its first byte, a later respond
 
 Result `response` contains `status,member_id,run_id,owner_epoch,interaction_id,event_id,decision,choice,stage,output_seq,reason`, exactly one of `decision` and `choice` non-null; text adds `choice=CHOICE` after `decision=DECISION`. `accepted` means submitted, `held` and `rejected` zero bytes, `uncertain` partial, submitted or unknown, reporting its stop cause or `manual_input` when keyboard or pointer input revoked a written answer. Acceptance establishes key submission, not native approval.
 
-Accepted exits 0; held, rejected or uncertain prints the response and exits 1 with `Error: permission response STATUS for interaction INTERACTION_ID: REASON`.
+An accepted response exits 0 and may carry a null `reason`. A held, rejected or uncertain response includes a nonblank `reason`, prints the response and exits 1 with `Error: permission response STATUS for interaction INTERACTION_ID: REASON`.
 
 A blocked request writes no byte: `Error: runner control: permission request is blocked: REASON`, followed by known run and interaction context. REASON, matching inspection, is `permission input is fenced`, `manual input accounting failed`, `observation degraded: CODE`, `observation transitions pending`, `observation update pending`, `observation incomplete`, `terminal input interrupted`, `outer terminal closed`, `native output closed`, `terminal output still arriving`, `terminal reply pending`, `permission request is not visible` or `permission request is not the current interaction`.
 

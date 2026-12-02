@@ -203,7 +203,16 @@ pub(crate) fn unpublished_delivery_results(
     run_id: i64,
 ) -> Result<Vec<UnpublishedDeliveryResult>, CafleetError> {
     let mut statement = conn.prepare(
-        "SELECT input_id FROM member_input_operations WHERE run_id=?1 AND kind IN ('prompt','exec') AND (deferred_at IS NOT NULL OR stop_cause IS NOT NULL) AND input_id NOT IN (SELECT json_extract(payload_json,'$.input_id') FROM member_runtime_events WHERE run_id=?1 AND kind='input_delivery_result') ORDER BY input_id",
+        "SELECT input.input_id
+         FROM member_input_operations AS input
+         WHERE input.run_id=?1 AND input.kind IN ('prompt','exec')
+           AND (input.deferred_at IS NOT NULL OR input.stop_cause IS NOT NULL)
+           AND NOT EXISTS (
+               SELECT 1 FROM member_runtime_events AS event
+               WHERE event.run_id=input.run_id AND event.kind='input_delivery_result'
+                 AND json_extract(event.payload_json,'$.input_id')=input.input_id
+           )
+         ORDER BY input.input_id",
     )?;
     let ids = statement
         .query_map([run_id], |row| row.get::<_, i64>(0))?
@@ -631,6 +640,105 @@ pub(crate) fn stamp_director_preview(
         )?;
         Ok(stamped == 1)
     })
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct PreviewReservation {
+    pub(crate) message_id: i64,
+    pub(crate) typings: u8,
+    pub(crate) parked_until: String,
+}
+
+pub(crate) enum PreviewSettlement {
+    ClearPending,
+    StampPending,
+    CompletedOnly,
+}
+
+impl PreviewReservation {
+    pub(crate) fn status(
+        &self,
+        conn: &Connection,
+    ) -> Result<Option<crate::broker::MessageStatus>, CafleetError> {
+        Ok(conn
+            .query_row(
+                "SELECT status_state FROM messages
+             WHERE message_id=?1 AND preview_typings=?2 AND preview_parked_until=?3
+               AND (status_state='completed' OR notified_at IS NULL)",
+                params![self.message_id, self.typings, self.parked_until],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn settle(
+        &self,
+        conn: &mut Connection,
+        owner: &RunOwner,
+        settlement: PreviewSettlement,
+        observed_status: &mut Option<crate::broker::MessageStatus>,
+    ) -> Result<Option<crate::broker::MessageStatus>, CafleetError> {
+        use crate::broker::MessageStatus;
+
+        owned_transaction(conn, owner, |conn, run| {
+            let (recipient, status): (i64, Option<MessageStatus>) = conn
+                .query_row(
+                    "SELECT to_member_id,
+                            CASE WHEN preview_typings=?2 AND preview_parked_until=?3
+                                      AND (status_state='completed' OR notified_at IS NULL)
+                                 THEN status_state END
+                     FROM messages WHERE message_id=?1",
+                    params![self.message_id, self.typings, self.parked_until],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    CafleetError::App(format!("Message {} not found", self.message_id))
+                })?;
+            require(
+                recipient == run.director_member_id,
+                "message_id",
+                "director preview recipient changed",
+            )?;
+            *observed_status = status;
+            let Some(status) = status else {
+                return Ok(None);
+            };
+            if matches!(settlement, PreviewSettlement::CompletedOnly)
+                && status == MessageStatus::InputRequired
+            {
+                return Ok(None);
+            }
+            let changed = if matches!(settlement, PreviewSettlement::StampPending)
+                && status == MessageStatus::InputRequired
+            {
+                conn.execute(
+                    "UPDATE messages SET notified_at=?4, preview_parked_until=NULL
+                     WHERE message_id=?1 AND preview_typings=?2 AND preview_parked_until=?3
+                       AND status_state='input_required' AND notified_at IS NULL",
+                    params![
+                        self.message_id,
+                        self.typings,
+                        self.parked_until,
+                        now_stamp()
+                    ],
+                )?
+            } else {
+                conn.execute(
+                    "UPDATE messages SET preview_parked_until=NULL
+                     WHERE message_id=?1 AND preview_typings=?2 AND preview_parked_until=?3
+                       AND (status_state='completed' OR notified_at IS NULL)",
+                    params![self.message_id, self.typings, self.parked_until],
+                )?
+            };
+            require(
+                changed == 1,
+                "preview_parked_until",
+                "matching preview reservation was not settled",
+            )?;
+            Ok(Some(status))
+        })
+    }
 }
 
 pub(crate) const UNRESOLVED_INPUT: &str = "(state IN ('in_progress','accepted','uncertain') OR (state='ready' AND deferred_at IS NOT NULL))";
@@ -1108,6 +1216,58 @@ mod tests {
                     ),
                     _ => {}
                 }
+            }
+        }
+
+        #[test]
+        fn preview_result_replay_selects_only_the_unpublished_receipt_in_each_run() {
+            use crate::broker::members::test_support::register;
+
+            let mut fixture = Fixture::new();
+            let owner = fixture.activate();
+            let member = register(&mut fixture.conn, fixture.fleet, "other", Some("%3"));
+            let mut spec = Fixture::spec(&fixture.conn, fixture.fleet, fixture.director, member);
+            spec.launch_nonce = "b".repeat(64);
+            spec.runtime_path = spec.runtime_path.replace("/fixture/", "/other/");
+            let other = create_run(&mut fixture.conn, &spec).unwrap();
+            fixture.conn.execute(
+                "UPDATE member_runs SET status='running',owner_kind='runner',owner_epoch=2 WHERE run_id=?1",
+                [other.run_id],
+            ).unwrap();
+            let other = storage::get_run(&fixture.conn, other.run_id)
+                .unwrap()
+                .owner();
+            let mut stopped = |owner: &RunOwner, key: &str| {
+                let input = fixture.input(owner, key, InputKind::Prompt);
+                storage::record_input_uncertain(
+                    &mut fixture.conn,
+                    owner,
+                    input.input_id,
+                    StopCause::WriteFailed,
+                )
+                .unwrap();
+                input.input_id
+            };
+            let published = stopped(&owner, "prompt:published");
+            let missing = stopped(&owner, "prompt:missing");
+            let foreign = stopped(&other, "prompt:foreign");
+            persist_preview_result(&mut fixture.conn, &fixture.run, 1);
+            persist_result(
+                &mut fixture.conn,
+                &fixture.run,
+                2,
+                storage::input_delivery_result_cause(
+                    published,
+                    "unknown",
+                    Some(StopCause::WriteFailed),
+                ),
+            );
+            for (run_id, input_id) in [(other.run_id, foreign), (owner.run_id, missing)] {
+                assert_eq!(
+                    storage::unpublished_delivery_results(&fixture.conn, run_id).unwrap(),
+                    [(input_id, "unknown", Some(StopCause::WriteFailed))],
+                    "run {run_id}"
+                );
             }
         }
 

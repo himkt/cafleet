@@ -140,6 +140,36 @@ fn read_manifest(path: &Path) -> Result<Value> {
         .map_err(io_error)?;
     serde_json::from_str(&text).map_err(io_error)
 }
+
+fn ensure_namespace_manifest(paths: &RuntimePaths, expected: &Value) -> Result<()> {
+    let path = &paths.namespace_manifest;
+    let validate = || {
+        ensure(
+            read_manifest(path)? == *expected,
+            "runtime namespace identity collision",
+        )
+    };
+    if present(path)? {
+        return validate();
+    }
+    let mut staged = tempfile::NamedTempFile::new_in(&paths.namespace_dir).map_err(io_error)?;
+    let published = (|| {
+        validate_private_file(staged.path(), uid(), 0o600)?;
+        staged
+            .write_all(canonical_json(expected).as_bytes())
+            .map_err(io_error)?;
+        staged.as_file().sync_all().map_err(io_error)?;
+        #[cfg(test)]
+        test_support::run_hook(&test_support::BEFORE_MANIFEST_PUBLICATION, path)?;
+        match fs::hard_link(staged.path(), path) {
+            Ok(()) => Ok(()),
+            Err(cause) if cause.kind() == std::io::ErrorKind::AlreadyExists => validate(),
+            Err(cause) => Err(io_error(cause)),
+        }
+    })();
+    CafleetError::merge_cleanup(published, staged.close().map_err(io_error))
+}
+
 fn directory(path: &Path) -> Result<()> {
     match DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => {}
@@ -244,22 +274,7 @@ impl RunArtifacts {
         let paths = RuntimePaths::for_run(&run.database_identity_json, run_id)?;
         directory(paths.namespace_dir.parent().expect("namespace parent"))?;
         directory(&paths.namespace_dir)?;
-        match open_private(&paths.namespace_manifest, true) {
-            Ok(mut file) => {
-                file.write_all(canonical_json(&run.database_identity_json).as_bytes())
-                    .map_err(io_error)?;
-                file.sync_all().map_err(io_error)?;
-            }
-            Err(cause) => {
-                if !paths.namespace_manifest.exists() {
-                    return Err(cause);
-                }
-                ensure(
-                    read_manifest(&paths.namespace_manifest)? == run.database_identity_json,
-                    "runtime namespace identity collision",
-                )?;
-            }
-        }
+        ensure_namespace_manifest(&paths, &run.database_identity_json)?;
         DirBuilder::new()
             .mode(0o700)
             .create(&paths.run_dir)
@@ -355,6 +370,20 @@ impl LaunchDescriptor {
     }
 }
 pub(crate) const DESCRIPTOR_LIMIT: u64 = 1024 * 1024;
+
+fn read_descriptor_bytes(file: &mut File) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    Read::by_ref(file)
+        .take(DESCRIPTOR_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io_error)?;
+    ensure(
+        bytes.len() as u64 <= DESCRIPTOR_LIMIT,
+        "launch descriptor exceeds private size limit",
+    )?;
+    Ok(bytes)
+}
+
 pub(crate) fn load_descriptor(conn: &Connection, path: &Path) -> Result<LaunchDescriptor> {
     ensure(
         path.is_absolute(),
@@ -365,8 +394,9 @@ pub(crate) fn load_descriptor(conn: &Connection, path: &Path) -> Result<LaunchDe
         file.metadata().map_err(io_error)?.len() <= DESCRIPTOR_LIMIT,
         "launch descriptor exceeds private size limit",
     )?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(io_error)?;
+    #[cfg(test)]
+    test_support::run_hook(&test_support::AFTER_STARTUP_SIZE_CHECK, path)?;
+    let bytes = read_descriptor_bytes(&mut file)?;
     let descriptor = LaunchDescriptor::parse(&bytes)?;
     descriptor.spawn.validate()?;
     let run = storage::get_run(conn, descriptor.identity.run_id)?;
@@ -566,15 +596,7 @@ fn read_bounded(
         "launch descriptor exceeds private size limit",
     )?;
     file.seek(SeekFrom::Start(0)).map_err(io_error)?;
-    let mut bytes = Vec::new();
-    Read::by_ref(file)
-        .take(DESCRIPTOR_LIMIT + 1)
-        .read_to_end(&mut bytes)
-        .map_err(io_error)?;
-    ensure(
-        bytes.len() as u64 <= DESCRIPTOR_LIMIT,
-        "launch descriptor exceeds private size limit",
-    )?;
+    let bytes = read_descriptor_bytes(file)?;
     check_deadline(clock.now(), until)?;
     Ok(bytes)
 }
@@ -994,6 +1016,222 @@ mod tests {
         symlink(&target, &paths.namespace_dir).unwrap();
         assert!(RunArtifacts::create(&mut fixture.conn, fixture.run.run_id).is_err());
         assert!(std::fs::read_dir(&target).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn first_use_startup_accepts_the_exact_descriptor_limit_and_rejects_one_extra_byte() {
+        let mut fixture = Fixture::new();
+        let artifacts = fixture.artifacts();
+        let launch = LaunchDescriptor::new(&fixture.run, fixture.spec()).unwrap();
+        artifacts.write_descriptor(&launch).unwrap();
+        let path = &artifacts.paths.descriptor;
+        let mut bytes = fs::read(path).unwrap();
+        bytes.resize(DESCRIPTOR_LIMIT.try_into().unwrap(), b' ');
+        fs::write(path, &bytes).unwrap();
+        let loaded = load_descriptor(&fixture.conn, path).unwrap();
+        assert_eq!(loaded.identity, launch.identity);
+        assert_eq!(loaded.spawn.argv, launch.spawn.argv);
+        OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(b" ")
+            .unwrap();
+        assert_eq!(
+            load_descriptor(&fixture.conn, path).unwrap_err().message(),
+            "launch descriptor exceeds private size limit"
+        );
+    }
+
+    mod first_use {
+        use super::*;
+        use crate::runtime::artifacts::test_support::{
+            AFTER_STARTUP_SIZE_CHECK, BEFORE_MANIFEST_PUBLICATION,
+        };
+        use std::sync::mpsc;
+
+        fn namespace_entries(paths: &RuntimePaths) -> Vec<PathBuf> {
+            let mut entries: Vec<_> = fs::read_dir(&paths.namespace_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            entries.sort();
+            entries
+        }
+
+        fn visible_bytes(path: &Path) -> Option<Vec<u8>> {
+            match fs::read(path) {
+                Ok(bytes) => Some(bytes),
+                Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => None,
+                Err(cause) => panic!("reading {}: {cause}", path.display()),
+            }
+        }
+
+        #[test]
+        fn concurrent_creators_see_only_a_complete_private_manifest() {
+            let mut fixture = Fixture::new();
+            let first = fixture.run.run_id;
+            let second_member = crate::broker::members::test_support::register(
+                &mut fixture.conn,
+                fixture.run.fleet_id,
+                "second",
+                Some("%3"),
+            );
+            let mut spec = storage::test_support::Fixture::spec(
+                &fixture.conn,
+                fixture.run.fleet_id,
+                fixture.run.director_member_id,
+                second_member,
+            );
+            let paths = RuntimePaths::for_run(&fixture.run.database_identity_json, first).unwrap();
+            let second_paths =
+                RuntimePaths::for_run(&fixture.run.database_identity_json, first + 1).unwrap();
+            spec.launch_nonce = "b".repeat(64);
+            spec.runtime_path = second_paths.run_dir.to_str().unwrap().into();
+            let second = storage::test_support::create_run(&mut fixture.conn, &spec)
+                .unwrap()
+                .run_id;
+            assert_eq!(second, first + 1);
+            let url = format!("sqlite:///{}", fixture.conn.path().unwrap());
+            let expected = canonical_json(&fixture.run.database_identity_json).into_bytes();
+            let (at_publish, paused) = mpsc::channel();
+            let (release, resume) = mpsc::channel();
+            std::thread::scope(|scope| {
+                let url = &url;
+                let creator = scope.spawn(move || {
+                    BEFORE_MANIFEST_PUBLICATION.with_borrow_mut(|hook| {
+                        *hook = Some(Box::new(move |_| {
+                            at_publish.send(()).unwrap();
+                            resume
+                                .recv_timeout(Duration::from_secs(10))
+                                .expect("creator released");
+                            Ok(())
+                        }));
+                    });
+                    RunArtifacts::create(&mut crate::db::connect(url).unwrap(), first)
+                });
+                paused
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("creator reached publication");
+                let while_paused = visible_bytes(&paths.namespace_manifest);
+                let (winner, observation) = scope
+                    .spawn(move || {
+                        let (observed, observation) = mpsc::channel();
+                        BEFORE_MANIFEST_PUBLICATION.with_borrow_mut(|hook| {
+                            *hook = Some(Box::new(move |path| {
+                                observed.send(visible_bytes(path)).unwrap();
+                                Ok(())
+                            }));
+                        });
+                        let result =
+                            RunArtifacts::create(&mut crate::db::connect(url).unwrap(), second);
+                        (result, observation.try_recv().ok())
+                    })
+                    .join()
+                    .unwrap();
+                let after_competitor = visible_bytes(&paths.namespace_manifest);
+                let winner_metadata = fs::symlink_metadata(&paths.namespace_manifest);
+                release.send(()).unwrap();
+                creator.join().unwrap().unwrap();
+                assert_eq!(while_paused, None, "first creator has not published");
+                winner.unwrap();
+                assert_eq!(
+                    observation,
+                    Some(None),
+                    "second creator saw the unpublished namespace"
+                );
+                assert_eq!(after_competitor.as_deref(), Some(expected.as_slice()));
+                assert_eq!(
+                    fs::metadata(&paths.namespace_manifest).unwrap().ino(),
+                    winner_metadata.unwrap().ino()
+                );
+            });
+            assert_eq!(fs::read(&paths.namespace_manifest).unwrap(), expected);
+            validate_private_file(&paths.namespace_manifest, uid(), 0o600).unwrap();
+            let mut expected_names = vec![
+                paths.namespace_manifest.clone(),
+                paths.run_dir.clone(),
+                second_paths.run_dir,
+            ];
+            expected_names.sort();
+            assert_eq!(namespace_entries(&paths), expected_names);
+        }
+
+        #[test]
+        fn an_error_before_manifest_publication_leaves_no_namespace_files() {
+            let mut fixture = Fixture::new();
+            let paths =
+                RuntimePaths::for_run(&fixture.run.database_identity_json, fixture.run.run_id)
+                    .unwrap();
+            BEFORE_MANIFEST_PUBLICATION.with_borrow_mut(|hook| {
+                *hook = Some(Box::new(|_| Err(error("injected before publication"))));
+            });
+            let failure = RunArtifacts::create(&mut fixture.conn, fixture.run.run_id)
+                .err()
+                .expect("injected failure");
+            assert_eq!(failure.message(), "injected before publication");
+            assert_eq!(namespace_entries(&paths), Vec::<PathBuf>::new());
+            fixture.artifacts();
+            assert_eq!(
+                read_manifest(&paths.namespace_manifest).unwrap(),
+                fixture.run.database_identity_json
+            );
+        }
+
+        #[test]
+        fn a_conflicting_winner_preserves_its_manifest_and_releases_the_temporary_name() {
+            let mut fixture = Fixture::new();
+            let paths =
+                RuntimePaths::for_run(&fixture.run.database_identity_json, fixture.run.run_id)
+                    .unwrap();
+            let foreign = fixture._dir.path().join("other-identity");
+            let bytes = br#"{"instance_id":"other database"}"#;
+            open_private(&foreign, true)
+                .unwrap()
+                .write_all(bytes)
+                .unwrap();
+            BEFORE_MANIFEST_PUBLICATION.with_borrow_mut(|hook| {
+                *hook = Some(Box::new(move |path| {
+                    fs::hard_link(&foreign, path).map_err(io_error)
+                }));
+            });
+            let failure = RunArtifacts::create(&mut fixture.conn, fixture.run.run_id)
+                .err()
+                .expect("conflicting database identity");
+            assert_eq!(failure.message(), "runtime namespace identity collision");
+            assert_eq!(fs::read(&paths.namespace_manifest).unwrap(), bytes);
+            assert_eq!(namespace_entries(&paths), [paths.namespace_manifest]);
+        }
+
+        #[test]
+        fn startup_checks_bytes_read_when_the_descriptor_grows_after_its_size_check() {
+            let mut fixture = Fixture::new();
+            let artifacts = fixture.artifacts();
+            artifacts
+                .write_descriptor(&LaunchDescriptor::new(&fixture.run, fixture.spec()).unwrap())
+                .unwrap();
+            let path = &artifacts.paths.descriptor;
+            let mut bytes = fs::read(path).unwrap();
+            bytes.resize(DESCRIPTOR_LIMIT.try_into().unwrap(), b' ');
+            fs::write(path, bytes).unwrap();
+            AFTER_STARTUP_SIZE_CHECK.with_borrow_mut(|hook| {
+                *hook = Some(Box::new(|path| {
+                    OpenOptions::new()
+                        .append(true)
+                        .open(path)
+                        .unwrap()
+                        .write_all(b" ")
+                        .unwrap();
+                    Ok(())
+                }));
+            });
+            let result = load_descriptor(&fixture.conn, path);
+            assert_eq!(fs::metadata(path).unwrap().len(), DESCRIPTOR_LIMIT + 1);
+            assert_eq!(
+                result.unwrap_err().message(),
+                "launch descriptor exceeds private size limit"
+            );
+        }
     }
 
     #[test]
@@ -1639,7 +1877,23 @@ mod tests {
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    use super::{Path, RefCell, Result};
+    use std::thread::LocalKey;
     use tempfile::TempDir;
+
+    type ArtifactHook = RefCell<Option<Box<dyn FnOnce(&Path) -> Result<()>>>>;
+
+    thread_local! {
+        pub(super) static BEFORE_MANIFEST_PUBLICATION: ArtifactHook = const { RefCell::new(None) };
+        pub(super) static AFTER_STARTUP_SIZE_CHECK: ArtifactHook = const { RefCell::new(None) };
+    }
+
+    pub(super) fn run_hook(hook: &'static LocalKey<ArtifactHook>, path: &Path) -> Result<()> {
+        match hook.with_borrow_mut(Option::take) {
+            Some(checkpoint) => checkpoint(path),
+            None => Ok(()),
+        }
+    }
 
     /// A database directory under `/tmp`, because `RuntimePaths::for_run` places the control
     /// socket beneath the database parent and refuses socket paths past the platform limit.

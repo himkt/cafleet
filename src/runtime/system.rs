@@ -289,6 +289,25 @@ fn collect_until(
     deadline: Instant,
     cap: usize,
 ) -> Result<BoundedOutput, BoundedFailure> {
+    collect_until_with(
+        owned,
+        deadline,
+        cap,
+        &crate::time::SystemClock,
+        |fds, timeout| {
+            poll(fds, timeout)?;
+            Ok(())
+        },
+    )
+}
+
+fn collect_until_with(
+    owned: &mut OwnedChild,
+    deadline: Instant,
+    cap: usize,
+    clock: &dyn crate::time::Clock,
+    mut wait_for_pipes: impl FnMut(&mut [PollFd<'_>], u16) -> io::Result<()>,
+) -> Result<BoundedOutput, BoundedFailure> {
     let mut stdout = owned.child.stdout.take();
     let mut stderr = owned.child.stderr.take();
     for fd in [
@@ -300,13 +319,14 @@ fn collect_until(
     let mut out = Vec::new();
     let mut err = Vec::new();
     let mut status = None;
-    loop {
-        let left = deadline
-            .checked_duration_since(crate::time::SystemClock.now())
+    let remaining = |exited| {
+        deadline
+            .checked_duration_since(clock.now())
             .filter(|left| !left.is_zero())
-            .ok_or(BoundedFailure::Deadline {
-                exited: status.is_some(),
-            })?;
+            .ok_or(BoundedFailure::Deadline { exited })
+    };
+    loop {
+        remaining(status.is_some())?;
         if status.is_none() {
             status = retry_interrupted(|| owned.child.try_wait()).map_err(BoundedFailure::Io)?;
             owned.reaped = status.is_some();
@@ -336,13 +356,13 @@ fn collect_until(
         } else {
             Duration::from_millis(20)
         }
-        .min(left);
+        .min(remaining(status.is_some())?);
         // Floor the sub-millisecond remainder so poll never exceeds the budget.
-        retry_interrupted(|| {
-            poll(&mut fds, wait.as_millis() as u16)?;
-            Ok(())
-        })
-        .map_err(BoundedFailure::Io)?;
+        match wait_for_pipes(&mut fds, wait.as_millis() as u16) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(BoundedFailure::Io(error)),
+        }
         if fds.iter().any(|fd| {
             fd.revents()
                 .is_some_and(|events| events.contains(PollFlags::POLLNVAL))
@@ -774,6 +794,124 @@ mod tests {
 
     mod bounded_run {
         use crate::runtime::system::*;
+        use crate::time::Clock;
+        use crate::time::test_support::TestClock;
+
+        fn waiting_child() -> OwnedChild {
+            OwnedChild {
+                child: Command::new("/bin/cat")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+                reaped: false,
+            }
+        }
+
+        #[test]
+        fn poll_budget_is_recomputed_after_each_interruption() {
+            let mut child = waiting_child();
+            let clock = TestClock::starting_at(Instant::now());
+            let until = clock.now() + Duration::from_millis(14);
+            let mut waits = Vec::new();
+            let result = collect_until_with(&mut child, until, 0, &clock, |_, timeout| {
+                waits.push((clock.elapsed().as_millis(), timeout));
+                if clock.now() >= until {
+                    return Ok(());
+                }
+                clock.advance(Duration::from_millis(5));
+                Err(io::ErrorKind::Interrupted.into())
+            });
+            assert!(matches!(
+                result,
+                Err(BoundedFailure::Deadline { exited: false })
+            ));
+            assert_eq!(waits, [(0, 14), (5, 9), (10, 4)]);
+        }
+
+        struct DrainClock {
+            clock: TestClock,
+            stdout: std::os::fd::OwnedFd,
+            drain_cost: Duration,
+        }
+
+        impl Clock for DrainClock {
+            fn now(&self) -> Instant {
+                let mut pipe = [PollFd::new(self.stdout.as_fd(), PollFlags::POLLIN)];
+                let readable = retry_interrupted(|| Ok(poll(&mut pipe, 0u16)?)).unwrap();
+                if readable == 0 {
+                    self.clock.now() + self.drain_cost
+                } else {
+                    self.clock.now()
+                }
+            }
+
+            fn wall_now(&self) -> chrono::DateTime<chrono::Utc> {
+                self.clock.wall_now()
+            }
+
+            fn monotonic_sample(&self) -> crate::error::Result<crate::time::MonotonicSample> {
+                self.clock.monotonic_sample()
+            }
+
+            fn sleep(&self, duration: Duration) {
+                self.clock.sleep(duration);
+            }
+
+            fn shutdown_unit(&self) -> Duration {
+                self.clock.shutdown_unit()
+            }
+
+            fn kind(&self) -> crate::time::ClockKind {
+                self.clock.kind()
+            }
+        }
+
+        #[test]
+        fn poll_budget_accounts_for_the_time_spent_draining_before_the_wait() {
+            for (cost_ms, expected_waits) in [(7, &[5u16][..]), (12, &[][..])] {
+                let mut child = waiting_child();
+                child
+                    .child
+                    .stdin
+                    .as_mut()
+                    .unwrap()
+                    .write_all(b"ready")
+                    .unwrap();
+                let stdout = child
+                    .child
+                    .stdout
+                    .as_ref()
+                    .unwrap()
+                    .as_fd()
+                    .try_clone_to_owned()
+                    .unwrap();
+                let mut ready = [PollFd::new(stdout.as_fd(), PollFlags::POLLIN)];
+                assert_eq!(
+                    retry_interrupted(|| Ok(poll(&mut ready, 5000u16)?)).unwrap(),
+                    1
+                );
+                let start = Instant::now();
+                let clock = DrainClock {
+                    clock: TestClock::starting_at(start),
+                    stdout,
+                    drain_cost: Duration::from_millis(cost_ms),
+                };
+                let until = start + Duration::from_millis(12);
+                let mut waits = Vec::new();
+                let result = collect_until_with(&mut child, until, 8, &clock, |_, timeout| {
+                    waits.push(timeout);
+                    clock.clock.advance(Duration::from_millis(12));
+                    Ok(())
+                });
+                assert!(
+                    matches!(result, Err(BoundedFailure::Deadline { exited: false })),
+                    "drain cost {cost_ms} ms"
+                );
+                assert_eq!(waits, expected_waits, "drain cost {cost_ms} ms");
+            }
+        }
 
         fn shell(dir: &Path, body: &str) -> std::path::PathBuf {
             crate::coding_agent::test_support::executable_stub(dir, "bounded", body)

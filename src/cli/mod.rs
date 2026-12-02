@@ -329,14 +329,30 @@ fn read_body(inline: Option<&str>, file: Option<&str>) -> Result<String, Cafleet
 
 pub(crate) fn emit(
     json: bool,
-    payload: &Value,
+    payload: impl FnOnce() -> Value,
     text: impl FnOnce() -> String,
 ) -> Result<(), CafleetError> {
-    let line = if json { format_json(payload) } else { text() };
+    let line = if json {
+        format_json(&payload())
+    } else {
+        text()
+    };
     write_output(&line)
 }
 
 pub(crate) fn write_output(line: &str) -> Result<(), CafleetError> {
+    #[cfg(test)]
+    if test_support::CAPTURED_OUTPUT.with_borrow_mut(|output| {
+        if let Some(output) = output {
+            output.push_str(line);
+            output.push('\n');
+            true
+        } else {
+            false
+        }
+    }) {
+        return Ok(());
+    }
     output_result(writeln!(std::io::stdout().lock(), "{line}"))
 }
 
@@ -354,6 +370,11 @@ pub(crate) fn output_result(result: std::io::Result<()>) -> Result<(), CafleetEr
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    thread_local! {
+        pub(crate) static CAPTURED_OUTPUT: std::cell::RefCell<Option<String>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
     use crate::cli::CliArgs;
     use crate::cli::Command;
     use clap::Parser;

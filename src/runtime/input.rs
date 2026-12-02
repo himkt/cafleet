@@ -2127,12 +2127,12 @@ impl InputCoordinator {
                 if until > crate::time::format_utc(self.services.clock.wall_now()) {
                     return held("preview_parked");
                 }
-                with_database_deadline(conn, deadline, |conn| {
-                    storage::clear_preview_park(conn, message.message_id)
-                })?;
                 if exhausted.is_some() {
                     exhausted = Some(storage::StopCause::RunnerStopped.as_str());
                 } else {
+                    with_database_deadline(conn, deadline, |conn| {
+                        storage::clear_preview_park(conn, message.message_id)
+                    })?;
                     observation.publish_delivery_result(storage::preview_delivery_result_cause(
                         message.message_id,
                         storage::DeliveryMethod::Profile,

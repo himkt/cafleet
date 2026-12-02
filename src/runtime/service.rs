@@ -10,6 +10,7 @@ use crate::coding_agent::detector::DirectorComposerObservation;
 use crate::coding_agent::detector::DirectorQueueEvidence;
 use crate::coding_agent::detector::DirectorTranscriptEvidence;
 use crate::config::Settings;
+use crate::db::{SharedDeadline, with_shared_database_deadline};
 use crate::multiplexer::{DirectorCaptureWindow, Multiplexer, MuxBackend};
 use crate::runtime::control::AdmittedControlFrame;
 use crate::runtime::control::ServiceControlRequest;
@@ -1198,18 +1199,28 @@ impl RunnerLoop<'_> {
     }
 
     fn health(&mut self) -> Result<Value> {
+        #[cfg(test)]
+        let before = crate::runtime::transport::test_support::SNAPSHOT_COUNT.get();
         let child = self.run.child_process()?;
         let observation = self
             .started
             .then(|| self.native.controller.health(self.native.writer));
-        serde_json::to_value(HealthSnapshot {
+        let health = HealthSnapshot {
             identity: ControlIdentity::from_run(&self.run),
             runner: self.process.clone(),
             child,
-            output_seq: self.native.transport.snapshot().screen_seq,
+            output_seq: self.native.transport.screen_seq(),
             observation,
-        })
-        .map_err(io_error)
+        };
+        #[cfg(test)]
+        {
+            let record = Path::new(&self.run.runtime_path).join(test_support::HEALTH_SNAPSHOTS);
+            if record.is_file() {
+                let count = crate::runtime::transport::test_support::SNAPSHOT_COUNT.get() - before;
+                std::fs::write(record, count.to_string()).map_err(io_error)?;
+            }
+        }
+        serde_json::to_value(health).map_err(io_error)
     }
 
     fn tick_running(&mut self) -> Result<ControlFlow<ShutdownDeadlines, TransportProgress>> {
@@ -1350,6 +1361,8 @@ fn sweep_snapshot(conn: &mut Connection, run: &RunRecord) -> Result<Option<broke
 struct DirectorSweepThread {
     stop: Arc<AtomicBool>,
     shutdown: Arc<std::sync::Mutex<Option<Instant>>>,
+    storage_shutdown: SharedDeadline,
+    clock: Arc<dyn crate::time::Clock>,
     handle: std::thread::JoinHandle<()>,
 }
 
@@ -1377,14 +1390,19 @@ impl DirectorSweepThread {
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(std::sync::Mutex::new(None));
+        let storage_shutdown = SharedDeadline::default();
+        let storage_shutting_down = storage_shutdown.clone();
+        let thread_clock = clock.clone();
         let (stopping, shutting_down) = (stop.clone(), shutdown.clone());
         let handle = std::thread::spawn(move || {
+            let clock = thread_clock;
             let runner = std::rc::Rc::new(ShutdownBoundRunner {
                 inner: runner(),
                 shutdown: shutting_down.clone(),
                 clock: clock.clone(),
             });
             let mut sweep = DirectorSweep::new(run, catalog, runner, clock.clone(), diagnostics);
+            sweep.storage_shutdown = storage_shutting_down;
             let mut conn = None;
             while !stopping.load(Ordering::Acquire) {
                 let deadline = *shutting_down
@@ -1402,10 +1420,18 @@ impl DirectorSweepThread {
                     clock.sleep(DIRECTOR_SWEEP_IDLE);
                 }
             }
+            if let Some(conn) = conn.as_mut() {
+                let storage_deadline = sweep
+                    .storage_shutdown_deadline()
+                    .expect("stop publishes the storage shutdown deadline");
+                sweep.finish_park_on_stop(conn, storage_deadline);
+            }
         });
         Self {
             stop,
             shutdown,
+            storage_shutdown,
+            clock,
             handle,
         }
     }
@@ -1413,6 +1439,13 @@ impl DirectorSweepThread {
     /// Clips every later attempt to `shutdown`, then stops the sweep before its next stage; a
     /// stopped attempt starts no new writing stage.
     fn stop_and_join(self, shutdown: Instant) {
+        let storage_now = Instant::now();
+        let remaining = shutdown.saturating_duration_since(self.clock.now());
+        *self
+            .storage_shutdown
+            .lock()
+            .expect("the storage shutdown deadline lock is never poisoned") =
+            Some(storage_now + remaining);
         *self
             .shutdown
             .lock()
@@ -1786,15 +1819,35 @@ enum DirectorOutcome {
 /// A Director preview typed into the pane and parked for late submission until `until`.
 #[derive(Clone)]
 struct DirectorPark {
-    message_id: i64,
+    reservation: storage::PreviewReservation,
     placement: broker::Placement,
     literal: String,
     submit: Vec<u8>,
     cause: &'static str,
     until: Instant,
     awaiting_render: bool,
-    /// The parked typing is the message's second, so an uncertain end stamps it.
-    second: bool,
+}
+
+#[derive(Clone, Copy)]
+enum DirectorParkEnd {
+    Uncertain(&'static str),
+    Confirmed,
+    Consumed,
+}
+
+enum DirectorParkSettlement {
+    Pending,
+    Consumed,
+    Unchanged,
+    Failed,
+}
+
+#[cfg(test)]
+type AfterParkWrite = std::cell::RefCell<Option<Box<dyn FnOnce(Instant)>>>;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_PARK_WRITE: AfterParkWrite = const { std::cell::RefCell::new(None) };
 }
 
 /// A held head's continuous hold, reported once when it reaches [`DIRECTOR_HELD_REPORT`].
@@ -1817,6 +1870,8 @@ pub(crate) struct DirectorSweep {
     backoff_until: Option<Instant>,
     held: Option<HeldHead>,
     parked: Option<DirectorPark>,
+    park_cleanup: VecDeque<storage::PreviewReservation>,
+    storage_shutdown: SharedDeadline,
 }
 
 impl DirectorSweep {
@@ -1838,6 +1893,8 @@ impl DirectorSweep {
             backoff_until: None,
             held: None,
             parked: None,
+            park_cleanup: VecDeque::new(),
+            storage_shutdown: SharedDeadline::default(),
         }
     }
 
@@ -1876,6 +1933,22 @@ impl DirectorSweep {
         self.back_off(self.clock.now());
     }
 
+    fn storage_shutdown_deadline(&self) -> Option<Instant> {
+        *self
+            .storage_shutdown
+            .lock()
+            .expect("the storage shutdown deadline lock is never poisoned")
+    }
+
+    fn with_storage_deadline<T>(
+        &self,
+        conn: &mut Connection,
+        until: Instant,
+        operation: impl FnOnce(&mut Connection) -> Result<T>,
+    ) -> Result<T> {
+        with_shared_database_deadline(conn, until, &self.storage_shutdown, operation)
+    }
+
     /// One sweep pass at most once per interval and after the backoff; every storage step and
     /// the attempt are clipped to `shutdown`.
     pub(crate) fn tick(
@@ -1889,12 +1962,10 @@ impl DirectorSweep {
         let clipped = |at: Instant| shutdown.map_or(at, |shutdown| shutdown.min(at));
         let storage_until =
             |at: Instant| Instant::now() + at.saturating_duration_since(clock.now());
-        if self.parked.is_some() && stop.load(Ordering::Acquire) {
-            self.end_park(
-                conn,
-                storage_until(clipped(now + DIRECTOR_ATTEMPT)),
-                "runner_stopped",
-            );
+        if stop.load(Ordering::Acquire) {
+            if self.storage_shutdown_deadline().is_none() {
+                self.finish_park_on_stop(conn, storage_until(clipped(now + DIRECTOR_ATTEMPT)));
+            }
             return Ok(());
         }
         if self.next_pass.is_some_and(|at| now < at)
@@ -1903,10 +1974,13 @@ impl DirectorSweep {
             return Ok(());
         }
         self.next_pass = Some(now + DIRECTOR_SWEEP_INTERVAL);
+        if self.retry_consumed_park(conn, storage_until(clipped(now + DIRECTOR_ATTEMPT))) {
+            return Ok(());
+        }
         if self.parked.is_some() {
             return self.tick_park(conn, stop, clipped(now + DIRECTOR_ATTEMPT));
         }
-        let snapshot = with_database_deadline(
+        let snapshot = self.with_storage_deadline(
             conn,
             storage_until(clipped(now + DIRECTOR_ATTEMPT)),
             |conn| director_sweep_snapshot(conn, &self.run, &self.catalog),
@@ -1936,7 +2010,7 @@ impl DirectorSweep {
             }
         };
         let deadline = clipped(self.clock.now() + DIRECTOR_ATTEMPT);
-        let rechecked = with_database_deadline(conn, storage_until(deadline), |conn| {
+        let rechecked = self.with_storage_deadline(conn, storage_until(deadline), |conn| {
             director_target(conn, &self.run, &self.catalog)
         });
         match rechecked {
@@ -1951,7 +2025,7 @@ impl DirectorSweep {
                 return Ok(());
             }
         }
-        let state = with_database_deadline(conn, storage_until(deadline), |conn| {
+        let state = self.with_storage_deadline(conn, storage_until(deadline), |conn| {
             Ok((
                 storage::preview_parked_until(conn, message_id)?,
                 storage::preview_typings(conn, message_id)?,
@@ -1970,32 +2044,34 @@ impl DirectorSweep {
         {
             return Ok(());
         }
-        if typings == 2 {
-            let cause = if parked.is_some() {
-                "runner_stopped"
-            } else {
-                "typings_exhausted"
+        if let Some(parked_until) = parked {
+            let reservation = storage::PreviewReservation {
+                message_id,
+                typings,
+                parked_until,
             };
-            self.abandon(conn, storage_until(deadline), message_id, cause);
-            return Ok(());
-        }
-        if parked.is_some() {
-            if with_database_deadline(conn, storage_until(deadline), |conn| {
-                storage::clear_preview_park(conn, message_id)
-            })
-            .is_err()
-            {
-                self.storage_hold(message_id);
+            let settlement = self.settle_park(
+                conn,
+                storage_until(deadline),
+                reservation,
+                DirectorParkEnd::Uncertain("runner_stopped"),
+            );
+            if !matches!(settlement, DirectorParkSettlement::Pending) || typings == 2 {
                 return Ok(());
             }
-            self.record(&format!(
-                "director delivery: message {message_id} uncertain: runner_stopped"
-            ));
+        } else if typings == 2 {
+            self.abandon(
+                conn,
+                storage_until(deadline),
+                message_id,
+                "typings_exhausted",
+            );
+            return Ok(());
         }
         let mut counted = None;
         let mut count = || {
             let wall_now = crate::time::format_utc(self.clock.wall_now());
-            with_database_deadline(conn, storage_until(deadline), |conn| {
+            self.with_storage_deadline(conn, storage_until(deadline), |conn| {
                 // The deadline wrapper can report expiration after the update commits.
                 counted = storage::count_preview_typing(conn, message_id, &wall_now)?;
                 Ok(counted.is_some())
@@ -2011,14 +2087,14 @@ impl DirectorSweep {
             )
         {
             let release_until = clipped(deadline.max(clock.now() + DIRECTOR_WRITE_MARGIN));
-            with_database_deadline(conn, storage_until(release_until), |conn| {
+            self.with_storage_deadline(conn, storage_until(release_until), |conn| {
                 storage::release_preview_typing(conn, message_id, reserved)
             })?;
         }
         let second = counted == Some(2);
         match outcome {
             DirectorOutcome::Delivered => {
-                let stamped = with_database_deadline(conn, storage_until(deadline), |conn| {
+                let stamped = self.with_storage_deadline(conn, storage_until(deadline), |conn| {
                     crate::broker::runtime::stamp_director_preview(
                         conn,
                         &self.run.owner(),
@@ -2068,19 +2144,37 @@ impl DirectorSweep {
                         + chrono::Duration::from_std(crate::runtime::input::LATE_SUBMISSION_WINDOW)
                             .expect("the late-submission window is representable"),
                 );
-                match with_database_deadline(conn, storage_until(deadline), |conn| {
-                    storage::park_preview(conn, message_id, &until)
-                }) {
+                let storage_deadline = storage_until(deadline);
+                let mut written = None;
+                let result = self.with_storage_deadline(conn, storage_deadline, |conn| {
+                    let parked = storage::park_preview(conn, message_id, &until)?;
+                    written = Some(parked);
+                    #[cfg(test)]
+                    if parked
+                        && let Some(after_write) = AFTER_PARK_WRITE.with_borrow_mut(Option::take)
+                    {
+                        after_write(storage_deadline);
+                    }
+                    Ok(parked)
+                });
+                let result = match (result, written) {
+                    (Err(CafleetError::DeadlineExceeded), Some(parked)) => Ok(parked),
+                    (result, _) => result,
+                };
+                match result {
                     Ok(true) => {
                         self.parked = Some(DirectorPark {
-                            message_id,
+                            reservation: storage::PreviewReservation {
+                                message_id,
+                                typings: counted.expect("a parked preview reserved a typing"),
+                                parked_until: until,
+                            },
                             placement: target.placement.clone(),
                             literal,
                             submit,
                             cause,
                             until: self.clock.now() + crate::runtime::input::LATE_SUBMISSION_WINDOW,
                             awaiting_render,
-                            second,
                         });
                     }
                     Ok(false) => self.record(&format!(
@@ -2097,19 +2191,70 @@ impl DirectorSweep {
         Ok(())
     }
 
-    /// Ends the park as uncertain with `cause`, clearing its column; a second typing's end
-    /// stamps the message.
-    fn end_park(&mut self, conn: &mut Connection, storage_deadline: Instant, cause: &str) {
-        let park = self.parked.take().expect("a park ends only while parked");
-        if park.second {
-            self.abandon(conn, storage_deadline, park.message_id, cause);
-        } else {
-            self.clear_park(conn, storage_deadline, park.message_id);
-            self.record(&format!(
-                "director delivery: message {} uncertain: {cause}",
-                park.message_id
-            ));
+    fn finish_park_on_stop(&mut self, conn: &mut Connection, storage_deadline: Instant) {
+        let mut retained = std::mem::take(&mut self.park_cleanup);
+        if let Some(park) = self.parked.take() {
+            retained.push_front(park.reservation);
         }
+        while Instant::now() < storage_deadline
+            && let Some(reservation) = retained.pop_front()
+        {
+            self.settle_park(
+                conn,
+                storage_deadline,
+                reservation,
+                DirectorParkEnd::Uncertain("runner_stopped"),
+            );
+        }
+        self.park_cleanup.append(&mut retained);
+    }
+
+    fn retry_consumed_park(&mut self, conn: &mut Connection, storage_deadline: Instant) -> bool {
+        for _ in 0..self.park_cleanup.len() {
+            let reservation = self
+                .park_cleanup
+                .pop_front()
+                .expect("each queued park is visited at most once per pass");
+            match self
+                .with_storage_deadline(conn, storage_deadline, |conn| reservation.status(conn))
+            {
+                Ok(Some(broker::MessageStatus::Completed)) => {}
+                Ok(Some(broker::MessageStatus::InputRequired)) => {
+                    self.park_cleanup.push_back(reservation);
+                    continue;
+                }
+                Ok(None) => continue,
+                Err(cause) => {
+                    self.park_cleanup.push_back(reservation);
+                    self.storage_unavailable(&cause);
+                    return true;
+                }
+            }
+            let settlement = self.settle_park(
+                conn,
+                storage_deadline,
+                reservation,
+                DirectorParkEnd::Consumed,
+            );
+            if matches!(
+                settlement,
+                DirectorParkSettlement::Consumed | DirectorParkSettlement::Failed
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn keep_park_for_cleanup(&mut self, reservation: storage::PreviewReservation) {
+        if !self.park_cleanup.contains(&reservation) {
+            self.park_cleanup.push_back(reservation);
+        }
+    }
+
+    fn end_park(&mut self, conn: &mut Connection, storage_deadline: Instant, end: DirectorParkEnd) {
+        let park = self.parked.take().expect("a park ends only while parked");
+        self.settle_park(conn, storage_deadline, park.reservation, end);
     }
 
     /// Stamps a message that ends its typings uncertain, so the head advances; it stays
@@ -2121,7 +2266,7 @@ impl DirectorSweep {
         message_id: i64,
         cause: &str,
     ) {
-        match with_database_deadline(conn, storage_deadline, |conn| {
+        match self.with_storage_deadline(conn, storage_deadline, |conn| {
             crate::broker::runtime::stamp_director_preview(conn, &self.run.owner(), message_id)
         }) {
             Ok(_) => {
@@ -2134,16 +2279,79 @@ impl DirectorSweep {
         }
     }
 
-    /// Clears a message's park; a storage failure leaves the column for the runner that
-    /// selects the head after it lapses, and is diagnosed.
-    fn clear_park(&self, conn: &mut Connection, storage_deadline: Instant, message_id: i64) {
-        if let Err(cause) = with_database_deadline(conn, storage_deadline, |conn| {
-            storage::clear_preview_park(conn, message_id)
-        }) {
-            self.record(&format!(
-                "director delivery: storage unavailable: {}",
-                cause.message()
-            ));
+    fn settle_park(
+        &mut self,
+        conn: &mut Connection,
+        storage_deadline: Instant,
+        reservation: storage::PreviewReservation,
+        end: DirectorParkEnd,
+    ) -> DirectorParkSettlement {
+        let message_id = reservation.message_id;
+        let settlement = match end {
+            DirectorParkEnd::Uncertain(_) if reservation.typings == 2 => {
+                storage::PreviewSettlement::StampPending
+            }
+            DirectorParkEnd::Uncertain(_) => storage::PreviewSettlement::ClearPending,
+            DirectorParkEnd::Confirmed => storage::PreviewSettlement::StampPending,
+            DirectorParkEnd::Consumed => storage::PreviewSettlement::CompletedOnly,
+        };
+        let stamp_pending = matches!(settlement, storage::PreviewSettlement::StampPending);
+        let mut observed_status = None;
+        let mut committed = None;
+        let result = self.with_storage_deadline(conn, storage_deadline, |conn| {
+            let settled =
+                reservation.settle(conn, &self.run.owner(), settlement, &mut observed_status)?;
+            committed = Some(settled);
+            Ok(settled)
+        });
+        let result = match (result, committed) {
+            (Err(CafleetError::DeadlineExceeded), Some(settled)) => Ok(settled),
+            (result, _) => result,
+        };
+        match result {
+            Ok(Some(broker::MessageStatus::InputRequired)) => {
+                if stamp_pending {
+                    self.held = None;
+                }
+                match end {
+                    DirectorParkEnd::Uncertain(cause) => {
+                        let result = if stamp_pending {
+                            "abandoned after pointer retry"
+                        } else {
+                            "uncertain"
+                        };
+                        self.record(&format!(
+                            "director delivery: message {message_id} {result}: {cause}"
+                        ));
+                    }
+                    DirectorParkEnd::Confirmed => {
+                        self.backoff = SWEEP_BACKOFF_FLOOR;
+                        self.backoff_until = None;
+                    }
+                    DirectorParkEnd::Consumed => unreachable!("consumption is irreversible"),
+                }
+                DirectorParkSettlement::Pending
+            }
+            Ok(Some(broker::MessageStatus::Completed)) => {
+                self.record(&format!(
+                    "director delivery: message {message_id} park ended: consumed"
+                ));
+                DirectorParkSettlement::Consumed
+            }
+            Ok(None) => DirectorParkSettlement::Unchanged,
+            Err(cause) => {
+                self.keep_park_for_cleanup(reservation);
+                if matches!(end, DirectorParkEnd::Confirmed)
+                    && observed_status != Some(broker::MessageStatus::Completed)
+                {
+                    self.record(&format!(
+                        "director delivery: message {message_id} uncertain: storage_unavailable"
+                    ));
+                } else {
+                    self.storage_unavailable(&cause);
+                }
+                DirectorParkSettlement::Failed
+            }
         }
     }
 
@@ -2160,26 +2368,32 @@ impl DirectorSweep {
         let storage_until =
             |at: Instant| Instant::now() + at.saturating_duration_since(clock.now());
         let park = self.parked.clone().expect("a parked preview");
-        let message_id = park.message_id;
-        let message = match with_database_deadline(conn, storage_until(deadline), |conn| {
-            crate::broker::get_message(conn, message_id)
+        let message_id = park.reservation.message_id;
+        match self.with_storage_deadline(conn, storage_until(deadline), |conn| {
+            park.reservation.status(conn)
         }) {
-            Ok(message) => message,
+            Ok(Some(broker::MessageStatus::InputRequired)) => {}
+            Ok(Some(broker::MessageStatus::Completed)) => {
+                self.end_park(conn, storage_until(deadline), DirectorParkEnd::Consumed);
+                return Ok(());
+            }
+            Ok(None) => {
+                self.parked = None;
+                return Ok(());
+            }
             Err(_) => {
                 self.back_off(self.clock.now());
                 return Ok(());
             }
-        };
-        if message.status != crate::broker::MessageStatus::InputRequired {
-            self.parked = None;
-            self.clear_park(conn, storage_until(deadline), message_id);
-            self.record(&format!(
-                "director delivery: message {message_id} park ended: consumed"
-            ));
-            return Ok(());
         }
-        if self.clock.now() >= park.until {
-            self.end_park(conn, storage_until(deadline), park.cause);
+        let expired =
+            || clock.now() >= park.until || clock.wall_stamp() >= park.reservation.parked_until;
+        if expired() {
+            self.end_park(
+                conn,
+                storage_until(deadline),
+                DirectorParkEnd::Uncertain(park.cause),
+            );
             return Ok(());
         }
         let stopped = || stop.load(Ordering::Acquire);
@@ -2192,7 +2406,11 @@ impl DirectorSweep {
         };
         if sample.observation.kind == ObservationKind::ComposerEmpty {
             if !park.awaiting_render {
-                self.end_park(conn, storage_until(deadline), park.cause);
+                self.end_park(
+                    conn,
+                    storage_until(deadline),
+                    DirectorParkEnd::Uncertain(park.cause),
+                );
             }
             return Ok(());
         }
@@ -2206,7 +2424,11 @@ impl DirectorSweep {
         match comparison {
             Some(CompareOutcome::Complete) => {}
             Some(CompareOutcome::Contradicts) => {
-                self.end_park(conn, storage_until(deadline), "literal_mismatch");
+                self.end_park(
+                    conn,
+                    storage_until(deadline),
+                    DirectorParkEnd::Uncertain("literal_mismatch"),
+                );
                 return Ok(());
             }
             Some(CompareOutcome::Partial) | None => return Ok(()),
@@ -2223,20 +2445,41 @@ impl DirectorSweep {
         if locked.observation.comparison != Some(CompareOutcome::Complete) || stopped() {
             return Ok(());
         }
-        if pane.delivery.composer_locator().is_some() {
-            let rechecked = with_database_deadline(conn, storage_until(deadline), |conn| {
-                director_target(conn, &self.run, &self.catalog)
-            });
-            match rechecked {
-                Ok(Some(head))
-                    if head.message.message_id == message_id
-                        && head.placement == park.placement => {}
-                Ok(_) => return Ok(()),
-                Err(_) => {
-                    self.storage_hold(message_id);
-                    return Ok(());
-                }
+        let rechecked = self.with_storage_deadline(conn, storage_until(deadline), |conn| {
+            let tx = conn.transaction()?;
+            storage::validate_owner(&tx, &self.run.owner())?;
+            let status = park.reservation.status(&tx)?;
+            let target = director_target(&tx, &self.run, &self.catalog)?;
+            tx.commit()?;
+            Ok((status, target))
+        });
+        match rechecked {
+            Ok((None, _)) => {
+                self.parked = None;
+                return Ok(());
             }
+            Ok((Some(broker::MessageStatus::Completed), _)) => {
+                self.end_park(conn, storage_until(deadline), DirectorParkEnd::Consumed);
+                return Ok(());
+            }
+            Ok((Some(broker::MessageStatus::InputRequired), Some(head)))
+                if head.message.message_id == message_id && head.placement == park.placement => {}
+            Ok(_) => return Ok(()),
+            Err(_) => {
+                self.storage_hold(message_id);
+                return Ok(());
+            }
+        }
+        if expired() {
+            self.end_park(
+                conn,
+                storage_until(deadline),
+                DirectorParkEnd::Uncertain(park.cause),
+            );
+            return Ok(());
+        }
+        if stopped() || clock.now() >= deadline {
+            return Ok(());
         }
         let outcome = self.submit_and_verify(
             &pane,
@@ -2248,26 +2491,14 @@ impl DirectorSweep {
         );
         match outcome {
             DirectorOutcome::Delivered => {
-                self.parked = None;
-                let stamped = with_database_deadline(conn, storage_until(deadline), |conn| {
-                    crate::broker::runtime::stamp_director_preview(
-                        conn,
-                        &self.run.owner(),
-                        message_id,
-                    )
-                });
-                if stamped.is_ok() {
-                    self.backoff = SWEEP_BACKOFF_FLOOR;
-                    self.backoff_until = None;
-                    self.held = None;
-                } else {
-                    self.record(&format!(
-                        "director delivery: message {message_id} uncertain: storage_unavailable"
-                    ));
-                }
+                self.end_park(conn, storage_until(deadline), DirectorParkEnd::Confirmed);
             }
             DirectorOutcome::Uncertain(cause) => {
-                self.end_park(conn, storage_until(deadline), cause);
+                self.end_park(
+                    conn,
+                    storage_until(deadline),
+                    DirectorParkEnd::Uncertain(cause),
+                );
             }
             DirectorOutcome::Held(_)
             | DirectorOutcome::Unavailable(_)
@@ -3141,6 +3372,7 @@ pub(crate) mod test_support {
     pub(crate) const DESCRIPTOR_ENV: &str = "CAFLEET_REVIEW_RUNNER_DESCRIPTOR";
     pub(crate) const SERVICES_ENV: &str = "CAFLEET_REVIEW_TEST_SERVICES";
     pub(crate) const DATABASE_ENV: &str = "CAFLEET_REVIEW_RUNNER_DATABASE_URL";
+    pub(super) const HEALTH_SNAPSHOTS: &str = "health-snapshot-count";
     pub(crate) fn wire_frame(value: &Value) -> Vec<u8> {
         let body = serde_json::to_vec(value).unwrap();
         assert!(body.len() <= 65536);
@@ -6016,6 +6248,30 @@ mod tests {
             }
         }
         #[test]
+        fn control_health_reports_the_native_output_sequence() {
+            let mut fixture = ServiceFixture::new(false);
+            fixture.start_running();
+            fixture.read_until("review-native-ready\r\n");
+            let record = fixture._artifacts.paths.run_dir.join(HEALTH_SNAPSHOTS);
+            let health_sequence = |fixture: &mut ServiceFixture| {
+                std::fs::write(&record, b"pending").unwrap();
+                let sequence = fixture.health().output_seq;
+                assert_eq!(std::fs::read_to_string(&record).unwrap(), "0");
+                sequence
+            };
+            let initial_sequence = health_sequence(&mut fixture);
+            let initial_bytes = fixture.output.len();
+            fixture.assert_manual_io();
+            fixture.read_until("review-answer=literal '$x' `bytes`\r\n");
+            let new_bytes = u64::try_from(fixture.output.len() - initial_bytes).unwrap();
+            assert!(new_bytes > 0);
+            let sequence = initial_sequence + new_bytes;
+            assert_eq!(health_sequence(&mut fixture), sequence);
+            assert_eq!(health_sequence(&mut fixture), sequence);
+            fixture.finish();
+        }
+
+        #[test]
         fn control_client_exchanges_health_over_the_private_runner_socket() {
             let mut fixture = ServiceFixture::new(false);
             let started = fixture.start_running();
@@ -7442,10 +7698,63 @@ mod tests {
         }
 
         #[test]
+        fn park_release_retries_an_expired_member_stamp_before_advancing_the_head() {
+            let mut runner = Runner::synthetic(Rc::new(Cell::new(Paint::Whole)));
+            let diagnostics = crate::runtime::diagnostics::RunnerDiagnostics::default();
+            runner.coordinator.share_diagnostics(diagnostics.clone());
+            runner.settle();
+            runner.step(Step::Message(BODY));
+            runner.set_typings(BODY, 2);
+            runner.park_elsewhere(BODY, chrono::Duration::seconds(-1));
+            let expired = runner.parked_until(BODY).expect("expired second park");
+            let head = runner.message(BODY).message_id;
+            runner.step(Step::Message(NEWER));
+            runner
+                .fixture
+                .conn
+                .execute_batch(
+                    "CREATE TEMP TRIGGER refuse_stamp BEFORE UPDATE OF notified_at ON messages
+                 BEGIN SELECT RAISE(ABORT,'owned stamp failure'); END;",
+                )
+                .unwrap();
+            runner.run_for(Duration::from_secs(2));
+            assert!(
+                diagnostics
+                    .snapshot()
+                    .0
+                    .iter()
+                    .any(|row| row.message.contains("owned stamp failure"))
+            );
+            assert_eq!(runner.parked_until(BODY), Some(expired));
+            assert_eq!(runner.typings(BODY), 2);
+            assert!(!runner.notified(BODY));
+            assert!(runner.child.written.is_empty());
+            runner
+                .fixture
+                .conn
+                .execute_batch("DROP TRIGGER refuse_stamp")
+                .unwrap();
+            runner.run_for(Duration::from_secs(15));
+            assert!(runner.notified(BODY));
+            assert_eq!(runner.parked_until(BODY), None);
+            assert_eq!(runner.typings(BODY), 2);
+            assert!(diagnostics.snapshot().0.iter().any(|row| row.message
+                == format!(
+                    "preview delivery: message {head} abandoned after pointer retry: runner_stopped"
+                )));
+            assert!(runner.notified(NEWER));
+            assert_eq!(runner.typings(NEWER), 1);
+            let mut expected = runner.preview_line(NEWER).into_bytes();
+            expected.push(b'\r');
+            assert_eq!(runner.child.written, expected);
+        }
+
+        #[test]
         fn a_lapsed_park_of_a_lost_runner_is_cleared_as_runner_stopped_before_typing() {
             let mut runner = Runner::synthetic(Rc::new(Cell::new(Paint::Whole)));
             runner.settle();
             runner.step(Step::Message(BODY));
+            runner.set_typings(BODY, 1);
             runner.park_elsewhere(BODY, chrono::Duration::seconds(-1));
             runner.run_for(Duration::from_secs(5));
             assert_eq!(runner.parked_until(BODY), None, "the lapsed park clears");
@@ -7456,10 +7765,10 @@ mod tests {
                 "{:?}",
                 runner.result_causes(BODY)
             );
-            assert!(
-                runner.typed(&format!("[cafleet msg {}", runner.message(BODY).message_id)) >= 1,
-                "the head is typed after the clear"
-            );
+            let pointer = crate::runtime::preview::pointer_preview_line(&runner.message(BODY));
+            assert_eq!(runner.typed(&pointer), 1);
+            assert_eq!(runner.typings(BODY), 2);
+            assert!(runner.notified(BODY));
         }
     }
 
@@ -7957,6 +8266,47 @@ mod tests {
         }
 
         #[test]
+        fn preview_result_replay_at_native_exit_publishes_the_queued_receipt_once() {
+            const REPLAY: Scenario = Scenario {
+                name: "queued prompt after an uncertain preview",
+                screen: IDLE,
+                redraw: Some(IDLE),
+                interrupt: Some(MID_WRITE),
+                steps: &[
+                    Step::Message("interrupted preview FORM_MID_WRITE"),
+                    Step::Run(Duration::from_secs(3)),
+                    Step::Prompt {
+                        key: "prompt:stopped",
+                        literal: "queued at exit",
+                    },
+                ],
+                events: &["input_delivery_result", "interaction_opened"],
+            };
+            let mut runner = REPLAY.run();
+            let [Ok(InputControlReply::Submission(reply))] = runner.replies.as_slice() else {
+                panic!("expected a single prompt receipt");
+            };
+            assert_eq!(reply.status, SubmissionStatus::Queued);
+            let input_id = reply.input_id.unwrap();
+            for _ in 0..2 {
+                crate::runtime::service::publish_stopped_results(
+                    &mut runner.coordinator,
+                    &mut runner.fixture.conn,
+                    runner.fixture.run.run_id,
+                    &runner.controller,
+                    runner.clock.as_ref(),
+                )
+                .unwrap();
+                runner.settle();
+                crate::broker::runtime::test_support::assert_one_inbox_result(
+                    &runner.fixture.conn,
+                    &runner.fixture.run,
+                    input_id,
+                );
+            }
+        }
+
+        #[test]
         fn an_uncertain_preview_publishes_one_receipt_free_result_and_is_retyped_as_its_pointer_once_verified_empty()
          {
             const UNCERTAIN: Scenario = Scenario {
@@ -8344,6 +8694,7 @@ mod tests {
             capture_failure: Option<String>,
             type_not_started: bool,
             poll_on_capture: Option<(String, i64)>,
+            after_capture: Option<Box<dyn FnOnce()>>,
             human_key_after_type: Option<&'static str>,
             /// A database the pane locks exclusively when the submit key arrives, as a
             /// concurrent writer that takes the lock between submission and the stamp.
@@ -8453,6 +8804,7 @@ mod tests {
                     capture_failure: None,
                     type_not_started: false,
                     poll_on_capture: None,
+                    after_capture: None,
                     human_key_after_type: None,
                     lock_on_submit: None,
                     held_lock: None,
@@ -8674,7 +9026,14 @@ mod tests {
             }
 
             fn run_for(&self, argv: &[String], _: Duration) -> Result<String, RunError> {
-                self.run(argv)
+                let response = self.run(argv);
+                if argv[3] == "capture-pane" && response.is_ok() {
+                    let after_capture = self.state().after_capture.take();
+                    if let Some(after_capture) = after_capture {
+                        after_capture();
+                    }
+                }
+                response
             }
         }
 
@@ -9090,6 +9449,8 @@ mod tests {
             use std::sync::mpsc;
 
             use super::*;
+            use crate::runtime::service::AFTER_PARK_WRITE;
+            use crate::runtime::service::DIRECTOR_SWEEP_INTERVAL;
             use crate::runtime::service::DirectorSweepThread;
 
             /// The Director pane whose first metadata read blocks until released and whose
@@ -9146,6 +9507,445 @@ mod tests {
                 });
                 done.recv_timeout(limit)
                     .expect("the sweep thread stops and joins");
+            }
+
+            fn stop_paused_worker(
+                thread: DirectorSweepThread,
+                shutdown: Instant,
+                release: mpsc::Sender<()>,
+            ) {
+                let stopping = thread.stop.clone();
+                std::thread::scope(|scope| {
+                    scope.spawn(move || {
+                        let limit = Instant::now() + Duration::from_secs(10);
+                        while !stopping.load(Ordering::Acquire) {
+                            assert!(Instant::now() < limit, "stop is published");
+                            std::thread::yield_now();
+                        }
+                        release.send(()).unwrap();
+                    });
+                    join_within(thread, shutdown, Duration::from_secs(2));
+                });
+            }
+
+            struct BetweenPasses {
+                clock: Arc<TestClock>,
+                path: String,
+                message_id: i64,
+                parked: mpsc::Sender<()>,
+                resume: Mutex<mpsc::Receiver<()>>,
+            }
+
+            impl Clock for BetweenPasses {
+                fn now(&self) -> Instant {
+                    self.clock.now()
+                }
+
+                fn wall_now(&self) -> chrono::DateTime<chrono::Utc> {
+                    self.clock.wall_now()
+                }
+
+                fn monotonic_sample(&self) -> crate::error::Result<crate::time::MonotonicSample> {
+                    self.clock.monotonic_sample()
+                }
+
+                fn sleep(&self, duration: Duration) {
+                    if duration == crate::runtime::service::DIRECTOR_SWEEP_IDLE {
+                        let conn = rusqlite::Connection::open(&self.path).unwrap();
+                        if storage::preview_parked_until(&conn, self.message_id)
+                            .unwrap()
+                            .is_some()
+                        {
+                            self.parked.send(()).unwrap();
+                            self.resume
+                                .lock()
+                                .unwrap()
+                                .recv_timeout(Duration::from_secs(10))
+                                .unwrap();
+                        }
+                    }
+                    self.clock.sleep(duration);
+                }
+
+                fn shutdown_unit(&self) -> Duration {
+                    self.clock.shutdown_unit()
+                }
+
+                fn kind(&self) -> crate::time::ClockKind {
+                    self.clock.kind()
+                }
+            }
+
+            struct ThreadPane {
+                pane: FakePane,
+                events: mpsc::Sender<Vec<PaneEvent>>,
+                draft_on_capture: Option<Arc<AtomicBool>>,
+            }
+
+            impl Drop for ThreadPane {
+                fn drop(&mut self) {
+                    let _ = self.events.send(self.pane.events());
+                }
+            }
+
+            impl CommandRunner for ThreadPane {
+                fn binary_exists(&self, name: &str) -> bool {
+                    self.pane.binary_exists(name)
+                }
+
+                fn run(&self, argv: &[String]) -> Result<String, RunError> {
+                    self.pane.run(argv)
+                }
+
+                fn run_for(&self, argv: &[String], timeout: Duration) -> Result<String, RunError> {
+                    if argv[3] == "capture-pane"
+                        && self
+                            .draft_on_capture
+                            .as_ref()
+                            .is_some_and(|draft| draft.load(Ordering::Acquire))
+                    {
+                        let mut state = self.pane.state();
+                        state.typed = "an unrelated draft".into();
+                        state.visible_prefix = None;
+                        state.clip_footer = false;
+                    }
+                    self.pane.run_for(argv, timeout)
+                }
+            }
+
+            fn stop_between_passes(prior: i64, blocked: bool) {
+                let mut run = DirectorRun::new();
+                let message = run.report("shutdown between park passes");
+                let id = message.message_id;
+                run.set_typings(id, prior);
+                let (parked, persisted) = mpsc::channel();
+                let (release, resume) = mpsc::channel();
+                let (events, recorded) = mpsc::channel();
+                let clock = Arc::new(BetweenPasses {
+                    clock: run.clock.clone(),
+                    path: database_path(&run),
+                    message_id: id,
+                    parked,
+                    resume: Mutex::new(resume),
+                });
+                let thread = DirectorSweepThread::start_with_runner(
+                    run.url(),
+                    run.fixture.run.clone(),
+                    delivering(),
+                    clock.clone(),
+                    run.diagnostics.clone(),
+                    move || {
+                        let pane = FakePane::new();
+                        pane.state().visible_prefix = Some(20);
+                        pane.state().clip_footer = true;
+                        Rc::new(ThreadPane {
+                            pane,
+                            events,
+                            draft_on_capture: None,
+                        })
+                    },
+                );
+                persisted
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("worker pauses after persisting the park");
+                let deadline = run.parked_until(id).expect("live park");
+                assert_eq!(run.typings(id), prior + 1);
+                let holder = blocked.then(|| exclusive_lock(&database_path(&run)));
+                let shutdown = clock.now() + Duration::from_millis(300);
+                stop_paused_worker(thread, shutdown, release);
+                drop(holder);
+                let events = recorded.recv_timeout(Duration::from_secs(2)).unwrap();
+                let literal: String = events
+                    .iter()
+                    .filter_map(|event| match event {
+                        PaneEvent::Type(chunk) => Some(chunk.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                let expected = if prior == 0 {
+                    line(&message)
+                } else {
+                    crate::runtime::preview::pointer_preview_line(&message)
+                };
+                assert_eq!(literal, expected);
+                assert!(
+                    events
+                        .iter()
+                        .all(|event| !matches!(event, PaneEvent::Submit(_)))
+                );
+                assert_eq!(run.typings(id), prior + 1);
+                assert_eq!(run.notified(id), prior == 1 && !blocked);
+                assert_eq!(run.parked_until(id), blocked.then_some(deadline));
+                if blocked {
+                    run.clock
+                        .advance(crate::runtime::input::LATE_SUBMISSION_WINDOW);
+                    let mut successor = run.sweep(delivering());
+                    run.tick(&mut successor);
+                    assert!(run.notified(id));
+                    assert_eq!(run.parked_until(id), None);
+                    assert_eq!(run.typings(id), 2);
+                    assert!(run.pane.events().is_empty());
+                }
+            }
+
+            #[test]
+            fn park_release_stops_the_thread_between_passes_after_the_first_typing() {
+                stop_between_passes(0, false);
+            }
+
+            #[test]
+            fn park_release_stops_the_thread_between_passes_after_the_second_typing() {
+                stop_between_passes(1, false);
+            }
+
+            #[test]
+            fn park_release_preserves_the_second_typing_when_shutdown_storage_is_blocked() {
+                stop_between_passes(1, true);
+            }
+
+            #[test]
+            fn stop_and_join_settles_a_committed_park_after_its_write_deadline() {
+                let mut run = DirectorRun::new();
+                let message = run.report("park committed before the write deadline");
+                let id = message.message_id;
+                run.set_typings(id, 1);
+                let (parked, persisted) = mpsc::channel();
+                let (release, resume) = mpsc::channel();
+                let (expired, expiration) = mpsc::channel();
+                let (events, recorded) = mpsc::channel();
+                let clock = Arc::new(BetweenPasses {
+                    clock: run.clock.clone(),
+                    path: database_path(&run),
+                    message_id: id,
+                    parked,
+                    resume: Mutex::new(resume),
+                });
+                let thread = DirectorSweepThread::start_with_runner(
+                    run.url(),
+                    run.fixture.run.clone(),
+                    delivering(),
+                    clock.clone(),
+                    run.diagnostics.clone(),
+                    move || {
+                        AFTER_PARK_WRITE.with(|hook| {
+                            assert!(
+                                hook.replace(Some(Box::new(move |deadline| {
+                                    std::thread::sleep(
+                                        deadline.saturating_duration_since(Instant::now()),
+                                    );
+                                    assert!(Instant::now() >= deadline);
+                                    expired.send(()).unwrap();
+                                })))
+                                .is_none()
+                            );
+                        });
+                        let pane = FakePane::new();
+                        pane.state().visible_prefix = Some(20);
+                        pane.state().clip_footer = true;
+                        Rc::new(ThreadPane {
+                            pane,
+                            events,
+                            draft_on_capture: None,
+                        })
+                    },
+                );
+                persisted
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("worker pauses after the park write's postcheck");
+                expiration.try_recv().expect("the write deadline elapsed");
+                let deadline = run.parked_until(id).expect("the second typing is parked");
+                assert!(clock.wall_stamp() < deadline);
+                assert_eq!(run.typings(id), 2);
+                assert!(!run.notified(id));
+
+                stop_paused_worker(thread, clock.now() + Duration::from_secs(1), release);
+
+                assert_eq!(run.parked_until(id), None);
+                assert_eq!(run.typings(id), 2);
+                assert!(run.notified(id));
+                let keys: Vec<_> = recorded
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap()
+                    .into_iter()
+                    .filter(|event| !matches!(event, PaneEvent::Capture))
+                    .collect();
+                let pointer = crate::runtime::preview::pointer_preview_line(&message);
+                assert_eq!(keys, [PaneEvent::Type(pointer)]);
+            }
+
+            #[test]
+            fn stop_and_join_retries_a_failed_second_typing_stamp() {
+                let mut run = DirectorRun::new();
+                let message = run.report("shutdown after a failed park settlement");
+                let id = message.message_id;
+                run.set_typings(id, 1);
+                let (parked, persisted) = mpsc::channel();
+                let (release, resume) = mpsc::channel();
+                let (events, recorded) = mpsc::channel();
+                let clock = Arc::new(BetweenPasses {
+                    clock: run.clock.clone(),
+                    path: database_path(&run),
+                    message_id: id,
+                    parked,
+                    resume: Mutex::new(resume),
+                });
+                let draft = Arc::new(AtomicBool::new(false));
+                let draft_on_capture = draft.clone();
+                let thread = DirectorSweepThread::start_with_runner(
+                    run.url(),
+                    run.fixture.run.clone(),
+                    delivering(),
+                    clock.clone(),
+                    run.diagnostics.clone(),
+                    move || {
+                        let pane = FakePane::new();
+                        pane.state().visible_prefix = Some(20);
+                        pane.state().clip_footer = true;
+                        Rc::new(ThreadPane {
+                            pane,
+                            events,
+                            draft_on_capture: Some(draft_on_capture),
+                        })
+                    },
+                );
+                persisted
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("worker pauses after persisting the second typing");
+                let deadline = run.parked_until(id).expect("live park");
+                run.fixture
+                    .conn
+                    .execute_batch(
+                        "CREATE TRIGGER refuse_shutdown_stamp BEFORE UPDATE OF notified_at ON messages
+                         BEGIN SELECT RAISE(ABORT, 'shutdown fixture refused the stamp'); END;",
+                    )
+                    .unwrap();
+                draft.store(true, Ordering::Release);
+                run.clock.advance(DIRECTOR_SWEEP_INTERVAL);
+                release.send(()).unwrap();
+                persisted
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("worker pauses after the failed stamp");
+                assert!(clock.wall_stamp() < deadline);
+                assert_eq!(run.parked_until(id).as_deref(), Some(deadline.as_str()));
+                assert_eq!(run.typings(id), 2);
+                assert!(!run.notified(id));
+                let diagnostics = run.director_diagnostics();
+                assert!(
+                    diagnostics
+                        .iter()
+                        .any(|(text, _)| text.contains("shutdown fixture refused the stamp")),
+                    "the contradicting composer reached the stamp: {diagnostics:?}"
+                );
+
+                run.fixture
+                    .conn
+                    .execute_batch("DROP TRIGGER refuse_shutdown_stamp")
+                    .unwrap();
+                stop_paused_worker(thread, clock.now() + Duration::from_secs(1), release);
+
+                assert_eq!(run.parked_until(id), None);
+                assert_eq!(run.typings(id), 2);
+                assert!(run.notified(id));
+                assert_eq!(
+                    crate::broker::get_message(&run.fixture.conn, id)
+                        .unwrap()
+                        .status,
+                    crate::broker::MessageStatus::InputRequired
+                );
+                let keys: Vec<_> = recorded
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap()
+                    .into_iter()
+                    .filter(|event| !matches!(event, PaneEvent::Capture))
+                    .collect();
+                let pointer = crate::runtime::preview::pointer_preview_line(&message);
+                assert_eq!(keys, [PaneEvent::Type(pointer)]);
+            }
+
+            fn stop_during_park_storage_wait(settlement: bool) {
+                let mut run = DirectorRun::new();
+                let message = run.report("shutdown during a park storage wait");
+                let id = message.message_id;
+                run.set_typings(id, 1);
+                let (parked, persisted) = mpsc::channel();
+                let (release, resume) = mpsc::channel();
+                let (busy, waiting) = mpsc::channel();
+                let (events, recorded) = mpsc::channel();
+                let clock = Arc::new(BetweenPasses {
+                    clock: run.clock.clone(),
+                    path: database_path(&run),
+                    message_id: id,
+                    parked,
+                    resume: Mutex::new(resume),
+                });
+                let thread = DirectorSweepThread::start_with_runner(
+                    run.url(),
+                    run.fixture.run.clone(),
+                    delivering(),
+                    clock.clone(),
+                    run.diagnostics.clone(),
+                    move || {
+                        crate::db::test_support::DATABASE_BUSY.with(|hook| {
+                            assert!(
+                                hook.replace(Some(Box::new(move || busy.send(()).unwrap())))
+                                    .is_none()
+                            );
+                        });
+                        let pane = FakePane::new();
+                        pane.state().visible_prefix = Some(20);
+                        pane.state().clip_footer = true;
+                        Rc::new(ThreadPane {
+                            pane,
+                            events,
+                            draft_on_capture: None,
+                        })
+                    },
+                );
+                persisted
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("worker pauses after persisting the park");
+                let deadline = run.parked_until(id).expect("live park");
+                let holder = if settlement {
+                    let holder = rusqlite::Connection::open(database_path(&run)).unwrap();
+                    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+                    run.clock
+                        .advance(crate::runtime::input::LATE_SUBMISSION_WINDOW);
+                    holder
+                } else {
+                    run.clock.advance(DIRECTOR_SWEEP_INTERVAL);
+                    assert!(clock.wall_stamp() < deadline);
+                    exclusive_lock(&database_path(&run))
+                };
+                release.send(()).unwrap();
+                waiting
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("the parked sweep reaches SQLite's busy handler");
+
+                let shutdown = clock.now() + Duration::from_millis(300);
+                join_within(thread, shutdown, Duration::from_secs(2));
+                drop(holder);
+
+                assert_eq!(run.parked_until(id), Some(deadline));
+                assert_eq!(run.typings(id), 2);
+                assert!(!run.notified(id));
+                let keys: Vec<_> = recorded
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap()
+                    .into_iter()
+                    .filter(|event| !matches!(event, PaneEvent::Capture))
+                    .collect();
+                let pointer = crate::runtime::preview::pointer_preview_line(&message);
+                assert_eq!(keys, [PaneEvent::Type(pointer)]);
+            }
+
+            #[test]
+            fn stop_and_join_clips_an_active_park_settlement_wait() {
+                stop_during_park_storage_wait(true);
+            }
+
+            #[test]
+            fn stop_and_join_clips_an_active_park_read_wait() {
+                stop_during_park_storage_wait(false);
             }
 
             #[test]
@@ -11215,6 +12015,8 @@ mod tests {
 
         mod late_submission {
             use super::*;
+            use crate::runtime::input::LATE_SUBMISSION_WINDOW;
+            use crate::runtime::service::DIRECTOR_SWEEP_INTERVAL;
 
             fn clip(state: &mut PaneState) {
                 state.visible_prefix = Some(20);
@@ -11273,6 +12075,85 @@ mod tests {
             }
 
             #[test]
+            fn park_release_keeps_the_new_typing_when_an_old_sweep_handles_expiry() {
+                let (mut run, mut first, message) = parked("two sweeps", clip);
+                let id = message.message_id;
+                let previous = run.parked_until(id).unwrap();
+                run.clock
+                    .advance(crate::runtime::input::LATE_SUBMISSION_WINDOW);
+                run.pane.state().typed.clear();
+                let mut second = run.sweep(delivering());
+                run.tick(&mut second);
+                let replacement = run.parked_until(id).expect("the retry parks");
+                assert_ne!(replacement, previous);
+                assert_eq!(run.typings(id), 2);
+                let diagnostics = run.director_diagnostics();
+                run.tick(&mut first);
+                assert_eq!(run.parked_until(id), Some(replacement));
+                assert_eq!(run.typings(id), 2);
+                assert!(!run.notified(id));
+                assert_eq!(run.pane.submits(), 0);
+                assert_eq!(run.director_diagnostics(), diagnostics);
+            }
+
+            #[test]
+            fn park_release_only_the_new_sweep_submits_an_identical_pointer() {
+                let (mut run, mut first, message) = parked(&"x".repeat(5000), clip);
+                let id = message.message_id;
+                let pointer = crate::runtime::preview::pointer_preview_line(&message);
+                assert_eq!(run.pane.typed_literals(), pointer);
+                run.clock.advance(
+                    crate::runtime::input::LATE_SUBMISSION_WINDOW - Duration::from_millis(50),
+                );
+                reveal(&mut run.pane.state());
+
+                let winner = Rc::new(RefCell::new(run.sweep(delivering())));
+                let replacement = Rc::new(RefCell::new(None));
+                let expected = replacement.clone();
+                let second = winner.clone();
+                let url = run.url();
+                let placement = run.director_placement();
+                let pane = run.pane.clone();
+                let clock = run.clock.clone();
+                let before = pointer.clone();
+                run.pane.state().after_capture = Some(Box::new(move || {
+                    let lock = crate::pane_lock::PaneLock::try_acquire(&url, &placement)
+                        .unwrap()
+                        .expect("the first observation precedes pane locking");
+                    drop(lock);
+                    clock.advance(Duration::from_millis(100));
+                    pane.state().typed.clear();
+                    clip(&mut pane.state());
+                    let mut conn = crate::db::connect(&url).unwrap();
+                    second
+                        .borrow_mut()
+                        .tick(&mut conn, &AtomicBool::new(false), None)
+                        .unwrap();
+                    let until = storage::preview_parked_until(&conn, id)
+                        .unwrap()
+                        .expect("the new pointer parks");
+                    assert_eq!(storage::preview_typings(&conn, id).unwrap(), 2);
+                    assert_eq!(pane.state().typed, before);
+                    reveal(&mut pane.state());
+                    *expected.borrow_mut() = Some(until);
+                }));
+                run.tick(&mut first);
+                assert!(replacement.borrow().is_some());
+                assert_eq!(run.pane.submits(), 0, "the superseded sweep sends no Enter");
+                assert_eq!(run.parked_until(id), *replacement.borrow());
+                assert!(!run.notified(id));
+                let typed = run.pane.typed_literals();
+                assert_eq!(typed, pointer.repeat(2));
+                run.clock.advance(Duration::from_secs(1));
+                run.tick(&mut winner.borrow_mut());
+                assert_eq!(run.pane.submits(), 1);
+                assert_eq!(run.pane.typed_literals(), typed);
+                assert_eq!(run.typings(id), 2);
+                assert!(run.notified(id));
+                assert_eq!(run.parked_until(id), None);
+            }
+
+            #[test]
             fn a_parked_preview_revealed_whole_is_submitted_without_retyping() {
                 let (mut run, mut sweep, message) = parked("revealed after the park", clip);
                 let typed = run.pane.typed_literals();
@@ -11286,6 +12167,115 @@ mod tests {
                 assert_eq!(run.parked_until(message.message_id), None);
                 assert_eq!(run.pane.typed_literals(), typed, "no byte is retyped");
                 assert!(!has_uncertain(&run, &message));
+            }
+
+            fn failed_late_stamp(
+                remaining: Duration,
+            ) -> (DirectorRun, DirectorSweep, crate::broker::MessageRecord) {
+                let (mut run, mut sweep, message) = parked("late stamp failure", clip);
+                let id = message.message_id;
+                let deadline = run.parked_until(id).expect("live park");
+                run.fixture
+                    .conn
+                    .execute_batch(
+                        "CREATE TEMP TRIGGER refuse_late_stamp BEFORE UPDATE OF notified_at ON messages
+                         BEGIN SELECT RAISE(ABORT, 'late stamp failed'); END;",
+                    )
+                    .unwrap();
+                run.clock.advance(LATE_SUBMISSION_WINDOW - remaining);
+                reveal(&mut run.pane.state());
+                run.tick(&mut sweep);
+
+                assert_eq!(run.pane.submits(), 1);
+                assert_eq!(run.pane.typed_literals(), line(&message));
+                assert_eq!(run.typings(id), 1);
+                assert!(!run.notified(id));
+                assert_eq!(run.parked_until(id), Some(deadline));
+                assert_eq!(
+                    run.director_diagnostics(),
+                    [uncertain(&message, "storage_unavailable")]
+                );
+                assert_eq!(sweep.backoff_until(), None);
+
+                run.fixture
+                    .conn
+                    .execute_batch("DROP TRIGGER refuse_late_stamp")
+                    .unwrap();
+                (run, sweep, message)
+            }
+
+            #[test]
+            fn a_failed_late_stamp_reports_one_uncertainty_and_retries_at_the_next_pass() {
+                let (mut run, mut sweep, message) = failed_late_stamp(DIRECTOR_SWEEP_INTERVAL);
+                let id = message.message_id;
+                run.clock.advance(DIRECTOR_SWEEP_INTERVAL);
+                run.tick(&mut sweep);
+
+                let pointer = crate::runtime::preview::pointer_preview_line(&message);
+                assert_eq!(
+                    run.pane.typed_literals(),
+                    format!("{}{pointer}", line(&message))
+                );
+                assert_eq!(run.pane.submits(), 2);
+                assert_eq!(run.typings(id), 2);
+                assert!(run.notified(id));
+                assert_eq!(run.parked_until(id), None);
+            }
+
+            #[test]
+            fn a_poll_clears_the_park_after_a_failed_late_stamp_and_a_pending_probe() {
+                let (mut run, mut sweep, message) = failed_late_stamp(DIRECTOR_SWEEP_INTERVAL * 4);
+                let id = message.message_id;
+                let deadline = run
+                    .parked_until(id)
+                    .expect("the failed stamp leaves a park");
+                let typed = run.pane.typed_literals();
+                let uncertainty = uncertain(&message, "storage_unavailable");
+
+                run.clock.advance(DIRECTOR_SWEEP_INTERVAL);
+                run.tick(&mut sweep);
+                assert_eq!(
+                    crate::broker::get_message(&run.fixture.conn, id)
+                        .unwrap()
+                        .status,
+                    crate::broker::MessageStatus::InputRequired
+                );
+                assert_eq!(run.parked_until(id).as_deref(), Some(deadline.as_str()));
+                assert_eq!(
+                    run.director_diagnostics().as_slice(),
+                    std::slice::from_ref(&uncertainty)
+                );
+
+                let consumed = crate::broker::messaging::poll_messages(
+                    &run.fixture.conn,
+                    message.to_member_id,
+                )
+                .unwrap();
+                assert_eq!(consumed.len(), 1);
+                assert_eq!(consumed[0].message_id, id);
+                assert_eq!(consumed[0].status, crate::broker::MessageStatus::Completed);
+                assert_eq!(run.parked_until(id).as_deref(), Some(deadline.as_str()));
+
+                for _ in 0..2 {
+                    run.clock.advance(DIRECTOR_SWEEP_INTERVAL);
+                    run.tick(&mut sweep);
+                }
+                assert!(run.clock.wall_stamp() < deadline);
+                assert_eq!(run.parked_until(id), None);
+                assert_eq!(
+                    crate::broker::get_message(&run.fixture.conn, id).unwrap(),
+                    consumed[0]
+                );
+                assert!(!run.notified(id));
+                assert_eq!(run.typings(id), 1);
+                assert_eq!(run.pane.typed_literals(), typed);
+                assert_eq!(run.pane.submits(), 1);
+                let consumed_diagnostic =
+                    format!("director delivery: message {id} park ended: consumed");
+                assert_eq!(
+                    run.director_diagnostics(),
+                    [uncertainty, (consumed_diagnostic, 1)]
+                );
             }
 
             #[test]
@@ -11358,14 +12348,21 @@ mod tests {
             #[test]
             fn a_parked_preview_consumed_by_a_poll_ends_without_an_outcome() {
                 let (mut run, mut sweep, message) = parked("consumed while parked", clip);
-                run.fixture
-                    .conn
-                    .execute(
-                        "UPDATE messages SET status_state='completed' WHERE message_id=?1",
-                        [message.message_id],
-                    )
-                    .unwrap();
+                let consumed = crate::broker::messaging::poll_messages(
+                    &run.fixture.conn,
+                    message.to_member_id,
+                )
+                .unwrap();
+                assert_eq!(consumed.len(), 1);
+                assert_eq!(consumed[0].message_id, message.message_id);
                 run.tick_for(&mut sweep, 2);
+                assert_eq!(
+                    crate::broker::get_message(&run.fixture.conn, message.message_id).unwrap(),
+                    consumed[0]
+                );
+                assert_eq!(consumed[0].status, crate::broker::MessageStatus::Completed);
+                assert!(!run.notified(message.message_id));
+                assert_eq!(run.typings(message.message_id), 1);
                 assert_eq!(run.pane.submits(), 0, "no submit key");
                 assert_eq!(run.parked_until(message.message_id), None);
                 assert!(!has_uncertain(&run, &message));
@@ -11380,6 +12377,116 @@ mod tests {
                     "{:?}",
                     run.director_diagnostics()
                 );
+            }
+
+            #[test]
+            fn a_consumed_park_is_cleared_after_a_transient_storage_failure() {
+                let (mut run, mut sweep, message) = parked("retry consumed park cleanup", clip);
+                let id = message.message_id;
+                let deadline = run.parked_until(id).expect("live park");
+                let pane_events = run.pane.events();
+                let consumed = crate::broker::messaging::poll_messages(
+                    &run.fixture.conn,
+                    message.to_member_id,
+                )
+                .unwrap();
+                assert_eq!(consumed.len(), 1);
+                assert_eq!(consumed[0].message_id, id);
+                assert_eq!(consumed[0].status, crate::broker::MessageStatus::Completed);
+
+                run.fixture
+                    .conn
+                    .execute_batch(
+                        "CREATE TEMP TRIGGER refuse_consumed_clear
+                         BEFORE UPDATE OF preview_parked_until ON messages
+                         WHEN OLD.status_state='completed'
+                         BEGIN SELECT RAISE(ABORT, 'consumed park clear failed'); END;",
+                    )
+                    .unwrap();
+                run.clock.advance(Duration::from_secs(1));
+                run.tick(&mut sweep);
+                assert_eq!(run.parked_until(id).as_deref(), Some(deadline.as_str()));
+                let diagnostic = format!("director delivery: message {id} park ended: consumed");
+                assert!(
+                    run.director_diagnostics()
+                        .iter()
+                        .all(|(text, _)| text != &diagnostic)
+                );
+
+                run.fixture
+                    .conn
+                    .execute_batch("DROP TRIGGER refuse_consumed_clear")
+                    .unwrap();
+                run.clock.advance(Duration::from_secs(1));
+                run.tick_for(&mut sweep, 3);
+                assert_eq!(run.parked_until(id), None);
+                assert_eq!(
+                    crate::broker::get_message(&run.fixture.conn, id).unwrap(),
+                    consumed[0]
+                );
+                assert_eq!(run.typings(id), 1);
+                assert!(!run.notified(id));
+                assert_eq!(run.pane.events(), pane_events);
+                assert!(!has_uncertain(&run, &message));
+                assert!(run.director_diagnostics().contains(&(diagnostic, 1)));
+            }
+
+            #[test]
+            fn a_park_consumed_during_a_contradicting_capture_retries_its_failed_clear() {
+                let (mut run, mut sweep, message) = parked("polled during capture", clip);
+                let id = message.message_id;
+                let deadline = run.parked_until(id).expect("live park");
+                let typed = run.pane.typed_literals();
+                run.fixture
+                    .conn
+                    .execute_batch(
+                        "CREATE TEMP TRIGGER refuse_consumed_clear
+                         BEFORE UPDATE OF preview_parked_until ON messages
+                         WHEN OLD.status_state='completed'
+                         BEGIN SELECT RAISE(ABORT, 'consumed park clear failed'); END;",
+                    )
+                    .unwrap();
+                {
+                    let path = run.fixture.conn.path().unwrap().to_owned();
+                    let mut state = run.pane.state();
+                    reveal(&mut state);
+                    state.typed = "an unrelated draft".into();
+                    state.poll_on_capture = Some((path, message.to_member_id));
+                }
+                run.clock.advance(Duration::from_secs(1));
+                run.tick(&mut sweep);
+
+                let consumed = crate::broker::get_message(&run.fixture.conn, id).unwrap();
+                assert_eq!(consumed.status, crate::broker::MessageStatus::Completed);
+                assert_eq!(run.parked_until(id).as_deref(), Some(deadline.as_str()));
+                let diagnostic = format!("director delivery: message {id} park ended: consumed");
+                let diagnostics = run.director_diagnostics();
+                assert!(
+                    diagnostics
+                        .iter()
+                        .any(|(text, _)| text.contains("consumed park clear failed")),
+                    "the trigger rejected the capture's settlement: {diagnostics:?}"
+                );
+                assert!(diagnostics.iter().all(|(text, _)| text != &diagnostic));
+
+                run.fixture
+                    .conn
+                    .execute_batch("DROP TRIGGER refuse_consumed_clear")
+                    .unwrap();
+                run.clock.advance(Duration::from_secs(1));
+                run.tick_for(&mut sweep, 3);
+
+                assert_eq!(run.parked_until(id), None);
+                assert_eq!(
+                    crate::broker::get_message(&run.fixture.conn, id).unwrap(),
+                    consumed
+                );
+                assert_eq!(run.typings(id), 1);
+                assert!(!run.notified(id));
+                assert_eq!(run.pane.typed_literals(), typed);
+                assert_eq!(run.pane.submits(), 0);
+                assert!(!has_uncertain(&run, &message));
+                assert!(run.director_diagnostics().contains(&(diagnostic, 1)));
             }
 
             #[test]

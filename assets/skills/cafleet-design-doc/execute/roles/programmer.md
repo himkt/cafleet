@@ -41,19 +41,21 @@ Read the `<!-- completed: YYYY-MM-DDTHH:MM -->` timestamps, verify the `**Progre
 
 ### Implementation (TDD)
 
-On `ready (paragraph-Implementation > Step N)`:
+Use the assigned step's full heading in `<step pointer>`, for example `paragraph-Implementation > Step 2: Retry on timeout`.
+
+On `ready (<step pointer>)`:
 
 1. Read the step description and checkbox items at the pointer.
 2. In a TDD team, locate the Director-committed tests with `git log <base>..HEAD --name-only`, reading the whole range: inline test modules (such as Rust `#[cfg(test)]`) live in the source files they cover. Read them for the expected behavior and interfaces.
 3. Implement until every test for the step passes, running them yourself. Fix implementation bugs and re-run; escalate a suspected test defect per [Escalation](#escalation-test-defect).
 4. In one edit, check the box, set its timestamp and update the Progress counter.
-5. Send `complete (paragraph-Implementation > Step N)`, optionally with a summary such as `— 12 tests pass`. When blocked, send `blocked (paragraph-Implementation > Step N)` with a `COMMENT(programmer): <note>` marker at that pointer.
-6. On `ready (paragraph-Implementation > Step N)` or `ready (<file>:<line>)`, fix the standing `COMMENT(director)` markers there, re-run tests, remove the markers and reply `addressed` with the same pointer.
+5. Send `complete (<step pointer>)`, optionally with a summary such as `— 12 tests pass`. When blocked, send `blocked (<step pointer>)` with a `COMMENT(programmer): <note>` marker at that pointer.
+6. On `ready (<step pointer>)` or `ready (<file>:<line>)`, fix the standing `COMMENT(director)` markers there, re-run tests, remove the markers and reply `addressed` with the same pointer.
 
 ## Escalation (Test Defect)
 
 When your implementation matches the design doc but a test expects otherwise:
 
-1. At the `paragraph-Implementation > Step N` you escalate from, write `COMMENT(programmer): test <test-name> expects X but design doc says Y; please arbitrate`, stating the failure, the design-doc section supporting your implementation (it may cite a `paragraph-Specification > <…>` heading) and what the test expects.
-2. Send `escalating (paragraph-Implementation > Step N)` and stop.
-3. The Director writes a `COMMENT(director): <decision> — <rationale>` marker at that paragraph and sends `ready (paragraph-Implementation > Step N)` to you or the Tester. If you receive it, act on the marker and reply `addressed (paragraph-Implementation > Step N)`.
+1. At the `<step pointer>` you escalate from, write `COMMENT(programmer): test <test-name> expects X but design doc says Y; please arbitrate`, stating the failure, the design-doc section supporting your implementation (it may cite a `paragraph-Specification > <…>` heading) and what the test expects.
+2. Send `escalating (<step pointer>)` and stop.
+3. The Director writes a `COMMENT(director): <decision> — <rationale>` marker at that paragraph and sends `ready (<step pointer>)` to you or the Tester. If you receive it, act on the marker and reply `addressed (<step pointer>)`.

@@ -17,7 +17,7 @@ Messages follow [coordination](../../reference/coordination.md). The Programmer 
 
 ## Review Process
 
-On `ready (doc)`, read the design document and the full diff, run the checks you need, write one marker per logical issue stating what should change, and report a signal. Tag each marker:
+On `ready (doc)`, read the design document, the full diff and `VERIFICATION EVIDENCE` from your prompt. Open the supplied absolute evidence path or review the supplied sanitized broker content and message ID. Trace each required criterion to its command, result and observation. Run the checks you need, write one marker per logical issue stating what should change, and report a signal. Tag each marker:
 
 | Tag | Meaning |
 |---|---|
