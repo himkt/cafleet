@@ -18,6 +18,7 @@ async function host(storage = new Map()) {
   const goalKey = `goal/${sessionID}`
   const entries = new Map()
   const items = []
+  const attempts = []
   const faults = {}
   let command, contextHook
 
@@ -47,11 +48,13 @@ async function host(storage = new Map()) {
       instructions: { entry: {
         put({ key, value }) {
           inject("put")
+          if (storage.get(goalKey)?.status === "paused") inject("pauseInstruction")
           entries.set(key, value)
         },
         remove: ({ key }) => entries.delete(key),
       } },
       synthetic(input) {
+        attempts.push(input)
         inject("before")
         const item = { ...input, id: String(items.length + 1) }
         items.push(item)
@@ -67,7 +70,7 @@ async function host(storage = new Map()) {
   })
 
   return {
-    storage, entries, items, faults,
+    storage, entries, items, attempts, faults,
     command: text => command.execute({ sessionID, prompt: { text } }),
     goal: () => storage.get(goalKey),
     async inContext(item) {
@@ -93,6 +96,7 @@ for (const operation of ["set", "resume"]) {
       await assert.rejects(h.command(operation === "set" ? "original objective" : "resume"), error => error === primary)
       const paused = h.goal()
       assert.equal(paused.status, "paused")
+      assert.ok(paused.generation > h.attempts.at(-1).metadata.cafleetGoalGeneration)
       assert.equal(paused.objective, "original objective")
       assert.equal(paused.continuations, 1)
       assert.equal(h.entries.size, 1)
@@ -100,7 +104,6 @@ for (const operation of ["set", "resume"]) {
       assert.equal(h.items.length, priorCount + Number(fault === "after"))
       const stale = fault === "after" ? h.items.at(-1) : undefined
       if (stale) {
-        assert.ok(paused.generation > stale.metadata.cafleetGoalGeneration)
         assert.equal(await h.inContext(stale), 0)
       }
       await h.command("resume")
@@ -118,19 +121,22 @@ for (const operation of ["set", "resume"]) {
   }
 }
 
-test("a failed pause reports the storage failure and propagates the queue failure", async t => {
-  const h = await host()
-  const primary = Error("queue rejected")
-  const secondary = Error("pause write failed")
-  const diagnostic = t.mock.method(console, "error", () => {})
-  h.faults.before = primary
-  h.faults.pause = secondary
-  await assert.rejects(h.command("objective"), error => error === primary)
-  assert.ok(diagnostic.mock.calls.some(call => call.arguments.some(value => String(value).includes(secondary.message))))
-  await h.command("status")
-  assert.match(h.items.at(-1).text, /"status":"active"/)
-  assert.equal(h.goal().continuations, 1)
-})
+for (const [fault, expectedStatus] of [["pause", "active"], ["pauseInstruction", "paused"]]) {
+  test(`a ${fault} write failure reports both causes and preserves the durable goal`, async t => {
+    const h = await host()
+    const primary = Error("queue rejected")
+    const secondary = Error("pause write failed")
+    const diagnostic = t.mock.method(console, "error", () => {})
+    h.faults.before = primary
+    h.faults[fault] = secondary
+    await assert.rejects(h.command("objective"), error => error === primary)
+    assert.ok(diagnostic.mock.calls.some(call => call.arguments.some(value => String(value).includes(secondary.message))))
+    await h.command("status")
+    assert.equal(h.goal().status, expectedStatus)
+    assert.equal(h.items.at(-1).text, `[cafleet goal] status: ${JSON.stringify(h.goal())}`)
+    assert.equal(h.goal().continuations, 1)
+  })
+}
 
 for (const fault of ["read", "put"]) {
   test(`first touch retries a failed ${fault} on the next command`, async () => {
@@ -150,7 +156,7 @@ for (const fault of ["read", "put"]) {
 }
 
 for (const status of ["absent", "paused"]) {
-  test(`first touch leaves a ${status} goal without an active instruction`, async () => {
+  test(`first touch restores no active instruction when the goal is ${status}`, async () => {
     const original = await host()
     if (status === "paused") {
       await original.command("objective")
