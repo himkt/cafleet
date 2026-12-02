@@ -1,6 +1,6 @@
 # Reduce duplicate maintenance in CAFleet
 
-**Status**: In Progress
+**Status**: Complete
 **Progress**: 12/12 tasks complete
 **Last Updated**: 2026-12-02
 
@@ -113,8 +113,8 @@ Record the implementation base commit. Use `git diff --name-only <base> <result>
 
 ### Step 3: Compile the normative SQL
 
-- [x] Implement §8 extraction and its rebuild trigger in the existing build script, then include its generated SQL at the current database initialization entry point. <!-- completed: 2026-12-02T11:18 -->
-- [x] Compare SQL bytes and fresh schema records, exercise malformed boundaries and incremental recovery, and run the initialization and compatibility cases. <!-- completed: 2026-12-02T11:18 -->
+- [x] Implement §8 extraction and its rebuild trigger in the existing build script, then include its generated SQL at the current database initialization entry point. <!-- completed: 2026-12-02T11:24 -->
+- [x] Compare SQL bytes and fresh schema records, exercise malformed boundaries and incremental recovery, and run the initialization and compatibility cases. <!-- completed: 2026-12-02T11:26 -->
 
 ### Step 4: Simplify the selected fixtures and selector
 
@@ -124,8 +124,8 @@ Record the implementation base commit. Use `git diff --name-only <base> <result>
 
 ### Step 5: Verify the complete change
 
-- [x] Run `mise //:test`, `mise //:lint` and `mise //docs:build` on the resulting checkout. Record actual results and the role-walkthrough evidence. <!-- completed: 2026-12-02T11:18 -->
-- [x] Audit the tracked diff and report the measured package deltas, separate design record and recorder timing against the recorded baseline. <!-- completed: 2026-12-02T11:19 -->
+- [x] Run `mise //:test`, `mise //:lint` and `mise //docs:build` on the resulting checkout. Record actual results and the role-walkthrough evidence. <!-- completed: 2026-12-02T11:26 -->
+- [x] Audit the tracked diff and report the measured package deltas, separate design record and recorder timing against the recorded baseline. <!-- completed: 2026-12-02T11:26 -->
 
 ### Verification record
 
