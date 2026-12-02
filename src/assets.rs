@@ -392,6 +392,25 @@ mod tests {
     }
 
     #[test]
+    fn installed_opencode_extension_recovers_goal_commands_and_instructions() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = agent_paths(&|_| Ok(None), home.path(), CodingAgent::Opencode).unwrap();
+        install_agent(CodingAgent::Opencode, &paths, &mut Vec::new()).unwrap();
+        let extension = paths.extension.unwrap().dir.join("cafleet.ts");
+        let result = std::process::Command::new("node")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/opencode-goal.mjs"))
+            .arg(extension)
+            .output()
+            .expect("project tests use the Node toolchain pinned in mise.toml");
+        assert!(
+            result.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    #[test]
     fn installation_prints_skills_then_presets_then_extensions() {
         let home = tempfile::tempdir().unwrap();
         for agent in CodingAgent::all() {
