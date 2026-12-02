@@ -1402,6 +1402,16 @@ impl DirectorSweepThread {
                     clock.sleep(DIRECTOR_SWEEP_IDLE);
                 }
             }
+            if let Some(conn) = conn.as_mut()
+                && sweep.parked.is_some()
+            {
+                let shutdown = shutting_down
+                    .lock()
+                    .expect("the shutdown deadline lock is never poisoned")
+                    .expect("stop publishes the shutdown deadline");
+                let remaining = shutdown.saturating_duration_since(clock.now());
+                sweep.end_park(conn, Instant::now() + remaining, "runner_stopped");
+            }
         });
         Self {
             stop,
@@ -1786,15 +1796,13 @@ enum DirectorOutcome {
 /// A Director preview typed into the pane and parked for late submission until `until`.
 #[derive(Clone)]
 struct DirectorPark {
-    message_id: i64,
+    reservation: storage::PreviewReservation,
     placement: broker::Placement,
     literal: String,
     submit: Vec<u8>,
     cause: &'static str,
     until: Instant,
     awaiting_render: bool,
-    /// The parked typing is the message's second, so an uncertain end stamps it.
-    second: bool,
 }
 
 /// A held head's continuous hold, reported once when it reaches [`DIRECTOR_HELD_REPORT`].
@@ -1970,27 +1978,29 @@ impl DirectorSweep {
         {
             return Ok(());
         }
-        if typings == 2 {
-            let cause = if parked.is_some() {
-                "runner_stopped"
-            } else {
-                "typings_exhausted"
+        if let Some(parked_until) = parked {
+            let reservation = storage::PreviewReservation {
+                message_id,
+                typings,
+                parked_until,
             };
-            self.abandon(conn, storage_until(deadline), message_id, cause);
-            return Ok(());
-        }
-        if parked.is_some() {
-            if with_database_deadline(conn, storage_until(deadline), |conn| {
-                storage::clear_preview_park(conn, message_id)
-            })
-            .is_err()
-            {
-                self.storage_hold(message_id);
+            let pending = self.settle_park(
+                conn,
+                storage_until(deadline),
+                &reservation,
+                Some("runner_stopped"),
+            );
+            if !pending || typings == 2 {
                 return Ok(());
             }
-            self.record(&format!(
-                "director delivery: message {message_id} uncertain: runner_stopped"
-            ));
+        } else if typings == 2 {
+            self.abandon(
+                conn,
+                storage_until(deadline),
+                message_id,
+                "typings_exhausted",
+            );
+            return Ok(());
         }
         let mut counted = None;
         let mut count = || {
@@ -2073,14 +2083,17 @@ impl DirectorSweep {
                 }) {
                     Ok(true) => {
                         self.parked = Some(DirectorPark {
-                            message_id,
+                            reservation: storage::PreviewReservation {
+                                message_id,
+                                typings: counted.expect("a parked preview reserved a typing"),
+                                parked_until: until,
+                            },
                             placement: target.placement.clone(),
                             literal,
                             submit,
                             cause,
                             until: self.clock.now() + crate::runtime::input::LATE_SUBMISSION_WINDOW,
                             awaiting_render,
-                            second,
                         });
                     }
                     Ok(false) => self.record(&format!(
@@ -2101,15 +2114,7 @@ impl DirectorSweep {
     /// stamps the message.
     fn end_park(&mut self, conn: &mut Connection, storage_deadline: Instant, cause: &str) {
         let park = self.parked.take().expect("a park ends only while parked");
-        if park.second {
-            self.abandon(conn, storage_deadline, park.message_id, cause);
-        } else {
-            self.clear_park(conn, storage_deadline, park.message_id);
-            self.record(&format!(
-                "director delivery: message {} uncertain: {cause}",
-                park.message_id
-            ));
-        }
+        self.settle_park(conn, storage_deadline, &park.reservation, Some(cause));
     }
 
     /// Stamps a message that ends its typings uncertain, so the head advances; it stays
@@ -2134,16 +2139,54 @@ impl DirectorSweep {
         }
     }
 
-    /// Clears a message's park; a storage failure leaves the column for the runner that
-    /// selects the head after it lapses, and is diagnosed.
-    fn clear_park(&self, conn: &mut Connection, storage_deadline: Instant, message_id: i64) {
-        if let Err(cause) = with_database_deadline(conn, storage_deadline, |conn| {
-            storage::clear_preview_park(conn, message_id)
+    /// Returns true when this reservation settled a pending message.
+    fn settle_park(
+        &mut self,
+        conn: &mut Connection,
+        storage_deadline: Instant,
+        reservation: &storage::PreviewReservation,
+        uncertain: Option<&str>,
+    ) -> bool {
+        let message_id = reservation.message_id;
+        let stamp_pending = uncertain.is_none() || reservation.typings == 2;
+        match with_database_deadline(conn, storage_deadline, |conn| {
+            reservation.settle(conn, &self.run.owner(), stamp_pending)
         }) {
-            self.record(&format!(
-                "director delivery: storage unavailable: {}",
-                cause.message()
-            ));
+            Ok(Some(broker::MessageStatus::InputRequired)) => {
+                if stamp_pending {
+                    self.held = None;
+                }
+                if let Some(cause) = uncertain {
+                    let result = if stamp_pending {
+                        "abandoned after pointer retry"
+                    } else {
+                        "uncertain"
+                    };
+                    self.record(&format!(
+                        "director delivery: message {message_id} {result}: {cause}"
+                    ));
+                } else {
+                    self.backoff = SWEEP_BACKOFF_FLOOR;
+                    self.backoff_until = None;
+                }
+                true
+            }
+            Ok(Some(broker::MessageStatus::Completed)) => {
+                self.record(&format!(
+                    "director delivery: message {message_id} park ended: consumed"
+                ));
+                false
+            }
+            Ok(None) => false,
+            Err(cause) => {
+                if uncertain.is_none() {
+                    self.record(&format!(
+                        "director delivery: message {message_id} uncertain: storage_unavailable"
+                    ));
+                }
+                self.storage_unavailable(&cause);
+                false
+            }
         }
     }
 
@@ -2160,25 +2203,27 @@ impl DirectorSweep {
         let storage_until =
             |at: Instant| Instant::now() + at.saturating_duration_since(clock.now());
         let park = self.parked.clone().expect("a parked preview");
-        let message_id = park.message_id;
-        let message = match with_database_deadline(conn, storage_until(deadline), |conn| {
-            crate::broker::get_message(conn, message_id)
+        let message_id = park.reservation.message_id;
+        match with_database_deadline(conn, storage_until(deadline), |conn| {
+            park.reservation.status(conn)
         }) {
-            Ok(message) => message,
+            Ok(Some(broker::MessageStatus::InputRequired)) => {}
+            Ok(Some(broker::MessageStatus::Completed)) => {
+                self.end_park(conn, storage_until(deadline), park.cause);
+                return Ok(());
+            }
+            Ok(None) => {
+                self.parked = None;
+                return Ok(());
+            }
             Err(_) => {
                 self.back_off(self.clock.now());
                 return Ok(());
             }
-        };
-        if message.status != crate::broker::MessageStatus::InputRequired {
-            self.parked = None;
-            self.clear_park(conn, storage_until(deadline), message_id);
-            self.record(&format!(
-                "director delivery: message {message_id} park ended: consumed"
-            ));
-            return Ok(());
         }
-        if self.clock.now() >= park.until {
+        let expired =
+            || clock.now() >= park.until || clock.wall_stamp() >= park.reservation.parked_until;
+        if expired() {
             self.end_park(conn, storage_until(deadline), park.cause);
             return Ok(());
         }
@@ -2223,20 +2268,37 @@ impl DirectorSweep {
         if locked.observation.comparison != Some(CompareOutcome::Complete) || stopped() {
             return Ok(());
         }
-        if pane.delivery.composer_locator().is_some() {
-            let rechecked = with_database_deadline(conn, storage_until(deadline), |conn| {
-                director_target(conn, &self.run, &self.catalog)
-            });
-            match rechecked {
-                Ok(Some(head))
-                    if head.message.message_id == message_id
-                        && head.placement == park.placement => {}
-                Ok(_) => return Ok(()),
-                Err(_) => {
-                    self.storage_hold(message_id);
-                    return Ok(());
-                }
+        let rechecked = with_database_deadline(conn, storage_until(deadline), |conn| {
+            let tx = conn.transaction()?;
+            storage::validate_owner(&tx, &self.run.owner())?;
+            let status = park.reservation.status(&tx)?;
+            let target = director_target(&tx, &self.run, &self.catalog)?;
+            tx.commit()?;
+            Ok((status, target))
+        });
+        match rechecked {
+            Ok((None, _)) => {
+                self.parked = None;
+                return Ok(());
             }
+            Ok((Some(broker::MessageStatus::Completed), _)) => {
+                self.end_park(conn, storage_until(deadline), park.cause);
+                return Ok(());
+            }
+            Ok((Some(broker::MessageStatus::InputRequired), Some(head)))
+                if head.message.message_id == message_id && head.placement == park.placement => {}
+            Ok(_) => return Ok(()),
+            Err(_) => {
+                self.storage_hold(message_id);
+                return Ok(());
+            }
+        }
+        if expired() {
+            self.end_park(conn, storage_until(deadline), park.cause);
+            return Ok(());
+        }
+        if stopped() || clock.now() >= deadline {
+            return Ok(());
         }
         let outcome = self.submit_and_verify(
             &pane,
@@ -2249,22 +2311,7 @@ impl DirectorSweep {
         match outcome {
             DirectorOutcome::Delivered => {
                 self.parked = None;
-                let stamped = with_database_deadline(conn, storage_until(deadline), |conn| {
-                    crate::broker::runtime::stamp_director_preview(
-                        conn,
-                        &self.run.owner(),
-                        message_id,
-                    )
-                });
-                if stamped.is_ok() {
-                    self.backoff = SWEEP_BACKOFF_FLOOR;
-                    self.backoff_until = None;
-                    self.held = None;
-                } else {
-                    self.record(&format!(
-                        "director delivery: message {message_id} uncertain: storage_unavailable"
-                    ));
-                }
+                self.settle_park(conn, storage_until(deadline), &park.reservation, None);
             }
             DirectorOutcome::Uncertain(cause) => {
                 self.end_park(conn, storage_until(deadline), cause);

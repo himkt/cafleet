@@ -642,6 +642,69 @@ pub(crate) fn stamp_director_preview(
     })
 }
 
+#[derive(Clone)]
+pub(crate) struct PreviewReservation {
+    pub(crate) message_id: i64,
+    pub(crate) typings: u8,
+    pub(crate) parked_until: String,
+}
+
+impl PreviewReservation {
+    pub(crate) fn status(
+        &self,
+        conn: &Connection,
+    ) -> Result<Option<crate::broker::MessageStatus>, CafleetError> {
+        Ok(conn
+            .query_row(
+                "SELECT status_state FROM messages
+             WHERE message_id=?1 AND preview_typings=?2 AND preview_parked_until=?3
+               AND (status_state='completed' OR notified_at IS NULL)",
+                params![self.message_id, self.typings, self.parked_until],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn settle(
+        &self,
+        conn: &mut Connection,
+        owner: &RunOwner,
+        stamp_pending: bool,
+    ) -> Result<Option<crate::broker::MessageStatus>, CafleetError> {
+        use crate::broker::MessageStatus;
+
+        owned_transaction(conn, owner, |conn, run| {
+            let message = crate::broker::messaging::get_message(conn, self.message_id)?;
+            require(
+                message.to_member_id == run.director_member_id,
+                "message_id",
+                "director preview recipient changed",
+            )?;
+            let changed = if stamp_pending && message.status == MessageStatus::InputRequired {
+                conn.execute(
+                    "UPDATE messages SET notified_at=?4, preview_parked_until=NULL
+                     WHERE message_id=?1 AND preview_typings=?2 AND preview_parked_until=?3
+                       AND status_state='input_required' AND notified_at IS NULL",
+                    params![
+                        self.message_id,
+                        self.typings,
+                        self.parked_until,
+                        now_stamp()
+                    ],
+                )?
+            } else {
+                conn.execute(
+                    "UPDATE messages SET preview_parked_until=NULL
+                     WHERE message_id=?1 AND preview_typings=?2 AND preview_parked_until=?3
+                       AND (status_state='completed' OR notified_at IS NULL)",
+                    params![self.message_id, self.typings, self.parked_until],
+                )?
+            };
+            Ok((changed == 1).then_some(message.status))
+        })
+    }
+}
+
 pub(crate) const UNRESOLVED_INPUT: &str = "(state IN ('in_progress','accepted','uncertain') OR (state='ready' AND deferred_at IS NOT NULL))";
 
 pub(super) fn require_capacity(conn: &Connection, run_id: i64) -> Result<(), CafleetError> {
