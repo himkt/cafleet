@@ -1701,6 +1701,49 @@ mod tests {
     }
 
     #[test]
+    fn blank_herdr_root_pane_ids_retain_unconfirmed_cleanup_without_targeting_a_pane() {
+        use crate::multiplexer::test_support::{FakeRunner, herdr_envelope, herdr_error_stderr};
+        use crate::multiplexer::{MuxBackend, RunError};
+
+        for pane_id in ["", " \t"] {
+            let (mut fixture, host, deadline) = launch_case();
+            let runner = FakeRunner::with_binary("herdr");
+            runner.respond(Ok(herdr_envelope(json!({
+                "tab": {"tab_id": "w4:t1"}, "root_pane": {"pane_id": pane_id}
+            }))));
+            for _ in 0..2 {
+                runner.respond(Err(RunError::Failed {
+                    stderr: herdr_error_stderr("pane_not_found"),
+                }));
+            }
+            runner.respond(Ok(herdr_envelope(json!({"panes": []}))));
+            let target = PaneTarget::NewWindow {
+                session: "w4".into(),
+                window_name: "main".into(),
+            };
+            let mux = MuxBackend::Herdr.for_server("fixture-server", runner.clone());
+            let mut native = NativeLaunchHost::new(&*mux, &target, "/", host.clock);
+            let error =
+                require_launch_error(launch_backend(&mut fixture, &mut native, deadline, "codex"));
+            let run = pending_run(&fixture);
+            assert_compensated(&fixture, &run, pane_id);
+            let calls = runner.run_argvs();
+            let operations: Vec<_> = calls.iter().map(|argv| argv[3..5].join(" ")).collect();
+            assert_eq!(
+                run.cleanup_state, CleanupState::Incomplete,
+                "root pane {pane_id:?}: {operations:?}, diagnostics={:?}, {error}",
+                run.cleanup_diagnostics_json
+            );
+            assert_eq!(
+                run.cleanup_diagnostics_json,
+                Some(json!(["pane ID unknown; pane cleanup unconfirmed"])),
+                "root pane {pane_id:?}"
+            );
+            assert_eq!(operations, ["tab create"], "root pane {pane_id:?}");
+        }
+    }
+
+    #[test]
     fn runner_creation_allocates_member_and_run_in_one_transaction_or_rolls_both_back() {
         let mut fixture = Fixture::new();
         let (member, settings) = inputs(&fixture);
