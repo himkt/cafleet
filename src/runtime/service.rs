@@ -12077,6 +12077,64 @@ mod tests {
             }
 
             #[test]
+            fn a_park_consumed_during_a_contradicting_capture_retries_its_failed_clear() {
+                let (mut run, mut sweep, message) = parked("polled during capture", clip);
+                let id = message.message_id;
+                let deadline = run.parked_until(id).expect("live park");
+                let typed = run.pane.typed_literals();
+                run.fixture
+                    .conn
+                    .execute_batch(
+                        "CREATE TEMP TRIGGER refuse_consumed_clear
+                         BEFORE UPDATE OF preview_parked_until ON messages
+                         WHEN OLD.status_state='completed'
+                         BEGIN SELECT RAISE(ABORT, 'consumed park clear failed'); END;",
+                    )
+                    .unwrap();
+                {
+                    let path = run.fixture.conn.path().unwrap().to_owned();
+                    let mut state = run.pane.state();
+                    reveal(&mut state);
+                    state.typed = "an unrelated draft".into();
+                    state.poll_on_capture = Some((path, message.to_member_id));
+                }
+                run.clock.advance(Duration::from_secs(1));
+                run.tick(&mut sweep);
+
+                let consumed = crate::broker::get_message(&run.fixture.conn, id).unwrap();
+                assert_eq!(consumed.status, crate::broker::MessageStatus::Completed);
+                assert_eq!(run.parked_until(id).as_deref(), Some(deadline.as_str()));
+                let diagnostic = format!("director delivery: message {id} park ended: consumed");
+                let diagnostics = run.director_diagnostics();
+                assert!(
+                    diagnostics
+                        .iter()
+                        .any(|(text, _)| text.contains("consumed park clear failed")),
+                    "the trigger rejected the capture's settlement: {diagnostics:?}"
+                );
+                assert!(diagnostics.iter().all(|(text, _)| text != &diagnostic));
+
+                run.fixture
+                    .conn
+                    .execute_batch("DROP TRIGGER refuse_consumed_clear")
+                    .unwrap();
+                run.clock.advance(Duration::from_secs(1));
+                run.tick_for(&mut sweep, 3);
+
+                assert_eq!(run.parked_until(id), None);
+                assert_eq!(
+                    crate::broker::get_message(&run.fixture.conn, id).unwrap(),
+                    consumed
+                );
+                assert_eq!(run.typings(id), 1);
+                assert!(!run.notified(id));
+                assert_eq!(run.pane.typed_literals(), typed);
+                assert_eq!(run.pane.submits(), 0);
+                assert!(!has_uncertain(&run, &message));
+                assert!(run.director_diagnostics().contains(&(diagnostic, 1)));
+            }
+
+            #[test]
             fn a_park_that_outlasts_the_window_ends_uncertain_with_its_cause() {
                 type Setup = fn(&mut PaneState);
                 let cases: [(&str, Setup, &str); 2] = [
