@@ -1,7 +1,7 @@
 # Reduce duplicate maintenance in CAFleet
 
 **Status**: In Progress
-**Progress**: 5/12 tasks complete
+**Progress**: 7/12 tasks complete
 **Last Updated**: 2026-12-02
 
 ## Overview
@@ -12,7 +12,7 @@ Give each reviewed detector expectation, executable database schema and repeated
 
 - [x] Every regression case and independent assertion from the two Claude classification tables has a named surviving check. Replaying the original bundled data succeeds, a deliberately wrong expected key fails at the original path, and the recorder fills only missing expectations.
 - [x] Each reader journey in the prose ownership table reaches the same command, decision, evidence and recovery action. The site builds, its affected links resolve, and deployed agent instructions work from the installed skill tree alone.
-- [ ] The executable DDL comes from SPEC §8. Its SQL body, schema records and application ID match the baseline, and malformed extraction boundaries fail the build with a diagnostic identifying the schema source.
+- [x] The executable DDL comes from SPEC §8. Its SQL body, schema records and application ID match the baseline, and malformed extraction boundaries fail the build with a diagnostic identifying the schema source.
 - [ ] The capture cases produce the same ordered records and command bytes. Park/shutdown and late-render scenarios preserve their distinct stimuli and outcomes. Planned and fallback delivery produce the baseline method, reason and byte sequence.
 - [ ] The required Rust tests, lint and site build pass. The final diff is within the paths and edits below and reports actual net lines and bytes by package, separately from this design record.
 
@@ -113,8 +113,8 @@ Record the implementation base commit. Use `git diff --name-only <base> <result>
 
 ### Step 3: Compile the normative SQL
 
-- [ ] Implement §8 extraction and its rebuild trigger in the existing build script, then include its generated SQL at the current database initialization entry point. <!-- completed: -->
-- [ ] Compare SQL bytes and fresh schema records, exercise malformed boundaries and incremental recovery, and run the initialization and compatibility cases. <!-- completed: -->
+- [x] Implement §8 extraction and its rebuild trigger in the existing build script, then include its generated SQL at the current database initialization entry point. <!-- completed: 2026-12-02T10:39 -->
+- [x] Compare SQL bytes and fresh schema records, exercise malformed boundaries and incremental recovery, and run the initialization and compatibility cases. <!-- completed: 2026-12-02T10:39 -->
 
 ### Step 4: Simplify the selected fixtures and selector
 
