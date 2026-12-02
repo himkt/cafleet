@@ -1198,18 +1198,28 @@ impl RunnerLoop<'_> {
     }
 
     fn health(&mut self) -> Result<Value> {
+        #[cfg(test)]
+        let before = crate::runtime::transport::test_support::SNAPSHOT_COUNT.get();
         let child = self.run.child_process()?;
         let observation = self
             .started
             .then(|| self.native.controller.health(self.native.writer));
-        serde_json::to_value(HealthSnapshot {
+        let health = HealthSnapshot {
             identity: ControlIdentity::from_run(&self.run),
             runner: self.process.clone(),
             child,
             output_seq: self.native.transport.screen_seq(),
             observation,
-        })
-        .map_err(io_error)
+        };
+        #[cfg(test)]
+        {
+            let record = Path::new(&self.run.runtime_path).join(test_support::HEALTH_SNAPSHOTS);
+            if record.is_file() {
+                let count = crate::runtime::transport::test_support::SNAPSHOT_COUNT.get() - before;
+                std::fs::write(record, count.to_string()).map_err(io_error)?;
+            }
+        }
+        serde_json::to_value(health).map_err(io_error)
     }
 
     fn tick_running(&mut self) -> Result<ControlFlow<ShutdownDeadlines, TransportProgress>> {
@@ -3188,6 +3198,7 @@ pub(crate) mod test_support {
     pub(crate) const DESCRIPTOR_ENV: &str = "CAFLEET_REVIEW_RUNNER_DESCRIPTOR";
     pub(crate) const SERVICES_ENV: &str = "CAFLEET_REVIEW_TEST_SERVICES";
     pub(crate) const DATABASE_ENV: &str = "CAFLEET_REVIEW_RUNNER_DATABASE_URL";
+    pub(super) const HEALTH_SNAPSHOTS: &str = "health-snapshot-count";
     pub(crate) fn wire_frame(value: &Value) -> Vec<u8> {
         let body = serde_json::to_vec(value).unwrap();
         assert!(body.len() <= 65536);
@@ -6067,15 +6078,22 @@ mod tests {
             let mut fixture = ServiceFixture::new(false);
             fixture.start_running();
             fixture.read_until("review-native-ready\r\n");
-            let initial_sequence = fixture.health().output_seq;
+            let record = fixture._artifacts.paths.run_dir.join(HEALTH_SNAPSHOTS);
+            let health_sequence = |fixture: &mut ServiceFixture| {
+                std::fs::write(&record, b"pending").unwrap();
+                let sequence = fixture.health().output_seq;
+                assert_eq!(std::fs::read_to_string(&record).unwrap(), "0");
+                sequence
+            };
+            let initial_sequence = health_sequence(&mut fixture);
             let initial_bytes = fixture.output.len();
             fixture.assert_manual_io();
             fixture.read_until("review-answer=literal '$x' `bytes`\r\n");
             let new_bytes = u64::try_from(fixture.output.len() - initial_bytes).unwrap();
             assert!(new_bytes > 0);
             let sequence = initial_sequence + new_bytes;
-            assert_eq!(fixture.health().output_seq, sequence);
-            assert_eq!(fixture.health().output_seq, sequence);
+            assert_eq!(health_sequence(&mut fixture), sequence);
+            assert_eq!(health_sequence(&mut fixture), sequence);
             fixture.finish();
         }
 
@@ -9486,6 +9504,72 @@ mod tests {
             }
 
             #[test]
+            fn stop_and_join_clips_an_active_park_settlement_wait() {
+                let mut run = DirectorRun::new();
+                let message = run.report("shutdown during park settlement");
+                let id = message.message_id;
+                run.set_typings(id, 1);
+                let (parked, persisted) = mpsc::channel();
+                let (release, resume) = mpsc::channel();
+                let (busy, waiting) = mpsc::channel();
+                let (events, recorded) = mpsc::channel();
+                let clock = Arc::new(BetweenPasses {
+                    clock: run.clock.clone(),
+                    path: database_path(&run),
+                    message_id: id,
+                    parked,
+                    resume: Mutex::new(resume),
+                });
+                let thread = DirectorSweepThread::start_with_runner(
+                    run.url(),
+                    run.fixture.run.clone(),
+                    delivering(),
+                    clock.clone(),
+                    run.diagnostics.clone(),
+                    move || {
+                        crate::db::test_support::DATABASE_BUSY.with(|hook| {
+                            assert!(
+                                hook.replace(Some(Box::new(move || busy.send(()).unwrap())))
+                                    .is_none()
+                            );
+                        });
+                        let pane = FakePane::new();
+                        pane.state().visible_prefix = Some(20);
+                        pane.state().clip_footer = true;
+                        Rc::new(ThreadPane { pane, events })
+                    },
+                );
+                persisted
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("worker pauses after persisting the park");
+                let deadline = run.parked_until(id).expect("live park");
+                let holder = rusqlite::Connection::open(database_path(&run)).unwrap();
+                holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+                run.clock
+                    .advance(crate::runtime::input::LATE_SUBMISSION_WINDOW);
+                release.send(()).unwrap();
+                waiting
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("park settlement reaches SQLite's busy handler");
+
+                let shutdown = clock.now() + Duration::from_millis(300);
+                join_within(thread, shutdown, Duration::from_secs(2));
+                drop(holder);
+
+                assert_eq!(run.parked_until(id), Some(deadline));
+                assert_eq!(run.typings(id), 2);
+                assert!(!run.notified(id));
+                let keys: Vec<_> = recorded
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap()
+                    .into_iter()
+                    .filter(|event| !matches!(event, PaneEvent::Capture))
+                    .collect();
+                let pointer = crate::runtime::preview::pointer_preview_line(&message);
+                assert_eq!(keys, [PaneEvent::Type(pointer)]);
+            }
+
+            #[test]
             fn stop_and_join_returns_by_the_shutdown_deadline_with_the_in_flight_attempt_clipped() {
                 let mut run = DirectorRun::new();
                 let message = run.report("in flight at shutdown");
@@ -11705,6 +11789,55 @@ mod tests {
             }
 
             #[test]
+            fn a_failed_late_stamp_reports_one_uncertainty_and_retries_at_the_next_pass() {
+                use crate::runtime::input::LATE_SUBMISSION_WINDOW;
+                use crate::runtime::service::DIRECTOR_SWEEP_INTERVAL;
+
+                let (mut run, mut sweep, message) = parked("late stamp failure", clip);
+                let id = message.message_id;
+                let deadline = run.parked_until(id).expect("live park");
+                run.fixture
+                    .conn
+                    .execute_batch(
+                        "CREATE TEMP TRIGGER refuse_late_stamp BEFORE UPDATE OF notified_at ON messages
+                         BEGIN SELECT RAISE(ABORT, 'late stamp failed'); END;",
+                    )
+                    .unwrap();
+                run.clock
+                    .advance(LATE_SUBMISSION_WINDOW - DIRECTOR_SWEEP_INTERVAL);
+                reveal(&mut run.pane.state());
+                run.tick(&mut sweep);
+
+                assert_eq!(run.pane.submits(), 1);
+                assert_eq!(run.pane.typed_literals(), line(&message));
+                assert_eq!(run.typings(id), 1);
+                assert!(!run.notified(id));
+                assert_eq!(run.parked_until(id), Some(deadline));
+                assert_eq!(
+                    run.director_diagnostics(),
+                    [uncertain(&message, "storage_unavailable")]
+                );
+                assert_eq!(sweep.backoff_until(), None);
+
+                run.fixture
+                    .conn
+                    .execute_batch("DROP TRIGGER refuse_late_stamp")
+                    .unwrap();
+                run.clock.advance(DIRECTOR_SWEEP_INTERVAL);
+                run.tick(&mut sweep);
+
+                let pointer = crate::runtime::preview::pointer_preview_line(&message);
+                assert_eq!(
+                    run.pane.typed_literals(),
+                    format!("{}{pointer}", line(&message))
+                );
+                assert_eq!(run.pane.submits(), 2);
+                assert_eq!(run.typings(id), 2);
+                assert!(run.notified(id));
+                assert_eq!(run.parked_until(id), None);
+            }
+
+            #[test]
             fn a_parked_preview_waits_through_an_unchanged_empty_composer() {
                 let (mut run, mut sweep, message) = parked("slow native render", |state| {
                     state.render_delay = 40;
@@ -11803,6 +11936,58 @@ mod tests {
                     "{:?}",
                     run.director_diagnostics()
                 );
+            }
+
+            #[test]
+            fn a_consumed_park_is_cleared_after_a_transient_storage_failure() {
+                let (mut run, mut sweep, message) = parked("retry consumed park cleanup", clip);
+                let id = message.message_id;
+                let deadline = run.parked_until(id).expect("live park");
+                let pane_events = run.pane.events();
+                let consumed = crate::broker::messaging::poll_messages(
+                    &run.fixture.conn,
+                    message.to_member_id,
+                )
+                .unwrap();
+                assert_eq!(consumed.len(), 1);
+                assert_eq!(consumed[0].message_id, id);
+                assert_eq!(consumed[0].status, crate::broker::MessageStatus::Completed);
+
+                run.fixture
+                    .conn
+                    .execute_batch(
+                        "CREATE TEMP TRIGGER refuse_consumed_clear
+                         BEFORE UPDATE OF preview_parked_until ON messages
+                         WHEN OLD.status_state='completed'
+                         BEGIN SELECT RAISE(ABORT, 'consumed park clear failed'); END;",
+                    )
+                    .unwrap();
+                run.clock.advance(Duration::from_secs(1));
+                run.tick(&mut sweep);
+                assert_eq!(run.parked_until(id).as_deref(), Some(deadline.as_str()));
+                let diagnostic = format!("director delivery: message {id} park ended: consumed");
+                assert!(
+                    run.director_diagnostics()
+                        .iter()
+                        .all(|(text, _)| text != &diagnostic)
+                );
+
+                run.fixture
+                    .conn
+                    .execute_batch("DROP TRIGGER refuse_consumed_clear")
+                    .unwrap();
+                run.clock.advance(Duration::from_secs(1));
+                run.tick_for(&mut sweep, 3);
+                assert_eq!(run.parked_until(id), None);
+                assert_eq!(
+                    crate::broker::get_message(&run.fixture.conn, id).unwrap(),
+                    consumed[0]
+                );
+                assert_eq!(run.typings(id), 1);
+                assert!(!run.notified(id));
+                assert_eq!(run.pane.events(), pane_events);
+                assert!(!has_uncertain(&run, &message));
+                assert!(run.director_diagnostics().contains(&(diagnostic, 1)));
             }
 
             #[test]

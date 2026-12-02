@@ -514,6 +514,10 @@ fn database_cancelled() -> bool {
 }
 
 fn wait_for_database_deadline(_: i32) -> bool {
+    #[cfg(test)]
+    if let Some(notify) = test_support::DATABASE_BUSY.with_borrow_mut(Option::take) {
+        notify();
+    }
     let Some(remaining) = remaining_database_wait() else {
         return false;
     };
@@ -728,6 +732,13 @@ fn scoped_database_budget<T>(
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    type BusyObserver = Option<Box<dyn FnOnce()>>;
+
+    thread_local! {
+        pub(crate) static DATABASE_BUSY: std::cell::RefCell<BusyObserver> =
+            const { std::cell::RefCell::new(None) };
+    }
+
     use std::path::Path;
     use std::path::PathBuf;
 
