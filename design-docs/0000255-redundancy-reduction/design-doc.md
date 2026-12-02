@@ -1,7 +1,7 @@
 # Reduce duplicate maintenance in CAFleet
 
 **Status**: In Progress
-**Progress**: 2/12 tasks complete
+**Progress**: 5/12 tasks complete
 **Last Updated**: 2026-12-02
 
 ## Overview
@@ -10,8 +10,8 @@ Give each reviewed detector expectation, executable database schema and repeated
 
 ## Success Criteria
 
-- [ ] Every regression case and independent assertion from the two Claude classification tables has a named surviving check. Replaying the original bundled data succeeds, a deliberately wrong expected key fails at the original path, and the recorder fills only missing expectations.
-- [ ] Each reader journey in the prose ownership table reaches the same command, decision, evidence and recovery action. The site builds, its affected links resolve, and deployed agent instructions work from the installed skill tree alone.
+- [x] Every regression case and independent assertion from the two Claude classification tables has a named surviving check. Replaying the original bundled data succeeds, a deliberately wrong expected key fails at the original path, and the recorder fills only missing expectations.
+- [x] Each reader journey in the prose ownership table reaches the same command, decision, evidence and recovery action. The site builds, its affected links resolve, and deployed agent instructions work from the installed skill tree alone.
 - [ ] The executable DDL comes from SPEC §8. Its SQL body, schema records and application ID match the baseline, and malformed extraction boundaries fail the build with a diagnostic identifying the schema source.
 - [ ] The capture cases produce the same ordered records and command bytes. Park/shutdown and late-render scenarios preserve their distinct stimuli and outcomes. Planned and fallback delivery produce the baseline method, reason and byte sequence.
 - [ ] The required Rust tests, lint and site build pass. The final diff is within the paths and edits below and reports actual net lines and bytes by package, separately from this design record.
@@ -104,12 +104,12 @@ Record the implementation base commit. Use `git diff --name-only <base> <result>
 
 - [x] Record the base revision, schema comparison data, Claude ID/assertion mapping, recorder-test timing and ordered capture registry with derived commands. <!-- completed: 2026-12-02T10:27 -->
 - [x] Confirm the SPEC owners, update the affected site pages and README, then consolidate the specified skill passages and project rules in documentation-first order. <!-- completed: 2026-12-02T10:31 -->
-- [ ] After editing the bundled skills, run `mise //:build` and invoke the resulting candidate binary's `setup` with all installation roots isolated in a temporary directory. Compare the affected installed skill files byte-for-byte with their edited sources, then walk the offline agent decisions from those copies. Walk the remaining reader journeys and inspect rendered destinations and affected table cells. <!-- completed: -->
+- [x] After editing the bundled skills, run `mise //:build` and invoke the resulting candidate binary's `setup` with all installation roots isolated in a temporary directory. Compare the affected installed skill files byte-for-byte with their edited sources, then walk the offline agent decisions from those copies. Walk the remaining reader journeys and inspect rendered destinations and affected table cells. <!-- completed: 2026-12-02T10:36 -->
 
 ### Step 2: Transfer the test oracle
 
-- [ ] Replace the classification tuples with their mapped checks and retain each required case and supplied-version invariant. <!-- completed: -->
-- [ ] Replace full-corpus expectation regeneration with the mixed two-screen recorder check and run positive corpus replay, negative key diagnostics, answer witnesses and mutation tests. Record the targeted timing. <!-- completed: -->
+- [x] Replace the classification tuples with their mapped checks and retain each required case and supplied-version invariant. <!-- completed: 2026-12-02T10:36 -->
+- [x] Replace full-corpus expectation regeneration with the mixed two-screen recorder check and run positive corpus replay, negative key diagnostics, answer witnesses and mutation tests. Record the targeted timing. <!-- completed: 2026-12-02T10:36 -->
 
 ### Step 3: Compile the normative SQL
 
