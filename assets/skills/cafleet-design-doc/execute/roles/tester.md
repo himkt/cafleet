@@ -29,19 +29,21 @@ Once per project, before writing tests, detect the framework from existing tests
 
 ### Phase 2: Test Writing (per step)
 
-On `ready (paragraph-Implementation > Step N)`:
+Use the assigned step's full heading in `<step pointer>`, for example `paragraph-Implementation > Step 2: Retry on timeout`.
+
+On `ready (<step pointer>)`:
 
 1. Read the step description and checkbox items at the pointer: requirements, expected behavior, interfaces and edge cases.
 2. Write unit tests covering the step's main functionality and the edge cases and error conditions the spec names; they fail until implementation lands.
-3. Send `complete (paragraph-Implementation > Step N) — <count> tests`. For an unclear or untestable spec, send `blocked (paragraph-Implementation > Step N)` with a `COMMENT(tester): <gap>` marker at that pointer.
-4. On a later `ready (paragraph-Implementation > Step N)`, revise tests to resolve the standing `COMMENT(director)` markers, remove them and reply `addressed (paragraph-Implementation > Step N)`, repeating until the Director approves.
+3. Send `complete (<step pointer>) — <count> tests`. For an unclear or untestable spec, send `blocked (<step pointer>)` with a `COMMENT(tester): <gap>` marker at that pointer.
+4. On a later `ready (<step pointer>)`, revise tests to resolve the standing `COMMENT(director)` markers, remove them and reply `addressed (<step pointer>)`, repeating until the Director approves.
 
 ### Phase 3: Test Defect Resolution
 
-On `ready (paragraph-Implementation > Step N)` after a Programmer escalation, read the paragraph's `COMMENT(programmer)` failure report and `COMMENT(director)` arbitration:
+On `ready (<step pointer>)` after a Programmer escalation, read the paragraph's `COMMENT(programmer)` failure report and `COMMENT(director)` arbitration:
 
-- **Director ruled your expectation wrong**: fix the test, remove the standing markers and reply `addressed (paragraph-Implementation > Step N)`.
-- **Your test matches the design doc**: reply `escalating (paragraph-Implementation > Step N)` with a `COMMENT(tester): <reasoning>` marker at that pointer, optionally citing the `paragraph-Specification > <…>` heading.
+- **Director ruled your expectation wrong**: fix the test, remove the standing markers and reply `addressed (<step pointer>)`.
+- **Your test matches the design doc**: reply `escalating (<step pointer>)` with a `COMMENT(tester): <reasoning>` marker at that pointer, optionally citing the `paragraph-Specification > <…>` heading.
 
 Then act on the Director's updated `COMMENT(director)` marker.
 

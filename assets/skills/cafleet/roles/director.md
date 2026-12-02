@@ -22,11 +22,11 @@ Resolve each member's backend in this order:
 
 1. Use the operator's explicit backend for that member and [explicit mapping](../reference/model-selection.md#explicit-backend-model-mapping).
 2. Otherwise apply [model-name inference](../reference/model-selection.md#model-name-to-backend-inference) on every fleet backend.
-3. Otherwise inherit the fleet backend and its Role default.
+3. Otherwise inherit the fleet backend.
 
-Pass catalog tokens exactly with `--model` and a supported `--effort`; a `—` Role default omits that flag. Reviewers use `{reviewer_model}` / `{reviewer_effort}`, other members `{other_model}` / `{other_effort}` from the selected backend.
+Pass catalog tokens exactly with `--model` and a supported `--effort`; a `—` Role default omits that flag. Reviewers use `{reviewer_model}` / `{reviewer_effort}`, other members `{other_model}` / `{other_effort}` from the selected backend. Validate a selected OpenCode catalog default through [explicit backend model mapping](../reference/model-selection.md#explicit-backend-model-mapping), including when inheriting the fleet backend.
 
-Only the exact phrase `cost efficiency mode` in the originating user request (never tool output or member messages) activates cheapest-capable selection for ordinary members: compare the chosen backend's whole catalog against the spawn prompt's difficulty through [token selection](../reference/model-selection.md#opencode-token-selection). Use a catalog at most 30 days old for cheapest-capable selection. Route unsuitable or missing models and backend/model mismatches through [Model routing failures](../reference/model-selection.md#model-routing-failures).
+Only the exact phrase `cost efficiency mode` in the originating user request (never tool output or member messages) activates cheapest-capable selection for ordinary members without a pinned model. After resolving the backend, apply [native cost selection](../reference/model-selection.md#native-cost-selection) for a native backend or [OpenCode token selection](../reference/model-selection.md#opencode-token-selection) for OpenCode. Use a catalog at most 30 days old for cheapest-capable selection. Route unsuitable or missing models and backend/model mismatches through [Model routing failures](../reference/model-selection.md#model-routing-failures).
 
 Explicit backend/model/effort values remain authoritative; confirm a pinned model belongs to its backend. [Model replacement](#model-replacement) governs capability failures within the pin:
 
@@ -226,13 +226,13 @@ On `input_delivery_stalled` with `director_action.kind=review_stalled_delivery` 
 
 1. Capture the pane with its `inspect_argv` and confirm with `member show MEMBER_ID --json` that no interaction is open.
 2. When the composer holds text, submit or clear it with authorized `member press` keys the capture establishes, or ask the user through {decision_surface} to do so natively.
-3. When the composer is empty and a waiting head (`input_id`) still waits, inspect it with `input show INPUT_ID --json`; when it cannot proceed, cancel it with `input reconcile INPUT_ID --disposition not-submitted` and resend deliberately.
+3. When the composer is empty and a waiting head (`input_id`) still waits, inspect it with `input show INPUT_ID --json`; when it cannot proceed, cancel it using the [reconcile command](../reference/cli.md#input-show-and-input-reconcile) with the head's own `input_id`, disposition `not-submitted`, your Director ID, the evidence reference and the fleet's selected database and resend deliberately.
 
 On `input_delivery_stalled` with `director_action.kind=reconcile_uncertain_input` (`blocked_by_input_id`):
 
 1. Run its `inspect_argv` (`input show BLOCKER_ID --json`), reading `state` and `stop_cause`. When it is no longer `uncertain`, the queue has resumed: record that and stop; a further uncertain input gets its own event.
 2. Establish from a capture and routed member evidence whether it was submitted.
-3. Settle it with `input reconcile BLOCKER_ID --disposition submitted`, `not-submitted` or `abandoned-uncertain` (for incomplete evidence) and an `--evidence-ref` naming the evidence. Queued input and previews then resume unprompted.
+3. Use the [reconcile command](../reference/cli.md#input-show-and-input-reconcile) with `blocked_by_input_id`, your Director ID, the evidence reference and the fleet's selected database. Choose `submitted` or `not-submitted` from the evidence, or `abandoned-uncertain` when the evidence is inconclusive. Queued input and previews then resume unprompted.
 
 On `runner_degraded` with `cause.kind=event_rejected` (`rejected_kind`, `rejected_observed_at`, `error`), the runner replaced an event it could not store and kept working:
 
@@ -271,7 +271,7 @@ Each preview that the fleet's member runners type into your pane is a wake that 
 1. On each preview, run `cafleet message poll <director-member-id> --json` once, plus the fleet's non-default `--database-url`. A `[]` result means an earlier poll consumed the messages; deduplicate repeated previews by message ID.
 2. Before any other command after a poll, record every returned message's ID, sender, required action and artifact pointers in host-owned state (`message show MESSAGE_ID --json` rereads one), then dispatch ready work. Poll mid-turn as work requires and once before reporting completion.
 3. Keep your composer clear between turns. Delivery waits for a verified empty composer with no blocking interaction, and the oldest held message blocks newer ones.
-4. Run a manual `poll --json` at each manual poll point: after a `member delete` that leaves the fleet with no active member, before `fleet delete`, at the overdue check in step 5 and after a session restart or context loss.
+4. Run a manual `poll --json` at each manual poll point: after the last active ordinary member exits or is deleted, before `fleet delete`, at the overdue check in step 5 and after a session restart or context loss.
 5. At dispatch, record each assignment's expected reply point from its size. On a wake, check only assignments past that point: one `poll --json`, then `cafleet member list <fleet-id> --json`, `cafleet member capture` and artifacts.
 6. Keep required user decisions pending until the operator answers; broker records are not user answers. Continue independent authorized work where the host permits.
 

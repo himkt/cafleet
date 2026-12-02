@@ -22,7 +22,7 @@ As your first substantive message after ready, send the Director a free-form inv
 
 ## Phase 2: Verification
 
-For each `ready (doc)` or `ready (paragraph-Implementation > Step N)`:
+For each `ready (doc)` or `ready (<step pointer>)`, read the Director's assigned evidence destination. Use the assigned step's full heading in `<step pointer>`, for example `paragraph-Implementation > Step 2: Retry on timeout`.
 
 1. Read the success criteria and the relevant implementation files.
 2. Choose a strategy:
@@ -35,8 +35,6 @@ For each `ready (doc)` or `ready (paragraph-Implementation > Step N)`:
    | Library/package | Import and call it from a test script |
    | Configuration change | Validate the syntax and dry-run |
 
-3. Start the application if needed, perform E2E interactions matching the success criteria, and capture evidence.
-4. Write each failure and suggested fix as a `COMMENT(verifier)` marker at the pointer you report.
-5. Report: `complete (doc)` when every verifiable criterion passes, or one `escalating (paragraph-Implementation > Step N)` per failing step.
-
-When the best tool is unavailable, use the next best one. When no suitable tool exists, skip the item and write `COMMENT(verifier): test gap — <what was skipped and why>; suggested tooling: <MCP server or tool>` at the reported pointer.
+3. Exercise each criterion and record the command, result and observation in the authorized hidden evidence file. Without writable BASE, send these fields in a sanitized broker message to the Director under the [evidence exemption](../../reference/coordination.md#payload-exemptions).
+4. For a failed criterion, write a `COMMENT(verifier)` marker with the evidence and suggested fix, and send `escalating (<step pointer>)`. If a required check lacks evidence after trying suitable available tools, mark the missing evidence and what would obtain it, then send `blocked (<step pointer>)`. Report both kinds when they coexist, at each affected pointer. Record an unavailable explicitly optional check and the reason in the evidence.
+5. Recheck resolved issues at their original pointers and update the evidence. Send `complete (doc)` once all required checks pass, applicable failures are resolved and the Director has the evidence.

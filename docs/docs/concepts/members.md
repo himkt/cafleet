@@ -102,22 +102,22 @@ Later input waits while text remains in the composer; clearing or submitting it 
 
 When a queued prompt or native command starts no delivery attempt within 3 minutes of reaching the front of the queue, or a message preview waits 3 minutes behind text in the composer, the Director receives one `input_delivery_stalled` event for it. Time an open interaction blocks the input does not count, because the interaction already has its own event, and neither does time the pane spends too small for the input or below its backend's minimum size. The event carries one instruction: the Director captures the pane and submits or clears the composer's text with `member press`, or asks you to clear or submit it on the member's native surface. When queued input or a message preview instead waits 3 minutes behind an earlier prompt or native command whose delivery is uncertain, the Director receives one `input_delivery_stalled` event that names that uncertain input; the Director inspects it and the pane and settles it with `input reconcile`, after which the waiting input resumes. The [stalled-event contract](https://github.com/himkt/cafleet/blob/main/SPEC.md#input-delivery-stalled-event) owns the exact fields.
 
-Long previews use bracketed paste when the backend supports it and has enabled it; otherwise they show a short pointer to the poll that reads the full message. An oversized explicit prompt or native command without a safe delivery mechanism is refused before typing.
+The runner uses bracketed paste when the backend's delivery plan supports it and the child has enabled it. With plain framing, the profile's length limit also applies when choosing a [preview form](#pane-size). An oversized explicit prompt or native command without a safe delivery mechanism is refused before typing.
 
 Delivery fallback can interrupt work, mix text with a human draft, or dismiss a native prompt the runner did not detect, so its previews carry the Escape-dismissal clause. Command output reports status, method and reason; `input show INPUT_ID --json` gives the eventual result and `stop_cause`. An uncertain prompt or native command needs pane evidence and Director reconciliation. The [delivery reporting contract](https://github.com/himkt/cafleet/blob/main/SPEC.md#delivery-reporting) owns exact statuses and reasons.
 
 ### Pane size
 
-The runner fits each preview to the member's pane as it is at that moment, so the whole typed line stays visible for the check before the submit key. It takes the first form that fits:
+With composer verification, the first typing uses the first eligible form that fits the current pane and framing limit. The second typing starts at Pointer.
 
 | Form | What the member sees |
 |---|---|
-| Full | The whole message with sender and timestamp |
-| Excerpt | The start of the message, the number of remaining characters and the `message poll` command |
+| Full | Sender and timestamp with the inline body, or a poll pointer when the folded body exceeds 4000 Unicode scalars |
+| Excerpt | For an inline body, the longest fitting nonempty excerpt, the remaining character count and the `message poll` command |
 | Pointer | The message length and the `message poll` command |
 | Cue | `[cafleet msg ID] run cafleet message poll MEMBER_ID --json` |
 | Minimal | `[cafleet msg ID]` alone |
 
-Every form asks the member to run `message poll`, which returns the full message. When no form fits, the preview waits with nothing typed, raises no stalled event and arrives once the pane grows; a prompt or native command that does not fit queues the same way. If the pane shrinks while a line is typed and hides part of it, the runner withholds the submit key and submits the line once it is fully visible again, within two minutes. The [bundled profile contract](https://github.com/himkt/cafleet/blob/main/SPEC.md#composer-geometry-and-fit) owns each backend's measured composer size and minimum.
+Without composer verification, the runner uses the canonical line, substituting a poll pointer when the plain limit requires it. Every form asks the member to poll its inbox with `cafleet message poll MEMBER_ID --json` for the full stored text. When no form fits, the preview waits with nothing typed, raises no stalled event and arrives once the pane grows; a prompt or native command that does not fit queues the same way. If the pane shrinks while a line is typed and hides part of it, the runner withholds the submit key and submits the line once it is fully visible again, within two minutes. The [bundled profile contract](https://github.com/himkt/cafleet/blob/main/SPEC.md#composer-geometry-and-fit) owns each backend's measured composer size and minimum.
 
 For Claude Code, visible status rows below the composer's border can shorten a preview even when the pane size stays the same. The same pre-submit check applies when the status display changes during delivery.

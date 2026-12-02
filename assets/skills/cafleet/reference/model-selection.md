@@ -5,7 +5,7 @@
 | Trigger | Sections |
 |---|---|
 | The operator names a model, alias, family word or backend for a member | [Inference](#model-name-to-backend-inference), [worked resolutions](#worked-resolutions), [normalization](#model-name-normalization), [explicit mapping](#explicit-backend-model-mapping), [routing failures](#model-routing-failures) |
-| The originating user request contains `cost efficiency mode` | [OpenCode token selection](#opencode-token-selection) over the whole catalog, routing failures |
+| The originating user request contains `cost efficiency mode` | [Native cost selection](#native-cost-selection) for a native backend or [OpenCode token selection](#opencode-token-selection) for OpenCode, then routing failures as needed |
 | The selected member backend is `opencode` | OpenCode token selection |
 | A [Model replacement](../roles/director.md#model-replacement) re-selection | OpenCode token selection on `opencode`, routing failures |
 | A backend/model mismatch or an unsuitable or missing model | Routing failures |
@@ -60,7 +60,7 @@ When [backend-resolution](../roles/director.md#model-selection) step 1 selects a
 | Claude alias (`fable`, `opus`, `sonnet`, `haiku`) | The `claude` catalog Model it names, through OpenCode token selection |
 | Any other name | The one OpenCode candidate ID with an equal step-1 key, through OpenCode token selection ("sonnet 4.6 with OpenCode" → `claude-sonnet-4-6`) |
 
-Each Role-default and family-word token must exist in the Console table and each resolved bare ID in the candidate set; route a missing or ambiguous match, except a verbatim provider-prefixed reference, through routing failures.
+For each catalog-derived default (including an inherited OpenCode backend) or family-word token, find the exact token in the provider table named by its prefix and in the output of `opencode models`. Route a missing selected token through [model routing failures](#model-routing-failures). Resolve bare IDs through the provider choice below. An explicitly supplied provider-prefixed token passes through verbatim.
 
 **Claude Code / Codex.**
 
@@ -70,11 +70,15 @@ Each Role-default and family-word token must exist in the Console table and each
 | The backend's own family (inference row 2 / 3) | Normalization steps 2–4 against that backend ("opus 4.8 with Claude Code" → `claude-opus-4-8`) |
 | Another family, or a provider-prefixed token | none — a mismatched pair; routing failures |
 
+## Native cost selection
+
+For an ordinary member without a pinned model, use the selected native backend's catalog when its review date is at most 30 days old. Restrict candidates to models capable of the assigned work at its expected context length. Choose a candidate whose applicable input and output rates are each no higher than every other's. If rates cross, compare estimated totals using the expected input and output token counts and their respective rates. For a tie, missing workload evidence needed to rank candidates, a stale catalog or no capable candidate, relay an operator choice through [model routing failures](#model-routing-failures).
+
 ## OpenCode token selection
 
-Complete provider-prefixed tokens stay verbatim and skip provider choice. A bare ID has `opencode-go/<id>` and/or `opencode/<id>` candidates only where its catalog tables list it.
+An explicitly supplied provider-prefixed token stays verbatim and skips the listing and provider choice. A bare ID has `opencode-go/<id>` and/or `opencode/<id>` candidates only where its catalog tables list it.
 
-1. Run `opencode models` once per spawn as your own command, reading one `provider/model` token per line and ignoring other providers.
+1. For catalog-derived selections, run `opencode models` once per spawn as your own command, reading one `provider/model` token per line and ignoring other providers.
 2. For a bare ID, choose its listed Go candidate, else its listed Console candidate.
 3. For cost efficiency selection or replacement over the specified ID set (whole catalog or stronger set), prefer every reliable listed Go candidate over every Console candidate, Console `0.00` rows included; the lower Go-table rate breaks ties.
 4. With no reliable Go candidate, choose the cheapest reliable listed Console candidate by table price.
@@ -85,7 +89,8 @@ A cost-ranked token is final, with no step-2 pass. Route a failed or empty `open
 
 | Condition | Director behavior |
 |---|---|
-| Mapped OpenCode model in neither table ("claude-opus-4-1 with OpenCode"); `opencode models` lists no candidate; cost efficiency selection or replacement finds no reliable listed token; a mismatched backend/model pair ("opus member with Codex"); normalization ambiguous or unmatched | Relay an operator choice via {decision_surface} before spawning |
+| A catalog-derived OpenCode token is missing from its provider table or the provider listing, a bare ID has no listed candidate, or cost selection or replacement finds no suitable model | Relay an operator choice via {decision_surface} before spawning |
+| A backend/model pair is mismatched ("opus member with Codex") or normalization is ambiguous or unmatched | Relay an operator choice via {decision_surface} before spawning |
 | `opencode models` exits non-zero or prints nothing | Relay via {decision_surface} before spawning; never fall back to `opencode/` |
 | Native backend binary missing (`Error: binary <name> not found on PATH`, exit 1) | Report it and relay via {decision_surface}, keeping the backend the model reference selected |
 | A catalog row a running member uses is removed at refresh | Keep the member; resolve the next spawn against the current catalog |

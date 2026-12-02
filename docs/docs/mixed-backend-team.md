@@ -59,7 +59,7 @@ Suppose the returned ID is `3`. Receive its ready message through your poll, the
 cafleet message send --from-member-id 2 --to-member-id 3 "Review the change and report findings."
 ```
 
-The send persists the assignment and reports how the runner delivered its preview ([delivery methods](concepts/members.md#deliver-generated-input)); the member's startup, report and wake polls also discover durable assignments.
+A successful send returns the stored message ID in the text message header or in `message.message_id` with `--json`. The recipient's runner delivers the preview asynchronously. For example, if a send to member `17` returns message `93`, `cafleet message poll 17 --json` consumes every pending message for that member. Find `message_id` `93` in the result, or use `cafleet message show 93 --json` to read the stored message again.
 
 ### Receive results
 
@@ -77,7 +77,7 @@ Previews need at least one live member runner; messages sent while none is live 
 
 | Point | Reason |
 |---|---|
-| After a `member delete` that leaves the fleet with no active member | The deleted member's last report has no runner to deliver it |
+| After the last active ordinary member exits or is deleted | The member's last report has no runner to deliver it |
 | Before `fleet delete` | Final inbox consumption |
 | At each wake's overdue-assignment check | An unexpected exit of the last member surfaces at the next Director turn |
 | After a Director session restart or context loss | Previews typed before the restart may be missing from the new context |

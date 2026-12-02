@@ -2147,7 +2147,7 @@ Each bundled profile's measured plans use these declarations. The native evidenc
 | `codex` | `0.167.0` | `bracketed_paste` | `bracketed_paste` | `{"unit":"bytes","max":1024}` | `{"unit":"bytes","max":1000}` |
 | `opencode` | `2.2.7` | `plain` | `plain` | `{"unit":"scalars","max":380}` | `{"unit":"scalars","max":380}` |
 
-Each composer's window, text width and wrap are its measured geometry (§ Composer geometry and fit), and a plain limit bounds a literal only on a pane tall and wide enough to show it. Claude's 456-scalar limit is six rows at 80 columns; above 800 characters Claude Code 2.1.322 also collapses a single burst, prompt or exec on tmux and herdr, into a count-less `[Pasted text #N]` placeholder that pre-submit verification cannot match, so a longer preview takes the pointer form; the exec limit counts the `! ` prefix. OpenCode consumes the leading `!` of an exec literal as a mode switch; its 380-scalar limit is five of its six window rows at 80 columns. Codex keeps 1024: near that length a single burst sometimes renders as `[Pasted Content N chars]`, which its scalars placeholder matches as well as the literal rendering. Codex's plain prompt boundary is 1024 submitting bytes and 1025 retained bytes on both multiplexers. Its faithful plain native-exec boundary is 1000 bytes: 1001 bytes enters chat instead of executing the command, while the selected bracketed exec remains faithful through the maximum preview. Native command output or independently checked output artifacts establish original-literal execution separately from an empty composer.
+Each composer's window, text width and wrap are its measured geometry (§ Composer geometry and fit), and a plain limit bounds a literal only on a pane tall and wide enough to show it. Claude's 456-scalar limit is six rows at 80 columns; above 800 characters Claude Code 2.1.322 also collapses a single burst, prompt or exec on tmux and herdr, into a count-less `[Pasted text #N]` placeholder that pre-submit verification cannot match, so plain framing stays within the measured limit and preview selection follows §6.5 Push notifications; the exec limit counts the `! ` prefix. OpenCode consumes the leading `!` of an exec literal as a mode switch; its 380-scalar limit is five of its six window rows at 80 columns. Codex keeps 1024: near that length a single burst sometimes renders as `[Pasted Content N chars]`, which its scalars placeholder matches as well as the literal rendering. Codex's plain prompt boundary is 1024 submitting bytes and 1025 retained bytes on both multiplexers. Its faithful plain native-exec boundary is 1000 bytes: 1001 bytes enters chat instead of executing the command, while the selected bracketed exec remains faithful through the maximum preview. Native command output or independently checked output artifacts establish original-literal execution separately from an empty composer.
 
 | Composer evidence | Required observation on each multiplexer and operation |
 |---|---|
@@ -2936,14 +2936,12 @@ The runner uses these monotonic bounds within the original attempt deadline:
 | Paste close reserve | 250 ms |
 | Stage write margin | 250 ms |
 
-Before the first byte and on each zero-byte reselection, render the selected delivery method and apply the first matching row:
+Before the first byte and on each zero-byte reselection, §6.5 Push notifications selects the preview literal using the available framing, plain limit and, for verified composers, live geometry. A verified preview with no fitting rung holds with zero bytes under `composer_too_small`. Apply the selected delivery method to the literal as follows:
 
 | Condition | Literal stage or result |
 |---|---|
 | Plan declares `bracketed_paste` and the child has enabled mode 2004 | Bracketed literal |
 | Plain limit is null, or rendered prefix plus literal is within it | Plain literal |
-| Preview exceeds the plain limit | Re-render the body as the pointer form of §6.5 Push notifications and write plainly |
-| Verified-composer preview | The first rung of §6.5 Push notifications whose literal fits the live composer and that the rows above allow; no rung fits: hold with zero bytes under `composer_too_small` (§ Composer geometry and fit) |
 | Verified-composer prompt/exec whose literal does not fit the live composer with headroom | Queue with zero bytes and `defer_reason=composer_too_small` |
 | Verified-composer delivery whose empty screen selects no single `composer.text` rule | Hold or queue with zero bytes under `composer_geometry_unavailable` |
 | Immediate prompt/exec exceeds the plain limit | Zero-byte refusal before receipt reservation (§6.3 Error Messages) |
@@ -3862,7 +3860,7 @@ A mismatch leaves the written literal, plus whatever else was typed, in the Dire
 
 | Point | Reason |
 |---|---|
-| After a `member delete` that leaves the fleet with no active member | The deleted member's last report and exit event have no runner to deliver them |
+| After the last active ordinary member exits or is deleted | The member's last report and exit event have no runner to deliver them |
 | Before `fleet delete` | Final inbox consumption |
 | At each wake's overdue-assignment check | Catches an unexpected exit of the last runner at the next Director turn |
 | After a Director session restart or context loss | Previews typed before the restart may be absent from the new context |
