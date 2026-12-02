@@ -3348,6 +3348,64 @@ mod tests {
         }
 
         #[test]
+        fn slot_selection_reads_occupancy_once_and_decodes_agents_in_visited_windows() {
+            use crate::db::test_support::trace_statements;
+            use crate::multiplexer::test_support::FakeRunner;
+
+            for (name, first_height, overflow_height, overflow_agent) in [
+                ("malformed after fit", "100", "", "broken"),
+                ("mixed agents", "1", "100", "opencode"),
+                ("malformed before fit", "1", "100", "broken"),
+                ("unreadable before malformed", "1", "", "broken"),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut conn = initialized_file_conn(&dir);
+                let (fleet, director_id) = create_fleet_fixture(&mut conn, "visited");
+                let director = broker::members::active_member(&conn, director_id).unwrap().placement;
+                for (ordinal, pane, agent) in [(0, "%3", "codex"), (1, "%4", overflow_agent), (1, "%5", "claude")] {
+                    let window = if ordinal == 0 { "@1" } else { "@2" };
+                    let side = if ordinal == 0 { ColumnSide::Right } else { ColumnSide::Left };
+                    let id = register_in_slot(&mut conn, fleet, pane, ordinal, side, Some((window, window, pane)));
+                    conn.execute("UPDATE member_placements SET coding_agent=?1 WHERE member_id=?2", rusqlite::params![agent, id]).unwrap();
+                }
+                let runner = FakeRunner::with_binary("tmux");
+                runner.respond(Ok(first_height.into()));
+                runner.respond(Ok(overflow_height.into()));
+                let mux = TmuxMultiplexer::for_server(runner.clone(), "/fixture/socket");
+                let (result, statements) = trace_statements(&mut conn, |conn| {
+                    choose_member_slot(conn, &mux, fleet, &director, CodingAgent::Claude)
+                });
+                let calls = runner.run_argvs();
+                let windows = calls.iter().map(|argv| argv[6].as_str()).collect::<Vec<_>>();
+                if first_height == "100" {
+                    assert_eq!(windows, ["@1"], "{name}");
+                } else {
+                    assert_eq!(windows, ["@1", "@2"], "{name}");
+                }
+                if first_height == "1" && overflow_agent == "broken" {
+                    let error = result.unwrap_err();
+                    if overflow_height.is_empty() {
+                        assert!(error.message().contains("cannot be read"), "{name}: {error}");
+                    } else {
+                        assert!(matches!(&error, CafleetError::InvalidStoredValue { field, value } if field == "member_placements.coding_agent" && value == "broken"), "{name}: {error}");
+                    }
+                } else {
+                    let SlotChoice::Existing { window, .. } = result.unwrap() else { panic!("{name}: expected existing window") };
+                    if first_height == "100" {
+                        assert_eq!(window.right, [ColumnMember { pane: "%3".into(), backend: CodingAgent::Codex }], "{name}");
+                    } else {
+                        assert_eq!(window.left, [
+                            ColumnMember { pane: "%4".into(), backend: CodingAgent::Opencode },
+                            ColumnMember { pane: "%5".into(), backend: CodingAgent::Claude },
+                        ], "{name}");
+                    }
+                    let occupancy = statements.iter().filter(|sql| sql.contains("member_placements")).collect::<Vec<_>>();
+                    assert_eq!(occupancy.len(), 1, "{name}: {occupancy:?}");
+                }
+            }
+        }
+
+        #[test]
         fn slot_selection_keeps_geometry_probe_order_placement_and_window_name() {
             use crate::multiplexer::ColumnTarget;
             use crate::multiplexer::PaneTarget;
