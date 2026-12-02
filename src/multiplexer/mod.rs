@@ -123,6 +123,10 @@ impl MultiplexerError {
         self.pane_cleanup = Some(cleanup);
         self
     }
+
+    pub(crate) fn into_pane_cleanup(self) -> Option<PaneCleanup> {
+        self.pane_cleanup
+    }
 }
 
 #[cfg(test)]
@@ -198,6 +202,10 @@ pub(crate) enum RunError {
 }
 
 impl RunError {
+    fn command_started(&self) -> bool {
+        matches!(self, Self::Failed { .. } | Self::Timeout)
+    }
+
     pub(crate) fn deadline_expired() -> Self {
         Self::NotStarted("command deadline expired before launch".into())
     }
@@ -297,6 +305,18 @@ impl BackendCore {
             .map_err(|error| self.map_error(argv, error))
     }
 
+    fn run_creating_pane(&self, argv: &[String]) -> Result<String, MultiplexerError> {
+        self.runner.run(argv).map_err(|error| {
+            let started = error.command_started();
+            let cause = self.map_error(argv, error);
+            if started {
+                cause.with_pane_cleanup(PaneCleanup::Unknown)
+            } else {
+                cause
+            }
+        })
+    }
+
     fn run_tolerating_missing(&self, argv: &[String]) -> Result<(), MultiplexerError> {
         match self.runner.run(argv) {
             Ok(_) => Ok(()),
@@ -335,7 +355,7 @@ impl BackendCore {
 
     /// A failed or timed-out writing process started, so its input may have reached the pane.
     fn write_error(&self, argv: &[String], error: RunError) -> MultiplexerError {
-        let started = matches!(&error, RunError::Failed { .. } | RunError::Timeout);
+        let started = error.command_started();
         let mapped = self.map_error(argv, error);
         if started {
             mapped.after_write()

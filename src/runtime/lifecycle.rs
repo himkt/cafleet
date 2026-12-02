@@ -7,6 +7,7 @@ use crate::broker::runtime::CleanupState;
 use crate::broker::runtime::RunRecord;
 use crate::broker::runtime::*;
 use crate::multiplexer::Multiplexer;
+use crate::multiplexer::PaneCleanup;
 use crate::multiplexer::PaneTarget;
 use crate::multiplexer::SpawnedPane;
 use crate::multiplexer::member_pane_name;
@@ -365,6 +366,21 @@ pub(crate) struct Started {
     pub(crate) runner: ProcessIdentity,
     pub(crate) child: ProcessIdentity,
 }
+
+pub(crate) struct PaneSpawnFailure {
+    primary: CafleetError,
+    cleanup: Option<PaneCleanup>,
+}
+
+impl From<CafleetError> for PaneSpawnFailure {
+    fn from(primary: CafleetError) -> Self {
+        Self {
+            primary,
+            cleanup: None,
+        }
+    }
+}
+
 pub(crate) trait LaunchHost {
     fn clock(&self) -> std::sync::Arc<dyn crate::time::Clock>;
     fn current_executable(&self) -> Result<PathBuf>;
@@ -373,7 +389,7 @@ pub(crate) trait LaunchHost {
         pane_name: &str,
         argv: &[String],
         deadline: Instant,
-    ) -> Result<SpawnedPane>;
+    ) -> std::result::Result<SpawnedPane, PaneSpawnFailure>;
     fn wait_prepared(
         &mut self,
         descriptor: &LaunchDescriptor,
@@ -432,6 +448,7 @@ impl PendingGuard<'_> {
         primary: CafleetError,
         deadlines: ShutdownDeadlines,
         mut diagnostics: Vec<String>,
+        pane_cleanup: Option<PaneCleanup>,
     ) -> CafleetError {
         self.armed = false;
         let current = note(
@@ -443,6 +460,21 @@ impl PendingGuard<'_> {
             &mut diagnostics,
             remove_pending_descriptor(self.conn, &current),
         );
+        let failure = diagnostics
+            .iter()
+            .fold(primary, |failure, note| failure.with_cleanup(note));
+        match pane_cleanup {
+            Some(PaneCleanup::Attempted {
+                pane_id,
+                error: Some(_),
+            }) => diagnostics.push(storage::diagnostic_text(&format!(
+                "cleanup failed for pane {pane_id}"
+            ))),
+            Some(PaneCleanup::Unknown) => {
+                diagnostics.push("pane ID unknown; pane cleanup unconfirmed".into());
+            }
+            Some(PaneCleanup::Attempted { error: None, .. }) | None => {}
+        }
         if let Err(cause) = pending_failure(
             self.conn,
             &current,
@@ -450,11 +482,9 @@ impl PendingGuard<'_> {
             &diagnostics,
             self.clock.as_ref(),
         ) {
-            diagnostics.push(cause.message().into_owned());
+            return failure.with_cleanup(cause.message());
         }
-        diagnostics
-            .into_iter()
-            .fold(primary, |primary, note| primary.with_cleanup(note))
+        failure
     }
 }
 impl Drop for PendingGuard<'_> {
@@ -465,6 +495,7 @@ impl Drop for PendingGuard<'_> {
                 error("pending creation was interrupted"),
                 deadlines,
                 Vec::new(),
+                None,
             );
             eprintln!("{cause}");
         }
@@ -492,6 +523,7 @@ pub(crate) fn create_registered(
                 cause,
                 ShutdownDeadlines::starting_now(&*host.clock()),
                 Vec::new(),
+                None,
             ));
         }
     };
@@ -516,6 +548,7 @@ fn launch_registered(
     deadline: Instant,
 ) -> Result<LaunchOutcome> {
     let mut pane = None;
+    let mut pane_cleanup = None;
     let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         check_deadline(host.clock().now(), deadline)?;
         let run = storage::get_run(guard.conn, pending.run.run_id)?;
@@ -561,11 +594,17 @@ fn launch_registered(
                 .ok_or_else(|| error("descriptor requires UTF-8 path"))?
                 .into(),
         ];
-        pane = Some(host.split_runner(
-            &member_pane_name(pending.member.member_id, &pending.member.name),
-            &argv,
-            deadline,
-        )?);
+        pane = Some(
+            host.split_runner(
+                &member_pane_name(pending.member.member_id, &pending.member.name),
+                &argv,
+                deadline,
+            )
+            .map_err(|failure| {
+                pane_cleanup = failure.cleanup;
+                failure.primary
+            })?,
+        );
         check_deadline(host.clock().now(), deadline)?;
         let prepared = host.wait_prepared(&descriptor, deadline)?;
         check_deadline(host.clock().now(), deadline)?;
@@ -677,7 +716,7 @@ fn launch_registered(
             host.close_pane(&pane, deadlines.storage_deadline())
         });
     }
-    let failure = guard.rollback(primary, deadlines, notes);
+    let failure = guard.rollback(primary, deadlines, notes, pane_cleanup);
     if let Some(payload) = unwind {
         eprintln!("{failure}");
         std::panic::resume_unwind(payload);
@@ -723,11 +762,14 @@ impl LaunchHost for NativeLaunchHost<'_> {
         pane_name: &str,
         argv: &[String],
         deadline: Instant,
-    ) -> Result<SpawnedPane> {
+    ) -> std::result::Result<SpawnedPane, PaneSpawnFailure> {
         self.mux
             .bounded(crate::time::Deadline::until(deadline))
             .spawn_member_pane(self.target, pane_name, self.cwd, argv)
-            .map_err(|cause| error(format!("runner pane spawn failed: {cause}")))
+            .map_err(|cause| PaneSpawnFailure {
+                primary: error(format!("runner pane spawn failed: {cause}")),
+                cleanup: cause.into_pane_cleanup(),
+            })
     }
     fn wait_prepared(
         &mut self,
@@ -1206,7 +1248,7 @@ mod tests {
             pane_name: &str,
             argv: &[String],
             deadline: Instant,
-        ) -> Result<SpawnedPane, CafleetError> {
+        ) -> Result<SpawnedPane, PaneSpawnFailure> {
             self.phase("split", deadline)?;
             self.pane_name = Some(pane_name.to_owned());
             self.argv = argv.to_vec();

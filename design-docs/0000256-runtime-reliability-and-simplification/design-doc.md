@@ -1,7 +1,7 @@
 # Runtime reliability and simplification
 
 **Status**: In Progress
-**Progress**: 3/16 tasks complete
+**Progress**: 5/16 tasks complete
 **Last Updated**: 2026-12-02
 
 ## Overview
@@ -157,8 +157,8 @@ The query counts apply to the named inventory phases. They exclude native pane c
 
 ### Step 3: Preserve launch cleanup certainty
 
-- [ ] Add the adapter-to-lifecycle baseline and controls for the four pane outcomes. Exercise the existing failed-run retention path. <!-- completed: -->
-- [ ] Update the failure and cleanup contracts, carry typed evidence through launch compensation and verify the durable diagnostics, close count and primary error. <!-- completed: -->
+- [x] Add the adapter-to-lifecycle baseline and controls for the four pane outcomes. Exercise the existing failed-run retention path. <!-- completed: 2026-12-02T13:27 -->
+- [x] Update the failure and cleanup contracts, carry typed evidence through launch compensation and verify the durable diagnostics, close count and primary error. <!-- completed: 2026-12-02T13:33 -->
 
 ### Step 4: Recover explicit OpenCode goal commands
 

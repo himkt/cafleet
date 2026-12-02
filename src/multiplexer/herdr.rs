@@ -480,10 +480,7 @@ impl HerdrMultiplexer {
             "--cwd",
             cwd,
         ]);
-        let result = self
-            .core
-            .run(&args)
-            .and_then(|raw| parse_envelope(&raw))
+        let result = parse_envelope(&self.core.run_creating_pane(&args)?)
             .map_err(|error| error.with_pane_cleanup(PaneCleanup::Unknown))?;
         let id = str_field(&result["pane"], "pane split", "pane_id")
             .map_err(|error| error.with_pane_cleanup(PaneCleanup::Unknown))?;
@@ -552,20 +549,19 @@ impl HerdrMultiplexer {
         cwd: &str,
     ) -> Result<SpawnedPane, MultiplexerError> {
         let unknown = |error: MultiplexerError| error.with_pane_cleanup(PaneCleanup::Unknown);
-        let result = self
-            .run_json(&self.core.argv(&[
-                "herdr",
-                "tab",
-                "create",
-                "--workspace",
-                session,
-                "--cwd",
-                cwd,
-                "--label",
-                window_name,
-                "--no-focus",
-            ]))
-            .map_err(unknown)?;
+        let args = self.core.argv(&[
+            "herdr",
+            "tab",
+            "create",
+            "--workspace",
+            session,
+            "--cwd",
+            cwd,
+            "--label",
+            window_name,
+            "--no-focus",
+        ]);
+        let result = parse_envelope(&self.core.run_creating_pane(&args)?).map_err(unknown)?;
         let window_id = str_field(&result["tab"], "tab create", "tab_id").map_err(unknown)?;
         let pane_id = str_field(&result["root_pane"], "tab create", "pane_id").map_err(unknown)?;
         Ok(SpawnedPane {

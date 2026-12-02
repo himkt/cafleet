@@ -774,7 +774,7 @@ After registration, compensation ends with the descriptor/run/member rollback: r
 
 Closing an overflow window's only pane closes that window. A new-window ordinal consumed at registration stays consumed after compensation (§6.5 Fleet window layout).
 
-Compensation continues past a failed cleanup and uses the backend's close result as the single close attempt when the backend already tried it. A pane-creating command that never started and a confirmed backend close both resolve the pane cleanup. When a launched command leaves the pane identity unknown or a backend close fails, a retained failed run has `cleanup_state=incomplete`. Its cleanup diagnostics record the uncertainty using a fixed description and the known pane ID when available. Each added entry uses the sanitized 512-byte diagnostic representation in § Runner diagnostics. Creation keeps the primary cause and its exit category and appends each cleanup diagnostic on its own stderr line:
+Compensation continues past a failed cleanup and uses the backend's close result as the single close attempt when the backend already tried it. A pane-creating command that never started and a confirmed backend close both resolve the pane cleanup. When a launched command leaves the pane identity unknown or a backend close fails, a retained failed run has `cleanup_state=incomplete`. Its cleanup diagnostics record the uncertainty using a fixed description and the known pane ID when available. Each added entry uses the sanitized 512-byte representation in § Diagnostic text. Creation keeps the primary cause and its exit category and appends each cleanup diagnostic on its own stderr line:
 
 | Cleanup outcome | Appended diagnostic |
 |---|---|
