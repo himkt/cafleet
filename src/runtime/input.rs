@@ -5635,6 +5635,111 @@ pub(super) fn receive_input_expiration(
 
 #[cfg(test)]
 mod tests {
+    mod scalar_screen_sequence {
+        use crate::runtime::TerminalSize;
+        use crate::runtime::input::tests::ordinary_prompt::support::{Host, with_host};
+        use crate::runtime::input::tests::permission_inspection_contracts::{
+            inspect_request, request, stable_form, with_inspection,
+        };
+        use crate::runtime::transport::InputDrain;
+        use crate::runtime::transport::test_support::SNAPSHOT_COUNT;
+
+        fn resize(h: &mut Host) -> u64 {
+            let before = h.transport.snapshot();
+            h.transport
+                .resize(
+                    &mut h.pty,
+                    TerminalSize {
+                        rows: before.rows + 1,
+                        cols: before.cols,
+                    },
+                )
+                .unwrap();
+            let after = h.transport.snapshot().screen_seq;
+            assert!(after > before.screen_seq);
+            after
+        }
+
+        #[test]
+        fn a_quiet_tick_records_the_resized_sequence_without_cloning_the_screen() {
+            with_host(|h| {
+                h.drain();
+                let expected = resize(h);
+                SNAPSHOT_COUNT.set(0);
+                h.coordinator
+                    .progress_with_manual(&mut h.transport, |t| {
+                        t.tick(
+                            &mut h.human,
+                            &mut h.pty,
+                            &mut h.output,
+                            &mut h.controller.observer(&h.writer, h.clock.as_ref()),
+                        )
+                    })
+                    .unwrap();
+                assert_eq!(SNAPSHOT_COUNT.get(), 0);
+                assert_eq!(h.coordinator.output_seq, expected);
+            });
+        }
+
+        #[test]
+        fn advancing_ordinary_input_reads_the_current_sequence_without_cloning_the_screen() {
+            with_host(|h| {
+                let expected = resize(h);
+                SNAPSHOT_COUNT.set(0);
+                assert!(h.advance().is_none());
+                assert_eq!(SNAPSHOT_COUNT.get(), 0);
+                assert_eq!(h.coordinator.output_seq, expected);
+            });
+        }
+
+        #[test]
+        fn a_successful_permission_inspection_returns_the_sequence_without_cloning_the_screen() {
+            with_inspection(|h, _, _| {
+                let ids = stable_form(h);
+                h.drain();
+                let expected = h.transport.snapshot().screen_seq;
+                let request = request(h, ids);
+                SNAPSHOT_COUNT.set(0);
+                let value = inspect_request(h, request, h.until).unwrap();
+                assert_eq!(SNAPSHOT_COUNT.get(), 0);
+                assert!(value.request_token.is_some());
+                assert_eq!(value.output_seq, expected);
+            });
+        }
+
+        #[test]
+        fn successful_and_failed_drains_record_all_observed_output() {
+            for broken_display in [false, true] {
+                with_host(|h| {
+                    h.drain();
+                    let before = h.transport.snapshot().screen_seq;
+                    h.child_output(b"\x1b[0m");
+                    h.output.broken = broken_display;
+                    let outcome = h.coordinator.progress_with_manual(&mut h.transport, |t| {
+                        t.quiesce_for_input(
+                            &mut h.human,
+                            &mut h.pty,
+                            &mut h.output,
+                            &mut h.controller.observer(&h.writer, h.clock.as_ref()),
+                            h.until,
+                        )
+                    });
+                    if broken_display {
+                        assert!(outcome.is_err(), "a broken display fails the drain");
+                    } else {
+                        assert_eq!(outcome.unwrap(), InputDrain::Quiescent);
+                    }
+                    let expected = h.transport.snapshot().screen_seq;
+                    assert!(expected > before, "broken display: {broken_display}");
+                    assert_eq!(
+                        h.coordinator.output_seq, expected,
+                        "broken display: {broken_display}"
+                    );
+                });
+            }
+        }
+    }
+
     mod manual_progress {
         use crate::coding_agent::ProfileCatalog;
         use crate::error::CafleetError;
