@@ -1,7 +1,7 @@
 # Refactoring and correctness backlog for CAFleet
 
 **Status**: In Progress
-**Progress**: 5/18 tasks complete
+**Progress**: 7/18 tasks complete
 **Last Updated**: 2026-12-02
 
 ## Overview
@@ -247,8 +247,8 @@ Each reference below is the audit report stem and its ordinal. Source line numbe
 
 ### Step 3: Isolate SQLite completion budgets
 
-- [ ] Reproduce F2 with a cancellable outer scope, durable completion write and nested cancellation. Cover restoration after ordinary return and unwind. <!-- completed: -->
-- [ ] Apply the effective frame slice and hook lifecycle in `src/db.rs`. Run the database deadline and lifecycle cases and inspect the committed row independently of the outer return status. <!-- completed: -->
+- [x] Reproduce F2 with a cancellable outer scope, durable completion write and nested cancellation. Cover restoration after ordinary return and unwind. <!-- completed: 2026-12-02T02:23 -->
+- [x] Apply the effective frame slice and hook lifecycle in `src/db.rs`. Run the database deadline and lifecycle cases and inspect the committed row independently of the outer return status. <!-- completed: 2026-12-02T02:23 -->
 
 ### Step 4: Make park release and shutdown recoverable
 
