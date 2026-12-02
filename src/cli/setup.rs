@@ -1052,8 +1052,41 @@ mod tests {
         fn hint(database: Option<&str>) -> String {
             let suffix = database.map_or(String::new(), |url| format!(" --database-url {url}"));
             format!(
-                "inspect with 'cafleet member show {MEMBER} --json{suffix}'; if it does not recover, run 'cafleet member delete {MEMBER}{suffix}' and create a replacement member"
+                "inspect with `cafleet member show {MEMBER} --json{suffix}`; if it does not recover, run `cafleet member delete {MEMBER}{suffix}` and create a replacement member"
             )
+        }
+
+        #[test]
+        fn doctor_recovery_commands_round_trip_the_explicit_database_as_one_shell_word() {
+            let default_url = crate::config::default_database_url().unwrap();
+            for (name, database) in [
+                ("omitted", None),
+                ("explicit default", Some(default_url.as_str())),
+                ("space", Some("sqlite:////tmp/team A/fleet.db")),
+                ("apostrophe", Some("sqlite:////tmp/O'Brien/fleet.db")),
+            ] {
+                let run = run("running");
+                let probe = ObservationProbe::Failed("probe unavailable".into());
+                let check = member_runtime_check(MEMBER, &run, &probe, now(), database);
+                let parts: Vec<_> = check.detail.split('`').collect();
+                assert_eq!(parts.len(), 5, "{name}: {}", check.detail);
+                let id = MEMBER.to_string();
+                for (command, mut expected) in [
+                    (parts[1], vec!["cafleet", "member", "show", &id, "--json"]),
+                    (parts[3], vec!["cafleet", "member", "delete", &id]),
+                ] {
+                    if let Some(url) = database {
+                        expected.extend(["--database-url", url]);
+                    }
+                    let output = std::process::Command::new("sh")
+                        .args(["-c", &format!(r#"set -- {command}; printf '%s\000' "$@""#)])
+                        .output()
+                        .unwrap();
+                    assert!(output.status.success(), "{name}: {}", String::from_utf8_lossy(&output.stderr));
+                    let stdout = String::from_utf8(output.stdout).unwrap();
+                    assert_eq!(stdout.split_terminator('\0').collect::<Vec<_>>(), expected, "{name}: {command}");
+                }
+            }
         }
 
         #[test]
@@ -2580,7 +2613,7 @@ mod tests {
             );
             assert!(
                 failed.ends_with(&format!(
-                    "; inspect with 'cafleet member show {running} --json --database-url {url}'; if it does not recover, run 'cafleet member delete {running} --database-url {url}' and create a replacement member"
+                    "; inspect with `cafleet member show {running} --json --database-url {url}`; if it does not recover, run `cafleet member delete {running} --database-url {url}` and create a replacement member"
                 )),
                 "{failed}"
             );
