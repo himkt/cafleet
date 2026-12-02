@@ -24,7 +24,7 @@ fn main() {
         .expect("cannot write schema.sql from SPEC.md §8");
 }
 
-fn after_schema_marker<'a>(lines: &'a [&'a str], marker: &str) -> &'a [&'a str] {
+fn schema_marker(lines: &[&str], marker: &str) -> usize {
     let mut positions = lines
         .iter()
         .enumerate()
@@ -36,17 +36,27 @@ fn after_schema_marker<'a>(lines: &'a [&'a str], marker: &str) -> &'a [&'a str] 
         positions.next().is_none(),
         "SPEC.md §8 schema: duplicate {marker}"
     );
-    &lines[index + 1..]
+    index
+}
+
+fn level_two_heading(line: &str) -> bool {
+    let line = line.trim_end_matches(['\n', '\r']);
+    let heading = line.trim_start_matches(' ');
+    line.len() - heading.len() <= 3
+        && heading
+            .strip_prefix("##")
+            .is_some_and(|text| text.is_empty() || text.starts_with([' ', '\t']))
 }
 
 fn schema_sql(spec: &str) -> String {
     let lines: Vec<_> = spec.split_inclusive('\n').collect();
-    let section = after_schema_marker(&lines, "## 8. Database schema");
-    let end = section
+    let section = &lines[schema_marker(&lines, "## 8. Database schema") + 1..];
+    let section = &section[..section
         .iter()
-        .position(|line| line.starts_with("## "))
-        .unwrap_or(section.len());
-    let marked = after_schema_marker(&section[..end], "Exact schema DDL:");
+        .position(|line| level_two_heading(line))
+        .unwrap_or(section.len())];
+    let marked = &section[schema_marker(section, "Exact schema DDL:") + 1..];
+    let marked = &marked[..schema_marker(marked, "Column semantics:")];
     let [blank, opening, body @ ..] = marked else {
         panic!("SPEC.md §8 schema: incomplete opening delimiter");
     };
@@ -62,18 +72,12 @@ fn schema_sql(spec: &str) -> String {
         body[end].lines().next() == Some("```"),
         "SPEC.md §8 schema: nested or malformed fence"
     );
-    let mut prose = body[end + 1..].iter().map(|line| line.trim());
-    while let Some(opening) = prose.find(|line| line.starts_with("```") || line.starts_with("~~~"))
-    {
-        let marker = opening.as_bytes()[0];
-        let width = opening.bytes().take_while(|&byte| byte == marker).count();
-        let closed =
-            prose.any(|line| line.len() >= width && line.bytes().all(|byte| byte == marker));
-        assert!(
-            closed || opening != "```",
-            "SPEC.md §8 schema: duplicate closing fence"
-        );
-    }
+    assert!(
+        body[end + 1..]
+            .iter()
+            .all(|line| line.trim_matches([' ', '\t', '\r', '\n']).is_empty()),
+        "SPEC.md §8 schema: expected only blank lines between the closing fence and Column semantics:"
+    );
     let sql = body[..end].concat();
     assert!(!sql.trim().is_empty(), "SPEC.md §8 schema: empty SQL body");
     sql
