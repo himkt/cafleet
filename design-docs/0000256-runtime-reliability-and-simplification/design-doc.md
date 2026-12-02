@@ -189,6 +189,9 @@ The query counts apply to the named inventory phases. They exclude native pane c
 
 ### Verification record
 
+
+- The pre-fix adapter regression in `f22496cb` reproduced the predicted discrepancy. A tmux split with a blank reply reported `tmux split-window returned an empty pane ID` with the unknown-pane diagnostic. A herdr pane run reported the injected `primary run failure` and its failed close reported `private-close-detail`. Both retained runs had `status=failed`, `cleanup_state=complete` and `cleanup_diagnostics_json=[]`. The not-started and confirmed-close controls also recorded complete cleanup, as expected.
+
 - `mise //:test` passed 1,605 Rust tests with zero failures and 11 ignored. An initial full run failed the unchanged Director sweep test `a_busy_director_pane_lock_ends_the_tick_without_capture_or_backoff`. The test passed in isolation and on the full rerun.
 - `mise //:lint` passed Clippy and rustfmt. `mise //docs:build` passed. `mise //:test installed_opencode_extension_recovers` installed the embedded plugin in isolation and passed all ten fault-injected host cases under the pinned Node toolchain.
 - The verifier ran all 147 service tests and 165 input tests, including 14 deferred deadline and contention scenarios. The measured scalar paths went from one snapshot each to zero. The inventory fixture went from 19 Director statements to one, and placement selection went from two occupancy statements to one. Sequence, placement order and corruption checks passed.
