@@ -5343,6 +5343,7 @@ pub(crate) mod test_support {
             screens: FakeInput,
             pub(crate) written: Vec<u8>,
             pub(crate) write_limit: Option<usize>,
+            pub(crate) before_next_write: Option<Box<dyn FnOnce() -> io::Result<()>>>,
             redraw: Option<(Vec<u8>, Vec<u8>)>,
             interrupt: Option<(Vec<u8>, Vec<u8>)>,
             painter: Option<crate::coding_agent::catalog::test_support::ComposerPainter>,
@@ -5393,6 +5394,9 @@ pub(crate) mod test_support {
 
         impl PtyIo for NativeChild {
             fn try_write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if let Some(before) = self.before_next_write.take() {
+                    before()?;
+                }
                 let bytes = &bytes[..self.write_limit.map_or(bytes.len(), |n| n.min(bytes.len()))];
                 if bytes.is_empty() {
                     return Err(io::ErrorKind::WouldBlock.into());
@@ -5797,6 +5801,7 @@ pub(crate) mod test_support {
                     screens: FakeInput::default(),
                     written: Vec::new(),
                     write_limit: None,
+                    before_next_write: None,
                     redraw,
                     interrupt: None,
                     painter,
@@ -8353,6 +8358,49 @@ mod tests {
             }
 
             #[test]
+            fn a_concurrent_receipt_change_prevents_zero_byte_settlement_for_the_old_identity() {
+                let (mut runner, deadline) = native(false, Some(IDLE));
+                let prior = receipt(&runner, HEAD);
+                let writer =
+                    rusqlite::Connection::open(runner.fixture.conn.path().unwrap()).unwrap();
+                let mode: String = writer
+                    .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(mode, "wal");
+                writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+                let changed_digest = crate::digest::sha256_hex(b"another payload");
+                assert_eq!(writer.execute(
+                    "UPDATE member_input_operations SET payload_digest=?1 WHERE input_id=?2",
+                    rusqlite::params![changed_digest, prior.input_id]).unwrap(), 1);
+                assert_eq!(receipt(&runner, HEAD), prior);
+                crate::db::test_support::DATABASE_BUSY.with(|hook| {
+                    assert!(
+                        hook.replace(Some(Box::new(move || writer
+                            .execute_batch("COMMIT")
+                            .unwrap())))
+                            .is_none()
+                    );
+                });
+                advance_to(&runner, deadline);
+                let outcome = runner.try_turn();
+                assert!(
+                    crate::db::test_support::DATABASE_BUSY.take().is_none(),
+                    "the runner waited for the competing writer"
+                );
+                let current = receipt(&runner, HEAD);
+                assert_eq!(current.payload_digest, changed_digest);
+                assert_eq!(current.state, storage::InputState::InProgress);
+                assert_eq!(current.disposition, None);
+                assert!(
+                    outcome.is_err(),
+                    "the conflicting receipt fences the runner"
+                );
+                assert!(runner.coordinator.deferred_failed());
+                assert!(runner.child.written.is_empty());
+                assert!(runner.payloads("input_delivery_result").is_empty());
+            }
+
+            #[test]
             fn an_ambiguous_deferred_begin_fences_a_conflicting_committed_selection() {
                 let mut runner = Runner::new(DRAFT, Some(IDLE));
                 runner.settle();
@@ -8521,6 +8569,53 @@ mod tests {
                 runner.set_paint(Paint::Whole);
                 let deadline = start(&mut runner);
                 (runner, deadline)
+            }
+
+            #[test]
+            fn a_write_returning_at_the_literal_cutoff_preserves_its_stop_cause_after_paste_close()
+            {
+                use std::io::ErrorKind;
+
+                let cases = [
+                    (ErrorKind::WouldBlock, "deadline_expired"),
+                    (ErrorKind::Interrupted, "deadline_expired"),
+                    (ErrorKind::BrokenPipe, "write_failed"),
+                ];
+                for (error, cause) in cases {
+                    let (mut runner, deadline) = synthetic(
+                        |composer| {
+                            composer["submission"]["prompt"]["literal_framing"] =
+                                "bracketed_paste".into();
+                        },
+                        "éclair",
+                    );
+                    let prefix = b"\x1b[200~\xc3\xa9";
+                    runner.child.write_limit = Some(prefix.len());
+                    turn_until(&mut runner, |r| !r.child.written.is_empty());
+                    assert_eq!(runner.child.written, prefix, "{error:?}");
+                    runner.child.write_limit = None;
+                    let clock = runner.clock.clone();
+                    let cutoff = deadline - Duration::from_millis(250);
+                    runner.child.before_next_write = Some(Box::new(move || {
+                        assert!(clock.now() < cutoff, "{error:?}");
+                        clock
+                            .advance(cutoff.duration_since(clock.now()) + Duration::from_millis(1));
+                        Err(error.into())
+                    }));
+                    turn_until(&mut runner, |r| r.child.before_next_write.is_none());
+                    runner.run_for(Duration::from_millis(500));
+                    assert_eq!(
+                        runner.child.written,
+                        [prefix.as_slice(), b"\x1b[201~"].concat(),
+                        "{error:?}"
+                    );
+                    assert_eq!(
+                        receipt(&runner, HEAD).state,
+                        storage::InputState::Uncertain,
+                        "{error:?}"
+                    );
+                    assert_result(&runner, "partial", Some(cause));
+                }
             }
 
             #[test]
