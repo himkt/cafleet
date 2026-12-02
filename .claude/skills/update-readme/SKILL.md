@@ -12,7 +12,7 @@ Read the documentation-site concepts and navigation, the shipped CLI behavior an
 
 ## README structure
 
-Retain the title/demo/pitch, Install, Documentation and License surfaces. Align the pitch with the site hero, installation with Quickstart and documentation links with navigation; the Specification link points at `SPEC.md`. Keep detailed CLI/architecture/development content in the documentation site.
+Retain the title, demo, pitch, Install, Documentation and License. Sync the pitch with the site hero and the install steps with Quickstart. Update links when the release assets, first-fleet guide, site landing page or specification move. Let the release assets list platforms and the site navigation list sections.
 
 ## SPEC maintenance
 

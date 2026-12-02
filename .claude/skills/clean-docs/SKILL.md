@@ -23,11 +23,6 @@ below. Each workflow section defines its scan mechanics, classes and checks;
 [Review format](#review-format) owns the shared judgment-review rules. Member
 roles are defined in [roles.md](roles.md).
 
-Resolve runtime tools from the executing agent's backend. For spawns, read the
-selected member backend's Model catalog and Role defaults under the CAFleet
-Director's model-selection policy; validate its effort and launch capabilities
-there.
-
 ## Required reading
 
 Identify the executing backend (members use `CODING AGENT`), resolve its
@@ -36,11 +31,7 @@ Identify the executing backend (members use `CODING AGENT`), resolve its
 [coordination](../../../assets/skills/cafleet-design-doc/reference/coordination.md) for
 verbs, pointers and marker pairing, then this shared spine once. Read the
 selected workflow section and its required references before scanning or
-reviewing. Resolve model tokens from the selected spawn backend's Role defaults
-and runtime tokens from the executing backend; use documented defaults only in
-their allowed cases. Apply supplied session equivalents for absent optional
-host-rule files; route essential unknown prerequisites to the Director before
-dependent work.
+reviewing. For a spawn, follow the CAFleet Director's model-selection policy using the selected member backend's Model catalog, Role defaults, effort and launch capabilities. Use documented defaults only in their allowed cases. Apply supplied session equivalents for absent optional host-rule files and route essential unknown prerequisites to the Director before dependent work.
 
 ## Dispatch
 
@@ -74,12 +65,7 @@ workflow.
 
 ## Three invariants (every workflow, every run)
 
-1. **Preserve contract and behavior.** Every CLI flag, error string, schema,
-   command example, IMPORTANT line and cross-reference survives in full
-   strength. The sole exception is an approved affirmative P4 row, whose
-   deliberate fallback → fail-fast behavior change follows the
-   [P4 protocol](#the-p4-behavior-affecting-protocol). Residue and simplification
-   remain strictly zero-behavior-change.
+1. **Preserve contract and behavior.** Retain CLI options, command examples, error strings, schemas, key order, text layouts and cross-references. Preserve spawn-skeleton lossless items verbatim, including IMPORTANT lines, hard role constraints and start cues. Only an approved affirmative P4 row changes behavior under the [P4 protocol](#the-p4-behavior-affecting-protocol).
 2. **Preserve live test coverage.** Keep all test logic, assertions, fixtures,
    parametrizations and names; edit only comments, docstrings and sentinel
    framing. Current-behavior absence tests, including native parser rejection,
@@ -101,16 +87,6 @@ historical record.
 | tests | comments, docstrings, sentinel framing | all logic, assertions, fixtures, parametrizations, names |
 
 ## Team shape
-
-```
-User → /clean-docs (one workflow)
- └─ Director (resolves BASE, registers the current session, partitions slices,
-              merges partials, handles previews under Director wake, holds apply behind review,
-              verifies and closes owned members)
-     ├─ scanner-1  (owns a disjoint file slice: scan → propose → apply after gate)
-     ├─ scanner-N  (…)
-     └─ reviewer   (the workflow's guard, --model {reviewer_model})
-```
 
 | Role | Responsibility |
 |---|---|
@@ -243,8 +219,7 @@ every pass over the slice and report `complete (inventory)` or per-file
 
 ### Classification
 
-Classify each hit once; the scanner proposes and the reviewer checks its full
-context before application.
+Classify each hit in its full context. If narration and current behavior are ambiguous, choose KEEP and record the reason in the inventory's KEEP list for independent review.
 
 | Class | Definition | Action |
 |---|---|---|
@@ -264,18 +239,6 @@ Keep present-tense false positives unchanged:
 - `\bstale\b` / `STALE` naming live asset-version or skill-install staleness.
 - Issue-provenance citations such as `(issue #174 bullet 3)`; the citation
   cleanup covers design numbers, so issue references stay.
-
-#### Decision procedure for one hit
-
-1. Read the hit and its whole surrounding sentence, docstring or test body.
-2. For tests, retain all current-behavior coverage, including absence/rejection
-   assertions. Classify historical framing as (a); test logic stays KEEP.
-3. Otherwise, classify past narration or a design-number-as-reason citation as
-   (b), preserving the behavior description and any test.
-4. Classify current behavior, illustrative paths/slugs, forward-looking
-   rationale and known-benign matches as (c).
-5. When (b) versus (c) remains ambiguous, choose KEEP and record the reason in
-   the inventory's KEEP list; the reviewer guards against over-deletion.
 
 ### Sweep pattern catalog
 
@@ -448,31 +411,10 @@ class comes from the selected workflow's rubric; affirmative P4 rows also carry
 the metadata and acceptance required by its protocol. Favor precise rows that
 survive adversarial checks for lost meaning.
 
-### KEEP guardrails
-
-Preserve these surfaces while editing surrounding prose:
-
-- **Contract detail:** `SPEC.md`'s exact CLI options, error strings, schemas,
-  key order and text layouts; command facts in
-  `assets/skills/cafleet/reference/cli.md`; command examples in skills and docs.
-- **Behavioral-contract lines:** IMPORTANT lines, spawn-skeleton lossless-rule
-  items, hard role constraints and start cues survive verbatim in meaning.
-- **Backend neutrality:** base skills retain neutral instructions under
-  `.claude/rules/documentation-maintenance.md` § Coding-agent overlay.
-- **Legitimate prohibitions:** a strong prohibition paired with its affirmative
-  counterpart is compliant.
-- **Correct defaults:** documented correct behavior for expected, valid absence
-  is compliant.
-- **Runtime surfaces:** flags, options, columns, code paths,
-  log/user-facing/error strings, and all test logic, assertions, fixtures,
-  parametrizations and names. The P4 protocol supplies invariant 1's sole
-  behavior-change exception.
-- **Current-state wording:** proposed text follows invariant 3 (R1).
-
 ### Decision procedure for one candidate
 
 1. Read its full section, docstring or test-body context.
-2. Check KEEP guardrails; a guarded surface produces no finding.
+2. Apply the [invariants](#three-invariants-every-workflow-every-run) and [scope exemptions](#scope-and-exempt-set). In the affirmative workflow, apply the P4 protocol and the rules for legitimate prohibitions.
 3. Classify by the selected workflow's rubric and draft the exact replacement.
 4. Re-read against the original; retain every constraint, condition, qualifier
    and cross-reference. Revise or drop a finding that loses any of them.
@@ -483,11 +425,7 @@ Preserve these surfaces while editing surrounding prose:
 
 ### Shared Reviewer checks and verdict flow
 
-Check each row against actual file context. Preserve every constraint,
-condition, qualifier and cross-reference; exact contract detail, CLI examples,
-error strings, IMPORTANT lines, spawn-skeleton lossless items and backend-neutral
-base/overlay separation survive verbatim in meaning. Require current-state
-wording under invariant 3 and the selected workflow's additional checks.
+Independently apply the candidate procedure to each row in its actual file context and perform the selected workflow's reviewer checks.
 
 Annotate every row in the merged `findings.md` with `COMMENT(reviewer)` and
 **APPROVE**, **REJECT** (with reason), or **REVISE** (with corrected replacement

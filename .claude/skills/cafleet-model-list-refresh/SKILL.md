@@ -21,14 +21,7 @@ This skill maintains each backend's Model catalog, its provenance/context notes,
 
 ## Approved sources (exhaustive allowlist)
 
-Fetch **only** the official sources listed in this table. Each source is
-authority for exactly what its row feeds: the provider pricing pages and the
-OpenCode Go models endpoint are pricing and availability authority, and the
-OpenCode Go usage-limits page feeds only the Go table's usage-limit notes.
-Claude Code model configuration is capability authority for the `claude`
-backend's context windows and `[1m]` applicability; use the pricing sources
-to price models, never the capability page. Search results, third-party price
-sites, and social posts are never model-list authority.
+Fetch only the official sources below. Use each source for the facts named in its row.
 
 | Source | What it feeds | URL |
 |---|---|---|
@@ -42,161 +35,29 @@ sites, and social posts are never model-list authority.
 
 ## Refresh procedure
 
-1. **Fetch every approved source.** If any source cannot be fetched or
-   parsed, **stop**: leave the model list unchanged, report the error, and
-   let it become stale rather than fabricating values.
-2. **Extract pricing facts only**: the currently effective standard input and
-   output prices (USD per MTok) and availability/deprecation qualifiers. Do
-   not copy long provider text into the repository, and do not present the
-   pricing pages as benchmark evidence — they are pricing/availability
-   sources only.
-3. **Refresh the `claude` and `codex` tables** from their provider pricing
-   pages, **refresh the `opencode` table** with the OpenCode Console procedure,
-   and **refresh the `opencode-go` table** with the OpenCode Go procedure below.
-   Follow each dedicated procedure for its catalog. For `codex`, pricing and
-   availability come from different pages: price each model from the OpenAI
-   pricing page, but take Codex availability from the Codex models page
-   (`https://learn.chatgpt.com/docs/models.md`) — the table carries only the
-   models Codex currently offers in its model picker. A model absent there
-   or demoted to a **legacy model** (reachable only via `codex -m` /
-   `config.toml`) is removed from the table even when the pricing page
-   still prices it; legacy models remain manual pass-through `--model`
-   values.
-4. **Ask the maintainer for role defaults.** Show the current and available
-   catalog tokens for reviewer and other members on each backend.
-   Ask which model each role should use and, for Claude and Codex, which
-   supported effort level should accompany it. Record the maintainer's
-   choices in the proposed diff. OpenCode omits effort because its backend
-   does not support it. A refresh keeps the existing role defaults only when
-   the maintainer explicitly chooses to keep them.
-5. **Reapply the capability classes explicitly.** The `Class` descriptions
-   and the most-to-least-capable row ordering are reviewed maintainer
-   judgment, not provider benchmark claims; changing a class or the ordering
-   requires reviewed policy approval in the same pull request. Every row
-   carries both prices from its approved source. Set the six Role defaults
-   from the maintainer's choices, using local catalog entries or aliases and
-   effort levels accepted by the selected backend.
-6. **Re-verify every `claude` row's context window on every refresh**, even
-   when the prices are unchanged. Take each window from the Claude Code model
-   configuration page's *Extended context* section and record it in the
-   `claude` table's `Context` column. That page is also the authority for
-   whether a row's `--model` value carries the `[1m]` suffix, which is a
-   Claude Code model-string suffix stripped before the request reaches the
-   provider — it is meaningless for the `codex` and `opencode` tables, whose
-   values never carry it. Apply the suffix only where it changes the window a
-   member actually gets:
-   - A model the page lists as always running at 1M on the Anthropic API
-     carries **no** suffix — the window is already 1M and the suffix is inert.
-   - A model the page gives no 1M variant carries **no** suffix.
-   - A model without 1M support carries **no** suffix; appending it there is a
-     malformed value.
-   - Where the page shows the window is opt-in for the reader's plan, the
-     suffix belongs in the page's note rather than the row, so the Director
-     applies it per spawn against the operator's plan instead of every
-     spawn inheriting a credit-billed window.
+1. Fetch and parse every approved source on every refresh. Prepare the complete proposal before editing the catalog. A failed fetch, ambiguous join or invalid price stops the refresh. Report the error and leave the repository file and date unchanged.
+2. Assemble the eligible rows using the backend rules below. Each row needs the currently effective standard input and output prices in USD per MTok from its pricing source. Record a published free rate as `0.00` in its column.
+3. Give each row a short `Class` and order each table from most to least capable. Preserve the relative order of shared models across tables and reuse the Console class for each shared Go ID. Put unverified stealth or preview models last and label their capability unverified. Classes and ranks are maintainer judgments. Propose new or changed classes and positions for explicit policy approval in the same pull request.
+4. Show the maintainer the current and available catalog tokens for reviewer and other-member defaults on each backend. Ask for each role's local entry or alias and, on Claude and Codex, a supported effort. Omit effort for OpenCode. Retain a current default only on the maintainer's explicit choice.
+5. Present a concise diff for approval. After validation and explicit maintainer approval, apply the catalogs, provenance and context notes, Role defaults and last-refreshed date together.
 
-   A suffixed value must be single-quoted everywhere it appears in a command,
-   because `[1m]` is a glob pattern that fails an unquoted zsh invocation.
-7. **Propose, then apply atomically.** Generate a concise proposed diff and
-   require explicit maintainer approval before applying the model-data changes in
-   `assets/skills/cafleet/reference/coding-agents.md`. Preserve the common catalog
-   preamble contract described above. Apply catalogs, provenance/context notes,
-   Role defaults, and the *last refreshed* date together after approval and
-   successful validation. The Director's staleness check reads that date, so
-   every successful refresh keeps it present and current. A failed refresh
-   makes **no** edit.
+### Claude context and Codex availability
 
-## OpenCode Console procedure (the `opencode` table)
+Recheck the Claude Code model configuration page's *Extended context* section even when prices are unchanged. Record each Claude row's window in `Context`. Omit `[1m]` when the Anthropic API already provides 1M or the model has no 1M variant. For a plan-dependent opt-in, document the suffix in a note so the Director can select it per spawn. Use the suffix only for Claude Code and only where it changes the window. Single-quote suffixed values in commands because zsh expands unquoted brackets.
 
-The `opencode` catalog mirrors every model listed by the OpenCode Console,
-excluding models past their published deprecation date, and uses the Console's
-prices. Model IDs differ from display names, and free/preview models appear
-and disappear. On **every** refresh, even when the claude/codex prices are
-unchanged:
+Include a Codex model only while the Codex models page lists it in the model picker. Remove absent and legacy-only entries even when OpenAI still prices them. Legacy models available through `codex -m` or `config.toml` remain manual pass-through `--model` values.
 
-1. **Price from the Console page only.** Console's own USD-per-MTok rates are
-   the billing rates for the `opencode` backend. Never price a Console model
-   from the upstream vendor's page (Anthropic, OpenAI, DeepSeek, …) — the
-   Console rate is the one cafleet members are billed at.
-2. **Copy the Console model ID exactly.** Use the *Endpoints* table under
-   `## Endpoints`, whose header is `Model | Model ID | Endpoint | AI SDK Package`,
-   to map each display name ("GLM 5.2", "Kimi K2.7 Code") to its `Model ID`
-   (`glm-5.2`, `kimi-k2.7-code`). The *Pricing* table keys prices by the same
-   display name. Set the row's `--model` value to `opencode/<console-model-id>`:
-   the literal `opencode/` prefix followed by the ID copied verbatim from the
-   *Endpoints* table.
-3. **Mirror the Console catalog.** Add every missing listed model ID, remove
-   every delisted model ID or model past its published deprecation date, and
-   re-verify every remaining row's price. Bind each *Deprecated models* entry
-   to its model ID through the *Endpoints* display-name mapping; a passed date
-   excludes the row even while it appears in active pricing. A deprecated
-   display name with no listed ID is already delisted and needs no action.
-   A deprecated display name mapping to more than one ID is a parse failure:
-   stop the refresh under Refresh procedure step 1.
-4. **Apply the row rules and maintain their notes.** Keep one row per model
-   ID, using the base (shortest-prompt) tier for tiered prices and the currently
-   billed Console rate for promotional discounts. Record each published free
-   rate as `0.00` in its own column,
-   including models with only one free rate. A model free for a limited time
-   has `0.00` in both columns; update its rates when the offer ends or remove
-   it if delisted. Keep a model with a future deprecation date and record that
-   date beneath the table.
-5. **Order and classify every row.** Keep a single table ordered most → least
-   capable across the whole catalog, with a short `Class` on every row and the
-   same relative order for models shared with the `claude` / `codex` catalogs.
-   Place unverified stealth/preview models at the bottom and state that their
-   capability is unverified in their Class. A new row's Class and position,
-   and changes to existing classes or positions, are reviewed policy changes
-   approved in the same pull request.
+### OpenCode Console
 
-## OpenCode Go procedure (the `opencode-go` table)
+1. Join the Console *Pricing* and *Endpoints* tables by display name. Use one row per listed model ID, with the `--model` value `opencode/<console-model-id>` copied from *Endpoints*. Take the Console's base (shortest-prompt) tier and currently billed promotional rates, including models with just one free rate. Update a limited-time free rate when the offer ends.
+2. Join *Deprecated models* through the same display name. An unlisted name is already delisted. Multiple IDs for a deprecated name fail the refresh. Remove delisted IDs and models past their published deprecation date even if still priced. Keep a future-dated model and record the date beneath the table.
 
-Run this procedure on every refresh. Maintain a separate `#### OpenCode Go`
-section after the Console table and its notes, within the `opencode` backend's
-`### Model catalog`. Point to it from the Console preamble; the shared
-last-refreshed date covers both tables.
+### OpenCode Go
 
-1. **Price from the Go models endpoint only.** The endpoint returns JSON whose
-   `data` array holds one entry per Go model. Each `type` `chat` entry is a
-   catalog model; price it from `cost.text.input.price` and
-   `cost.text.output.price`, which are USD per MTok counted against
-   subscription usage limits. Never price a Go row from the Console page or a
-   vendor page.
-2. **Copy the Go model ID exactly.** Write `opencode-go/<id>`, with the entry's
-   `id` copied verbatim.
-3. **Mirror the Go catalog.** Add every missing `chat` entry ID, remove every
-   row whose ID the endpoint no longer returns, and re-verify every remaining
-   row's price.
-4. **Apply the row rules and maintain the notes.** Use the Console table's
-   columns: `Model | Class | Input $/MTok | Output $/MTok`, with one row per
-   `chat` entry ID. A duplicated `id`, or a `chat` entry without both a numeric
-   input and output price, is a parse failure: stop under Refresh procedure
-   step 1.
-
-   Record the listed base price for each row; `cost.multipliers` scale it under
-   the stated `when` conditions, and each multiplier gets one note beneath the
-   table naming its model IDs, factor and condition. Record a free model with
-   `0.00` in both columns.
-
-   The preamble states that this table lists every model the OpenCode Go
-   models endpoint returns and that `opencode-go/` is part of the `--model`
-   value. Explain that these tokens
-   require configured providers that include an OpenCode Go subscription and
-   that the Director checks availability per spawn under
-   [Director model selection](../../../assets/skills/cafleet/roles/director.md#model-selection).
-
-   Explain beneath the table that prices are USD per MTok counted against
-   subscription usage limits, and, from the usage-limits page, that Extra
-   Usage bills usage beyond the limits to the pay-as-you-go balance.
-   End with `Sources: [OpenCode Go models endpoint](https://opencode.ai/inference/go/v1/models) and [OpenCode Go usage limits](https://opencode.ai/v2/docs/console/go).`
-
-5. **Order and classify every row.** Keep one table ordered most → least
-   capable, with a Class on every row. Reuse the Console Class for each shared
-   ID, and preserve the relative order of IDs shared with the Console,
-   `claude` or `codex` tables. Place unverified preview models at the bottom
-   and state that their capability is unverified in their Class. A new row's
-   Class and position, and changes to existing ones, are reviewed policy
-   changes approved in the same pull request.
+1. Mirror every `type: chat` entry in the endpoint's `data` array, removing rows no longer eligible. Set `--model` to `opencode-go/<id>` with the ID copied verbatim. Reject duplicate IDs and any chat entry missing a numeric `cost.text.input.price` or `cost.text.output.price`.
+2. Use the Console table's columns and record each Go entry's base prices. For every `cost.multipliers` entry, note its model IDs, factor and `when` condition below the table.
+3. Keep `#### OpenCode Go` after the Console table and its notes in the same Model catalog. Link it from the Console preamble. Explain in the Go preamble that the table covers the endpoint's chat models, the prefix is part of the model token, and the [Director checks for a configured Go subscription](../../../assets/skills/cafleet/roles/director.md#model-selection) at spawn.
+4. Explain beneath the table that prices count against subscription usage limits and Extra Usage bills overages to the pay-as-you-go balance. End with `Sources: [OpenCode Go models endpoint](https://opencode.ai/inference/go/v1/models) and [OpenCode Go usage limits](https://opencode.ai/v2/docs/console/go).`
 
 ## Cadence and staleness
 
