@@ -1,5 +1,6 @@
 use crate::assets::agent_paths;
 use crate::assets::install_agent;
+use crate::broker::fleets::visit_live_director_placements;
 use crate::broker::runtime::RunRecord;
 use crate::cli::member::ObservationProbe;
 use crate::cli::member::probe_observation;
@@ -471,18 +472,10 @@ fn database(settings: &Settings) -> (Check, Vec<RunRecord>, Vec<DirectorPane>) {
 /// geometry.
 fn director_panes(conn: &rusqlite::Connection) -> Result<Vec<DirectorPane>, CafleetError> {
     let catalog = crate::coding_agent::ProfileCatalog::bundled();
-    let mut fleets = crate::broker::fleets::list_fleets(conn)?;
-    fleets.sort_by_key(|fleet| fleet.fleet_id);
     let mut panes = Vec::new();
-    for fleet in fleets {
-        match crate::broker::fleets::require_live_fleet(conn, fleet.fleet_id) {
-            Ok(_) => {}
-            Err(CafleetError::App(_)) => continue,
-            Err(cause) => return Err(cause),
-        }
-        let placement = crate::broker::fleets::director_placement(conn, fleet.fleet_id)?;
+    visit_live_director_placements(conn, |fleet_id, director_member_id, placement| {
         if placement.mux_pane_id.is_none() {
-            continue;
+            return Ok(());
         }
         let backend =
             crate::coding_agent::coding_agent(&placement.coding_agent).ok_or_else(|| {
@@ -498,15 +491,16 @@ fn director_panes(conn: &rusqlite::Connection) -> Result<Vec<DirectorPane>, Cafl
                     .is_some_and(|delivery| delivery.covers(multiplexer))
             });
         let Some((rows, cols)) = catalog.composer_minimum(backend).filter(|_| covered) else {
-            continue;
+            return Ok(());
         };
         panes.push(DirectorPane {
-            fleet_id: fleet.fleet_id,
-            director_member_id: fleet.director_member_id,
+            fleet_id,
+            director_member_id,
             placement,
             minimum: crate::runtime::TerminalSize { rows, cols },
         });
-    }
+        Ok(())
+    })?;
     Ok(panes)
 }
 
@@ -918,8 +912,19 @@ mod tests {
             let panes = panes.unwrap();
             assert_eq!(panes.iter().map(|pane| (pane.fleet_id, pane.director_member_id)).collect::<Vec<_>>(), [first, last]);
             assert_eq!(panes[1].placement.mux_pane_id.as_deref(), Some("%42"));
-            assert_eq!(panes[1].minimum, crate::runtime::TerminalSize { rows: 9, cols: 80 });
+            let (rows, cols) = crate::coding_agent::ProfileCatalog::bundled().composer_minimum(CodingAgent::Codex).unwrap();
+            assert_eq!(panes[1].minimum, crate::runtime::TerminalSize { rows, cols });
             assert_eq!(statements.len(), 1, "{statements:?}");
+        }
+
+        #[test]
+        fn director_inventory_checks_the_recorded_director_id_before_skipping_a_missing_member() {
+            let mut conn = initialized_memory_conn();
+            let (fleet, _) = create_fleet_fixture(&mut conn, "corrupt");
+            conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+            conn.execute("UPDATE fleets SET director_member_id='broken' WHERE fleet_id=?1", [fleet]).unwrap();
+            let error = director_panes(&conn).err().expect("malformed Director ID must fail");
+            assert!(error.message().contains("director_member_id"), "{error}");
         }
 
         #[test]

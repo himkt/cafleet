@@ -1,6 +1,7 @@
 use crate::broker;
 use crate::broker::MemberRecord;
 use crate::broker::NewPlacement;
+use crate::broker::members::OccupiedPane;
 use crate::broker::runtime::DeliveryProjection;
 use crate::broker::runtime::RunRecord;
 use crate::broker::runtime::RunStatus;
@@ -289,18 +290,20 @@ fn choose_member_slot(
     let mut occupied = broker::members::concrete_occupancy(conn, fleet_id)?
         .into_iter()
         .peekable();
-    let agents = broker::members::concrete_pane_agents(conn, fleet_id)?;
-    let column = |panes: Vec<String>| -> Result<Vec<ColumnMember>, CafleetError> {
+    let column = |panes: Vec<OccupiedPane>| -> Result<Vec<ColumnMember>, CafleetError> {
         panes
             .into_iter()
-            .map(|pane| {
-                let agent = &agents[&pane];
-                let backend =
-                    coding_agent(agent).ok_or_else(|| CafleetError::InvalidStoredValue {
+            .map(|occupied| {
+                let backend = coding_agent(&occupied.coding_agent).ok_or_else(|| {
+                    CafleetError::InvalidStoredValue {
                         field: "member_placements.coding_agent".into(),
-                        value: agent.clone(),
-                    })?;
-                Ok(ColumnMember { pane, backend })
+                        value: occupied.coding_agent,
+                    }
+                })?;
+                Ok(ColumnMember {
+                    pane: occupied.pane,
+                    backend,
+                })
             })
             .collect()
     };
@@ -3614,7 +3617,7 @@ mod tests {
                 window_ordinal: 1,
                 mux_window_id: "w1:t3".into(),
                 mux_window_name: window.clone(),
-                left: vec!["w1:p5".into()],
+                left: vec![crate::broker::members::OccupiedPane { pane: "w1:p5".into(), coding_agent: "claude".into() }],
                 right: Vec::new(),
                 panes: vec!["w1:p5".into()],
             };

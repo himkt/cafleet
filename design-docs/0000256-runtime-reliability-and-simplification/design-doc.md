@@ -1,7 +1,7 @@
 # Runtime reliability and simplification
 
 **Status**: In Progress
-**Progress**: 11/16 tasks complete
+**Progress**: 13/16 tasks complete
 **Last Updated**: 2026-12-02
 
 ## Overview
@@ -179,8 +179,8 @@ The query counts apply to the named inventory phases. They exclude native pane c
 
 ### Step 8: Reduce placement reads
 
-- [ ] Replace the doctor Director inventory phase with the ordered join, verify unchanged result and error behavior, and assert one statement for that phase independently of the member-run query and native pane capture. <!-- completed: -->
-- [ ] Carry the raw backend string in occupancy rows and verify selection behavior with one occupancy query. <!-- completed: -->
+- [x] Replace the doctor Director inventory phase with the ordered join, verify unchanged result and error behavior, and assert one statement for that phase independently of the member-run query and native pane capture. <!-- completed: 2026-12-02T13:48 -->
+- [x] Carry the raw backend string in occupancy rows and verify selection behavior with one occupancy query. <!-- completed: 2026-12-02T13:48 -->
 
 ### Step 9: Verify the integrated change
 

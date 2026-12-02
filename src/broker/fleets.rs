@@ -129,11 +129,42 @@ pub(crate) fn director_placement(
         |row| Placement::from_row(row, 0),
     )
     .optional()?
-    .ok_or_else(|| {
-        CafleetError::App(format!(
-            "fleet {fleet_id} has no recorded Director placement; re-create the fleet with 'cafleet fleet create'."
-        ))
-    })
+    .ok_or_else(|| missing_director_placement(fleet_id))
+}
+
+fn missing_director_placement(fleet_id: i64) -> CafleetError {
+    CafleetError::App(format!(
+        "fleet {fleet_id} has no recorded Director placement; re-create the fleet with 'cafleet fleet create'."
+    ))
+}
+
+pub(crate) fn visit_live_director_placements(
+    conn: &Connection,
+    mut visit: impl FnMut(i64, i64, Placement) -> Result<(), CafleetError>,
+) -> Result<(), CafleetError> {
+    let mut statement = conn.prepare(&format!(
+        "SELECT f.fleet_id, f.director_member_id, m.status, p.member_id, {}
+         FROM fleets f
+         LEFT JOIN members m ON m.member_id=f.director_member_id AND m.fleet_id=f.fleet_id
+         LEFT JOIN member_placements p ON p.member_id=m.member_id
+         WHERE f.deleted_at IS NULL ORDER BY f.fleet_id",
+        crate::broker::PLACEMENT_COLUMNS
+    ))?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let fleet_id = row.get(0)?;
+        let director = row
+            .get::<_, Option<i64>>(1)?
+            .expect("a committed fleet records its root Director");
+        if row.get::<_, Option<MemberStatus>>(2)? != Some(MemberStatus::Active) {
+            continue;
+        }
+        if row.get::<_, Option<i64>>(3)?.is_none() {
+            return Err(missing_director_placement(fleet_id));
+        }
+        visit(fleet_id, director, Placement::from_row(row, 4)?)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn require_live_fleet(
