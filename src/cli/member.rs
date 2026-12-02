@@ -816,7 +816,14 @@ impl ObservationProbe {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static OBSERVATION_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn probe_observation(run: &RunRecord, clock: &dyn time::Clock) -> ObservationProbe {
+    #[cfg(test)]
+    OBSERVATION_PROBES.with(|count| count.set(count.get() + 1));
     if !matches!(run.status, RunStatus::Running | RunStatus::Degraded) {
         return ObservationProbe::Skipped;
     }
@@ -3348,6 +3355,138 @@ mod tests {
         }
 
         #[test]
+        fn slot_selection_keeps_geometry_probe_order_placement_and_window_name() {
+            use crate::multiplexer::test_support::FakeRunner;
+
+            let director_right = Some((0, ColumnSide::Right));
+            let overflow_right = Some((4, ColumnSide::Right));
+            for (name, heights, probed, winner, unreadable) in [
+                (
+                    "first fit skips unreadable overflow",
+                    ["30", "", ""],
+                    1,
+                    director_right,
+                    false,
+                ),
+                (
+                    "last fit crosses an ordinal gap",
+                    ["25", "20", "30"],
+                    3,
+                    overflow_right,
+                    false,
+                ),
+                (
+                    "overflow left precedes right",
+                    ["25", "20", "45"],
+                    3,
+                    Some((4, ColumnSide::Left)),
+                    false,
+                ),
+                (
+                    "exhaustion uses the recorded ordinal",
+                    ["25", "20", "20"],
+                    3,
+                    None,
+                    false,
+                ),
+                (
+                    "unreadable window before a fit fails",
+                    ["25", "", "30"],
+                    2,
+                    None,
+                    true,
+                ),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut conn = initialized_file_conn(&dir);
+                let (fleet, director_id) = create_fleet_fixture(&mut conn, "layout-probes");
+                conn.execute(
+                    "UPDATE fleets SET last_window_ordinal=7 WHERE fleet_id=?1",
+                    [fleet],
+                )
+                .unwrap();
+                let director = broker::members::active_member(&conn, director_id)
+                    .unwrap()
+                    .placement;
+                for (ordinal, window, side, pane) in [
+                    (0, "@1", ColumnSide::Right, "%2"),
+                    (1, "@7", ColumnSide::Left, "%10"),
+                    (1, "@7", ColumnSide::Right, "%11"),
+                    (4, "@9", ColumnSide::Left, "%12"),
+                    (4, "@9", ColumnSide::Left, "%13"),
+                    (4, "@9", ColumnSide::Right, "%14"),
+                ] {
+                    let window_name = if ordinal == 0 {
+                        director.mux_window_name.clone().unwrap()
+                    } else {
+                        format!("cafleet-{fleet}-{ordinal}")
+                    };
+                    register_in_slot(
+                        &mut conn,
+                        fleet,
+                        pane,
+                        ordinal,
+                        side,
+                        Some((window, &window_name, pane)),
+                    );
+                }
+                let socket = "/fixture/socket";
+                let runner = FakeRunner::with_binary("tmux");
+                for height in heights {
+                    runner.respond(Ok(height.into()));
+                }
+                let mux = TmuxMultiplexer::for_server(runner.clone(), socket);
+                let result = choose_member_slot(&conn, &mux, fleet, &director, CodingAgent::Claude);
+                let expected_probes = ["@1", "@7", "@9"][..probed]
+                    .iter()
+                    .map(|window| {
+                        crate::multiplexer::test_support::argv(&[
+                            "tmux",
+                            "-S",
+                            socket,
+                            "display-message",
+                            "-p",
+                            "-t",
+                            window,
+                            "#{window_height}",
+                        ])
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(runner.run_argvs(), expected_probes, "{name}");
+                if unreadable {
+                    let error = result.err().expect("the unreadable window precedes a fit");
+                    assert!(
+                        error.message().starts_with(&format!(
+                            "window cafleet-{fleet}-1 (ordinal 1) of fleet {fleet} cannot be read:"
+                        )),
+                        "{name}: {error}"
+                    );
+                    continue;
+                }
+                let slot = result.unwrap();
+                let expected = match winner {
+                    Some((0, side)) => SlotChoice::Existing {
+                        ordinal: 0,
+                        window_id: "@1".into(),
+                        window_name: director.mux_window_name.unwrap(),
+                        side,
+                    },
+                    Some((ordinal, side)) => SlotChoice::Existing {
+                        ordinal,
+                        window_id: "@9".into(),
+                        window_name: format!("cafleet-{fleet}-{ordinal}"),
+                        side,
+                    },
+                    None => SlotChoice::NewWindow {
+                        ordinal: 8,
+                        window_name: format!("cafleet-{fleet}-8"),
+                    },
+                };
+                assert_eq!(slot.choice, expected, "{name}");
+            }
+        }
+
+        #[test]
         fn a_busy_layout_lock_fails_member_create_and_registers_nothing() {
             let dir = crate::runtime::test_support::short_tempdir();
             let mut conn = initialized_file_conn(&dir);
@@ -3568,6 +3707,31 @@ mod tests {
         use serde_json::json;
 
         const OPENED: &str = "2026-11-21T12:04:08.000000+00:00";
+
+        #[test]
+        fn member_show_reports_diagnostics_read_failure_before_probing_in_both_modes() {
+            let mut fixture = Fixture::new();
+            fixture.activate();
+            fixture
+                .conn
+                .execute("DROP TABLE member_runner_diagnostics", [])
+                .unwrap();
+            let expected =
+                broker::runtime::latest_runner_diagnostics(&fixture.conn, fixture.run.run_id)
+                    .unwrap_err()
+                    .message()
+                    .into_owned();
+            assert!(
+                expected.contains("no such table: member_runner_diagnostics"),
+                "{expected}"
+            );
+            for (mode, json) in [("text", false), ("JSON", true)] {
+                OBSERVATION_PROBES.set(0);
+                let error = show(&mut fixture.conn, fixture.member, json).unwrap_err();
+                assert_eq!(error.message(), expected, "{mode}");
+                assert_eq!(OBSERVATION_PROBES.get(), 0, "{mode}");
+            }
+        }
 
         fn healthy() -> ObservationHealth {
             ObservationHealth {

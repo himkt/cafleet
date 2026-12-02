@@ -86,6 +86,11 @@ fn admits(
     count <= MAX_PANES_PER_COLUMN && height.div_euclid(count) >= largest
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SLOT_EVALUATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn choose_slot(
     fleet_id: i64,
     windows: &[WindowOccupancy],
@@ -106,6 +111,8 @@ pub(crate) fn choose_slot(
         "window ordinals are strictly ascending"
     );
     for window in windows {
+        #[cfg(test)]
+        SLOT_EVALUATIONS.with(|count| count.set(count.get() + 1));
         let columns: &[(ColumnSide, &Vec<ColumnMember>)] = if window.ordinal == 0 {
             &[(ColumnSide::Right, &window.right)]
         } else {

@@ -116,6 +116,97 @@ fn shell_word(value: &str) -> Cow<'_, str> {
 mod tests {
     use crate::cli::message::*;
 
+    #[test]
+    fn message_poll_preserves_text_and_json_bytes_and_consumes_one_transaction() {
+        use crate::broker::fleets::test_support::create_fleet_fixture;
+        use crate::broker::members::test_support::register;
+        use crate::cli::test_support::CAPTURED_OUTPUT;
+        use crate::db::test_support::initialized_file_conn;
+        use crate::output::json::MESSAGE_PROJECTIONS;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        for (mode, json, empty) in [
+            ("text", false, "No messages found.\n"),
+            ("JSON", true, "[]\n"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut conn = initialized_file_conn(&dir);
+            let (fleet, director) = create_fleet_fixture(&mut conn, "poll-presentation");
+            let member_id = register(&mut conn, fleet, "reader", Some("%2"));
+            let prefix = "界🦀".repeat(100);
+            let bodies = [format!("{prefix}尾"), format!("{prefix}先")];
+            let ids = bodies.each_ref().map(|body| {
+                broker::send_message(&mut conn, director, member_id, body)
+                    .unwrap()
+                    .message_id
+            });
+            conn.execute(
+                "UPDATE messages SET status_timestamp=(SELECT created_at FROM messages WHERE message_id=?1)
+                 WHERE message_id IN (?1, ?2)",
+                ids,
+            )
+            .unwrap();
+            let commits = Arc::new(AtomicUsize::new(0));
+            let observed = commits.clone();
+            conn.commit_hook(Some(move || {
+                observed.fetch_add(1, Ordering::SeqCst);
+                false
+            }))
+            .unwrap();
+
+            let mut poll = || {
+                CAPTURED_OUTPUT.with(|output| {
+                    assert!(output.replace(Some(String::new())).is_none());
+                });
+                let result = run(&mut conn, MessageCommand::Poll { member_id, json });
+                let output = CAPTURED_OUTPUT.with(|output| output.take().unwrap());
+                result.unwrap();
+                output
+            };
+            MESSAGE_PROJECTIONS.set(0);
+            let output = poll();
+            if json {
+                assert_eq!(MESSAGE_PROJECTIONS.get(), bodies.len(), "{mode}");
+            }
+            MESSAGE_PROJECTIONS.set(0);
+            assert_eq!(commits.load(Ordering::SeqCst), 1, "{mode}");
+            assert_eq!(poll(), empty, "{mode}");
+            assert_eq!(MESSAGE_PROJECTIONS.get(), 0, "{mode}");
+            assert_eq!(commits.load(Ordering::SeqCst), 2, "{mode}");
+            let messages = ids.map(|id| broker::get_message(&conn, id).unwrap());
+            let mut rendered = Vec::new();
+            for (message, body) in messages.iter().zip(&bodies).rev() {
+                assert_eq!(message.status, broker::MessageStatus::Completed, "{mode}");
+                assert_eq!(&message.text, body, "{mode}");
+                rendered.push(if json {
+                    serde_json::json!({
+                        "message_id": message.message_id,
+                        "from_member_id": director,
+                        "to_member_id": member_id,
+                        "created_at": message.created_at,
+                        "status_state": "completed",
+                        "status_timestamp": message.status_timestamp,
+                        "text": body
+                    })
+                    .to_string()
+                } else {
+                    format!(
+                        "[{} | from:{director} | {}]\n{prefix}…",
+                        message.message_id, message.status_timestamp
+                    )
+                });
+            }
+            let expected = if json {
+                format!("[{}]\n", rendered.join(","))
+            } else {
+                format!("{}\n", rendered.join("\n\n"))
+            };
+            assert_eq!(output, expected, "{mode}");
+        }
+    }
+
     mod runner_pull {
         use crate::runtime::service::test_support::input_service::*;
 

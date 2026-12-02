@@ -1276,6 +1276,8 @@ impl TerminalState {
 
     pub(crate) fn snapshot(&self) -> ScreenSnapshot {
         let screen = self.parser.screen();
+        #[cfg(test)]
+        test_support::SNAPSHOT_COUNT.with(|count| count.set(count.get() + 1));
         let (rows, cols) = screen.size();
         ScreenSnapshot {
             #[cfg(test)]
@@ -3728,6 +3730,64 @@ mod tests {
     }
 
     #[test]
+    fn drain_proof_binds_the_snapshot_sequence_after_fragmented_output_and_resize() {
+        with_harness(|h| {
+            let mut transport = h.transport(64, 64, 64);
+            let mut io = Endpoints::new(&h.trace, Reader::new(Site::Human, &h.trace, []));
+            let mut old_proof = None;
+            let bytes = "界".as_bytes();
+            for (stage, sequence) in [
+                ("initial", 0),
+                ("partial UTF-8", 1),
+                ("completed UTF-8", 3),
+                ("resized", 4),
+            ] {
+                match stage {
+                    "initial" => {}
+                    "partial UTF-8" | "completed UTF-8" => {
+                        let fragment = if sequence == 1 {
+                            &bytes[..1]
+                        } else {
+                            &bytes[1..]
+                        };
+                        io.pty.reader.steps.push_back(Read::Data(fragment.to_vec()));
+                        h.tick_with(&mut transport, &mut io).unwrap();
+                    }
+                    "resized" => transport
+                        .resize(&mut io.pty, TerminalSize { rows: 25, cols: 90 })
+                        .unwrap(),
+                    _ => unreachable!("fixed sequence stages"),
+                }
+                if let Some(proof) = old_proof.take() {
+                    assert_eq!(
+                        transport
+                            .validate_observation_drain(&proof, h.until)
+                            .unwrap_err()
+                            .message(),
+                        "input drain binding changed",
+                        "{stage}"
+                    );
+                }
+                let snapshot = transport.snapshot();
+                assert_eq!(snapshot.screen_seq, sequence, "{stage}");
+                assert_eq!(
+                    h.drain_with(&mut transport, &mut io).unwrap(),
+                    InputDrain::Quiescent,
+                    "{stage}"
+                );
+                let proof = transport
+                    .take_input_drain()
+                    .expect("quiet drain seals a proof");
+                assert_eq!(proof.output_seq(), snapshot.screen_seq, "{stage}");
+                transport
+                    .validate_observation_drain(&proof, h.until)
+                    .unwrap();
+                old_proof = Some(proof);
+            }
+        });
+    }
+
+    #[test]
     fn drain_proof_taken_before_a_reply_prefix_fails_validation_while_it_is_pending() {
         with_harness(|h| {
             let mut drain_transport = h.transport(64, 64, 64);
@@ -5566,6 +5626,10 @@ mod tests {
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    thread_local! {
+        pub(crate) static SNAPSHOT_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::io;

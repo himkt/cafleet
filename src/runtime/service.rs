@@ -6063,6 +6063,23 @@ mod tests {
             }
         }
         #[test]
+        fn control_health_reports_the_native_output_sequence() {
+            let mut fixture = ServiceFixture::new(false);
+            fixture.start_running();
+            fixture.read_until("review-native-ready\r\n");
+            let initial_sequence = fixture.health().output_seq;
+            let initial_bytes = fixture.output.len();
+            fixture.assert_manual_io();
+            fixture.read_until("review-answer=literal '$x' `bytes`\r\n");
+            let new_bytes = u64::try_from(fixture.output.len() - initial_bytes).unwrap();
+            assert!(new_bytes > 0);
+            let sequence = initial_sequence + new_bytes;
+            assert_eq!(fixture.health().output_seq, sequence);
+            assert_eq!(fixture.health().output_seq, sequence);
+            fixture.finish();
+        }
+
+        #[test]
         fn control_client_exchanges_health_over_the_private_runner_socket() {
             let mut fixture = ServiceFixture::new(false);
             let started = fixture.start_running();
