@@ -1,6 +1,7 @@
 use crate::broker;
 use crate::cli::emit;
 use crate::cli::resolve_body;
+use crate::cli::shell_word;
 use crate::error::CafleetError;
 use crate::output::format_message;
 use crate::output::format_message_sent;
@@ -8,7 +9,6 @@ use crate::output::format_messages;
 use clap::Args;
 use clap::Subcommand;
 use rusqlite::Connection;
-use std::borrow::Cow;
 
 #[derive(Args)]
 #[group(required = true, multiple = false)]
@@ -105,15 +105,6 @@ pub(crate) fn poll_command(member_id: i64, database_url: Option<&str>) -> String
     match database_url {
         Some(url) => format!("{command} --database-url {}", shell_word(url)),
         None => command,
-    }
-}
-
-fn shell_word(value: &str) -> Cow<'_, str> {
-    let safe = |c: char| c.is_ascii_alphanumeric() || "_./:~@%+=,-".contains(c);
-    if value.chars().all(safe) {
-        Cow::Borrowed(value)
-    } else {
-        Cow::Owned(format!("'{}'", value.replace('\'', r"'\''")))
     }
 }
 

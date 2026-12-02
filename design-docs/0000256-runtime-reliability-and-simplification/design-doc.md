@@ -1,7 +1,7 @@
 # Runtime reliability and simplification
 
 **Status**: In Progress
-**Progress**: 8/16 tasks complete
+**Progress**: 9/16 tasks complete
 **Last Updated**: 2026-12-02
 
 ## Overview
@@ -171,7 +171,7 @@ The query counts apply to the named inventory phases. They exclude native pane c
 
 ### Step 6: Quote database recovery URLs
 
-- [ ] Update the exact doctor hint in SPEC §6.3 and the bundled CLI reference, reuse the CLI shell-word formatter and verify both generated argv vectors across the specified URL cases. <!-- completed: -->
+- [x] Update the exact doctor hint in SPEC §6.3 and the bundled CLI reference, reuse the CLI shell-word formatter and verify both generated argv vectors across the specified URL cases. <!-- completed: 2026-12-02T13:39 -->
 
 ### Step 7: Remove scalar-only screen snapshots
 

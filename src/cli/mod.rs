@@ -7,6 +7,7 @@ use crate::runtime::system::read_stdin;
 use clap::Parser;
 use clap::Subcommand;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::ffi::OsString;
 use std::io::Write;
 
@@ -241,6 +242,15 @@ fn dispatch(settings: &Settings, command: Command) -> Result<(), CafleetError> {
                 }
             }
         }
+    }
+}
+
+fn shell_word(value: &str) -> Cow<'_, str> {
+    let safe = |c: char| c.is_ascii_alphanumeric() || "_./:~@%+=,-".contains(c);
+    if value.chars().all(safe) {
+        Cow::Borrowed(value)
+    } else {
+        Cow::Owned(format!("'{}'", value.replace('\'', r"'\''")))
     }
 }
 

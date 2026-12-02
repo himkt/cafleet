@@ -3,6 +3,7 @@ use crate::assets::install_agent;
 use crate::broker::runtime::RunRecord;
 use crate::cli::member::ObservationProbe;
 use crate::cli::member::probe_observation;
+use crate::cli::shell_word;
 use crate::coding_agent::CodingAgent;
 use crate::coding_agent::SpawnProbe;
 use crate::config::EnvLookup;
@@ -679,9 +680,11 @@ fn gap_age(since: &str, now: DateTime<Utc>) -> Duration {
 }
 
 fn recovery_hint(member_id: i64, database_url: Option<&str>) -> String {
-    let suffix = database_url.map_or_else(String::new, |url| format!(" --database-url {url}"));
+    let suffix = database_url.map_or_else(String::new, |url| {
+        format!(" --database-url {}", shell_word(url))
+    });
     format!(
-        "inspect with 'cafleet member show {member_id} --json{suffix}'; if it does not recover, run 'cafleet member delete {member_id}{suffix}' and create a replacement member"
+        "inspect with `cafleet member show {member_id} --json{suffix}`; if it does not recover, run `cafleet member delete {member_id}{suffix}` and create a replacement member"
     )
 }
 
