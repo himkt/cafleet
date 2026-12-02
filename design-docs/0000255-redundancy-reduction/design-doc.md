@@ -1,7 +1,7 @@
 # Reduce duplicate maintenance in CAFleet
 
 **Status**: In Progress
-**Progress**: 7/12 tasks complete
+**Progress**: 9/12 tasks complete
 **Last Updated**: 2026-12-02
 
 ## Overview
@@ -118,8 +118,8 @@ Record the implementation base commit. Use `git diff --name-only <base> <result>
 
 ### Step 4: Simplify the selected fixtures and selector
 
-- [ ] Replace the repeated capture literals, compare the before/after registry and derived commands, and exercise positive and negative bindings. <!-- completed: -->
-- [ ] Factor the park-shutdown setup and table-drive the transient pre-submit screens, then exercise every distinct shutdown, recovery and permanent-stop outcome. <!-- completed: -->
+- [x] Replace the repeated capture literals, compare the before/after registry and derived commands, and exercise positive and negative bindings. <!-- completed: 2026-12-02T10:43 -->
+- [x] Factor the park-shutdown setup and table-drive the transient pre-submit screens, then exercise every distinct shutdown, recovery and permanent-stop outcome. <!-- completed: 2026-12-02T10:43 -->
 - [ ] Remove unreachable mixed staging and check the production selector's method, reason, byte ordering and refusal outcomes through the existing input harness. <!-- completed: -->
 
 ### Step 5: Verify the complete change

@@ -9613,18 +9613,29 @@ mod tests {
                 }
             }
 
-            fn stop_between_passes(prior: i64, blocked: bool) {
+            struct ParkWorker {
+                thread: DirectorSweepThread,
+                persisted: mpsc::Receiver<()>,
+                release: mpsc::Sender<()>,
+                recorded: mpsc::Receiver<Vec<PaneEvent>>,
+            }
+
+            fn start_park_worker(
+                body: &str,
+                prior: i64,
+                draft_on_capture: Option<Arc<AtomicBool>>,
+                install_hooks: impl FnOnce() + Send + 'static,
+            ) -> (DirectorRun, crate::broker::MessageRecord, ParkWorker) {
                 let mut run = DirectorRun::new();
-                let message = run.report("shutdown between park passes");
-                let id = message.message_id;
-                run.set_typings(id, prior);
+                let message = run.report(body);
+                run.set_typings(message.message_id, prior);
                 let (parked, persisted) = mpsc::channel();
                 let (release, resume) = mpsc::channel();
                 let (events, recorded) = mpsc::channel();
                 let clock = Arc::new(BetweenPasses {
                     clock: run.clock.clone(),
                     path: database_path(&run),
-                    message_id: id,
+                    message_id: message.message_id,
                     parked,
                     resume: Mutex::new(resume),
                 });
@@ -9632,29 +9643,59 @@ mod tests {
                     run.url(),
                     run.fixture.run.clone(),
                     delivering(),
-                    clock.clone(),
+                    clock,
                     run.diagnostics.clone(),
                     move || {
+                        install_hooks();
                         let pane = FakePane::new();
                         pane.state().visible_prefix = Some(20);
                         pane.state().clip_footer = true;
                         Rc::new(ThreadPane {
                             pane,
                             events,
-                            draft_on_capture: None,
+                            draft_on_capture,
                         })
                     },
                 );
-                persisted
+                (
+                    run,
+                    message,
+                    ParkWorker {
+                        thread,
+                        persisted,
+                        release,
+                        recorded,
+                    },
+                )
+            }
+
+            fn input_events(recorded: mpsc::Receiver<Vec<PaneEvent>>) -> Vec<PaneEvent> {
+                recorded
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap()
+                    .into_iter()
+                    .filter(|event| !matches!(event, PaneEvent::Capture))
+                    .collect()
+            }
+
+            fn stop_between_passes(prior: i64, blocked: bool) {
+                let (mut run, message, worker) =
+                    start_park_worker("shutdown between park passes", prior, None, || {});
+                let id = message.message_id;
+                worker
+                    .persisted
                     .recv_timeout(Duration::from_secs(10))
                     .expect("worker pauses after persisting the park");
                 let deadline = run.parked_until(id).expect("live park");
                 assert_eq!(run.typings(id), prior + 1);
                 let holder = blocked.then(|| exclusive_lock(&database_path(&run)));
-                let shutdown = clock.now() + Duration::from_millis(300);
-                stop_paused_worker(thread, shutdown, release);
+                let shutdown = run.clock.now() + Duration::from_millis(300);
+                stop_paused_worker(worker.thread, shutdown, worker.release);
                 drop(holder);
-                let events = recorded.recv_timeout(Duration::from_secs(2)).unwrap();
+                let events = worker
+                    .recorded
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap();
                 let literal: String = events
                     .iter()
                     .filter_map(|event| match event {
@@ -9705,27 +9746,11 @@ mod tests {
 
             #[test]
             fn stop_and_join_settles_a_committed_park_after_its_write_deadline() {
-                let mut run = DirectorRun::new();
-                let message = run.report("park committed before the write deadline");
-                let id = message.message_id;
-                run.set_typings(id, 1);
-                let (parked, persisted) = mpsc::channel();
-                let (release, resume) = mpsc::channel();
                 let (expired, expiration) = mpsc::channel();
-                let (events, recorded) = mpsc::channel();
-                let clock = Arc::new(BetweenPasses {
-                    clock: run.clock.clone(),
-                    path: database_path(&run),
-                    message_id: id,
-                    parked,
-                    resume: Mutex::new(resume),
-                });
-                let thread = DirectorSweepThread::start_with_runner(
-                    run.url(),
-                    run.fixture.run.clone(),
-                    delivering(),
-                    clock.clone(),
-                    run.diagnostics.clone(),
+                let (run, message, worker) = start_park_worker(
+                    "park committed before the write deadline",
+                    1,
+                    None,
                     move || {
                         AFTER_PARK_WRITE.with(|hook| {
                             assert!(
@@ -9739,76 +9764,45 @@ mod tests {
                                 .is_none()
                             );
                         });
-                        let pane = FakePane::new();
-                        pane.state().visible_prefix = Some(20);
-                        pane.state().clip_footer = true;
-                        Rc::new(ThreadPane {
-                            pane,
-                            events,
-                            draft_on_capture: None,
-                        })
                     },
                 );
-                persisted
+                let id = message.message_id;
+                worker
+                    .persisted
                     .recv_timeout(Duration::from_secs(10))
                     .expect("worker pauses after the park write's postcheck");
                 expiration.try_recv().expect("the write deadline elapsed");
                 let deadline = run.parked_until(id).expect("the second typing is parked");
-                assert!(clock.wall_stamp() < deadline);
+                assert!(run.clock.wall_stamp() < deadline);
                 assert_eq!(run.typings(id), 2);
                 assert!(!run.notified(id));
 
-                stop_paused_worker(thread, clock.now() + Duration::from_secs(1), release);
+                stop_paused_worker(
+                    worker.thread,
+                    run.clock.now() + Duration::from_secs(1),
+                    worker.release,
+                );
 
                 assert_eq!(run.parked_until(id), None);
                 assert_eq!(run.typings(id), 2);
                 assert!(run.notified(id));
-                let keys: Vec<_> = recorded
-                    .recv_timeout(Duration::from_secs(2))
-                    .unwrap()
-                    .into_iter()
-                    .filter(|event| !matches!(event, PaneEvent::Capture))
-                    .collect();
+                let keys = input_events(worker.recorded);
                 let pointer = crate::runtime::preview::pointer_preview_line(&message);
                 assert_eq!(keys, [PaneEvent::Type(pointer)]);
             }
 
             #[test]
             fn stop_and_join_retries_a_failed_second_typing_stamp() {
-                let mut run = DirectorRun::new();
-                let message = run.report("shutdown after a failed park settlement");
-                let id = message.message_id;
-                run.set_typings(id, 1);
-                let (parked, persisted) = mpsc::channel();
-                let (release, resume) = mpsc::channel();
-                let (events, recorded) = mpsc::channel();
-                let clock = Arc::new(BetweenPasses {
-                    clock: run.clock.clone(),
-                    path: database_path(&run),
-                    message_id: id,
-                    parked,
-                    resume: Mutex::new(resume),
-                });
                 let draft = Arc::new(AtomicBool::new(false));
-                let draft_on_capture = draft.clone();
-                let thread = DirectorSweepThread::start_with_runner(
-                    run.url(),
-                    run.fixture.run.clone(),
-                    delivering(),
-                    clock.clone(),
-                    run.diagnostics.clone(),
-                    move || {
-                        let pane = FakePane::new();
-                        pane.state().visible_prefix = Some(20);
-                        pane.state().clip_footer = true;
-                        Rc::new(ThreadPane {
-                            pane,
-                            events,
-                            draft_on_capture: Some(draft_on_capture),
-                        })
-                    },
+                let (run, message, worker) = start_park_worker(
+                    "shutdown after a failed park settlement",
+                    1,
+                    Some(draft.clone()),
+                    || {},
                 );
-                persisted
+                let id = message.message_id;
+                worker
+                    .persisted
                     .recv_timeout(Duration::from_secs(10))
                     .expect("worker pauses after persisting the second typing");
                 let deadline = run.parked_until(id).expect("live park");
@@ -9821,11 +9815,12 @@ mod tests {
                     .unwrap();
                 draft.store(true, Ordering::Release);
                 run.clock.advance(DIRECTOR_SWEEP_INTERVAL);
-                release.send(()).unwrap();
-                persisted
+                worker.release.send(()).unwrap();
+                worker
+                    .persisted
                     .recv_timeout(Duration::from_secs(10))
                     .expect("worker pauses after the failed stamp");
-                assert!(clock.wall_stamp() < deadline);
+                assert!(run.clock.wall_stamp() < deadline);
                 assert_eq!(run.parked_until(id).as_deref(), Some(deadline.as_str()));
                 assert_eq!(run.typings(id), 2);
                 assert!(!run.notified(id));
@@ -9841,7 +9836,11 @@ mod tests {
                     .conn
                     .execute_batch("DROP TRIGGER refuse_shutdown_stamp")
                     .unwrap();
-                stop_paused_worker(thread, clock.now() + Duration::from_secs(1), release);
+                stop_paused_worker(
+                    worker.thread,
+                    run.clock.now() + Duration::from_secs(1),
+                    worker.release,
+                );
 
                 assert_eq!(run.parked_until(id), None);
                 assert_eq!(run.typings(id), 2);
@@ -9852,56 +9851,25 @@ mod tests {
                         .status,
                     crate::broker::MessageStatus::InputRequired
                 );
-                let keys: Vec<_> = recorded
-                    .recv_timeout(Duration::from_secs(2))
-                    .unwrap()
-                    .into_iter()
-                    .filter(|event| !matches!(event, PaneEvent::Capture))
-                    .collect();
+                let keys = input_events(worker.recorded);
                 let pointer = crate::runtime::preview::pointer_preview_line(&message);
                 assert_eq!(keys, [PaneEvent::Type(pointer)]);
             }
 
             fn stop_during_park_storage_wait(settlement: bool) {
-                let mut run = DirectorRun::new();
-                let message = run.report("shutdown during a park storage wait");
-                let id = message.message_id;
-                run.set_typings(id, 1);
-                let (parked, persisted) = mpsc::channel();
-                let (release, resume) = mpsc::channel();
                 let (busy, waiting) = mpsc::channel();
-                let (events, recorded) = mpsc::channel();
-                let clock = Arc::new(BetweenPasses {
-                    clock: run.clock.clone(),
-                    path: database_path(&run),
-                    message_id: id,
-                    parked,
-                    resume: Mutex::new(resume),
-                });
-                let thread = DirectorSweepThread::start_with_runner(
-                    run.url(),
-                    run.fixture.run.clone(),
-                    delivering(),
-                    clock.clone(),
-                    run.diagnostics.clone(),
-                    move || {
+                let (run, message, worker) =
+                    start_park_worker("shutdown during a park storage wait", 1, None, move || {
                         crate::db::test_support::DATABASE_BUSY.with(|hook| {
                             assert!(
                                 hook.replace(Some(Box::new(move || busy.send(()).unwrap())))
                                     .is_none()
                             );
                         });
-                        let pane = FakePane::new();
-                        pane.state().visible_prefix = Some(20);
-                        pane.state().clip_footer = true;
-                        Rc::new(ThreadPane {
-                            pane,
-                            events,
-                            draft_on_capture: None,
-                        })
-                    },
-                );
-                persisted
+                    });
+                let id = message.message_id;
+                worker
+                    .persisted
                     .recv_timeout(Duration::from_secs(10))
                     .expect("worker pauses after persisting the park");
                 let deadline = run.parked_until(id).expect("live park");
@@ -9913,27 +9881,22 @@ mod tests {
                     holder
                 } else {
                     run.clock.advance(DIRECTOR_SWEEP_INTERVAL);
-                    assert!(clock.wall_stamp() < deadline);
+                    assert!(run.clock.wall_stamp() < deadline);
                     exclusive_lock(&database_path(&run))
                 };
-                release.send(()).unwrap();
+                worker.release.send(()).unwrap();
                 waiting
                     .recv_timeout(Duration::from_secs(2))
                     .expect("the parked sweep reaches SQLite's busy handler");
 
-                let shutdown = clock.now() + Duration::from_millis(300);
-                join_within(thread, shutdown, Duration::from_secs(2));
+                let shutdown = run.clock.now() + Duration::from_millis(300);
+                join_within(worker.thread, shutdown, Duration::from_secs(2));
                 drop(holder);
 
                 assert_eq!(run.parked_until(id), Some(deadline));
                 assert_eq!(run.typings(id), 2);
                 assert!(!run.notified(id));
-                let keys: Vec<_> = recorded
-                    .recv_timeout(Duration::from_secs(2))
-                    .unwrap()
-                    .into_iter()
-                    .filter(|event| !matches!(event, PaneEvent::Capture))
-                    .collect();
+                let keys = input_events(worker.recorded);
                 let pointer = crate::runtime::preview::pointer_preview_line(&message);
                 assert_eq!(keys, [PaneEvent::Type(pointer)]);
             }

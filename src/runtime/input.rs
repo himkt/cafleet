@@ -7760,22 +7760,29 @@ mod tests {
                 }
 
                 #[test]
-                fn a_literal_rendering_within_the_pre_submit_window_continues_to_the_submit_key() {
-                    with_host(|host| {
-                        start(host, "prompt:pre-submit-late-render", LITERAL);
-                        until_written(host, LITERAL.len());
-                        host.child_output(UNRENDERED);
-                        hold_for(host, crate::runtime::input::PRE_SUBMIT_WINDOW / 2);
-                        host.child_output(
-                            crate::coding_agent::catalog::test_support::synthetic_composer_echo(
-                                LITERAL,
-                            ),
-                        );
-                        let reply = finish(host, true);
-                        assert_eq!(reply.status, SubmissionStatus::Accepted);
-                        assert_eq!(stored(host, &reply).stop_cause, None);
-                        assert_eq!(host.pty.written, encoded());
-                    });
+                fn a_complete_echo_after_a_transient_pre_submit_screen_allows_submission() {
+                    let clipped = format!("\x1b[2J\x1b[24;1H{SHOWN_PREFIX}");
+                    let cases = [
+                        ("prompt:pre-submit-late-render", UNRENDERED),
+                        ("prompt:pre-submit-clipped-reveal", clipped.as_bytes()),
+                    ];
+                    for (case, screen) in cases {
+                        with_host(|host| {
+                            start(host, case, LITERAL);
+                            until_written(host, LITERAL.len());
+                            host.child_output(screen);
+                            hold_for(host, crate::runtime::input::PRE_SUBMIT_WINDOW / 2);
+                            host.child_output(
+                                crate::coding_agent::catalog::test_support::synthetic_composer_echo(
+                                    LITERAL,
+                                ),
+                            );
+                            let reply = finish(host, true);
+                            assert_eq!(reply.status, SubmissionStatus::Accepted, "{case}");
+                            assert_eq!(stored(host, &reply).stop_cause, None, "{case}");
+                            assert_eq!(host.pty.written, encoded(), "{case}");
+                        });
+                    }
                 }
 
                 #[test]
@@ -7866,25 +7873,6 @@ mod tests {
                             assert_eq!(host.pty.written, LITERAL.as_bytes(), "{name}");
                         });
                     }
-                }
-
-                #[test]
-                fn a_clipped_literal_revealed_within_the_pre_submit_window_is_submitted() {
-                    with_host(|host| {
-                        start(host, "prompt:pre-submit-clipped-reveal", LITERAL);
-                        until_written(host, LITERAL.len());
-                        host.child_output(format!("\x1b[2J\x1b[24;1H{SHOWN_PREFIX}").as_bytes());
-                        hold_for(host, crate::runtime::input::PRE_SUBMIT_WINDOW / 2);
-                        host.child_output(
-                            crate::coding_agent::catalog::test_support::synthetic_composer_echo(
-                                LITERAL,
-                            ),
-                        );
-                        let reply = finish(host, true);
-                        assert_eq!(reply.status, SubmissionStatus::Accepted);
-                        assert_eq!(stored(host, &reply).stop_cause, None);
-                        assert_eq!(host.pty.written, encoded());
-                    });
                 }
 
                 fn exec_request(host: &Host, key: &str) -> InputControlRequest {
