@@ -642,7 +642,7 @@ pub(crate) fn stamp_director_preview(
     })
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct PreviewReservation {
     pub(crate) message_id: i64,
     pub(crate) typings: u8,

@@ -1872,7 +1872,7 @@ pub(crate) struct DirectorSweep {
     backoff_until: Option<Instant>,
     held: Option<HeldHead>,
     parked: Option<DirectorPark>,
-    park_cleanup: Option<storage::PreviewReservation>,
+    park_cleanup: VecDeque<storage::PreviewReservation>,
     storage_shutdown: SharedDeadline,
 }
 
@@ -1895,7 +1895,7 @@ impl DirectorSweep {
             backoff_until: None,
             held: None,
             parked: None,
-            park_cleanup: None,
+            park_cleanup: VecDeque::new(),
             storage_shutdown: SharedDeadline::default(),
         }
     }
@@ -2128,17 +2128,30 @@ impl DirectorSweep {
                         + chrono::Duration::from_std(crate::runtime::input::LATE_SUBMISSION_WINDOW)
                             .expect("the late-submission window is representable"),
                 );
-                let write_deadline = storage_until(deadline);
-                match with_database_deadline(conn, write_deadline, |conn| {
-                    let parked = storage::park_preview(conn, message_id, &until)?;
-                    #[cfg(test)]
-                    if parked
-                        && let Some(after_write) = AFTER_PARK_WRITE.with_borrow_mut(Option::take)
-                    {
-                        after_write(write_deadline);
-                    }
-                    Ok(parked)
-                }) {
+                let storage_deadline = storage_until(deadline);
+                let mut written = None;
+                let result = with_shared_database_deadline(
+                    conn,
+                    storage_deadline,
+                    &self.storage_shutdown,
+                    |conn| {
+                        let parked = storage::park_preview(conn, message_id, &until)?;
+                        written = Some(parked);
+                        #[cfg(test)]
+                        if parked
+                            && let Some(after_write) =
+                                AFTER_PARK_WRITE.with_borrow_mut(Option::take)
+                        {
+                            after_write(storage_deadline);
+                        }
+                        Ok(parked)
+                    },
+                );
+                let result = match (result, written) {
+                    (Err(CafleetError::DeadlineExceeded), Some(parked)) => Ok(parked),
+                    (result, _) => result,
+                };
+                match result {
                     Ok(true) => {
                         self.parked = Some(DirectorPark {
                             reservation: storage::PreviewReservation {
@@ -2169,43 +2182,61 @@ impl DirectorSweep {
     }
 
     fn finish_park_on_stop(&mut self, conn: &mut Connection, storage_deadline: Instant) {
-        if !self.retry_consumed_park(conn, storage_deadline) && self.parked.is_some() {
+        if self.parked.is_some() {
             self.end_park(
                 conn,
                 storage_deadline,
                 DirectorParkEnd::Uncertain("runner_stopped"),
             );
+        } else {
+            self.retry_consumed_park(conn, storage_deadline);
         }
     }
 
     fn retry_consumed_park(&mut self, conn: &mut Connection, storage_deadline: Instant) -> bool {
-        let Some(reservation) = self.park_cleanup.take() else {
-            return false;
-        };
-        match with_shared_database_deadline(
-            conn,
-            storage_deadline,
-            &self.storage_shutdown,
-            |conn| reservation.status(conn),
-        ) {
-            Ok(Some(broker::MessageStatus::Completed)) => {}
-            Ok(Some(broker::MessageStatus::InputRequired) | None) => return false,
-            Err(cause) => {
-                self.park_cleanup = Some(reservation);
-                self.storage_unavailable(&cause);
+        for _ in 0..self.park_cleanup.len() {
+            let reservation = self
+                .park_cleanup
+                .pop_front()
+                .expect("each queued park is visited at most once per pass");
+            match with_shared_database_deadline(
+                conn,
+                storage_deadline,
+                &self.storage_shutdown,
+                |conn| reservation.status(conn),
+            ) {
+                Ok(Some(broker::MessageStatus::Completed)) => {}
+                Ok(Some(broker::MessageStatus::InputRequired)) => {
+                    self.park_cleanup.push_back(reservation);
+                    continue;
+                }
+                Ok(None) => continue,
+                Err(cause) => {
+                    self.park_cleanup.push_back(reservation);
+                    self.storage_unavailable(&cause);
+                    return true;
+                }
+            }
+            let settlement = self.settle_park(
+                conn,
+                storage_deadline,
+                reservation,
+                DirectorParkEnd::Consumed,
+            );
+            if matches!(
+                settlement,
+                DirectorParkSettlement::Consumed | DirectorParkSettlement::Failed
+            ) {
                 return true;
             }
         }
-        let settlement = self.settle_park(
-            conn,
-            storage_deadline,
-            reservation,
-            DirectorParkEnd::Consumed,
-        );
-        matches!(
-            settlement,
-            DirectorParkSettlement::Consumed | DirectorParkSettlement::Failed
-        )
+        false
+    }
+
+    fn keep_park_for_cleanup(&mut self, reservation: storage::PreviewReservation) {
+        if !self.park_cleanup.contains(&reservation) {
+            self.park_cleanup.push_back(reservation);
+        }
     }
 
     fn end_park(&mut self, conn: &mut Connection, storage_deadline: Instant, end: DirectorParkEnd) {
@@ -2301,9 +2332,7 @@ impl DirectorSweep {
             }
             Ok(None) => DirectorParkSettlement::Unchanged,
             Err(cause) => {
-                if observed_status != Some(broker::MessageStatus::InputRequired) {
-                    self.park_cleanup = Some(reservation);
-                }
+                self.keep_park_for_cleanup(reservation);
                 if matches!(end, DirectorParkEnd::Confirmed)
                     && observed_status != Some(broker::MessageStatus::Completed)
                 {
