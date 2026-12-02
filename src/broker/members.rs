@@ -801,8 +801,16 @@ mod tests {
                         window.window_ordinal,
                         window.mux_window_id.as_str(),
                         window.mux_window_name.as_str(),
-                        window.left.iter().map(|member| member.pane.as_str()).collect(),
-                        window.right.iter().map(|member| member.pane.as_str()).collect(),
+                        window
+                            .left
+                            .iter()
+                            .map(|member| member.pane.as_str())
+                            .collect(),
+                        window
+                            .right
+                            .iter()
+                            .map(|member| member.pane.as_str())
+                            .collect(),
                     )
                 })
                 .collect()

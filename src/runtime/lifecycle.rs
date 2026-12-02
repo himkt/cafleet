@@ -1578,10 +1578,34 @@ mod tests {
         let mut observed = Vec::new();
         let known_pane = format!("w4:p9\n{}", "界".repeat(200));
         for (name, backend, close, cause, expected) in [
-            ("not started", MuxBackend::Tmux, None, "start refused", CleanupState::Complete),
-            ("closed", MuxBackend::Herdr, Some(true), "primary run failure", CleanupState::Complete),
-            ("unknown", MuxBackend::Tmux, None, "empty pane ID", CleanupState::Incomplete),
-            ("close failed", MuxBackend::Herdr, Some(false), "primary run failure", CleanupState::Incomplete),
+            (
+                "not started",
+                MuxBackend::Tmux,
+                None,
+                "start refused",
+                CleanupState::Complete,
+            ),
+            (
+                "closed",
+                MuxBackend::Herdr,
+                Some(true),
+                "primary run failure",
+                CleanupState::Complete,
+            ),
+            (
+                "unknown",
+                MuxBackend::Tmux,
+                None,
+                "empty pane ID",
+                CleanupState::Incomplete,
+            ),
+            (
+                "close failed",
+                MuxBackend::Herdr,
+                Some(false),
+                "primary run failure",
+                CleanupState::Incomplete,
+            ),
         ] {
             let (mut fixture, host, deadline) = launch_case();
             let runner = FakeRunner::with_binary(backend.name());
@@ -1589,14 +1613,23 @@ mod tests {
                 runner.respond(Ok(herdr_envelope(json!({
                     "tab": {"tab_id": "w4:t1"}, "root_pane": {"pane_id": known_pane},
                 }))));
-                runner.respond(Err(RunError::Failed { stderr: cause.into() }));
+                runner.respond(Err(RunError::Failed {
+                    stderr: cause.into(),
+                }));
                 if closed {
                     runner.succeed(1);
-                    runner.respond(Err(RunError::Failed { stderr: "layout unavailable".into() }));
+                    runner.respond(Err(RunError::Failed {
+                        stderr: "layout unavailable".into(),
+                    }));
                 } else {
-                    runner.respond(Err(RunError::Failed { stderr: "private-close-detail".into() }));
+                    runner.respond(Err(RunError::Failed {
+                        stderr: "private-close-detail".into(),
+                    }));
                 }
-                PaneTarget::NewWindow { session: "w4".into(), window_name: "main".into() }
+                PaneTarget::NewWindow {
+                    session: "w4".into(),
+                    window_name: "main".into(),
+                }
             } else {
                 runner.respond(if expected == CleanupState::Complete {
                     Err(RunError::NotStarted(cause.into()))
@@ -1604,29 +1637,48 @@ mod tests {
                     Ok("\n".into())
                 });
                 PaneTarget::Column(ColumnTarget {
-                    window_id: "@4".into(), side: ColumnSide::Right,
-                    column_panes: vec![], other_panes: vec!["%1".into()],
+                    window_id: "@4".into(),
+                    side: ColumnSide::Right,
+                    column_panes: vec![],
+                    other_panes: vec!["%1".into()],
                 })
             };
             let mux = backend.for_server("fixture-server", runner.clone());
-            let mut native = NativeLaunchHost::new(&*mux, &target, "/launch-argument-sentinel", host.clock);
-            let error = require_launch_error(launch_backend(&mut fixture, &mut native, deadline, "codex"));
+            let mut native =
+                NativeLaunchHost::new(&*mux, &target, "/launch-argument-sentinel", host.clock);
+            let error =
+                require_launch_error(launch_backend(&mut fixture, &mut native, deadline, "codex"));
             let run = pending_run(&fixture);
             assert_compensated(&fixture, &run, name);
-            let diagnostics: Vec<String> = serde_json::from_value(run.cleanup_diagnostics_json.unwrap()).unwrap();
+            let diagnostics: Vec<String> =
+                serde_json::from_value(run.cleanup_diagnostics_json.unwrap()).unwrap();
             let calls = runner.run_argvs();
-            let closes: Vec<_> = calls.iter().filter(|argv| argv.iter().any(|arg| arg == "close" || arg == "kill-pane")).collect();
+            let closes: Vec<_> = calls
+                .iter()
+                .filter(|argv| argv.iter().any(|arg| arg == "close" || arg == "kill-pane"))
+                .collect();
             assert_eq!(closes.len(), usize::from(close.is_some()), "{name}");
             if let Some(call) = closes.first() {
                 assert_eq!(call.last().unwrap(), &known_pane, "{name}");
             }
             assert!(error.message().contains(cause), "{name}: {error}");
             if name == "close failed" {
-                assert!(error.message().contains("private-close-detail"), "{name}: {error}");
+                assert!(
+                    error.message().contains("private-close-detail"),
+                    "{name}: {error}"
+                );
             }
             for diagnostic in &diagnostics {
-                assert!(diagnostic.len() <= 512 && !diagnostic.contains(char::is_control), "{name}: {diagnostic:?}");
-                for excluded in ["__member-run", "private-close-detail", "launch-argument-sentinel", "--descriptor"] {
+                assert!(
+                    diagnostic.len() <= 512 && !diagnostic.contains(char::is_control),
+                    "{name}: {diagnostic:?}"
+                );
+                for excluded in [
+                    "__member-run",
+                    "private-close-detail",
+                    "launch-argument-sentinel",
+                    "--descriptor",
+                ] {
                     assert!(!diagnostic.contains(excluded), "{name}: {diagnostic:?}");
                 }
             }
@@ -1635,8 +1687,14 @@ mod tests {
         for (name, state, notes, expected) in &observed {
             assert_eq!(state, expected, "{observed:?}");
             match *name {
-                "close failed" => assert!(notes.len() == 1 && notes[0].contains("w4:p9"), "{observed:?}"),
-                "unknown" => assert!(notes.len() == 1 && notes[0].contains("unknown"), "{observed:?}"),
+                "close failed" => assert!(
+                    notes.len() == 1 && notes[0].contains("w4:p9"),
+                    "{observed:?}"
+                ),
+                "unknown" => assert!(
+                    notes.len() == 1 && notes[0].contains("unknown"),
+                    "{observed:?}"
+                ),
                 _ => assert!(notes.is_empty(), "{observed:?}"),
             }
         }

@@ -615,14 +615,22 @@ pub(crate) mod test_support {
         use rusqlite::trace::{TraceEvent, TraceEventCodes};
         let statements = Arc::new(Mutex::new(Vec::new()));
         let observed = Arc::clone(&statements);
-        conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(move |event: TraceEvent<'_>| {
-            if let TraceEvent::Stmt(_, sql) = event {
-                observed.lock().unwrap().push(sql.to_string());
-            }
-        })).unwrap();
+        conn.trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(move |event: TraceEvent<'_>| {
+                if let TraceEvent::Stmt(_, sql) = event {
+                    observed.lock().unwrap().push(sql.to_string());
+                }
+            }),
+        )
+        .unwrap();
         let result = operation(conn);
-        conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>).unwrap();
-        (result, Arc::try_unwrap(statements).unwrap().into_inner().unwrap())
+        conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+            .unwrap();
+        (
+            result,
+            Arc::try_unwrap(statements).unwrap().into_inner().unwrap(),
+        )
     }
 
     pub(crate) fn table_rows(conn: &Connection, sql: &str) -> Vec<Vec<Value>> {

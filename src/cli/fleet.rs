@@ -3191,32 +3191,54 @@ mod tests {
             }
 
             impl NamingProbe {
-                fn call(&self, argv: &[String], timeout: Option<Duration>) -> Result<String, RunError> {
+                fn call(
+                    &self,
+                    argv: &[String],
+                    timeout: Option<Duration>,
+                ) -> Result<String, RunError> {
                     let index = self.budgets.borrow().len();
                     self.budgets.borrow_mut().push(timeout);
                     let reply = self.replies.run(argv)?;
                     assert_eq!(fleet_rows(&self.observer), (0, 0));
                     if index == 0 {
-                        self.observer.execute_batch("BEGIN IMMEDIATE; ROLLBACK").unwrap();
+                        self.observer
+                            .execute_batch("BEGIN IMMEDIATE; ROLLBACK")
+                            .unwrap();
                         std::thread::sleep(DELAY);
                         self.discovery_finished.set(Some(Instant::now()));
                     } else {
                         let error = self.observer.execute_batch("BEGIN IMMEDIATE").unwrap_err();
-                        assert_eq!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy));
+                        assert_eq!(
+                            error.sqlite_error_code(),
+                            Some(rusqlite::ErrorCode::DatabaseBusy)
+                        );
                         if index == 1 {
                             if let Some(timeout) = timeout {
-                                assert!(timeout >= BUDGET.saturating_sub(self.discovery_finished.get().unwrap().elapsed()));
+                                assert!(
+                                    timeout
+                                        >= BUDGET.saturating_sub(
+                                            self.discovery_finished.get().unwrap().elapsed()
+                                        )
+                                );
                             }
                             std::thread::sleep(DELAY);
                         }
                     }
-                    if self.stall == Some(index) { Err(RunError::Timeout) } else { Ok(reply) }
+                    if self.stall == Some(index) {
+                        Err(RunError::Timeout)
+                    } else {
+                        Ok(reply)
+                    }
                 }
             }
 
             impl CommandRunner for NamingProbe {
-                fn binary_exists(&self, name: &str) -> bool { self.replies.binary_exists(name) }
-                fn run(&self, argv: &[String]) -> Result<String, RunError> { self.call(argv, None) }
+                fn binary_exists(&self, name: &str) -> bool {
+                    self.replies.binary_exists(name)
+                }
+                fn run(&self, argv: &[String]) -> Result<String, RunError> {
+                    self.call(argv, None)
+                }
                 fn run_for(&self, argv: &[String], timeout: Duration) -> Result<String, RunError> {
                     self.call(argv, Some(timeout))
                 }
@@ -3230,29 +3252,53 @@ mod tests {
                 let replies = FakeRunner::with_binary("herdr");
                 herdr_creation(&replies, "w4", target.window, target.pane, "cafleet-1-0");
                 let probe = Rc::new(NamingProbe {
-                    replies, observer, stall, budgets: RefCell::default(), discovery_finished: Default::default(),
+                    replies,
+                    observer,
+                    stall,
+                    budgets: RefCell::default(),
+                    discovery_finished: Default::default(),
                 });
                 let result = create_with(
-                    &mut conn, request(Some(target.pane), Some(target.server)),
-                    &HashMap::new(), probe.clone(), &UnreadTable,
+                    &mut conn,
+                    request(Some(target.pane), Some(target.server)),
+                    &HashMap::new(),
+                    probe.clone(),
+                    &UnreadTable,
                 );
-                probe.observer.execute_batch("BEGIN IMMEDIATE; ROLLBACK").unwrap();
+                probe
+                    .observer
+                    .execute_batch("BEGIN IMMEDIATE; ROLLBACK")
+                    .unwrap();
                 let count = stall.map_or(4, |index| index + 1);
-                assert_eq!(probe.replies.run_argvs(), target.calls("cafleet-1-0")[..count], "stall {stall:?}");
+                assert_eq!(
+                    probe.replies.run_argvs(),
+                    target.calls("cafleet-1-0")[..count],
+                    "stall {stall:?}"
+                );
                 match stall {
                     Some(_) => {
                         target.assert_diagnostic(&result.unwrap_err(), Some("timed out"));
                         assert_eq!(fleet_rows(&probe.observer), (0, 0), "stall {stall:?}");
-                        let placements: i64 = probe.observer.query_row("SELECT COUNT(*) FROM member_placements", [], |row| row.get(0)).unwrap();
+                        let placements: i64 = probe
+                            .observer
+                            .query_row("SELECT COUNT(*) FROM member_placements", [], |row| {
+                                row.get(0)
+                            })
+                            .unwrap();
                         assert_eq!(placements, 0, "stall {stall:?}");
                     }
                     None => assert_stored_placement(&probe.observer, &result.unwrap()),
                 }
                 let budgets = probe.budgets.borrow();
                 for (index, timeout) in budgets.iter().enumerate().skip(1) {
-                    let timeout = timeout.unwrap_or_else(|| panic!("unbounded naming command {index}, stall {stall:?}"));
+                    let timeout = timeout.unwrap_or_else(|| {
+                        panic!("unbounded naming command {index}, stall {stall:?}")
+                    });
                     let maximum = if index == 1 { BUDGET } else { BUDGET - DELAY };
-                    assert!(timeout <= maximum, "command {index}, stall {stall:?}: {timeout:?}");
+                    assert!(
+                        timeout <= maximum,
+                        "command {index}, stall {stall:?}: {timeout:?}"
+                    );
                 }
             }
         }

@@ -398,7 +398,10 @@ mod tests {
         install_agent(CodingAgent::Opencode, &paths, &mut Vec::new()).unwrap();
         let extension = paths.extension.unwrap().dir.join("cafleet.ts");
         let result = std::process::Command::new("node")
-            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/opencode-goal.mjs"))
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/opencode-goal.mjs"
+            ))
             .arg(extension)
             .output()
             .expect("project tests use the Node toolchain pinned in mise.toml");
