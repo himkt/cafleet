@@ -1421,12 +1421,10 @@ impl DirectorSweepThread {
                 }
             }
             if let Some(conn) = conn.as_mut() {
-                let shutdown = shutting_down
-                    .lock()
-                    .expect("the shutdown deadline lock is never poisoned")
-                    .expect("stop publishes the shutdown deadline");
-                let remaining = shutdown.saturating_duration_since(clock.now());
-                sweep.finish_park_on_stop(conn, Instant::now() + remaining);
+                let storage_deadline = sweep
+                    .storage_shutdown_deadline()
+                    .expect("stop publishes the storage shutdown deadline");
+                sweep.finish_park_on_stop(conn, storage_deadline);
             }
         });
         Self {
@@ -1935,6 +1933,22 @@ impl DirectorSweep {
         self.back_off(self.clock.now());
     }
 
+    fn storage_shutdown_deadline(&self) -> Option<Instant> {
+        *self
+            .storage_shutdown
+            .lock()
+            .expect("the storage shutdown deadline lock is never poisoned")
+    }
+
+    fn with_storage_deadline<T>(
+        &self,
+        conn: &mut Connection,
+        until: Instant,
+        operation: impl FnOnce(&mut Connection) -> Result<T>,
+    ) -> Result<T> {
+        with_shared_database_deadline(conn, until, &self.storage_shutdown, operation)
+    }
+
     /// One sweep pass at most once per interval and after the backoff; every storage step and
     /// the attempt are clipped to `shutdown`.
     pub(crate) fn tick(
@@ -1949,7 +1963,9 @@ impl DirectorSweep {
         let storage_until =
             |at: Instant| Instant::now() + at.saturating_duration_since(clock.now());
         if stop.load(Ordering::Acquire) {
-            self.finish_park_on_stop(conn, storage_until(clipped(now + DIRECTOR_ATTEMPT)));
+            if self.storage_shutdown_deadline().is_none() {
+                self.finish_park_on_stop(conn, storage_until(clipped(now + DIRECTOR_ATTEMPT)));
+            }
             return Ok(());
         }
         if self.next_pass.is_some_and(|at| now < at)
@@ -1964,7 +1980,7 @@ impl DirectorSweep {
         if self.parked.is_some() {
             return self.tick_park(conn, stop, clipped(now + DIRECTOR_ATTEMPT));
         }
-        let snapshot = with_database_deadline(
+        let snapshot = self.with_storage_deadline(
             conn,
             storage_until(clipped(now + DIRECTOR_ATTEMPT)),
             |conn| director_sweep_snapshot(conn, &self.run, &self.catalog),
@@ -1994,7 +2010,7 @@ impl DirectorSweep {
             }
         };
         let deadline = clipped(self.clock.now() + DIRECTOR_ATTEMPT);
-        let rechecked = with_database_deadline(conn, storage_until(deadline), |conn| {
+        let rechecked = self.with_storage_deadline(conn, storage_until(deadline), |conn| {
             director_target(conn, &self.run, &self.catalog)
         });
         match rechecked {
@@ -2009,7 +2025,7 @@ impl DirectorSweep {
                 return Ok(());
             }
         }
-        let state = with_database_deadline(conn, storage_until(deadline), |conn| {
+        let state = self.with_storage_deadline(conn, storage_until(deadline), |conn| {
             Ok((
                 storage::preview_parked_until(conn, message_id)?,
                 storage::preview_typings(conn, message_id)?,
@@ -2055,7 +2071,7 @@ impl DirectorSweep {
         let mut counted = None;
         let mut count = || {
             let wall_now = crate::time::format_utc(self.clock.wall_now());
-            with_database_deadline(conn, storage_until(deadline), |conn| {
+            self.with_storage_deadline(conn, storage_until(deadline), |conn| {
                 // The deadline wrapper can report expiration after the update commits.
                 counted = storage::count_preview_typing(conn, message_id, &wall_now)?;
                 Ok(counted.is_some())
@@ -2071,14 +2087,14 @@ impl DirectorSweep {
             )
         {
             let release_until = clipped(deadline.max(clock.now() + DIRECTOR_WRITE_MARGIN));
-            with_database_deadline(conn, storage_until(release_until), |conn| {
+            self.with_storage_deadline(conn, storage_until(release_until), |conn| {
                 storage::release_preview_typing(conn, message_id, reserved)
             })?;
         }
         let second = counted == Some(2);
         match outcome {
             DirectorOutcome::Delivered => {
-                let stamped = with_database_deadline(conn, storage_until(deadline), |conn| {
+                let stamped = self.with_storage_deadline(conn, storage_until(deadline), |conn| {
                     crate::broker::runtime::stamp_director_preview(
                         conn,
                         &self.run.owner(),
@@ -2130,23 +2146,17 @@ impl DirectorSweep {
                 );
                 let storage_deadline = storage_until(deadline);
                 let mut written = None;
-                let result = with_shared_database_deadline(
-                    conn,
-                    storage_deadline,
-                    &self.storage_shutdown,
-                    |conn| {
-                        let parked = storage::park_preview(conn, message_id, &until)?;
-                        written = Some(parked);
-                        #[cfg(test)]
-                        if parked
-                            && let Some(after_write) =
-                                AFTER_PARK_WRITE.with_borrow_mut(Option::take)
-                        {
-                            after_write(storage_deadline);
-                        }
-                        Ok(parked)
-                    },
-                );
+                let result = self.with_storage_deadline(conn, storage_deadline, |conn| {
+                    let parked = storage::park_preview(conn, message_id, &until)?;
+                    written = Some(parked);
+                    #[cfg(test)]
+                    if parked
+                        && let Some(after_write) = AFTER_PARK_WRITE.with_borrow_mut(Option::take)
+                    {
+                        after_write(storage_deadline);
+                    }
+                    Ok(parked)
+                });
                 let result = match (result, written) {
                     (Err(CafleetError::DeadlineExceeded), Some(parked)) => Ok(parked),
                     (result, _) => result,
@@ -2182,15 +2192,21 @@ impl DirectorSweep {
     }
 
     fn finish_park_on_stop(&mut self, conn: &mut Connection, storage_deadline: Instant) {
-        if self.parked.is_some() {
-            self.end_park(
+        let mut retained = std::mem::take(&mut self.park_cleanup);
+        if let Some(park) = self.parked.take() {
+            retained.push_front(park.reservation);
+        }
+        while Instant::now() < storage_deadline
+            && let Some(reservation) = retained.pop_front()
+        {
+            self.settle_park(
                 conn,
                 storage_deadline,
+                reservation,
                 DirectorParkEnd::Uncertain("runner_stopped"),
             );
-        } else {
-            self.retry_consumed_park(conn, storage_deadline);
         }
+        self.park_cleanup.append(&mut retained);
     }
 
     fn retry_consumed_park(&mut self, conn: &mut Connection, storage_deadline: Instant) -> bool {
@@ -2199,12 +2215,9 @@ impl DirectorSweep {
                 .park_cleanup
                 .pop_front()
                 .expect("each queued park is visited at most once per pass");
-            match with_shared_database_deadline(
-                conn,
-                storage_deadline,
-                &self.storage_shutdown,
-                |conn| reservation.status(conn),
-            ) {
+            match self
+                .with_storage_deadline(conn, storage_deadline, |conn| reservation.status(conn))
+            {
                 Ok(Some(broker::MessageStatus::Completed)) => {}
                 Ok(Some(broker::MessageStatus::InputRequired)) => {
                     self.park_cleanup.push_back(reservation);
@@ -2253,7 +2266,7 @@ impl DirectorSweep {
         message_id: i64,
         cause: &str,
     ) {
-        match with_database_deadline(conn, storage_deadline, |conn| {
+        match self.with_storage_deadline(conn, storage_deadline, |conn| {
             crate::broker::runtime::stamp_director_preview(conn, &self.run.owner(), message_id)
         }) {
             Ok(_) => {
@@ -2285,17 +2298,12 @@ impl DirectorSweep {
         let stamp_pending = matches!(settlement, storage::PreviewSettlement::StampPending);
         let mut observed_status = None;
         let mut committed = None;
-        let result =
-            with_shared_database_deadline(conn, storage_deadline, &self.storage_shutdown, |conn| {
-                let settled = reservation.settle(
-                    conn,
-                    &self.run.owner(),
-                    settlement,
-                    &mut observed_status,
-                )?;
-                committed = Some(settled);
-                Ok(settled)
-            });
+        let result = self.with_storage_deadline(conn, storage_deadline, |conn| {
+            let settled =
+                reservation.settle(conn, &self.run.owner(), settlement, &mut observed_status)?;
+            committed = Some(settled);
+            Ok(settled)
+        });
         let result = match (result, committed) {
             (Err(CafleetError::DeadlineExceeded), Some(settled)) => Ok(settled),
             (result, _) => result,
@@ -2361,7 +2369,7 @@ impl DirectorSweep {
             |at: Instant| Instant::now() + at.saturating_duration_since(clock.now());
         let park = self.parked.clone().expect("a parked preview");
         let message_id = park.reservation.message_id;
-        match with_database_deadline(conn, storage_until(deadline), |conn| {
+        match self.with_storage_deadline(conn, storage_until(deadline), |conn| {
             park.reservation.status(conn)
         }) {
             Ok(Some(broker::MessageStatus::InputRequired)) => {}
@@ -2437,7 +2445,7 @@ impl DirectorSweep {
         if locked.observation.comparison != Some(CompareOutcome::Complete) || stopped() {
             return Ok(());
         }
-        let rechecked = with_database_deadline(conn, storage_until(deadline), |conn| {
+        let rechecked = self.with_storage_deadline(conn, storage_until(deadline), |conn| {
             let tx = conn.transaction()?;
             storage::validate_owner(&tx, &self.run.owner())?;
             let status = park.reservation.status(&tx)?;
