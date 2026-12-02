@@ -7442,10 +7442,63 @@ mod tests {
         }
 
         #[test]
+        fn park_release_retries_an_expired_member_stamp_before_advancing_the_head() {
+            let mut runner = Runner::synthetic(Rc::new(Cell::new(Paint::Whole)));
+            let diagnostics = crate::runtime::diagnostics::RunnerDiagnostics::default();
+            runner.coordinator.share_diagnostics(diagnostics.clone());
+            runner.settle();
+            runner.step(Step::Message(BODY));
+            runner.set_typings(BODY, 2);
+            runner.park_elsewhere(BODY, chrono::Duration::seconds(-1));
+            let expired = runner.parked_until(BODY).expect("expired second park");
+            let head = runner.message(BODY).message_id;
+            runner.step(Step::Message(NEWER));
+            runner
+                .fixture
+                .conn
+                .execute_batch(
+                    "CREATE TEMP TRIGGER refuse_stamp BEFORE UPDATE OF notified_at ON messages
+                 BEGIN SELECT RAISE(ABORT,'owned stamp failure'); END;",
+                )
+                .unwrap();
+            runner.run_for(Duration::from_secs(2));
+            assert!(
+                diagnostics
+                    .snapshot()
+                    .0
+                    .iter()
+                    .any(|row| row.message.contains("owned stamp failure"))
+            );
+            assert_eq!(runner.parked_until(BODY), Some(expired));
+            assert_eq!(runner.typings(BODY), 2);
+            assert!(!runner.notified(BODY));
+            assert!(runner.child.written.is_empty());
+            runner
+                .fixture
+                .conn
+                .execute_batch("DROP TRIGGER refuse_stamp")
+                .unwrap();
+            runner.run_for(Duration::from_secs(15));
+            assert!(runner.notified(BODY));
+            assert_eq!(runner.parked_until(BODY), None);
+            assert_eq!(runner.typings(BODY), 2);
+            assert!(diagnostics.snapshot().0.iter().any(|row| row.message
+                == format!(
+                    "preview delivery: message {head} abandoned after pointer retry: runner_stopped"
+                )));
+            assert!(runner.notified(NEWER));
+            assert_eq!(runner.typings(NEWER), 1);
+            let mut expected = runner.preview_line(NEWER).into_bytes();
+            expected.push(b'\r');
+            assert_eq!(runner.child.written, expected);
+        }
+
+        #[test]
         fn a_lapsed_park_of_a_lost_runner_is_cleared_as_runner_stopped_before_typing() {
             let mut runner = Runner::synthetic(Rc::new(Cell::new(Paint::Whole)));
             runner.settle();
             runner.step(Step::Message(BODY));
+            runner.set_typings(BODY, 1);
             runner.park_elsewhere(BODY, chrono::Duration::seconds(-1));
             runner.run_for(Duration::from_secs(5));
             assert_eq!(runner.parked_until(BODY), None, "the lapsed park clears");
@@ -7456,10 +7509,10 @@ mod tests {
                 "{:?}",
                 runner.result_causes(BODY)
             );
-            assert!(
-                runner.typed(&format!("[cafleet msg {}", runner.message(BODY).message_id)) >= 1,
-                "the head is typed after the clear"
-            );
+            let pointer = crate::runtime::preview::pointer_preview_line(&runner.message(BODY));
+            assert_eq!(runner.typed(&pointer), 1);
+            assert_eq!(runner.typings(BODY), 2);
+            assert!(runner.notified(BODY));
         }
     }
 
@@ -8385,6 +8438,7 @@ mod tests {
             capture_failure: Option<String>,
             type_not_started: bool,
             poll_on_capture: Option<(String, i64)>,
+            after_capture: Option<Box<dyn FnOnce()>>,
             human_key_after_type: Option<&'static str>,
             /// A database the pane locks exclusively when the submit key arrives, as a
             /// concurrent writer that takes the lock between submission and the stamp.
@@ -8494,6 +8548,7 @@ mod tests {
                     capture_failure: None,
                     type_not_started: false,
                     poll_on_capture: None,
+                    after_capture: None,
                     human_key_after_type: None,
                     lock_on_submit: None,
                     held_lock: None,
@@ -8715,7 +8770,14 @@ mod tests {
             }
 
             fn run_for(&self, argv: &[String], _: Duration) -> Result<String, RunError> {
-                self.run(argv)
+                let response = self.run(argv);
+                if argv[3] == "capture-pane" && response.is_ok() {
+                    let after_capture = self.state().after_capture.take();
+                    if let Some(after_capture) = after_capture {
+                        after_capture();
+                    }
+                }
+                response
             }
         }
 
@@ -9187,6 +9249,176 @@ mod tests {
                 });
                 done.recv_timeout(limit)
                     .expect("the sweep thread stops and joins");
+            }
+
+            struct BetweenPasses {
+                clock: Arc<TestClock>,
+                path: String,
+                message_id: i64,
+                parked: mpsc::Sender<()>,
+                resume: Mutex<mpsc::Receiver<()>>,
+            }
+
+            impl Clock for BetweenPasses {
+                fn now(&self) -> Instant {
+                    self.clock.now()
+                }
+
+                fn wall_now(&self) -> chrono::DateTime<chrono::Utc> {
+                    self.clock.wall_now()
+                }
+
+                fn monotonic_sample(&self) -> crate::error::Result<crate::time::MonotonicSample> {
+                    self.clock.monotonic_sample()
+                }
+
+                fn sleep(&self, duration: Duration) {
+                    if duration == crate::runtime::service::DIRECTOR_SWEEP_IDLE {
+                        let conn = rusqlite::Connection::open(&self.path).unwrap();
+                        if storage::preview_parked_until(&conn, self.message_id)
+                            .unwrap()
+                            .is_some()
+                        {
+                            self.parked.send(()).unwrap();
+                            self.resume
+                                .lock()
+                                .unwrap()
+                                .recv_timeout(Duration::from_secs(10))
+                                .unwrap();
+                        }
+                    }
+                    self.clock.sleep(duration);
+                }
+
+                fn shutdown_unit(&self) -> Duration {
+                    self.clock.shutdown_unit()
+                }
+
+                fn kind(&self) -> crate::time::ClockKind {
+                    self.clock.kind()
+                }
+            }
+
+            struct ThreadPane {
+                pane: FakePane,
+                events: mpsc::Sender<Vec<PaneEvent>>,
+            }
+
+            impl Drop for ThreadPane {
+                fn drop(&mut self) {
+                    let _ = self.events.send(self.pane.events());
+                }
+            }
+
+            impl CommandRunner for ThreadPane {
+                fn binary_exists(&self, name: &str) -> bool {
+                    self.pane.binary_exists(name)
+                }
+
+                fn run(&self, argv: &[String]) -> Result<String, RunError> {
+                    self.pane.run(argv)
+                }
+
+                fn run_for(&self, argv: &[String], timeout: Duration) -> Result<String, RunError> {
+                    self.pane.run_for(argv, timeout)
+                }
+            }
+
+            fn stop_between_passes(prior: i64, blocked: bool) {
+                let mut run = DirectorRun::new();
+                let message = run.report("shutdown between park passes");
+                let id = message.message_id;
+                run.set_typings(id, prior);
+                let (parked, persisted) = mpsc::channel();
+                let (release, resume) = mpsc::channel();
+                let (events, recorded) = mpsc::channel();
+                let clock = Arc::new(BetweenPasses {
+                    clock: run.clock.clone(),
+                    path: database_path(&run),
+                    message_id: id,
+                    parked,
+                    resume: Mutex::new(resume),
+                });
+                let thread = DirectorSweepThread::start_with_runner(
+                    run.url(),
+                    run.fixture.run.clone(),
+                    delivering(),
+                    clock.clone(),
+                    run.diagnostics.clone(),
+                    move || {
+                        let pane = FakePane::new();
+                        pane.state().visible_prefix = Some(20);
+                        pane.state().clip_footer = true;
+                        Rc::new(ThreadPane { pane, events })
+                    },
+                );
+                persisted
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("worker pauses after persisting the park");
+                let deadline = run.parked_until(id).expect("live park");
+                assert_eq!(run.typings(id), prior + 1);
+                let holder = blocked.then(|| exclusive_lock(&database_path(&run)));
+                let stopping = thread.stop.clone();
+                let shutdown = clock.now() + Duration::from_millis(300);
+                std::thread::scope(|scope| {
+                    scope.spawn(move || {
+                        let limit = Instant::now() + Duration::from_secs(10);
+                        while !stopping.load(Ordering::Acquire) {
+                            assert!(Instant::now() < limit, "stop is published");
+                            std::thread::yield_now();
+                        }
+                        release.send(()).unwrap();
+                    });
+                    join_within(thread, shutdown, Duration::from_secs(2));
+                });
+                drop(holder);
+                let events = recorded.recv_timeout(Duration::from_secs(2)).unwrap();
+                let literal: String = events
+                    .iter()
+                    .filter_map(|event| match event {
+                        PaneEvent::Type(chunk) => Some(chunk.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                let expected = if prior == 0 {
+                    line(&message)
+                } else {
+                    crate::runtime::preview::pointer_preview_line(&message)
+                };
+                assert_eq!(literal, expected);
+                assert!(
+                    events
+                        .iter()
+                        .all(|event| !matches!(event, PaneEvent::Submit(_)))
+                );
+                assert_eq!(run.typings(id), prior + 1);
+                assert_eq!(run.notified(id), prior == 1 && !blocked);
+                assert_eq!(run.parked_until(id), blocked.then_some(deadline));
+                if blocked {
+                    run.clock
+                        .advance(crate::runtime::input::LATE_SUBMISSION_WINDOW);
+                    let mut successor = run.sweep(delivering());
+                    run.tick(&mut successor);
+                    assert!(run.notified(id));
+                    assert_eq!(run.parked_until(id), None);
+                    assert_eq!(run.typings(id), 2);
+                    assert!(run.pane.events().is_empty());
+                }
+            }
+
+            #[test]
+            fn park_release_stops_the_thread_between_passes_after_the_first_typing() {
+                stop_between_passes(0, false);
+            }
+
+            #[test]
+            fn park_release_stops_the_thread_between_passes_after_the_second_typing() {
+                stop_between_passes(1, false);
+            }
+
+            #[test]
+            fn park_release_preserves_the_second_typing_when_shutdown_storage_is_blocked() {
+                stop_between_passes(1, true);
             }
 
             #[test]
@@ -11314,6 +11546,85 @@ mod tests {
             }
 
             #[test]
+            fn park_release_keeps_the_new_typing_when_an_old_sweep_handles_expiry() {
+                let (mut run, mut first, message) = parked("two sweeps", clip);
+                let id = message.message_id;
+                let previous = run.parked_until(id).unwrap();
+                run.clock
+                    .advance(crate::runtime::input::LATE_SUBMISSION_WINDOW);
+                run.pane.state().typed.clear();
+                let mut second = run.sweep(delivering());
+                run.tick(&mut second);
+                let replacement = run.parked_until(id).expect("the retry parks");
+                assert_ne!(replacement, previous);
+                assert_eq!(run.typings(id), 2);
+                let diagnostics = run.director_diagnostics();
+                run.tick(&mut first);
+                assert_eq!(run.parked_until(id), Some(replacement));
+                assert_eq!(run.typings(id), 2);
+                assert!(!run.notified(id));
+                assert_eq!(run.pane.submits(), 0);
+                assert_eq!(run.director_diagnostics(), diagnostics);
+            }
+
+            #[test]
+            fn park_release_only_the_new_sweep_submits_an_identical_pointer() {
+                let (mut run, mut first, message) = parked(&"x".repeat(5000), clip);
+                let id = message.message_id;
+                let pointer = crate::runtime::preview::pointer_preview_line(&message);
+                assert_eq!(run.pane.typed_literals(), pointer);
+                run.clock.advance(
+                    crate::runtime::input::LATE_SUBMISSION_WINDOW - Duration::from_millis(50),
+                );
+                reveal(&mut run.pane.state());
+
+                let winner = Rc::new(RefCell::new(run.sweep(delivering())));
+                let replacement = Rc::new(RefCell::new(None));
+                let expected = replacement.clone();
+                let second = winner.clone();
+                let url = run.url();
+                let placement = run.director_placement();
+                let pane = run.pane.clone();
+                let clock = run.clock.clone();
+                let before = pointer.clone();
+                run.pane.state().after_capture = Some(Box::new(move || {
+                    let lock = crate::pane_lock::PaneLock::try_acquire(&url, &placement)
+                        .unwrap()
+                        .expect("the first observation precedes pane locking");
+                    drop(lock);
+                    clock.advance(Duration::from_millis(100));
+                    pane.state().typed.clear();
+                    clip(&mut pane.state());
+                    let mut conn = crate::db::connect(&url).unwrap();
+                    second
+                        .borrow_mut()
+                        .tick(&mut conn, &AtomicBool::new(false), None)
+                        .unwrap();
+                    let until = storage::preview_parked_until(&conn, id)
+                        .unwrap()
+                        .expect("the new pointer parks");
+                    assert_eq!(storage::preview_typings(&conn, id).unwrap(), 2);
+                    assert_eq!(pane.state().typed, before);
+                    reveal(&mut pane.state());
+                    *expected.borrow_mut() = Some(until);
+                }));
+                run.tick(&mut first);
+                assert!(replacement.borrow().is_some());
+                assert_eq!(run.pane.submits(), 0, "the superseded sweep sends no Enter");
+                assert_eq!(run.parked_until(id), *replacement.borrow());
+                assert!(!run.notified(id));
+                let typed = run.pane.typed_literals();
+                assert_eq!(typed, pointer.repeat(2));
+                run.clock.advance(Duration::from_secs(1));
+                run.tick(&mut winner.borrow_mut());
+                assert_eq!(run.pane.submits(), 1);
+                assert_eq!(run.pane.typed_literals(), typed);
+                assert_eq!(run.typings(id), 2);
+                assert!(run.notified(id));
+                assert_eq!(run.parked_until(id), None);
+            }
+
+            #[test]
             fn a_parked_preview_revealed_whole_is_submitted_without_retyping() {
                 let (mut run, mut sweep, message) = parked("revealed after the park", clip);
                 let typed = run.pane.typed_literals();
@@ -11399,14 +11710,21 @@ mod tests {
             #[test]
             fn a_parked_preview_consumed_by_a_poll_ends_without_an_outcome() {
                 let (mut run, mut sweep, message) = parked("consumed while parked", clip);
-                run.fixture
-                    .conn
-                    .execute(
-                        "UPDATE messages SET status_state='completed' WHERE message_id=?1",
-                        [message.message_id],
-                    )
-                    .unwrap();
+                let consumed = crate::broker::messaging::poll_messages(
+                    &run.fixture.conn,
+                    message.to_member_id,
+                )
+                .unwrap();
+                assert_eq!(consumed.len(), 1);
+                assert_eq!(consumed[0].message_id, message.message_id);
                 run.tick_for(&mut sweep, 2);
+                assert_eq!(
+                    crate::broker::get_message(&run.fixture.conn, message.message_id).unwrap(),
+                    consumed[0]
+                );
+                assert_eq!(consumed[0].status, crate::broker::MessageStatus::Completed);
+                assert!(!run.notified(message.message_id));
+                assert_eq!(run.typings(message.message_id), 1);
                 assert_eq!(run.pane.submits(), 0, "no submit key");
                 assert_eq!(run.parked_until(message.message_id), None);
                 assert!(!has_uncertain(&run, &message));
