@@ -847,24 +847,48 @@ fn validate_order<'a>(values: impl Iterator<Item = &'a str>, domain: &[&str]) ->
     Ok(())
 }
 
+fn validate_permission_response(response: &PermissionResponseResult) -> Result<()> {
+    let submission = &response.submission;
+    ensure(
+        submission.input_id.is_none() && submission.delivery.is_none(),
+        "a permission response carries no input receipt",
+    )?;
+    let valid_stage = match submission.status {
+        SubmissionStatus::Accepted => submission.stage == SubmissionStage::Submitted,
+        SubmissionStatus::Held | SubmissionStatus::Rejected => {
+            submission.stage == SubmissionStage::ZeroBytes
+        }
+        SubmissionStatus::Uncertain => matches!(
+            submission.stage,
+            SubmissionStage::Partial | SubmissionStage::Submitted | SubmissionStage::Unknown
+        ),
+        SubmissionStatus::Queued => false,
+    };
+    ensure(valid_stage, "invalid permission response status and stage")?;
+    if submission.status != SubmissionStatus::Accepted {
+        ensure(
+            submission
+                .reason
+                .as_ref()
+                .is_some_and(|reason| !reason.trim().is_empty()),
+            "a nonaccepted permission response requires a reason",
+        )?;
+    }
+    positive(&[
+        response.member_id,
+        response.run_id,
+        response.owner_epoch,
+        response.interaction_id,
+        response.event_id,
+    ])?;
+    validate_choice(&response.key)
+}
+
 fn validate_reply(reply: &InputControlReply) -> Result<()> {
     match reply {
         InputControlReply::Submission(submission) => validate_submission(submission),
         InputControlReply::Inspection(inspection) => validate_inspection(inspection),
-        InputControlReply::PermissionResponse(response) => {
-            ensure(
-                response.submission.input_id.is_none() && response.submission.delivery.is_none(),
-                "a permission response carries no input receipt",
-            )?;
-            positive(&[
-                response.member_id,
-                response.run_id,
-                response.owner_epoch,
-                response.interaction_id,
-                response.event_id,
-            ])?;
-            validate_choice(&response.key)
-        }
+        InputControlReply::PermissionResponse(response) => validate_permission_response(response),
         InputControlReply::Receipt(ReceiptReply::Missing) => Ok(()),
         InputControlReply::Receipt(ReceiptReply::Present {
             input_id,

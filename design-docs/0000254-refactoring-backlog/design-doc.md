@@ -1,7 +1,7 @@
 # Refactoring and correctness backlog for CAFleet
 
 **Status**: In Progress
-**Progress**: 12/18 tasks complete
+**Progress**: 14/18 tasks complete
 **Last Updated**: 2026-12-02
 
 ## Overview
@@ -263,11 +263,11 @@ Each reference below is the audit report stem and its ordinal. Source line numbe
 
 ### Step 6: Bound interrupted subprocess poll waits
 
-- [ ] Establish F5 with controlled poll interruptions and an advancing clock. Sample the remaining poll budget after draining and run streaming, child-exit and inherited-pipe cases. <!-- completed: -->
+- [x] Establish F5 with controlled poll interruptions and an advancing clock. Sample the remaining poll budget after draining and run streaming, child-exit and inherited-pipe cases. <!-- completed: 2026-12-02T03:25 -->
 
 ### Step 7: Reject invalid permission replies at decode
 
-- [ ] Establish F6 with malformed replies through control and CLI, then validate the permission result domain. Compare every legal pair, ordered fields, nullable accepted reason, error timing and ordinary queued submission. <!-- completed: -->
+- [x] Establish F6 with malformed replies through control and CLI, then validate the permission result domain. Compare every legal pair, ordered fields, nullable accepted reason, error timing and ordinary queued submission. <!-- completed: 2026-12-02T03:25 -->
 
 ### Step 8: Remove redundant work from three hot paths
 
