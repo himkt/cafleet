@@ -1,7 +1,7 @@
 # Runtime reliability and simplification
 
 **Status**: In Progress
-**Progress**: 1/16 tasks complete
+**Progress**: 3/16 tasks complete
 **Last Updated**: 2026-12-02
 
 ## Overview
@@ -152,8 +152,8 @@ The query counts apply to the named inventory phases. They exclude native pane c
 
 ### Step 2: Bound post-insert fleet naming
 
-- [ ] Update the naming contract and test each post-insert stall, pre-insert control, verification success and rollback with a second writer. <!-- completed: -->
-- [ ] Apply the shared monotonic deadline to the three calls and verify the attempted-rename diagnostic and atomic registration. <!-- completed: -->
+- [x] Update the naming contract and test each post-insert stall, pre-insert control, verification success and rollback with a second writer. <!-- completed: 2026-12-02T13:22 -->
+- [x] Apply the shared monotonic deadline to the three calls and verify the attempted-rename diagnostic and atomic registration. <!-- completed: 2026-12-02T13:25 -->
 
 ### Step 3: Preserve launch cleanup certainty
 

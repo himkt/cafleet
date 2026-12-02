@@ -204,14 +204,15 @@ pub(crate) fn create_with(
     broker::create_fleet_with(conn, request.name, |fleet_id| {
         let window_name = fleet_window_name(fleet_id, 0);
         attempted_fleet_id = Some(fleet_id);
-        target.mux.rename_window(&context.window_id, &window_name)?;
-        let actual_name = target.mux.window_name(&context.window_id)?;
+        let mux = target.mux.bounded(Deadline::new());
+        mux.rename_window(&context.window_id, &window_name)?;
+        let actual_name = mux.window_name(&context.window_id)?;
         if actual_name != window_name {
             return Err(CafleetError::App(format!(
                 "Director window name verification failed: expected {window_name:?}, found {actual_name:?}"
             )));
         }
-        let actual_context = target.mux.pane_context(&pane)?;
+        let actual_context = mux.pane_context(&pane)?;
         if actual_context.as_ref() != Some(&context) {
             return Err(CafleetError::App(format!(
                 "Director pane context changed during window naming: expected {}, found {}",
