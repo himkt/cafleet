@@ -135,10 +135,10 @@ Compare the implementation with base `83de971cbd38a7adfd8fdddc8ea5628ccce3993e`.
 |---|---:|---:|---:|---:|
 | Guidance and schema ownership prose | 69 | 382 | −313 | −17,100 |
 | Claude classification and recorder tests | 150 | 448 | −298 | −8,758 |
-| Schema build and database initialization | 100 | 173 | −73 | −5,982 |
+| Schema build and database initialization | 130 | 173 | −43 | −4,738 |
 | Runtime test fixtures | 283 | 630 | −347 | −13,251 |
 | Production delivery selector | 73 | 98 | −25 | −1,337 |
-| Total implementation | 675 | 1,731 | −1,056 | −46,428 |
+| Total implementation | 705 | 1,731 | −1,026 | −45,184 |
 
 The final Linux suite passed 1,579 tests with 0 failures and 11 ignored. Clippy, rustfmt, the release build and the eight-page site build passed. The candidate initialized an isolated SQLite database and installed all 17 skill files byte-for-byte. The rendered site and independent offline walkthroughs reached the probe, recovery, launch-policy and skill decisions. All 89 Claude replay cases retained their version-specific assertions. The single recorder test took 7.13 seconds before and 0.06 seconds after on the same test profile, excluding compilation.
 
