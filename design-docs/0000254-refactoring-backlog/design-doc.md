@@ -1,7 +1,7 @@
 # Refactoring and correctness backlog for CAFleet
 
 **Status**: In Progress
-**Progress**: 0/18 tasks complete
+**Progress**: 5/18 tasks complete
 **Last Updated**: 2026-12-02
 
 ## Overview
@@ -236,14 +236,14 @@ Each reference below is the audit report stem and its ordinal. Source line numbe
 
 ### Step 1: Correct the operator and agent guidance
 
-- [ ] Start with the G2 preview cross-references in `SPEC.md`, then correct the affected `docs/` preview and send pages. Check whether the README entry point needs an update and complete any affected README edit before editing skills. <!-- completed: -->
-- [ ] Apply G1–G3 to the affected `assets/skills/` references, role prompts and workflow instructions. Update the project-local clean-docs backend link after the bundled skills. <!-- completed: -->
-- [ ] Run the G1 model-selection cases, G2 reconciliation, poll, preview and send walkthroughs, and G3 named-step, mixed-results and evidence-retrieval walkthroughs in both BASE modes. Check command arguments against the parser, membership against storage and modified skill/rule links against their headings. Build the site with `mise //docs:build`. <!-- completed: -->
+- [x] Start with the G2 preview cross-references in `SPEC.md`, then correct the affected `docs/` preview and send pages. Check whether the README entry point needs an update and complete any affected README edit before editing skills. <!-- completed: 2026-12-02T02:05 -->
+- [x] Apply G1–G3 to the affected `assets/skills/` references, role prompts and workflow instructions. Update the project-local clean-docs backend link after the bundled skills. <!-- completed: 2026-12-02T02:05 -->
+- [x] Run the G1 model-selection cases, G2 reconciliation, poll, preview and send walkthroughs, and G3 named-step, mixed-results and evidence-retrieval walkthroughs in both BASE modes. Check command arguments against the parser, membership against storage and modified skill/rule links against their headings. Build the site with `mise //docs:build`. <!-- completed: 2026-12-02T02:05 -->
 
 ### Step 2: Restore unpublished result replay
 
-- [ ] Establish the F1 mixed-run/receipt regression at the broker boundary and exercise both service and recovery publication. Record the omitted row on the baseline. <!-- completed: -->
-- [ ] Replace the null-sensitive subtraction in the shared query. Verify isolation, exact event/inbox association and idempotency on replay. <!-- completed: -->
+- [x] Establish the F1 mixed-run/receipt regression at the broker boundary and exercise both service and recovery publication. Record the omitted row on the baseline. <!-- completed: 2026-12-02T02:05 -->
+- [x] Replace the null-sensitive subtraction in the shared query. Verify isolation, exact event/inbox association and idempotency on replay. <!-- completed: 2026-12-02T02:05 -->
 
 ### Step 3: Isolate SQLite completion budgets
 

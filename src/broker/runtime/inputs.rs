@@ -203,7 +203,16 @@ pub(crate) fn unpublished_delivery_results(
     run_id: i64,
 ) -> Result<Vec<UnpublishedDeliveryResult>, CafleetError> {
     let mut statement = conn.prepare(
-        "SELECT input_id FROM member_input_operations WHERE run_id=?1 AND kind IN ('prompt','exec') AND (deferred_at IS NOT NULL OR stop_cause IS NOT NULL) AND input_id NOT IN (SELECT json_extract(payload_json,'$.input_id') FROM member_runtime_events WHERE run_id=?1 AND kind='input_delivery_result') ORDER BY input_id",
+        "SELECT input.input_id
+         FROM member_input_operations AS input
+         WHERE input.run_id=?1 AND input.kind IN ('prompt','exec')
+           AND (input.deferred_at IS NOT NULL OR input.stop_cause IS NOT NULL)
+           AND NOT EXISTS (
+               SELECT 1 FROM member_runtime_events AS event
+               WHERE event.run_id=input.run_id AND event.kind='input_delivery_result'
+                 AND json_extract(event.payload_json,'$.input_id')=input.input_id
+           )
+         ORDER BY input.input_id",
     )?;
     let ids = statement
         .query_map([run_id], |row| row.get::<_, i64>(0))?
