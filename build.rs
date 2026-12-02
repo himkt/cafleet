@@ -52,30 +52,60 @@ fn markdown_blank(line: &str) -> bool {
     line.trim_matches([' ', '\t', '\r', '\n']).is_empty()
 }
 
-fn fence_parts(line: &str) -> Option<(&str, &str)> {
+fn fence_parts(line: &str, max_indent: usize) -> Option<(&str, &str)> {
     let text = line.trim_start_matches(' ');
     let marker = *text.as_bytes().first()?;
-    if line.len() - text.len() > 3 || !matches!(marker, b'`' | b'~') {
+    if line.len() - text.len() > max_indent || !matches!(marker, b'`' | b'~') {
         return None;
     }
     let width = text.bytes().take_while(|byte| *byte == marker).count();
     (width >= 3).then(|| text.split_at(width))
 }
 
+fn opening_fence(line: &str) -> Option<(&str, usize)> {
+    let (marker, suffix, indent) = if let Some((marker, suffix)) = fence_parts(line, 3) {
+        (marker, suffix, 0)
+    } else {
+        let text = line.trim_start_matches(' ');
+        if line.len() - text.len() > 3 {
+            return None;
+        }
+        let (item, _) = text.split_once([' ', '\t'])?;
+        let ordered = item.strip_suffix(['.', ')']).is_some_and(|digits| {
+            (1..=9).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit())
+        });
+        if !ordered && !matches!(item, "-" | "+" | "*") {
+            return None;
+        }
+        let content = text[item.len()..].trim_start_matches([' ', '\t']);
+        if text.len() - item.len() - content.len() > 4 {
+            return None;
+        }
+        let (marker, suffix) = fence_parts(content, 0)?;
+        (marker, suffix, line.len() - content.len())
+    };
+    (marker.starts_with('~') || !suffix.contains('`')).then_some((marker, indent))
+}
+
 fn schema_sql(spec: &str) -> String {
     let lines: Vec<_> = spec.split_inclusive('\n').collect();
-    let mut fence: Option<&str> = None;
+    let mut fence: Option<(&str, usize)> = None;
     let prose: Vec<_> = lines
         .iter()
         .map(|&line| {
-            if let Some((marker, rest)) = fence_parts(line) {
-                match fence {
-                    Some(open) if marker.starts_with(open) && markdown_blank(rest) => fence = None,
-                    None if marker.starts_with('~') || !rest.contains('`') => fence = Some(marker),
-                    _ => {}
+            if let Some((open, indent)) = fence {
+                let leading = line.bytes().take_while(|&byte| byte == b' ').count();
+                if leading >= indent || markdown_blank(line) {
+                    if fence_parts(line, indent + 3).is_some_and(|(marker, rest)| {
+                        marker.starts_with(open) && markdown_blank(rest)
+                    }) {
+                        fence = None;
+                    }
+                    return "";
                 }
-                return "";
+                fence = None;
             }
+            fence = opening_fence(line);
             if fence.is_none() { line } else { "" }
         })
         .collect();
