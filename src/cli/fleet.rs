@@ -3173,6 +3173,90 @@ mod tests {
         }
 
         #[test]
+        fn post_insert_naming_shares_one_budget_and_releases_the_writer_after_each_stall() {
+            use crate::multiplexer::{CommandRunner, RunError};
+            use std::cell::RefCell;
+            use std::time::{Duration, Instant};
+
+            const DELAY: Duration = Duration::from_millis(80);
+            const BUDGET: Duration = Duration::from_secs(5);
+
+            struct NamingProbe {
+                replies: Rc<FakeRunner>,
+                observer: Connection,
+                stall: Option<usize>,
+                budgets: RefCell<Vec<Option<Duration>>>,
+                discovery_finished: std::cell::Cell<Option<Instant>>,
+            }
+
+            impl NamingProbe {
+                fn call(&self, argv: &[String], timeout: Option<Duration>) -> Result<String, RunError> {
+                    let index = self.budgets.borrow().len();
+                    self.budgets.borrow_mut().push(timeout);
+                    let reply = self.replies.run(argv)?;
+                    assert_eq!(fleet_rows(&self.observer), (0, 0));
+                    if index == 0 {
+                        self.observer.execute_batch("BEGIN IMMEDIATE; ROLLBACK").unwrap();
+                        std::thread::sleep(DELAY);
+                        self.discovery_finished.set(Some(Instant::now()));
+                    } else {
+                        let error = self.observer.execute_batch("BEGIN IMMEDIATE").unwrap_err();
+                        assert_eq!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy));
+                        if index == 1 {
+                            if let Some(timeout) = timeout {
+                                assert!(timeout >= BUDGET.saturating_sub(self.discovery_finished.get().unwrap().elapsed()));
+                            }
+                            std::thread::sleep(DELAY);
+                        }
+                    }
+                    if self.stall == Some(index) { Err(RunError::Timeout) } else { Ok(reply) }
+                }
+            }
+
+            impl CommandRunner for NamingProbe {
+                fn binary_exists(&self, name: &str) -> bool { self.replies.binary_exists(name) }
+                fn run(&self, argv: &[String]) -> Result<String, RunError> { self.call(argv, None) }
+                fn run_for(&self, argv: &[String], timeout: Duration) -> Result<String, RunError> {
+                    self.call(argv, Some(timeout))
+                }
+            }
+
+            for stall in [Some(1), Some(2), Some(3), None] {
+                let (_dir, mut conn) = database();
+                let observer = Connection::open(conn.path().unwrap()).unwrap();
+                observer.busy_timeout(Duration::ZERO).unwrap();
+                let target = NamingTarget::new(MuxBackend::Herdr);
+                let replies = FakeRunner::with_binary("herdr");
+                herdr_creation(&replies, "w4", target.window, target.pane, "cafleet-1-0");
+                let probe = Rc::new(NamingProbe {
+                    replies, observer, stall, budgets: RefCell::default(), discovery_finished: Default::default(),
+                });
+                let result = create_with(
+                    &mut conn, request(Some(target.pane), Some(target.server)),
+                    &HashMap::new(), probe.clone(), &UnreadTable,
+                );
+                probe.observer.execute_batch("BEGIN IMMEDIATE; ROLLBACK").unwrap();
+                let count = stall.map_or(4, |index| index + 1);
+                assert_eq!(probe.replies.run_argvs(), target.calls("cafleet-1-0")[..count], "stall {stall:?}");
+                match stall {
+                    Some(_) => {
+                        target.assert_diagnostic(&result.unwrap_err(), Some("timed out"));
+                        assert_eq!(fleet_rows(&probe.observer), (0, 0), "stall {stall:?}");
+                        let placements: i64 = probe.observer.query_row("SELECT COUNT(*) FROM member_placements", [], |row| row.get(0)).unwrap();
+                        assert_eq!(placements, 0, "stall {stall:?}");
+                    }
+                    None => assert_stored_placement(&probe.observer, &result.unwrap()),
+                }
+                let budgets = probe.budgets.borrow();
+                for (index, timeout) in budgets.iter().enumerate().skip(1) {
+                    let timeout = timeout.unwrap_or_else(|| panic!("unbounded naming command {index}, stall {stall:?}"));
+                    let maximum = if index == 1 { BUDGET } else { BUDGET - DELAY };
+                    assert!(timeout <= maximum, "command {index}, stall {stall:?}: {timeout:?}");
+                }
+            }
+        }
+
+        #[test]
         fn naming_uses_the_allocated_fleet_id_and_leaves_existing_placements_unchanged() {
             for backend in [MuxBackend::Tmux, MuxBackend::Herdr] {
                 let (_dir, mut conn) = database();
