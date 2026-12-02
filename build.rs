@@ -48,20 +48,50 @@ fn level_two_heading(line: &str) -> bool {
             .is_some_and(|text| text.is_empty() || text.starts_with([' ', '\t']))
 }
 
+fn markdown_blank(line: &str) -> bool {
+    line.trim_matches([' ', '\t', '\r', '\n']).is_empty()
+}
+
+fn fence_parts(line: &str) -> Option<(&str, &str)> {
+    let text = line.trim_start_matches(' ');
+    let marker = *text.as_bytes().first()?;
+    if line.len() - text.len() > 3 || !matches!(marker, b'`' | b'~') {
+        return None;
+    }
+    let width = text.bytes().take_while(|byte| *byte == marker).count();
+    (width >= 3).then(|| text.split_at(width))
+}
+
 fn schema_sql(spec: &str) -> String {
     let lines: Vec<_> = spec.split_inclusive('\n').collect();
-    let section = &lines[schema_marker(&lines, "## 8. Database schema") + 1..];
-    let section = &section[..section
+    let mut fence: Option<&str> = None;
+    let prose: Vec<_> = lines
+        .iter()
+        .map(|&line| {
+            if let Some((marker, rest)) = fence_parts(line) {
+                match fence {
+                    Some(open) if marker.starts_with(open) && markdown_blank(rest) => fence = None,
+                    None if marker.starts_with('~') || !rest.contains('`') => fence = Some(marker),
+                    _ => {}
+                }
+                return "";
+            }
+            if fence.is_none() { line } else { "" }
+        })
+        .collect();
+    let start = schema_marker(&prose, "## 8. Database schema") + 1;
+    let end = prose[start..]
         .iter()
         .position(|line| level_two_heading(line))
-        .unwrap_or(section.len())];
-    let marked = &section[schema_marker(section, "Exact schema DDL:") + 1..];
-    let marked = &marked[..schema_marker(marked, "Column semantics:")];
+        .map_or(lines.len(), |offset| start + offset);
+    let caption = start + schema_marker(&prose[start..end], "Exact schema DDL:") + 1;
+    let semantics = caption + schema_marker(&prose[caption..end], "Column semantics:");
+    let marked = &lines[caption..semantics];
     let [blank, opening, body @ ..] = marked else {
         panic!("SPEC.md §8 schema: incomplete opening delimiter");
     };
     assert!(
-        blank.lines().next() == Some("") && opening.lines().next() == Some("```sql"),
+        markdown_blank(blank) && opening.lines().next() == Some("```sql"),
         "SPEC.md §8 schema: expected a blank line and SQL opening fence after the caption"
     );
     let end = body
@@ -73,10 +103,12 @@ fn schema_sql(spec: &str) -> String {
         "SPEC.md §8 schema: nested or malformed fence"
     );
     assert!(
-        body[end + 1..]
-            .iter()
-            .all(|line| line.trim_matches([' ', '\t', '\r', '\n']).is_empty()),
+        body[end + 1..].iter().all(|line| markdown_blank(line)),
         "SPEC.md §8 schema: expected only blank lines between the closing fence and Column semantics:"
+    );
+    assert!(
+        !body[..end].iter().any(|line| level_two_heading(line)),
+        "SPEC.md §8 schema: section boundary inside SQL"
     );
     let sql = body[..end].concat();
     assert!(!sql.trim().is_empty(), "SPEC.md §8 schema: empty SQL body");

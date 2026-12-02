@@ -1,7 +1,7 @@
 # Reduce duplicate maintenance in CAFleet
 
 **Status**: In Progress
-**Progress**: 12/12 tasks complete
+**Progress**: 8/12 tasks complete
 **Last Updated**: 2026-12-02
 
 ## Overview
@@ -12,9 +12,9 @@ Give each reviewed detector expectation, executable database schema and repeated
 
 - [x] Every regression case and independent assertion from the two Claude classification tables has a named surviving check. Replaying the original bundled data succeeds, a deliberately wrong expected key fails at the original path, and the recorder fills only missing expectations.
 - [x] Each reader journey in the prose ownership table reaches the same command, decision, evidence and recovery action. The site builds, its affected links resolve, and deployed agent instructions work from the installed skill tree alone.
-- [x] The executable DDL comes from SPEC §8. Its SQL body, schema records and application ID match the baseline, and malformed extraction boundaries fail the build with a diagnostic identifying the schema source.
+- [ ] The executable DDL comes from SPEC §8. Its SQL body, schema records and application ID match the baseline, and malformed extraction boundaries fail the build with a diagnostic identifying the schema source.
 - [x] The capture cases produce the same ordered records and command bytes. Park/shutdown and late-render scenarios preserve their distinct stimuli and outcomes. Planned and fallback delivery produce the baseline method, reason and byte sequence.
-- [x] The required Rust tests, lint and site build pass. The final diff is within the paths and edits below and reports actual net lines and bytes by package, separately from this design record.
+- [ ] The required Rust tests, lint and site build pass. The final diff is within the paths and edits below and reports actual net lines and bytes by package, separately from this design record.
 
 ---
 
@@ -58,7 +58,7 @@ Apply these edits in the repository's documentation-first order. Preserve the de
 
 The complete SQL in `SPEC.md` §8 and the body of `SCHEMA_SQL` in `src/db.rs` have 169 lines and 9,702 bytes after trimming boundary whitespace. Each produces application ID 1128351289 and identical 23 `sqlite_master` records on fresh in-memory connections. Keep §8's SQL directly copyable. The existing heading `## 8. Database schema` and caption `Exact schema DDL:` identify the fence, so the SPEC text itself can stay byte-identical.
 
-In `build.rs`, read `SPEC.md` from `CARGO_MANIFEST_DIR` and require exactly one matching section. End it at the next level-two ATX heading, with a space, tab or end of line after `##` and up to three leading spaces. Require the exact caption once and the existing `Column semantics:` label once after it. Between these markers, require a blank line and exact SQL opening fence after the caption, a nonempty SQL body, and one exact closing fence followed only by blank lines. Preserve the body's SQL bytes and internal newlines. Fail on missing, duplicate, nested or incomplete delimiters. Extract only from the bounded region so later prose and fenced examples remain independent. Identify `SPEC.md` §8 in failures, propagate I/O errors, and write the extracted SQL to `OUT_DIR/schema.sql`. Add `cargo:rerun-if-changed=SPEC.md` alongside the asset trigger. `SCHEMA_SQL` uses `include_str!(concat!(env!("OUT_DIR"), "/schema.sql"))`. Keep the existing `execute_batch` call and transaction boundaries. Update `.claude/rules/code-quality.md` to direct schema authors to §8.
+In `build.rs`, read `SPEC.md` from `CARGO_MANIFEST_DIR` and require exactly one matching section heading in Markdown prose. Treat headings inside backtick- or tilde-fenced examples as literal code. End the section at the next level-two ATX heading in prose, with a space, tab or end of line after `##` and up to three leading spaces. Require the exact caption once and the existing `Column semantics:` label once after it. Between these markers, require a blank line and exact SQL opening fence after the caption, a nonempty SQL body, and one exact closing fence followed only by blank lines. Spaces and tabs count as blank around both ends. Preserve the body's SQL bytes and internal newlines. Fail on missing, duplicate, nested or incomplete delimiters and on a raw level-two ATX heading inside the SQL. Extract only from the bounded region so later prose and fenced examples remain independent. Identify `SPEC.md` §8 in failures, propagate I/O errors, and write the extracted SQL to `OUT_DIR/schema.sql`. Add `cargo:rerun-if-changed=SPEC.md` alongside the asset trigger. `SCHEMA_SQL` uses `include_str!(concat!(env!("OUT_DIR"), "/schema.sql"))`. Keep the existing `execute_batch` call and transaction boundaries. Update `.claude/rules/code-quality.md` to direct schema authors to §8.
 
 In a temporary build checkout compare the baseline literal and generated body byte-for-byte after removing only boundary whitespace. On independent fresh connections compare `PRAGMA application_id` and all rows of `SELECT type, name, tbl_name, rootpage, sql FROM sqlite_master ORDER BY type, name`. Retain fresh and concurrent initialization, same-version reopening, foreign/older-version rejection, rejected database/WAL/SHM bytes, connection settings and rollback checks. In separate builds remove, double and truncate the marked region, insert an early closing fence with a valid fenced example in later prose, and insert a tab-separated level-two heading inside the SQL. Verify that later examples alone preserve the generated bytes. Restore the source and verify successful regeneration on incremental build. The build uses ordinary Cargo inputs and adds no runtime SPEC read, schema migration or dependency. Estimated net reduction is 140–155 lines.
 
@@ -113,8 +113,8 @@ Record the implementation base commit. Use `git diff --name-only <base> <result>
 
 ### Step 3: Compile the normative SQL
 
-- [x] Implement §8 extraction and its rebuild trigger in the existing build script, then include its generated SQL at the current database initialization entry point. <!-- completed: 2026-12-02T10:55 -->
-- [x] Compare SQL bytes and fresh schema records, exercise malformed boundaries and incremental recovery, and run the initialization and compatibility cases. <!-- completed: 2026-12-02T10:57 -->
+- [ ] Implement §8 extraction and its rebuild trigger in the existing build script, then include its generated SQL at the current database initialization entry point. <!-- completed: -->
+- [ ] Compare SQL bytes and fresh schema records, exercise malformed boundaries and incremental recovery, and run the initialization and compatibility cases. <!-- completed: -->
 
 ### Step 4: Simplify the selected fixtures and selector
 
@@ -124,8 +124,8 @@ Record the implementation base commit. Use `git diff --name-only <base> <result>
 
 ### Step 5: Verify the complete change
 
-- [x] Run `mise //:test`, `mise //:lint` and `mise //docs:build` on the resulting checkout. Record actual results and the role-walkthrough evidence. <!-- completed: 2026-12-02T10:57 -->
-- [x] Audit the tracked diff and report the measured package deltas, separate design record and recorder timing against the recorded baseline. <!-- completed: 2026-12-02T10:57 -->
+- [ ] Run `mise //:test`, `mise //:lint` and `mise //docs:build` on the resulting checkout. Record actual results and the role-walkthrough evidence. <!-- completed: -->
+- [ ] Audit the tracked diff and report the measured package deltas, separate design record and recorder timing against the recorded baseline. <!-- completed: -->
 
 ### Verification record
 
