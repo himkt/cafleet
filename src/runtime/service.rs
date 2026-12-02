@@ -12103,7 +12103,10 @@ mod tests {
                     crate::broker::MessageStatus::InputRequired
                 );
                 assert_eq!(run.parked_until(id).as_deref(), Some(deadline.as_str()));
-                assert_eq!(run.director_diagnostics(), [uncertainty.clone()]);
+                assert_eq!(
+                    run.director_diagnostics().as_slice(),
+                    std::slice::from_ref(&uncertainty)
+                );
 
                 let consumed = crate::broker::messaging::poll_messages(
                     &run.fixture.conn,
