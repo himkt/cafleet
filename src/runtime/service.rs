@@ -10,6 +10,7 @@ use crate::coding_agent::detector::DirectorComposerObservation;
 use crate::coding_agent::detector::DirectorQueueEvidence;
 use crate::coding_agent::detector::DirectorTranscriptEvidence;
 use crate::config::Settings;
+use crate::db::{SharedDeadline, with_shared_database_deadline};
 use crate::multiplexer::{DirectorCaptureWindow, Multiplexer, MuxBackend};
 use crate::runtime::control::AdmittedControlFrame;
 use crate::runtime::control::ServiceControlRequest;
@@ -1360,6 +1361,8 @@ fn sweep_snapshot(conn: &mut Connection, run: &RunRecord) -> Result<Option<broke
 struct DirectorSweepThread {
     stop: Arc<AtomicBool>,
     shutdown: Arc<std::sync::Mutex<Option<Instant>>>,
+    storage_shutdown: SharedDeadline,
+    clock: Arc<dyn crate::time::Clock>,
     handle: std::thread::JoinHandle<()>,
 }
 
@@ -1387,14 +1390,19 @@ impl DirectorSweepThread {
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(std::sync::Mutex::new(None));
+        let storage_shutdown = SharedDeadline::default();
+        let storage_shutting_down = storage_shutdown.clone();
+        let thread_clock = clock.clone();
         let (stopping, shutting_down) = (stop.clone(), shutdown.clone());
         let handle = std::thread::spawn(move || {
+            let clock = thread_clock;
             let runner = std::rc::Rc::new(ShutdownBoundRunner {
                 inner: runner(),
                 shutdown: shutting_down.clone(),
                 clock: clock.clone(),
             });
             let mut sweep = DirectorSweep::new(run, catalog, runner, clock.clone(), diagnostics);
+            sweep.storage_shutdown = storage_shutting_down;
             let mut conn = None;
             while !stopping.load(Ordering::Acquire) {
                 let deadline = *shutting_down
@@ -1412,20 +1420,20 @@ impl DirectorSweepThread {
                     clock.sleep(DIRECTOR_SWEEP_IDLE);
                 }
             }
-            if let Some(conn) = conn.as_mut()
-                && sweep.parked.is_some()
-            {
+            if let Some(conn) = conn.as_mut() {
                 let shutdown = shutting_down
                     .lock()
                     .expect("the shutdown deadline lock is never poisoned")
                     .expect("stop publishes the shutdown deadline");
                 let remaining = shutdown.saturating_duration_since(clock.now());
-                sweep.end_park(conn, Instant::now() + remaining, "runner_stopped");
+                sweep.finish_park_on_stop(conn, Instant::now() + remaining);
             }
         });
         Self {
             stop,
             shutdown,
+            storage_shutdown,
+            clock,
             handle,
         }
     }
@@ -1433,6 +1441,13 @@ impl DirectorSweepThread {
     /// Clips every later attempt to `shutdown`, then stops the sweep before its next stage; a
     /// stopped attempt starts no new writing stage.
     fn stop_and_join(self, shutdown: Instant) {
+        let storage_now = Instant::now();
+        let remaining = shutdown.saturating_duration_since(self.clock.now());
+        *self
+            .storage_shutdown
+            .lock()
+            .expect("the storage shutdown deadline lock is never poisoned") =
+            Some(storage_now + remaining);
         *self
             .shutdown
             .lock()
@@ -1815,6 +1830,13 @@ struct DirectorPark {
     awaiting_render: bool,
 }
 
+#[derive(Clone, Copy)]
+enum DirectorParkEnd {
+    Uncertain(&'static str),
+    Confirmed,
+    Consumed,
+}
+
 /// A held head's continuous hold, reported once when it reaches [`DIRECTOR_HELD_REPORT`].
 struct HeldHead {
     message_id: i64,
@@ -1835,6 +1857,8 @@ pub(crate) struct DirectorSweep {
     backoff_until: Option<Instant>,
     held: Option<HeldHead>,
     parked: Option<DirectorPark>,
+    consumed_park: Option<storage::PreviewReservation>,
+    storage_shutdown: SharedDeadline,
 }
 
 impl DirectorSweep {
@@ -1856,6 +1880,8 @@ impl DirectorSweep {
             backoff_until: None,
             held: None,
             parked: None,
+            consumed_park: None,
+            storage_shutdown: SharedDeadline::default(),
         }
     }
 
@@ -1907,12 +1933,8 @@ impl DirectorSweep {
         let clipped = |at: Instant| shutdown.map_or(at, |shutdown| shutdown.min(at));
         let storage_until =
             |at: Instant| Instant::now() + at.saturating_duration_since(clock.now());
-        if self.parked.is_some() && stop.load(Ordering::Acquire) {
-            self.end_park(
-                conn,
-                storage_until(clipped(now + DIRECTOR_ATTEMPT)),
-                "runner_stopped",
-            );
+        if stop.load(Ordering::Acquire) {
+            self.finish_park_on_stop(conn, storage_until(clipped(now + DIRECTOR_ATTEMPT)));
             return Ok(());
         }
         if self.next_pass.is_some_and(|at| now < at)
@@ -1921,6 +1943,9 @@ impl DirectorSweep {
             return Ok(());
         }
         self.next_pass = Some(now + DIRECTOR_SWEEP_INTERVAL);
+        if self.retry_consumed_park(conn, storage_until(clipped(now + DIRECTOR_ATTEMPT))) {
+            return Ok(());
+        }
         if self.parked.is_some() {
             return self.tick_park(conn, stop, clipped(now + DIRECTOR_ATTEMPT));
         }
@@ -1997,8 +2022,8 @@ impl DirectorSweep {
             let pending = self.settle_park(
                 conn,
                 storage_until(deadline),
-                &reservation,
-                Some("runner_stopped"),
+                reservation,
+                DirectorParkEnd::Uncertain("runner_stopped"),
             );
             if !pending || typings == 2 {
                 return Ok(());
@@ -2120,11 +2145,32 @@ impl DirectorSweep {
         Ok(())
     }
 
-    /// Ends the park as uncertain with `cause`, clearing its column; a second typing's end
-    /// stamps the message.
-    fn end_park(&mut self, conn: &mut Connection, storage_deadline: Instant, cause: &str) {
+    fn finish_park_on_stop(&mut self, conn: &mut Connection, storage_deadline: Instant) {
+        if !self.retry_consumed_park(conn, storage_deadline) && self.parked.is_some() {
+            self.end_park(
+                conn,
+                storage_deadline,
+                DirectorParkEnd::Uncertain("runner_stopped"),
+            );
+        }
+    }
+
+    fn retry_consumed_park(&mut self, conn: &mut Connection, storage_deadline: Instant) -> bool {
+        let Some(reservation) = self.consumed_park.take() else {
+            return false;
+        };
+        self.settle_park(
+            conn,
+            storage_deadline,
+            reservation,
+            DirectorParkEnd::Consumed,
+        );
+        true
+    }
+
+    fn end_park(&mut self, conn: &mut Connection, storage_deadline: Instant, end: DirectorParkEnd) {
         let park = self.parked.take().expect("a park ends only while parked");
-        self.settle_park(conn, storage_deadline, &park.reservation, Some(cause));
+        self.settle_park(conn, storage_deadline, park.reservation, end);
     }
 
     /// Stamps a message that ends its typings uncertain, so the head advances; it stays
@@ -2154,30 +2200,47 @@ impl DirectorSweep {
         &mut self,
         conn: &mut Connection,
         storage_deadline: Instant,
-        reservation: &storage::PreviewReservation,
-        uncertain: Option<&str>,
+        reservation: storage::PreviewReservation,
+        end: DirectorParkEnd,
     ) -> bool {
         let message_id = reservation.message_id;
-        let stamp_pending = uncertain.is_none() || reservation.typings == 2;
-        match with_database_deadline(conn, storage_deadline, |conn| {
-            reservation.settle(conn, &self.run.owner(), stamp_pending)
-        }) {
+        let stamp_pending = match end {
+            DirectorParkEnd::Uncertain(_) => reservation.typings == 2,
+            DirectorParkEnd::Confirmed => true,
+            DirectorParkEnd::Consumed => false,
+        };
+        let mut committed = None;
+        let result =
+            with_shared_database_deadline(conn, storage_deadline, &self.storage_shutdown, |conn| {
+                let settled = reservation.settle(conn, &self.run.owner(), stamp_pending)?;
+                committed = Some(settled);
+                Ok(settled)
+            });
+        let result = match (result, committed) {
+            (Err(CafleetError::DeadlineExceeded), Some(settled)) => Ok(settled),
+            (result, _) => result,
+        };
+        match result {
             Ok(Some(broker::MessageStatus::InputRequired)) => {
                 if stamp_pending {
                     self.held = None;
                 }
-                if let Some(cause) = uncertain {
-                    let result = if stamp_pending {
-                        "abandoned after pointer retry"
-                    } else {
-                        "uncertain"
-                    };
-                    self.record(&format!(
-                        "director delivery: message {message_id} {result}: {cause}"
-                    ));
-                } else {
-                    self.backoff = SWEEP_BACKOFF_FLOOR;
-                    self.backoff_until = None;
+                match end {
+                    DirectorParkEnd::Uncertain(cause) => {
+                        let result = if stamp_pending {
+                            "abandoned after pointer retry"
+                        } else {
+                            "uncertain"
+                        };
+                        self.record(&format!(
+                            "director delivery: message {message_id} {result}: {cause}"
+                        ));
+                    }
+                    DirectorParkEnd::Confirmed => {
+                        self.backoff = SWEEP_BACKOFF_FLOOR;
+                        self.backoff_until = None;
+                    }
+                    DirectorParkEnd::Consumed => unreachable!("consumption is irreversible"),
                 }
                 true
             }
@@ -2189,12 +2252,16 @@ impl DirectorSweep {
             }
             Ok(None) => false,
             Err(cause) => {
-                if uncertain.is_none() {
-                    self.record(&format!(
+                match end {
+                    DirectorParkEnd::Confirmed => self.record(&format!(
                         "director delivery: message {message_id} uncertain: storage_unavailable"
-                    ));
+                    )),
+                    DirectorParkEnd::Uncertain(_) => self.storage_unavailable(&cause),
+                    DirectorParkEnd::Consumed => {
+                        self.consumed_park = Some(reservation);
+                        self.storage_unavailable(&cause);
+                    }
                 }
-                self.storage_unavailable(&cause);
                 false
             }
         }
@@ -2219,7 +2286,7 @@ impl DirectorSweep {
         }) {
             Ok(Some(broker::MessageStatus::InputRequired)) => {}
             Ok(Some(broker::MessageStatus::Completed)) => {
-                self.end_park(conn, storage_until(deadline), park.cause);
+                self.end_park(conn, storage_until(deadline), DirectorParkEnd::Consumed);
                 return Ok(());
             }
             Ok(None) => {
@@ -2234,7 +2301,11 @@ impl DirectorSweep {
         let expired =
             || clock.now() >= park.until || clock.wall_stamp() >= park.reservation.parked_until;
         if expired() {
-            self.end_park(conn, storage_until(deadline), park.cause);
+            self.end_park(
+                conn,
+                storage_until(deadline),
+                DirectorParkEnd::Uncertain(park.cause),
+            );
             return Ok(());
         }
         let stopped = || stop.load(Ordering::Acquire);
@@ -2247,7 +2318,11 @@ impl DirectorSweep {
         };
         if sample.observation.kind == ObservationKind::ComposerEmpty {
             if !park.awaiting_render {
-                self.end_park(conn, storage_until(deadline), park.cause);
+                self.end_park(
+                    conn,
+                    storage_until(deadline),
+                    DirectorParkEnd::Uncertain(park.cause),
+                );
             }
             return Ok(());
         }
@@ -2261,7 +2336,11 @@ impl DirectorSweep {
         match comparison {
             Some(CompareOutcome::Complete) => {}
             Some(CompareOutcome::Contradicts) => {
-                self.end_park(conn, storage_until(deadline), "literal_mismatch");
+                self.end_park(
+                    conn,
+                    storage_until(deadline),
+                    DirectorParkEnd::Uncertain("literal_mismatch"),
+                );
                 return Ok(());
             }
             Some(CompareOutcome::Partial) | None => return Ok(()),
@@ -2292,7 +2371,7 @@ impl DirectorSweep {
                 return Ok(());
             }
             Ok((Some(broker::MessageStatus::Completed), _)) => {
-                self.end_park(conn, storage_until(deadline), park.cause);
+                self.end_park(conn, storage_until(deadline), DirectorParkEnd::Consumed);
                 return Ok(());
             }
             Ok((Some(broker::MessageStatus::InputRequired), Some(head)))
@@ -2304,7 +2383,11 @@ impl DirectorSweep {
             }
         }
         if expired() {
-            self.end_park(conn, storage_until(deadline), park.cause);
+            self.end_park(
+                conn,
+                storage_until(deadline),
+                DirectorParkEnd::Uncertain(park.cause),
+            );
             return Ok(());
         }
         if stopped() || clock.now() >= deadline {
@@ -2320,11 +2403,14 @@ impl DirectorSweep {
         );
         match outcome {
             DirectorOutcome::Delivered => {
-                self.parked = None;
-                self.settle_park(conn, storage_until(deadline), &park.reservation, None);
+                self.end_park(conn, storage_until(deadline), DirectorParkEnd::Confirmed);
             }
             DirectorOutcome::Uncertain(cause) => {
-                self.end_park(conn, storage_until(deadline), cause);
+                self.end_park(
+                    conn,
+                    storage_until(deadline),
+                    DirectorParkEnd::Uncertain(cause),
+                );
             }
             DirectorOutcome::Held(_)
             | DirectorOutcome::Unavailable(_)
