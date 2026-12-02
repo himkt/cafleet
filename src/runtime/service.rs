@@ -9442,6 +9442,7 @@ mod tests {
 
             use super::*;
             use crate::runtime::service::AFTER_PARK_WRITE;
+            use crate::runtime::service::DIRECTOR_SWEEP_INTERVAL;
             use crate::runtime::service::DirectorSweepThread;
 
             /// The Director pane whose first metadata read blocks until released and whose
@@ -9570,6 +9571,7 @@ mod tests {
             struct ThreadPane {
                 pane: FakePane,
                 events: mpsc::Sender<Vec<PaneEvent>>,
+                draft_on_capture: Option<Arc<AtomicBool>>,
             }
 
             impl Drop for ThreadPane {
@@ -9588,6 +9590,17 @@ mod tests {
                 }
 
                 fn run_for(&self, argv: &[String], timeout: Duration) -> Result<String, RunError> {
+                    if argv[3] == "capture-pane"
+                        && self
+                            .draft_on_capture
+                            .as_ref()
+                            .is_some_and(|draft| draft.load(Ordering::Acquire))
+                    {
+                        let mut state = self.pane.state();
+                        state.typed = "an unrelated draft".into();
+                        state.visible_prefix = None;
+                        state.clip_footer = false;
+                    }
                     self.pane.run_for(argv, timeout)
                 }
             }
@@ -9617,7 +9630,11 @@ mod tests {
                         let pane = FakePane::new();
                         pane.state().visible_prefix = Some(20);
                         pane.state().clip_footer = true;
-                        Rc::new(ThreadPane { pane, events })
+                        Rc::new(ThreadPane {
+                            pane,
+                            events,
+                            draft_on_capture: None,
+                        })
                     },
                 );
                 persisted
@@ -9717,7 +9734,11 @@ mod tests {
                         let pane = FakePane::new();
                         pane.state().visible_prefix = Some(20);
                         pane.state().clip_footer = true;
-                        Rc::new(ThreadPane { pane, events })
+                        Rc::new(ThreadPane {
+                            pane,
+                            events,
+                            draft_on_capture: None,
+                        })
                     },
                 );
                 persisted
@@ -9745,9 +9766,97 @@ mod tests {
             }
 
             #[test]
-            fn stop_and_join_clips_an_active_park_settlement_wait() {
+            fn stop_and_join_retries_a_failed_second_typing_stamp() {
                 let mut run = DirectorRun::new();
-                let message = run.report("shutdown during park settlement");
+                let message = run.report("shutdown after a failed park settlement");
+                let id = message.message_id;
+                run.set_typings(id, 1);
+                let (parked, persisted) = mpsc::channel();
+                let (release, resume) = mpsc::channel();
+                let (events, recorded) = mpsc::channel();
+                let clock = Arc::new(BetweenPasses {
+                    clock: run.clock.clone(),
+                    path: database_path(&run),
+                    message_id: id,
+                    parked,
+                    resume: Mutex::new(resume),
+                });
+                let draft = Arc::new(AtomicBool::new(false));
+                let draft_on_capture = draft.clone();
+                let thread = DirectorSweepThread::start_with_runner(
+                    run.url(),
+                    run.fixture.run.clone(),
+                    delivering(),
+                    clock.clone(),
+                    run.diagnostics.clone(),
+                    move || {
+                        let pane = FakePane::new();
+                        pane.state().visible_prefix = Some(20);
+                        pane.state().clip_footer = true;
+                        Rc::new(ThreadPane {
+                            pane,
+                            events,
+                            draft_on_capture: Some(draft_on_capture),
+                        })
+                    },
+                );
+                persisted
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("worker pauses after persisting the second typing");
+                let deadline = run.parked_until(id).expect("live park");
+                run.fixture
+                    .conn
+                    .execute_batch(
+                        "CREATE TRIGGER refuse_shutdown_stamp BEFORE UPDATE OF notified_at ON messages
+                         BEGIN SELECT RAISE(ABORT, 'shutdown fixture refused the stamp'); END;",
+                    )
+                    .unwrap();
+                draft.store(true, Ordering::Release);
+                run.clock.advance(DIRECTOR_SWEEP_INTERVAL);
+                release.send(()).unwrap();
+                persisted
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("worker pauses after the failed stamp");
+                assert!(clock.wall_stamp() < deadline);
+                assert_eq!(run.parked_until(id).as_deref(), Some(deadline.as_str()));
+                assert_eq!(run.typings(id), 2);
+                assert!(!run.notified(id));
+                let diagnostics = run.director_diagnostics();
+                assert!(
+                    diagnostics
+                        .iter()
+                        .any(|(text, _)| text.contains("shutdown fixture refused the stamp")),
+                    "the contradicting composer reached the stamp: {diagnostics:?}"
+                );
+
+                run.fixture
+                    .conn
+                    .execute_batch("DROP TRIGGER refuse_shutdown_stamp")
+                    .unwrap();
+                stop_paused_worker(thread, clock.now() + Duration::from_secs(1), release);
+
+                assert_eq!(run.parked_until(id), None);
+                assert_eq!(run.typings(id), 2);
+                assert!(run.notified(id));
+                assert_eq!(
+                    crate::broker::get_message(&run.fixture.conn, id)
+                        .unwrap()
+                        .status,
+                    crate::broker::MessageStatus::InputRequired
+                );
+                let keys: Vec<_> = recorded
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap()
+                    .into_iter()
+                    .filter(|event| !matches!(event, PaneEvent::Capture))
+                    .collect();
+                let pointer = crate::runtime::preview::pointer_preview_line(&message);
+                assert_eq!(keys, [PaneEvent::Type(pointer)]);
+            }
+
+            fn stop_during_park_storage_wait(settlement: bool) {
+                let mut run = DirectorRun::new();
+                let message = run.report("shutdown during a park storage wait");
                 let id = message.message_id;
                 run.set_typings(id, 1);
                 let (parked, persisted) = mpsc::channel();
@@ -9777,21 +9886,32 @@ mod tests {
                         let pane = FakePane::new();
                         pane.state().visible_prefix = Some(20);
                         pane.state().clip_footer = true;
-                        Rc::new(ThreadPane { pane, events })
+                        Rc::new(ThreadPane {
+                            pane,
+                            events,
+                            draft_on_capture: None,
+                        })
                     },
                 );
                 persisted
                     .recv_timeout(Duration::from_secs(10))
                     .expect("worker pauses after persisting the park");
                 let deadline = run.parked_until(id).expect("live park");
-                let holder = rusqlite::Connection::open(database_path(&run)).unwrap();
-                holder.execute_batch("BEGIN IMMEDIATE").unwrap();
-                run.clock
-                    .advance(crate::runtime::input::LATE_SUBMISSION_WINDOW);
+                let holder = if settlement {
+                    let holder = rusqlite::Connection::open(database_path(&run)).unwrap();
+                    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+                    run.clock
+                        .advance(crate::runtime::input::LATE_SUBMISSION_WINDOW);
+                    holder
+                } else {
+                    run.clock.advance(DIRECTOR_SWEEP_INTERVAL);
+                    assert!(clock.wall_stamp() < deadline);
+                    exclusive_lock(&database_path(&run))
+                };
                 release.send(()).unwrap();
                 waiting
                     .recv_timeout(Duration::from_secs(2))
-                    .expect("park settlement reaches SQLite's busy handler");
+                    .expect("the parked sweep reaches SQLite's busy handler");
 
                 let shutdown = clock.now() + Duration::from_millis(300);
                 join_within(thread, shutdown, Duration::from_secs(2));
@@ -9808,6 +9928,16 @@ mod tests {
                     .collect();
                 let pointer = crate::runtime::preview::pointer_preview_line(&message);
                 assert_eq!(keys, [PaneEvent::Type(pointer)]);
+            }
+
+            #[test]
+            fn stop_and_join_clips_an_active_park_settlement_wait() {
+                stop_during_park_storage_wait(true);
+            }
+
+            #[test]
+            fn stop_and_join_clips_an_active_park_read_wait() {
+                stop_during_park_storage_wait(false);
             }
 
             #[test]
