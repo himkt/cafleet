@@ -1,6 +1,7 @@
 use crate::broker::stored_enum;
 use crate::coding_agent::CodingAgent;
 use crate::coding_agent::ProfileCatalog;
+use crate::error::CafleetError;
 use crate::multiplexer::MuxBackend;
 
 /// The slot floor: a member's pane keeps at least this many rows whatever its profile's
@@ -52,9 +53,7 @@ pub(crate) struct WindowOccupancy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SlotChoice {
     Existing {
-        ordinal: i64,
-        window_id: String,
-        window_name: String,
+        window: WindowOccupancy,
         side: ColumnSide,
     },
     NewWindow {
@@ -93,51 +92,51 @@ thread_local! {
 
 pub(crate) fn choose_slot(
     fleet_id: i64,
-    windows: &[WindowOccupancy],
+    mut windows: impl Iterator<Item = Result<WindowOccupancy, CafleetError>>,
     last_window_ordinal: i64,
     catalog: &ProfileCatalog,
     creating: CodingAgent,
     multiplexer: MuxBackend,
-) -> SlotChoice {
+) -> Result<SlotChoice, CafleetError> {
+    let mut window = windows
+        .next()
+        .expect("slot selection requires a Director window")?;
     assert_eq!(
-        windows.first().map(|window| window.ordinal),
-        Some(0),
+        window.ordinal, 0,
         "slot selection starts at the Director window"
     );
-    assert!(
-        windows
-            .windows(2)
-            .all(|pair| pair[0].ordinal < pair[1].ordinal),
-        "window ordinals are strictly ascending"
-    );
-    for window in windows {
+    loop {
         #[cfg(test)]
         SLOT_EVALUATIONS.with(|count| count.set(count.get() + 1));
-        let columns: &[(ColumnSide, &Vec<ColumnMember>)] = if window.ordinal == 0 {
-            &[(ColumnSide::Right, &window.right)]
-        } else {
-            &[
-                (ColumnSide::Left, &window.left),
-                (ColumnSide::Right, &window.right),
-            ]
+        let fits = |members: &[ColumnMember]| {
+            (window.ordinal > 0 && members.is_empty())
+                || admits(window.height, members, catalog, creating, multiplexer)
         };
-        for (side, members) in columns {
-            let first_overflow = window.ordinal > 0 && members.is_empty();
-            if first_overflow || admits(window.height, members, catalog, creating, multiplexer) {
-                return SlotChoice::Existing {
-                    ordinal: window.ordinal,
-                    window_id: window.window_id.clone(),
-                    window_name: window.window_name.clone(),
-                    side: *side,
-                };
-            }
+        if window.ordinal > 0 && fits(&window.left) {
+            return Ok(SlotChoice::Existing {
+                window,
+                side: ColumnSide::Left,
+            });
         }
+        if fits(&window.right) {
+            return Ok(SlotChoice::Existing {
+                window,
+                side: ColumnSide::Right,
+            });
+        }
+        let Some(next) = windows.next() else { break };
+        let next = next?;
+        assert!(
+            next.ordinal > window.ordinal,
+            "window ordinals are strictly ascending"
+        );
+        window = next;
     }
     let ordinal = last_window_ordinal + 1;
-    SlotChoice::NewWindow {
+    Ok(SlotChoice::NewWindow {
         ordinal,
         window_name: fleet_window_name(fleet_id, ordinal),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -276,7 +275,37 @@ mod tests {
         }
     }
 
-    fn existing(ordinal: i64, side: ColumnSide) -> SlotChoice {
+    #[derive(Debug, PartialEq, Eq)]
+    struct SlotPlacement {
+        ordinal: i64,
+        window_id: Option<String>,
+        window_name: String,
+        side: Option<ColumnSide>,
+    }
+
+    impl From<SlotChoice> for SlotPlacement {
+        fn from(choice: SlotChoice) -> Self {
+            match choice {
+                SlotChoice::Existing { window, side } => Self {
+                    ordinal: window.ordinal,
+                    window_id: Some(window.window_id),
+                    window_name: window.window_name,
+                    side: Some(side),
+                },
+                SlotChoice::NewWindow {
+                    ordinal,
+                    window_name,
+                } => Self {
+                    ordinal,
+                    window_id: None,
+                    window_name,
+                    side: None,
+                },
+            }
+        }
+    }
+
+    fn existing(ordinal: i64, side: ColumnSide) -> SlotPlacement {
         let (window_id, window_name) = if ordinal == 0 {
             ("@1".to_string(), "main".to_string())
         } else {
@@ -285,19 +314,41 @@ mod tests {
                 format!("cafleet-{FLEET}-{ordinal}"),
             )
         };
-        SlotChoice::Existing {
+        SlotPlacement {
             ordinal,
-            window_id,
+            window_id: Some(window_id),
             window_name,
-            side,
+            side: Some(side),
         }
     }
 
-    fn new_window(ordinal: i64) -> SlotChoice {
-        SlotChoice::NewWindow {
+    fn new_window(ordinal: i64) -> SlotPlacement {
+        SlotPlacement {
             ordinal,
+            window_id: None,
             window_name: format!("cafleet-{FLEET}-{ordinal}"),
+            side: None,
         }
+    }
+
+    fn choose_placement(
+        fleet_id: i64,
+        windows: &[WindowOccupancy],
+        last_window_ordinal: i64,
+        catalog: &ProfileCatalog,
+        backend: CodingAgent,
+        multiplexer: MuxBackend,
+    ) -> SlotPlacement {
+        choose_slot(
+            fleet_id,
+            windows.iter().cloned().map(Ok),
+            last_window_ordinal,
+            catalog,
+            backend,
+            multiplexer,
+        )
+        .unwrap()
+        .into()
     }
 
     /// The slot choice for a codex member on tmux under a catalog whose codex minimum is below
@@ -306,8 +357,8 @@ mod tests {
         fleet_id: i64,
         windows: &[WindowOccupancy],
         last_window_ordinal: i64,
-    ) -> SlotChoice {
-        choose_slot(
+    ) -> SlotPlacement {
+        choose_placement(
             fleet_id,
             windows,
             last_window_ordinal,
@@ -370,7 +421,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                choose_slot(
+                choose_placement(
                     FLEET,
                     &[director_window(height, members)],
                     0,
@@ -434,7 +485,7 @@ mod tests {
             let mut window = director_window(height, 0);
             window.right = members_of("1", &column);
             assert_eq!(
-                choose_slot(FLEET, &[window], 0, &catalog, creating, MuxBackend::Tmux),
+                choose_placement(FLEET, &[window], 0, &catalog, creating, MuxBackend::Tmux),
                 expected,
                 "{name}"
             );
@@ -446,7 +497,7 @@ mod tests {
         let catalog = codex_minimum(20);
         for multiplexer in [MuxBackend::Tmux, MuxBackend::Herdr] {
             assert_eq!(
-                choose_slot(
+                choose_placement(
                     FLEET,
                     &[director_window(10, 0), overflow_window(1, 10, 0, 0)],
                     1,
@@ -458,7 +509,7 @@ mod tests {
                 "{multiplexer:?}: an empty overflow column below one slot"
             );
             assert_eq!(
-                choose_slot(
+                choose_placement(
                     FLEET,
                     &[director_window(10, 0), overflow_window(1, 10, 1, 1)],
                     1,
@@ -477,14 +528,14 @@ mod tests {
         fleet_id: i64,
         windows: Vec<WindowOccupancy>,
         last_window_ordinal: i64,
-        expected: SlotChoice,
+        expected: SlotPlacement,
     }
 
     fn slot_case(
         name: &str,
         windows: Vec<WindowOccupancy>,
         last_window_ordinal: i64,
-        expected: SlotChoice,
+        expected: SlotPlacement,
     ) -> SlotCase {
         SlotCase {
             name: name.into(),
@@ -581,9 +632,11 @@ mod tests {
                     fleet_id: 42,
                     windows: vec![director_window(30, 2)],
                     last_window_ordinal: 0,
-                    expected: SlotChoice::NewWindow {
+                    expected: SlotPlacement {
                         ordinal: 1,
+                        window_id: None,
                         window_name: "cafleet-42-1".into(),
+                        side: None,
                     },
                 },
                 slot_case(
@@ -633,7 +686,7 @@ mod tests {
                 "descending ordinals",
                 vec![
                     director_window(30, 2),
-                    overflow_window(2, 30, 0, 0),
+                    overflow_window(2, 30, 2, 2),
                     overflow_window(1, 30, 0, 0),
                 ],
                 2,

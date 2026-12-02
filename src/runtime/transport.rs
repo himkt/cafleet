@@ -438,7 +438,7 @@ impl Transport {
             Arc::ptr_eq(&self.input_instance, &proof.instance)
                 && self.input_turn == proof.turn
                 && self.human_generation == proof.human_generation
-                && self.terminal.snapshot().screen_seq == proof.output_seq,
+                && self.screen_seq() == proof.output_seq,
             "input drain binding changed",
         )?;
         ensure(
@@ -497,6 +497,9 @@ impl Transport {
 
     pub(crate) fn snapshot(&self) -> ScreenSnapshot {
         self.terminal.snapshot()
+    }
+    pub(crate) fn screen_seq(&self) -> u64 {
+        self.terminal.sequence
     }
     pub(crate) fn bracketed_paste(&self) -> bool {
         self.terminal.parser.screen().bracketed_paste()
@@ -702,7 +705,7 @@ impl Transport {
                 if let Some(reason) = unsettled_health(&health) {
                     return Ok(self.pending(reason));
                 }
-                let output_seq = self.terminal.snapshot().screen_seq;
+                let output_seq = self.screen_seq();
                 check_deadline(self.clock.now(), deadline)?;
                 self.input_drain = Some(DrainedInput {
                     instance: self.input_instance.clone(),
@@ -3775,6 +3778,8 @@ mod tests {
                 let snapshot = transport.snapshot();
                 assert_eq!(snapshot.screen_seq, sequence, "{stage}");
                 SNAPSHOT_COUNT.set(0);
+                assert_eq!(transport.screen_seq(), snapshot.screen_seq, "{stage}");
+                assert_eq!(SNAPSHOT_COUNT.get(), 0, "{stage}: screen sequence");
                 assert_eq!(
                     h.drain_with(&mut transport, &mut io).unwrap(),
                     InputDrain::Quiescent,

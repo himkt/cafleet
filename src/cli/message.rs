@@ -72,22 +72,27 @@ pub(crate) fn run(conn: &mut Connection, command: MessageCommand) -> Result<(), 
             })?;
             emit(
                 json,
-                &crate::output::json::message_envelope(&message),
+                || crate::output::json::message_envelope(&message),
                 || format_message_sent(&message),
             )
         }
         MessageCommand::Poll { member_id, json } => {
             let messages = broker::poll_messages(conn, member_id)?;
-            let payload = serde_json::Value::Array(
-                messages.iter().map(crate::output::json::message).collect(),
-            );
-            emit(json, &payload, || format_messages(&messages))
+            emit(
+                json,
+                || {
+                    serde_json::Value::Array(
+                        messages.iter().map(crate::output::json::message).collect(),
+                    )
+                },
+                || format_messages(&messages),
+            )
         }
         MessageCommand::Show { message_id, json } => {
             let message = broker::get_message(conn, message_id)?;
             emit(
                 json,
-                &crate::output::json::message_envelope(&message),
+                || crate::output::json::message_envelope(&message),
                 || format_message(&message),
             )
         }

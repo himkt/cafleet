@@ -84,9 +84,11 @@ pub(crate) fn event(conn: &Connection, command: EventCommand) -> Result<(), Cafl
     match command {
         EventCommand::Show { event_id, json } => {
             let view = runtime::get_event(conn, event_id)?;
-            emit(json, &crate::output::json::runtime_event(&view), || {
-                crate::output::format_runtime_event(&view)
-            })
+            emit(
+                json,
+                || crate::output::json::runtime_event(&view),
+                || crate::output::format_runtime_event(&view),
+            )
         }
     }
 }
@@ -100,9 +102,11 @@ pub(crate) fn input(
     match command {
         InputCommand::Show { input_id, json } => {
             let input = runtime::get_input(conn, input_id)?;
-            emit(json, &crate::output::json::input_operation(&input), || {
-                crate::output::format_input_operation(&input)
-            })
+            emit(
+                json,
+                || crate::output::json::input_operation(&input),
+                || crate::output::format_input_operation(&input),
+            )
         }
         InputCommand::Reconcile {
             input_id,
@@ -125,9 +129,11 @@ pub(crate) fn input(
                 deadline,
             )
             .map_err(CafleetError::from)?;
-            emit(json, &crate::output::json::input_operation(&input), || {
-                crate::output::format_input_operation(&input)
-            })
+            emit(
+                json,
+                || crate::output::json::input_operation(&input),
+                || crate::output::format_input_operation(&input),
+            )
         }
     }
 }
@@ -207,7 +213,7 @@ pub(crate) fn permission(
         |json, response| {
             emit(
                 json,
-                &crate::output::json::permission_response_result(response),
+                || crate::output::json::permission_response_result(response),
                 || crate::output::format_permission_response_result(response),
             )
         },
@@ -248,7 +254,7 @@ fn permission_with_host(
             .map_err(CafleetError::from)?;
             emit(
                 json,
-                &crate::output::json::permission_inspection(&inspection),
+                || crate::output::json::permission_inspection(&inspection),
                 || crate::output::format_permission_inspection(&inspection),
             )
         }

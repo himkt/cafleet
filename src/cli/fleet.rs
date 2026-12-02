@@ -105,25 +105,34 @@ pub(crate) fn run(
         ),
         FleetCommand::List { json } => {
             let fleets = broker::list_fleets(conn)?;
-            let payload = Value::Array(
-                fleets
-                    .iter()
-                    .map(crate::output::json::fleet_summary)
-                    .collect(),
-            );
-            emit(json, &payload, || format_fleet_list(&fleets))
+            emit(
+                json,
+                || {
+                    Value::Array(
+                        fleets
+                            .iter()
+                            .map(crate::output::json::fleet_summary)
+                            .collect(),
+                    )
+                },
+                || format_fleet_list(&fleets),
+            )
         }
         FleetCommand::Show { fleet_id, json } => {
             let fleet = broker::require_fleet(conn, fleet_id)?;
-            emit(json, &crate::output::json::fleet(&fleet), || {
-                format_fleet_show(&fleet)
-            })
+            emit(
+                json,
+                || crate::output::json::fleet(&fleet),
+                || format_fleet_show(&fleet),
+            )
         }
         FleetCommand::Delete { fleet_id, json } => {
             let result = crate::cli::fleet::delete_fleet(conn, settings, fleet_id, deadline)?;
-            emit(json, &crate::output::json::deleted_fleet(&result), || {
-                format_fleet_delete(&result)
-            })
+            emit(
+                json,
+                || crate::output::json::deleted_fleet(&result),
+                || format_fleet_delete(&result),
+            )
         }
     }
 }
@@ -148,9 +157,11 @@ fn create(
         Rc::new(SystemRunner),
         &SystemProcessTable,
     )?;
-    emit(json, &crate::output::json::created_fleet(&fleet), || {
-        format_fleet_create(&fleet)
-    })
+    emit(
+        json,
+        || crate::output::json::created_fleet(&fleet),
+        || format_fleet_create(&fleet),
+    )
 }
 
 fn pane_context_text(context: Option<&MultiplexerContext>) -> String {

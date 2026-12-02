@@ -269,13 +269,6 @@ fn create(conn: &mut Connection, args: &CreateArgs) -> Result<(), CafleetError> 
     create_with_layout_wait(conn, args, crate::pane_lock::LAYOUT_LOCK_WAIT)
 }
 
-/// The slot choice, the window list it was chosen from and the fleet's `last_window_ordinal`.
-struct ChosenSlot {
-    choice: SlotChoice,
-    windows: Vec<WindowOccupancy>,
-    last_window_ordinal: i64,
-}
-
 /// Reads occupancy from the registry and each scanned window's live height, stopping at the
 /// first window with a free slot.
 fn choose_member_slot(
@@ -284,7 +277,7 @@ fn choose_member_slot(
     fleet_id: i64,
     director: &crate::broker::Placement,
     creating: CodingAgent,
-) -> Result<ChosenSlot, CafleetError> {
+) -> Result<SlotChoice, CafleetError> {
     let catalog = ProfileCatalog::bundled();
     let multiplexer = crate::multiplexer::MuxBackend::parse(&director.backend)?;
     let director_pane = director
@@ -293,7 +286,9 @@ fn choose_member_slot(
         .expect("the root Director placement records its pane");
     let director_window = director.concrete_window_id().to_owned();
     let last_window_ordinal = broker::members::last_window_ordinal(conn, fleet_id)?;
-    let mut occupied = broker::members::concrete_occupancy(conn, fleet_id)?;
+    let mut occupied = broker::members::concrete_occupancy(conn, fleet_id)?
+        .into_iter()
+        .peekable();
     let agents = broker::members::concrete_pane_agents(conn, fleet_id)?;
     let column = |panes: Vec<String>| -> Result<Vec<ColumnMember>, CafleetError> {
         panes
@@ -309,11 +304,11 @@ fn choose_member_slot(
             })
             .collect()
     };
-    let director_members = match occupied.first() {
-        Some(window) if window.window_ordinal == 0 => column(occupied.remove(0).right)?,
-        _ => Vec::new(),
+    let director_members = match occupied.next_if(|window| window.window_ordinal == 0) {
+        Some(window) => column(window.right)?,
+        None => Vec::new(),
     };
-    let mut windows = vec![WindowOccupancy {
+    let director_occupancy = WindowOccupancy {
         ordinal: 0,
         height: mux.window_height(&director_window, std::slice::from_ref(&director_pane))?,
         window_id: director_window,
@@ -324,27 +319,12 @@ fn choose_member_slot(
         left: Vec::new(),
         right: director_members,
         director_pane: Some(director_pane),
-    }];
-    let choose = |windows: &[WindowOccupancy]| {
-        choose_slot(
-            fleet_id,
-            windows,
-            last_window_ordinal,
-            catalog,
-            creating,
-            multiplexer,
-        )
     };
-    let found_free_slot =
-        |windows: &[WindowOccupancy]| matches!(choose(windows), SlotChoice::Existing { .. });
-    for window in occupied {
-        if found_free_slot(&windows) {
-            break;
-        }
+    let overflow = occupied.map(|window| {
         let height = mux
             .window_height(&window.mux_window_id, &window.panes)
             .map_err(|cause| unreadable_window(conn, fleet_id, &window, &cause))?;
-        windows.push(WindowOccupancy {
+        Ok(WindowOccupancy {
             ordinal: window.window_ordinal,
             window_id: window.mux_window_id,
             window_name: window.mux_window_name,
@@ -352,13 +332,16 @@ fn choose_member_slot(
             left: column(window.left)?,
             right: column(window.right)?,
             director_pane: None,
-        });
-    }
-    Ok(ChosenSlot {
-        choice: choose(&windows),
-        windows,
+        })
+    });
+    choose_slot(
+        fleet_id,
+        std::iter::once(Ok(director_occupancy)).chain(overflow),
         last_window_ordinal,
-    })
+        catalog,
+        creating,
+        multiplexer,
+    )
 }
 
 fn unreadable_window(
@@ -390,21 +373,11 @@ struct SlotTarget {
     advances_window_ordinal_from: Option<i64>,
 }
 
-fn slot_target(slot: &ChosenSlot, session: &str) -> SlotTarget {
+fn slot_target(slot: &SlotChoice, session: &str) -> SlotTarget {
     use crate::multiplexer::ColumnTarget;
     use crate::multiplexer::PaneTarget;
-    match &slot.choice {
-        SlotChoice::Existing {
-            ordinal,
-            window_id,
-            window_name,
-            side,
-        } => {
-            let window = slot
-                .windows
-                .iter()
-                .find(|window| window.ordinal == *ordinal)
-                .expect("the chosen slot's window was scanned");
+    match slot {
+        SlotChoice::Existing { window, side } => {
             let panes = |members: &[ColumnMember]| {
                 members
                     .iter()
@@ -420,14 +393,14 @@ fn slot_target(slot: &ChosenSlot, session: &str) -> SlotTarget {
             };
             SlotTarget {
                 pane: PaneTarget::Column(ColumnTarget {
-                    window_id: window_id.clone(),
+                    window_id: window.window_id.clone(),
                     side: *side,
                     column_panes,
                     other_panes,
                 }),
-                window_ordinal: *ordinal,
+                window_ordinal: window.ordinal,
                 column_side: *side,
-                window_name: window_name.clone(),
+                window_name: window.window_name.clone(),
                 advances_window_ordinal_from: None,
             }
         }
@@ -442,7 +415,7 @@ fn slot_target(slot: &ChosenSlot, session: &str) -> SlotTarget {
             window_ordinal: *ordinal,
             column_side: ColumnSide::Left,
             window_name: window_name.clone(),
-            advances_window_ordinal_from: Some(slot.last_window_ordinal),
+            advances_window_ordinal_from: Some(*ordinal - 1),
         },
     }
 }
@@ -621,20 +594,25 @@ pub(crate) fn create_with_layout_wait(
     let member_id = created.run.member_id;
     let placement_view = created.placement;
     let runtime = broker::runtime::runtime_snapshot(conn, created.started.identity.run_id)?;
-    let result = json!({
-        "member_id": member_id,
-        "name": name,
-        "registered_at": registered.registered_at,
-        "placement": crate::output::json::placement(&placement_view),
-        "runtime": crate::output::json::runtime_snapshot(&runtime),
-    });
-    emit(args.json, &result, || {
-        format!(
-            "{}\n{}",
-            format_member(&registered, &placement_view),
-            crate::output::format_runtime_snapshot(&runtime)
-        )
-    })
+    emit(
+        args.json,
+        || {
+            json!({
+                "member_id": member_id,
+                "name": name,
+                "registered_at": registered.registered_at,
+                "placement": crate::output::json::placement(&placement_view),
+                "runtime": crate::output::json::runtime_snapshot(&runtime),
+            })
+        },
+        || {
+            format!(
+                "{}\n{}",
+                format_member(&registered, &placement_view),
+                crate::output::format_runtime_snapshot(&runtime)
+            )
+        },
+    )
 }
 
 enum DeleteAction {
@@ -718,7 +696,7 @@ fn delete(
     drop(locked);
     emit(
         json,
-        &json!({"member_id":member_id, "pane_status":pane_status}),
+        || json!({"member_id":member_id, "pane_status":pane_status}),
         || format_member_delete(member_id, &pane_status),
     )
 }
@@ -782,20 +760,30 @@ fn close_member_within(
 
 fn show(conn: &mut Connection, member_id: i64, json: bool) -> Result<(), CafleetError> {
     let member = crate::broker::members::active_member(conn, member_id)?;
-    let mut value = crate::output::json::member(&member);
     let Some(snapshot) = &member.runtime else {
-        return emit(json, &value, || format_member_detail(&member));
+        return emit(
+            json,
+            || crate::output::json::member(&member),
+            || format_member_detail(&member),
+        );
     };
     let diagnostics = broker::runtime::latest_runner_diagnostics(conn, snapshot.run.run_id)?;
     let probe = probe_observation(&snapshot.run, &time::SystemClock);
-    value["runtime"] = show_runtime(value["runtime"].take(), &probe, &diagnostics);
-    emit(json, &value, || {
-        format!(
-            "{}{}",
-            format_member_detail(&member),
-            observation_suffix(&probe)
-        )
-    })
+    emit(
+        json,
+        || {
+            let mut value = crate::output::json::member(&member);
+            value["runtime"] = show_runtime(value["runtime"].take(), &probe, &diagnostics);
+            value
+        },
+        || {
+            format!(
+                "{}{}",
+                format_member_detail(&member),
+                observation_suffix(&probe)
+            )
+        },
+    )
 }
 
 const OBSERVATION_PROBE_DEADLINE: Duration = Duration::from_secs(1);
@@ -891,13 +879,18 @@ pub(crate) fn observation_suffix(probe: &ObservationProbe) -> String {
 
 fn list(conn: &mut Connection, fleet_id: i64, json: bool) -> Result<(), CafleetError> {
     let members = broker::list_members(conn, fleet_id)?;
-    let payload = Value::Array(
-        members
-            .iter()
-            .map(crate::output::json::member_activity)
-            .collect(),
-    );
-    emit(json, &payload, || format_member_list(&members))
+    emit(
+        json,
+        || {
+            Value::Array(
+                members
+                    .iter()
+                    .map(crate::output::json::member_activity)
+                    .collect(),
+            )
+        },
+        || format_member_list(&members),
+    )
 }
 
 pub(super) fn press(
@@ -918,7 +911,7 @@ pub(super) fn press(
     )?;
     emit(
         json,
-        &crate::output::json::member_press(&acknowledgment),
+        || crate::output::json::member_press(&acknowledgment),
         || crate::output::format_member_press(&acknowledgment),
     )
 }
@@ -1075,7 +1068,7 @@ fn prompt(
     )?;
     emit(
         json,
-        &crate::output::json::member_prompt(member_id, &pane, text, input_id, &delivery),
+        || crate::output::json::member_prompt(member_id, &pane, text, input_id, &delivery),
         || format_member_prompt(member_id, text, &member.name, &pane, input_id, &delivery),
     )
 }
@@ -1104,7 +1097,7 @@ fn exec(
     let agent = &member.placement.coding_agent;
     emit(
         json,
-        &crate::output::json::member_exec(member_id, &pane, agent, command, input_id, &delivery),
+        || crate::output::json::member_exec(member_id, &pane, agent, command, input_id, &delivery),
         || format_member_exec(member_id, &pane, input_id, &delivery),
     )
 }
@@ -3474,25 +3467,15 @@ mod tests {
                 }
                 let slot = result.unwrap();
                 let target = slot_target(&slot, &director.mux_session);
-                let expected = match winner {
-                    Some((0, side)) => SlotChoice::Existing {
-                        ordinal: 0,
-                        window_id: "@1".into(),
-                        window_name: director.mux_window_name.unwrap(),
-                        side,
-                    },
-                    Some((ordinal, side)) => SlotChoice::Existing {
-                        ordinal,
-                        window_id: "@9".into(),
-                        window_name: format!("cafleet-{fleet}-{ordinal}"),
-                        side,
-                    },
-                    None => SlotChoice::NewWindow {
-                        ordinal: 8,
-                        window_name: format!("cafleet-{fleet}-8"),
-                    },
+                let (ordinal, side) = winner.unwrap_or((8, ColumnSide::Left));
+                let window_name = if ordinal == 0 {
+                    director.mux_window_name.unwrap()
+                } else {
+                    format!("cafleet-{fleet}-{ordinal}")
                 };
-                assert_eq!(slot.choice, expected, "{name}");
+                assert_eq!(target.window_ordinal, ordinal, "{name}");
+                assert_eq!(target.column_side, side, "{name}");
+                assert_eq!(target.window_name, window_name, "{name}");
                 let expected_pane = match winner {
                     Some((0, side)) => PaneTarget::Column(ColumnTarget {
                         window_id: "@1".into(),

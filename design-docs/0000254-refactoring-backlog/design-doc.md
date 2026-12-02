@@ -1,7 +1,7 @@
 # Refactoring and correctness backlog for CAFleet
 
 **Status**: In Progress
-**Progress**: 14/18 tasks complete
+**Progress**: 17/18 tasks complete
 **Last Updated**: 2026-12-02
 
 ## Overview
@@ -271,9 +271,9 @@ Each reference below is the audit report stem and its ordinal. Source line numbe
 
 ### Step 8: Remove redundant work from three hot paths
 
-- [ ] Characterize R1, replace sequence-only snapshots in the transport and health paths, and verify proof validity and zero snapshot construction in those paths. <!-- completed: -->
-- [ ] Characterize R2 through message poll and member show, move every presentation builder inside its selected closure and verify actual projection counts, output bytes, single poll consumption and error/probe order. <!-- completed: -->
-- [ ] Characterize R3, make window selection single-pass, and compare ordered geometry probes, decision counts, occupancy and resulting layout for all specified boundaries. <!-- completed: -->
+- [x] Characterize R1, replace sequence-only snapshots in the transport and health paths, and verify proof validity and zero snapshot construction in those paths. <!-- completed: 2026-12-02T03:46 -->
+- [x] Characterize R2 through message poll and member show, move every presentation builder inside its selected closure and verify actual projection counts, output bytes, single poll consumption and error/probe order. <!-- completed: 2026-12-02T03:46 -->
+- [x] Characterize R3, make window selection single-pass, and compare ordered geometry probes, decision counts, occupancy and resulting layout for all specified boundaries. <!-- completed: 2026-12-02T03:46 -->
 
 ### Step 9: Verify the complete tranche
 

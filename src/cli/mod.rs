@@ -329,10 +329,14 @@ fn read_body(inline: Option<&str>, file: Option<&str>) -> Result<String, Cafleet
 
 pub(crate) fn emit(
     json: bool,
-    payload: &Value,
+    payload: impl FnOnce() -> Value,
     text: impl FnOnce() -> String,
 ) -> Result<(), CafleetError> {
-    let line = if json { format_json(payload) } else { text() };
+    let line = if json {
+        format_json(&payload())
+    } else {
+        text()
+    };
     write_output(&line)
 }
 

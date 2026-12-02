@@ -1206,7 +1206,7 @@ impl RunnerLoop<'_> {
             identity: ControlIdentity::from_run(&self.run),
             runner: self.process.clone(),
             child,
-            output_seq: self.native.transport.snapshot().screen_seq,
+            output_seq: self.native.transport.screen_seq(),
             observation,
         })
         .map_err(io_error)
