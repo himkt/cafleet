@@ -3356,6 +3356,9 @@ mod tests {
 
         #[test]
         fn slot_selection_keeps_geometry_probe_order_placement_and_window_name() {
+            use crate::multiplexer::ColumnTarget;
+            use crate::multiplexer::PaneTarget;
+            use crate::multiplexer::layout::SLOT_EVALUATIONS;
             use crate::multiplexer::test_support::FakeRunner;
 
             let director_right = Some((0, ColumnSide::Right));
@@ -3436,6 +3439,7 @@ mod tests {
                     runner.respond(Ok(height.into()));
                 }
                 let mux = TmuxMultiplexer::for_server(runner.clone(), socket);
+                SLOT_EVALUATIONS.set(0);
                 let result = choose_member_slot(&conn, &mux, fleet, &director, CodingAgent::Claude);
                 let expected_probes = ["@1", "@7", "@9"][..probed]
                     .iter()
@@ -3453,6 +3457,11 @@ mod tests {
                     })
                     .collect::<Vec<_>>();
                 assert_eq!(runner.run_argvs(), expected_probes, "{name}");
+                assert_eq!(
+                    SLOT_EVALUATIONS.get(),
+                    probed - usize::from(unreadable),
+                    "{name}"
+                );
                 if unreadable {
                     let error = result.err().expect("the unreadable window precedes a fit");
                     assert!(
@@ -3464,6 +3473,7 @@ mod tests {
                     continue;
                 }
                 let slot = result.unwrap();
+                let target = slot_target(&slot, &director.mux_session);
                 let expected = match winner {
                     Some((0, side)) => SlotChoice::Existing {
                         ordinal: 0,
@@ -3483,6 +3493,38 @@ mod tests {
                     },
                 };
                 assert_eq!(slot.choice, expected, "{name}");
+                let expected_pane = match winner {
+                    Some((0, side)) => PaneTarget::Column(ColumnTarget {
+                        window_id: "@1".into(),
+                        side,
+                        column_panes: vec!["%2".into()],
+                        other_panes: vec!["%0".into()],
+                    }),
+                    Some((_, side)) => {
+                        let left = vec!["%12".into(), "%13".into()];
+                        let right = vec!["%14".into()];
+                        let (column_panes, other_panes) = match side {
+                            ColumnSide::Left => (left, right),
+                            ColumnSide::Right => (right, left),
+                        };
+                        PaneTarget::Column(ColumnTarget {
+                            window_id: "@9".into(),
+                            side,
+                            column_panes,
+                            other_panes,
+                        })
+                    }
+                    None => PaneTarget::NewWindow {
+                        session: director.mux_session.clone(),
+                        window_name: format!("cafleet-{fleet}-8"),
+                    },
+                };
+                assert_eq!(target.pane, expected_pane, "{name}");
+                assert_eq!(
+                    target.advances_window_ordinal_from,
+                    winner.is_none().then_some(7),
+                    "{name}"
+                );
             }
         }
 

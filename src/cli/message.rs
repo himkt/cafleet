@@ -167,9 +167,8 @@ mod tests {
             };
             MESSAGE_PROJECTIONS.set(0);
             let output = poll();
-            if json {
-                assert_eq!(MESSAGE_PROJECTIONS.get(), bodies.len(), "{mode}");
-            }
+            let expected_projections = if json { bodies.len() } else { 0 };
+            assert_eq!(MESSAGE_PROJECTIONS.get(), expected_projections, "{mode}");
             MESSAGE_PROJECTIONS.set(0);
             assert_eq!(commits.load(Ordering::SeqCst), 1, "{mode}");
             assert_eq!(poll(), empty, "{mode}");

@@ -3731,6 +3731,8 @@ mod tests {
 
     #[test]
     fn drain_proof_binds_the_snapshot_sequence_after_fragmented_output_and_resize() {
+        use crate::runtime::transport::test_support::SNAPSHOT_COUNT;
+
         with_harness(|h| {
             let mut transport = h.transport(64, 64, 64);
             let mut io = Endpoints::new(&h.trace, Reader::new(Site::Human, &h.trace, []));
@@ -3759,6 +3761,7 @@ mod tests {
                     _ => unreachable!("fixed sequence stages"),
                 }
                 if let Some(proof) = old_proof.take() {
+                    SNAPSHOT_COUNT.set(0);
                     assert_eq!(
                         transport
                             .validate_observation_drain(&proof, h.until)
@@ -3767,14 +3770,17 @@ mod tests {
                         "input drain binding changed",
                         "{stage}"
                     );
+                    assert_eq!(SNAPSHOT_COUNT.get(), 0, "{stage}: stale proof");
                 }
                 let snapshot = transport.snapshot();
                 assert_eq!(snapshot.screen_seq, sequence, "{stage}");
+                SNAPSHOT_COUNT.set(0);
                 assert_eq!(
                     h.drain_with(&mut transport, &mut io).unwrap(),
                     InputDrain::Quiescent,
                     "{stage}"
                 );
+                assert_eq!(SNAPSHOT_COUNT.get(), 0, "{stage}: quiet drain");
                 let proof = transport
                     .take_input_drain()
                     .expect("quiet drain seals a proof");
@@ -3782,6 +3788,7 @@ mod tests {
                 transport
                     .validate_observation_drain(&proof, h.until)
                     .unwrap();
+                assert_eq!(SNAPSHOT_COUNT.get(), 0, "{stage}: current proof");
                 old_proof = Some(proof);
             }
         });
