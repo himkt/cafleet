@@ -5326,7 +5326,7 @@ pub(crate) mod test_support {
         }
 
         impl NativeChild {
-            fn draw(&mut self, screen: Vec<u8>) {
+            pub(crate) fn draw(&mut self, screen: Vec<u8>) {
                 assert!(!screen.is_empty(), "an empty read is end of file");
                 self.screens.chunks.push_back(screen);
             }
@@ -8063,6 +8063,41 @@ mod tests {
         }
 
         const DRAFT: &str = "codex-0.167.0-composer-prompt-plain-41-literal-tmux-120-1";
+
+        #[test]
+        fn a_deferred_zero_byte_attempt_expires_during_continuously_pending_drains() {
+            use crate::broker::runtime as storage;
+
+            let mut runner = Runner::new(DRAFT, Some(IDLE));
+            runner.settle();
+            let key = "deferred:pending-output";
+            runner.step(Step::Prompt { key, literal: "queued" });
+            assert_eq!(submission(&runner.replies[0]).status, SubmissionStatus::Queued);
+            runner.step(Step::Screen(IDLE));
+            let receipt = |r: &Runner| {
+                storage::find_input(&r.fixture.conn, r.fixture.run.run_id, key)
+                    .unwrap()
+                    .unwrap()
+            };
+            for _ in 0..150 {
+                runner.turn();
+                if receipt(&runner).state == storage::InputState::InProgress {
+                    break;
+                }
+            }
+            assert_eq!(receipt(&runner).state, storage::InputState::InProgress);
+            assert!(runner.child.written.is_empty());
+            for _ in 0..14 {
+                runner.clock.advance(Duration::from_millis(500));
+                for _ in 0..9 {
+                    runner.child.draw(b"\x1b[0m".to_vec());
+                }
+                runner.turn();
+                assert_eq!(runner.transport.drain_blocker(), Some("terminal output still arriving"));
+            }
+            assert_eq!((receipt(&runner).state, runner.child.written.len()), (storage::InputState::Settled, 0));
+        }
+
         const MID_WRITE: Interrupt = Interrupt {
             marker: "FORM_MID_WRITE",
             screen: APPROVAL,
