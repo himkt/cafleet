@@ -1,7 +1,7 @@
 # Reduce duplicate maintenance in CAFleet
 
 **Status**: In Progress
-**Progress**: 8/12 tasks complete
+**Progress**: 12/12 tasks complete
 **Last Updated**: 2026-12-02
 
 ## Overview
@@ -12,9 +12,9 @@ Give each reviewed detector expectation, executable database schema and repeated
 
 - [x] Every regression case and independent assertion from the two Claude classification tables has a named surviving check. Replaying the original bundled data succeeds, a deliberately wrong expected key fails at the original path, and the recorder fills only missing expectations.
 - [x] Each reader journey in the prose ownership table reaches the same command, decision, evidence and recovery action. The site builds, its affected links resolve, and deployed agent instructions work from the installed skill tree alone.
-- [ ] The executable DDL comes from SPEC §8. Its SQL body, schema records and application ID match the baseline, and malformed extraction boundaries fail the build with a diagnostic identifying the schema source.
+- [x] The executable DDL comes from SPEC §8. Its SQL body, schema records and application ID match the baseline, and malformed extraction boundaries fail the build with a diagnostic identifying the schema source.
 - [x] The capture cases produce the same ordered records and command bytes. Park/shutdown and late-render scenarios preserve their distinct stimuli and outcomes. Planned and fallback delivery produce the baseline method, reason and byte sequence.
-- [ ] The required Rust tests, lint and site build pass. The final diff is within the paths and edits below and reports actual net lines and bytes by package, separately from this design record.
+- [x] The required Rust tests, lint and site build pass. The final diff is within the paths and edits below and reports actual net lines and bytes by package, separately from this design record.
 
 ---
 
@@ -113,8 +113,8 @@ Record the implementation base commit. Use `git diff --name-only <base> <result>
 
 ### Step 3: Compile the normative SQL
 
-- [ ] Implement §8 extraction and its rebuild trigger in the existing build script, then include its generated SQL at the current database initialization entry point. <!-- completed: -->
-- [ ] Compare SQL bytes and fresh schema records, exercise malformed boundaries and incremental recovery, and run the initialization and compatibility cases. <!-- completed: -->
+- [x] Implement §8 extraction and its rebuild trigger in the existing build script, then include its generated SQL at the current database initialization entry point. <!-- completed: 2026-12-02T10:55 -->
+- [x] Compare SQL bytes and fresh schema records, exercise malformed boundaries and incremental recovery, and run the initialization and compatibility cases. <!-- completed: 2026-12-02T10:57 -->
 
 ### Step 4: Simplify the selected fixtures and selector
 
@@ -124,8 +124,8 @@ Record the implementation base commit. Use `git diff --name-only <base> <result>
 
 ### Step 5: Verify the complete change
 
-- [ ] Run `mise //:test`, `mise //:lint` and `mise //docs:build` on the resulting checkout. Record actual results and the role-walkthrough evidence. <!-- completed: -->
-- [ ] Audit the tracked diff and report the measured package deltas, separate design record and recorder timing against the recorded baseline. <!-- completed: -->
+- [x] Run `mise //:test`, `mise //:lint` and `mise //docs:build` on the resulting checkout. Record actual results and the role-walkthrough evidence. <!-- completed: 2026-12-02T10:57 -->
+- [x] Audit the tracked diff and report the measured package deltas, separate design record and recorder timing against the recorded baseline. <!-- completed: 2026-12-02T10:57 -->
 
 ### Verification record
 
@@ -135,11 +135,11 @@ Compare the implementation with base `83de971cbd38a7adfd8fdddc8ea5628ccce3993e`.
 |---|---:|---:|---:|---:|
 | Guidance and schema ownership prose | 69 | 382 | −313 | −17,100 |
 | Claude classification and recorder tests | 150 | 448 | −298 | −8,758 |
-| Schema build and database initialization | 64 | 173 | −109 | −7,236 |
+| Schema build and database initialization | 68 | 173 | −105 | −7,158 |
 | Runtime test fixtures | 283 | 630 | −347 | −13,251 |
 | Production delivery selector | 73 | 98 | −25 | −1,337 |
-| Total implementation | 639 | 1,731 | −1,092 | −47,682 |
+| Total implementation | 643 | 1,731 | −1,088 | −47,604 |
 
 The final Linux suite passed 1,579 tests with 0 failures and 11 ignored. Clippy, rustfmt, the release build and the eight-page site build passed. The candidate initialized an isolated SQLite database and installed all 17 skill files byte-for-byte. The rendered site and independent offline walkthroughs reached the probe, recovery, launch-policy and skill decisions. All 89 Claude replay cases retained their version-specific assertions. The single recorder test took 7.13 seconds before and 0.06 seconds after on the same test profile, excluding compilation.
 
-The generated 169-line DDL matched the previous literal after trimming boundary whitespace, including all 23 SQLite schema records and application ID 1128351289. Malformed extraction test builds failed with source diagnostics, and an incremental SPEC-only edit regenerated the output. The before/after capture registry probes matched byte-for-byte for all 98 cases and their derived commands. The test suite exercised distinct park, pre-submit and planned/fallback outcomes. SPEC, profile JSON, presets, extensions and release configuration matched the baseline bytes.
+The generated 169-line DDL matched the previous literal after trimming boundary whitespace, including all 23 SQLite schema records and application ID 1128351289. In the corrected parser, all 15 malformed extraction test builds failed with source diagnostics, including the two independently reproduced failures. A valid fenced prose example preserved the emitted bytes, and an incremental SPEC-only edit regenerated the output. The before/after capture registry probes matched byte-for-byte for all 98 cases and their derived commands. The test suite exercised distinct park, pre-submit and planned/fallback outcomes. SPEC, profile JSON, presets, extensions and release configuration matched the baseline bytes.
