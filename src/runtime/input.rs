@@ -1,6 +1,7 @@
 use crate::broker::MemberKind;
 use crate::broker::Placement;
 use crate::broker::runtime as storage;
+use crate::broker::runtime::DeferredChange;
 use crate::broker::runtime::OwnerKind;
 use crate::broker::runtime::RunRecord;
 use crate::broker::runtime::RunStatus;
@@ -223,17 +224,9 @@ impl InputCoordinator {
 /// A deferred input's terminal zero-byte transaction that storage prevented; it holds only
 /// metadata, blocks every later ordinary input and retries on the deferred timer.
 pub(crate) struct PendingFinalization {
-    input_id: i64,
-    expected: storage::InputState,
+    receipt: storage::InputOperation,
+    unresolved: Option<DeferredChange>,
     reason: &'static str,
-}
-
-/// A transient storage obstacle that a later tick may clear; every other failure propagates.
-fn storage_failure(cause: &CafleetError) -> bool {
-    matches!(
-        cause,
-        CafleetError::DatabaseBusy(_) | CafleetError::DeadlineExceeded
-    )
 }
 
 /// What a runner attempt delivers; only prompt and exec attempts reserve a durable receipt.
@@ -296,9 +289,8 @@ impl AttemptRequest {
 /// memory only.
 #[derive(Clone)]
 pub(crate) struct QueuedInput {
-    input_id: i64,
+    receipt: storage::InputOperation,
     stalled: bool,
-    request: storage::NewInput,
     literal: String,
     operation: ComposerOperation,
     attempt_deadline: Option<Instant>,
@@ -334,6 +326,8 @@ struct ComposerInput<'a> {
 struct DeferredAttempt {
     queued: QueuedInput,
     obstacle: &'static str,
+    transition: Option<DeferredChange>,
+    comparison_obstacle: Option<storage::StopCause>,
 }
 
 #[derive(Clone)]
@@ -456,6 +450,7 @@ enum InputPhase {
     AwaitBeforeWrite,
     Armed,
     Blocked,
+    Suspended,
     Closing,
     Verifying,
     /// A typed preview waits, without the pane lock, for its whole literal to show.
@@ -763,6 +758,7 @@ pub(crate) struct InputGuard<'a> {
     proof: Option<DrainedInput>,
     deadline: Instant,
     permit: GuardPermit,
+    pub(super) deferred: bool,
     clock: Arc<dyn crate::time::Clock>,
     exclusion: std::marker::PhantomData<(&'a mut InputCoordinator, std::rc::Rc<()>)>,
 }
@@ -1149,7 +1145,7 @@ impl InputCoordinator {
                         supported_decisions,
                         supported_choices,
                         request_token,
-                        output_seq: transport.snapshot().screen_seq,
+                        output_seq: transport.screen_seq(),
                         evidence,
                         missing_evidence,
                     },
@@ -1168,7 +1164,10 @@ impl InputCoordinator {
         self.input_fenced = true;
         let mut settled = Vec::new();
         if let Some((id, _, written)) = self.active_deferred() {
-            self.pending = None;
+            let unresolved = self
+                .pending
+                .take()
+                .and_then(|pending| pending.deferred().and_then(|attempt| attempt.transition));
             let mut conn = crate::db::connect(&self.database_url)?;
             if written {
                 self.record_deferred_uncertain(
@@ -1178,15 +1177,16 @@ impl InputCoordinator {
                     deadline,
                 )?;
             } else {
-                let operation = with_database_deadline(&mut conn, deadline, |conn| {
-                    storage::settle_zero_byte_deferred(
-                        conn,
-                        &self.run.owner(),
-                        id,
-                        storage::InputState::InProgress,
-                        "runner_stopped",
-                    )
-                })?;
+                let prior = self.operations[&AttemptKey::Receipt(id)]
+                    .operation
+                    .receipt()
+                    .clone();
+                let mut finalization = PendingFinalization {
+                    receipt: prior,
+                    unresolved,
+                    reason: "runner_stopped",
+                };
+                let operation = self.finalize_zero_bytes(&mut conn, &mut finalization, deadline)?;
                 let retained = self
                     .operations
                     .get_mut(&AttemptKey::Receipt(id))
@@ -1198,30 +1198,18 @@ impl InputCoordinator {
         }
         if !self.queue.is_empty() || self.finalization.is_some() {
             let mut conn = crate::db::connect(&self.database_url)?;
-            let owner = self.run.owner();
-            if let Some(pending) = self.finalization.take() {
-                with_database_deadline(&mut conn, deadline, |conn| {
-                    storage::settle_zero_byte_deferred(
-                        conn,
-                        &owner,
-                        pending.input_id,
-                        pending.expected,
-                        pending.reason,
-                    )
-                })?;
-                settled.push(pending.input_id);
+            if let Some(mut pending) = self.finalization.take() {
+                self.finalize_zero_bytes(&mut conn, &mut pending, deadline)?;
+                settled.push(pending.receipt.input_id);
             }
             while let Some(queued) = self.queue.pop_front() {
-                with_database_deadline(&mut conn, deadline, |conn| {
-                    storage::settle_zero_byte_deferred(
-                        conn,
-                        &owner,
-                        queued.input_id,
-                        storage::InputState::Ready,
-                        "runner_stopped",
-                    )
-                })?;
-                settled.push(queued.input_id);
+                self.transition_receipt(
+                    &mut conn,
+                    &queued.receipt,
+                    DeferredChange::Settle("runner_stopped"),
+                    deadline,
+                )?;
+                settled.push(queued.receipt.input_id);
             }
         }
         check_deadline(self.services.clock.now(), deadline)?;
@@ -1861,7 +1849,11 @@ impl InputCoordinator {
                     operation_key = Some(input.operation_key.clone());
                     self.validate_receipt_cache(&input)?;
                     ensure(
-                        self.pending.is_none(),
+                        self.pending.is_none()
+                            && self
+                                .finalization
+                                .as_ref()
+                                .is_none_or(|pending| pending.receipt.input_id != *id),
                         "reconciliation requires no active input writer",
                     )?;
                     if let Some(retained) = self.operations.get(&AttemptKey::Receipt(*id)) {
@@ -1893,7 +1885,7 @@ impl InputCoordinator {
                 if let Some(retained) = self.operations.get_mut(&AttemptKey::Receipt(*id)) {
                     retained.operation = AttemptRecord::Receipt(settled.clone());
                 }
-                self.queue.retain(|queued| queued.input_id != *id);
+                self.queue.retain(|queued| queued.receipt.input_id != *id);
                 check_deadline(self.services.clock.now(), deadline)?;
                 Ok(InputControlReply::Receipt(ReceiptReply::Settled {
                     input_id: *id,
@@ -2382,9 +2374,8 @@ impl InputCoordinator {
                 let operation = match reservation {
                     storage::InputReservation::Inserted(operation) => {
                         self.queue.push_back(QueuedInput {
-                            input_id: operation.input_id,
+                            receipt: operation.clone(),
                             stalled: false,
-                            request: new_input,
                             literal: input.literal,
                             operation: composer_operation,
                             attempt_deadline: None,
@@ -2558,7 +2549,17 @@ impl InputCoordinator {
         self.pending
             .as_ref()
             .and_then(|pending| pending.composer())
-            .is_some_and(|composer| composer.deferred.is_some() && composer.pane.is_some())
+            .is_some_and(|composer| {
+                composer
+                    .deferred
+                    .as_ref()
+                    .is_some_and(|deferred| deferred.transition.is_none())
+                    && composer.pane.is_some()
+            })
+    }
+
+    pub(super) fn finalizing_deferred(&self) -> bool {
+        self.finalization.is_some()
     }
 
     /// A deferred terminal transaction failed permanently: ordinary input is fenced and the runner
@@ -2741,48 +2742,139 @@ impl InputCoordinator {
         ));
     }
 
-    /// Settles queued or attempted zero-byte work as not submitted and publishes its result. When
-    /// storage prevents the transaction, it stays a pending finalization that later ticks retry.
-    fn cancel_deferred(
+    fn observed_transition(
+        &self,
+        conn: &mut Connection,
+        prior: &storage::InputOperation,
+        change: DeferredChange,
+        deadline: Instant,
+    ) -> Result<storage::InputOperation> {
+        with_database_deadline(conn, deadline, |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+            self.validate_receipt_owner(&tx)?;
+            let current = storage::get_input(&tx, prior.input_id)?;
+            ensure(
+                current == *prior || change.matches(prior, &current),
+                "deferred receipt conflicts with its pending transition",
+            )?;
+            tx.commit()?;
+            Ok(current)
+        })
+    }
+
+    fn transition_receipt(
+        &self,
+        conn: &mut Connection,
+        prior: &storage::InputOperation,
+        change: DeferredChange,
+        deadline: Instant,
+    ) -> Result<storage::InputOperation> {
+        let current = self.observed_transition(conn, prior, change, deadline)?;
+        if current != *prior {
+            return Ok(current);
+        }
+        // The deadline wrapper can lose the result after the guarded transaction commits.
+        let mut committed = None;
+        let result = with_database_deadline(conn, deadline, |conn| {
+            committed = Some(change.apply(conn, &self.run.owner(), prior)?);
+            Ok(())
+        });
+        match (result, committed) {
+            (Ok(()) | Err(CafleetError::DeadlineExceeded), Some(row)) => Ok(row),
+            (Err(cause), _) => Err(cause),
+            (Ok(()), None) => unreachable!("a successful deferred transition returns its receipt"),
+        }
+    }
+
+    fn finalize_zero_bytes(
+        &self,
+        conn: &mut Connection,
+        pending: &mut PendingFinalization,
+        deadline: Instant,
+    ) -> Result<storage::InputOperation> {
+        if let Some(change) = pending.unresolved {
+            pending.receipt = self.observed_transition(conn, &pending.receipt, change, deadline)?;
+            pending.unresolved = None;
+        }
+        self.transition_receipt(
+            conn,
+            &pending.receipt,
+            DeferredChange::Settle(pending.reason),
+            deadline,
+        )
+    }
+
+    fn retry_finalization(
         &mut self,
         conn: &mut Connection,
         observation: &ObservationController,
-        input_id: i64,
-        expected: storage::InputState,
-        reason: &'static str,
     ) -> Result<()> {
-        let finalization = self.services.clock.now() + DEFERRED_FINALIZATION;
-        let operation = match with_database_deadline(conn, finalization, |conn| {
-            storage::settle_zero_byte_deferred(conn, &self.run.owner(), input_id, expected, reason)
-        }) {
-            Ok(operation) => operation,
-            Err(cause) if storage_failure(&cause) => {
+        let mut pending = self
+            .finalization
+            .take()
+            .expect("a zero-byte finalization is pending");
+        let deadline = self.services.clock.now() + DEFERRED_FINALIZATION;
+        match self.finalize_zero_bytes(conn, &mut pending, deadline) {
+            Ok(operation) => {
+                let id = operation.input_id;
+                if let Some(retained) = self.operations.get_mut(&AttemptKey::Receipt(id)) {
+                    retained.operation = AttemptRecord::Receipt(operation);
+                    retained.attempt_available = false;
+                }
+                Self::publish_result(observation, id, SubmissionStage::ZeroBytes, None);
+                Ok(())
+            }
+            Err(cause) if cause.transient_storage() => {
                 self.record_diagnostic(
                     storage::RunnerDiagnosticSource::InputResult,
                     &format!(
-                        "input {input_id} result is pending storage: {}",
+                        "input {} result is pending storage: {}",
+                        pending.receipt.input_id,
                         cause.message()
                     ),
                 );
-                self.finalization = Some(PendingFinalization {
-                    input_id,
-                    expected,
-                    reason,
-                });
-                return Ok(());
+                self.finalization = Some(pending);
+                Ok(())
             }
             Err(cause) => {
                 self.input_fenced = true;
                 self.deferred_failed = true;
-                return Err(cause);
+                Err(cause)
             }
-        };
-        if let Some(retained) = self.operations.get_mut(&AttemptKey::Receipt(input_id)) {
-            retained.operation = AttemptRecord::Receipt(operation);
-            retained.attempt_available = false;
         }
-        Self::publish_result(observation, input_id, SubmissionStage::ZeroBytes, None);
-        Ok(())
+    }
+
+    fn cancel_deferred(
+        &mut self,
+        conn: &mut Connection,
+        observation: &ObservationController,
+        prior: storage::InputOperation,
+        unresolved: Option<DeferredChange>,
+        reason: &'static str,
+    ) -> Result<()> {
+        assert!(
+            self.finalization.is_none(),
+            "the FIFO has only one pending finalization"
+        );
+        self.finalization = Some(PendingFinalization {
+            receipt: prior,
+            unresolved,
+            reason,
+        });
+        self.retry_finalization(conn, observation)
+    }
+
+    fn cancel_head(
+        &mut self,
+        conn: &mut Connection,
+        observation: &ObservationController,
+        reason: &'static str,
+    ) -> Result<()> {
+        let head = self
+            .queue
+            .pop_front()
+            .expect("a queued head is being cancelled");
+        self.cancel_deferred(conn, observation, head.receipt, None, reason)
     }
 
     /// Classifies the queued head's target before its first byte: `None` keeps it live, and a
@@ -2828,23 +2920,17 @@ impl InputCoordinator {
             return Ok(());
         }
         self.watch_blocked(conn, observation)?;
-        if self.queue.is_empty() {
+        let active_zero = self
+            .active_deferred()
+            .is_some_and(|(_, _, written)| !written);
+        if (self.queue.is_empty() && !active_zero) || self.finalization.is_some() {
             return Ok(());
         }
-        if let Some(pending) = self.finalization.take() {
-            self.cancel_deferred(
-                conn,
-                observation,
-                pending.input_id,
-                pending.expected,
-                pending.reason,
-            )?;
-            if self.finalization.is_some() {
-                self.watch_head(observation);
-                return Ok(());
-            }
-        }
-        let entries: Vec<i64> = self.queue.iter().map(|queued| queued.input_id).collect();
+        let entries: Vec<i64> = self
+            .queue
+            .iter()
+            .map(|queued| queued.receipt.input_id)
+            .collect();
         let read = with_database_deadline(
             conn,
             self.services.clock.now() + DEFERRED_FINALIZATION,
@@ -2861,7 +2947,7 @@ impl InputCoordinator {
         );
         let (sweep, target) = match read {
             Ok(read) => read,
-            Err(cause) if storage_failure(&cause) => {
+            Err(cause) if cause.transient_storage() => {
                 self.watch_head(observation);
                 return Ok(());
             }
@@ -2878,17 +2964,13 @@ impl InputCoordinator {
                 state.as_str()
             )));
         }
-        if let Some(reason) = target
-            && let Some(head) = self.queue.pop_front()
-        {
-            self.cancel_deferred(
-                conn,
-                observation,
-                head.input_id,
-                storage::InputState::Ready,
-                reason,
-            )?;
-            return Ok(());
+        if let Some(reason) = target {
+            if active_zero {
+                return self.cancel_active_zero(conn, observation, reason);
+            }
+            if self.active_deferred().is_none() {
+                return self.cancel_head(conn, observation, reason);
+            }
         }
         self.watch_head(observation);
         Ok(())
@@ -2918,7 +3000,7 @@ impl InputCoordinator {
         );
         let (blocker, waiter) = match read {
             Ok(read) => read,
-            Err(cause) if storage_failure(&cause) => return Ok(()),
+            Err(cause) if cause.transient_storage() => return Ok(()),
             Err(cause) => return Err(cause),
         };
         let Some(blocker) = blocker.filter(|_| waiter) else {
@@ -2980,7 +3062,7 @@ impl InputCoordinator {
         }
         head.stalled = true;
         observation.publish_delivery_stalled(stalled_record(
-            Some(head.input_id),
+            Some(head.receipt.input_id),
             None,
             since,
             now,
@@ -3035,43 +3117,20 @@ impl InputCoordinator {
         if self.input_fenced {
             return Ok(());
         }
-        if let Some(pending) = self.finalization.take() {
-            self.cancel_deferred(
-                conn,
-                observation,
-                pending.input_id,
-                pending.expected,
-                pending.reason,
-            )?;
-            if self.finalization.is_some() {
-                return Ok(());
-            }
-        }
         let Some(head) = self.queue.front() else {
             return Ok(());
         };
-        let (input_id, kind, operation) = (
-            head.input_id,
-            AttemptKind::receipt(head.request.kind),
-            head.operation,
-        );
+        let (kind, operation) = (AttemptKind::receipt(head.receipt.kind), head.operation);
         let now = self.services.clock.now();
         let target = with_database_deadline(conn, now + DEFERRED_FINALIZATION, |conn| {
             self.deferred_target(conn)
         });
         match target {
             Ok(Some(reason)) => {
-                self.queue.pop_front();
-                return self.cancel_deferred(
-                    conn,
-                    observation,
-                    input_id,
-                    storage::InputState::Ready,
-                    reason,
-                );
+                return self.cancel_head(conn, observation, reason);
             }
             Ok(None) => {}
-            Err(cause) if storage_failure(&cause) => {
+            Err(cause) if cause.transient_storage() => {
                 self.note_head_obstacle("storage_unavailable");
                 return Ok(());
             }
@@ -3082,7 +3141,7 @@ impl InputCoordinator {
         }) {
             Ok(false) => {}
             Ok(true) => return Ok(()),
-            Err(cause) if storage_failure(&cause) => {
+            Err(cause) if cause.transient_storage() => {
                 self.note_head_obstacle("storage_unavailable");
                 return Ok(());
             }
@@ -3114,14 +3173,7 @@ impl InputCoordinator {
                     return self.attempt_deferred(conn, observation, deadline, now, selection);
                 }
                 DeliveryChoice::PlainLimit(_) => {
-                    self.queue.pop_front();
-                    return self.cancel_deferred(
-                        conn,
-                        observation,
-                        input_id,
-                        storage::InputState::Ready,
-                        "plain_limit_exceeded",
-                    );
+                    return self.cancel_head(conn, observation, "plain_limit_exceeded");
                 }
                 waiting @ (DeliveryChoice::Waiting | DeliveryChoice::NoFit(_)) => {
                     let head = self
@@ -3143,14 +3195,7 @@ impl InputCoordinator {
             .attempt_deadline
             .get_or_insert((now + DEFERRED_ATTEMPT_BUDGET).min(deadline));
         if now >= attempt_deadline {
-            self.queue.pop_front();
-            return self.cancel_deferred(
-                conn,
-                observation,
-                input_id,
-                storage::InputState::Ready,
-                "observer_unavailable",
-            );
+            return self.cancel_head(conn, observation, "observer_unavailable");
         }
         Ok(())
     }
@@ -3168,38 +3213,24 @@ impl InputCoordinator {
         let attempt_deadline = *head
             .attempt_deadline
             .get_or_insert((now + DEFERRED_ATTEMPT_BUDGET).min(deadline));
-        let input_id = head.input_id;
+        let input_id = head.receipt.input_id;
         let composer_operation = head.operation;
         if now >= attempt_deadline {
             let obstacle = head.obstacle;
-            self.queue.pop_front();
-            return self.cancel_deferred(
-                conn,
-                observation,
-                input_id,
-                storage::InputState::Ready,
-                obstacle,
-            );
+            return self.cancel_head(conn, observation, obstacle);
         }
         let target = match with_database_deadline(conn, now + DEFERRED_FINALIZATION, |conn| {
             self.deferred_target(conn)
         }) {
             Ok(target) => target,
-            Err(cause) if storage_failure(&cause) => {
+            Err(cause) if cause.transient_storage() => {
                 self.note_head_obstacle("storage_unavailable");
                 return Ok(());
             }
             Err(cause) => return Err(cause),
         };
         if let Some(reason) = target {
-            self.queue.pop_front();
-            return self.cancel_deferred(
-                conn,
-                observation,
-                input_id,
-                storage::InputState::Ready,
-                reason,
-            );
+            return self.cancel_head(conn, observation, reason);
         }
         let Some(pane) = PaneLock::try_acquire(&self.database_url, &self.placement)? else {
             self.note_head_obstacle("pane_input_busy");
@@ -3211,22 +3242,12 @@ impl InputCoordinator {
             return Ok(());
         }
         let (method, reason, stages) = selection;
-        let operation = match with_database_deadline(conn, attempt_deadline, |conn| {
-            storage::begin_deferred_attempt(conn, &self.run.owner(), input_id, method, reason)
-        }) {
-            Ok(operation) => operation,
-            Err(cause) if storage_failure(&cause) => {
-                self.note_head_obstacle("storage_unavailable");
-                return Ok(());
-            }
-            Err(cause) => return Err(cause),
-        };
         let head = self.queue.pop_front().expect("queued head remains");
         let key = AttemptKey::Receipt(input_id);
         self.operations.insert(
             key,
             RetainedInput {
-                operation: AttemptRecord::Receipt(operation),
+                operation: AttemptRecord::Receipt(head.receipt.clone()),
                 bytes: stages[0].clone(),
                 selection: RetainedSelection::Composer {
                     method,
@@ -3244,7 +3265,11 @@ impl InputCoordinator {
         );
         self.pending = Some(PendingInput {
             reservation: PendingReservation::Installed(key),
-            request: AttemptRequest::receipt(&head.request),
+            request: AttemptRequest {
+                operation_key: head.receipt.operation_key.clone(),
+                kind: AttemptKind::receipt(head.receipt.kind),
+                payload_digest: head.receipt.payload_digest.clone(),
+            },
             bytes: stages[0].clone(),
             delivery: PendingDelivery::Composer(Box::new(ComposerDelivery {
                 method,
@@ -3262,6 +3287,8 @@ impl InputCoordinator {
                 deferred: Some(DeferredAttempt {
                     queued: head,
                     obstacle: "delivery_budget_exhausted",
+                    transition: Some(DeferredChange::Begin(method, reason)),
+                    comparison_obstacle: Some(storage::StopCause::ComposerUnreadable),
                 }),
                 late: None,
                 typing: None,
@@ -3269,99 +3296,267 @@ impl InputCoordinator {
             deadline: attempt_deadline,
             phase: InputPhase::AwaitBeforeWrite,
         });
-        self.checkpoint(
-            key,
-            #[cfg(test)]
-            InputBoundary::Reserved,
-            attempt_deadline,
+        self.deferred_preflight(conn, observation).map(|_| ())
+    }
+
+    fn deferred_boundary(&self) -> Option<(Instant, storage::StopCause)> {
+        use storage::StopCause::*;
+        let pending = self.pending.as_ref()?;
+        let deferred = pending.deferred()?;
+        let composer = pending.composer().expect("deferred composer");
+        let deadline = pending.deadline;
+        if pending.phase == InputPhase::Closing {
+            return Some((deadline, WriteFailed));
+        }
+        if let Some(verification) = &composer.verification {
+            return Some((verification.until.min(deadline), SubmitUnconfirmed));
+        }
+        let submit = composer.written_stages + 1 == composer.stages.len();
+        if submit && self.verified_composer(composer.operation) {
+            let margin = deadline - (POST_SUBMIT_VERIFICATION + STAGE_WRITE_MARGIN);
+            let compare = composer
+                .settle_until
+                .expect("submit follows the literal settle")
+                + PRE_SUBMIT_WINDOW;
+            if compare < margin
+                && let Some(cause) = deferred.comparison_obstacle
+            {
+                return Some((compare, cause));
+            }
+            return Some((margin, DeadlineExpired));
+        }
+        let cutoff = if submit {
+            deadline
+        } else {
+            deadline - PASTE_CLOSE_RESERVE
+        };
+        Some((cutoff, DeadlineExpired))
+    }
+
+    pub(super) fn deferred_drain_deadline(&self, deadline: Instant) -> Instant {
+        self.deferred_boundary().map_or_else(
+            || {
+                self.queue
+                    .front()
+                    .and_then(|head| head.attempt_deadline)
+                    .map_or(deadline, |head| head.min(deadline))
+            },
+            |(boundary, _)| boundary.min(deadline),
         )
     }
 
-    /// Handles a deferred attempt's interaction, expiry and obstacles before any write; `true`
-    /// means the attempt ended or returned to the queue.
-    fn deferred_preflight(
+    pub(super) fn deferred_closing(&self) -> bool {
+        self.pending.as_ref().is_some_and(|pending| {
+            pending.phase == InputPhase::Closing && pending.deferred().is_some()
+        })
+    }
+
+    fn cancel_active_zero(
+        &mut self,
+        conn: &mut Connection,
+        observation: &ObservationController,
+        reason: &'static str,
+    ) -> Result<()> {
+        let pending = self
+            .pending
+            .take()
+            .expect("a zero-byte deferred attempt is pending");
+        let id = pending
+            .attempt()
+            .expect("a deferred attempt owns a receipt");
+        let unresolved = pending.deferred().expect("a deferred attempt").transition;
+        drop(pending);
+        let operation = self
+            .operations
+            .remove(&id)
+            .expect("the zero-byte receipt is retained")
+            .operation;
+        let AttemptRecord::Receipt(prior) = operation else {
+            unreachable!("a deferred attempt owns a receipt")
+        };
+        self.cancel_deferred(conn, observation, prior, unresolved, reason)
+    }
+
+    pub(super) fn deferred_preflight(
         &mut self,
         conn: &mut Connection,
         observation: &ObservationController,
     ) -> Result<bool> {
-        let Some(pending) = self.pending.as_ref() else {
-            return Ok(false);
-        };
-        let Some(composer) = pending.composer() else {
-            return Ok(false);
-        };
-        if composer.deferred.is_none() {
-            return Ok(false);
+        if self.finalization.is_some() {
+            self.retry_finalization(conn, observation)?;
+            return Ok(true);
         }
-        let id = pending
-            .receipt_id()
-            .expect("a deferred attempt has its receipt");
-        let zero_bytes = self
-            .operations
-            .get(&AttemptKey::Receipt(id))
-            .is_some_and(|retained| retained.stage == SubmissionStage::ZeroBytes)
-            && composer.written_stages == 0;
-        if !zero_bytes {
-            return Ok(false);
-        }
-        let interaction = matches!(
-            ordinary_blocker(&observation.status()),
-            Some(OrdinaryBlocker::Interaction)
-        );
-        let composer_busy = !interaction
-            && composer.requires_empty_composer()
-            && !Self::composer_eligible(observation);
         let now = self.services.clock.now();
-        let expired = now >= pending.deadline;
-        let requeue = interaction || composer_busy;
-        if !requeue && !expired {
-            return Ok(false);
-        }
-        if requeue {
-            match with_database_deadline(conn, now + DEFERRED_FINALIZATION, |conn| {
-                storage::record_input_state(
-                    conn,
-                    &self.run.owner(),
-                    id,
-                    storage::InputState::InProgress,
-                    storage::InputState::Ready,
-                )
-            }) {
-                Ok(operation) => debug_assert_eq!(operation.state, storage::InputState::Ready),
-                Err(cause) if storage_failure(&cause) => {
-                    self.pending
-                        .as_mut()
-                        .and_then(|pending| pending.deferred_mut())
-                        .expect("deferred attempt")
-                        .obstacle = "storage_unavailable";
+        let Some((id, _, written)) = self.active_deferred() else {
+            if self.pending.is_none()
+                && let Some(head) = self.queue.front_mut()
+            {
+                let blocker = ordinary_blocker(&observation.status());
+                let waiting_for_composer = blocker.is_none()
+                    && !Self::composer_eligible(observation)
+                    && self
+                        .services
+                        .catalog
+                        .composer_plan(self.backend, head.operation)
+                        .is_some();
+                if matches!(blocker, Some(OrdinaryBlocker::Interaction)) || waiting_for_composer {
+                    head.attempt_deadline = None;
+                } else if head
+                    .attempt_deadline
+                    .is_some_and(|deadline| now >= deadline)
+                {
+                    let reason = head.obstacle;
+                    self.cancel_head(conn, observation, reason)?;
                     return Ok(true);
                 }
-                Err(cause) => return Err(cause),
             }
+            return Ok(false);
+        };
+        if !written
+            && self
+                .pending
+                .as_ref()
+                .and_then(PendingInput::deferred)
+                .is_some_and(|attempt| attempt.transition.is_none())
+        {
+            self.note_observer_obstacle(observation);
         }
-        let pending = self.pending.take().expect("deferred pending input");
-        let composer = pending
-            .delivery
-            .into_composer()
-            .expect("deferred composer delivery");
-        let deferred = composer.deferred.expect("deferred attempt");
-        if requeue {
-            self.operations.remove(&AttemptKey::Receipt(id));
-            let mut queued = deferred.queued;
-            queued.attempt_deadline = None;
-            queued.head_since = None;
-            self.queue.push_front(queued);
-        } else {
-            self.cancel_deferred(
-                conn,
-                observation,
-                id,
-                storage::InputState::InProgress,
-                deferred.obstacle,
-            )?;
-            self.operations.remove(&AttemptKey::Receipt(id));
+        let key = AttemptKey::Receipt(id);
+        let pending = self.pending.as_ref().expect("active deferred input");
+        let deadline = pending.deadline;
+        let deferred = pending.deferred().expect("active deferred attempt");
+        let (boundary, cause) = self.deferred_boundary().expect("active deferred phase");
+        if written {
+            if now < boundary {
+                return Ok(false);
+            }
+            let result = if pending.phase == InputPhase::Closing {
+                self.finish_composer_stop(
+                    conn,
+                    key,
+                    observation,
+                    deadline,
+                    ComposerStop {
+                        cause,
+                        complete_prefix: false,
+                    },
+                )
+            } else {
+                self.interrupt_composer(conn, key, observation, deadline, cause)
+            };
+            if let Err(error) = result {
+                self.retire_failed_deferred(conn, observation);
+                return Err(error);
+            }
+            return Ok(!self.deferred_closing());
         }
+        if now >= deadline {
+            self.cancel_active_zero(conn, observation, deferred.obstacle)?;
+            return Ok(true);
+        }
+        let busy = match ordinary_blocker(&observation.status()) {
+            Some(OrdinaryBlocker::Interaction) => true,
+            Some(OrdinaryBlocker::ObserverUnavailable) => false,
+            None => {
+                pending
+                    .composer()
+                    .expect("active composer")
+                    .requires_empty_composer()
+                    && !Self::composer_eligible(observation)
+            }
+        };
+        let suspended = busy || pending.phase == InputPhase::Suspended;
+        let Some(change) = deferred
+            .transition
+            .or(suspended.then_some(DeferredChange::Requeue))
+        else {
+            return Ok(now >= boundary);
+        };
+        self.advance_zero_transition(conn, observation, key, change, suspended)?;
         Ok(true)
+    }
+
+    fn advance_zero_transition(
+        &mut self,
+        conn: &mut Connection,
+        observation: &ObservationController,
+        key: AttemptKey,
+        change: DeferredChange,
+        suspended: bool,
+    ) -> Result<()> {
+        let pending = self.pending.as_mut().expect("active deferred input");
+        let deadline = pending.deadline;
+        if suspended {
+            pending.phase = InputPhase::Suspended;
+            pending.composer_mut().expect("deferred composer").pane = None;
+        }
+        pending
+            .deferred_mut()
+            .expect("active deferred attempt")
+            .transition = Some(change);
+        let prior = self.operations[&key].operation.receipt();
+        let storage_deadline = deadline.min(self.services.clock.now() + DEFERRED_FINALIZATION);
+        let transition = if suspended && matches!(change, DeferredChange::Begin(..)) {
+            self.observed_transition(conn, prior, change, storage_deadline)
+        } else {
+            self.transition_receipt(conn, prior, change, storage_deadline)
+        };
+        let operation = match transition {
+            Ok(row) => row,
+            Err(cause) if cause.transient_storage() => {
+                self.note_deferred_obstacle("storage_unavailable");
+                return Ok(());
+            }
+            Err(cause) => {
+                self.input_fenced = true;
+                self.deferred_failed = true;
+                return Err(cause);
+            }
+        };
+        self.operations
+            .get_mut(&key)
+            .expect("active receipt")
+            .operation = AttemptRecord::Receipt(operation.clone());
+        let deferred = self
+            .pending
+            .as_mut()
+            .and_then(PendingInput::deferred_mut)
+            .expect("active deferred attempt");
+        deferred.transition = None;
+        if self.services.clock.now() >= deadline {
+            let obstacle = deferred.obstacle;
+            return self.cancel_active_zero(conn, observation, obstacle);
+        }
+        match operation.state {
+            storage::InputState::InProgress if suspended => {
+                deferred.transition = Some(DeferredChange::Requeue);
+            }
+            storage::InputState::InProgress => {
+                self.checkpoint(
+                    key,
+                    #[cfg(test)]
+                    InputBoundary::Reserved,
+                    deadline,
+                )?;
+            }
+            storage::InputState::Ready => {
+                let composer = self
+                    .pending
+                    .take()
+                    .expect("pending requeue")
+                    .delivery
+                    .into_composer()
+                    .expect("active composer");
+                let mut queued = composer.deferred.expect("pending requeue").queued;
+                queued.attempt_deadline = None;
+                queued.head_since = None;
+                queued.receipt = operation;
+                self.operations.remove(&key);
+                self.queue.push_front(queued);
+            }
+            _ => unreachable!("a confirmed begin or requeue returns an active or ready receipt"),
+        }
+        Ok(())
     }
 
     /// Queues an immediate ordinary request that has written zero bytes once an interaction or a
@@ -3442,9 +3637,8 @@ impl InputCoordinator {
             }
         };
         self.queue.push_front(QueuedInput {
-            input_id: operation.input_id,
+            receipt: operation.clone(),
             stalled: false,
-            request: pending.request.new_input(),
             literal: composer.literal,
             operation: composer.operation,
             attempt_deadline: None,
@@ -3768,6 +3962,12 @@ impl InputCoordinator {
         Ok(Some(InputGuard {
             retained: Some(retained),
             proof: Some(proof),
+            deferred: self
+                .pending
+                .as_ref()
+                .expect("guarded input is pending")
+                .deferred()
+                .is_some(),
             deadline,
             permit: GuardPermit::Fresh,
             clock: self.services.clock.clone(),
@@ -3783,15 +3983,18 @@ impl InputCoordinator {
         observation: &ObservationController,
         deadline: Instant,
     ) -> std::result::Result<Option<InputControlReply>, InputFailure> {
-        self.output_seq = transport.snapshot().screen_seq;
+        self.output_seq = transport.screen_seq();
         let context = self.input_context();
         let mut terminal_bookkeeping = false;
         let result = (|| {
-            if self.pending.is_some()
-                && self.finalization.is_none()
-                && let Some(head) = self.queue.front()
-            {
-                let input_id = head.input_id;
+            let immediate = self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.deferred().is_none());
+            if !immediate && self.deferred_preflight(conn, observation)? {
+                return Ok(None);
+            }
+            if immediate && self.finalization.is_none() && !self.queue.is_empty() {
                 let reason = with_database_deadline(
                     conn,
                     self.services.clock.now() + DEFERRED_FINALIZATION,
@@ -3799,17 +4002,10 @@ impl InputCoordinator {
                 );
                 match reason {
                     Ok(Some(reason)) => {
-                        self.queue.pop_front();
-                        self.cancel_deferred(
-                            conn,
-                            observation,
-                            input_id,
-                            storage::InputState::Ready,
-                            reason,
-                        )?;
+                        self.cancel_head(conn, observation, reason)?;
                     }
                     Ok(None) => {}
-                    Err(cause) if storage_failure(&cause) => {
+                    Err(cause) if cause.transient_storage() => {
                         self.note_head_obstacle("storage_unavailable")
                     }
                     Err(cause) => return Err(cause),
@@ -3817,9 +4013,6 @@ impl InputCoordinator {
             }
             if self.pending.is_none() {
                 self.start_deferred(conn, observation, deadline)?;
-                return Ok(None);
-            }
-            if self.deferred_preflight(conn, observation)? {
                 return Ok(None);
             }
             if let Some(reply) = self.immediate_preflight(conn, observation, deadline)? {
@@ -3846,7 +4039,7 @@ impl InputCoordinator {
                 .expect("pending input survives preflight");
             let effective = self.effective_deadline(conn, deadline)?;
             match pending.phase {
-                InputPhase::Blocked => Ok(None),
+                InputPhase::Blocked | InputPhase::Suspended => Ok(None),
                 InputPhase::Closing => {
                     self.write_close_stage(conn, transport, pty, observation, effective)
                 }
@@ -3963,15 +4156,7 @@ impl InputCoordinator {
                         "pre-write rejection requires its recorded writer exclusion",
                     )?;
                     if deferred {
-                        self.cancel_deferred(
-                            conn,
-                            observation,
-                            id.receipt_id(),
-                            storage::InputState::InProgress,
-                            "plain_limit_exceeded",
-                        )?;
-                        self.pending = None;
-                        self.operations.remove(&id);
+                        self.cancel_active_zero(conn, observation, "plain_limit_exceeded")?;
                         return Ok(None);
                     }
                     let operation = with_database_deadline(conn, deadline, |conn| {
@@ -4293,7 +4478,15 @@ impl InputCoordinator {
             return Ok(None);
         }
         let fresh = self.fresh_drain(transport, observation, effective)?;
-        if let Some(cause) = self.composer_mismatch(id, transport)? {
+        let mismatch = self.composer_mismatch(id, transport)?;
+        if fresh.is_some()
+            && let Some(composer) = self.pending.as_mut().and_then(PendingInput::composer_mut)
+            && composer.written_stages + 1 == composer.stages.len()
+            && let Some(deferred) = composer.deferred.as_mut()
+        {
+            deferred.comparison_obstacle = mismatch;
+        }
+        if let Some(cause) = mismatch {
             if self.pre_submit_window_open() {
                 return Ok(None);
             }
@@ -4638,9 +4831,14 @@ impl InputCoordinator {
             .expect("armed pending input")
             .bytes
             .clone();
-        let Some(mut guard) = self.acquire_write_guard(conn, transport, observation, effective)?
-        else {
-            return Ok(None);
+        let boundary = self.deferred_boundary();
+        let write_deadline = boundary.map_or(effective, |(until, _)| effective.min(until));
+        let mut guard = match self.acquire_write_guard(conn, transport, observation, write_deadline)
+        {
+            Ok(Some(guard)) => guard,
+            Ok(None) => return Ok(None),
+            Err(CafleetError::DeadlineExceeded) if boundary.is_some() => return Ok(None),
+            Err(cause) => return Err(cause),
         };
         let before_stage = guard
             .retained
@@ -4652,12 +4850,21 @@ impl InputCoordinator {
             .as_ref()
             .expect("write guard retains its input")
             .written_bytes;
-        let write = transport.write_programmatic(pty, &bytes, &mut guard, effective);
+        let write = transport.write_programmatic(pty, &bytes, &mut guard, write_deadline);
+        if guard.deferred && matches!(write, Err(CafleetError::DeadlineExceeded)) {
+            return Ok(None);
+        }
         let attempted = matches!(
             guard.permit,
             GuardPermit::IoPossible | GuardPermit::ResultRecorded
         );
         drop(guard);
+        let wrote_at = self.services.clock.now();
+        let effective = if boundary.is_some() {
+            wrote_at + DEFERRED_FINALIZATION
+        } else {
+            effective
+        };
         self.note_answer_written(id);
         let after = if attempted {
             self.checkpoint(
@@ -4772,7 +4979,7 @@ impl InputCoordinator {
                     None
                 };
             let verification = PostSubmitVerification {
-                until: self.services.clock.now() + POST_SUBMIT_VERIFICATION,
+                until: wrote_at + POST_SUBMIT_VERIFICATION,
                 output_seq: before_redraw.screen_seq,
                 episode_seq: observation.active_episode_seq(),
                 queue_literal,
@@ -5096,8 +5303,22 @@ impl InputCoordinator {
                     self.record_pending_recovery(id, &cause);
                 }
             }
-            Err(cause) => self.record_pending_recovery(id, &cause),
+            Err(cause) => {
+                self.input_fenced = true;
+                self.deferred_failed = true;
+                self.record_pending_recovery(id, &cause);
+            }
         }
+    }
+
+    pub(super) fn deferred_transport_failed(
+        &mut self,
+        conn: &mut Connection,
+        observation: &ObservationController,
+    ) {
+        self.retire_failed_deferred(conn, observation);
+        self.input_fenced = true;
+        self.deferred_failed = true;
     }
 
     fn stop_composer_stages(
@@ -5120,10 +5341,17 @@ impl InputCoordinator {
         } else {
             self.services.clock.now() + DEFERRED_FINALIZATION
         };
-        let operation = with_database_deadline(conn, bookkeeping, |conn| {
+        let result = with_database_deadline(conn, bookkeeping, |conn| {
             self.validate_live_run(conn)?;
             self.record_uncertain(conn, id, stop.cause)
-        })?;
+        });
+        if deferred && let Err(cause) = &result {
+            self.pending = None;
+            self.input_fenced = true;
+            self.deferred_failed = true;
+            self.record_pending_recovery(id.receipt_id(), cause);
+        }
+        let operation = result?;
         let retained = self
             .operations
             .get_mut(&id)
@@ -5170,7 +5398,14 @@ impl InputCoordinator {
             "paste cleanup requires exclusive input authority",
         )?;
         retained.leased = true;
+        let deferred = self
+            .pending
+            .as_ref()
+            .expect("closing input remains")
+            .deferred()
+            .is_some();
         let mut guard = InputGuard {
+            deferred,
             retained: Some(retained),
             proof: None,
             deadline: effective,
@@ -5180,6 +5415,11 @@ impl InputCoordinator {
         };
         let written = transport.write_programmatic(pty, PASTE_CLOSE, &mut guard, effective);
         drop(guard);
+        let effective = if deferred {
+            self.services.clock.now() + DEFERRED_FINALIZATION
+        } else {
+            effective
+        };
         let after = self.checkpoint(
             id,
             #[cfg(test)]
@@ -5514,7 +5754,7 @@ impl InputCoordinator {
         let before = transport.human_generation();
         let before_pointer = transport.pointer_generation();
         let progress = step(transport);
-        self.output_seq = transport.snapshot().screen_seq;
+        self.output_seq = transport.screen_seq();
         self.bracketed_paste = transport.bracketed_paste();
         self.observation_blocker = transport.drain_blocker().map(str::to_owned);
         let accounting = transport
@@ -5635,6 +5875,111 @@ pub(super) fn receive_input_expiration(
 
 #[cfg(test)]
 mod tests {
+    mod scalar_screen_sequence {
+        use crate::runtime::TerminalSize;
+        use crate::runtime::input::tests::ordinary_prompt::support::{Host, with_host};
+        use crate::runtime::input::tests::permission_inspection_contracts::{
+            inspect_request, request, stable_form, with_inspection,
+        };
+        use crate::runtime::transport::InputDrain;
+        use crate::runtime::transport::test_support::SNAPSHOT_COUNT;
+
+        fn resize(h: &mut Host) -> u64 {
+            let before = h.transport.snapshot();
+            h.transport
+                .resize(
+                    &mut h.pty,
+                    TerminalSize {
+                        rows: before.rows + 1,
+                        cols: before.cols,
+                    },
+                )
+                .unwrap();
+            let after = h.transport.snapshot().screen_seq;
+            assert!(after > before.screen_seq);
+            after
+        }
+
+        #[test]
+        fn a_quiet_tick_records_the_resized_sequence_without_cloning_the_screen() {
+            with_host(|h| {
+                h.drain();
+                let expected = resize(h);
+                SNAPSHOT_COUNT.set(0);
+                h.coordinator
+                    .progress_with_manual(&mut h.transport, |t| {
+                        t.tick(
+                            &mut h.human,
+                            &mut h.pty,
+                            &mut h.output,
+                            &mut h.controller.observer(&h.writer, h.clock.as_ref()),
+                        )
+                    })
+                    .unwrap();
+                assert_eq!(SNAPSHOT_COUNT.get(), 0);
+                assert_eq!(h.coordinator.output_seq, expected);
+            });
+        }
+
+        #[test]
+        fn advancing_ordinary_input_reads_the_current_sequence_without_cloning_the_screen() {
+            with_host(|h| {
+                let expected = resize(h);
+                SNAPSHOT_COUNT.set(0);
+                assert!(h.advance().is_none());
+                assert_eq!(SNAPSHOT_COUNT.get(), 0);
+                assert_eq!(h.coordinator.output_seq, expected);
+            });
+        }
+
+        #[test]
+        fn a_successful_permission_inspection_returns_the_sequence_without_cloning_the_screen() {
+            with_inspection(|h, _, _| {
+                let ids = stable_form(h);
+                h.drain();
+                let expected = h.transport.snapshot().screen_seq;
+                let request = request(h, ids);
+                SNAPSHOT_COUNT.set(0);
+                let value = inspect_request(h, request, h.until).unwrap();
+                assert_eq!(SNAPSHOT_COUNT.get(), 0);
+                assert!(value.request_token.is_some());
+                assert_eq!(value.output_seq, expected);
+            });
+        }
+
+        #[test]
+        fn successful_and_failed_drains_record_all_observed_output() {
+            for broken_display in [false, true] {
+                with_host(|h| {
+                    h.drain();
+                    let before = h.transport.snapshot().screen_seq;
+                    h.child_output(b"\x1b[0m");
+                    h.output.broken = broken_display;
+                    let outcome = h.coordinator.progress_with_manual(&mut h.transport, |t| {
+                        t.quiesce_for_input(
+                            &mut h.human,
+                            &mut h.pty,
+                            &mut h.output,
+                            &mut h.controller.observer(&h.writer, h.clock.as_ref()),
+                            h.until,
+                        )
+                    });
+                    if broken_display {
+                        assert!(outcome.is_err(), "a broken display fails the drain");
+                    } else {
+                        assert_eq!(outcome.unwrap(), InputDrain::Quiescent);
+                    }
+                    let expected = h.transport.snapshot().screen_seq;
+                    assert!(expected > before, "broken display: {broken_display}");
+                    assert_eq!(
+                        h.coordinator.output_seq, expected,
+                        "broken display: {broken_display}"
+                    );
+                });
+            }
+        }
+    }
+
     mod manual_progress {
         use crate::coding_agent::ProfileCatalog;
         use crate::error::CafleetError;
@@ -7639,6 +7984,7 @@ mod tests {
                                 .queue
                                 .front()
                                 .expect("the FIFO advanced to the ordinary head")
+                                .receipt
                                 .input_id,
                             later
                         );
@@ -8915,7 +9261,7 @@ mod tests {
                 host.coordinator
                     .queue
                     .iter()
-                    .map(|queued| queued.input_id)
+                    .map(|queued| queued.receipt.input_id)
                     .collect()
             }
 
@@ -9049,7 +9395,10 @@ mod tests {
                     .checked_sub(Duration::from_secs(181))
                     .expect("the host has run past the stall bound");
                 let head = host.coordinator.queue.front_mut().expect("a queued head");
-                assert_eq!(head.input_id, input_id, "only the head carries head_since");
+                assert_eq!(
+                    head.receipt.input_id, input_id,
+                    "only the head carries head_since"
+                );
                 head.head_since = Some(since);
                 since
             }
@@ -9700,8 +10049,7 @@ mod tests {
             }
 
             #[test]
-            fn queue_head_interaction_after_its_zero_byte_attempt_expired_requeues_instead_of_settling()
-             {
+            fn queue_head_expiry_precedes_a_new_interaction_at_zero_bytes() {
                 with_permission_host(Duration::from_secs(60), |host| {
                     form(host);
                     let id = queued(
@@ -9709,7 +10057,6 @@ mod tests {
                         host.request("prompt:expired-then-form"),
                         "interaction_open",
                     );
-                    let queued_receipt = row(host, id);
                     close(host);
                     while row(host, id).state == storage::InputState::Ready {
                         assert!(host.clock.now() < host.until, "the deferred attempt starts");
@@ -9722,24 +10069,10 @@ mod tests {
                         host.clock.now() - Duration::from_millis(1);
                     form(host);
                     crate::runtime::input::tests::ordinary_prompt::composer_busy::hold_turns(host);
-                    let requeued = row(host, id);
-                    assert_eq!(
-                        requeued.state,
-                        storage::InputState::Ready,
-                        "an open interaction requeues the expired zero-byte attempt"
-                    );
-                    assert_eq!(requeued.disposition, None);
-                    assert_eq!(requeued.delivery_method, None);
-                    assert_eq!(requeued.deferred_at, queued_receipt.deferred_at);
-                    assert_eq!(requeued.defer_reason.as_deref(), Some("interaction_open"));
-                    assert!(host.pty.offers.is_empty(), "{:?}", host.pty.offers);
+                    assert_not_submitted(host, id, "delivery_budget_exhausted");
                     close(host);
-                    turns_until(host, |host| settled(host, id));
-                    assert_eq!(
-                        host.pty.offers,
-                        vec![LITERAL.as_bytes().to_vec(), b"~".to_vec()],
-                        "the requeued input drains once after closure"
-                    );
+                    turns_until(host, |host| result_events(host, id) == 1);
+                    assert!(host.pty.offers.is_empty(), "{:?}", host.pty.offers);
                 });
             }
 
@@ -9864,7 +10197,7 @@ mod tests {
                         advance_while_busy(host);
                     }
                     let pending = host.coordinator.finalization.as_ref().unwrap();
-                    assert_eq!(pending.input_id, id);
+                    assert_eq!(pending.receipt.input_id, id);
                     assert_eq!(pending.reason, "target_changed");
                     advance_while_busy(host);
                     assert!(

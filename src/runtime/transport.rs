@@ -481,7 +481,11 @@ impl Transport {
                 Ok(_) => recording,
             });
         }
-        check_deadline(self.clock.now(), effective)?;
+        // Deferred phase deadlines limit when the syscall starts. Its actual outcome
+        // determines the next phase even when the syscall returns after the cutoff.
+        if !guard.deferred {
+            check_deadline(self.clock.now(), effective)?;
+        }
         match result {
             Ok(count) if count == bytes.len() => Ok(ProgrammaticWrite::Complete { bytes: count }),
             Ok(0) => Err(error("native input write returned zero bytes")),

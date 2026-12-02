@@ -1,8 +1,10 @@
 use crate::assets::agent_paths;
 use crate::assets::install_agent;
+use crate::broker::fleets::visit_live_director_placements;
 use crate::broker::runtime::RunRecord;
 use crate::cli::member::ObservationProbe;
 use crate::cli::member::probe_observation;
+use crate::cli::shell_word;
 use crate::coding_agent::CodingAgent;
 use crate::coding_agent::SpawnProbe;
 use crate::config::EnvLookup;
@@ -470,18 +472,10 @@ fn database(settings: &Settings) -> (Check, Vec<RunRecord>, Vec<DirectorPane>) {
 /// geometry.
 fn director_panes(conn: &rusqlite::Connection) -> Result<Vec<DirectorPane>, CafleetError> {
     let catalog = crate::coding_agent::ProfileCatalog::bundled();
-    let mut fleets = crate::broker::fleets::list_fleets(conn)?;
-    fleets.sort_by_key(|fleet| fleet.fleet_id);
     let mut panes = Vec::new();
-    for fleet in fleets {
-        match crate::broker::fleets::require_live_fleet(conn, fleet.fleet_id) {
-            Ok(_) => {}
-            Err(CafleetError::App(_)) => continue,
-            Err(cause) => return Err(cause),
-        }
-        let placement = crate::broker::fleets::director_placement(conn, fleet.fleet_id)?;
+    visit_live_director_placements(conn, |fleet_id, director_member_id, placement| {
         if placement.mux_pane_id.is_none() {
-            continue;
+            return Ok(());
         }
         let backend =
             crate::coding_agent::coding_agent(&placement.coding_agent).ok_or_else(|| {
@@ -497,15 +491,16 @@ fn director_panes(conn: &rusqlite::Connection) -> Result<Vec<DirectorPane>, Cafl
                     .is_some_and(|delivery| delivery.covers(multiplexer))
             });
         let Some((rows, cols)) = catalog.composer_minimum(backend).filter(|_| covered) else {
-            continue;
+            return Ok(());
         };
         panes.push(DirectorPane {
-            fleet_id: fleet.fleet_id,
-            director_member_id: fleet.director_member_id,
+            fleet_id,
+            director_member_id,
             placement,
             minimum: crate::runtime::TerminalSize { rows, cols },
         });
-    }
+        Ok(())
+    })?;
     Ok(panes)
 }
 
@@ -679,9 +674,11 @@ fn gap_age(since: &str, now: DateTime<Utc>) -> Duration {
 }
 
 fn recovery_hint(member_id: i64, database_url: Option<&str>) -> String {
-    let suffix = database_url.map_or_else(String::new, |url| format!(" --database-url {url}"));
+    let suffix = database_url.map_or_else(String::new, |url| {
+        format!(" --database-url {}", shell_word(url))
+    });
     format!(
-        "inspect with 'cafleet member show {member_id} --json{suffix}'; if it does not recover, run 'cafleet member delete {member_id}{suffix}' and create a replacement member"
+        "inspect with `cafleet member show {member_id} --json{suffix}`; if it does not recover, run `cafleet member delete {member_id}{suffix}` and create a replacement member"
     )
 }
 
@@ -880,6 +877,147 @@ mod tests {
     use clap::Parser;
     use clap::error::ErrorKind;
 
+    mod director_inventory {
+        use super::*;
+        use crate::broker::fleets::test_support::create_fleet_fixture;
+        use crate::db::test_support::{initialized_memory_conn, trace_statements};
+
+        #[test]
+        fn director_inventory_reads_one_statement_for_empty_and_mixed_fleets() {
+            let mut conn = initialized_memory_conn();
+            let (empty, statements) = trace_statements(&mut conn, director_panes);
+            assert!(empty.unwrap().is_empty());
+            assert_eq!(statements.len(), 1, "{statements:?}");
+
+            let first = create_fleet_fixture(&mut conn, "first");
+            let foreign = create_fleet_fixture(&mut conn, "cross-fleet reference");
+            let inactive = create_fleet_fixture(&mut conn, "deregistered");
+            let deleted = create_fleet_fixture(&mut conn, "deleted");
+            let pending = create_fleet_fixture(&mut conn, "no pane");
+            let missing = create_fleet_fixture(&mut conn, "no member");
+            let uncovered = create_fleet_fixture(&mut conn, "uncovered multiplexer");
+            let last = create_fleet_fixture(&mut conn, "last");
+            conn.execute(
+                "UPDATE fleets SET director_member_id=?1 WHERE fleet_id=?2",
+                [last.1, foreign.0],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE members SET status='deregistered' WHERE member_id=?1",
+                [inactive.1],
+            )
+            .unwrap();
+            conn.execute(
+                "DELETE FROM member_placements WHERE member_id=?1",
+                [inactive.1],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE fleets SET deleted_at=created_at WHERE fleet_id=?1",
+                [deleted.0],
+            )
+            .unwrap();
+            conn.execute("UPDATE member_placements SET mux_pane_id=NULL, mux_window_id=NULL, mux_window_name=NULL, coding_agent='invalid' WHERE member_id=?1", [pending.1]).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+            conn.execute(
+                "UPDATE fleets SET director_member_id=999999 WHERE fleet_id=?1",
+                [missing.0],
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+            conn.execute(
+                "UPDATE member_placements SET backend='uncovered' WHERE member_id=?1",
+                [uncovered.1],
+            )
+            .unwrap();
+            conn.execute("UPDATE member_placements SET coding_agent='codex', mux_pane_id='%42' WHERE member_id=?1", [last.1]).unwrap();
+
+            let (panes, statements) = trace_statements(&mut conn, director_panes);
+            let panes = panes.unwrap();
+            assert_eq!(
+                panes
+                    .iter()
+                    .map(|pane| (pane.fleet_id, pane.director_member_id))
+                    .collect::<Vec<_>>(),
+                [first, last]
+            );
+            assert_eq!(panes[1].placement.mux_pane_id.as_deref(), Some("%42"));
+            let (rows, cols) = crate::coding_agent::ProfileCatalog::bundled()
+                .composer_minimum(CodingAgent::Codex)
+                .unwrap();
+            assert_eq!(
+                panes[1].minimum,
+                crate::runtime::TerminalSize { rows, cols }
+            );
+            assert_eq!(statements.len(), 1, "{statements:?}");
+        }
+
+        #[test]
+        fn director_inventory_checks_the_recorded_director_id_before_skipping_a_missing_member() {
+            let mut conn = initialized_memory_conn();
+            let (fleet, _) = create_fleet_fixture(&mut conn, "corrupt");
+            conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+            conn.execute(
+                "UPDATE fleets SET director_member_id='broken' WHERE fleet_id=?1",
+                [fleet],
+            )
+            .unwrap();
+            let error = director_panes(&conn)
+                .err()
+                .expect("malformed Director ID must fail");
+            assert!(error.message().contains("director_member_id"), "{error}");
+        }
+
+        #[test]
+        fn director_inventory_surfaces_invalid_stored_values_and_missing_active_placement() {
+            for (name, corruption, field) in [
+                (
+                    "member status",
+                    "UPDATE members SET status='broken' WHERE member_id=?1",
+                    Some("members.status"),
+                ),
+                (
+                    "column side",
+                    "UPDATE member_placements SET column_side='broken' WHERE member_id=?1",
+                    Some("member_placements.column_side"),
+                ),
+                (
+                    "coding agent",
+                    "UPDATE member_placements SET coding_agent='broken' WHERE member_id=?1",
+                    Some("member_placements.coding_agent"),
+                ),
+                (
+                    "missing placement",
+                    "DELETE FROM member_placements WHERE member_id=?1",
+                    None,
+                ),
+            ] {
+                let mut conn = initialized_memory_conn();
+                let (fleet, director) = create_fleet_fixture(&mut conn, "corrupt");
+                conn.execute_batch("PRAGMA ignore_check_constraints=ON")
+                    .unwrap();
+                conn.execute(corruption, [director]).unwrap();
+                let error = director_panes(&conn)
+                    .err()
+                    .expect("corrupt inventory must fail");
+                if let Some(expected) = field {
+                    assert!(
+                        matches!(&error, CafleetError::InvalidStoredValue { field, value } if field == expected && value == "broken"),
+                        "{name}: {error}"
+                    );
+                } else {
+                    assert_eq!(
+                        error.message(),
+                        format!(
+                            "fleet {fleet} has no recorded Director placement; re-create the fleet with 'cafleet fleet create'."
+                        ),
+                        "{name}"
+                    );
+                }
+            }
+        }
+    }
+
     mod member_runtime_rows {
         use crate::broker::runtime::RunRecord;
         use crate::broker::runtime::test_support::Fixture;
@@ -1052,8 +1190,49 @@ mod tests {
         fn hint(database: Option<&str>) -> String {
             let suffix = database.map_or(String::new(), |url| format!(" --database-url {url}"));
             format!(
-                "inspect with 'cafleet member show {MEMBER} --json{suffix}'; if it does not recover, run 'cafleet member delete {MEMBER}{suffix}' and create a replacement member"
+                "inspect with `cafleet member show {MEMBER} --json{suffix}`; if it does not recover, run `cafleet member delete {MEMBER}{suffix}` and create a replacement member"
             )
+        }
+
+        #[test]
+        fn doctor_recovery_commands_round_trip_the_explicit_database_as_one_shell_word() {
+            let default_url = crate::config::default_database_url().unwrap();
+            for (name, database) in [
+                ("omitted", None),
+                ("explicit default", Some(default_url.as_str())),
+                ("space", Some("sqlite:////tmp/team A/fleet.db")),
+                ("apostrophe", Some("sqlite:////tmp/O'Brien/fleet.db")),
+            ] {
+                let run = run("running");
+                let probe = ObservationProbe::Failed("probe unavailable".into());
+                let check = member_runtime_check(MEMBER, &run, &probe, now(), database);
+                let parts: Vec<_> = check.detail.split('`').collect();
+                assert_eq!(parts.len(), 5, "{name}: {}", check.detail);
+                let id = MEMBER.to_string();
+                for (command, mut expected) in [
+                    (parts[1], vec!["cafleet", "member", "show", &id, "--json"]),
+                    (parts[3], vec!["cafleet", "member", "delete", &id]),
+                ] {
+                    if let Some(url) = database {
+                        expected.extend(["--database-url", url]);
+                    }
+                    let output = std::process::Command::new("sh")
+                        .args(["-c", &format!(r#"set -- {command}; printf '%s\000' "$@""#)])
+                        .output()
+                        .unwrap();
+                    assert!(
+                        output.status.success(),
+                        "{name}: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    let stdout = String::from_utf8(output.stdout).unwrap();
+                    assert_eq!(
+                        stdout.split_terminator('\0').collect::<Vec<_>>(),
+                        expected,
+                        "{name}: {command}"
+                    );
+                }
+            }
         }
 
         #[test]
@@ -2580,7 +2759,7 @@ mod tests {
             );
             assert!(
                 failed.ends_with(&format!(
-                    "; inspect with 'cafleet member show {running} --json --database-url {url}'; if it does not recover, run 'cafleet member delete {running} --database-url {url}' and create a replacement member"
+                    "; inspect with `cafleet member show {running} --json --database-url {url}`; if it does not recover, run `cafleet member delete {running} --database-url {url}` and create a replacement member"
                 )),
                 "{failed}"
             );

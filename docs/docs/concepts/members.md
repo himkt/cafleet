@@ -25,6 +25,8 @@ The pane ID's form names its multiplexer (`%N` for tmux, `<workspace>:<pane>` fo
 
 A fleet spreads its member panes across several windows, a tmux window or a herdr tab. Creation names the Director window `cafleet-<fleet_id>-0`, such as `cafleet-3-0`. The Director keeps the left half of that window alone, and members stack in its right column. When that column is full, `member create` opens an overflow window named `cafleet-<fleet_id>-<ordinal>`, starting at `cafleet-3-1` for that fleet, in the background without taking focus. An overflow window fills its left column top to bottom, then its right column. After every member creation and deletion, the panes of each column in that window have equal heights.
 
+The Director window rename and its verification share a five-second budget during fleet registration. If registration fails after the rename attempt, check `cafleet fleet list` and the window shown in the error before retrying.
+
 | Rule | Effect |
 |---|---|
 | Column capacity | A column holds one member for every 15 rows of window height on tmux (16 on herdr, whose pane borders take a row more), up to 8; a backend whose bundled profile needs taller panes takes larger slots. The capacity is read when a member is created, so resizing your terminal affects only later members |
@@ -97,6 +99,8 @@ A preview stays pending while the runner's observer, ownership or storage is una
 Only a native interaction that appears while CAFleet types stops delivery. Typing, pasting, mouse input and the terminal's automatic replies leave the delivery running, so your text can mix with the typed line; the runner then sees an unsubmitted result after the submit key. A stopped or unconfirmed preview is typed once more, in a short form, once the composer is verified empty, so it can appear twice with the same message ID; it is never typed a third time and stays readable through `message poll`. A stopped or unconfirmed prompt or native command records an uncertain result that needs a deliberate retry, and until the Director reconciles it no queued input and no preview reaches the member.
 
 Later input waits while text remains in the composer; clearing or submitting it lets a fresh empty-composer observation resume delivery. A composer that shows only a native suggestion, the dimmed or grey hint text some CLIs draw, counts as empty. An OpenCode composer in shell mode never counts as empty, so input waits until the member returns to normal mode. A message the member's poll has consumed is never typed.
+
+A queued prompt or native command has a five-second deadline once its delivery attempt starts. If that attempt expires before typing any bytes, the runner settles it as `not_submitted` even while the terminal is still producing output. Later queued work resumes after settlement commits.
 
 ### Stalled queues
 

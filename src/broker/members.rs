@@ -55,14 +55,20 @@ impl NewPlacement {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OccupiedPane {
+    pub(crate) pane: String,
+    pub(crate) coding_agent: String,
+}
+
 /// An overflow or Director window holding at least one active concrete ordinary member.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OccupiedWindow {
     pub(crate) window_ordinal: i64,
     pub(crate) mux_window_id: String,
     pub(crate) mux_window_name: String,
-    pub(crate) left: Vec<String>,
-    pub(crate) right: Vec<String>,
+    pub(crate) left: Vec<OccupiedPane>,
+    pub(crate) right: Vec<OccupiedPane>,
     /// Every pane of the window, both columns, in registry order.
     pub(crate) panes: Vec<String>,
 }
@@ -81,7 +87,7 @@ pub(crate) fn concrete_occupancy(
     fleet_id: i64,
 ) -> Result<Vec<OccupiedWindow>, CafleetError> {
     let mut stmt = conn.prepare(
-        "SELECT p.window_ordinal, p.mux_window_id, p.mux_window_name, p.column_side, p.mux_pane_id
+        "SELECT p.window_ordinal, p.mux_window_id, p.mux_window_name, p.column_side, p.mux_pane_id, p.coding_agent
          FROM members m JOIN fleets f ON f.fleet_id=m.fleet_id
          JOIN member_placements p ON p.member_id=m.member_id
          WHERE m.fleet_id=?1 AND m.status='active' AND p.mux_pane_id IS NOT NULL
@@ -94,12 +100,15 @@ pub(crate) fn concrete_occupancy(
             row.get::<_, String>(1)?,
             row.get::<_, String>(2)?,
             row.get::<_, ColumnSide>(3)?,
-            row.get::<_, String>(4)?,
+            OccupiedPane {
+                pane: row.get(4)?,
+                coding_agent: row.get(5)?,
+            },
         ))
     })?;
     let mut windows: Vec<OccupiedWindow> = Vec::new();
     for row in rows {
-        let (window_ordinal, mux_window_id, mux_window_name, side, pane) = row?;
+        let (window_ordinal, mux_window_id, mux_window_name, side, member) = row?;
         if windows.last().map(|window| window.window_ordinal) != Some(window_ordinal) {
             windows.push(OccupiedWindow {
                 window_ordinal,
@@ -113,31 +122,13 @@ pub(crate) fn concrete_occupancy(
         let window = windows
             .last_mut()
             .expect("the row's window was just pushed");
-        window.panes.push(pane.clone());
+        window.panes.push(member.pane.clone());
         match side {
-            ColumnSide::Left => window.left.push(pane),
-            ColumnSide::Right => window.right.push(pane),
+            ColumnSide::Left => window.left.push(member),
+            ColumnSide::Right => window.right.push(member),
         }
     }
     Ok(windows)
-}
-
-/// The coding agent of every concrete member pane of the fleet, keyed by pane id.
-pub(crate) fn concrete_pane_agents(
-    conn: &Connection,
-    fleet_id: i64,
-) -> Result<std::collections::BTreeMap<String, String>, CafleetError> {
-    let mut stmt = conn.prepare(
-        "SELECT p.mux_pane_id, p.coding_agent
-         FROM members m JOIN fleets f ON f.fleet_id=m.fleet_id
-         JOIN member_placements p ON p.member_id=m.member_id
-         WHERE m.fleet_id=?1 AND m.status='active' AND p.mux_pane_id IS NOT NULL
-           AND f.director_member_id IS NOT m.member_id",
-    )?;
-    let rows = stmt.query_map([fleet_id], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })?;
-    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 pub(crate) fn window_member_ids(
@@ -810,8 +801,16 @@ mod tests {
                         window.window_ordinal,
                         window.mux_window_id.as_str(),
                         window.mux_window_name.as_str(),
-                        window.left.iter().map(String::as_str).collect(),
-                        window.right.iter().map(String::as_str).collect(),
+                        window
+                            .left
+                            .iter()
+                            .map(|member| member.pane.as_str())
+                            .collect(),
+                        window
+                            .right
+                            .iter()
+                            .map(|member| member.pane.as_str())
+                            .collect(),
                     )
                 })
                 .collect()

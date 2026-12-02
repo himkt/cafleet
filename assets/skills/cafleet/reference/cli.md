@@ -103,7 +103,7 @@ Each caller-verification refusal ends `then run cafleet fleet create with --pane
 | tmux | `the tmux command prompt (the user presses the tmux prefix key in the Director pane, then types :display-message -d 0 "#{pane_id} #{socket_path}" and Enter; the status line shows the pane ID, then the server socket)` | The pane ID (e.g. `%12`) and the socket path, passed as `--pane` and `--mux-server` |
 | herdr | `! env -u HERDR_PANE_ID herdr --session <session> pane current --current (typed by the user into the Director's composer while the Director pane is focused; <session> is the herdr session the user attached, default unless herdr was started with --session <name>, and herdr session list shows the running sessions; the pane ID is result.pane.pane_id and the server is <session>)` | The pane ID (e.g. `w4:p3N`) and the session name, passed as `--pane` and `--mux-server` |
 
-Registration renames the Director's window or tab to `cafleet-<fleet_id>-0`, verifies it, then commits. A naming, verification or registration failure exits 1 with no success payload, even under `--json`, and rolls back; its diagnostic names the attempted IDs and cause and warns that the terminal name may have changed, so inspect with `fleet list` and explicit-server multiplexer commands.
+Registration renames the Director's window or tab to `cafleet-<fleet_id>-0`, verifies the name and pane location, then commits. The rename and both verification calls share five seconds. A naming, verification or registration failure exits 1 with no success payload, even under `--json`, and rolls back. Its diagnostic names the attempted IDs and cause and says the terminal name may have changed. Inspect with `fleet list` and explicit-server multiplexer commands.
 
 `cafleet fleet list [--json]` reads the registry. `cafleet fleet show FLEET_ID [--json]` includes deleted fleets; unknown IDs give `fleet 'X' not found.`, exit 1.
 
@@ -229,7 +229,7 @@ Each layout failure below exits 1 with nothing registered; a failed herdr re-par
 | Fleet layout lock busy for 60 seconds | `Error: fleet <fleet-id> pane layout remained busy for 60 seconds; member was not created.` |
 | An overflow window cannot be read | `Error: window <window-name> (ordinal <ordinal>) of fleet <fleet-id> cannot be read: <cause>. Its active members <member-ids> may have lost their panes; run 'cafleet member delete MEMBER_ID' for each, then retry.` |
 | The window ordinal changed under the lock | `Error: fleet <fleet-id> window ordinal changed under the layout lock` |
-| A malformed tmux `new-window` or herdr `tab create` reply | `Error: unexpected tmux new-window output: <quoted>` or `Error: herdr tab create missing '<key>' field`, then `pane ID unknown; pane cleanup unconfirmed` |
+| A malformed tmux `new-window` or herdr `tab create` reply | `Error: runner pane spawn failed: <cause>`, followed on the next line by `pane ID unknown; pane cleanup unconfirmed`. The cause is `unexpected tmux new-window output: <quoted>`, `herdr tab create missing '<key>' field` or `herdr tab create returned an empty pane ID` |
 
 Backend preflights exit 1 before registration:
 
@@ -238,7 +238,7 @@ Backend preflights exit 1 before registration:
 
 Creation records the native `--version` as the run's `native_version`; it selects nothing, and every member launches with its backend's bundled profile. A failed probe warns `Warning: native version unavailable for BACKEND: CAUSE.`, records null and continues.
 
-A failed creation shuts down its runner and child, closes the pane, marks the run `failed` and deregisters, keeping the primary exit category. Inspect resources named by `cleanup failed for pane <id>: <detail>`, `owned child cleanup remains unconfirmed` or `pane ID unknown; pane cleanup unconfirmed`.
+A failed creation cleans up its owned runner, child and pane, marks the run `failed` and deregisters, keeping the primary exit category. A failed backend close or an unknown pane after launch is recorded as incomplete cleanup. Inspect resources named by `cleanup failed for pane <id>: <detail>`, `owned child cleanup remains unconfirmed` or `pane ID unknown; pane cleanup unconfirmed`.
 
 ### `member delete`
 
@@ -443,7 +443,7 @@ When `database` is `ok`, one `member.<member_id>.runtime` row follows per active
 | Otherwise degraded | `warn` | `run=<run_id> observation=<eligibility> diagnostic=<code>` |
 | Otherwise | `ok` | `run=<run_id> observation=<eligibility>` |
 
-`<hint>` is `inspect with 'cafleet member show <member_id> --json'; if it does not recover, run 'cafleet member delete <member_id>' and create a replacement member`, each quoted command appending ` --database-url URL` for a non-default database.
+`<hint>` is ``inspect with `cafleet member show <member_id> --json`; if it does not recover, run `cafleet member delete <member_id>` and create a replacement member``. When the caller supplied `--database-url`, including an explicit default URL, both commands include that option with its value quoted as one shell argument.
 
 A `member.<member_id>.geometry` row follows each runtime row from the same probe:
 

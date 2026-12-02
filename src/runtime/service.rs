@@ -2900,10 +2900,12 @@ impl InputTurns {
         io: &mut impl InputTurnIo,
     ) -> Result<InputTurnOutcome> {
         self.housekeep_queue(coordinator, conn, io)?;
+        if self.pending.is_none() || coordinator.finalizing_deferred() {
+            self.retry_deferred(coordinator, conn, io)?;
+        }
         if self.pending.is_some() {
             return self.complete_pending_input(coordinator, conn, io);
         }
-        self.retry_deferred(coordinator, conn, io)?;
         self.sweep_previews(coordinator, conn, run, io)?;
         Ok(InputTurnOutcome::Continue)
     }
@@ -2971,7 +2973,10 @@ impl InputTurns {
     ) -> Result<()> {
         if !coordinator.has_deferred_work()
             || !self.deferred_retry.due(
-                coordinator.deferred_attempt_writing(),
+                coordinator.deferred_attempt_writing()
+                    || coordinator.pending_deadline().is_some_and(|deadline| {
+                        !coordinator.finalizing_deferred() && io.clock().now() >= deadline
+                    }),
                 io.controller().status(),
                 io.clock().now(),
             )
@@ -2979,12 +2984,32 @@ impl InputTurns {
             return Ok(());
         }
         let deadline = io.clock().now() + Duration::from_secs(5);
-        let drained = io.quiesce(coordinator, deadline);
-        if let Ok(InputDrain::Quiescent) = drained
-            && !io.terminate_requested()
-            && !io.resize_requested()
-            && let Err(failure) = io.advance(coordinator, conn, deadline)
-        {
+        let result = (|| {
+            if coordinator.deferred_preflight(conn, io.controller())? {
+                return Ok(());
+            }
+            let drain_deadline = coordinator.deferred_drain_deadline(deadline);
+            if !coordinator.deferred_closing() {
+                match io.quiesce(coordinator, drain_deadline) {
+                    Ok(InputDrain::Quiescent) => {}
+                    Err(failure) if !failure.source.transient_storage() => {
+                        coordinator.deferred_transport_failed(conn, io.controller());
+                        return Err(CafleetError::from(failure));
+                    }
+                    Ok(InputDrain::Pending) | Err(_) => {
+                        coordinator.deferred_preflight(conn, io.controller())?;
+                        if !coordinator.deferred_closing() {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            if !io.terminate_requested() && !io.resize_requested() {
+                io.advance(coordinator, conn, deadline)?;
+            }
+            Ok(())
+        })();
+        if let Err(failure) = result {
             if coordinator.deferred_failed() {
                 return Err(failure);
             }
@@ -5317,6 +5342,8 @@ pub(crate) mod test_support {
         pub(crate) struct NativeChild {
             screens: FakeInput,
             pub(crate) written: Vec<u8>,
+            pub(crate) write_limit: Option<usize>,
+            pub(crate) before_next_write: Option<Box<dyn FnOnce() -> io::Result<()>>>,
             redraw: Option<(Vec<u8>, Vec<u8>)>,
             interrupt: Option<(Vec<u8>, Vec<u8>)>,
             painter: Option<crate::coding_agent::catalog::test_support::ComposerPainter>,
@@ -5326,7 +5353,7 @@ pub(crate) mod test_support {
         }
 
         impl NativeChild {
-            fn draw(&mut self, screen: Vec<u8>) {
+            pub(crate) fn draw(&mut self, screen: Vec<u8>) {
                 assert!(!screen.is_empty(), "an empty read is end of file");
                 self.screens.chunks.push_back(screen);
             }
@@ -5367,6 +5394,13 @@ pub(crate) mod test_support {
 
         impl PtyIo for NativeChild {
             fn try_write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if let Some(before) = self.before_next_write.take() {
+                    before()?;
+                }
+                let bytes = &bytes[..self.write_limit.map_or(bytes.len(), |n| n.min(bytes.len()))];
+                if bytes.is_empty() {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
                 self.written.extend_from_slice(bytes);
                 if self.interrupt.as_ref().is_some_and(|(marker, _)| {
                     self.written
@@ -5429,6 +5463,13 @@ pub(crate) mod test_support {
             human: &'a mut FakeInput,
             child: &'a mut NativeChild,
             display: &'a mut FakeDisplay,
+            drain_probe: &'a mut Option<DrainProbe>,
+        }
+
+        #[derive(Default)]
+        pub(crate) struct DrainProbe {
+            pub(crate) fail: bool,
+            pub(crate) deadlines: Vec<Instant>,
         }
 
         impl InputTurnIo for ScenarioIo<'_> {
@@ -5443,6 +5484,12 @@ pub(crate) mod test_support {
                 coordinator: &mut InputCoordinator,
                 deadline: Instant,
             ) -> std::result::Result<InputDrain, InputFailure> {
+                if let Some(probe) = self.drain_probe.as_mut() {
+                    probe.deadlines.push(deadline);
+                    if probe.fail {
+                        return Err(InputContext::default().failure(CafleetError::DeadlineExceeded));
+                    }
+                }
                 coordinator.progress_with_manual(self.transport, |transport| {
                     transport.quiesce_for_input(
                         self.human,
@@ -5495,6 +5542,7 @@ pub(crate) mod test_support {
             pub(crate) human: FakeInput,
             pub(crate) child: NativeChild,
             pub(crate) display: FakeDisplay,
+            pub(crate) drain_probe: Option<DrainProbe>,
             pub(crate) replies: Vec<std::result::Result<InputControlReply, CafleetError>>,
             pub(crate) held_pane: Option<crate::pane_lock::PaneLock>,
             writer_hooks: Arc<ScenarioWriterHooks>,
@@ -5544,6 +5592,14 @@ pub(crate) mod test_support {
             /// A started run of the backend and version that recorded `screen`, at its size, with
             /// the child showing `screen`.
             pub(crate) fn new(screen: &str, redraw: Option<&str>) -> Self {
+                Self::with_clock_lead(screen, redraw, crate::runtime::test_support::VIRTUAL_LEAD)
+            }
+
+            pub(crate) fn with_clock_lead(
+                screen: &str,
+                redraw: Option<&str>,
+                clock_lead: Duration,
+            ) -> Self {
                 let native = native_screen(screen);
                 let painter = crate::coding_agent::catalog::test_support::native_composer_painter(
                     native.backend,
@@ -5556,6 +5612,7 @@ pub(crate) mod test_support {
                     screen_bytes(screen),
                     painter,
                     redraw.map(screen_bytes),
+                    clock_lead,
                 )
             }
 
@@ -5566,7 +5623,7 @@ pub(crate) mod test_support {
                 Self::synthetic_with(paint, |_| {})
             }
 
-            pub(crate) fn unverified_with_interrupt(marker: &str) -> Self {
+            pub(crate) fn unverified(interrupt: Option<&str>) -> Self {
                 let catalog = crate::coding_agent::catalog::test_support::load(
                     &crate::coding_agent::catalog::test_support::synthetic_definitions(),
                 )
@@ -5576,12 +5633,20 @@ pub(crate) mod test_support {
                     version: crate::coding_agent::catalog::test_support::VERSION.into(),
                     size: TerminalSize { rows: 24, cols: 80 },
                 };
-                let mut runner =
-                    Self::build(&catalog, native, SYNTHETIC_EMPTY.to_vec(), None, None);
-                runner.child.interrupt = Some((
-                    marker.as_bytes().to_vec(),
-                    crate::runtime::service::test_support::input_service::FORM.to_vec(),
-                ));
+                let mut runner = Self::build(
+                    &catalog,
+                    native,
+                    SYNTHETIC_EMPTY.to_vec(),
+                    None,
+                    None,
+                    crate::runtime::test_support::VIRTUAL_LEAD,
+                );
+                runner.child.interrupt = interrupt.map(|marker| {
+                    (
+                        marker.as_bytes().to_vec(),
+                        crate::runtime::service::test_support::input_service::FORM.to_vec(),
+                    )
+                });
                 runner
             }
 
@@ -5613,6 +5678,7 @@ pub(crate) mod test_support {
                         move |typed: &str| synthetic_paint(paint.get(), typed)
                     })),
                     Some(SYNTHETIC_EMPTY.to_vec()),
+                    crate::runtime::test_support::VIRTUAL_LEAD,
                 );
                 runner.paint = Some(paint);
                 runner
@@ -5635,12 +5701,11 @@ pub(crate) mod test_support {
                 screen: Vec<u8>,
                 painter: Option<crate::coding_agent::catalog::test_support::ComposerPainter>,
                 redraw: Option<Vec<u8>>,
+                clock_lead: Duration,
             ) -> Self {
                 let clock = Arc::new(
-                    TestClock::starting_at(
-                        Instant::now() + crate::runtime::test_support::VIRTUAL_LEAD,
-                    )
-                    .with_shutdown_unit(SHUTDOWN_UNIT),
+                    TestClock::starting_at(Instant::now() + clock_lead)
+                        .with_shutdown_unit(SHUTDOWN_UNIT),
                 );
                 let WriterFixture {
                     mut fixture,
@@ -5735,6 +5800,8 @@ pub(crate) mod test_support {
                 let mut child = NativeChild {
                     screens: FakeInput::default(),
                     written: Vec::new(),
+                    write_limit: None,
+                    before_next_write: None,
                     redraw,
                     interrupt: None,
                     painter,
@@ -5753,6 +5820,7 @@ pub(crate) mod test_support {
                     human: FakeInput::default(),
                     child,
                     display: FakeDisplay::default(),
+                    drain_probe: None,
                     replies: Vec::new(),
                     held_pane: None,
                     writer_hooks,
@@ -5868,6 +5936,10 @@ pub(crate) mod test_support {
             /// One runner loop turn of a started runner: the transport tick and observation poll,
             /// the production input turns, then the loop's idle sleep.
             pub(crate) fn turn(&mut self) {
+                self.try_turn().unwrap();
+            }
+
+            pub(crate) fn try_turn(&mut self) -> Result<()> {
                 self.await_writer();
                 let clock = self.clock.clone();
                 let progress = self
@@ -5892,17 +5964,14 @@ pub(crate) mod test_support {
                     human: &mut self.human,
                     child: &mut self.child,
                     display: &mut self.display,
+                    drain_probe: &mut self.drain_probe,
                 };
-                match self
-                    .turns
-                    .turn(
-                        &mut self.coordinator,
-                        &mut self.fixture.conn,
-                        &self.fixture.run,
-                        &mut io,
-                    )
-                    .unwrap()
-                {
+                match self.turns.turn(
+                    &mut self.coordinator,
+                    &mut self.fixture.conn,
+                    &self.fixture.run,
+                    &mut io,
+                )? {
                     InputTurnOutcome::Continue => {}
                     InputTurnOutcome::Reply { result, .. } => self.replies.push(result),
                     InputTurnOutcome::Shutdown(_) => {
@@ -5918,6 +5987,7 @@ pub(crate) mod test_support {
                 if !pause.is_zero() {
                     clock.sleep(pause);
                 }
+                Ok(())
             }
 
             /// Moves the clock to the next turn that can do work, or to `limit`, while nothing is
@@ -7077,7 +7147,7 @@ mod tests {
             use crate::runtime::service::test_support::scenario::{Runner, Step};
 
             const BODY: &str = FORM_MID_WRITE;
-            let mut runner = Runner::unverified_with_interrupt(FORM_MID_WRITE);
+            let mut runner = Runner::unverified(Some(FORM_MID_WRITE));
             runner
                 .fixture
                 .conn
@@ -8063,6 +8133,752 @@ mod tests {
         }
 
         const DRAFT: &str = "codex-0.167.0-composer-prompt-plain-41-literal-tmux-120-1";
+
+        mod deferred_deadlines {
+            use super::*;
+            use crate::broker::runtime as storage;
+            use std::time::Instant;
+
+            const HEAD: &str = "deferred:head";
+            const FOLLOWER: &str = "deferred:follower";
+            const LITERAL: &str = "queued text";
+
+            fn receipt(runner: &Runner, key: &str) -> storage::InputOperation {
+                storage::find_input(&runner.fixture.conn, runner.fixture.run.run_id, key)
+                    .unwrap()
+                    .unwrap()
+            }
+
+            fn turn_until(runner: &mut Runner, done: impl Fn(&Runner) -> bool) {
+                for _ in 0..2000 {
+                    if done(runner) {
+                        return;
+                    }
+                    runner.turn();
+                }
+                panic!("condition unmet, child bytes {:?}", runner.child.written);
+            }
+
+            fn queue(runner: &mut Runner, key: &'static str, literal: &'static str) {
+                runner.step(Step::Prompt { key, literal });
+                assert_eq!(
+                    submission(runner.replies.last().unwrap()).status,
+                    SubmissionStatus::Queued
+                );
+            }
+
+            fn start(runner: &mut Runner) -> Instant {
+                turn_until(runner, |r| {
+                    receipt(r, HEAD).state == storage::InputState::InProgress
+                });
+                assert!(runner.child.written.is_empty());
+                runner
+                    .coordinator
+                    .pending_deadline()
+                    .expect("a begun attempt has a deadline")
+            }
+
+            fn native(follower: bool, redraw: Option<&str>) -> (Runner, Instant) {
+                let mut runner = Runner::new(DRAFT, redraw);
+                runner.settle();
+                queue(&mut runner, HEAD, LITERAL);
+                if follower {
+                    queue(&mut runner, FOLLOWER, "following");
+                }
+                runner.step(Step::Screen(IDLE));
+                let deadline = start(&mut runner);
+                (runner, deadline)
+            }
+
+            fn redraws(runner: &mut Runner) {
+                for _ in 0..9 {
+                    runner.child.draw(b"\x1b[0m".to_vec());
+                }
+            }
+
+            fn advance_to(runner: &Runner, at: Instant) {
+                runner
+                    .clock
+                    .advance(at.checked_duration_since(runner.clock.now()).unwrap());
+            }
+
+            fn assert_result(runner: &Runner, stage: &str, cause: Option<&str>) {
+                let row = receipt(runner, HEAD);
+                let results = runner
+                    .payloads("input_delivery_result")
+                    .into_iter()
+                    .filter(|payload| payload["input_id"] == row.input_id)
+                    .collect::<Vec<_>>();
+                assert_eq!(results.len(), 1, "{results:?}");
+                assert_eq!(results[0]["stage"], stage);
+                assert_eq!(results[0]["delivery"], row.delivery().to_json());
+                assert_eq!(results[0]["cause"]["kind"].as_str(), cause);
+                assert_eq!(row.stop_cause.map(|c| c.as_str()), cause);
+            }
+
+            fn assert_zero_byte_settlement(runner: &Runner, reason: &str) {
+                let row = receipt(runner, HEAD);
+                assert_eq!(row.state, storage::InputState::Settled);
+                assert_eq!(
+                    row.disposition,
+                    Some(storage::InputDisposition::NotSubmitted)
+                );
+                assert_eq!(row.delivery_reason.as_deref(), Some(reason));
+                assert_eq!(row.delivery_method, None);
+                assert!(runner.child.written.is_empty());
+            }
+
+            fn hold_database_writer(runner: &mut Runner) -> rusqlite::Connection {
+                let path = runner.fixture.conn.path().unwrap().to_owned();
+                let open = || {
+                    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                        | rusqlite::OpenFlags::SQLITE_OPEN_SHARED_CACHE;
+                    let conn = rusqlite::Connection::open_with_flags(&path, flags).unwrap();
+                    conn.pragma_update(None, "foreign_keys", true).unwrap();
+                    conn
+                };
+                // Shared-cache writer contention returns SQLITE_LOCKED without a wall-clock sleep.
+                runner.fixture.conn = open();
+                let writer = open();
+                let mode: String = writer
+                    .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+                    .unwrap();
+                assert_eq!(mode, "wal");
+                writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+                writer
+            }
+
+            fn after_receipt_commit(
+                runner: &mut Runner,
+                mut response: impl FnMut() + Send + 'static,
+            ) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+                use std::sync::Arc;
+                use std::sync::atomic::{AtomicBool, Ordering};
+
+                let conn = &mut runner.fixture.conn;
+                let mode: String = conn
+                    .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+                    .unwrap();
+                assert_eq!(mode, "wal");
+                let input_id = storage::find_input(conn, runner.fixture.run.run_id, HEAD)
+                    .unwrap()
+                    .unwrap()
+                    .input_id;
+                let updated = Arc::new(AtomicBool::new(false));
+                let matching = updated.clone();
+                conn.update_hook(Some(move |_, _: &str, table: &str, row| {
+                    if table == "member_input_operations" && row == input_id {
+                        matching.store(true, Ordering::SeqCst);
+                    }
+                }))
+                .unwrap();
+                let fired = Arc::new(AtomicBool::new(false));
+                let once = fired.clone();
+                conn.wal_hook(Some(move |_: &mut rusqlite::hooks::Wal, _| {
+                    if updated.swap(false, Ordering::SeqCst) && !once.load(Ordering::SeqCst) {
+                        response();
+                        once.store(true, Ordering::SeqCst);
+                    }
+                    Ok(())
+                }))
+                .unwrap();
+                fired
+            }
+
+            #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+            enum Change {
+                Begin,
+                Requeue,
+                Settle,
+            }
+
+            #[test]
+            fn a_committed_deferred_transition_survives_a_late_deadline_response() {
+                use std::sync::atomic::Ordering;
+                for (change, expire_attempt) in [
+                    (Change::Begin, true),
+                    (Change::Requeue, false),
+                    (Change::Requeue, true),
+                    (Change::Settle, true),
+                ] {
+                    let mut runner = Runner::with_clock_lead(DRAFT, Some(IDLE), Duration::ZERO);
+                    runner.settle();
+                    queue(&mut runner, HEAD, LITERAL);
+                    queue(&mut runner, FOLLOWER, "following");
+                    runner.step(Step::Screen(IDLE));
+                    if change != Change::Begin {
+                        let deadline = start(&mut runner);
+                        if change == Change::Requeue {
+                            runner.step(Step::Screen(DRAFT));
+                        } else {
+                            advance_to(&runner, deadline);
+                        }
+                    }
+                    let clock = runner.clock.clone();
+                    let fired = after_receipt_commit(&mut runner, move || {
+                        let deadline = crate::time::Deadline::inherited_or_new().instant();
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        assert!(remaining < Duration::from_secs(10));
+                        std::thread::sleep(remaining + Duration::from_millis(5));
+                        clock.advance(Instant::now().saturating_duration_since(clock.now()));
+                        if expire_attempt && change != Change::Settle {
+                            clock.advance(Duration::from_secs(5));
+                        }
+                    });
+                    turn_until(&mut runner, |_| fired.load(Ordering::SeqCst));
+                    assert!(runner.child.written.is_empty(), "{change:?}");
+                    if change == Change::Requeue {
+                        runner.step(Step::Screen(IDLE));
+                    }
+                    runner.run_for(Duration::from_secs(8));
+                    let expected = if !expire_attempt {
+                        assert_eq!(
+                            receipt(&runner, HEAD).state,
+                            storage::InputState::Accepted,
+                            "{change:?}"
+                        );
+                        assert_result(&runner, "submitted", None);
+                        [prompt_program(LITERAL), prompt_program("following")].concat()
+                    } else {
+                        assert_eq!(
+                            receipt(&runner, HEAD).disposition,
+                            Some(storage::InputDisposition::NotSubmitted),
+                            "{change:?}"
+                        );
+                        assert_result(&runner, "zero_bytes", None);
+                        prompt_program("following")
+                    };
+                    assert_eq!(runner.child.written, expected, "{change:?}");
+                    assert_eq!(
+                        receipt(&runner, FOLLOWER).state,
+                        storage::InputState::Accepted,
+                        "{change:?}"
+                    );
+                }
+            }
+
+            #[test]
+            fn a_concurrent_receipt_change_prevents_zero_byte_settlement_for_the_old_identity() {
+                let (mut runner, deadline) = native(false, Some(IDLE));
+                let prior = receipt(&runner, HEAD);
+                let writer =
+                    rusqlite::Connection::open(runner.fixture.conn.path().unwrap()).unwrap();
+                let mode: String = writer
+                    .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(mode, "wal");
+                writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+                let changed_digest = crate::digest::sha256_hex(b"another payload");
+                assert_eq!(writer.execute(
+                    "UPDATE member_input_operations SET payload_digest=?1 WHERE input_id=?2",
+                    rusqlite::params![changed_digest, prior.input_id]).unwrap(), 1);
+                assert_eq!(receipt(&runner, HEAD), prior);
+                crate::db::test_support::DATABASE_BUSY.with(|hook| {
+                    assert!(
+                        hook.replace(Some(Box::new(move || writer
+                            .execute_batch("COMMIT")
+                            .unwrap())))
+                            .is_none()
+                    );
+                });
+                advance_to(&runner, deadline);
+                let outcome = runner.try_turn();
+                assert!(
+                    crate::db::test_support::DATABASE_BUSY.take().is_none(),
+                    "the runner waited for the competing writer"
+                );
+                let current = receipt(&runner, HEAD);
+                assert_eq!(current.payload_digest, changed_digest);
+                assert_eq!(current.state, storage::InputState::InProgress);
+                assert_eq!(current.disposition, None);
+                assert!(
+                    outcome.is_err(),
+                    "the conflicting receipt fences the runner"
+                );
+                assert!(runner.coordinator.deferred_failed());
+                assert!(runner.child.written.is_empty());
+                assert!(runner.payloads("input_delivery_result").is_empty());
+            }
+
+            #[test]
+            fn an_ambiguous_deferred_begin_fences_a_conflicting_committed_selection() {
+                let mut runner = Runner::new(DRAFT, Some(IDLE));
+                runner.settle();
+                queue(&mut runner, HEAD, LITERAL);
+                let id = receipt(&runner, HEAD).input_id;
+                let writer = hold_database_writer(&mut runner);
+                runner.step(Step::Screen(IDLE));
+                turn_until(&mut runner, |r| r.coordinator.pending_deadline().is_some());
+                assert_eq!(
+                    writer
+                        .execute(
+                            "UPDATE member_input_operations SET state='in_progress',
+                     delivery_method='fallback',delivery_reason='submission_plan_unavailable'
+                     WHERE input_id=?1 AND state='ready'",
+                            [id]
+                        )
+                        .unwrap(),
+                    1
+                );
+                writer.execute_batch("COMMIT").unwrap();
+                let mut failure = None;
+                for _ in 0..1500 {
+                    if let Err(cause) = runner.try_turn() {
+                        failure = Some(cause);
+                        break;
+                    }
+                }
+                let error = failure.expect("a conflicting durable selection stops the runner");
+                assert!(error.message().contains("deferred receipt"), "{error}");
+                assert!(runner.coordinator.deferred_failed());
+                assert!(runner.child.written.is_empty());
+            }
+
+            #[test]
+            fn an_ambiguous_deferred_commit_waits_for_a_readable_receipt_before_resuming() {
+                for change in [Change::Begin, Change::Requeue, Change::Settle] {
+                    let mut runner = Runner::new(DRAFT, Some(IDLE));
+                    runner.settle();
+                    queue(&mut runner, HEAD, LITERAL);
+                    queue(&mut runner, FOLLOWER, "following");
+                    runner.step(Step::Message("behind the receipts"));
+                    runner.step(Step::Screen(IDLE));
+                    if change != Change::Begin {
+                        let deadline = start(&mut runner);
+                        if change == Change::Requeue {
+                            runner.step(Step::Screen(DRAFT));
+                        } else {
+                            advance_to(&runner, deadline);
+                        }
+                    }
+                    let id = receipt(&runner, HEAD).input_id;
+                    let writer = hold_database_writer(&mut runner);
+                    runner.run_for(Duration::from_millis(350));
+                    let update = match change {
+                        Change::Begin => {
+                            "UPDATE member_input_operations SET state='in_progress',delivery_method='profile' WHERE input_id=?1 AND state='ready'"
+                        }
+                        Change::Requeue => {
+                            "UPDATE member_input_operations SET state='ready',delivery_method=NULL WHERE input_id=?1 AND state='in_progress'"
+                        }
+                        Change::Settle => {
+                            "UPDATE member_input_operations SET state='settled',disposition='not_submitted',delivery_reason='delivery_budget_exhausted',delivery_method=NULL WHERE input_id=?1 AND state='in_progress'"
+                        }
+                    };
+                    assert_eq!(writer.execute(update, [id]).unwrap(), 1, "{change:?}");
+                    runner.step(Step::Screen(IDLE));
+                    runner.run_for(Duration::from_millis(400));
+                    assert!(runner.child.written.is_empty(), "{change:?}");
+                    writer.execute_batch("COMMIT").unwrap();
+                    runner.run_for(Duration::from_secs(8));
+                    let mut expected = Vec::new();
+                    if change == Change::Settle {
+                        assert_eq!(
+                            receipt(&runner, HEAD).disposition,
+                            Some(storage::InputDisposition::NotSubmitted),
+                            "{change:?}"
+                        );
+                        assert_result(&runner, "zero_bytes", None);
+                    } else {
+                        expected.extend(prompt_program(LITERAL));
+                        assert_eq!(
+                            receipt(&runner, HEAD).state,
+                            storage::InputState::Accepted,
+                            "{change:?}"
+                        );
+                        assert_result(&runner, "submitted", None);
+                    }
+                    expected.extend(prompt_program("following"));
+                    expected.extend(prompt_program(&runner.preview_line("behind the receipts")));
+                    assert_eq!(runner.child.written, expected, "{change:?}");
+                }
+            }
+
+            #[test]
+            fn a_blocked_zero_byte_requeue_releases_the_pane_and_expires_before_the_following_head()
+            {
+                let (mut runner, deadline) = native(true, Some(IDLE));
+                let writer = hold_database_writer(&mut runner);
+                runner.step(Step::Screen(DRAFT));
+                runner.run_for(Duration::from_millis(350));
+                assert_eq!(
+                    receipt(&runner, HEAD).state,
+                    storage::InputState::InProgress
+                );
+                runner.step(Step::HoldPane);
+                runner.step(Step::ReleasePane);
+                runner.step(Step::Screen(IDLE));
+                runner.run_for(Duration::from_millis(350));
+                advance_to(&runner, deadline);
+                runner.turn();
+                assert_eq!(receipt(&runner, FOLLOWER).state, storage::InputState::Ready);
+                assert!(runner.child.written.is_empty());
+                writer.execute_batch("ROLLBACK").unwrap();
+                runner.run_for(Duration::from_millis(100));
+                assert_eq!(
+                    receipt(&runner, HEAD).delivery_reason.as_deref(),
+                    Some("storage_unavailable")
+                );
+                runner.run_for(Duration::from_secs(4));
+                assert_eq!(runner.child.written, prompt_program("following"));
+                assert_eq!(
+                    receipt(&runner, FOLLOWER).state,
+                    storage::InputState::Accepted
+                );
+                assert_result(&runner, "zero_bytes", None);
+            }
+
+            #[test]
+            fn the_last_zero_byte_expiry_retries_with_an_empty_fifo_and_failed_drains() {
+                let (mut runner, deadline) = native(false, Some(IDLE));
+                let writer = hold_database_writer(&mut runner);
+                runner.drain_probe = Some(DrainProbe {
+                    fail: true,
+                    ..Default::default()
+                });
+                advance_to(&runner, deadline);
+                runner.turn();
+                assert_eq!(
+                    receipt(&runner, HEAD).state,
+                    storage::InputState::InProgress
+                );
+                runner.step(Step::HoldPane);
+                runner.step(Step::ReleasePane);
+                assert!(runner.payloads("input_delivery_result").is_empty());
+                writer.execute_batch("ROLLBACK").unwrap();
+                runner.clock.advance(Duration::from_millis(100));
+                runner.turn();
+                assert_zero_byte_settlement(&runner, "delivery_budget_exhausted");
+                runner.run_for(Duration::from_secs(1));
+                assert_result(&runner, "zero_bytes", None);
+            }
+
+            fn synthetic(
+                change: impl FnOnce(&mut serde_json::Value),
+                literal: &'static str,
+            ) -> (Runner, Instant) {
+                let mut runner = Runner::synthetic_with(
+                    std::rc::Rc::new(std::cell::Cell::new(Paint::Whole)),
+                    change,
+                );
+                runner.repaint(Paint::Contradicting);
+                runner.child.draw(b"\x1b[?2004h".to_vec());
+                runner.settle();
+                queue(&mut runner, HEAD, literal);
+                runner.repaint(Paint::Empty);
+                runner.set_paint(Paint::Whole);
+                let deadline = start(&mut runner);
+                (runner, deadline)
+            }
+
+            #[test]
+            fn a_write_returning_at_the_literal_cutoff_preserves_its_stop_cause_after_paste_close()
+            {
+                use std::io::ErrorKind;
+
+                let cases = [
+                    (ErrorKind::WouldBlock, "deadline_expired"),
+                    (ErrorKind::Interrupted, "deadline_expired"),
+                    (ErrorKind::BrokenPipe, "write_failed"),
+                ];
+                for (error, cause) in cases {
+                    let (mut runner, deadline) = synthetic(
+                        |composer| {
+                            composer["submission"]["prompt"]["literal_framing"] =
+                                "bracketed_paste".into();
+                        },
+                        "éclair",
+                    );
+                    let prefix = b"\x1b[200~\xc3\xa9";
+                    runner.child.write_limit = Some(prefix.len());
+                    turn_until(&mut runner, |r| !r.child.written.is_empty());
+                    assert_eq!(runner.child.written, prefix, "{error:?}");
+                    runner.child.write_limit = None;
+                    let clock = runner.clock.clone();
+                    let cutoff = deadline - Duration::from_millis(250);
+                    runner.child.before_next_write = Some(Box::new(move || {
+                        assert!(clock.now() < cutoff, "{error:?}");
+                        clock
+                            .advance(cutoff.duration_since(clock.now()) + Duration::from_millis(1));
+                        Err(error.into())
+                    }));
+                    turn_until(&mut runner, |r| r.child.before_next_write.is_none());
+                    runner.run_for(Duration::from_millis(500));
+                    assert_eq!(
+                        runner.child.written,
+                        [prefix.as_slice(), b"\x1b[201~"].concat(),
+                        "{error:?}"
+                    );
+                    assert_eq!(
+                        receipt(&runner, HEAD).state,
+                        storage::InputState::Uncertain,
+                        "{error:?}"
+                    );
+                    assert_result(&runner, "partial", Some(cause));
+                }
+            }
+
+            #[test]
+            fn deferred_paste_cleanup_at_the_literal_cutoff_preserves_the_written_prefix() {
+                const OPEN: &[u8] = b"\x1b[200~";
+                const CLOSE: &[u8] = b"\x1b[201~";
+                #[derive(Clone, Copy, PartialEq)]
+                enum Close {
+                    Writable,
+                    Blocked,
+                    Short,
+                    Retry,
+                    Moved,
+                }
+                use Close::*;
+                type Case = (&'static str, usize, Close, &'static [u8], &'static str);
+                const CASES: &[Case] = &[
+                    ("incomplete opening", 3, Writable, b"", "short_write"),
+                    ("complete open", 6, Writable, CLOSE, "deadline_expired"),
+                    ("inside UTF-8", 7, Writable, CLOSE, "short_write"),
+                    (
+                        "close becomes writable within reserve",
+                        8,
+                        Retry,
+                        CLOSE,
+                        "deadline_expired",
+                    ),
+                    ("target moved", 8, Moved, b"", "write_failed"),
+                    (
+                        "close blocked until expiry",
+                        8,
+                        Blocked,
+                        b"",
+                        "write_failed",
+                    ),
+                    ("short close", 8, Short, b"\x1b[", "write_failed"),
+                ];
+                for &(name, prefix, close, closed, cause) in CASES {
+                    let (mut runner, deadline) = synthetic(
+                        |composer| {
+                            composer["submission"]["prompt"]["literal_framing"] =
+                                "bracketed_paste".into();
+                        },
+                        "éclair",
+                    );
+                    runner.child.write_limit = Some(prefix);
+                    turn_until(&mut runner, |r| !r.child.written.is_empty());
+                    let program = [OPEN, "éclair".as_bytes(), CLOSE].concat();
+                    assert_eq!(runner.child.written, program[..prefix], "{name}");
+                    runner.child.write_limit = match close {
+                        Blocked | Retry => Some(0),
+                        Short => Some(2),
+                        Writable | Moved => None,
+                    };
+                    if close == Moved {
+                        assert_eq!(runner.fixture.conn.execute(
+                            "UPDATE member_placements SET mux_pane_id='%1234' WHERE member_id=?1",
+                            [runner.fixture.run.member_id]).unwrap(), 1);
+                    }
+                    runner.drain_probe = Some(DrainProbe {
+                        fail: true,
+                        ..Default::default()
+                    });
+                    advance_to(&runner, deadline - Duration::from_millis(250));
+                    if close == Retry {
+                        runner.run_for(Duration::from_millis(100));
+                        assert_eq!(runner.child.written, program[..prefix], "{name}");
+                        assert_eq!(
+                            receipt(&runner, HEAD).state,
+                            storage::InputState::InProgress,
+                            "{name}"
+                        );
+                        runner.child.write_limit = None;
+                    }
+                    runner.run_for(Duration::from_millis(500));
+                    assert_eq!(
+                        receipt(&runner, HEAD).state,
+                        storage::InputState::Uncertain,
+                        "{name}"
+                    );
+                    assert_eq!(
+                        runner.child.written,
+                        [&program[..prefix], closed].concat(),
+                        "{name}"
+                    );
+                    runner.step(Step::HoldPane);
+                    assert_result(&runner, "partial", Some(cause));
+                }
+            }
+
+            #[test]
+            fn a_deferred_short_submit_key_preserves_the_positive_prefix() {
+                let (mut runner, _) = synthetic(
+                    |composer| {
+                        composer["submission"]["prompt"]["submit_hex"] = "0d0a".into();
+                    },
+                    LITERAL,
+                );
+                turn_until(&mut runner, |r| r.child.written == LITERAL.as_bytes());
+                runner.child.write_limit = Some(1);
+                turn_until(&mut runner, |r| {
+                    receipt(r, HEAD).state == storage::InputState::Uncertain
+                });
+                assert_eq!(runner.child.written, [LITERAL.as_bytes(), b"\r"].concat());
+                runner.run_for(Duration::from_millis(150));
+                assert_result(&runner, "partial", Some("write_failed"));
+            }
+
+            #[test]
+            fn an_unverified_deferred_complete_submit_accepts_even_when_further_drains_fail() {
+                let mut runner = Runner::unverified(None);
+                runner
+                    .child
+                    .draw(crate::runtime::service::test_support::input_service::FORM.to_vec());
+                runner.settle();
+                queue(&mut runner, HEAD, LITERAL);
+                runner.clear_synthetic_screen();
+                start(&mut runner);
+                turn_until(&mut runner, |r| r.child.written.ends_with(b"\r"));
+                runner.drain_probe = Some(DrainProbe {
+                    fail: true,
+                    ..Default::default()
+                });
+                runner.run_for(Duration::from_millis(200));
+                assert_eq!(receipt(&runner, HEAD).state, storage::InputState::Accepted);
+                assert_eq!(
+                    runner.child.written,
+                    [b"\x1b", LITERAL.as_bytes(), b"\r"].concat()
+                );
+                assert_result(&runner, "submitted", None);
+            }
+
+            #[test]
+            fn a_deferred_zero_byte_attempt_expires_during_continuously_pending_drains() {
+                let (mut runner, _) = native(false, Some(IDLE));
+                runner.drain_probe = Some(DrainProbe::default());
+                for _ in 0..14 {
+                    let attempts = runner.drain_probe.as_ref().unwrap().deadlines.len();
+                    runner.clock.advance(Duration::from_millis(500));
+                    redraws(&mut runner);
+                    runner.turn();
+                    if runner.drain_probe.as_ref().unwrap().deadlines.len() > attempts {
+                        assert_eq!(
+                            runner.transport.drain_blocker(),
+                            Some("terminal output still arriving")
+                        );
+                    }
+                }
+                assert!(!runner.drain_probe.as_ref().unwrap().deadlines.is_empty());
+                assert_zero_byte_settlement(&runner, "delivery_budget_exhausted");
+                runner.step(Step::HoldPane);
+                runner.run_for(Duration::from_secs(1));
+                assert_result(&runner, "zero_bytes", None);
+            }
+
+            #[test]
+            fn a_deferred_partial_literal_stops_at_the_write_cutoff_on_retryable_drain_errors() {
+                let (mut runner, deadline) = native(true, Some(IDLE));
+                runner.child.write_limit = Some(2);
+                turn_until(&mut runner, |r| !r.child.written.is_empty());
+                assert_eq!(runner.child.written, b"qu");
+                runner.child.write_limit = None;
+                runner.drain_probe = Some(DrainProbe {
+                    fail: true,
+                    ..Default::default()
+                });
+                let cutoff = deadline - Duration::from_millis(250);
+                advance_to(&runner, cutoff - Duration::from_millis(150));
+                runner.turn();
+                assert_eq!(
+                    receipt(&runner, HEAD).state,
+                    storage::InputState::InProgress
+                );
+                let drains = &runner.drain_probe.as_ref().unwrap().deadlines;
+                assert!(!drains.is_empty());
+                assert!(drains.iter().all(|d| *d <= cutoff), "{drains:?}");
+                advance_to(&runner, cutoff);
+                runner.turn();
+                assert_eq!(receipt(&runner, HEAD).state, storage::InputState::Uncertain);
+                runner.step(Step::HoldPane);
+                runner.step(Step::ReleasePane);
+                runner.run_for(Duration::from_secs(1));
+                assert_eq!(runner.child.written, b"qu");
+                assert_eq!(receipt(&runner, FOLLOWER).state, storage::InputState::Ready);
+                assert_result(&runner, "partial", Some("deadline_expired"));
+            }
+
+            #[test]
+            fn a_deferred_literal_without_a_fresh_comparison_stops_at_the_comparison_deadline() {
+                let (mut runner, _) = native(false, Some(IDLE));
+                turn_until(&mut runner, |r| r.child.written == LITERAL.as_bytes());
+                runner.drain_probe = Some(DrainProbe {
+                    fail: true,
+                    ..Default::default()
+                });
+                runner.run_for(Duration::from_millis(2150));
+                assert_eq!(receipt(&runner, HEAD).state, storage::InputState::Uncertain);
+                assert_eq!(runner.child.written, LITERAL.as_bytes());
+                assert_result(&runner, "partial", Some("composer_unreadable"));
+            }
+
+            #[test]
+            fn a_deferred_verified_submit_preserves_its_margin_when_drainage_stalls() {
+                let (mut runner, deadline) = native(false, Some(IDLE));
+                advance_to(&runner, deadline - Duration::from_secs(3));
+                turn_until(&mut runner, |r| r.child.written == LITERAL.as_bytes());
+                runner.drain_probe = Some(DrainProbe {
+                    fail: true,
+                    ..Default::default()
+                });
+                let margin = deadline - Duration::from_millis(2250);
+                advance_to(&runner, margin - Duration::from_millis(100));
+                runner.turn();
+                assert_eq!(
+                    receipt(&runner, HEAD).state,
+                    storage::InputState::InProgress
+                );
+                let drains = &runner.drain_probe.as_ref().unwrap().deadlines;
+                assert!(!drains.is_empty());
+                assert!(drains.iter().all(|d| *d <= margin), "{drains:?}");
+                advance_to(&runner, margin);
+                runner.turn();
+                assert_eq!(receipt(&runner, HEAD).state, storage::InputState::Uncertain);
+                runner.run_for(Duration::from_millis(150));
+                assert_eq!(runner.child.written, LITERAL.as_bytes());
+                assert_result(&runner, "partial", Some("deadline_expired"));
+            }
+
+            #[test]
+            fn a_deferred_comparison_timeout_keeps_the_last_observed_mismatch() {
+                let (mut runner, _) = synthetic(|_| {}, LITERAL);
+                runner.set_paint(Paint::Contradicting);
+                turn_until(&mut runner, |r| r.child.written == LITERAL.as_bytes());
+                runner.run_for(Duration::from_millis(1400));
+                assert_eq!(
+                    receipt(&runner, HEAD).state,
+                    storage::InputState::InProgress
+                );
+                runner.drain_probe = Some(DrainProbe {
+                    fail: true,
+                    ..Default::default()
+                });
+                runner.run_for(Duration::from_secs(1));
+                assert_eq!(runner.child.written, LITERAL.as_bytes());
+                assert_result(&runner, "partial", Some("literal_mismatch"));
+            }
+
+            #[test]
+            fn a_deferred_complete_submit_expires_at_its_verification_deadline() {
+                let (mut runner, _) = native(false, None);
+                let expected = prompt_program(LITERAL);
+                turn_until(&mut runner, |r| r.child.written == expected);
+                runner.drain_probe = Some(DrainProbe {
+                    fail: true,
+                    ..Default::default()
+                });
+                runner.run_for(Duration::from_millis(2150));
+                assert_eq!(receipt(&runner, HEAD).state, storage::InputState::Uncertain);
+                assert_eq!(runner.child.written, expected);
+                assert_result(&runner, "submitted", Some("submit_unconfirmed"));
+            }
+        }
+
         const MID_WRITE: Interrupt = Interrupt {
             marker: "FORM_MID_WRITE",
             screen: APPROVAL,

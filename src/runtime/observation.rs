@@ -5506,7 +5506,10 @@ pub(crate) mod native_capture {
                 pane_name: &str,
                 argv: &[String],
                 until: Instant,
-            ) -> Result<crate::multiplexer::SpawnedPane> {
+            ) -> std::result::Result<
+                crate::multiplexer::SpawnedPane,
+                crate::runtime::lifecycle::PaneSpawnFailure,
+            > {
                 let config = read_native_capture_config(
                     &self.case.config_path,
                     &NativeCaptureLimits::default(),

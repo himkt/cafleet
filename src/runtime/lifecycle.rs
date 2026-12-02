@@ -7,6 +7,7 @@ use crate::broker::runtime::CleanupState;
 use crate::broker::runtime::RunRecord;
 use crate::broker::runtime::*;
 use crate::multiplexer::Multiplexer;
+use crate::multiplexer::PaneCleanup;
 use crate::multiplexer::PaneTarget;
 use crate::multiplexer::SpawnedPane;
 use crate::multiplexer::member_pane_name;
@@ -365,6 +366,21 @@ pub(crate) struct Started {
     pub(crate) runner: ProcessIdentity,
     pub(crate) child: ProcessIdentity,
 }
+
+pub(crate) struct PaneSpawnFailure {
+    primary: CafleetError,
+    cleanup: Option<PaneCleanup>,
+}
+
+impl From<CafleetError> for PaneSpawnFailure {
+    fn from(primary: CafleetError) -> Self {
+        Self {
+            primary,
+            cleanup: None,
+        }
+    }
+}
+
 pub(crate) trait LaunchHost {
     fn clock(&self) -> std::sync::Arc<dyn crate::time::Clock>;
     fn current_executable(&self) -> Result<PathBuf>;
@@ -373,7 +389,7 @@ pub(crate) trait LaunchHost {
         pane_name: &str,
         argv: &[String],
         deadline: Instant,
-    ) -> Result<SpawnedPane>;
+    ) -> std::result::Result<SpawnedPane, PaneSpawnFailure>;
     fn wait_prepared(
         &mut self,
         descriptor: &LaunchDescriptor,
@@ -432,6 +448,7 @@ impl PendingGuard<'_> {
         primary: CafleetError,
         deadlines: ShutdownDeadlines,
         mut diagnostics: Vec<String>,
+        pane_cleanup: Option<PaneCleanup>,
     ) -> CafleetError {
         self.armed = false;
         let current = note(
@@ -443,6 +460,21 @@ impl PendingGuard<'_> {
             &mut diagnostics,
             remove_pending_descriptor(self.conn, &current),
         );
+        let failure = diagnostics
+            .iter()
+            .fold(primary, |failure, note| failure.with_cleanup(note));
+        match pane_cleanup {
+            Some(PaneCleanup::Attempted {
+                pane_id,
+                error: Some(_),
+            }) => diagnostics.push(storage::diagnostic_text(&format!(
+                "cleanup failed for pane {pane_id}"
+            ))),
+            Some(PaneCleanup::Unknown) => {
+                diagnostics.push("pane ID unknown; pane cleanup unconfirmed".into());
+            }
+            Some(PaneCleanup::Attempted { error: None, .. }) | None => {}
+        }
         if let Err(cause) = pending_failure(
             self.conn,
             &current,
@@ -450,11 +482,9 @@ impl PendingGuard<'_> {
             &diagnostics,
             self.clock.as_ref(),
         ) {
-            diagnostics.push(cause.message().into_owned());
+            return failure.with_cleanup(cause.message());
         }
-        diagnostics
-            .into_iter()
-            .fold(primary, |primary, note| primary.with_cleanup(note))
+        failure
     }
 }
 impl Drop for PendingGuard<'_> {
@@ -465,6 +495,7 @@ impl Drop for PendingGuard<'_> {
                 error("pending creation was interrupted"),
                 deadlines,
                 Vec::new(),
+                None,
             );
             eprintln!("{cause}");
         }
@@ -492,6 +523,7 @@ pub(crate) fn create_registered(
                 cause,
                 ShutdownDeadlines::starting_now(&*host.clock()),
                 Vec::new(),
+                None,
             ));
         }
     };
@@ -516,6 +548,7 @@ fn launch_registered(
     deadline: Instant,
 ) -> Result<LaunchOutcome> {
     let mut pane = None;
+    let mut pane_cleanup = None;
     let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         check_deadline(host.clock().now(), deadline)?;
         let run = storage::get_run(guard.conn, pending.run.run_id)?;
@@ -561,11 +594,17 @@ fn launch_registered(
                 .ok_or_else(|| error("descriptor requires UTF-8 path"))?
                 .into(),
         ];
-        pane = Some(host.split_runner(
-            &member_pane_name(pending.member.member_id, &pending.member.name),
-            &argv,
-            deadline,
-        )?);
+        pane = Some(
+            host.split_runner(
+                &member_pane_name(pending.member.member_id, &pending.member.name),
+                &argv,
+                deadline,
+            )
+            .map_err(|failure| {
+                pane_cleanup = failure.cleanup;
+                failure.primary
+            })?,
+        );
         check_deadline(host.clock().now(), deadline)?;
         let prepared = host.wait_prepared(&descriptor, deadline)?;
         check_deadline(host.clock().now(), deadline)?;
@@ -677,7 +716,7 @@ fn launch_registered(
             host.close_pane(&pane, deadlines.storage_deadline())
         });
     }
-    let failure = guard.rollback(primary, deadlines, notes);
+    let failure = guard.rollback(primary, deadlines, notes, pane_cleanup);
     if let Some(payload) = unwind {
         eprintln!("{failure}");
         std::panic::resume_unwind(payload);
@@ -723,11 +762,14 @@ impl LaunchHost for NativeLaunchHost<'_> {
         pane_name: &str,
         argv: &[String],
         deadline: Instant,
-    ) -> Result<SpawnedPane> {
+    ) -> std::result::Result<SpawnedPane, PaneSpawnFailure> {
         self.mux
             .bounded(crate::time::Deadline::until(deadline))
             .spawn_member_pane(self.target, pane_name, self.cwd, argv)
-            .map_err(|cause| error(format!("runner pane spawn failed: {cause}")))
+            .map_err(|cause| PaneSpawnFailure {
+                primary: error(format!("runner pane spawn failed: {cause}")),
+                cleanup: cause.into_pane_cleanup(),
+            })
     }
     fn wait_prepared(
         &mut self,
@@ -1206,7 +1248,7 @@ mod tests {
             pane_name: &str,
             argv: &[String],
             deadline: Instant,
-        ) -> Result<SpawnedPane, CafleetError> {
+        ) -> Result<SpawnedPane, PaneSpawnFailure> {
             self.phase("split", deadline)?;
             self.pane_name = Some(pane_name.to_owned());
             self.argv = argv.to_vec();
@@ -1432,7 +1474,7 @@ mod tests {
 
     fn launch_backend(
         fixture: &mut Fixture,
-        host: &mut LaunchFixtureHost,
+        host: &mut impl LaunchHost,
         deadline: Instant,
         backend: &str,
     ) -> Result<LaunchOutcome, CafleetError> {
@@ -1525,6 +1567,180 @@ mod tests {
         match result {
             Err(error) => error,
             Ok(_) => panic!("fixture creation must fail"),
+        }
+    }
+
+    #[test]
+    fn native_pane_creation_failures_retain_the_adapter_cleanup_outcome() {
+        use crate::multiplexer::test_support::{FakeRunner, herdr_envelope};
+        use crate::multiplexer::{ColumnTarget, MuxBackend, RunError, layout::ColumnSide};
+
+        let mut observed = Vec::new();
+        let known_pane = format!("w4:p9\n{}", "界".repeat(200));
+        for (name, backend, close, cause, expected) in [
+            (
+                "not started",
+                MuxBackend::Tmux,
+                None,
+                "start refused",
+                CleanupState::Complete,
+            ),
+            (
+                "closed",
+                MuxBackend::Herdr,
+                Some(true),
+                "primary run failure",
+                CleanupState::Complete,
+            ),
+            (
+                "unknown",
+                MuxBackend::Tmux,
+                None,
+                "empty pane ID",
+                CleanupState::Incomplete,
+            ),
+            (
+                "close failed",
+                MuxBackend::Herdr,
+                Some(false),
+                "primary run failure",
+                CleanupState::Incomplete,
+            ),
+        ] {
+            let (mut fixture, host, deadline) = launch_case();
+            let runner = FakeRunner::with_binary(backend.name());
+            let target = if let Some(closed) = close {
+                runner.respond(Ok(herdr_envelope(json!({
+                    "tab": {"tab_id": "w4:t1"}, "root_pane": {"pane_id": known_pane},
+                }))));
+                runner.respond(Err(RunError::Failed {
+                    stderr: cause.into(),
+                }));
+                if closed {
+                    runner.succeed(1);
+                    runner.respond(Err(RunError::Failed {
+                        stderr: "layout unavailable".into(),
+                    }));
+                } else {
+                    runner.respond(Err(RunError::Failed {
+                        stderr: "private-close-detail".into(),
+                    }));
+                }
+                PaneTarget::NewWindow {
+                    session: "w4".into(),
+                    window_name: "main".into(),
+                }
+            } else {
+                runner.respond(if expected == CleanupState::Complete {
+                    Err(RunError::NotStarted(cause.into()))
+                } else {
+                    Ok("\n".into())
+                });
+                PaneTarget::Column(ColumnTarget {
+                    window_id: "@4".into(),
+                    side: ColumnSide::Right,
+                    column_panes: vec![],
+                    other_panes: vec!["%1".into()],
+                })
+            };
+            let mux = backend.for_server("fixture-server", runner.clone());
+            let mut native =
+                NativeLaunchHost::new(&*mux, &target, "/launch-argument-sentinel", host.clock);
+            let error =
+                require_launch_error(launch_backend(&mut fixture, &mut native, deadline, "codex"));
+            let run = pending_run(&fixture);
+            assert_compensated(&fixture, &run, name);
+            let diagnostics: Vec<String> =
+                serde_json::from_value(run.cleanup_diagnostics_json.unwrap()).unwrap();
+            let calls = runner.run_argvs();
+            let closes: Vec<_> = calls
+                .iter()
+                .filter(|argv| argv.iter().any(|arg| arg == "close" || arg == "kill-pane"))
+                .collect();
+            assert_eq!(closes.len(), usize::from(close.is_some()), "{name}");
+            if let Some(call) = closes.first() {
+                assert_eq!(call.last().unwrap(), &known_pane, "{name}");
+            }
+            assert!(error.message().contains(cause), "{name}: {error}");
+            if name == "close failed" {
+                assert!(
+                    error.message().contains("private-close-detail"),
+                    "{name}: {error}"
+                );
+            }
+            for diagnostic in &diagnostics {
+                assert!(
+                    diagnostic.len() <= 512 && !diagnostic.contains(char::is_control),
+                    "{name}: {diagnostic:?}"
+                );
+                for excluded in [
+                    "__member-run",
+                    "private-close-detail",
+                    "launch-argument-sentinel",
+                    "--descriptor",
+                ] {
+                    assert!(!diagnostic.contains(excluded), "{name}: {diagnostic:?}");
+                }
+            }
+            observed.push((name, run.cleanup_state, diagnostics, expected));
+        }
+        for (name, state, notes, expected) in &observed {
+            assert_eq!(state, expected, "{observed:?}");
+            match *name {
+                "close failed" => assert!(
+                    notes.len() == 1 && notes[0].contains("w4:p9"),
+                    "{observed:?}"
+                ),
+                "unknown" => assert!(
+                    notes.len() == 1 && notes[0].contains("unknown"),
+                    "{observed:?}"
+                ),
+                _ => assert!(notes.is_empty(), "{observed:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn blank_herdr_root_pane_ids_retain_unconfirmed_cleanup_without_targeting_a_pane() {
+        use crate::multiplexer::test_support::{FakeRunner, herdr_envelope, herdr_error_stderr};
+        use crate::multiplexer::{MuxBackend, RunError};
+
+        for pane_id in ["", " \t"] {
+            let (mut fixture, host, deadline) = launch_case();
+            let runner = FakeRunner::with_binary("herdr");
+            runner.respond(Ok(herdr_envelope(json!({
+                "tab": {"tab_id": "w4:t1"}, "root_pane": {"pane_id": pane_id}
+            }))));
+            for _ in 0..2 {
+                runner.respond(Err(RunError::Failed {
+                    stderr: herdr_error_stderr("pane_not_found"),
+                }));
+            }
+            runner.respond(Ok(herdr_envelope(json!({"panes": []}))));
+            let target = PaneTarget::NewWindow {
+                session: "w4".into(),
+                window_name: "main".into(),
+            };
+            let mux = MuxBackend::Herdr.for_server("fixture-server", runner.clone());
+            let mut native = NativeLaunchHost::new(&*mux, &target, "/", host.clock);
+            let error =
+                require_launch_error(launch_backend(&mut fixture, &mut native, deadline, "codex"));
+            let run = pending_run(&fixture);
+            assert_compensated(&fixture, &run, pane_id);
+            let calls = runner.run_argvs();
+            let operations: Vec<_> = calls.iter().map(|argv| argv[3..5].join(" ")).collect();
+            assert_eq!(
+                run.cleanup_state,
+                CleanupState::Incomplete,
+                "root pane {pane_id:?}: {operations:?}, diagnostics={:?}, {error}",
+                run.cleanup_diagnostics_json
+            );
+            assert_eq!(
+                run.cleanup_diagnostics_json,
+                Some(json!(["pane ID unknown; pane cleanup unconfirmed"])),
+                "root pane {pane_id:?}"
+            );
+            assert_eq!(operations, ["tab create"], "root pane {pane_id:?}");
         }
     }
 

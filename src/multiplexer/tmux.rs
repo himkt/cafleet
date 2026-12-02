@@ -421,12 +421,7 @@ impl TmuxMultiplexer {
         };
         args.extend(argv(&["-P", "-F", "#{pane_id}"]));
         args.extend(command.iter().cloned());
-        let pane_id = self
-            .core
-            .run(&args)
-            .map_err(|error| error.with_pane_cleanup(PaneCleanup::Unknown))?
-            .trim()
-            .to_string();
+        let pane_id = self.core.run_creating_pane(&args)?.trim().to_owned();
         if pane_id.is_empty() {
             return Err(
                 MultiplexerError::new("tmux split-window returned an empty pane ID")
@@ -458,10 +453,7 @@ impl TmuxMultiplexer {
             "#{window_id}|#{pane_id}",
         ]);
         args.extend(command.iter().cloned());
-        let out = self
-            .core
-            .run(&args)
-            .map_err(|error| error.with_pane_cleanup(PaneCleanup::Unknown))?;
+        let out = self.core.run_creating_pane(&args)?;
         match out.trim().split_once('|') {
             Some((window_id, pane_id)) if !window_id.is_empty() && !pane_id.is_empty() => {
                 Ok(SpawnedPane {
