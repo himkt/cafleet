@@ -3421,6 +3421,113 @@ mod tests {
         reject_reply(&good, &bytes(&missing), &request);
     }
     #[test]
+    fn permission_reply_domain_round_trips_every_valid_pair_in_public_field_order() {
+        let case = Case::new();
+        let request = case.request("permission_respond", None);
+        let cases = [
+            ("accepted", "submitted", None),
+            ("accepted", "submitted", Some("confirmed")),
+            ("held", "zero_bytes", Some("interaction_open")),
+            ("rejected", "zero_bytes", Some("request changed")),
+            ("uncertain", "partial", Some("short_write")),
+            ("uncertain", "submitted", Some("confirmation lost")),
+            ("uncertain", "unknown", Some("write_failed")),
+        ];
+        for (status, stage, reason) in cases {
+            let mut response = case.response();
+            response["status"] = json!(status);
+            response["stage"] = json!(stage);
+            response["reason"] = json!(reason);
+            let envelope = reply("permission_response", "response", response.clone());
+            let decoded = decoded_reply(&envelope, &request);
+            let encoded = encode_input_reply(Ok(&decoded)).unwrap();
+            let actual: Value = serde_json::from_slice(body(&encoded)).unwrap();
+            assert_eq!(
+                bytes(&actual["result"]["response"]),
+                bytes(&response),
+                "{status}/{stage}/{reason:?}"
+            );
+        }
+        for kind in ["submit_prompt", "submit_exec"] {
+            let queued = submission("queued", "zero_bytes", Some(13));
+            let envelope = reply("submission", "submission", queued.clone());
+            let InputControlReply::Submission(result) =
+                decoded_reply(&envelope, &case.request(kind, None))
+            else {
+                panic!("{kind} returned a non-submission reply");
+            };
+            assert_submission(&result, &queued);
+        }
+    }
+
+    #[test]
+    fn permission_reply_domain_rejects_each_invalid_status_and_stage_pair() {
+        let case = Case::new();
+        let request = decoded(&case.request("permission_respond", None));
+        let mut accepted = Vec::new();
+        for status in ["accepted", "held", "rejected", "uncertain", "queued"] {
+            for stage in ["zero_bytes", "partial", "submitted", "unknown"] {
+                if matches!(
+                    (status, stage),
+                    ("accepted", "submitted")
+                        | ("held" | "rejected", "zero_bytes")
+                        | ("uncertain", "partial" | "submitted" | "unknown")
+                ) {
+                    continue;
+                }
+                let mut response = case.response();
+                response["status"] = json!(status);
+                response["stage"] = json!(stage);
+                response["reason"] = json!("fixture outcome");
+                let envelope = reply("permission_response", "response", response);
+                if decode_input_reply(&bytes(&envelope), &request).is_ok() {
+                    accepted.push((status, stage));
+                }
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "invalid permission outcomes accepted: {accepted:?}"
+        );
+    }
+
+    #[test]
+    fn permission_reply_domain_requires_a_nonblank_reason_for_each_nonaccepted_outcome() {
+        let case = Case::new();
+        let request = decoded(&case.request("permission_respond", None));
+        let mut accepted = Vec::new();
+        for (status, stage) in [
+            ("held", "zero_bytes"),
+            ("rejected", "zero_bytes"),
+            ("uncertain", "partial"),
+        ] {
+            for (name, reason) in [
+                ("missing", None),
+                ("null", Some(Value::Null)),
+                ("empty", Some(json!(""))),
+                ("whitespace", Some(json!(" \t"))),
+            ] {
+                let mut response = case.response();
+                response["status"] = json!(status);
+                response["stage"] = json!(stage);
+                if let Some(reason) = reason {
+                    response["reason"] = reason;
+                } else {
+                    response.as_object_mut().unwrap().remove("reason");
+                }
+                let envelope = reply("permission_response", "response", response);
+                if decode_input_reply(&bytes(&envelope), &request).is_ok() {
+                    accepted.push((status, name));
+                }
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "nonaccepted outcomes without a reason accepted: {accepted:?}"
+        );
+    }
+
+    #[test]
     fn reply_permission_response_flattens_submission_into_public_shape() {
         let case = Case::new();
         let request = case.request("permission_respond", None);

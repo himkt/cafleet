@@ -1239,6 +1239,58 @@ pub(crate) mod test_support {
 
     use crate::time::Deadline;
 
+    pub(crate) struct PermissionReplyHost {
+        pub(crate) envelope: Option<serde_json::Value>,
+        pub(crate) decoder_error: Option<String>,
+    }
+
+    impl InputCommandHost for PermissionReplyHost {
+        fn clock(&self) -> Arc<dyn crate::time::Clock> {
+            NativeInputHost.clock()
+        }
+
+        fn lock(
+            &mut self,
+            settings: &Settings,
+            placement: &Placement,
+            deadline: Deadline,
+        ) -> Result<Option<PaneLock>> {
+            NativeInputHost.lock(settings, placement, deadline)
+        }
+
+        fn health(&mut self, run: &RunRecord, _: Instant) -> Result<HealthSnapshot> {
+            let process = ProcessIdentity::current()?;
+            Ok(HealthSnapshot {
+                identity: ControlIdentity::from_run(run),
+                runner: process.clone(),
+                child: Some(process),
+                output_seq: 1,
+                observation: None,
+            })
+        }
+
+        fn exchange(
+            &mut self,
+            _: &RunRecord,
+            request: &InputControlRequest,
+            _: Instant,
+        ) -> Result<InputControlReply> {
+            let envelope = self
+                .envelope
+                .take()
+                .expect("one permission reply per exchange");
+            let decoded = crate::runtime::control::decode_input_reply(
+                &serde_json::to_vec(&envelope).unwrap(),
+                request,
+            );
+            self.decoder_error = decoded
+                .as_ref()
+                .err()
+                .map(|cause| cause.message().into_owned());
+            decoded
+        }
+    }
+
     /// Refuses every live operation, recording the name of each one it was asked for.
     #[derive(Default)]
     pub(crate) struct NoLiveHost {

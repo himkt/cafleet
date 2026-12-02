@@ -198,6 +198,33 @@ pub(crate) fn permission(
     command: PermissionCommand,
     deadline: crate::time::Deadline,
 ) -> Result<(), CafleetError> {
+    permission_with_host(
+        conn,
+        settings,
+        command,
+        deadline,
+        &mut crate::runtime::input_client::NativeInputHost,
+        |json, response| {
+            emit(
+                json,
+                &crate::output::json::permission_response_result(response),
+                || crate::output::format_permission_response_result(response),
+            )
+        },
+    )
+}
+
+fn permission_with_host(
+    conn: &mut Connection,
+    settings: &crate::config::Settings,
+    command: PermissionCommand,
+    deadline: crate::time::Deadline,
+    host: &mut impl crate::runtime::input_client::InputCommandHost,
+    emit_response: impl FnOnce(
+        bool,
+        &crate::runtime::PermissionResponseResult,
+    ) -> Result<(), CafleetError>,
+) -> Result<(), CafleetError> {
     use crate::runtime::PermissionInspectInput;
     use crate::runtime::PermissionRespondInput;
     use crate::runtime::SubmissionStatus;
@@ -254,14 +281,10 @@ pub(crate) fn permission(
                     key,
                 },
                 deadline,
-                &mut crate::runtime::input_client::NativeInputHost,
+                host,
             )
             .map_err(CafleetError::from)?;
-            emit(
-                json,
-                &crate::output::json::permission_response_result(&response),
-                || crate::output::format_permission_response_result(&response),
-            )?;
+            emit_response(json, &response)?;
             if response.submission.status == SubmissionStatus::Accepted {
                 return Ok(());
             }
@@ -425,6 +448,92 @@ mod tests {
 
     mod permission_entry {
         use crate::cli::runtime::tests::*;
+
+        #[test]
+        fn permission_reply_domain_cli_reports_decode_failures_before_emitting_any_response() {
+            use crate::runtime::input_client::test_support::{Case, PermissionReplyHost};
+            use serde_json::json;
+
+            let mut case = Case::new();
+            let run = &case.fixture.run;
+            let (event_id, interaction_id): (i64, i64) = case.fixture.conn.query_row(
+                "SELECT event_id,interaction_id FROM member_runtime_events WHERE run_id=?1 AND kind='interaction_opened'",
+                [run.run_id], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).unwrap();
+            let outcomes = [
+                ("accepted", "submitted", None, true),
+                ("queued", "zero_bytes", Some("waiting"), false),
+                ("accepted", "zero_bytes", None, false),
+                ("uncertain", "zero_bytes", Some("write failed"), false),
+                ("held", "zero_bytes", None, false),
+                ("rejected", "zero_bytes", Some(" "), false),
+                ("uncertain", "unknown", Some(""), false),
+            ];
+            let mut emitted_invalid = Vec::new();
+            for (status, stage, reason, valid) in outcomes {
+                for json_output in [false, true] {
+                    let envelope = json!({"protocol_version":1,"result":{"kind":"permission_response","response":{
+                        "status":status,"member_id":run.member_id,"run_id":run.run_id,"owner_epoch":run.owner_epoch,
+                        "interaction_id":interaction_id,"event_id":event_id,"decision":"deny","choice":null,
+                        "stage":stage,"output_seq":null,"reason":reason
+                    }}});
+                    let mut host = PermissionReplyHost {
+                        envelope: Some(envelope),
+                        decoder_error: None,
+                    };
+                    let command = PermissionCommand::Respond {
+                        interaction_id,
+                        event_id,
+                        director_member_id: run.director_member_id,
+                        expected_run_id: run.run_id,
+                        expected_owner_epoch: run.owner_epoch,
+                        request_token: "a".repeat(64),
+                        decision: Some(runtime::PermissionDecision::Deny),
+                        choice: None,
+                        json: json_output,
+                    };
+                    let mut emitted = false;
+                    let result = permission_with_host(
+                        &mut case.fixture.conn,
+                        &case.settings,
+                        command,
+                        Deadline::new(),
+                        &mut host,
+                        |json, _| {
+                            assert_eq!(json, json_output);
+                            emitted = true;
+                            if valid {
+                                Ok(())
+                            } else {
+                                Err(CafleetError::App("invalid response reached output".into()))
+                            }
+                        },
+                    );
+                    assert!(
+                        host.envelope.is_none(),
+                        "exchange reached for {status}/{stage}: {result:?}"
+                    );
+                    if valid {
+                        result.unwrap();
+                        assert!(emitted);
+                    } else if emitted {
+                        emitted_invalid.push((status, stage, json_output));
+                    } else {
+                        let cause = host
+                            .decoder_error
+                            .expect("the decoder rejected this outcome");
+                        assert!(
+                            result.unwrap_err().message().contains(&cause),
+                            "{status}/{stage}: {cause}"
+                        );
+                    }
+                }
+            }
+            assert!(
+                emitted_invalid.is_empty(),
+                "invalid replies sent to CLI output: {emitted_invalid:?}"
+            );
+        }
 
         fn inspect() -> Vec<String> {
             [
