@@ -1,7 +1,7 @@
 # Refactoring and correctness backlog for CAFleet
 
 **Status**: In Progress
-**Progress**: 17/18 tasks complete
+**Progress**: 18/18 tasks complete
 **Last Updated**: 2026-12-02
 
 ## Overview
@@ -10,11 +10,11 @@ Repair missed delivery results and broken retry, deadline and input boundaries f
 
 ## Success Criteria
 
-- [ ] Every numbered audit entry maps to a package or a deferred decision with a reason and a concrete condition for reopening it. The link correction found after the audit has its own entry.
-- [ ] Each scheduled runtime fix has a focused baseline failure and passing regression at its production boundary. Receipt replay, park ownership and settlement survive retry, shutdown and competing work.
-- [ ] Completion, file publication, descriptor reads, interrupted poll waits and permission replies satisfy the acceptance cases in their packages. The existing database and wire formats remain consumable.
-- [ ] Sequence reads build zero snapshots, text commands build zero JSON presentations, and selecting a slot evaluates each visited window once. Characterization cases produce identical public results.
-- [ ] The model, recovery, preview and verification walkthroughs lead a reader from the actual role entry point to a runnable command or an unambiguous handoff. The affected documentation builds and the full Rust test and lint tasks pass.
+- [x] Every numbered audit entry maps to a package or a deferred decision with a reason and a concrete condition for reopening it. The link correction found after the audit has its own entry.
+- [x] Each scheduled runtime fix has a focused baseline failure and passing regression at its production boundary. Receipt replay, park ownership and settlement survive retry, shutdown and competing work.
+- [x] Completion, file publication, descriptor reads, interrupted poll waits and permission replies satisfy the acceptance cases in their packages. The existing database and wire formats remain consumable.
+- [x] Sequence reads build zero snapshots, text commands build zero JSON presentations, and selecting a slot evaluates each visited window once. Characterization cases produce identical public results.
+- [x] The model, recovery, preview and verification walkthroughs lead a reader from the actual role entry point to a runnable command or an unambiguous handoff. The affected documentation builds and the full Rust test and lint tasks pass.
 
 ---
 
@@ -277,4 +277,4 @@ Each reference below is the audit report stem and its ordinal. Source line numbe
 
 ### Step 9: Verify the complete tranche
 
-- [ ] Run `mise //:test` and `mise //:lint` on the completed change and record commands, failing-baseline/passing-fix evidence, final suite results, ignored-test changes and the G-package walkthrough results for review. Reconcile every scheduled register row to its passing package and every merged row to its owner. <!-- completed: -->
+- [x] Run `mise //:test` and `mise //:lint` on the completed change and record commands, failing-baseline/passing-fix evidence, final suite results, ignored-test changes and the G-package walkthrough results for review. Reconcile every scheduled register row to its passing package and every merged row to its owner. <!-- completed: 2026-12-02T03:54 -->
