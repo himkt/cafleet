@@ -278,3 +278,5 @@ Each reference below is the audit report stem and its ordinal. Source line numbe
 ### Step 9: Verify the complete tranche
 
 - [x] Run `mise //:test` and `mise //:lint` on the completed change and record commands, failing-baseline/passing-fix evidence, final suite results, ignored-test changes and the G-package walkthrough results for review. Reconcile every scheduled register row to its passing package and every merged row to its owner. <!-- completed: 2026-12-02T03:54 -->
+
+The independent review added coverage for three F3 cases: shutdown while SQLite is waiting on a writer lock, retrying a consumed reservation's cleanup after a transient failure, and preserving the sole uncertainty diagnostic after a late stamp failure. The R1 health check now counts snapshots inside the runner for each request. All four checks failed with their previous behavior restored. The full suite passed with 1,575 tests, 0 failures and 11 previously ignored tests. Clippy, rustfmt and the documentation build passed.
