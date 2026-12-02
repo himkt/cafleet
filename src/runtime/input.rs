@@ -1199,7 +1199,7 @@ impl InputCoordinator {
                         supported_decisions,
                         supported_choices,
                         request_token,
-                        output_seq: transport.snapshot().screen_seq,
+                        output_seq: transport.screen_seq(),
                         evidence,
                         missing_evidence,
                     },
@@ -4035,7 +4035,7 @@ impl InputCoordinator {
         observation: &ObservationController,
         deadline: Instant,
     ) -> std::result::Result<Option<InputControlReply>, InputFailure> {
-        self.output_seq = transport.snapshot().screen_seq;
+        self.output_seq = transport.screen_seq();
         let context = self.input_context();
         let mut terminal_bookkeeping = false;
         let result = (|| {
@@ -5811,7 +5811,7 @@ impl InputCoordinator {
         let before = transport.human_generation();
         let before_pointer = transport.pointer_generation();
         let progress = step(transport);
-        self.output_seq = transport.snapshot().screen_seq;
+        self.output_seq = transport.screen_seq();
         self.bracketed_paste = transport.bracketed_paste();
         self.observation_blocker = transport.drain_blocker().map(str::to_owned);
         let accounting = transport

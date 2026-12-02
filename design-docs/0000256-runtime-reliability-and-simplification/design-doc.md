@@ -1,7 +1,7 @@
 # Runtime reliability and simplification
 
 **Status**: In Progress
-**Progress**: 13/16 tasks complete
+**Progress**: 14/16 tasks complete
 **Last Updated**: 2026-12-02
 
 ## Overview
@@ -175,7 +175,7 @@ The query counts apply to the named inventory phases. They exclude native pane c
 
 ### Step 7: Remove scalar-only screen snapshots
 
-- [ ] Replace the three reviewed calls and verify scalar parity and snapshot counts. <!-- completed: -->
+- [x] Replace the three reviewed calls and verify scalar parity and snapshot counts. <!-- completed: 2026-12-02T13:50 -->
 
 ### Step 8: Reduce placement reads
 
