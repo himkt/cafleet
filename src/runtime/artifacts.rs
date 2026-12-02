@@ -140,6 +140,36 @@ fn read_manifest(path: &Path) -> Result<Value> {
         .map_err(io_error)?;
     serde_json::from_str(&text).map_err(io_error)
 }
+
+fn ensure_namespace_manifest(paths: &RuntimePaths, expected: &Value) -> Result<()> {
+    let path = &paths.namespace_manifest;
+    let validate = || {
+        ensure(
+            read_manifest(path)? == *expected,
+            "runtime namespace identity collision",
+        )
+    };
+    if present(path)? {
+        return validate();
+    }
+    let mut staged = tempfile::NamedTempFile::new_in(&paths.namespace_dir).map_err(io_error)?;
+    let published = (|| {
+        validate_private_file(staged.path(), uid(), 0o600)?;
+        staged
+            .write_all(canonical_json(expected).as_bytes())
+            .map_err(io_error)?;
+        staged.as_file().sync_all().map_err(io_error)?;
+        #[cfg(test)]
+        test_support::run_hook(&test_support::BEFORE_MANIFEST_PUBLICATION, path)?;
+        match fs::hard_link(staged.path(), path) {
+            Ok(()) => Ok(()),
+            Err(cause) if cause.kind() == std::io::ErrorKind::AlreadyExists => validate(),
+            Err(cause) => Err(io_error(cause)),
+        }
+    })();
+    CafleetError::merge_cleanup(published, staged.close().map_err(io_error))
+}
+
 fn directory(path: &Path) -> Result<()> {
     match DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => {}
@@ -244,27 +274,7 @@ impl RunArtifacts {
         let paths = RuntimePaths::for_run(&run.database_identity_json, run_id)?;
         directory(paths.namespace_dir.parent().expect("namespace parent"))?;
         directory(&paths.namespace_dir)?;
-        match open_private(&paths.namespace_manifest, true) {
-            Ok(mut file) => {
-                #[cfg(test)]
-                test_support::run_hook(
-                    &test_support::BEFORE_MANIFEST_PUBLICATION,
-                    &paths.namespace_manifest,
-                )?;
-                file.write_all(canonical_json(&run.database_identity_json).as_bytes())
-                    .map_err(io_error)?;
-                file.sync_all().map_err(io_error)?;
-            }
-            Err(cause) => {
-                if !paths.namespace_manifest.exists() {
-                    return Err(cause);
-                }
-                ensure(
-                    read_manifest(&paths.namespace_manifest)? == run.database_identity_json,
-                    "runtime namespace identity collision",
-                )?;
-            }
-        }
+        ensure_namespace_manifest(&paths, &run.database_identity_json)?;
         DirBuilder::new()
             .mode(0o700)
             .create(&paths.run_dir)
@@ -360,6 +370,20 @@ impl LaunchDescriptor {
     }
 }
 pub(crate) const DESCRIPTOR_LIMIT: u64 = 1024 * 1024;
+
+fn read_descriptor_bytes(file: &mut File) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    Read::by_ref(file)
+        .take(DESCRIPTOR_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io_error)?;
+    ensure(
+        bytes.len() as u64 <= DESCRIPTOR_LIMIT,
+        "launch descriptor exceeds private size limit",
+    )?;
+    Ok(bytes)
+}
+
 pub(crate) fn load_descriptor(conn: &Connection, path: &Path) -> Result<LaunchDescriptor> {
     ensure(
         path.is_absolute(),
@@ -372,8 +396,7 @@ pub(crate) fn load_descriptor(conn: &Connection, path: &Path) -> Result<LaunchDe
     )?;
     #[cfg(test)]
     test_support::run_hook(&test_support::AFTER_STARTUP_SIZE_CHECK, path)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(io_error)?;
+    let bytes = read_descriptor_bytes(&mut file)?;
     let descriptor = LaunchDescriptor::parse(&bytes)?;
     descriptor.spawn.validate()?;
     let run = storage::get_run(conn, descriptor.identity.run_id)?;
@@ -573,15 +596,7 @@ fn read_bounded(
         "launch descriptor exceeds private size limit",
     )?;
     file.seek(SeekFrom::Start(0)).map_err(io_error)?;
-    let mut bytes = Vec::new();
-    Read::by_ref(file)
-        .take(DESCRIPTOR_LIMIT + 1)
-        .read_to_end(&mut bytes)
-        .map_err(io_error)?;
-    ensure(
-        bytes.len() as u64 <= DESCRIPTOR_LIMIT,
-        "launch descriptor exceeds private size limit",
-    )?;
+    let bytes = read_descriptor_bytes(file)?;
     check_deadline(clock.now(), until)?;
     Ok(bytes)
 }

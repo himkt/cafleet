@@ -1,7 +1,7 @@
 # Refactoring and correctness backlog for CAFleet
 
 **Status**: In Progress
-**Progress**: 7/18 tasks complete
+**Progress**: 12/18 tasks complete
 **Last Updated**: 2026-12-02
 
 ## Overview
@@ -252,14 +252,14 @@ Each reference below is the audit report stem and its ordinal. Source line numbe
 
 ### Step 4: Make park release and shutdown recoverable
 
-- [ ] Reproduce both stale-owner interleavings with two Director sweeps. Verify conditional settlement, the locked pre-submit identity/deadline check, sole submit by the winner and matching consumed-park cleanup after a real poll. <!-- completed: -->
-- [ ] Reproduce the between-passes stop through the real sweep thread. Finalize the owned park under its shutdown bound and verify both typing counts and a storage failure. <!-- completed: -->
-- [ ] Reproduce the member stamp failure and retry. Use the owned stamp as the single mutation for an expired second park and verify head advancement, cause, byte/typing counts and the first-typing case. <!-- completed: -->
+- [x] Reproduce both stale-owner interleavings with two Director sweeps. Verify conditional settlement, the locked pre-submit identity/deadline check, sole submit by the winner and matching consumed-park cleanup after a real poll. <!-- completed: 2026-12-02T03:19 -->
+- [x] Reproduce the between-passes stop through the real sweep thread. Finalize the owned park under its shutdown bound and verify both typing counts and a storage failure. <!-- completed: 2026-12-02T03:19 -->
+- [x] Reproduce the member stamp failure and retry. Use the owned stamp as the single mutation for an expired second park and verify head advancement, cause, byte/typing counts and the first-typing case. <!-- completed: 2026-12-02T03:19 -->
 
 ### Step 5: Protect runtime files on first use and startup
 
-- [ ] Reproduce F4 partial visibility with synchronized creators. Publish the synced private manifest exclusively, validate a competing winner and inspect final and temporary paths after success and injected failure. <!-- completed: -->
-- [ ] Reproduce the growing descriptor at startup, share the bounded reader and check the actual byte count before parsing. Exercise exact/over-limit and pinned recovery reads. <!-- completed: -->
+- [x] Reproduce F4 partial visibility with synchronized creators. Publish the synced private manifest exclusively, validate a competing winner and inspect final and temporary paths after success and injected failure. <!-- completed: 2026-12-02T03:19 -->
+- [x] Reproduce the growing descriptor at startup, share the bounded reader and check the actual byte count before parsing. Exercise exact/over-limit and pinned recovery reads. <!-- completed: 2026-12-02T03:19 -->
 
 ### Step 6: Bound interrupted subprocess poll waits
 
