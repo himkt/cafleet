@@ -19,7 +19,6 @@ use crate::runtime::control::encode_input_reply;
 use crate::runtime::input::InputCoordinator;
 use crate::runtime::input::InputServices;
 use crate::runtime::input::RequestTokenSource;
-use crate::runtime::input::composer_submit_settle;
 use crate::runtime::input::receive_input_expiration;
 use crate::runtime::transport::TransportProgress;
 use crate::runtime::*;
@@ -1569,6 +1568,7 @@ fn director_target(
 pub(crate) const DIRECTOR_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 const DIRECTOR_ATTEMPT: Duration = Duration::from_secs(5);
 const DIRECTOR_PRE_SUBMIT_WINDOW: Duration = Duration::from_secs(2);
+const DIRECTOR_RENDER_SETTLE: Duration = Duration::from_secs(1);
 const DIRECTOR_VERIFICATION: Duration = Duration::from_secs(2);
 const DIRECTOR_VERIFICATION_POLL: Duration = Duration::from_millis(100);
 const DIRECTOR_WRITE_MARGIN: Duration = Duration::from_millis(250);
@@ -1804,13 +1804,13 @@ enum DirectorOutcome {
     Unavailable(String),
     /// Bytes may be in the Director composer and the message stays unnotified.
     Uncertain(&'static str),
-    /// The pre-submit window closed on a clipped or unreadable composer: the typed literal
-    /// waits for late submission.
+    /// The typed literal waits for a fresh attempt to authorize submission.
     Parked {
         cause: &'static str,
         literal: String,
         submit: Vec<u8>,
         awaiting_render: bool,
+        ready_at: Option<Instant>,
     },
     /// The stop signal or the attempt budget ended the attempt before its first byte.
     NotStarted,
@@ -1826,6 +1826,7 @@ struct DirectorPark {
     cause: &'static str,
     until: Instant,
     awaiting_render: bool,
+    ready_at: Option<Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -2138,6 +2139,7 @@ impl DirectorSweep {
                 literal,
                 submit,
                 awaiting_render,
+                ready_at,
             } => {
                 let until = crate::time::format_utc(
                     self.clock.wall_now()
@@ -2175,6 +2177,7 @@ impl DirectorSweep {
                             cause,
                             until: self.clock.now() + crate::runtime::input::LATE_SUBMISSION_WINDOW,
                             awaiting_render,
+                            ready_at,
                         });
                     }
                     Ok(false) => self.record(&format!(
@@ -2402,6 +2405,7 @@ impl DirectorSweep {
         };
         let phase = DirectorPhase::Parked(&park.literal);
         let Ok(sample) = pane.sample(phase, &stopped) else {
+            self.parked.as_mut().expect("a parked preview").ready_at = None;
             return Ok(());
         };
         if sample.observation.kind == ObservationKind::ComposerEmpty {
@@ -2415,14 +2419,19 @@ impl DirectorSweep {
             return Ok(());
         }
         let comparison = sample.observation.comparison;
-        if comparison.is_some() {
-            self.parked
-                .as_mut()
-                .expect("a parked preview")
-                .awaiting_render = false;
+        let pending = self.parked.as_mut().expect("a parked preview");
+        pending.awaiting_render &= comparison.is_none();
+        if comparison != Some(CompareOutcome::Complete) {
+            pending.ready_at = None;
         }
         match comparison {
-            Some(CompareOutcome::Complete) => {}
+            Some(CompareOutcome::Complete) => {
+                let now = clock.now();
+                let ready_at = pending.ready_at.get_or_insert(now + DIRECTOR_RENDER_SETTLE);
+                if now < *ready_at {
+                    return Ok(());
+                }
+            }
             Some(CompareOutcome::Contradicts) => {
                 self.end_park(
                     conn,
@@ -2439,10 +2448,14 @@ impl DirectorSweep {
         else {
             return Ok(());
         };
-        let Ok(locked) = pane.sample(phase, &stopped) else {
-            return Ok(());
+        let locked = match pane.sample(phase, &stopped) {
+            Ok(sample) if sample.observation.comparison == Some(CompareOutcome::Complete) => sample,
+            _ => {
+                self.parked.as_mut().expect("a parked preview").ready_at = None;
+                return Ok(());
+            }
         };
-        if locked.observation.comparison != Some(CompareOutcome::Complete) || stopped() {
+        if stopped() {
             return Ok(());
         }
         let rechecked = self.with_storage_deadline(conn, storage_until(deadline), |conn| {
@@ -2478,7 +2491,10 @@ impl DirectorSweep {
             );
             return Ok(());
         }
-        if stopped() || clock.now() >= deadline {
+        if stopped()
+            || deadline.saturating_duration_since(clock.now())
+                < DIRECTOR_VERIFICATION + DIRECTOR_WRITE_MARGIN
+        {
             return Ok(());
         }
         let outcome = self.submit_and_verify(
@@ -2637,8 +2653,7 @@ impl DirectorSweep {
             .stages(&line, crate::coding_agent::catalog::LiteralFraming::Plain)
             .expect("a measured Director prompt plan encodes a plain preview line");
         let literal = String::from_utf8(literal).expect("an encoded preview is UTF-8");
-        let settle = composer_submit_settle(backend);
-        let required = settle + DIRECTOR_VERIFICATION + DIRECTOR_WRITE_MARGIN;
+        let required = DIRECTOR_RENDER_SETTLE + DIRECTOR_VERIFICATION + DIRECTOR_WRITE_MARGIN;
         if stopped() || deadline.saturating_duration_since(self.clock.now()) < required {
             return DirectorOutcome::NotStarted;
         }
@@ -2661,13 +2676,10 @@ impl DirectorSweep {
         if stopped() {
             return DirectorOutcome::Uncertain("runner_stopped");
         }
-        self.clock.sleep(settle);
-        if stopped() {
-            return DirectorOutcome::Uncertain("runner_stopped");
-        }
-        let window_until = (self.clock.now() + DIRECTOR_PRE_SUBMIT_WINDOW)
+        let window_until = (self.clock.now() + DIRECTOR_PRE_SUBMIT_WINDOW + DIRECTOR_RENDER_SETTLE)
             .min(deadline - (DIRECTOR_VERIFICATION + DIRECTOR_WRITE_MARGIN));
         let mut saw_partial = false;
+        let mut ready_at = None;
         let baseline = loop {
             let sample = pane
                 .sample(DirectorPhase::PreSubmit(&literal), &stopped)
@@ -2678,16 +2690,24 @@ impl DirectorSweep {
             let comparison = sample
                 .as_ref()
                 .and_then(|sample| sample.observation.comparison);
+            let now = self.clock.now();
             if comparison == Some(CompareOutcome::Complete) {
-                let sample = sample.expect("the complete literal came from a capture");
-                break sample.observation;
+                let ready = *ready_at.get_or_insert(now + DIRECTOR_RENDER_SETTLE);
+                if now >= ready && now <= window_until {
+                    let sample = sample.expect("the complete literal came from a capture");
+                    break sample.observation;
+                }
+            } else {
+                ready_at = None;
             }
             saw_partial |= comparison == Some(CompareOutcome::Partial);
-            if self.clock.now() + DIRECTOR_VERIFICATION_POLL > window_until {
+            let next_sample = ready_at.unwrap_or(now + DIRECTOR_VERIFICATION_POLL);
+            if now > window_until || next_sample > window_until {
                 let empty = sample.is_some_and(|sample| {
                     sample.observation.kind == ObservationKind::ComposerEmpty
                 });
                 let cause = match comparison {
+                    Some(CompareOutcome::Complete) => "deadline_expired",
                     Some(CompareOutcome::Partial) => "composer_clipped",
                     Some(CompareOutcome::Contradicts) if !empty => {
                         return DirectorOutcome::Uncertain("literal_mismatch");
@@ -2699,9 +2719,10 @@ impl DirectorSweep {
                     literal,
                     submit,
                     awaiting_render: !saw_partial && empty,
+                    ready_at,
                 };
             }
-            self.clock.sleep(DIRECTOR_VERIFICATION_POLL);
+            self.clock.sleep(next_sample.saturating_duration_since(now));
             if stopped() {
                 return DirectorOutcome::Uncertain("runner_stopped");
             }
@@ -11564,13 +11585,16 @@ mod tests {
                 run.tick(&mut sweep);
                 assert_delivered(&run, &message);
                 with_native(&run, |pane| {
-                    assert_eq!(pane.reads.len(), 3, "{:?}", pane.reads);
+                    assert_eq!(pane.reads.len(), 4, "{:?}", pane.reads);
                     let phases = pane
                         .reads
                         .iter()
                         .map(|read| (read.typed, read.submitted))
                         .collect::<Vec<_>>();
-                    assert_eq!(phases, [(false, false), (true, false), (false, true)]);
+                    assert_eq!(
+                        phases,
+                        [(false, false), (true, false), (true, false), (false, true)]
+                    );
                     for read in &pane.reads {
                         assert!(read.rows.start > 0, "{read:?}");
                         assert_eq!(read.rows.end, 60, "{read:?}");
@@ -11705,9 +11729,12 @@ mod tests {
                         run.director_diagnostics()
                     );
                     assert_eq!(run.pane.submits(), 0, "{name}");
+                    with_native(&run, |pane| pane.paint = Paint::Composer);
+                    run.clock.advance(Duration::from_secs(1));
+                    run.tick(&mut sweep);
+                    assert_eq!(run.pane.submits(), 0, "{name}: first complete read");
                     let captures_before = run.pane.captures();
                     with_native(&run, |pane| {
-                        pane.paint = Paint::Composer;
                         pane.after_read = Some(locked_paint);
                         pane.lock_probe = Some((run.url(), run.director_placement()));
                     });
@@ -12389,9 +12416,12 @@ mod tests {
             assert_eq!(run.pane.typed_literals(), line(&message));
             assert_eq!(
                 pre_submit_captures(&run.pane),
-                13,
-                "the composer is re-observed until the literal renders"
+                14,
+                "twelve incomplete frames, one complete frame and one recheck"
             );
+            let sleeps = run.clock.sleeps();
+            assert_eq!(sleeps[..12], [Duration::from_millis(100); 12]);
+            assert_eq!(sleeps[12..], [Duration::from_secs(1)]);
             assert_eq!(run.pane.submits(), 1, "the submit key follows the render");
             assert!(run.notified(message.message_id));
             assert!(
@@ -12925,6 +12955,13 @@ mod tests {
                 assert_eq!(typed, pointer.repeat(2));
                 run.clock.advance(Duration::from_secs(1));
                 run.tick(&mut winner.borrow_mut());
+                assert_eq!(
+                    run.pane.submits(),
+                    0,
+                    "the first complete read starts the wait"
+                );
+                run.clock.advance(Duration::from_secs(1));
+                run.tick(&mut winner.borrow_mut());
                 assert_eq!(run.pane.submits(), 1);
                 assert_eq!(run.pane.typed_literals(), typed);
                 assert_eq!(run.typings(id), 2);
@@ -12940,12 +12977,32 @@ mod tests {
                 assert_eq!(run.pane.submits(), 0, "a clipped composer stays parked");
                 assert!(run.parked_until(message.message_id).is_some());
                 reveal(&mut run.pane.state());
-                run.tick_for(&mut sweep, 2);
+                run.tick_for(&mut sweep, 1);
+                assert_eq!(
+                    run.pane.submits(),
+                    0,
+                    "the first complete read starts the wait"
+                );
+                run.tick(&mut sweep);
                 assert_eq!(run.pane.submits(), 1, "the whole literal is submitted late");
                 assert!(run.notified(message.message_id));
                 assert_eq!(run.parked_until(message.message_id), None);
                 assert_eq!(run.pane.typed_literals(), typed, "no byte is retyped");
                 assert!(!has_uncertain(&run, &message));
+            }
+
+            #[test]
+            fn a_late_complete_frame_carries_its_wait_into_the_park() {
+                let (mut run, mut sweep, message) = parked("renders near the deadline", |state| {
+                    state.render_delay = 19;
+                });
+                let typed = run.pane.typed_literals();
+                run.tick_for(&mut sweep, 1);
+                assert_eq!(run.pane.submits(), 0, "the wait is still in progress");
+                run.tick(&mut sweep);
+                assert_eq!(run.pane.submits(), 1);
+                assert!(run.notified(message.message_id));
+                assert_eq!(run.pane.typed_literals(), typed);
             }
 
             fn failed_late_stamp(
@@ -12961,8 +13018,10 @@ mod tests {
                          BEGIN SELECT RAISE(ABORT, 'late stamp failed'); END;",
                     )
                     .unwrap();
-                run.clock.advance(LATE_SUBMISSION_WINDOW - remaining);
+                run.clock
+                    .advance(LATE_SUBMISSION_WINDOW - remaining - DIRECTOR_SWEEP_INTERVAL);
                 reveal(&mut run.pane.state());
+                run.tick_for(&mut sweep, 1);
                 run.tick(&mut sweep);
 
                 assert_eq!(run.pane.submits(), 1);
@@ -13437,12 +13496,11 @@ mod tests {
             let started = run.clock.elapsed();
             run.tick(&mut sweep);
             let waited = run.clock.elapsed() - started;
-            assert_eq!(run.clock.sleeps().first(), Some(&Duration::from_secs(1)));
-            let pre_submit_deadline = super::super::DIRECTOR_ATTEMPT
+            let pre_submit_window = super::super::DIRECTOR_ATTEMPT
                 - super::super::DIRECTOR_VERIFICATION
                 - super::super::DIRECTOR_WRITE_MARGIN;
             assert!(
-                waited >= pre_submit_deadline - super::super::DIRECTOR_VERIFICATION_POLL,
+                waited >= pre_submit_window - super::super::DIRECTOR_VERIFICATION_POLL,
                 "the mismatch waits for the window to close: {waited:?}"
             );
             assert!(
