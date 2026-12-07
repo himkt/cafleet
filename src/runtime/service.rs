@@ -11474,8 +11474,35 @@ mod tests {
                 change(state.native.as_mut().expect("a native Director pane"));
             }
 
+            /// The pane bytes a Director preview of `message` writes on `backend`: one bracketed
+            /// paste for Codex, the plain line for every other backend.
+            fn director_write(
+                backend: CodingAgent,
+                message: &crate::broker::MessageRecord,
+            ) -> String {
+                match backend {
+                    CodingAgent::Codex => bracketed(&line(message)),
+                    CodingAgent::Claude | CodingAgent::Opencode => line(message),
+                }
+            }
+
+            fn assert_written(
+                run: &DirectorRun,
+                backend: CodingAgent,
+                message: &crate::broker::MessageRecord,
+                label: &str,
+            ) {
+                let expected = director_write(backend, message);
+                assert_eq!(run.pane.typed_literals(), expected, "{label}");
+                if backend == CodingAgent::Codex {
+                    assert_eq!(pastes(run), [expected], "{label}: one bracketed paste");
+                } else {
+                    assert!(pastes(run).is_empty(), "{label}: a plain write");
+                }
+            }
+
             fn assert_delivered(run: &DirectorRun, message: &crate::broker::MessageRecord) {
-                assert_eq!(run.pane.typed_literals(), line(message));
+                assert_written(run, CodingAgent::Codex, message, "Codex");
                 assert_eq!(run.pane.submits(), 1);
                 assert_eq!(run.typings(message.message_id), 1);
                 assert!(
@@ -11519,14 +11546,19 @@ mod tests {
                         .pane
                         .events()
                         .into_iter()
-                        .filter(|event| matches!(event, PaneEvent::Type(_) | PaneEvent::Submit(_)))
+                        .filter(|event| {
+                            matches!(
+                                event,
+                                PaneEvent::Type(_) | PaneEvent::Paste(_) | PaneEvent::Submit(_)
+                            )
+                        })
                         .collect();
                     assert_eq!(
                         writes,
                         [
-                            PaneEvent::Type(line(&first)),
+                            PaneEvent::Paste(bracketed(&line(&first))),
                             PaneEvent::Submit(vec![13]),
-                            PaneEvent::Type(line(&second)),
+                            PaneEvent::Paste(bracketed(&line(&second))),
                             PaneEvent::Submit(vec![13]),
                         ],
                         "{mux}"
@@ -11771,7 +11803,7 @@ mod tests {
                 let message = run.report("selector opened after writing");
                 let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
                 run.tick(&mut sweep);
-                assert_eq!(run.pane.typed_literals(), line(&message));
+                assert_written(&run, CodingAgent::Codex, &message, "model selector");
                 assert_eq!(run.typings(message.message_id), 1);
                 assert_eq!(run.pane.submits(), 0);
                 assert!(!run.notified(message.message_id));
@@ -11827,7 +11859,7 @@ mod tests {
                         assert_eq!(reads[0].lock_held, Some(false), "{name}: {reads:?}");
                         assert_eq!(reads[1].lock_held, Some(true), "{name}: {reads:?}");
                     });
-                    assert_eq!(run.pane.typed_literals(), line(&message), "{name}");
+                    assert_written(&run, CodingAgent::Codex, &message, name);
                     assert_eq!(run.typings(message.message_id), 1, "{name}");
                     assert_eq!(run.pane.submits(), submits, "{name}");
                     assert_eq!(run.notified(message.message_id), submits == 1, "{name}");
@@ -11842,7 +11874,7 @@ mod tests {
                     let message = run.report("a staged chat preview");
                     let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
                     run.tick(&mut sweep);
-                    assert_eq!(run.pane.typed_literals(), line(&message), "{backend:?}");
+                    assert_written(&run, backend, &message, &format!("{backend:?}"));
                     assert_eq!(run.typings(message.message_id), 1, "{backend:?}");
                     (run.pane.submits(), run.notified(message.message_id))
                 });
@@ -11867,7 +11899,7 @@ mod tests {
                     let message = run.report("the operator edits this staged preview");
                     let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
                     run.tick(&mut sweep);
-                    assert_eq!(run.pane.typed_literals(), line(&message), "{backend:?}");
+                    assert_written(&run, backend, &message, &format!("{backend:?}"));
                     assert_eq!(run.typings(message.message_id), 1, "{backend:?}");
                     assert_eq!(run.pane.submits(), 0, "{backend:?}");
                     assert!(!run.notified(message.message_id), "{backend:?}");
@@ -11924,22 +11956,11 @@ mod tests {
                     let message = run.report("résumé ready");
                     let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
                     run.tick(&mut sweep);
-                    assert_eq!(run.pane.typed_literals(), line(&message), "{name}");
+                    assert_written(&run, CodingAgent::Codex, &message, name);
                     assert_eq!(run.typings(message.message_id), 1, "{name}");
                     assert_eq!(run.pane.submits(), submits, "{name}");
                     assert_eq!(run.notified(message.message_id), submits == 1, "{name}");
                 }
-            }
-
-            /// The bundled catalog with the Codex Director delivery bracketing every preview
-            /// under a null plain limit.
-            fn bracketed_codex() -> ProfileCatalog {
-                let mut files = profiles::bundled_files();
-                let director = &mut files["codex"]["profile"]["capabilities"]["director_delivery"];
-                director["literal_framing"] = json!("bracketed_paste");
-                director["plain_limit"] = Value::Null;
-                ProfileCatalog::from_files(&files)
-                    .unwrap_or_else(|error| panic!("{}", error.message()))
             }
 
             fn bracketed(literal: &str) -> String {
@@ -11990,7 +12011,7 @@ mod tests {
                             "{name}: the full rung is about 1100 bytes: {}",
                             full.len()
                         );
-                        let mut sweep = run.sweep(bracketed_codex());
+                        let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
                         run.tick(&mut sweep);
                         assert_eq!(pastes(&run), [bracketed(&full)], "{name}");
                         assert_eq!(run.pane.typed_literals(), bracketed(&full), "{name}");
@@ -12025,7 +12046,7 @@ mod tests {
                         let mut run = codex_40x120(mux);
                         with_native(&run, |pane| pane.on_type = Some(paint));
                         let message = run.report(&long_body());
-                        let mut sweep = run.sweep(bracketed_codex());
+                        let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
                         run.tick(&mut sweep);
                         assert_eq!(pastes(&run), [bracketed(&line(&message))], "{name}");
                         assert_eq!(run.typings(message.message_id), 1, "{name}");
@@ -12040,7 +12061,7 @@ mod tests {
                 let mut run = codex_40x120("tmux");
                 let message = run.report(&long_body());
                 run.pane.state().stop_at = Some((StopAt::SetBuffer, run.stop.clone()));
-                let mut sweep = run.sweep(bracketed_codex());
+                let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
                 run.tick(&mut sweep);
                 assert!(run.stop.load(Ordering::Acquire), "the stop fired");
                 assert!(run.pane.typed_literals().is_empty(), "zero pane bytes");

@@ -12607,10 +12607,12 @@ mod tests {
         }
 
         #[test]
-        fn the_bundled_codex_director_plain_limit_counts_utf8_bytes() {
-            let delivery = ProfileCatalog::bundled()
-                .director_delivery(CodingAgent::Codex)
-                .unwrap();
+        fn a_plain_byte_limit_counts_the_utf8_bytes_of_a_compact_preview() {
+            let catalog = delivery(&director_definition(
+                json!({"unit":"bytes","max":1024}),
+                json!({"repeat":"a","count":1024,"prefix":""}),
+            ));
+            let delivery = catalog.director_delivery(CodingAgent::Codex).unwrap();
             let compact = format!("{}…", "x".repeat(1021));
             assert!(delivery.plain_literal_allowed(&compact));
             assert!(!delivery.plain_literal_allowed(&format!("{compact}.")));
