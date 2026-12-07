@@ -1,3 +1,4 @@
+use crate::coding_agent::catalog::LiteralFraming;
 use crate::error::CafleetError;
 pub(crate) use crate::multiplexer::herdr::HerdrMultiplexer;
 pub(crate) use crate::multiplexer::tmux::TmuxMultiplexer;
@@ -75,6 +76,20 @@ pub(crate) struct DirectorScreenCapture {
     pub(crate) screen: ScreenCapture,
     pub(crate) first_row: u16,
     pub(crate) end_row: u16,
+}
+
+/// How far a literal write got when it returned without an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LiteralWrite {
+    Complete,
+    /// Stopped before any pane byte was written.
+    StoppedUnwritten,
+    /// Stopped after some pane bytes were written.
+    StoppedPartial,
+}
+
+fn bracketed_paste(literal: &str) -> String {
+    format!("\x1b[200~{literal}\x1b[201~")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -374,13 +389,27 @@ impl BackendCore {
         self.acknowledge(&output, what)
     }
 
+    /// One acknowledged process that writes no pane input, so none of its failures is after-write.
+    fn acknowledged_unwritten_run(
+        &self,
+        argv: &[String],
+        what: &str,
+    ) -> Result<(), MultiplexerError> {
+        let output = self.run(argv)?;
+        self.check_acknowledgment(&output, what)
+    }
+
     fn acknowledge(&self, output: &str, what: &str) -> Result<(), MultiplexerError> {
+        self.check_acknowledgment(output, what)
+            .map_err(MultiplexerError::after_write)
+    }
+
+    fn check_acknowledgment(&self, output: &str, what: &str) -> Result<(), MultiplexerError> {
         if !output.trim().is_empty() {
             return Err(MultiplexerError::new(format!(
                 "{} {what} acknowledgment was unreadable",
                 self.name
-            ))
-            .after_write());
+            )));
         }
         Ok(())
     }
@@ -524,18 +553,18 @@ pub(crate) trait Multiplexer {
     /// Types `literal` into `pane` as plain text, without a paste frame.
     #[cfg(test)]
     fn type_literal(&self, pane: &str, literal: &str) -> Result<(), MultiplexerError> {
-        self.type_literal_until(pane, literal, &|| false)
+        self.type_literal_until(pane, literal, LiteralFraming::Plain, &|| false)
             .map(|_| ())
     }
 
-    /// Types `literal`, checking `stopped` before each write process after the first; returns
-    /// `false` when it stopped before writing every piece.
+    /// Types `literal` in `framing`, checking `stopped` before each process after the first.
     fn type_literal_until(
         &self,
         pane: &str,
         literal: &str,
+        framing: LiteralFraming,
         stopped: &dyn Fn() -> bool,
-    ) -> Result<bool, MultiplexerError>;
+    ) -> Result<LiteralWrite, MultiplexerError>;
 
     /// Presses the key sequence whose bytes are `submit`.
     fn press_submit(&self, pane: &str, submit: &[u8]) -> Result<(), MultiplexerError>;

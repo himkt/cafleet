@@ -272,6 +272,8 @@ struct RawDirectorDelivery {
     composer_locator: Option<DirectorComposerLocator>,
     multiplexers: Vec<DeliveryMultiplexer>,
     rule_ids: Ids,
+    #[serde(default, deserialize_with = "present")]
+    literal_framing: Option<LiteralFraming>,
     /// Absent is a rejection; `null` names the inline preview limit.
     #[serde(default, deserialize_with = "present")]
     plain_limit: Option<Option<PlainLiteralLimit>>,
@@ -1178,6 +1180,7 @@ pub(crate) struct DirectorDelivery {
     composer_locator: Option<DirectorComposerLocator>,
     multiplexers: Vec<crate::multiplexer::MuxBackend>,
     rule_ids: Vec<String>,
+    literal_framing: LiteralFraming,
     plain_limit: Option<PlainLiteralLimit>,
 }
 
@@ -1210,6 +1213,10 @@ impl DirectorDelivery {
 
     pub(crate) fn rule_ids(&self) -> &[String] {
         &self.rule_ids
+    }
+
+    pub(crate) fn literal_framing(&self) -> LiteralFraming {
+        self.literal_framing
     }
 
     /// Whether `literal` fits the Director screen's measured plain limit; a null limit leaves
@@ -2073,6 +2080,17 @@ fn director_delivery(
             "director delivery for {name} requires a measured plain_limit"
         ))
     })?;
+    let literal_framing = raw.literal_framing.ok_or_else(|| {
+        invalid(format!(
+            "director delivery for {name} requires a measured literal_framing"
+        ))
+    })?;
+    require(
+        literal_framing == LiteralFraming::Plain || plain_limit.is_none(),
+        &format!(
+            "director delivery for {name} with bracketed_paste framing requires a null plain_limit"
+        ),
+    )?;
     let mut multiplexers = Vec::new();
     for multiplexer in raw.multiplexers {
         let multiplexer = multiplexer.backend();
@@ -2096,6 +2114,7 @@ fn director_delivery(
         composer_locator: raw.composer_locator,
         multiplexers,
         rule_ids: raw.rule_ids.0,
+        literal_framing,
         plain_limit,
     })
 }
@@ -3281,6 +3300,7 @@ pub(crate) mod test_support {
     struct ProvenanceDirectorDelivery {
         fixture_ids: Ids,
         multiplexers: Vec<EvidenceMultiplexer>,
+        literal_framing: LiteralFraming,
         #[serde(deserialize_with = "Option::deserialize")]
         plain_limit: Option<PlainLiteralLimit>,
     }
@@ -3328,6 +3348,49 @@ pub(crate) mod test_support {
                     measured,
                     &format!("director delivery for {backend} requires a measured plain_limit"),
                 )?;
+            }
+            Ok(())
+        }
+
+        /// Every cited prompt framing record names the declared framing, and a bracketed
+        /// delivery cites bracketed framing and post-submit evidence on each multiplexer.
+        fn validate_framing_fixtures(
+            &self,
+            backend: &str,
+            screens: &BTreeMap<String, ProvenanceScreen>,
+        ) -> Result<()> {
+            let message =
+                format!("director delivery for {backend} requires a measured literal_framing");
+            let mut framed = BTreeSet::new();
+            let mut submitted = BTreeSet::new();
+            for id in &self.fixture_ids.0 {
+                for record in screens[id].composer_evidence.iter().flatten() {
+                    match record {
+                        ComposerEvidence::Framing {
+                            operation: ComposerOperation::Prompt,
+                            multiplexer,
+                            literal_framing,
+                        } => {
+                            require(*literal_framing == self.literal_framing, &message)?;
+                            framed.insert(*multiplexer);
+                        }
+                        ComposerEvidence::PostSubmit {
+                            operation: ComposerOperation::Prompt,
+                            multiplexer,
+                        } => {
+                            submitted.insert(*multiplexer);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if self.literal_framing == LiteralFraming::BracketedPaste {
+                for multiplexer in &self.multiplexers {
+                    require(
+                        framed.contains(multiplexer) && submitted.contains(multiplexer),
+                        &message,
+                    )?;
+                }
             }
             Ok(())
         }
@@ -3492,6 +3555,7 @@ pub(crate) mod test_support {
             if let Some(director) = &capabilities.director_delivery {
                 cite(&director.fixture_ids)?;
                 director.validate_limit_fixtures(backend, &file.screens)?;
+                director.validate_framing_fixtures(backend, &file.screens)?;
             }
         }
         Ok(())
@@ -12418,6 +12482,9 @@ mod tests {
 
         const TMUX_LIMIT: &str = "director-tmux-limit";
         const HERDR_LIMIT: &str = "director-herdr-limit";
+        const TMUX_SUBMIT: &str = "director-tmux-post-submit";
+        const HERDR_SUBMIT: &str = "director-herdr-post-submit";
+        const EXTRA: &str = "director-extra-evidence";
 
         fn limit_screen(multiplexer: &str, literal: Value) -> Value {
             json!({"native_version":VERSION,"composer_evidence":[
@@ -12425,7 +12492,40 @@ mod tests {
             ]})
         }
 
-        /// A composer profile declaring Director delivery on both multiplexers, with one
+        fn evidence_screen(records: Value) -> Value {
+            json!({"native_version":VERSION,"composer_evidence":records})
+        }
+
+        fn framing_record(operation: &str, multiplexer: &str, framing: &str) -> Value {
+            json!({"operation":operation,"multiplexer":multiplexer,"kind":"framing","literal_framing":framing})
+        }
+
+        fn post_submit_record(operation: &str, multiplexer: &str) -> Value {
+            json!({"operation":operation,"multiplexer":multiplexer,"kind":"post_submit"})
+        }
+
+        fn submit_screen(multiplexer: &str, framing: &str) -> Value {
+            evidence_screen(json!([
+                framing_record("prompt", multiplexer, framing),
+                post_submit_record("prompt", multiplexer)
+            ]))
+        }
+
+        fn director_mut(value: &mut Value) -> &mut Value {
+            &mut value["codex"]["profile"]["capabilities"]["director_delivery"]
+        }
+
+        /// `value` with the screen `id` added and cited by its Director delivery.
+        fn citing(mut value: Value, id: &str, screen: Value) -> Value {
+            value["codex"]["screens"][id] = screen;
+            director_mut(&mut value)["fixture_ids"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(id));
+            value
+        }
+
+        /// A composer profile declaring plain Director delivery on both multiplexers, with one
         /// Director pre-submit screen per multiplexer whose literal is `literal`.
         fn director_definition(plain_limit: Value, literal: Value) -> Value {
             let mut value = definition(Some("0d"), Some("0d"));
@@ -12435,10 +12535,25 @@ mod tests {
                 "coverage":"tested",
                 "multiplexers":["tmux","herdr"],
                 "rule_ids":[EMPTY],
+                "literal_framing":"plain",
                 "plain_limit":plain_limit,
                 "fixture_ids":[TMUX_LIMIT, HERDR_LIMIT]
             });
             value
+        }
+
+        /// A bracketed Director delivery with a null limit: per multiplexer, a 4000-scalar
+        /// pre-submit screen and a bracketed post-submit screen.
+        fn bracketed() -> Value {
+            let mut value =
+                director_definition(Value::Null, json!({"repeat":"a","count":4000,"prefix":""}));
+            director_mut(&mut value)["literal_framing"] = json!("bracketed_paste");
+            let value = citing(value, TMUX_SUBMIT, submit_screen("tmux", "bracketed_paste"));
+            citing(
+                value,
+                HERDR_SUBMIT,
+                submit_screen("herdr", "bracketed_paste"),
+            )
         }
 
         fn scalars_1024() -> Value {
@@ -12492,10 +12607,12 @@ mod tests {
         }
 
         #[test]
-        fn the_bundled_codex_director_plain_limit_counts_utf8_bytes() {
-            let delivery = ProfileCatalog::bundled()
-                .director_delivery(CodingAgent::Codex)
-                .unwrap();
+        fn a_plain_byte_limit_counts_the_utf8_bytes_of_a_compact_preview() {
+            let catalog = delivery(&director_definition(
+                json!({"unit":"bytes","max":1024}),
+                json!({"repeat":"a","count":1024,"prefix":""}),
+            ));
+            let delivery = catalog.director_delivery(CodingAgent::Codex).unwrap();
             let compact = format!("{}…", "x".repeat(1021));
             assert!(delivery.plain_literal_allowed(&compact));
             assert!(!delivery.plain_literal_allowed(&format!("{compact}.")));
@@ -12710,6 +12827,254 @@ mod tests {
                 bad["codex"]["profile"]["capabilities"]["director_delivery"][field] = value.clone();
                 assert!(load(&bad).is_err(), "{field}: {value}");
             }
+        }
+
+        struct FramingCase {
+            name: &'static str,
+            value: Value,
+            expected: &'static str,
+        }
+
+        fn assert_framing_rejections(cases: Vec<FramingCase>) {
+            for case in cases {
+                assert_rejected(&case.value, case.expected, case.name);
+            }
+        }
+
+        fn with_framing(framing: Option<Value>) -> Value {
+            let mut value = scalars_1024();
+            let director = director_mut(&mut value).as_object_mut().unwrap();
+            match framing {
+                Some(framing) => director.insert("literal_framing".into(), framing),
+                None => director.remove("literal_framing"),
+            };
+            value
+        }
+
+        #[test]
+        fn director_delivery_requires_a_literal_framing_of_plain_or_bracketed_paste() {
+            assert_framing_rejections(vec![
+                FramingCase {
+                    name: "an absent literal_framing",
+                    value: with_framing(None),
+                    expected: "director delivery for codex requires a measured literal_framing",
+                },
+                FramingCase {
+                    name: "a null literal_framing",
+                    value: with_framing(Some(Value::Null)),
+                    expected: "invalid type",
+                },
+                FramingCase {
+                    name: "a boolean literal_framing",
+                    value: with_framing(Some(json!(true))),
+                    expected: "invalid type",
+                },
+                FramingCase {
+                    name: "a numeric literal_framing",
+                    value: with_framing(Some(json!(1))),
+                    expected: "invalid type",
+                },
+                FramingCase {
+                    name: "an empty literal_framing",
+                    value: with_framing(Some(json!(""))),
+                    expected: "unknown variant",
+                },
+                FramingCase {
+                    name: "an unknown literal_framing",
+                    value: with_framing(Some(json!("paste"))),
+                    expected: "unknown variant",
+                },
+                FramingCase {
+                    name: "a capitalized literal_framing",
+                    value: with_framing(Some(json!("Plain"))),
+                    expected: "unknown variant",
+                },
+            ]);
+        }
+
+        #[test]
+        fn bracketed_director_framing_requires_a_null_plain_limit() {
+            let limited = |limit: Value| {
+                let mut value = bracketed();
+                director_mut(&mut value)["plain_limit"] = limit;
+                value
+            };
+            let expected = "director delivery for codex with bracketed_paste framing requires a null plain_limit";
+            assert_framing_rejections(vec![
+                FramingCase {
+                    name: "a 4000-scalar limit",
+                    value: limited(json!({"unit":"scalars","max":4000})),
+                    expected,
+                },
+                FramingCase {
+                    name: "a 1024-byte limit",
+                    value: limited(json!({"unit":"bytes","max":1024})),
+                    expected,
+                },
+            ]);
+        }
+
+        #[test]
+        fn accepted_director_deliveries_report_their_declared_framing() {
+            struct Accepted {
+                name: &'static str,
+                value: Value,
+                framing: LiteralFraming,
+            }
+            for case in [
+                Accepted {
+                    name: "plain with a byte limit",
+                    value: director_definition(json!({"unit":"bytes","max":6}), json!("ああ")),
+                    framing: LiteralFraming::Plain,
+                },
+                Accepted {
+                    name: "plain with a scalar limit",
+                    value: scalars_1024(),
+                    framing: LiteralFraming::Plain,
+                },
+                Accepted {
+                    name: "plain with a null limit",
+                    value: director_definition(
+                        Value::Null,
+                        json!({"repeat":"あ","count":4000,"prefix":""}),
+                    ),
+                    framing: LiteralFraming::Plain,
+                },
+                Accepted {
+                    name: "plain citing plain framing records",
+                    value: citing(
+                        citing(scalars_1024(), TMUX_SUBMIT, submit_screen("tmux", "plain")),
+                        HERDR_SUBMIT,
+                        submit_screen("herdr", "plain"),
+                    ),
+                    framing: LiteralFraming::Plain,
+                },
+                Accepted {
+                    name: "plain citing a bracketed exec framing record",
+                    value: citing(
+                        scalars_1024(),
+                        EXTRA,
+                        evidence_screen(json!([framing_record("exec", "tmux", "bracketed_paste")])),
+                    ),
+                    framing: LiteralFraming::Plain,
+                },
+                Accepted {
+                    name: "bracketed with a null limit",
+                    value: bracketed(),
+                    framing: LiteralFraming::BracketedPaste,
+                },
+            ] {
+                let catalog = load(&case.value)
+                    .unwrap_or_else(|error| panic!("{}: {}", case.name, error.message()));
+                let director = catalog
+                    .director_delivery(CodingAgent::Codex)
+                    .unwrap_or_else(|| panic!("{}: Director delivery is declared", case.name));
+                assert_eq!(director.literal_framing(), case.framing, "{}", case.name);
+            }
+        }
+
+        #[test]
+        fn cited_director_framing_records_match_the_declared_framing() {
+            let expected = "director delivery for codex requires a measured literal_framing";
+            let mut bracketed_in_pre_submit = scalars_1024();
+            bracketed_in_pre_submit["codex"]["screens"][TMUX_LIMIT]["composer_evidence"]
+                .as_array_mut()
+                .unwrap()
+                .push(framing_record("prompt", "tmux", "bracketed_paste"));
+            assert_framing_rejections(vec![
+                FramingCase {
+                    name: "a plain delivery citing a bracketed tmux post-submit screen",
+                    value: citing(
+                        scalars_1024(),
+                        TMUX_SUBMIT,
+                        submit_screen("tmux", "bracketed_paste"),
+                    ),
+                    expected,
+                },
+                FramingCase {
+                    name: "a plain delivery whose pre-submit screen records bracketed framing",
+                    value: bracketed_in_pre_submit,
+                    expected,
+                },
+                FramingCase {
+                    name: "a bracketed delivery also citing a plain herdr framing record",
+                    value: citing(
+                        bracketed(),
+                        EXTRA,
+                        evidence_screen(json!([framing_record("prompt", "herdr", "plain")])),
+                    ),
+                    expected,
+                },
+            ]);
+        }
+
+        #[test]
+        fn bracketed_director_framing_requires_cited_bracketed_and_post_submit_evidence_per_multiplexer()
+         {
+            let expected = "director delivery for codex requires a measured literal_framing";
+            let replaced = |id: &str, screen: Value| {
+                let mut value = bracketed();
+                value["codex"]["screens"][id] = screen;
+                value
+            };
+            let mut uncited = bracketed();
+            director_mut(&mut uncited)["fixture_ids"] =
+                json!([TMUX_LIMIT, HERDR_LIMIT, TMUX_SUBMIT]);
+            assert_framing_rejections(vec![
+                FramingCase {
+                    name: "no herdr framing record",
+                    value: replaced(
+                        HERDR_SUBMIT,
+                        evidence_screen(json!([post_submit_record("prompt", "herdr")])),
+                    ),
+                    expected,
+                },
+                FramingCase {
+                    name: "no herdr post_submit record",
+                    value: replaced(
+                        HERDR_SUBMIT,
+                        evidence_screen(json!([framing_record(
+                            "prompt",
+                            "herdr",
+                            "bracketed_paste"
+                        )])),
+                    ),
+                    expected,
+                },
+                FramingCase {
+                    name: "no tmux post_submit record",
+                    value: replaced(
+                        TMUX_SUBMIT,
+                        evidence_screen(json!([framing_record(
+                            "prompt",
+                            "tmux",
+                            "bracketed_paste"
+                        )])),
+                    ),
+                    expected,
+                },
+                FramingCase {
+                    name: "an uncited herdr post-submit screen",
+                    value: uncited,
+                    expected,
+                },
+                FramingCase {
+                    name: "herdr evidence recorded for tmux",
+                    value: replaced(HERDR_SUBMIT, submit_screen("tmux", "bracketed_paste")),
+                    expected,
+                },
+                FramingCase {
+                    name: "herdr evidence recorded for exec",
+                    value: replaced(
+                        HERDR_SUBMIT,
+                        evidence_screen(json!([
+                            framing_record("exec", "herdr", "bracketed_paste"),
+                            post_submit_record("exec", "herdr")
+                        ])),
+                    ),
+                    expected,
+                },
+            ]);
         }
     }
 

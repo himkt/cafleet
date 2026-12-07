@@ -1666,6 +1666,7 @@
           "claude-suggestion-composer",
           "claude-composer-text"
         ],
+        "literal_framing": "plain",
         "plain_limit": {
           "unit": "scalars",
           "max": 456

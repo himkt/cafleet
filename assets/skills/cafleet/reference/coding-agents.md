@@ -137,7 +137,7 @@ Sources: [OpenAI pricing](https://developers.openai.com/api/docs/pricing) and [C
 
 | Role | Eligible | Basis |
 |---|---|---|
-| Director | `yes` | `goal` `native` (0.162.1); `pane delivery` on tmux 3.8 and herdr 0.9.5 (0.169.0, checked 2026-11-23); a Director pane too small for the full preview receives a shorter preview form, each a wake for one `message poll` |
+| Director | `yes` | `goal` `native` (0.162.1); `pane delivery` on tmux 3.8 and herdr 0.9.5 (0.172.0, checked 2026-12-07); a Director pane too small for the full preview receives a shorter preview form, each a wake for one `message poll` |
 | Member | `yes` | Omitted `--approve-for-me` automatic review; the bundled Codex profile |
 
 ## opencode

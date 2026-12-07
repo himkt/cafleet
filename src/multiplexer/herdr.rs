@@ -1,8 +1,10 @@
+use crate::coding_agent::catalog::LiteralFraming;
 use crate::multiplexer::BackendCore;
 use crate::multiplexer::ColumnTarget;
 use crate::multiplexer::CommandRunner;
 use crate::multiplexer::DirectorCaptureWindow;
 use crate::multiplexer::DirectorScreenCapture;
+use crate::multiplexer::LiteralWrite;
 use crate::multiplexer::Multiplexer;
 use crate::multiplexer::MultiplexerContext;
 use crate::multiplexer::MultiplexerError;
@@ -12,6 +14,7 @@ use crate::multiplexer::PaneOwnership;
 use crate::multiplexer::PaneTarget;
 use crate::multiplexer::ScreenCapture;
 use crate::multiplexer::SpawnedPane;
+use crate::multiplexer::bracketed_paste;
 use crate::multiplexer::layout::ColumnSide;
 use serde_json::Value;
 use std::cell::RefCell;
@@ -422,15 +425,18 @@ impl Multiplexer for HerdrMultiplexer {
         &self,
         pane: &str,
         literal: &str,
+        framing: LiteralFraming,
         _stopped: &dyn Fn() -> bool,
-    ) -> Result<bool, MultiplexerError> {
+    ) -> Result<LiteralWrite, MultiplexerError> {
+        let text = match framing {
+            LiteralFraming::Plain => literal.to_owned(),
+            LiteralFraming::BracketedPaste => bracketed_paste(literal),
+        };
         self.core.acknowledged_run(
-            &self
-                .core
-                .argv(&["herdr", "pane", "send-text", pane, literal]),
+            &self.core.argv(&["herdr", "pane", "send-text", pane, &text]),
             "text",
         )?;
-        Ok(true)
+        Ok(LiteralWrite::Complete)
     }
 
     fn press_submit(&self, pane: &str, submit: &[u8]) -> Result<(), MultiplexerError> {
@@ -1956,7 +1962,9 @@ mod tests {
     }
 
     mod director_pane {
+        use crate::coding_agent::catalog::LiteralFraming;
         use crate::multiplexer::DirectorCaptureWindow;
+        use crate::multiplexer::LiteralWrite;
         use crate::multiplexer::herdr::tests::*;
         use crate::time::Deadline;
         use std::time::Duration;
@@ -2209,6 +2217,78 @@ mod tests {
                     runner.run_argvs(),
                     [herdr(&["pane", "send-text", PANE, &literal])]
                 );
+            }
+        }
+
+        #[test]
+        fn type_literal_until_sends_one_send_text_framed_by_the_requested_framing() {
+            let short = "[cafleet msg 7 from 3 2026-11-23T10:00:00+00:00] hi".to_owned();
+            let long = "あ".repeat(600);
+            for (name, framing, literal, text) in [
+                (
+                    "a plain short literal",
+                    LiteralFraming::Plain,
+                    &short,
+                    short.clone(),
+                ),
+                (
+                    "a plain long literal",
+                    LiteralFraming::Plain,
+                    &long,
+                    long.clone(),
+                ),
+                (
+                    "a bracketed short literal",
+                    LiteralFraming::BracketedPaste,
+                    &short,
+                    format!("\x1b[200~{short}\x1b[201~"),
+                ),
+                (
+                    "a bracketed long literal",
+                    LiteralFraming::BracketedPaste,
+                    &long,
+                    format!("\x1b[200~{long}\x1b[201~"),
+                ),
+            ] {
+                let runner = FakeRunner::with_binary("herdr");
+                runner.succeed(1);
+                let written = on_server(runner.clone())
+                    .type_literal_until(PANE, literal, framing, &|| false)
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                assert!(matches!(written, LiteralWrite::Complete), "{name}");
+                assert_eq!(
+                    runner.run_argvs(),
+                    [herdr(&["pane", "send-text", PANE, &text])],
+                    "{name}"
+                );
+            }
+        }
+
+        #[test]
+        fn bracketed_send_text_failures_report_whether_a_process_may_have_written() {
+            for (name, reply, written) in [
+                (
+                    "send-text failed",
+                    Err(RunError::Failed {
+                        stderr: herdr_error_stderr("server_unavailable"),
+                    }),
+                    true,
+                ),
+                ("send-text timed out", Err(RunError::Timeout), true),
+                (
+                    "send-text not started",
+                    Err(RunError::NotStarted("spawn failed".into())),
+                    false,
+                ),
+            ] {
+                let runner = FakeRunner::with_binary("herdr");
+                runner.respond(reply);
+                let error = on_server(runner.clone())
+                    .type_literal_until(PANE, "short", LiteralFraming::BracketedPaste, &|| false)
+                    .err()
+                    .unwrap_or_else(|| panic!("{name}: the write fails"));
+                assert_eq!(error.submission_started(), written, "{name}: {error}");
+                assert_eq!(runner.run_argvs().len(), 1, "{name}: one process");
             }
         }
 

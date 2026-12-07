@@ -6,12 +6,13 @@ use crate::coding_agent::MatchEvidence;
 use crate::coding_agent::ObservationKind;
 use crate::coding_agent::catalog::CompareOutcome;
 use crate::coding_agent::catalog::DirectorDelivery;
+use crate::coding_agent::catalog::LiteralFraming;
 use crate::coding_agent::detector::DirectorComposerObservation;
 use crate::coding_agent::detector::DirectorQueueEvidence;
 use crate::coding_agent::detector::DirectorTranscriptEvidence;
 use crate::config::Settings;
 use crate::db::{SharedDeadline, with_shared_database_deadline};
-use crate::multiplexer::{DirectorCaptureWindow, Multiplexer, MuxBackend};
+use crate::multiplexer::{DirectorCaptureWindow, LiteralWrite, Multiplexer, MuxBackend};
 use crate::runtime::control::AdmittedControlFrame;
 use crate::runtime::control::ServiceControlRequest;
 use crate::runtime::control::decode_service_request;
@@ -2634,12 +2635,16 @@ impl DirectorSweep {
             }
             _ => return DirectorOutcome::Held(DirectorHold::ComposerBusy),
         }
+        let framing = pane.delivery.literal_framing();
         let line = match crate::runtime::preview::select_rung(
             &target.message,
             typings,
             initial.observation.live.as_ref(),
-            crate::coding_agent::catalog::LiteralFraming::Plain,
-            &|literal| pane.delivery.plain_literal_allowed(literal),
+            framing,
+            &|literal| {
+                framing == LiteralFraming::BracketedPaste
+                    || pane.delivery.plain_literal_allowed(literal)
+            },
         ) {
             crate::runtime::preview::RungSelection::Selected { literal, .. } => literal,
             crate::runtime::preview::RungSelection::ComposerTooSmall => {
@@ -2649,8 +2654,9 @@ impl DirectorSweep {
                 return DirectorOutcome::Held(DirectorHold::ComposerGeometryUnavailable);
             }
         };
+        // The multiplexer write adds any paste markers; comparison uses this unframed literal.
         let [literal, submit] = plan
-            .stages(&line, crate::coding_agent::catalog::LiteralFraming::Plain)
+            .stages(&line, LiteralFraming::Plain)
             .expect("a measured Director prompt plan encodes a plain preview line");
         let literal = String::from_utf8(literal).expect("an encoded preview is UTF-8");
         let required = DIRECTOR_RENDER_SETTLE + DIRECTOR_VERIFICATION + DIRECTOR_WRITE_MARGIN;
@@ -2665,9 +2671,15 @@ impl DirectorSweep {
         if stopped() {
             return DirectorOutcome::NotStarted;
         }
-        match pane.mux.type_literal_until(pane.pane, &literal, &stopped) {
-            Ok(true) => {}
-            Ok(false) => return DirectorOutcome::Uncertain("runner_stopped"),
+        match pane
+            .mux
+            .type_literal_until(pane.pane, &literal, framing, &stopped)
+        {
+            Ok(LiteralWrite::Complete) => {}
+            Ok(LiteralWrite::StoppedUnwritten) => return DirectorOutcome::NotStarted,
+            Ok(LiteralWrite::StoppedPartial) => {
+                return DirectorOutcome::Uncertain("runner_stopped");
+            }
             Err(failure) if failure.submission_started() => {
                 return DirectorOutcome::Uncertain("write_failed");
             }
@@ -9495,10 +9507,15 @@ mod tests {
         const TMUX_LIMIT: &str = "director-tmux-limit";
         const HERDR_LIMIT: &str = "director-herdr-limit";
 
+        const PASTE_START: &str = "\x1b[200~";
+        const PASTE_END: &str = "\x1b[201~";
+
         #[derive(Clone, Debug, PartialEq)]
         enum PaneEvent {
             Capture,
             Type(String),
+            /// One bracketed write, its paste markers included.
+            Paste(String),
             Submit(Vec<u8>),
         }
 
@@ -9513,6 +9530,8 @@ mod tests {
         enum StopAt {
             Capture,
             FirstType,
+            /// The first `set-buffer`, while no pane byte has been written.
+            SetBuffer,
         }
 
         /// The Director's tmux pane behind a fake `tmux` binary: it answers the capture
@@ -9549,11 +9568,58 @@ mod tests {
             /// The first typed chunk replaces the composer with plain output.
             plain_after_type: bool,
             stop_at: Option<(StopAt, Arc<AtomicBool>)>,
+            /// The tmux server's paste buffers by name.
+            buffers: std::collections::HashMap<String, String>,
             events: Vec<PaneEvent>,
             calls: usize,
         }
 
         impl PaneState {
+            /// Delivers one pane write to the composer; a bracketed paste types the text
+            /// between its markers.
+            fn write(&mut self, written: &str) -> Result<String, RunError> {
+                if self.type_not_started {
+                    return Err(RunError::NotStarted(
+                        "literal subprocess did not spawn".into(),
+                    ));
+                }
+                let first = !self
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, PaneEvent::Type(_) | PaneEvent::Paste(_)));
+                let text = match written.strip_prefix(PASTE_START) {
+                    Some(framed) => {
+                        self.events.push(PaneEvent::Paste(written.to_owned()));
+                        framed
+                            .strip_suffix(PASTE_END)
+                            .unwrap_or_else(|| panic!("an unclosed paste frame: {written:?}"))
+                    }
+                    None => {
+                        assert!(
+                            !written.contains('\x1b'),
+                            "a plain write carries no ESC: {written:?}"
+                        );
+                        self.events.push(PaneEvent::Type(written.to_owned()));
+                        written
+                    }
+                };
+                self.typed.push_str(text);
+                if let Some(native) = &mut self.native {
+                    native.type_started();
+                }
+                self.unrendered = self.render_delay;
+                if self.plain_after_type {
+                    self.shown = Shown::Plain;
+                }
+                if let Some(key) = self.human_key_after_type.take() {
+                    self.typed.push_str(key);
+                }
+                if first {
+                    self.stop(StopAt::FirstType);
+                }
+                Ok(String::new())
+            }
+
             /// Each logical row split into rows of the pane width, as tmux shows wrapped text.
             fn rows(&self) -> Vec<String> {
                 let logical: Vec<String> = match self.shown {
@@ -9651,6 +9717,7 @@ mod tests {
                     clip_footer: false,
                     plain_after_type: false,
                     stop_at: None,
+                    buffers: std::collections::HashMap::new(),
                     events: Vec::new(),
                     calls: 0,
                 })))
@@ -9708,11 +9775,12 @@ mod tests {
                 }
             }
 
+            /// Every byte written to the pane: plain chunks and bracketed pastes with their markers.
             fn typed_literals(&self) -> String {
                 self.events()
                     .into_iter()
                     .filter_map(|event| match event {
-                        PaneEvent::Type(chunk) => Some(chunk),
+                        PaneEvent::Type(chunk) | PaneEvent::Paste(chunk) => Some(chunk),
                         _ => None,
                     })
                     .collect()
@@ -9814,30 +9882,35 @@ mod tests {
                         Ok(body)
                     }
                     ["send-keys", "-t", _, "-l", "--", chunk] => {
-                        if state.type_not_started {
-                            return Err(RunError::NotStarted(
-                                "literal subprocess did not spawn".into(),
-                            ));
-                        }
-                        let first = !state
-                            .events
-                            .iter()
-                            .any(|event| matches!(event, PaneEvent::Type(_)));
-                        state.events.push(PaneEvent::Type((*chunk).to_owned()));
-                        state.typed.push_str(chunk);
-                        if let Some(native) = &mut state.native {
-                            native.type_started();
-                        }
-                        state.unrendered = state.render_delay;
-                        if state.plain_after_type {
-                            state.shown = Shown::Plain;
-                        }
-                        if let Some(key) = state.human_key_after_type.take() {
-                            state.typed.push_str(key);
-                        }
-                        if first {
-                            state.stop(StopAt::FirstType);
-                        }
+                        assert!(
+                            argv[2] == "herdr-fake" || !chunk.starts_with(PASTE_START),
+                            "tmux pastes a bracketed literal through a buffer: {argv:?}"
+                        );
+                        state.write(chunk)
+                    }
+                    ["set-buffer", "-b", name, "--", chunk] => {
+                        state
+                            .buffers
+                            .insert((*name).to_owned(), tmux_argument(chunk));
+                        state.stop(StopAt::SetBuffer);
+                        Ok(String::new())
+                    }
+                    ["set-buffer", "-a", "-b", name, "--", chunk] => {
+                        state
+                            .buffers
+                            .get_mut(*name)
+                            .unwrap_or_else(|| panic!("an appended buffer exists: {argv:?}"))
+                            .push_str(&tmux_argument(chunk));
+                        Ok(String::new())
+                    }
+                    ["paste-buffer", "-d", "-r", "-S", "-b", name, "-t", _] => {
+                        let content = state.buffers[*name].clone();
+                        let written = state.write(&content)?;
+                        state.buffers.remove(*name);
+                        Ok(written)
+                    }
+                    ["delete-buffer", "-b", name] => {
+                        state.buffers.remove(*name);
                         Ok(String::new())
                     }
                     ["send-keys", "-t", _, "-H", hex @ ..] => {
@@ -9871,6 +9944,14 @@ mod tests {
                     }
                 }
                 response
+            }
+        }
+
+        /// A tmux command argument as tmux reads it: a trailing `\;` is an escaped semicolon.
+        fn tmux_argument(argument: &str) -> String {
+            match argument.strip_suffix("\\;") {
+                Some(head) => format!("{head};"),
+                None => argument.to_owned(),
             }
         }
 
@@ -9914,6 +9995,7 @@ mod tests {
                     "coverage":"tested",
                     "multiplexers":multiplexers,
                     "rule_ids":[profiles::EMPTY, profiles::SYNTHETIC_TEXT_RULE],
+                    "literal_framing":"plain",
                     "plain_limit":{"unit":"scalars","max":max},
                     "fixture_ids":[TMUX_LIMIT, HERDR_LIMIT]
                 });
@@ -11392,8 +11474,35 @@ mod tests {
                 change(state.native.as_mut().expect("a native Director pane"));
             }
 
+            /// The pane bytes a Director preview of `message` writes on `backend`: one bracketed
+            /// paste for Codex, the plain line for every other backend.
+            fn director_write(
+                backend: CodingAgent,
+                message: &crate::broker::MessageRecord,
+            ) -> String {
+                match backend {
+                    CodingAgent::Codex => bracketed(&line(message)),
+                    CodingAgent::Claude | CodingAgent::Opencode => line(message),
+                }
+            }
+
+            fn assert_written(
+                run: &DirectorRun,
+                backend: CodingAgent,
+                message: &crate::broker::MessageRecord,
+                label: &str,
+            ) {
+                let expected = director_write(backend, message);
+                assert_eq!(run.pane.typed_literals(), expected, "{label}");
+                if backend == CodingAgent::Codex {
+                    assert_eq!(pastes(run), [expected], "{label}: one bracketed paste");
+                } else {
+                    assert!(pastes(run).is_empty(), "{label}: a plain write");
+                }
+            }
+
             fn assert_delivered(run: &DirectorRun, message: &crate::broker::MessageRecord) {
-                assert_eq!(run.pane.typed_literals(), line(message));
+                assert_written(run, CodingAgent::Codex, message, "Codex");
                 assert_eq!(run.pane.submits(), 1);
                 assert_eq!(run.typings(message.message_id), 1);
                 assert!(
@@ -11437,14 +11546,19 @@ mod tests {
                         .pane
                         .events()
                         .into_iter()
-                        .filter(|event| matches!(event, PaneEvent::Type(_) | PaneEvent::Submit(_)))
+                        .filter(|event| {
+                            matches!(
+                                event,
+                                PaneEvent::Type(_) | PaneEvent::Paste(_) | PaneEvent::Submit(_)
+                            )
+                        })
                         .collect();
                     assert_eq!(
                         writes,
                         [
-                            PaneEvent::Type(line(&first)),
+                            PaneEvent::Paste(bracketed(&line(&first))),
                             PaneEvent::Submit(vec![13]),
-                            PaneEvent::Type(line(&second)),
+                            PaneEvent::Paste(bracketed(&line(&second))),
                             PaneEvent::Submit(vec![13]),
                         ],
                         "{mux}"
@@ -11689,7 +11803,7 @@ mod tests {
                 let message = run.report("selector opened after writing");
                 let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
                 run.tick(&mut sweep);
-                assert_eq!(run.pane.typed_literals(), line(&message));
+                assert_written(&run, CodingAgent::Codex, &message, "model selector");
                 assert_eq!(run.typings(message.message_id), 1);
                 assert_eq!(run.pane.submits(), 0);
                 assert!(!run.notified(message.message_id));
@@ -11745,7 +11859,7 @@ mod tests {
                         assert_eq!(reads[0].lock_held, Some(false), "{name}: {reads:?}");
                         assert_eq!(reads[1].lock_held, Some(true), "{name}: {reads:?}");
                     });
-                    assert_eq!(run.pane.typed_literals(), line(&message), "{name}");
+                    assert_written(&run, CodingAgent::Codex, &message, name);
                     assert_eq!(run.typings(message.message_id), 1, "{name}");
                     assert_eq!(run.pane.submits(), submits, "{name}");
                     assert_eq!(run.notified(message.message_id), submits == 1, "{name}");
@@ -11760,7 +11874,7 @@ mod tests {
                     let message = run.report("a staged chat preview");
                     let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
                     run.tick(&mut sweep);
-                    assert_eq!(run.pane.typed_literals(), line(&message), "{backend:?}");
+                    assert_written(&run, backend, &message, &format!("{backend:?}"));
                     assert_eq!(run.typings(message.message_id), 1, "{backend:?}");
                     (run.pane.submits(), run.notified(message.message_id))
                 });
@@ -11785,7 +11899,7 @@ mod tests {
                     let message = run.report("the operator edits this staged preview");
                     let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
                     run.tick(&mut sweep);
-                    assert_eq!(run.pane.typed_literals(), line(&message), "{backend:?}");
+                    assert_written(&run, backend, &message, &format!("{backend:?}"));
                     assert_eq!(run.typings(message.message_id), 1, "{backend:?}");
                     assert_eq!(run.pane.submits(), 0, "{backend:?}");
                     assert!(!run.notified(message.message_id), "{backend:?}");
@@ -11842,10 +11956,167 @@ mod tests {
                     let message = run.report("résumé ready");
                     let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
                     run.tick(&mut sweep);
-                    assert_eq!(run.pane.typed_literals(), line(&message), "{name}");
+                    assert_written(&run, CodingAgent::Codex, &message, name);
                     assert_eq!(run.typings(message.message_id), 1, "{name}");
                     assert_eq!(run.pane.submits(), submits, "{name}");
                     assert_eq!(run.notified(message.message_id), submits == 1, "{name}");
+                }
+            }
+
+            fn bracketed(literal: &str) -> String {
+                format!("{PASTE_START}{literal}{PASTE_END}")
+            }
+
+            fn pastes(run: &DirectorRun) -> Vec<String> {
+                run.pane
+                    .events()
+                    .into_iter()
+                    .filter_map(|event| match event {
+                        PaneEvent::Paste(written) => Some(written),
+                        _ => None,
+                    })
+                    .collect()
+            }
+
+            /// A body whose full preview line is about 1100 bytes of ASCII with word breaks.
+            fn long_body() -> String {
+                "lorem ipsum ".repeat(87).trim_end().to_owned()
+            }
+
+            /// A 40×120 native Codex Director pane on `mux`.
+            fn codex_40x120(mux: &str) -> DirectorRun {
+                let mut run = native_run(CodingAgent::Codex);
+                if mux == "herdr" {
+                    run.on_herdr(40, 120, 120);
+                } else {
+                    run.pane.state().height = 40;
+                }
+                run
+            }
+
+            #[test]
+            fn a_bracketed_codex_preview_above_1024_bytes_takes_the_full_rung_in_one_paste() {
+                for mux in ["tmux", "herdr"] {
+                    for (render, paint) in [
+                        ("wrapped", None),
+                        ("collapsed", Some(Paint::CollapsedPaste(0))),
+                    ] {
+                        let name = format!("{mux}: {render}");
+                        let mut run = codex_40x120(mux);
+                        with_native(&run, |pane| pane.on_type = paint);
+                        let message = run.report(&long_body());
+                        let full = line(&message);
+                        assert!(
+                            full.len() > 1024 && full.len() < 1200,
+                            "{name}: the full rung is about 1100 bytes: {}",
+                            full.len()
+                        );
+                        let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
+                        run.tick(&mut sweep);
+                        assert_eq!(pastes(&run), [bracketed(&full)], "{name}");
+                        assert_eq!(run.pane.typed_literals(), bracketed(&full), "{name}");
+                        assert_eq!(run.pane.submits(), 1, "{name}");
+                        assert_eq!(run.typings(message.message_id), 1, "{name}");
+                        assert!(
+                            run.notified(message.message_id),
+                            "{name}: {:?}",
+                            run.director_diagnostics()
+                        );
+                        with_native(&run, |pane| {
+                            assert_eq!(
+                                pane.submitted_literals,
+                                std::slice::from_ref(&full),
+                                "{name}"
+                            );
+                        });
+                        assert!(run.pane.state().buffers.is_empty(), "{name}");
+                    }
+                }
+            }
+
+            #[test]
+            fn a_bracketed_codex_paste_placeholder_submits_only_with_the_exact_scalar_count() {
+                for mux in ["tmux", "herdr"] {
+                    for (render, paint, submits) in [
+                        ("matching count", Paint::CollapsedPaste(0), 1),
+                        ("wrong count", Paint::CollapsedPaste(-1), 0),
+                        ("foreign placeholder", Paint::ForeignPaste, 0),
+                    ] {
+                        let name = format!("{mux}: {render}");
+                        let mut run = codex_40x120(mux);
+                        with_native(&run, |pane| pane.on_type = Some(paint));
+                        let message = run.report(&long_body());
+                        let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
+                        run.tick(&mut sweep);
+                        assert_eq!(pastes(&run), [bracketed(&line(&message))], "{name}");
+                        assert_eq!(run.typings(message.message_id), 1, "{name}");
+                        assert_eq!(run.pane.submits(), submits, "{name}");
+                        assert_eq!(run.notified(message.message_id), submits == 1, "{name}");
+                    }
+                }
+            }
+
+            #[test]
+            fn a_stop_while_the_tmux_buffer_is_built_writes_no_pane_byte_and_releases_the_typing() {
+                let mut run = codex_40x120("tmux");
+                let message = run.report(&long_body());
+                run.pane.state().stop_at = Some((StopAt::SetBuffer, run.stop.clone()));
+                let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
+                run.tick(&mut sweep);
+                assert!(run.stop.load(Ordering::Acquire), "the stop fired");
+                assert!(run.pane.typed_literals().is_empty(), "zero pane bytes");
+                assert_eq!(run.pane.submits(), 0);
+                assert_eq!(run.typings(message.message_id), 0, "the typing is released");
+                assert!(!run.notified(message.message_id));
+                assert!(
+                    run.pane.state().buffers.is_empty(),
+                    "the built buffer is deleted"
+                );
+                assert!(
+                    !run.director_diagnostics()
+                        .iter()
+                        .any(|(diagnostic, _)| diagnostic.contains("uncertain")),
+                    "{:?}",
+                    run.director_diagnostics()
+                );
+            }
+
+            #[test]
+            fn a_bundled_claude_director_preview_stays_plain_and_within_its_limit() {
+                let catalog = ProfileCatalog::bundled();
+                let delivery = catalog
+                    .director_delivery(CodingAgent::Claude)
+                    .expect("the bundled Claude profile offers Director delivery");
+                for mux in ["tmux", "herdr"] {
+                    let mut run = native_run(CodingAgent::Claude);
+                    if mux == "herdr" {
+                        run.on_herdr(60, 120, 120);
+                    }
+                    with_native(&run, |pane| {
+                        pane.transcript_history = true;
+                        pane.on_submit = Some(Paint::ClaudeTranscript);
+                    });
+                    let message = run.report(&"lorem ipsum ".repeat(60));
+                    assert!(
+                        !delivery.plain_literal_allowed(&line(&message)),
+                        "{mux}: the full rung exceeds the Claude plain limit"
+                    );
+                    let mut sweep = run.sweep(catalog.clone());
+                    run.tick(&mut sweep);
+                    let typed = run.pane.typed_literals();
+                    assert!(pastes(&run).is_empty(), "{mux}: no bracketed paste");
+                    assert!(!typed.contains('\x1b'), "{mux}: no paste marker");
+                    assert!(!typed.is_empty(), "{mux}: a rung is typed");
+                    assert_ne!(typed, line(&message), "{mux}: not the full rung");
+                    assert!(
+                        delivery.plain_literal_allowed(&typed),
+                        "{mux}: the typed rung fits the plain limit"
+                    );
+                    assert!(
+                        run.notified(message.message_id),
+                        "{mux}: {:?}",
+                        run.director_diagnostics()
+                    );
                 }
             }
 

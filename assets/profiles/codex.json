@@ -133,7 +133,13 @@
           "codex-0.169.0-director-busy-herdr-120-1",
           "codex-0.169.0-director-busy-tmux-120-1",
           "codex-0.169.0-director-idle-empty-herdr-120-1",
-          "codex-0.169.0-director-idle-empty-tmux-120-1"
+          "codex-0.169.0-director-idle-empty-tmux-120-1",
+          "codex-0.172.0-director-idle-empty-tmux-120-1",
+          "codex-0.172.0-director-idle-empty-herdr-120-1",
+          "codex-0.172.0-director-busy-tmux-120-1",
+          "codex-0.172.0-director-busy-herdr-120-1",
+          "codex-0.172.0-director-paste-4000-post-submit-tmux-120-1",
+          "codex-0.172.0-director-paste-4000-post-submit-herdr-120-1"
         ]
       },
       {
@@ -163,12 +169,14 @@
         "fixture_ids": [
           "codex-0.169.0-director-one-herdr-120-1",
           "codex-0.169.0-director-one-tmux-120-1",
-          "codex-0.169.0-director-plain-1024-herdr-120-1",
-          "codex-0.169.0-director-plain-1024-tmux-120-1",
           "codex-0.169.0-director-wrap-herdr-120-1",
           "codex-0.169.0-director-wrap-tmux-120-1",
-          "codex-0.169.0-director-plain-1024-herdr-81-1",
-          "codex-0.169.0-director-plain-1024-tmux-80-1"
+          "codex-0.172.0-director-one-tmux-120-1",
+          "codex-0.172.0-director-one-herdr-120-1",
+          "codex-0.172.0-director-wrap-tmux-120-1",
+          "codex-0.172.0-director-wrap-herdr-120-1",
+          "codex-0.172.0-director-paste-4000-tmux-120-1",
+          "codex-0.172.0-director-paste-4000-herdr-120-1"
         ]
       }
     ],
@@ -506,23 +514,21 @@
           "codex-suggestion-composer",
           "codex-composer-text"
         ],
-        "plain_limit": {
-          "unit": "bytes",
-          "max": 1024
-        },
+        "literal_framing": "bracketed_paste",
+        "plain_limit": null,
         "fixture_ids": [
-          "codex-0.169.0-director-busy-herdr-120-1",
-          "codex-0.169.0-director-busy-tmux-120-1",
-          "codex-0.169.0-director-idle-empty-herdr-120-1",
-          "codex-0.169.0-director-idle-empty-tmux-120-1",
-          "codex-0.169.0-director-one-herdr-120-1",
-          "codex-0.169.0-director-one-tmux-120-1",
-          "codex-0.169.0-director-plain-1024-herdr-120-1",
-          "codex-0.169.0-director-plain-1024-herdr-81-1",
-          "codex-0.169.0-director-plain-1024-tmux-120-1",
-          "codex-0.169.0-director-plain-1024-tmux-80-1",
-          "codex-0.169.0-director-wrap-herdr-120-1",
-          "codex-0.169.0-director-wrap-tmux-120-1"
+          "codex-0.172.0-director-busy-herdr-120-1",
+          "codex-0.172.0-director-busy-tmux-120-1",
+          "codex-0.172.0-director-idle-empty-herdr-120-1",
+          "codex-0.172.0-director-idle-empty-tmux-120-1",
+          "codex-0.172.0-director-one-herdr-120-1",
+          "codex-0.172.0-director-one-tmux-120-1",
+          "codex-0.172.0-director-paste-4000-herdr-120-1",
+          "codex-0.172.0-director-paste-4000-post-submit-herdr-120-1",
+          "codex-0.172.0-director-paste-4000-post-submit-tmux-120-1",
+          "codex-0.172.0-director-paste-4000-tmux-120-1",
+          "codex-0.172.0-director-wrap-herdr-120-1",
+          "codex-0.172.0-director-wrap-tmux-120-1"
         ]
       }
     }
@@ -17418,297 +17424,6 @@
         "answers": {}
       }
     },
-    "codex-0.169.0-director-plain-1024-tmux-120-1": {
-      "native_version": "0.169.0",
-      "composer_evidence": [
-        {
-          "operation": "prompt",
-          "multiplexer": "tmux",
-          "kind": "unsubmitted_literal",
-          "expected_literal": {
-            "repeat": "a",
-            "count": 1024,
-            "prefix": ""
-          }
-        }
-      ],
-      "rows": 39,
-      "cols": 120,
-      "alternate_screen": true,
-      "screen_seq": 1,
-      "cursor_row": 35,
-      "cursor_col": 90,
-      "lines": [
-        "╭───────────────────────────────────────────────────────────────╮                                                       ",
-        "│ ✨ Update available! 0.169.0 -> 0.171.0                       │                                                       ",
-        "│ See https://github.com/openai/codex for installation options. │                                                       ",
-        "│                                                               │                                                       ",
-        "│ See full release notes:                                       │                                                       ",
-        "│ https://github.com/openai/codex/releases/latest               │                                                       ",
-        "╰───────────────────────────────────────────────────────────────╯                                                       ",
-        "                              ",
-        "                              ",
-        "  >_ OpenAI Codex (v0.169.0)  ",
-        "",
-        "  permissions: YOLO mode                                                                                                ",
-        "                                                                                                                        ",
-        "                                                                                                                        ",
-        "                                                                                                                        ",
-        "                                                                                                                        ",
-        "                                                                                                                        ",
-        "                                                                                                                        ",
-        "                                                                                                                        ",
-        "                                                                                                                        ",
-        "                                                                                                                        ",
-        "                                                                                                                        ",
-        "                                                                                                                        ",
-        "                                                                                                                        ",
-        "                                                                                                                        ",
-        "                                                                                                                        ",
-        "                                                                                                                        ",
-        "› aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
-        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
-        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
-        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
-        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
-        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
-        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
-        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
-        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa                              ",
-        "                                                                                                                        ",
-        "",
-        ""
-      ],
-      "masked_rows": [
-        {
-          "row": 10,
-          "reason": "reviewed_privacy"
-        },
-        {
-          "row": 37,
-          "reason": "reviewed_privacy"
-        },
-        {
-          "row": 38,
-          "reason": "reviewed_privacy"
-        }
-      ],
-      "cell_styles": [
-        {
-          "row": 0,
-          "start_col": 0,
-          "end_col": 65,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 1,
-          "start_col": 0,
-          "end_col": 2,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 1,
-          "start_col": 2,
-          "end_col": 22,
-          "faint": false,
-          "foreground": {
-            "kind": "rgb",
-            "r": 99,
-            "g": 168,
-            "b": 248
-          }
-        },
-        {
-          "row": 1,
-          "start_col": 41,
-          "end_col": 65,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 2,
-          "start_col": 0,
-          "end_col": 2,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 2,
-          "start_col": 6,
-          "end_col": 37,
-          "faint": false,
-          "foreground": {
-            "kind": "rgb",
-            "r": 99,
-            "g": 168,
-            "b": 248
-          }
-        },
-        {
-          "row": 2,
-          "start_col": 63,
-          "end_col": 65,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 3,
-          "start_col": 0,
-          "end_col": 65,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 4,
-          "start_col": 0,
-          "end_col": 2,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 4,
-          "start_col": 25,
-          "end_col": 65,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 5,
-          "start_col": 0,
-          "end_col": 2,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 5,
-          "start_col": 2,
-          "end_col": 49,
-          "faint": false,
-          "foreground": {
-            "kind": "rgb",
-            "r": 99,
-            "g": 168,
-            "b": 248
-          }
-        },
-        {
-          "row": 5,
-          "start_col": 49,
-          "end_col": 65,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 6,
-          "start_col": 0,
-          "end_col": 65,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 9,
-          "start_col": 2,
-          "end_col": 5,
-          "faint": false,
-          "foreground": {
-            "kind": "rgb",
-            "r": 99,
-            "g": 168,
-            "b": 248
-          }
-        },
-        {
-          "row": 9,
-          "start_col": 17,
-          "end_col": 28,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 11,
-          "start_col": 0,
-          "end_col": 15,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 11,
-          "start_col": 15,
-          "end_col": 24,
-          "faint": false,
-          "foreground": {
-            "kind": "indexed",
-            "index": 5
-          }
-        }
-      ],
-      "expected_observation": {
-        "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
-          "operation": null,
-          "choices": null,
-          "verified_noninteraction": false,
-          "continues_rule_id": null
-        },
-        "director": {
-          "kind": "composer_text",
-          "rule_id": "codex-composer-text",
-          "match_evidence": "complete",
-          "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
-          "continues_rule_id": null
-        },
-        "composer_text": {
-          "mode_prefix": "!",
-          "segments": [
-            {
-              "kind": "text",
-              "items": [
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                {
-                  "break": true
-                },
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                {
-                  "break": true
-                },
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                {
-                  "break": true
-                },
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                {
-                  "break": true
-                },
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                {
-                  "break": true
-                },
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                {
-                  "break": true
-                },
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                {
-                  "break": true
-                },
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                {
-                  "break": true
-                },
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-              ]
-            }
-          ]
-        },
-        "answers": {}
-      }
-    },
     "codex-0.169.0-director-busy-tmux-120-1": {
       "native_version": "0.169.0",
       "rows": 39,
@@ -18841,299 +18556,6 @@
                   "break": true
                 },
                 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-              ]
-            }
-          ]
-        },
-        "answers": {}
-      }
-    },
-    "codex-0.169.0-director-plain-1024-herdr-120-1": {
-      "native_version": "0.169.0",
-      "composer_evidence": [
-        {
-          "operation": "prompt",
-          "multiplexer": "herdr",
-          "kind": "unsubmitted_literal",
-          "expected_literal": {
-            "repeat": "a",
-            "count": 1024,
-            "prefix": ""
-          }
-        }
-      ],
-      "rows": 40,
-      "cols": 120,
-      "alternate_screen": null,
-      "screen_seq": 1,
-      "cursor_row": null,
-      "cursor_col": null,
-      "lines": [
-        "╭───────────────────────────────────────────────────────────────╮",
-        "│ ✨ Update available! 0.169.0 -> 0.171.0                       │",
-        "│ See https://github.com/openai/codex for installation options. │",
-        "│                                                               │",
-        "│ See full release notes:                                       │",
-        "│ https://github.com/openai/codex/releases/latest               │",
-        "╰───────────────────────────────────────────────────────────────╯",
-        " ",
-        " ",
-        "  >_ OpenAI Codex (v0.169.0)",
-        "",
-        "  permissions: YOLO mode",
-        " ",
-        " ",
-        " ",
-        " ",
-        " ",
-        " ",
-        " ",
-        " ",
-        " ",
-        " ",
-        " ",
-        " ",
-        " ",
-        " ",
-        " ",
-        " ",
-        "› aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        " ",
-        "",
-        ""
-      ],
-      "masked_rows": [
-        {
-          "row": 10,
-          "reason": "reviewed_privacy"
-        },
-        {
-          "row": 38,
-          "reason": "reviewed_privacy"
-        },
-        {
-          "row": 39,
-          "reason": "reviewed_privacy"
-        }
-      ],
-      "cell_styles": [
-        {
-          "row": 0,
-          "start_col": 0,
-          "end_col": 65,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 1,
-          "start_col": 0,
-          "end_col": 2,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 1,
-          "start_col": 2,
-          "end_col": 22,
-          "faint": false,
-          "foreground": {
-            "kind": "rgb",
-            "r": 99,
-            "g": 168,
-            "b": 248
-          }
-        },
-        {
-          "row": 1,
-          "start_col": 41,
-          "end_col": 65,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 2,
-          "start_col": 0,
-          "end_col": 2,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 2,
-          "start_col": 6,
-          "end_col": 37,
-          "faint": false,
-          "foreground": {
-            "kind": "rgb",
-            "r": 99,
-            "g": 168,
-            "b": 248
-          }
-        },
-        {
-          "row": 2,
-          "start_col": 63,
-          "end_col": 65,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 3,
-          "start_col": 0,
-          "end_col": 65,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 4,
-          "start_col": 0,
-          "end_col": 2,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 4,
-          "start_col": 25,
-          "end_col": 65,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 5,
-          "start_col": 0,
-          "end_col": 2,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 5,
-          "start_col": 2,
-          "end_col": 49,
-          "faint": false,
-          "foreground": {
-            "kind": "rgb",
-            "r": 99,
-            "g": 168,
-            "b": 248
-          }
-        },
-        {
-          "row": 5,
-          "start_col": 49,
-          "end_col": 65,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 6,
-          "start_col": 0,
-          "end_col": 65,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 9,
-          "start_col": 2,
-          "end_col": 5,
-          "faint": false,
-          "foreground": {
-            "kind": "rgb",
-            "r": 99,
-            "g": 168,
-            "b": 248
-          }
-        },
-        {
-          "row": 9,
-          "start_col": 17,
-          "end_col": 28,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 11,
-          "start_col": 0,
-          "end_col": 15,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 11,
-          "start_col": 15,
-          "end_col": 24,
-          "faint": false,
-          "foreground": {
-            "kind": "indexed",
-            "index": 5
-          }
-        }
-      ],
-      "multiplexer": "herdr",
-      "expected_observation": {
-        "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
-          "operation": null,
-          "choices": null,
-          "verified_noninteraction": false,
-          "continues_rule_id": null
-        },
-        "director": {
-          "kind": "composer_text",
-          "rule_id": "codex-composer-text",
-          "match_evidence": "complete",
-          "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
-          "continues_rule_id": null
-        },
-        "composer_text": {
-          "mode_prefix": "!",
-          "segments": [
-            {
-              "kind": "text",
-              "items": [
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                {
-                  "break": true
-                },
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                {
-                  "break": true
-                },
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                {
-                  "break": true
-                },
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                {
-                  "break": true
-                },
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                {
-                  "break": true
-                },
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                {
-                  "break": true
-                },
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                {
-                  "break": true
-                },
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                {
-                  "break": true
-                },
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
               ]
             }
           ]
@@ -20428,479 +19850,6 @@
                   "break": true
                 },
                 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-              ]
-            }
-          ]
-        },
-        "answers": {}
-      }
-    },
-    "codex-0.169.0-director-plain-1024-tmux-80-1": {
-      "native_version": "0.169.0",
-      "composer_evidence": [
-        {
-          "operation": "prompt",
-          "multiplexer": "tmux",
-          "kind": "unsubmitted_literal",
-          "expected_literal": {
-            "repeat": "a",
-            "count": 1024,
-            "prefix": ""
-          }
-        }
-      ],
-      "rows": 24,
-      "cols": 80,
-      "alternate_screen": true,
-      "screen_seq": 1,
-      "cursor_row": 19,
-      "cursor_col": 29,
-      "lines": [
-        "╭───────────────────────────────────────────────────────────────╮               ",
-        "│ ✨ Update available! 0.169.0 -> 0.171.0                       │               ",
-        "│ See https://github.com/openai/codex for installation options. │               ",
-        "│                                                               │               ",
-        "│ See full release notes:                                       │               ",
-        "│ https://github.com/openai/codex/releases/latest               │               ",
-        "╰───────────────────────────────────────────────────────────────╯               ",
-        "                    ",
-        "                    ",
-        "  >_ OpenAI Codex (v0.169.0)            ",
-        "",
-        "  permissions: YOLO mode                ",
-        "                    ",
-        "                    ",
-        "                    ",
-        "                    ",
-        "                    ",
-        "                    ",
-        "                                        ",
-        "› [Pasted Content 1024 chars]           ",
-        "                                                                                ",
-        "",
-        "",
-        "  used                                  "
-      ],
-      "masked_rows": [
-        {
-          "row": 10,
-          "reason": "reviewed_privacy"
-        },
-        {
-          "row": 21,
-          "reason": "reviewed_privacy"
-        },
-        {
-          "row": 22,
-          "reason": "reviewed_privacy"
-        }
-      ],
-      "cell_styles": [
-        {
-          "row": 0,
-          "start_col": 0,
-          "end_col": 65,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 1,
-          "start_col": 0,
-          "end_col": 2,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 1,
-          "start_col": 2,
-          "end_col": 22,
-          "faint": false,
-          "foreground": {
-            "kind": "rgb",
-            "r": 99,
-            "g": 168,
-            "b": 248
-          }
-        },
-        {
-          "row": 1,
-          "start_col": 41,
-          "end_col": 65,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 2,
-          "start_col": 0,
-          "end_col": 2,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 2,
-          "start_col": 6,
-          "end_col": 37,
-          "faint": false,
-          "foreground": {
-            "kind": "rgb",
-            "r": 99,
-            "g": 168,
-            "b": 248
-          }
-        },
-        {
-          "row": 2,
-          "start_col": 63,
-          "end_col": 65,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 3,
-          "start_col": 0,
-          "end_col": 65,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 4,
-          "start_col": 0,
-          "end_col": 2,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 4,
-          "start_col": 25,
-          "end_col": 65,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 5,
-          "start_col": 0,
-          "end_col": 2,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 5,
-          "start_col": 2,
-          "end_col": 49,
-          "faint": false,
-          "foreground": {
-            "kind": "rgb",
-            "r": 99,
-            "g": 168,
-            "b": 248
-          }
-        },
-        {
-          "row": 5,
-          "start_col": 49,
-          "end_col": 65,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 6,
-          "start_col": 0,
-          "end_col": 65,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 9,
-          "start_col": 2,
-          "end_col": 5,
-          "faint": false,
-          "foreground": {
-            "kind": "rgb",
-            "r": 99,
-            "g": 168,
-            "b": 248
-          }
-        },
-        {
-          "row": 9,
-          "start_col": 17,
-          "end_col": 28,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 11,
-          "start_col": 0,
-          "end_col": 15,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 11,
-          "start_col": 15,
-          "end_col": 24,
-          "faint": false,
-          "foreground": {
-            "kind": "indexed",
-            "index": 5
-          }
-        },
-        {
-          "row": 19,
-          "start_col": 2,
-          "end_col": 29,
-          "faint": false,
-          "foreground": {
-            "kind": "indexed",
-            "index": 6
-          }
-        },
-        {
-          "row": 23,
-          "start_col": 2,
-          "end_col": 6,
-          "faint": false,
-          "foreground": {
-            "kind": "rgb",
-            "r": 242,
-            "g": 181,
-            "b": 144
-          }
-        }
-      ],
-      "expected_observation": {
-        "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
-          "operation": null,
-          "choices": null,
-          "verified_noninteraction": false,
-          "continues_rule_id": null
-        },
-        "director": {
-          "kind": "composer_text",
-          "rule_id": "codex-composer-text",
-          "match_evidence": "complete",
-          "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
-          "continues_rule_id": null
-        },
-        "composer_text": {
-          "mode_prefix": "!",
-          "segments": [
-            {
-              "kind": "scalars",
-              "count": 1024
-            }
-          ]
-        },
-        "answers": {}
-      }
-    },
-    "codex-0.169.0-director-plain-1024-herdr-81-1": {
-      "native_version": "0.169.0",
-      "composer_evidence": [
-        {
-          "operation": "prompt",
-          "multiplexer": "herdr",
-          "kind": "unsubmitted_literal",
-          "expected_literal": {
-            "repeat": "a",
-            "count": 1024,
-            "prefix": ""
-          }
-        }
-      ],
-      "rows": 24,
-      "cols": 81,
-      "alternate_screen": null,
-      "screen_seq": 1,
-      "cursor_row": null,
-      "cursor_col": null,
-      "lines": [
-        "│ https://github.com/openai/codex/releases/latest               │",
-        "╰───────────────────────────────────────────────────────────────╯",
-        " ",
-        " ",
-        "  >_ OpenAI Codex (v0.169.0)",
-        "",
-        "  permissions: YOLO mode",
-        " ",
-        " ",
-        "› aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "  aaaaaaaaaaaaaaaaaaaaaaa",
-        " "
-      ],
-      "masked_rows": [
-        {
-          "row": 5,
-          "reason": "reviewed_privacy"
-        }
-      ],
-      "cell_styles": [
-        {
-          "row": 0,
-          "start_col": 0,
-          "end_col": 2,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 0,
-          "start_col": 2,
-          "end_col": 49,
-          "faint": false,
-          "foreground": {
-            "kind": "rgb",
-            "r": 99,
-            "g": 168,
-            "b": 248
-          }
-        },
-        {
-          "row": 0,
-          "start_col": 49,
-          "end_col": 65,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 1,
-          "start_col": 0,
-          "end_col": 65,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 4,
-          "start_col": 2,
-          "end_col": 5,
-          "faint": false,
-          "foreground": {
-            "kind": "rgb",
-            "r": 99,
-            "g": 168,
-            "b": 248
-          }
-        },
-        {
-          "row": 4,
-          "start_col": 17,
-          "end_col": 28,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 6,
-          "start_col": 0,
-          "end_col": 15,
-          "faint": true,
-          "foreground": null
-        },
-        {
-          "row": 6,
-          "start_col": 15,
-          "end_col": 24,
-          "faint": false,
-          "foreground": {
-            "kind": "indexed",
-            "index": 5
-          }
-        }
-      ],
-      "multiplexer": "herdr",
-      "expected_observation": {
-        "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
-          "operation": null,
-          "choices": null,
-          "verified_noninteraction": false,
-          "continues_rule_id": null
-        },
-        "director": {
-          "kind": "composer_text",
-          "rule_id": "codex-composer-text",
-          "match_evidence": "complete",
-          "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
-          "continues_rule_id": null
-        },
-        "composer_text": {
-          "mode_prefix": "!",
-          "segments": [
-            {
-              "kind": "text",
-              "items": [
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                {
-                  "break": true
-                },
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                {
-                  "break": true
-                },
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                {
-                  "break": true
-                },
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                {
-                  "break": true
-                },
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                {
-                  "break": true
-                },
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                {
-                  "break": true
-                },
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                {
-                  "break": true
-                },
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                {
-                  "break": true
-                },
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                {
-                  "break": true
-                },
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                {
-                  "break": true
-                },
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                {
-                  "break": true
-                },
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                {
-                  "break": true
-                },
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                {
-                  "break": true
-                },
-                "aaaaaaaaaaaaaaaaaaaaaaa"
               ]
             }
           ]
@@ -33889,6 +32838,5195 @@
                   "break": true
                 },
                 "w076 w077 w078 w079 w080 w081 w082 w083 w084 w085 w086 w087 w088 w089 w090"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      }
+    },
+    "codex-0.172.0-director-idle-empty-tmux-120-1": {
+      "native_version": "0.172.0",
+      "rows": 39,
+      "cols": 120,
+      "alternate_screen": true,
+      "screen_seq": 1,
+      "cursor_row": 35,
+      "cursor_col": 2,
+      "lines": [
+        "╭───────────────────────────────────────────────────────────────╮                                                       ",
+        "│ ✨ Update available! 0.172.0 -> 0.174.0                       │                                                       ",
+        "│ See https://github.com/openai/codex for installation options. │                                                       ",
+        "│                                                               │                                                       ",
+        "│ See full release notes:                                       │                                                       ",
+        "│ https://github.com/openai/codex/releases/latest               │                                                       ",
+        "╰───────────────────────────────────────────────────────────────╯                                                       ",
+        "                              ",
+        "                              ",
+        "  >_ OpenAI Codex (v0.172.0)  ",
+        "",
+        "  permissions: YOLO mode                                                                                                ",
+        "                                                                                                                        ",
+        "  To get started, describe a task or try one of these commands:                                                         ",
+        "                                                                                                                        ",
+        "  /init - create an AGENTS.md file with instructions for Codex                                                          ",
+        "  /status - show current session configuration                                                                          ",
+        "  /permissions - choose what Codex is allowed to do                                                                     ",
+        "  /model - choose what model and reasoning effort to use                                                                ",
+        "  /review - review any changes and find issues                                                                          ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                              ",
+        "                              ",
+        "                              ",
+        "                              ",
+        "                              ",
+        "                              ",
+        "                              ",
+        "› Ask Codex to do anything    ",
+        "                              ",
+        "",
+        "  ← for agents · ? for shortcuts                                                               ⚠ 1 warning · f2 to view "
+      ],
+      "masked_rows": [
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 37,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 0,
+          "start_col": 0,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 1,
+          "start_col": 2,
+          "end_col": 22,
+          "faint": false,
+          "foreground": {
+            "b": 248,
+            "g": 168,
+            "kind": "rgb",
+            "r": 99
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 41,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 2,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 2,
+          "start_col": 6,
+          "end_col": 37,
+          "faint": false,
+          "foreground": {
+            "b": 248,
+            "g": 168,
+            "kind": "rgb",
+            "r": 99
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 63,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 4,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 4,
+          "start_col": 25,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 5,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 5,
+          "start_col": 2,
+          "end_col": 49,
+          "faint": false,
+          "foreground": {
+            "b": 248,
+            "g": 168,
+            "kind": "rgb",
+            "r": 99
+          }
+        },
+        {
+          "row": 5,
+          "start_col": 49,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 9,
+          "start_col": 2,
+          "end_col": 5,
+          "faint": false,
+          "foreground": {
+            "b": 248,
+            "g": 168,
+            "kind": "rgb",
+            "r": 99
+          }
+        },
+        {
+          "row": 9,
+          "start_col": 17,
+          "end_col": 28,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 11,
+          "start_col": 15,
+          "end_col": 24,
+          "faint": false,
+          "foreground": {
+            "index": 5,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 13,
+          "start_col": 0,
+          "end_col": 63,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 15,
+          "start_col": 7,
+          "end_col": 62,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 16,
+          "start_col": 9,
+          "end_col": 46,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 17,
+          "start_col": 14,
+          "end_col": 51,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 18,
+          "start_col": 8,
+          "end_col": 56,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 19,
+          "start_col": 9,
+          "end_col": 46,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 35,
+          "start_col": 2,
+          "end_col": 26,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 38,
+          "start_col": 97,
+          "end_col": 106,
+          "faint": false,
+          "foreground": {
+            "b": 103,
+            "g": 167,
+            "kind": "rgb",
+            "r": 196
+          }
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_empty",
+          "rule_id": "codex-suggestion-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_empty",
+          "rule_id": "codex-suggestion-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "Ask Codex to do anything"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      }
+    },
+    "codex-0.172.0-director-idle-empty-herdr-120-1": {
+      "native_version": "0.172.0",
+      "rows": 40,
+      "cols": 120,
+      "alternate_screen": null,
+      "screen_seq": 1,
+      "cursor_row": null,
+      "cursor_col": null,
+      "lines": [
+        "╭───────────────────────────────────────────────────────────────╮",
+        "│ ✨ Update available! 0.172.0 -> 0.174.0                       │",
+        "│ See https://github.com/openai/codex for installation options. │",
+        "│                                                               │",
+        "│ See full release notes:                                       │",
+        "│ https://github.com/openai/codex/releases/latest               │",
+        "╰───────────────────────────────────────────────────────────────╯",
+        " ",
+        " ",
+        "  >_ OpenAI Codex (v0.172.0)",
+        "",
+        "  permissions: YOLO mode",
+        " ",
+        "  To get started, describe a task or try one of these commands:",
+        " ",
+        "  /init - create an AGENTS.md file with instructions for Codex",
+        "  /status - show current session configuration",
+        "  /permissions - choose what Codex is allowed to do",
+        "  /model - choose what model and reasoning effort to use",
+        "  /review - review any changes and find issues",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        "› Ask Codex to do anything",
+        " ",
+        "",
+        "  ← for agents · ? for shortcuts                                                               ⚠ 1 warning · f2 to view"
+      ],
+      "masked_rows": [
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 38,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 0,
+          "start_col": 0,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 1,
+          "start_col": 2,
+          "end_col": 22,
+          "faint": false,
+          "foreground": {
+            "b": 248,
+            "g": 168,
+            "kind": "rgb",
+            "r": 99
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 41,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 2,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 2,
+          "start_col": 6,
+          "end_col": 38,
+          "faint": false,
+          "foreground": {
+            "b": 248,
+            "g": 168,
+            "kind": "rgb",
+            "r": 99
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 63,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 4,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 4,
+          "start_col": 25,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 5,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 5,
+          "start_col": 2,
+          "end_col": 49,
+          "faint": false,
+          "foreground": {
+            "b": 248,
+            "g": 168,
+            "kind": "rgb",
+            "r": 99
+          }
+        },
+        {
+          "row": 5,
+          "start_col": 49,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 9,
+          "start_col": 2,
+          "end_col": 5,
+          "faint": false,
+          "foreground": {
+            "b": 248,
+            "g": 168,
+            "kind": "rgb",
+            "r": 99
+          }
+        },
+        {
+          "row": 9,
+          "start_col": 17,
+          "end_col": 28,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 11,
+          "start_col": 0,
+          "end_col": 15,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 11,
+          "start_col": 15,
+          "end_col": 24,
+          "faint": false,
+          "foreground": {
+            "index": 5,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 13,
+          "start_col": 0,
+          "end_col": 63,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 15,
+          "start_col": 7,
+          "end_col": 62,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 16,
+          "start_col": 9,
+          "end_col": 46,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 17,
+          "start_col": 14,
+          "end_col": 51,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 18,
+          "start_col": 8,
+          "end_col": 56,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 19,
+          "start_col": 9,
+          "end_col": 46,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 36,
+          "start_col": 2,
+          "end_col": 26,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 39,
+          "start_col": 97,
+          "end_col": 107,
+          "faint": false,
+          "foreground": {
+            "b": 103,
+            "g": 167,
+            "kind": "rgb",
+            "r": 196
+          }
+        }
+      ],
+      "multiplexer": "herdr",
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_empty",
+          "rule_id": "codex-suggestion-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_empty",
+          "rule_id": "codex-suggestion-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "Ask Codex to do anything"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      }
+    },
+    "codex-0.172.0-director-busy-tmux-120-1": {
+      "native_version": "0.172.0",
+      "rows": 39,
+      "cols": 120,
+      "alternate_screen": true,
+      "screen_seq": 1,
+      "cursor_row": 35,
+      "cursor_col": 2,
+      "lines": [
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaa                                                                                                ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "• メッセージを受信しました。依頼したい内容を送ってください。                                                            ",
+        "                                                                                                                        ",
+        "  Worked for 3s • 08:45                                                                                                 ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "› Run the shell command sleep 45, then reply OK.                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "• sleep 45 を実行します。                                                                                               ",
+        "                                                                                                                        ",
+        "• Working (2s • esc to interrupt)                                                                                       ",
+        "                              ",
+        "                                                                                                                        ",
+        "› Ask Codex to do anything                                                                                              ",
+        "                              ",
+        "",
+        "  ← for agents · ? for shortcuts                                                               ⚠ 1 warning · f2 to view "
+      ],
+      "masked_rows": [
+        {
+          "row": 37,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_backgrounds": [
+        {
+          "row": 0,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 26,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 27,
+          "start_col": 2,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 0,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 4,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 5,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 7,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 8,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 9,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 10,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 11,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 12,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 13,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 14,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 15,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 16,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 17,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 18,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 19,
+          "start_col": 0,
+          "end_col": 24,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 20,
+          "start_col": 0,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 22,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 24,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 26,
+          "start_col": 0,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 27,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 27,
+          "start_col": 2,
+          "end_col": 48,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 28,
+          "start_col": 0,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 30,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 30,
+          "start_col": 2,
+          "end_col": 10,
+          "faint": false,
+          "foreground": {
+            "b": 161,
+            "g": 227,
+            "kind": "rgb",
+            "r": 166
+          }
+        },
+        {
+          "row": 32,
+          "start_col": 0,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "b": 231,
+            "g": 231,
+            "kind": "rgb",
+            "r": 231
+          }
+        },
+        {
+          "row": 32,
+          "start_col": 2,
+          "end_col": 9,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 32,
+          "start_col": 10,
+          "end_col": 16,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 32,
+          "start_col": 19,
+          "end_col": 33,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 35,
+          "start_col": 2,
+          "end_col": 26,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 38,
+          "start_col": 97,
+          "end_col": 106,
+          "faint": false,
+          "foreground": {
+            "b": 103,
+            "g": 167,
+            "kind": "rgb",
+            "r": 196
+          }
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_empty",
+          "rule_id": "codex-suggestion-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_empty",
+          "rule_id": "codex-suggestion-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "Ask Codex to do anything"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      }
+    },
+    "codex-0.172.0-director-busy-herdr-120-1": {
+      "native_version": "0.172.0",
+      "rows": 40,
+      "cols": 120,
+      "alternate_screen": null,
+      "screen_seq": 1,
+      "cursor_row": null,
+      "cursor_col": null,
+      "lines": [
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaa                                                                                                ",
+        "                                                                                                                        ",
+        " ",
+        "• ご依頼の内容を教えてください。",
+        " ",
+        "  Worked for 2s • 08:47                                                                                                 ",
+        " ",
+        "                                                                                                                        ",
+        "› Run the shell command sleep 45, then reply OK.                                                                        ",
+        "                                                                                                                        ",
+        " ",
+        "• sleep 45 を実行します。",
+        " ",
+        "• Working (2s • esc to interrupt) · 1 background terminal running · /ps to view · /stop to close",
+        " ",
+        " ",
+        "› Ask Codex to do anything",
+        " ",
+        "",
+        "  ← for agents · ? for shortcuts                                                               ⚠ 1 warning · f2 to view"
+      ],
+      "masked_rows": [
+        {
+          "row": 38,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_backgrounds": [
+        {
+          "row": 0,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 4,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 5,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 7,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 8,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 9,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 10,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 11,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 12,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 13,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 14,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 15,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 16,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 17,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 18,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 19,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 20,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 21,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 27,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 28,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 29,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 0,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 4,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 5,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 7,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 8,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 9,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 10,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 11,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 12,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 13,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 14,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 15,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 16,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 17,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 18,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 19,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 20,
+          "start_col": 0,
+          "end_col": 24,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 21,
+          "start_col": 0,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 23,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 25,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 27,
+          "start_col": 0,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 28,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 28,
+          "start_col": 2,
+          "end_col": 48,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 29,
+          "start_col": 0,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 31,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 31,
+          "start_col": 2,
+          "end_col": 10,
+          "faint": false,
+          "foreground": {
+            "b": 161,
+            "g": 227,
+            "kind": "rgb",
+            "r": 166
+          }
+        },
+        {
+          "row": 33,
+          "start_col": 0,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "b": 231,
+            "g": 231,
+            "kind": "rgb",
+            "r": 231
+          }
+        },
+        {
+          "row": 33,
+          "start_col": 2,
+          "end_col": 9,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 33,
+          "start_col": 10,
+          "end_col": 16,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 33,
+          "start_col": 19,
+          "end_col": 96,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 36,
+          "start_col": 2,
+          "end_col": 26,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 39,
+          "start_col": 97,
+          "end_col": 107,
+          "faint": false,
+          "foreground": {
+            "b": 103,
+            "g": 167,
+            "kind": "rgb",
+            "r": 196
+          }
+        }
+      ],
+      "multiplexer": "herdr",
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_empty",
+          "rule_id": "codex-suggestion-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_empty",
+          "rule_id": "codex-suggestion-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "Ask Codex to do anything"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      }
+    },
+    "codex-0.172.0-director-one-tmux-120-1": {
+      "native_version": "0.172.0",
+      "composer_evidence": [
+        {
+          "operation": "prompt",
+          "multiplexer": "tmux",
+          "kind": "unsubmitted_literal",
+          "expected_literal": {
+            "repeat": "a",
+            "count": 31,
+            "prefix": "Reply OK. "
+          }
+        }
+      ],
+      "rows": 39,
+      "cols": 120,
+      "alternate_screen": true,
+      "screen_seq": 1,
+      "cursor_row": 35,
+      "cursor_col": 43,
+      "lines": [
+        "╭───────────────────────────────────────────────────────────────╮                                                       ",
+        "│ ✨ Update available! 0.172.0 -> 0.174.0                       │                                                       ",
+        "│ See https://github.com/openai/codex for installation options. │                                                       ",
+        "│                                                               │                                                       ",
+        "│ See full release notes:                                       │                                                       ",
+        "│ https://github.com/openai/codex/releases/latest               │                                                       ",
+        "╰───────────────────────────────────────────────────────────────╯                                                       ",
+        "                              ",
+        "                              ",
+        "  >_ OpenAI Codex (v0.172.0)  ",
+        "",
+        "  permissions: YOLO mode                                                                                                ",
+        "                                                                                                                        ",
+        "  To get started, describe a task or try one of these commands:                                                         ",
+        "                                                                                                                        ",
+        "  /init - create an AGENTS.md file with instructions for Codex                                                          ",
+        "  /status - show current session configuration                                                                          ",
+        "  /permissions - choose what Codex is allowed to do                                                                     ",
+        "  /model - choose what model and reasoning effort to use                                                                ",
+        "  /review - review any changes and find issues                                                                          ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                              ",
+        "                              ",
+        "                              ",
+        "                              ",
+        "                              ",
+        "                              ",
+        "                              ",
+        "› Reply OK. aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa                 ",
+        "                              ",
+        "",
+        "                                                                                               ⚠ 1 warning · f2 to view "
+      ],
+      "masked_rows": [
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 37,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 0,
+          "start_col": 0,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 1,
+          "start_col": 2,
+          "end_col": 22,
+          "faint": false,
+          "foreground": {
+            "b": 248,
+            "g": 168,
+            "kind": "rgb",
+            "r": 99
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 41,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 2,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 2,
+          "start_col": 6,
+          "end_col": 37,
+          "faint": false,
+          "foreground": {
+            "b": 248,
+            "g": 168,
+            "kind": "rgb",
+            "r": 99
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 63,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 4,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 4,
+          "start_col": 25,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 5,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 5,
+          "start_col": 2,
+          "end_col": 49,
+          "faint": false,
+          "foreground": {
+            "b": 248,
+            "g": 168,
+            "kind": "rgb",
+            "r": 99
+          }
+        },
+        {
+          "row": 5,
+          "start_col": 49,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 9,
+          "start_col": 2,
+          "end_col": 5,
+          "faint": false,
+          "foreground": {
+            "b": 248,
+            "g": 168,
+            "kind": "rgb",
+            "r": 99
+          }
+        },
+        {
+          "row": 9,
+          "start_col": 17,
+          "end_col": 28,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 11,
+          "start_col": 15,
+          "end_col": 24,
+          "faint": false,
+          "foreground": {
+            "index": 5,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 13,
+          "start_col": 0,
+          "end_col": 63,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 15,
+          "start_col": 7,
+          "end_col": 62,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 16,
+          "start_col": 9,
+          "end_col": 46,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 17,
+          "start_col": 14,
+          "end_col": 51,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 18,
+          "start_col": 8,
+          "end_col": 56,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 19,
+          "start_col": 9,
+          "end_col": 46,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 38,
+          "start_col": 97,
+          "end_col": 106,
+          "faint": false,
+          "foreground": {
+            "b": 103,
+            "g": 167,
+            "kind": "rgb",
+            "r": 196
+          }
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "codex-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "Reply OK. aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      }
+    },
+    "codex-0.172.0-director-one-herdr-120-1": {
+      "native_version": "0.172.0",
+      "composer_evidence": [
+        {
+          "operation": "prompt",
+          "multiplexer": "herdr",
+          "kind": "unsubmitted_literal",
+          "expected_literal": {
+            "repeat": "a",
+            "count": 31,
+            "prefix": "Reply OK. "
+          }
+        }
+      ],
+      "rows": 40,
+      "cols": 120,
+      "alternate_screen": null,
+      "screen_seq": 1,
+      "cursor_row": null,
+      "cursor_col": null,
+      "lines": [
+        "╭───────────────────────────────────────────────────────────────╮",
+        "│ ✨ Update available! 0.172.0 -> 0.174.0                       │",
+        "│ See https://github.com/openai/codex for installation options. │",
+        "│                                                               │",
+        "│ See full release notes:                                       │",
+        "│ https://github.com/openai/codex/releases/latest               │",
+        "╰───────────────────────────────────────────────────────────────╯",
+        " ",
+        " ",
+        "  >_ OpenAI Codex (v0.172.0)",
+        "",
+        "  permissions: YOLO mode",
+        " ",
+        "  To get started, describe a task or try one of these commands:",
+        " ",
+        "  /init - create an AGENTS.md file with instructions for Codex",
+        "  /status - show current session configuration",
+        "  /permissions - choose what Codex is allowed to do",
+        "  /model - choose what model and reasoning effort to use",
+        "  /review - review any changes and find issues",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        "› Reply OK. aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        " ",
+        "",
+        "                                                                                               ⚠ 1 warning · f2 to view"
+      ],
+      "masked_rows": [
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 38,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 0,
+          "start_col": 0,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 1,
+          "start_col": 2,
+          "end_col": 22,
+          "faint": false,
+          "foreground": {
+            "b": 248,
+            "g": 168,
+            "kind": "rgb",
+            "r": 99
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 41,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 2,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 2,
+          "start_col": 6,
+          "end_col": 38,
+          "faint": false,
+          "foreground": {
+            "b": 248,
+            "g": 168,
+            "kind": "rgb",
+            "r": 99
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 63,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 4,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 4,
+          "start_col": 25,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 5,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 5,
+          "start_col": 2,
+          "end_col": 49,
+          "faint": false,
+          "foreground": {
+            "b": 248,
+            "g": 168,
+            "kind": "rgb",
+            "r": 99
+          }
+        },
+        {
+          "row": 5,
+          "start_col": 49,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 9,
+          "start_col": 2,
+          "end_col": 5,
+          "faint": false,
+          "foreground": {
+            "b": 248,
+            "g": 168,
+            "kind": "rgb",
+            "r": 99
+          }
+        },
+        {
+          "row": 9,
+          "start_col": 17,
+          "end_col": 28,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 11,
+          "start_col": 0,
+          "end_col": 15,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 11,
+          "start_col": 15,
+          "end_col": 24,
+          "faint": false,
+          "foreground": {
+            "index": 5,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 13,
+          "start_col": 0,
+          "end_col": 63,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 15,
+          "start_col": 7,
+          "end_col": 62,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 16,
+          "start_col": 9,
+          "end_col": 46,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 17,
+          "start_col": 14,
+          "end_col": 51,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 18,
+          "start_col": 8,
+          "end_col": 56,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 19,
+          "start_col": 9,
+          "end_col": 46,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 39,
+          "start_col": 97,
+          "end_col": 107,
+          "faint": false,
+          "foreground": {
+            "b": 103,
+            "g": 167,
+            "kind": "rgb",
+            "r": 196
+          }
+        }
+      ],
+      "multiplexer": "herdr",
+      "expected_observation": {
+        "observe": {
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "codex-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "Reply OK. aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      }
+    },
+    "codex-0.172.0-director-wrap-tmux-120-1": {
+      "native_version": "0.172.0",
+      "composer_evidence": [
+        {
+          "operation": "prompt",
+          "multiplexer": "tmux",
+          "kind": "unsubmitted_literal",
+          "expected_literal": {
+            "repeat": "a",
+            "count": 200,
+            "prefix": "Reply OK. "
+          }
+        }
+      ],
+      "rows": 39,
+      "cols": 120,
+      "alternate_screen": true,
+      "screen_seq": 1,
+      "cursor_row": 35,
+      "cursor_col": 85,
+      "lines": [
+        "╭───────────────────────────────────────────────────────────────╮                                                       ",
+        "│ ✨ Update available! 0.172.0 -> 0.174.0                       │                                                       ",
+        "│ See https://github.com/openai/codex for installation options. │                                                       ",
+        "│                                                               │                                                       ",
+        "│ See full release notes:                                       │                                                       ",
+        "│ https://github.com/openai/codex/releases/latest               │                                                       ",
+        "╰───────────────────────────────────────────────────────────────╯                                                       ",
+        "                              ",
+        "                              ",
+        "  >_ OpenAI Codex (v0.172.0)  ",
+        "",
+        "  permissions: YOLO mode                                                                                                ",
+        "                                                                                                                        ",
+        "  To get started, describe a task or try one of these commands:                                                         ",
+        "                                                                                                                        ",
+        "  /init - create an AGENTS.md file with instructions for Codex                                                          ",
+        "  /status - show current session configuration                                                                          ",
+        "  /permissions - choose what Codex is allowed to do                                                                     ",
+        "  /model - choose what model and reasoning effort to use                                                                ",
+        "  /review - review any changes and find issues                                                                          ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                              ",
+        "                              ",
+        "                              ",
+        "                              ",
+        "                              ",
+        "› Reply OK.                   ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa                                   ",
+        "                              ",
+        "",
+        "                                                                                               ⚠ 1 warning · f2 to view "
+      ],
+      "masked_rows": [
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 37,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 0,
+          "start_col": 0,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 1,
+          "start_col": 2,
+          "end_col": 22,
+          "faint": false,
+          "foreground": {
+            "b": 248,
+            "g": 168,
+            "kind": "rgb",
+            "r": 99
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 41,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 2,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 2,
+          "start_col": 6,
+          "end_col": 37,
+          "faint": false,
+          "foreground": {
+            "b": 248,
+            "g": 168,
+            "kind": "rgb",
+            "r": 99
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 63,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 4,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 4,
+          "start_col": 25,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 5,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 5,
+          "start_col": 2,
+          "end_col": 49,
+          "faint": false,
+          "foreground": {
+            "b": 248,
+            "g": 168,
+            "kind": "rgb",
+            "r": 99
+          }
+        },
+        {
+          "row": 5,
+          "start_col": 49,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 9,
+          "start_col": 2,
+          "end_col": 5,
+          "faint": false,
+          "foreground": {
+            "b": 248,
+            "g": 168,
+            "kind": "rgb",
+            "r": 99
+          }
+        },
+        {
+          "row": 9,
+          "start_col": 17,
+          "end_col": 28,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 11,
+          "start_col": 15,
+          "end_col": 24,
+          "faint": false,
+          "foreground": {
+            "index": 5,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 13,
+          "start_col": 0,
+          "end_col": 63,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 15,
+          "start_col": 7,
+          "end_col": 62,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 16,
+          "start_col": 9,
+          "end_col": 46,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 17,
+          "start_col": 14,
+          "end_col": 51,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 18,
+          "start_col": 8,
+          "end_col": 56,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 19,
+          "start_col": 9,
+          "end_col": 46,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 38,
+          "start_col": 97,
+          "end_col": 106,
+          "faint": false,
+          "foreground": {
+            "b": 103,
+            "g": 167,
+            "kind": "rgb",
+            "r": 196
+          }
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "codex-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "Reply OK.",
+                {
+                  "break": true
+                },
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                {
+                  "break": true
+                },
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      }
+    },
+    "codex-0.172.0-director-wrap-herdr-120-1": {
+      "native_version": "0.172.0",
+      "composer_evidence": [
+        {
+          "operation": "prompt",
+          "multiplexer": "herdr",
+          "kind": "unsubmitted_literal",
+          "expected_literal": {
+            "repeat": "a",
+            "count": 200,
+            "prefix": "Reply OK. "
+          }
+        }
+      ],
+      "rows": 40,
+      "cols": 120,
+      "alternate_screen": null,
+      "screen_seq": 1,
+      "cursor_row": null,
+      "cursor_col": null,
+      "lines": [
+        "╭───────────────────────────────────────────────────────────────╮",
+        "│ ✨ Update available! 0.172.0 -> 0.174.0                       │",
+        "│ See https://github.com/openai/codex for installation options. │",
+        "│                                                               │",
+        "│ See full release notes:                                       │",
+        "│ https://github.com/openai/codex/releases/latest               │",
+        "╰───────────────────────────────────────────────────────────────╯",
+        " ",
+        " ",
+        "  >_ OpenAI Codex (v0.172.0)",
+        "",
+        "  permissions: YOLO mode",
+        " ",
+        "  To get started, describe a task or try one of these commands:",
+        " ",
+        "  /init - create an AGENTS.md file with instructions for Codex",
+        "  /status - show current session configuration",
+        "  /permissions - choose what Codex is allowed to do",
+        "  /model - choose what model and reasoning effort to use",
+        "  /review - review any changes and find issues",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        "› Reply OK.",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        " ",
+        "",
+        "                                                                                               ⚠ 1 warning · f2 to view"
+      ],
+      "masked_rows": [
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 38,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 0,
+          "start_col": 0,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 1,
+          "start_col": 2,
+          "end_col": 22,
+          "faint": false,
+          "foreground": {
+            "b": 248,
+            "g": 168,
+            "kind": "rgb",
+            "r": 99
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 41,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 2,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 2,
+          "start_col": 6,
+          "end_col": 38,
+          "faint": false,
+          "foreground": {
+            "b": 248,
+            "g": 168,
+            "kind": "rgb",
+            "r": 99
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 63,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 4,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 4,
+          "start_col": 25,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 5,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 5,
+          "start_col": 2,
+          "end_col": 49,
+          "faint": false,
+          "foreground": {
+            "b": 248,
+            "g": 168,
+            "kind": "rgb",
+            "r": 99
+          }
+        },
+        {
+          "row": 5,
+          "start_col": 49,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 9,
+          "start_col": 2,
+          "end_col": 5,
+          "faint": false,
+          "foreground": {
+            "b": 248,
+            "g": 168,
+            "kind": "rgb",
+            "r": 99
+          }
+        },
+        {
+          "row": 9,
+          "start_col": 17,
+          "end_col": 28,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 11,
+          "start_col": 0,
+          "end_col": 15,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 11,
+          "start_col": 15,
+          "end_col": 24,
+          "faint": false,
+          "foreground": {
+            "index": 5,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 13,
+          "start_col": 0,
+          "end_col": 63,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 15,
+          "start_col": 7,
+          "end_col": 62,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 16,
+          "start_col": 9,
+          "end_col": 46,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 17,
+          "start_col": 14,
+          "end_col": 51,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 18,
+          "start_col": 8,
+          "end_col": 56,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 19,
+          "start_col": 9,
+          "end_col": 46,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 39,
+          "start_col": 97,
+          "end_col": 107,
+          "faint": false,
+          "foreground": {
+            "b": 103,
+            "g": 167,
+            "kind": "rgb",
+            "r": 196
+          }
+        }
+      ],
+      "multiplexer": "herdr",
+      "expected_observation": {
+        "observe": {
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "codex-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "Reply OK.",
+                {
+                  "break": true
+                },
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                {
+                  "break": true
+                },
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      }
+    },
+    "codex-0.172.0-director-paste-4000-tmux-120-1": {
+      "native_version": "0.172.0",
+      "composer_evidence": [
+        {
+          "operation": "prompt",
+          "multiplexer": "tmux",
+          "kind": "unsubmitted_literal",
+          "expected_literal": {
+            "repeat": "a",
+            "count": 4000,
+            "prefix": ""
+          }
+        }
+      ],
+      "rows": 39,
+      "cols": 120,
+      "alternate_screen": true,
+      "screen_seq": 1,
+      "cursor_row": 35,
+      "cursor_col": 29,
+      "lines": [
+        "╭───────────────────────────────────────────────────────────────╮                                                       ",
+        "│ ✨ Update available! 0.172.0 -> 0.174.0                       │                                                       ",
+        "│ See https://github.com/openai/codex for installation options. │                                                       ",
+        "│                                                               │                                                       ",
+        "│ See full release notes:                                       │                                                       ",
+        "│ https://github.com/openai/codex/releases/latest               │                                                       ",
+        "╰───────────────────────────────────────────────────────────────╯                                                       ",
+        "                              ",
+        "                              ",
+        "  >_ OpenAI Codex (v0.172.0)  ",
+        "",
+        "  permissions: YOLO mode                                                                                                ",
+        "                                                                                                                        ",
+        "  To get started, describe a task or try one of these commands:                                                         ",
+        "                                                                                                                        ",
+        "  /init - create an AGENTS.md file with instructions for Codex                                                          ",
+        "  /status - show current session configuration                                                                          ",
+        "  /permissions - choose what Codex is allowed to do                                                                     ",
+        "  /model - choose what model and reasoning effort to use                                                                ",
+        "  /review - review any changes and find issues                                                                          ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                              ",
+        "                              ",
+        "                              ",
+        "                              ",
+        "                              ",
+        "                              ",
+        "                                                                                                                        ",
+        "› [Pasted Content 4000 chars]                                                                                           ",
+        "                              ",
+        "",
+        "                                                                                               ⚠ 1 warning · f2 to view "
+      ],
+      "masked_rows": [
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 37,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 0,
+          "start_col": 0,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 1,
+          "start_col": 2,
+          "end_col": 22,
+          "faint": false,
+          "foreground": {
+            "b": 248,
+            "g": 168,
+            "kind": "rgb",
+            "r": 99
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 41,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 2,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 2,
+          "start_col": 6,
+          "end_col": 37,
+          "faint": false,
+          "foreground": {
+            "b": 248,
+            "g": 168,
+            "kind": "rgb",
+            "r": 99
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 63,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 4,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 4,
+          "start_col": 25,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 5,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 5,
+          "start_col": 2,
+          "end_col": 49,
+          "faint": false,
+          "foreground": {
+            "b": 248,
+            "g": 168,
+            "kind": "rgb",
+            "r": 99
+          }
+        },
+        {
+          "row": 5,
+          "start_col": 49,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 9,
+          "start_col": 2,
+          "end_col": 5,
+          "faint": false,
+          "foreground": {
+            "b": 248,
+            "g": 168,
+            "kind": "rgb",
+            "r": 99
+          }
+        },
+        {
+          "row": 9,
+          "start_col": 17,
+          "end_col": 28,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 11,
+          "start_col": 15,
+          "end_col": 24,
+          "faint": false,
+          "foreground": {
+            "index": 5,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 13,
+          "start_col": 0,
+          "end_col": 63,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 15,
+          "start_col": 7,
+          "end_col": 62,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 16,
+          "start_col": 9,
+          "end_col": 46,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 17,
+          "start_col": 14,
+          "end_col": 51,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 18,
+          "start_col": 8,
+          "end_col": 56,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 19,
+          "start_col": 9,
+          "end_col": 46,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 35,
+          "start_col": 2,
+          "end_col": 29,
+          "faint": false,
+          "foreground": {
+            "index": 6,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 97,
+          "end_col": 106,
+          "faint": false,
+          "foreground": {
+            "b": 103,
+            "g": 167,
+            "kind": "rgb",
+            "r": 196
+          }
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "codex-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "scalars",
+              "count": 4000
+            }
+          ]
+        },
+        "answers": {}
+      }
+    },
+    "codex-0.172.0-director-paste-4000-herdr-120-1": {
+      "native_version": "0.172.0",
+      "composer_evidence": [
+        {
+          "operation": "prompt",
+          "multiplexer": "herdr",
+          "kind": "unsubmitted_literal",
+          "expected_literal": {
+            "repeat": "a",
+            "count": 4000,
+            "prefix": ""
+          }
+        }
+      ],
+      "rows": 40,
+      "cols": 120,
+      "alternate_screen": null,
+      "screen_seq": 1,
+      "cursor_row": null,
+      "cursor_col": null,
+      "lines": [
+        "╭───────────────────────────────────────────────────────────────╮",
+        "│ ✨ Update available! 0.172.0 -> 0.174.0                       │",
+        "│ See https://github.com/openai/codex for installation options. │",
+        "│                                                               │",
+        "│ See full release notes:                                       │",
+        "│ https://github.com/openai/codex/releases/latest               │",
+        "╰───────────────────────────────────────────────────────────────╯",
+        " ",
+        " ",
+        "  >_ OpenAI Codex (v0.172.0)",
+        "",
+        "  permissions: YOLO mode",
+        " ",
+        "  To get started, describe a task or try one of these commands:",
+        " ",
+        "  /init - create an AGENTS.md file with instructions for Codex",
+        "  /status - show current session configuration",
+        "  /permissions - choose what Codex is allowed to do",
+        "  /model - choose what model and reasoning effort to use",
+        "  /review - review any changes and find issues",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        " ",
+        "› [Pasted Content 4000 chars]",
+        " ",
+        "",
+        "                                                                                               ⚠ 1 warning · f2 to view"
+      ],
+      "masked_rows": [
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 38,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 0,
+          "start_col": 0,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 1,
+          "start_col": 2,
+          "end_col": 22,
+          "faint": false,
+          "foreground": {
+            "b": 248,
+            "g": 168,
+            "kind": "rgb",
+            "r": 99
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 41,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 2,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 2,
+          "start_col": 6,
+          "end_col": 38,
+          "faint": false,
+          "foreground": {
+            "b": 248,
+            "g": 168,
+            "kind": "rgb",
+            "r": 99
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 63,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 4,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 4,
+          "start_col": 25,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 5,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 5,
+          "start_col": 2,
+          "end_col": 49,
+          "faint": false,
+          "foreground": {
+            "b": 248,
+            "g": 168,
+            "kind": "rgb",
+            "r": 99
+          }
+        },
+        {
+          "row": 5,
+          "start_col": 49,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 65,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 9,
+          "start_col": 2,
+          "end_col": 5,
+          "faint": false,
+          "foreground": {
+            "b": 248,
+            "g": 168,
+            "kind": "rgb",
+            "r": 99
+          }
+        },
+        {
+          "row": 9,
+          "start_col": 17,
+          "end_col": 28,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 11,
+          "start_col": 0,
+          "end_col": 15,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 11,
+          "start_col": 15,
+          "end_col": 24,
+          "faint": false,
+          "foreground": {
+            "index": 5,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 13,
+          "start_col": 0,
+          "end_col": 63,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 15,
+          "start_col": 7,
+          "end_col": 62,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 16,
+          "start_col": 9,
+          "end_col": 46,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 17,
+          "start_col": 14,
+          "end_col": 51,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 18,
+          "start_col": 8,
+          "end_col": 56,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 19,
+          "start_col": 9,
+          "end_col": 46,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 36,
+          "start_col": 2,
+          "end_col": 29,
+          "faint": false,
+          "foreground": {
+            "index": 6,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 39,
+          "start_col": 97,
+          "end_col": 107,
+          "faint": false,
+          "foreground": {
+            "b": 103,
+            "g": 167,
+            "kind": "rgb",
+            "r": 196
+          }
+        }
+      ],
+      "multiplexer": "herdr",
+      "expected_observation": {
+        "observe": {
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "codex-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "scalars",
+              "count": 4000
+            }
+          ]
+        },
+        "answers": {}
+      }
+    },
+    "codex-0.172.0-director-paste-4000-post-submit-tmux-120-1": {
+      "native_version": "0.172.0",
+      "composer_evidence": [
+        {
+          "operation": "prompt",
+          "multiplexer": "tmux",
+          "kind": "framing",
+          "literal_framing": "bracketed_paste"
+        },
+        {
+          "operation": "prompt",
+          "multiplexer": "tmux",
+          "kind": "post_submit"
+        }
+      ],
+      "rows": 39,
+      "cols": 120,
+      "alternate_screen": true,
+      "screen_seq": 1,
+      "cursor_row": 35,
+      "cursor_col": 2,
+      "lines": [
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaa                                                                                                ",
+        "                                                                                                                        ",
+        "                              ",
+        "                                                                                                                        ",
+        "› Ask Codex to do anything                                                                                              ",
+        "                              ",
+        "",
+        "  ← for agents · ? for shortcuts                                                               ⚠ 1 warning · f2 to view "
+      ],
+      "masked_rows": [
+        {
+          "row": 37,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_backgrounds": [
+        {
+          "row": 0,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 0,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 4,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 5,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 7,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 8,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 9,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 10,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 11,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 12,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 13,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 14,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 15,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 16,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 17,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 18,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 19,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 20,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 21,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 22,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 23,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 24,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 25,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 26,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 27,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 28,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 29,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 30,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 31,
+          "start_col": 0,
+          "end_col": 24,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 32,
+          "start_col": 0,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 35,
+          "start_col": 2,
+          "end_col": 26,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 38,
+          "start_col": 97,
+          "end_col": 106,
+          "faint": false,
+          "foreground": {
+            "b": 103,
+            "g": 167,
+            "kind": "rgb",
+            "r": 196
+          }
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_empty",
+          "rule_id": "codex-suggestion-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_empty",
+          "rule_id": "codex-suggestion-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "Ask Codex to do anything"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      }
+    },
+    "codex-0.172.0-director-paste-4000-post-submit-herdr-120-1": {
+      "native_version": "0.172.0",
+      "composer_evidence": [
+        {
+          "operation": "prompt",
+          "multiplexer": "herdr",
+          "kind": "framing",
+          "literal_framing": "bracketed_paste"
+        },
+        {
+          "operation": "prompt",
+          "multiplexer": "herdr",
+          "kind": "post_submit"
+        }
+      ],
+      "rows": 40,
+      "cols": 120,
+      "alternate_screen": null,
+      "screen_seq": 1,
+      "cursor_row": null,
+      "cursor_col": null,
+      "lines": [
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+        "  aaaaaaaaaaaaaaaaaaaaaa                                                                                                ",
+        "                                                                                                                        ",
+        " ",
+        " ",
+        "› Ask Codex to do anything",
+        " ",
+        "",
+        "  ← for agents · ? for shortcuts                                                               ⚠ 1 warning · f2 to view"
+      ],
+      "masked_rows": [
+        {
+          "row": 38,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_backgrounds": [
+        {
+          "row": 0,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 4,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 5,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 7,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 8,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 9,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 10,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 11,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 12,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 13,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 14,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 15,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 16,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 17,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 18,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 19,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 20,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 21,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 22,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 23,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 24,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 25,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 26,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 27,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 28,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 29,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 30,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 31,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 32,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        },
+        {
+          "row": 33,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 68,
+            "g": 68,
+            "kind": "rgb",
+            "r": 68
+          }
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 0,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 4,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 5,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 7,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 8,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 9,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 10,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 11,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 12,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 13,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 14,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 15,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 16,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 17,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 18,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 19,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 20,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 21,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 22,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 23,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 24,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 25,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 26,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 27,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 28,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 29,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 30,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 31,
+          "start_col": 0,
+          "end_col": 119,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 32,
+          "start_col": 0,
+          "end_col": 24,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 33,
+          "start_col": 0,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "b": 238,
+            "g": 238,
+            "kind": "rgb",
+            "r": 238
+          }
+        },
+        {
+          "row": 36,
+          "start_col": 2,
+          "end_col": 26,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 39,
+          "start_col": 97,
+          "end_col": 107,
+          "faint": false,
+          "foreground": {
+            "b": 103,
+            "g": 167,
+            "kind": "rgb",
+            "r": 196
+          }
+        }
+      ],
+      "multiplexer": "herdr",
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_empty",
+          "rule_id": "codex-suggestion-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_empty",
+          "rule_id": "codex-suggestion-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "Ask Codex to do anything"
               ]
             }
           ]

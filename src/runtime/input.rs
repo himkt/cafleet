@@ -7440,6 +7440,86 @@ mod tests {
             }
 
             #[test]
+            fn a_bundled_codex_preview_above_1024_bytes_is_pasted_whole_at_its_full_rung() {
+                use crate::coding_agent::catalog::LiteralFraming;
+                use crate::coding_agent::detector::test_support::bundled_screen;
+                use crate::coding_agent::detector::test_support::native_fixture_bytes;
+                use crate::runtime::preview::Rung;
+                use crate::runtime::preview::canonical_preview_line;
+                use crate::runtime::preview::select_rung;
+
+                const IDLE: &str = "codex-0.169.0-director-idle-empty-tmux-120-1";
+                let (_, file) = crate::coding_agent::catalog::test_support::bundled_file(IDLE);
+                let idle = &file["screens"][IDLE];
+                let dimension = |key: &str| u16::try_from(idle[key].as_u64().unwrap()).unwrap();
+                with_profile_host(
+                    ProfileCatalog::bundled().clone(),
+                    Vec::new(),
+                    HostProfile {
+                        backend: CodingAgent::Codex,
+                        native_version: Some(idle["native_version"].as_str().unwrap()),
+                        size: TerminalSize {
+                            rows: dimension("rows"),
+                            cols: dimension("cols"),
+                        },
+                        screen: native_fixture_bytes(&bundled_screen(IDLE)),
+                        ..HostProfile::metadata()
+                    },
+                    |host| {
+                        enable_paste(host);
+                        host.confirm_submissions = false;
+                        let run = host.fixture.run.clone();
+                        let message = crate::broker::send_message(
+                            &mut host.fixture.conn,
+                            run.director_member_id,
+                            run.member_id,
+                            "lorem ipsum ".repeat(87).trim_end(),
+                        )
+                        .unwrap();
+                        let full = canonical_preview_line(&message);
+                        assert!(
+                            full.is_ascii() && full.len() > 1024 && full.len() < 1200,
+                            "the full rung is about 1100 bytes of ASCII: {}",
+                            full.len()
+                        );
+                        assert_eq!(
+                            select_rung(
+                                &message,
+                                0,
+                                host.controller.live_composer(),
+                                LiteralFraming::BracketedPaste,
+                                &|_| true,
+                            ),
+                            RungSelection::Selected {
+                                rung: Rung::Full,
+                                literal: full.clone(),
+                            },
+                            "the live composer fits the full rung"
+                        );
+                        let program = [OPEN, full.as_bytes(), CLOSE, b"\r"].concat();
+                        host.pty.expect_program(program.clone());
+                        let until = host.until;
+                        assert!(
+                            host.coordinator
+                                .handle_preview(
+                                    &mut host.fixture.conn,
+                                    &message,
+                                    &host.controller,
+                                    until
+                                )
+                                .unwrap()
+                                .is_none()
+                        );
+                        until_written(host, program.len());
+                        assert_eq!(
+                            String::from_utf8_lossy(&host.pty.written),
+                            String::from_utf8_lossy(&program)
+                        );
+                    },
+                );
+            }
+
+            #[test]
             fn immediate_over_limit_prompt_is_refused_before_receipt_or_bytes() {
                 assert_immediate_limit_rejection(storage::InputKind::Prompt);
             }
