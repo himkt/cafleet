@@ -9518,6 +9518,8 @@ mod tests {
         enum StopAt {
             Capture,
             FirstType,
+            /// The first `set-buffer`, while no pane byte has been written.
+            SetBuffer,
         }
 
         /// The Director's tmux pane behind a fake `tmux` binary: it answers the capture
@@ -9878,6 +9880,7 @@ mod tests {
                         state
                             .buffers
                             .insert((*name).to_owned(), tmux_argument(chunk));
+                        state.stop(StopAt::SetBuffer);
                         Ok(String::new())
                     }
                     ["set-buffer", "-a", "-b", name, "--", chunk] => {
@@ -11913,6 +11916,166 @@ mod tests {
                     assert_eq!(run.typings(message.message_id), 1, "{name}");
                     assert_eq!(run.pane.submits(), submits, "{name}");
                     assert_eq!(run.notified(message.message_id), submits == 1, "{name}");
+                }
+            }
+
+            /// The bundled catalog with the Codex Director delivery bracketing every preview
+            /// under a null plain limit.
+            fn bracketed_codex() -> ProfileCatalog {
+                let mut files = profiles::bundled_files();
+                let director = &mut files["codex"]["profile"]["capabilities"]["director_delivery"];
+                director["literal_framing"] = json!("bracketed_paste");
+                director["plain_limit"] = Value::Null;
+                ProfileCatalog::from_files(&files)
+                    .unwrap_or_else(|error| panic!("{}", error.message()))
+            }
+
+            fn bracketed(literal: &str) -> String {
+                format!("{PASTE_START}{literal}{PASTE_END}")
+            }
+
+            fn pastes(run: &DirectorRun) -> Vec<String> {
+                run.pane
+                    .events()
+                    .into_iter()
+                    .filter_map(|event| match event {
+                        PaneEvent::Paste(written) => Some(written),
+                        _ => None,
+                    })
+                    .collect()
+            }
+
+            /// A body whose full preview line is about 1100 bytes of ASCII with word breaks.
+            fn long_body() -> String {
+                "lorem ipsum ".repeat(87).trim_end().to_owned()
+            }
+
+            /// A 40×120 native Codex Director pane on `mux`.
+            fn codex_40x120(mux: &str) -> DirectorRun {
+                let mut run = native_run(CodingAgent::Codex);
+                if mux == "herdr" {
+                    run.on_herdr(40, 120, 120);
+                } else {
+                    run.pane.state().height = 40;
+                }
+                run
+            }
+
+            #[test]
+            fn a_bracketed_codex_preview_above_1024_bytes_takes_the_full_rung_in_one_paste() {
+                for mux in ["tmux", "herdr"] {
+                    for (render, paint) in [
+                        ("wrapped", None),
+                        ("collapsed", Some(Paint::CollapsedPaste(0))),
+                    ] {
+                        let name = format!("{mux}: {render}");
+                        let mut run = codex_40x120(mux);
+                        with_native(&run, |pane| pane.on_type = paint);
+                        let message = run.report(&long_body());
+                        let full = line(&message);
+                        assert!(
+                            full.len() > 1024 && full.len() < 1200,
+                            "{name}: the full rung is about 1100 bytes: {}",
+                            full.len()
+                        );
+                        let mut sweep = run.sweep(bracketed_codex());
+                        run.tick(&mut sweep);
+                        assert_eq!(pastes(&run), [bracketed(&full)], "{name}");
+                        assert_eq!(run.pane.typed_literals(), bracketed(&full), "{name}");
+                        assert_eq!(run.pane.submits(), 1, "{name}");
+                        assert_eq!(run.typings(message.message_id), 1, "{name}");
+                        assert!(
+                            run.notified(message.message_id),
+                            "{name}: {:?}",
+                            run.director_diagnostics()
+                        );
+                        with_native(&run, |pane| {
+                            assert_eq!(pane.submitted_literals, [full.clone()], "{name}");
+                        });
+                        assert!(run.pane.state().buffers.is_empty(), "{name}");
+                    }
+                }
+            }
+
+            #[test]
+            fn a_bracketed_codex_paste_placeholder_submits_only_with_the_exact_scalar_count() {
+                for mux in ["tmux", "herdr"] {
+                    for (render, paint, submits) in [
+                        ("matching count", Paint::CollapsedPaste(0), 1),
+                        ("wrong count", Paint::CollapsedPaste(-1), 0),
+                        ("foreign placeholder", Paint::ForeignPaste, 0),
+                    ] {
+                        let name = format!("{mux}: {render}");
+                        let mut run = codex_40x120(mux);
+                        with_native(&run, |pane| pane.on_type = Some(paint));
+                        let message = run.report(&long_body());
+                        let mut sweep = run.sweep(bracketed_codex());
+                        run.tick(&mut sweep);
+                        assert_eq!(pastes(&run), [bracketed(&line(&message))], "{name}");
+                        assert_eq!(run.typings(message.message_id), 1, "{name}");
+                        assert_eq!(run.pane.submits(), submits, "{name}");
+                        assert_eq!(run.notified(message.message_id), submits == 1, "{name}");
+                    }
+                }
+            }
+
+            #[test]
+            fn a_stop_while_the_tmux_buffer_is_built_writes_no_pane_byte_and_releases_the_typing() {
+                let mut run = codex_40x120("tmux");
+                let message = run.report(&long_body());
+                run.pane.state().stop_at = Some((StopAt::SetBuffer, run.stop.clone()));
+                let mut sweep = run.sweep(bracketed_codex());
+                run.tick(&mut sweep);
+                assert!(run.stop.load(Ordering::Acquire), "the stop fired");
+                assert!(run.pane.typed_literals().is_empty(), "zero pane bytes");
+                assert_eq!(run.pane.submits(), 0);
+                assert_eq!(run.typings(message.message_id), 0, "the typing is released");
+                assert!(!run.notified(message.message_id));
+                assert!(
+                    run.pane.state().buffers.is_empty(),
+                    "the built buffer is deleted"
+                );
+                assert!(
+                    !run.director_diagnostics()
+                        .iter()
+                        .any(|(diagnostic, _)| diagnostic.contains("uncertain")),
+                    "{:?}",
+                    run.director_diagnostics()
+                );
+            }
+
+            #[test]
+            fn a_bundled_claude_director_preview_stays_plain_and_within_its_limit() {
+                let catalog = ProfileCatalog::bundled();
+                let delivery = catalog
+                    .director_delivery(CodingAgent::Claude)
+                    .expect("the bundled Claude profile offers Director delivery");
+                for mux in ["tmux", "herdr"] {
+                    let mut run = native_run(CodingAgent::Claude);
+                    if mux == "herdr" {
+                        run.on_herdr(60, 120, 120);
+                    }
+                    let message = run.report(&"lorem ipsum ".repeat(60));
+                    assert!(
+                        !delivery.plain_literal_allowed(&line(&message)),
+                        "{mux}: the full rung exceeds the Claude plain limit"
+                    );
+                    let mut sweep = run.sweep(catalog.clone());
+                    run.tick(&mut sweep);
+                    let typed = run.pane.typed_literals();
+                    assert!(pastes(&run).is_empty(), "{mux}: no bracketed paste");
+                    assert!(!typed.contains('\x1b'), "{mux}: no paste marker");
+                    assert!(!typed.is_empty(), "{mux}: a rung is typed");
+                    assert_ne!(typed, line(&message), "{mux}: not the full rung");
+                    assert!(
+                        delivery.plain_literal_allowed(&typed),
+                        "{mux}: the typed rung fits the plain limit"
+                    );
+                    assert!(
+                        run.notified(message.message_id),
+                        "{mux}: {:?}",
+                        run.director_diagnostics()
+                    );
                 }
             }
 
