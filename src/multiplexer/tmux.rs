@@ -1943,8 +1943,7 @@ mod tests {
             let error = on_server(runner.clone())
                 .bounded(expired)
                 .type_literal_until(PANE, SHORT, LiteralFraming::BracketedPaste, &|| false)
-                .err()
-                .expect("an expired deadline starts no process");
+                .expect_err("an expired deadline starts no process");
             assert!(!error.submission_started(), "{error}");
             assert!(runner.run_argvs().is_empty());
         }
