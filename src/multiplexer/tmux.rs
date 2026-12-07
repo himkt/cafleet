@@ -1,8 +1,10 @@
+use crate::coding_agent::catalog::LiteralFraming;
 use crate::multiplexer::BackendCore;
 use crate::multiplexer::ColumnTarget;
 use crate::multiplexer::CommandRunner;
 use crate::multiplexer::DirectorCaptureWindow;
 use crate::multiplexer::DirectorScreenCapture;
+use crate::multiplexer::LiteralWrite;
 use crate::multiplexer::Multiplexer;
 use crate::multiplexer::MultiplexerContext;
 use crate::multiplexer::MultiplexerError;
@@ -13,6 +15,7 @@ use crate::multiplexer::RunError;
 use crate::multiplexer::ScreenCapture;
 use crate::multiplexer::SpawnedPane;
 use crate::multiplexer::argv;
+use crate::multiplexer::bracketed_paste;
 use crate::multiplexer::layout::ColumnSide;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -53,6 +56,109 @@ impl TmuxMultiplexer {
                 .argv(&["tmux", "display-message", "-p", "-t", pane, format]),
         )
     }
+
+    /// A failure after the first chunk's process started may leave a partial literal.
+    fn type_plain(
+        &self,
+        pane: &str,
+        literal: &str,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<LiteralWrite, MultiplexerError> {
+        for (index, chunk) in literal_chunks(literal).iter().enumerate() {
+            if index > 0 && stopped() {
+                return Ok(LiteralWrite::StoppedPartial);
+            }
+            let argv = self
+                .core
+                .argv(&["tmux", "send-keys", "-t", pane, "-l", "--", chunk]);
+            self.core
+                .acknowledged_run(&argv, "literal")
+                .map_err(|error| {
+                    if index > 0 {
+                        error.after_write()
+                    } else {
+                        error
+                    }
+                })?;
+        }
+        Ok(LiteralWrite::Complete)
+    }
+
+    /// Builds the framed literal in a named buffer, which writes no pane byte, then pastes the
+    /// whole buffer in one process.
+    fn paste_bracketed(
+        &self,
+        pane: &str,
+        literal: &str,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<LiteralWrite, MultiplexerError> {
+        let buffer = format!("cafleet-director-{}", std::process::id());
+        let delete_buffer = || {
+            // A leftover buffer holds only preview text, and the next write's first
+            // `set-buffer` replaces it.
+            let _ = self
+                .core
+                .run(&self.core.argv(&["tmux", "delete-buffer", "-b", &buffer]));
+        };
+        for (index, chunk) in literal_chunks(&bracketed_paste(literal)).iter().enumerate() {
+            if index > 0 && stopped() {
+                delete_buffer();
+                return Ok(LiteralWrite::StoppedUnwritten);
+            }
+            let argv = if index == 0 {
+                self.core
+                    .argv(&["tmux", "set-buffer", "-b", &buffer, "--", chunk])
+            } else {
+                self.core
+                    .argv(&["tmux", "set-buffer", "-a", "-b", &buffer, "--", chunk])
+            };
+            if let Err(error) = self.core.acknowledged_unwritten_run(&argv, "literal") {
+                delete_buffer();
+                return Err(error);
+            }
+        }
+        if stopped() {
+            delete_buffer();
+            return Ok(LiteralWrite::StoppedUnwritten);
+        }
+        // `-S` keeps the markers' ESC bytes; tmux otherwise pastes each as the text `^[`.
+        let paste = self.core.argv(&[
+            "tmux",
+            "paste-buffer",
+            "-d",
+            "-r",
+            "-S",
+            "-b",
+            &buffer,
+            "-t",
+            pane,
+        ]);
+        self.core
+            .acknowledged_run(&paste, "literal")
+            .inspect_err(|error| {
+                if !error.submission_started() {
+                    delete_buffer();
+                }
+            })?;
+        Ok(LiteralWrite::Complete)
+    }
+}
+
+/// `literal` as tmux arguments of at most [`LITERAL_CHUNK_CHARS`] characters each.
+fn literal_chunks(literal: &str) -> Vec<String> {
+    literal
+        .chars()
+        .collect::<Vec<_>>()
+        .chunks(LITERAL_CHUNK_CHARS)
+        .map(|chunk| {
+            let mut chunk = chunk.iter().collect::<String>();
+            if chunk.ends_with(';') {
+                // tmux parses a trailing semicolon as a command separator, even after `--`.
+                chunk.insert(chunk.len() - 1, '\\');
+            }
+            chunk
+        })
+        .collect()
 }
 
 fn unexpected_output(out: &str) -> MultiplexerError {
@@ -337,37 +443,17 @@ impl Multiplexer for TmuxMultiplexer {
         }
     }
 
-    /// A failure after the first chunk's process started may leave a partial literal.
     fn type_literal_until(
         &self,
         pane: &str,
         literal: &str,
+        framing: LiteralFraming,
         stopped: &dyn Fn() -> bool,
-    ) -> Result<bool, MultiplexerError> {
-        let characters = literal.chars().collect::<Vec<_>>();
-        for (index, chunk) in characters.chunks(LITERAL_CHUNK_CHARS).enumerate() {
-            if index > 0 && stopped() {
-                return Ok(false);
-            }
-            let mut chunk = chunk.iter().collect::<String>();
-            if chunk.ends_with(';') {
-                // tmux parses a trailing semicolon as a command separator, even after `--`.
-                chunk.insert(chunk.len() - 1, '\\');
-            }
-            let argv = self
-                .core
-                .argv(&["tmux", "send-keys", "-t", pane, "-l", "--", &chunk]);
-            self.core
-                .acknowledged_run(&argv, "literal")
-                .map_err(|error| {
-                    if index > 0 {
-                        error.after_write()
-                    } else {
-                        error
-                    }
-                })?;
+    ) -> Result<LiteralWrite, MultiplexerError> {
+        match framing {
+            LiteralFraming::Plain => self.type_plain(pane, literal, stopped),
+            LiteralFraming::BracketedPaste => self.paste_bracketed(pane, literal, stopped),
         }
-        Ok(true)
     }
 
     fn press_submit(&self, pane: &str, submit: &[u8]) -> Result<(), MultiplexerError> {

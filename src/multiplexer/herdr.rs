@@ -1,8 +1,10 @@
+use crate::coding_agent::catalog::LiteralFraming;
 use crate::multiplexer::BackendCore;
 use crate::multiplexer::ColumnTarget;
 use crate::multiplexer::CommandRunner;
 use crate::multiplexer::DirectorCaptureWindow;
 use crate::multiplexer::DirectorScreenCapture;
+use crate::multiplexer::LiteralWrite;
 use crate::multiplexer::Multiplexer;
 use crate::multiplexer::MultiplexerContext;
 use crate::multiplexer::MultiplexerError;
@@ -12,6 +14,7 @@ use crate::multiplexer::PaneOwnership;
 use crate::multiplexer::PaneTarget;
 use crate::multiplexer::ScreenCapture;
 use crate::multiplexer::SpawnedPane;
+use crate::multiplexer::bracketed_paste;
 use crate::multiplexer::layout::ColumnSide;
 use serde_json::Value;
 use std::cell::RefCell;
@@ -422,15 +425,18 @@ impl Multiplexer for HerdrMultiplexer {
         &self,
         pane: &str,
         literal: &str,
+        framing: LiteralFraming,
         _stopped: &dyn Fn() -> bool,
-    ) -> Result<bool, MultiplexerError> {
+    ) -> Result<LiteralWrite, MultiplexerError> {
+        let text = match framing {
+            LiteralFraming::Plain => literal.to_owned(),
+            LiteralFraming::BracketedPaste => bracketed_paste(literal),
+        };
         self.core.acknowledged_run(
-            &self
-                .core
-                .argv(&["herdr", "pane", "send-text", pane, literal]),
+            &self.core.argv(&["herdr", "pane", "send-text", pane, &text]),
             "text",
         )?;
-        Ok(true)
+        Ok(LiteralWrite::Complete)
     }
 
     fn press_submit(&self, pane: &str, submit: &[u8]) -> Result<(), MultiplexerError> {

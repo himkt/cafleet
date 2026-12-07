@@ -11,7 +11,7 @@ use crate::coding_agent::detector::DirectorQueueEvidence;
 use crate::coding_agent::detector::DirectorTranscriptEvidence;
 use crate::config::Settings;
 use crate::db::{SharedDeadline, with_shared_database_deadline};
-use crate::multiplexer::{DirectorCaptureWindow, Multiplexer, MuxBackend};
+use crate::multiplexer::{DirectorCaptureWindow, LiteralWrite, Multiplexer, MuxBackend};
 use crate::runtime::control::AdmittedControlFrame;
 use crate::runtime::control::ServiceControlRequest;
 use crate::runtime::control::decode_service_request;
@@ -2665,9 +2665,17 @@ impl DirectorSweep {
         if stopped() {
             return DirectorOutcome::NotStarted;
         }
-        match pane.mux.type_literal_until(pane.pane, &literal, &stopped) {
-            Ok(true) => {}
-            Ok(false) => return DirectorOutcome::Uncertain("runner_stopped"),
+        match pane.mux.type_literal_until(
+            pane.pane,
+            &literal,
+            crate::coding_agent::catalog::LiteralFraming::Plain,
+            &stopped,
+        ) {
+            Ok(LiteralWrite::Complete) => {}
+            Ok(LiteralWrite::StoppedUnwritten) => return DirectorOutcome::NotStarted,
+            Ok(LiteralWrite::StoppedPartial) => {
+                return DirectorOutcome::Uncertain("runner_stopped");
+            }
             Err(failure) if failure.submission_started() => {
                 return DirectorOutcome::Uncertain("write_failed");
             }
