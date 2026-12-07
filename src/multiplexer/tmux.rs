@@ -1570,4 +1570,330 @@ mod tests {
             }
         }
     }
+
+    mod literal_writes {
+        use crate::coding_agent::catalog::LiteralFraming;
+        use crate::multiplexer::LiteralWrite;
+        use crate::multiplexer::tmux::tests::*;
+        use crate::time::Deadline;
+        use std::cell::Cell;
+        use std::time::Duration;
+        use std::time::Instant;
+
+        const PANE: &str = "%5";
+        const SHORT: &str = "[cafleet msg 7 from 3 2026-11-23T10:00:00+00:00] hi";
+
+        fn buffer() -> String {
+            format!("cafleet-director-{}", std::process::id())
+        }
+
+        fn bracketed(literal: &str) -> String {
+            format!("\x1b[200~{literal}\x1b[201~")
+        }
+
+        /// `content` split into 256-character tmux arguments, each trailing `;` escaped.
+        fn chunks(content: &str) -> Vec<String> {
+            content
+                .chars()
+                .collect::<Vec<_>>()
+                .chunks(256)
+                .map(|chunk| {
+                    let chunk = chunk.iter().collect::<String>();
+                    match chunk.strip_suffix(';') {
+                        Some(head) => format!(r"{head}\;"),
+                        None => chunk,
+                    }
+                })
+                .collect()
+        }
+
+        fn set_buffer(chunk: &str) -> Vec<String> {
+            tmux(&["set-buffer", "-b", &buffer(), "--", chunk])
+        }
+
+        fn append_buffer(chunk: &str) -> Vec<String> {
+            tmux(&["set-buffer", "-a", "-b", &buffer(), "--", chunk])
+        }
+
+        fn paste_buffer() -> Vec<String> {
+            tmux(&[
+                "paste-buffer",
+                "-d",
+                "-r",
+                "-S",
+                "-b",
+                &buffer(),
+                "-t",
+                PANE,
+            ])
+        }
+
+        fn delete_buffer() -> Vec<String> {
+            tmux(&["delete-buffer", "-b", &buffer()])
+        }
+
+        /// The buffer-building calls of `chunks`: one `set-buffer`, then `set-buffer -a`.
+        fn building(chunks: &[String]) -> Vec<Vec<String>> {
+            chunks
+                .iter()
+                .enumerate()
+                .map(|(index, chunk)| {
+                    if index == 0 {
+                        set_buffer(chunk)
+                    } else {
+                        append_buffer(chunk)
+                    }
+                })
+                .collect()
+        }
+
+        fn long() -> String {
+            "あ".repeat(600)
+        }
+
+        /// A stop predicate that reports a stop from its `at`-th consultation on.
+        fn stop_at(at: usize) -> impl Fn() -> bool {
+            let calls = Cell::new(0);
+            move || {
+                calls.set(calls.get() + 1);
+                calls.get() >= at
+            }
+        }
+
+        fn ok(reply: &str) -> Result<String, RunError> {
+            Ok(reply.into())
+        }
+
+        #[test]
+        fn a_bracketed_write_builds_one_buffer_and_pastes_it_in_one_process() {
+            let semicolon = format!("{};tail", "a".repeat(249));
+            for (name, literal, expected_chunks) in [
+                (
+                    "a one-chunk literal",
+                    SHORT.to_owned(),
+                    chunks(&bracketed(SHORT)),
+                ),
+                (
+                    "a literal spanning three chunks",
+                    long(),
+                    chunks(&bracketed(&long())),
+                ),
+                (
+                    "a chunk ending in a semicolon",
+                    semicolon,
+                    vec![
+                        format!(r"{}{}\;", "\x1b[200~", "a".repeat(249)),
+                        "tail\x1b[201~".to_owned(),
+                    ],
+                ),
+            ] {
+                let runner = FakeRunner::with_binary("tmux");
+                runner.succeed(expected_chunks.len() + 1);
+                let written = on_server(runner.clone())
+                    .type_literal_until(PANE, &literal, LiteralFraming::BracketedPaste, &|| false)
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                assert!(matches!(written, LiteralWrite::Complete), "{name}");
+                let mut expected = building(&expected_chunks);
+                expected.push(paste_buffer());
+                assert_eq!(runner.run_argvs(), expected, "{name}");
+            }
+            assert_eq!(
+                chunks(&bracketed(&long())).len(),
+                3,
+                "the long literal spans three chunks"
+            );
+        }
+
+        #[test]
+        fn a_stop_while_the_buffer_is_built_deletes_it_and_writes_no_pane_byte() {
+            for (name, literal, at, built, delete_reply) in [
+                (
+                    "a stop before the paste of a one-chunk buffer",
+                    SHORT.to_owned(),
+                    1,
+                    1,
+                    ok(""),
+                ),
+                ("a stop before the second chunk", long(), 1, 1, ok("")),
+                (
+                    "a stop before the paste of a three-chunk buffer",
+                    long(),
+                    3,
+                    3,
+                    ok(""),
+                ),
+                (
+                    "a stop whose delete-buffer fails",
+                    SHORT.to_owned(),
+                    1,
+                    1,
+                    failed("no server running"),
+                ),
+            ] {
+                let runner = FakeRunner::with_binary("tmux");
+                runner.succeed(built);
+                runner.respond(delete_reply);
+                let written = on_server(runner.clone())
+                    .type_literal_until(
+                        PANE,
+                        &literal,
+                        LiteralFraming::BracketedPaste,
+                        &stop_at(at),
+                    )
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                assert!(matches!(written, LiteralWrite::StoppedUnwritten), "{name}");
+                let mut expected = building(&chunks(&bracketed(&literal))[..built]);
+                expected.push(delete_buffer());
+                assert_eq!(runner.run_argvs(), expected, "{name}");
+            }
+        }
+
+        #[test]
+        fn buffer_and_paste_failures_report_whether_a_pane_byte_may_have_been_written() {
+            struct Case {
+                name: &'static str,
+                literal: String,
+                replies: Vec<Result<String, RunError>>,
+                calls: fn(&[String]) -> Vec<Vec<String>>,
+                written: bool,
+            }
+            let cases = [
+                Case {
+                    name: "the first set-buffer failed",
+                    literal: SHORT.to_owned(),
+                    replies: vec![failed("server exited unexpectedly"), ok("")],
+                    calls: |chunks| vec![set_buffer(&chunks[0]), delete_buffer()],
+                    written: false,
+                },
+                Case {
+                    name: "the first set-buffer timed out",
+                    literal: SHORT.to_owned(),
+                    replies: vec![Err(RunError::Timeout), ok("")],
+                    calls: |chunks| vec![set_buffer(&chunks[0]), delete_buffer()],
+                    written: false,
+                },
+                Case {
+                    name: "a later set-buffer failed",
+                    literal: long(),
+                    replies: vec![ok(""), failed("server exited unexpectedly"), ok("")],
+                    calls: |chunks| {
+                        vec![
+                            set_buffer(&chunks[0]),
+                            append_buffer(&chunks[1]),
+                            delete_buffer(),
+                        ]
+                    },
+                    written: false,
+                },
+                Case {
+                    name: "a set-buffer failure whose delete-buffer fails",
+                    literal: SHORT.to_owned(),
+                    replies: vec![
+                        failed("server exited unexpectedly"),
+                        failed("no server running"),
+                    ],
+                    calls: |chunks| vec![set_buffer(&chunks[0]), delete_buffer()],
+                    written: false,
+                },
+                Case {
+                    name: "paste-buffer not started",
+                    literal: SHORT.to_owned(),
+                    replies: vec![
+                        ok(""),
+                        Err(RunError::NotStarted("spawn failed".into())),
+                        ok(""),
+                    ],
+                    calls: |chunks| vec![set_buffer(&chunks[0]), paste_buffer(), delete_buffer()],
+                    written: false,
+                },
+                Case {
+                    name: "paste-buffer failed after it started",
+                    literal: SHORT.to_owned(),
+                    replies: vec![ok(""), failed("server exited unexpectedly")],
+                    calls: |chunks| vec![set_buffer(&chunks[0]), paste_buffer()],
+                    written: true,
+                },
+                Case {
+                    name: "paste-buffer timed out",
+                    literal: SHORT.to_owned(),
+                    replies: vec![ok(""), Err(RunError::Timeout)],
+                    calls: |chunks| vec![set_buffer(&chunks[0]), paste_buffer()],
+                    written: true,
+                },
+            ];
+            for case in cases {
+                let runner = FakeRunner::with_binary("tmux");
+                for reply in case.replies {
+                    runner.respond(reply);
+                }
+                let error = on_server(runner.clone())
+                    .type_literal_until(
+                        PANE,
+                        &case.literal,
+                        LiteralFraming::BracketedPaste,
+                        &|| false,
+                    )
+                    .err()
+                    .unwrap_or_else(|| panic!("{}: the write fails", case.name));
+                assert_eq!(
+                    error.submission_started(),
+                    case.written,
+                    "{}: {error}",
+                    case.name
+                );
+                assert_eq!(
+                    runner.run_argvs(),
+                    (case.calls)(&chunks(&bracketed(&case.literal))),
+                    "{}",
+                    case.name
+                );
+            }
+        }
+
+        #[test]
+        fn an_expired_deadline_writes_no_bracketed_byte() {
+            let runner = FakeRunner::with_binary("tmux");
+            let expired = Deadline::until(Instant::now() - Duration::from_millis(1));
+            let error = on_server(runner.clone())
+                .bounded(expired)
+                .type_literal_until(PANE, SHORT, LiteralFraming::BracketedPaste, &|| false)
+                .err()
+                .expect("an expired deadline starts no process");
+            assert!(!error.submission_started(), "{error}");
+            assert!(runner.run_argvs().is_empty());
+        }
+
+        #[test]
+        fn plain_writes_complete_or_stop_partially_after_the_first_chunk() {
+            let long = "a".repeat(300);
+            for (name, literal, stop, processes, complete) in [
+                ("a one-chunk literal", SHORT, true, 1, true),
+                ("a two-chunk literal", long.as_str(), false, 2, true),
+                (
+                    "a stop before the second chunk",
+                    long.as_str(),
+                    true,
+                    1,
+                    false,
+                ),
+            ] {
+                let runner = FakeRunner::with_binary("tmux");
+                runner.succeed(processes);
+                let written = on_server(runner.clone())
+                    .type_literal_until(PANE, literal, LiteralFraming::Plain, &|| stop)
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                if complete {
+                    assert!(matches!(written, LiteralWrite::Complete), "{name}");
+                } else {
+                    assert!(matches!(written, LiteralWrite::StoppedPartial), "{name}");
+                }
+                let calls = runner.run_argvs();
+                assert_eq!(calls.len(), processes, "{name}");
+                assert!(
+                    calls.iter().all(|call| call[3] == "send-keys"),
+                    "{name}: plain framing types with send-keys: {calls:?}"
+                );
+            }
+        }
+    }
 }

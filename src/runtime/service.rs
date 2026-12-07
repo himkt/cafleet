@@ -9495,10 +9495,15 @@ mod tests {
         const TMUX_LIMIT: &str = "director-tmux-limit";
         const HERDR_LIMIT: &str = "director-herdr-limit";
 
+        const PASTE_START: &str = "\x1b[200~";
+        const PASTE_END: &str = "\x1b[201~";
+
         #[derive(Clone, Debug, PartialEq)]
         enum PaneEvent {
             Capture,
             Type(String),
+            /// One bracketed write, its paste markers included.
+            Paste(String),
             Submit(Vec<u8>),
         }
 
@@ -9549,11 +9554,58 @@ mod tests {
             /// The first typed chunk replaces the composer with plain output.
             plain_after_type: bool,
             stop_at: Option<(StopAt, Arc<AtomicBool>)>,
+            /// The tmux server's paste buffers by name.
+            buffers: std::collections::HashMap<String, String>,
             events: Vec<PaneEvent>,
             calls: usize,
         }
 
         impl PaneState {
+            /// Delivers one pane write to the composer; a bracketed paste types the text
+            /// between its markers.
+            fn write(&mut self, written: &str) -> Result<String, RunError> {
+                if self.type_not_started {
+                    return Err(RunError::NotStarted(
+                        "literal subprocess did not spawn".into(),
+                    ));
+                }
+                let first = !self
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, PaneEvent::Type(_) | PaneEvent::Paste(_)));
+                let text = match written.strip_prefix(PASTE_START) {
+                    Some(framed) => {
+                        self.events.push(PaneEvent::Paste(written.to_owned()));
+                        framed
+                            .strip_suffix(PASTE_END)
+                            .unwrap_or_else(|| panic!("an unclosed paste frame: {written:?}"))
+                    }
+                    None => {
+                        assert!(
+                            !written.contains('\x1b'),
+                            "a plain write carries no ESC: {written:?}"
+                        );
+                        self.events.push(PaneEvent::Type(written.to_owned()));
+                        written
+                    }
+                };
+                self.typed.push_str(text);
+                if let Some(native) = &mut self.native {
+                    native.type_started();
+                }
+                self.unrendered = self.render_delay;
+                if self.plain_after_type {
+                    self.shown = Shown::Plain;
+                }
+                if let Some(key) = self.human_key_after_type.take() {
+                    self.typed.push_str(key);
+                }
+                if first {
+                    self.stop(StopAt::FirstType);
+                }
+                Ok(String::new())
+            }
+
             /// Each logical row split into rows of the pane width, as tmux shows wrapped text.
             fn rows(&self) -> Vec<String> {
                 let logical: Vec<String> = match self.shown {
@@ -9651,6 +9703,7 @@ mod tests {
                     clip_footer: false,
                     plain_after_type: false,
                     stop_at: None,
+                    buffers: std::collections::HashMap::new(),
                     events: Vec::new(),
                     calls: 0,
                 })))
@@ -9708,11 +9761,12 @@ mod tests {
                 }
             }
 
+            /// Every byte written to the pane: plain chunks and bracketed pastes with their markers.
             fn typed_literals(&self) -> String {
                 self.events()
                     .into_iter()
                     .filter_map(|event| match event {
-                        PaneEvent::Type(chunk) => Some(chunk),
+                        PaneEvent::Type(chunk) | PaneEvent::Paste(chunk) => Some(chunk),
                         _ => None,
                     })
                     .collect()
@@ -9814,30 +9868,34 @@ mod tests {
                         Ok(body)
                     }
                     ["send-keys", "-t", _, "-l", "--", chunk] => {
-                        if state.type_not_started {
-                            return Err(RunError::NotStarted(
-                                "literal subprocess did not spawn".into(),
-                            ));
-                        }
-                        let first = !state
-                            .events
-                            .iter()
-                            .any(|event| matches!(event, PaneEvent::Type(_)));
-                        state.events.push(PaneEvent::Type((*chunk).to_owned()));
-                        state.typed.push_str(chunk);
-                        if let Some(native) = &mut state.native {
-                            native.type_started();
-                        }
-                        state.unrendered = state.render_delay;
-                        if state.plain_after_type {
-                            state.shown = Shown::Plain;
-                        }
-                        if let Some(key) = state.human_key_after_type.take() {
-                            state.typed.push_str(key);
-                        }
-                        if first {
-                            state.stop(StopAt::FirstType);
-                        }
+                        assert!(
+                            argv[2] == "herdr-fake" || !chunk.starts_with(PASTE_START),
+                            "tmux pastes a bracketed literal through a buffer: {argv:?}"
+                        );
+                        state.write(chunk)
+                    }
+                    ["set-buffer", "-b", name, "--", chunk] => {
+                        state
+                            .buffers
+                            .insert((*name).to_owned(), tmux_argument(chunk));
+                        Ok(String::new())
+                    }
+                    ["set-buffer", "-a", "-b", name, "--", chunk] => {
+                        state
+                            .buffers
+                            .get_mut(*name)
+                            .unwrap_or_else(|| panic!("an appended buffer exists: {argv:?}"))
+                            .push_str(&tmux_argument(chunk));
+                        Ok(String::new())
+                    }
+                    ["paste-buffer", "-d", "-r", "-S", "-b", name, "-t", _] => {
+                        let content = state.buffers[*name].clone();
+                        let written = state.write(&content)?;
+                        state.buffers.remove(*name);
+                        Ok(written)
+                    }
+                    ["delete-buffer", "-b", name] => {
+                        state.buffers.remove(*name);
                         Ok(String::new())
                     }
                     ["send-keys", "-t", _, "-H", hex @ ..] => {
@@ -9871,6 +9929,14 @@ mod tests {
                     }
                 }
                 response
+            }
+        }
+
+        /// A tmux command argument as tmux reads it: a trailing `\;` is an escaped semicolon.
+        fn tmux_argument(argument: &str) -> String {
+            match argument.strip_suffix("\\;") {
+                Some(head) => format!("{head};"),
+                None => argument.to_owned(),
             }
         }
 
