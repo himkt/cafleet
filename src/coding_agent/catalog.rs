@@ -1215,10 +1215,6 @@ impl DirectorDelivery {
         &self.rule_ids
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the Director sweep selects its framing from this")
-    )]
     pub(crate) fn literal_framing(&self) -> LiteralFraming {
         self.literal_framing
     }

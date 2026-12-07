@@ -6,6 +6,7 @@ use crate::coding_agent::MatchEvidence;
 use crate::coding_agent::ObservationKind;
 use crate::coding_agent::catalog::CompareOutcome;
 use crate::coding_agent::catalog::DirectorDelivery;
+use crate::coding_agent::catalog::LiteralFraming;
 use crate::coding_agent::detector::DirectorComposerObservation;
 use crate::coding_agent::detector::DirectorQueueEvidence;
 use crate::coding_agent::detector::DirectorTranscriptEvidence;
@@ -2634,12 +2635,16 @@ impl DirectorSweep {
             }
             _ => return DirectorOutcome::Held(DirectorHold::ComposerBusy),
         }
+        let framing = pane.delivery.literal_framing();
         let line = match crate::runtime::preview::select_rung(
             &target.message,
             typings,
             initial.observation.live.as_ref(),
-            crate::coding_agent::catalog::LiteralFraming::Plain,
-            &|literal| pane.delivery.plain_literal_allowed(literal),
+            framing,
+            &|literal| {
+                framing == LiteralFraming::BracketedPaste
+                    || pane.delivery.plain_literal_allowed(literal)
+            },
         ) {
             crate::runtime::preview::RungSelection::Selected { literal, .. } => literal,
             crate::runtime::preview::RungSelection::ComposerTooSmall => {
@@ -2649,8 +2654,9 @@ impl DirectorSweep {
                 return DirectorOutcome::Held(DirectorHold::ComposerGeometryUnavailable);
             }
         };
+        // The multiplexer write adds any paste markers; comparison uses this unframed literal.
         let [literal, submit] = plan
-            .stages(&line, crate::coding_agent::catalog::LiteralFraming::Plain)
+            .stages(&line, LiteralFraming::Plain)
             .expect("a measured Director prompt plan encodes a plain preview line");
         let literal = String::from_utf8(literal).expect("an encoded preview is UTF-8");
         let required = DIRECTOR_RENDER_SETTLE + DIRECTOR_VERIFICATION + DIRECTOR_WRITE_MARGIN;
@@ -2665,12 +2671,10 @@ impl DirectorSweep {
         if stopped() {
             return DirectorOutcome::NotStarted;
         }
-        match pane.mux.type_literal_until(
-            pane.pane,
-            &literal,
-            crate::coding_agent::catalog::LiteralFraming::Plain,
-            &stopped,
-        ) {
+        match pane
+            .mux
+            .type_literal_until(pane.pane, &literal, framing, &stopped)
+        {
             Ok(LiteralWrite::Complete) => {}
             Ok(LiteralWrite::StoppedUnwritten) => return DirectorOutcome::NotStarted,
             Ok(LiteralWrite::StoppedPartial) => {
@@ -11998,7 +12002,11 @@ mod tests {
                             run.director_diagnostics()
                         );
                         with_native(&run, |pane| {
-                            assert_eq!(pane.submitted_literals, [full.clone()], "{name}");
+                            assert_eq!(
+                                pane.submitted_literals,
+                                std::slice::from_ref(&full),
+                                "{name}"
+                            );
                         });
                         assert!(run.pane.state().buffers.is_empty(), "{name}");
                     }
@@ -12063,6 +12071,10 @@ mod tests {
                     if mux == "herdr" {
                         run.on_herdr(60, 120, 120);
                     }
+                    with_native(&run, |pane| {
+                        pane.transcript_history = true;
+                        pane.on_submit = Some(Paint::ClaudeTranscript);
+                    });
                     let message = run.report(&"lorem ipsum ".repeat(60));
                     assert!(
                         !delivery.plain_literal_allowed(&line(&message)),
