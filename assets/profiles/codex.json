@@ -506,6 +506,7 @@
           "codex-suggestion-composer",
           "codex-composer-text"
         ],
+        "literal_framing": "plain",
         "plain_limit": {
           "unit": "bytes",
           "max": 1024

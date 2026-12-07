@@ -696,6 +696,7 @@
           "opencode-suggestion-composer",
           "opencode-composer-text"
         ],
+        "literal_framing": "plain",
         "plain_limit": {
           "unit": "scalars",
           "max": 380

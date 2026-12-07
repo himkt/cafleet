@@ -272,6 +272,8 @@ struct RawDirectorDelivery {
     composer_locator: Option<DirectorComposerLocator>,
     multiplexers: Vec<DeliveryMultiplexer>,
     rule_ids: Ids,
+    #[serde(default, deserialize_with = "present")]
+    literal_framing: Option<LiteralFraming>,
     /// Absent is a rejection; `null` names the inline preview limit.
     #[serde(default, deserialize_with = "present")]
     plain_limit: Option<Option<PlainLiteralLimit>>,
@@ -1178,6 +1180,7 @@ pub(crate) struct DirectorDelivery {
     composer_locator: Option<DirectorComposerLocator>,
     multiplexers: Vec<crate::multiplexer::MuxBackend>,
     rule_ids: Vec<String>,
+    literal_framing: LiteralFraming,
     plain_limit: Option<PlainLiteralLimit>,
 }
 
@@ -1210,6 +1213,14 @@ impl DirectorDelivery {
 
     pub(crate) fn rule_ids(&self) -> &[String] {
         &self.rule_ids
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the Director sweep selects its framing from this")
+    )]
+    pub(crate) fn literal_framing(&self) -> LiteralFraming {
+        self.literal_framing
     }
 
     /// Whether `literal` fits the Director screen's measured plain limit; a null limit leaves
@@ -2073,6 +2084,17 @@ fn director_delivery(
             "director delivery for {name} requires a measured plain_limit"
         ))
     })?;
+    let literal_framing = raw.literal_framing.ok_or_else(|| {
+        invalid(format!(
+            "director delivery for {name} requires a measured literal_framing"
+        ))
+    })?;
+    require(
+        literal_framing == LiteralFraming::Plain || plain_limit.is_none(),
+        &format!(
+            "director delivery for {name} with bracketed_paste framing requires a null plain_limit"
+        ),
+    )?;
     let mut multiplexers = Vec::new();
     for multiplexer in raw.multiplexers {
         let multiplexer = multiplexer.backend();
@@ -2096,6 +2118,7 @@ fn director_delivery(
         composer_locator: raw.composer_locator,
         multiplexers,
         rule_ids: raw.rule_ids.0,
+        literal_framing,
         plain_limit,
     })
 }
@@ -3281,6 +3304,7 @@ pub(crate) mod test_support {
     struct ProvenanceDirectorDelivery {
         fixture_ids: Ids,
         multiplexers: Vec<EvidenceMultiplexer>,
+        literal_framing: LiteralFraming,
         #[serde(deserialize_with = "Option::deserialize")]
         plain_limit: Option<PlainLiteralLimit>,
     }
@@ -3328,6 +3352,49 @@ pub(crate) mod test_support {
                     measured,
                     &format!("director delivery for {backend} requires a measured plain_limit"),
                 )?;
+            }
+            Ok(())
+        }
+
+        /// Every cited prompt framing record names the declared framing, and a bracketed
+        /// delivery cites bracketed framing and post-submit evidence on each multiplexer.
+        fn validate_framing_fixtures(
+            &self,
+            backend: &str,
+            screens: &BTreeMap<String, ProvenanceScreen>,
+        ) -> Result<()> {
+            let message =
+                format!("director delivery for {backend} requires a measured literal_framing");
+            let mut framed = BTreeSet::new();
+            let mut submitted = BTreeSet::new();
+            for id in &self.fixture_ids.0 {
+                for record in screens[id].composer_evidence.iter().flatten() {
+                    match record {
+                        ComposerEvidence::Framing {
+                            operation: ComposerOperation::Prompt,
+                            multiplexer,
+                            literal_framing,
+                        } => {
+                            require(*literal_framing == self.literal_framing, &message)?;
+                            framed.insert(*multiplexer);
+                        }
+                        ComposerEvidence::PostSubmit {
+                            operation: ComposerOperation::Prompt,
+                            multiplexer,
+                        } => {
+                            submitted.insert(*multiplexer);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if self.literal_framing == LiteralFraming::BracketedPaste {
+                for multiplexer in &self.multiplexers {
+                    require(
+                        framed.contains(multiplexer) && submitted.contains(multiplexer),
+                        &message,
+                    )?;
+                }
             }
             Ok(())
         }
@@ -3492,6 +3559,7 @@ pub(crate) mod test_support {
             if let Some(director) = &capabilities.director_delivery {
                 cite(&director.fixture_ids)?;
                 director.validate_limit_fixtures(backend, &file.screens)?;
+                director.validate_framing_fixtures(backend, &file.screens)?;
             }
         }
         Ok(())
