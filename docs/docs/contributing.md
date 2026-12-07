@@ -92,7 +92,7 @@ The Director delivery probe establishes `pane delivery` as [SPEC Role requiremen
 2. In a pane of the multiplexer under test, start the candidate Director session and register it with `cafleet fleet create --name <name> --coding-agent <backend>`, adding the pane ID and server it asks for when it cannot confirm the candidate's pane ([Director pane verification](concepts/members.md#director-pane-verification)).
 3. Have the Director spawn one probe member on any Member-eligible backend, with a spawn prompt that carries the `{database_url}` placeholder, sends `ready` and then ends its turn without further broker traffic; its ID is the sender identity. From a separate shell, send each probe message with `cafleet message send --from-member-id <probe-id> --to-member-id <director-id> "<text>"`, recording its ID and timestamp.
 4. Run each case in the [SPEC pane delivery requirement](https://github.com/himkt/cafleet/blob/main/SPEC.md#pane-delivery-requirement). Use its backend-specific dialog setup, pass conditions and failure disposition. For the settle race, inspect the delivering member's `director_delivery` diagnostic.
-5. Record the results in the design doc with the backend, native version, multiplexer and its version, pane geometry, message IDs and check date.
+5. Record the results in the design doc with the backend, native version, multiplexer and its version, pane geometry, message IDs and check date. For a backend whose Director profile declares `bracketed_paste` framing, also record the bracketed paste fixtures on each multiplexer and the observation that no busy-turn or streaming preview interrupted the Director's turn or showed an Escape effect.
 
 ## Testing and release acceptance
 
