@@ -9914,6 +9914,7 @@ mod tests {
                     "coverage":"tested",
                     "multiplexers":multiplexers,
                     "rule_ids":[profiles::EMPTY, profiles::SYNTHETIC_TEXT_RULE],
+                    "literal_framing":"plain",
                     "plain_limit":{"unit":"scalars","max":max},
                     "fixture_ids":[TMUX_LIMIT, HERDR_LIMIT]
                 });
