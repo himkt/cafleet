@@ -303,11 +303,12 @@ pub(crate) struct QueuedInput {
     too_small: bool,
 }
 
-type DeliverySelection = (
-    storage::DeliveryMethod,
-    Option<&'static str>,
-    Arc<[Arc<[u8]>]>,
-);
+struct DeliverySelection {
+    method: storage::DeliveryMethod,
+    reason: Option<&'static str>,
+    stages: Arc<[Arc<[u8]>]>,
+    stamp: storage::PreviewStamp,
+}
 
 enum DeliveryChoice {
     Ready(DeliverySelection),
@@ -555,6 +556,7 @@ struct ComposerDelivery {
     late: Option<LateSubmission>,
     /// A sweep preview's typing count once this attempt counted its typing.
     typing: Option<u8>,
+    stamp: storage::PreviewStamp,
 }
 
 #[derive(Clone, Copy)]
@@ -2135,7 +2137,12 @@ impl InputCoordinator {
             }
             if let Some(cause) = exhausted {
                 with_database_deadline(conn, deadline, |conn| {
-                    storage::stamp_preview(conn, &self.run.owner(), message.message_id)
+                    storage::stamp_preview(
+                        conn,
+                        &self.run.owner(),
+                        message.message_id,
+                        storage::PreviewStamp::Notify,
+                    )
                 })?;
                 self.record_diagnostic(
                     storage::RunnerDiagnosticSource::PreviewSweep,
@@ -2153,37 +2160,41 @@ impl InputCoordinator {
                 },
                 literal: &literal,
             };
-            let (method, reason, stages) =
-                match self.select_delivery(conn, observation, input, deadline)? {
-                    DeliveryChoice::Waiting => {
+            let DeliverySelection {
+                method,
+                reason,
+                stages,
+                stamp,
+            } = match self.select_delivery(conn, observation, input, deadline)? {
+                DeliveryChoice::Waiting => {
+                    self.watch_preview(observation, message.message_id);
+                    return held("composer_busy");
+                }
+                DeliveryChoice::NoFit(reason) => {
+                    if reason == "composer_too_small" {
+                        self.preview_wait = None;
+                    } else {
                         self.watch_preview(observation, message.message_id);
-                        return held("composer_busy");
                     }
-                    DeliveryChoice::NoFit(reason) => {
-                        if reason == "composer_too_small" {
-                            self.preview_wait = None;
-                        } else {
-                            self.watch_preview(observation, message.message_id);
-                        }
-                        if previous_hold != Some((message.message_id, reason)) {
-                            self.record_diagnostic(
-                                storage::RunnerDiagnosticSource::PreviewSweep,
-                                &format!(
-                                    "preview delivery: message {} held: {reason}",
-                                    message.message_id
-                                ),
-                            );
-                        }
-                        self.preview_hold = Some((message.message_id, reason));
-                        return held(reason);
+                    if previous_hold != Some((message.message_id, reason)) {
+                        self.record_diagnostic(
+                            storage::RunnerDiagnosticSource::PreviewSweep,
+                            &format!(
+                                "preview delivery: message {} held: {reason}",
+                                message.message_id
+                            ),
+                        );
                     }
-                    DeliveryChoice::PlainLimit(cause) => {
-                        return Err(error(format!(
-                            "a preview renders its pointer form within the plain limit: {cause}"
-                        )));
-                    }
-                    DeliveryChoice::Ready(selection) => selection,
-                };
+                    self.preview_hold = Some((message.message_id, reason));
+                    return held(reason);
+                }
+                DeliveryChoice::PlainLimit(cause) => {
+                    return Err(error(format!(
+                        "a preview renders its pointer form within the plain limit: {cause}"
+                    )));
+                }
+                DeliveryChoice::Ready(selection) => selection,
+            };
             if self.verified_composer(ComposerOperation::Prompt)
                 && deadline.saturating_duration_since(self.services.clock.now())
                     < self.attempt_requirement(ComposerOperation::Prompt, stages.len())?
@@ -2218,6 +2229,7 @@ impl InputCoordinator {
                     deferred: None,
                     late: None,
                     typing: None,
+                    stamp,
                 })),
                 deadline,
                 phase: InputPhase::AwaitReservation,
@@ -2344,7 +2356,7 @@ impl InputCoordinator {
                                     .saturating_duration_since(self.services.clock.now())
                                     < self.attempt_requirement(
                                         composer_operation,
-                                        selection.2.len(),
+                                        selection.stages.len(),
                                     )? =>
                         {
                             Some("delivery_budget_exhausted")
@@ -2395,7 +2407,12 @@ impl InputCoordinator {
                 "input receipt cache is at capacity",
             )?;
             with_database_deadline(conn, deadline, |conn| self.validate_live(conn))?;
-            let (method, reason, stages) = match self.select_delivery(
+            let DeliverySelection {
+                method,
+                reason,
+                stages,
+                stamp,
+            } = match self.select_delivery(
                 conn,
                 observation,
                 ComposerInput {
@@ -2437,6 +2454,7 @@ impl InputCoordinator {
                     deferred: None,
                     late: None,
                     typing: None,
+                    stamp,
                 })),
                 deadline,
                 phase: InputPhase::AwaitReservation,
@@ -2466,11 +2484,12 @@ impl InputCoordinator {
             } else {
                 literal.to_owned()
             };
-            return Ok(DeliveryChoice::Ready((
-                storage::DeliveryMethod::Fallback,
-                Some("submission_plan_unavailable"),
-                fallback_stages(operation.prefix(), &literal)?,
-            )));
+            return Ok(DeliveryChoice::Ready(DeliverySelection {
+                method: storage::DeliveryMethod::Fallback,
+                reason: Some("submission_plan_unavailable"),
+                stages: fallback_stages(operation.prefix(), &literal)?,
+                stamp: storage::PreviewStamp::Notify,
+            }));
         };
         if !Self::composer_eligible(observation) {
             if observation.status().eligibility == InputEligibility::Hold(GateReason::Geometry) {
@@ -2485,6 +2504,7 @@ impl InputCoordinator {
         };
         let bracketed = framing == crate::coding_agent::catalog::LiteralFraming::BracketedPaste;
         let mut literal = literal.to_owned();
+        let mut stamp = storage::PreviewStamp::Notify;
         if let AttemptKind::Preview { message_id } = kind
             && self.verified_composer(operation)
         {
@@ -2507,7 +2527,12 @@ impl InputCoordinator {
                 framing,
                 &allowed,
             ) {
-                RungSelection::Selected { literal, .. } => literal,
+                RungSelection::Selected { rung, literal } => {
+                    if rung.consumes_on_delivery() {
+                        stamp = storage::PreviewStamp::Consume;
+                    }
+                    literal
+                }
                 RungSelection::ComposerTooSmall => {
                     return Ok(DeliveryChoice::NoFit("composer_too_small"));
                 }
@@ -2537,11 +2562,12 @@ impl InputCoordinator {
             }
         }
         let [literal, submit] = plan.stages(&literal, framing)?;
-        Ok(DeliveryChoice::Ready((
-            storage::DeliveryMethod::Profile,
-            None,
-            Arc::from([Arc::from(literal), Arc::from(submit)]),
-        )))
+        Ok(DeliveryChoice::Ready(DeliverySelection {
+            method: storage::DeliveryMethod::Profile,
+            reason: None,
+            stages: Arc::from([Arc::from(literal), Arc::from(submit)]),
+            stamp,
+        }))
     }
 
     /// A started deferred attempt holds the pane and advances its stages on every tick.
@@ -2634,7 +2660,18 @@ impl InputCoordinator {
         ensure(record.state == expected, "sweep preview state changed")?;
         match next {
             storage::InputState::Accepted => {
-                storage::stamp_preview(conn, &self.run.owner(), self.sweep_preview_message())?;
+                let stamp = self
+                    .pending
+                    .as_ref()
+                    .and_then(PendingInput::composer)
+                    .expect("an accepted sweep preview keeps its composer delivery")
+                    .stamp;
+                storage::stamp_preview(
+                    conn,
+                    &self.run.owner(),
+                    self.sweep_preview_message(),
+                    stamp,
+                )?;
             }
             storage::InputState::Ready => {
                 record.delivery_method = None;
@@ -2680,7 +2717,12 @@ impl InputCoordinator {
             .and_then(PendingInput::composer)
             .is_some_and(|composer| composer.typing == Some(2));
         if !self.verified_composer(ComposerOperation::Prompt) || second {
-            storage::stamp_preview(conn, &self.run.owner(), message_id)?;
+            storage::stamp_preview(
+                conn,
+                &self.run.owner(),
+                message_id,
+                storage::PreviewStamp::Notify,
+            )?;
         }
         if second && self.verified_composer(ComposerOperation::Prompt) {
             self.record_diagnostic(
@@ -3236,12 +3278,17 @@ impl InputCoordinator {
             self.note_head_obstacle("pane_input_busy");
             return Ok(());
         };
-        let requirement = self.attempt_requirement(composer_operation, selection.2.len())?;
+        let requirement = self.attempt_requirement(composer_operation, selection.stages.len())?;
         if attempt_deadline.saturating_duration_since(now) < requirement {
             self.note_head_obstacle("delivery_budget_exhausted");
             return Ok(());
         }
-        let (method, reason, stages) = selection;
+        let DeliverySelection {
+            method,
+            reason,
+            stages,
+            stamp,
+        } = selection;
         let head = self.queue.pop_front().expect("queued head remains");
         let key = AttemptKey::Receipt(input_id);
         self.operations.insert(
@@ -3292,6 +3339,7 @@ impl InputCoordinator {
                 }),
                 late: None,
                 typing: None,
+                stamp,
             })),
             deadline: attempt_deadline,
             phase: InputPhase::AwaitBeforeWrite,
@@ -4181,7 +4229,12 @@ impl InputCoordinator {
             }
             DeliveryChoice::Ready(selection) => selection,
         };
-        let (method, reason, stages) = selection;
+        let DeliverySelection {
+            method,
+            reason,
+            stages,
+            stamp,
+        } = selection;
         if let Some(id) = id {
             let retained = self.operations.get(&id).expect("zero-byte receipt remains");
             ensure(
@@ -4249,6 +4302,7 @@ impl InputCoordinator {
         composer.method = method;
         composer.reason = reason;
         composer.stages = stages;
+        composer.stamp = stamp;
         Ok(None)
     }
 

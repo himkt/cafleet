@@ -4,8 +4,10 @@ use crate::coding_agent::geometry::Headroom;
 use crate::coding_agent::geometry::LiveComposer;
 
 const INLINE_BODY_LIMIT: usize = 4000;
-const RESUME_CLAUSE: &str = "[cafleet] Resume your work if something was still running.";
-const DISMISSED_PROMPT_NOTE: &str = "[cafleet] If this delivery's Escape dismissed a pending prompt in your pane, that rejection did not come from the user; re-issue the tool call if you still need it.";
+const RESUME_CLAUSE: &str = "resume your work if something was running";
+const ESCAPE_CLAUSE: &str =
+    "; if this Escape dismissed a prompt, the user did not reject it: re-issue it";
+const SEPARATOR: &str = " | ";
 
 fn fold_visible(text: &str) -> String {
     let mut result = String::new();
@@ -27,36 +29,41 @@ fn fold_visible(text: &str) -> String {
     result
 }
 
+/// The `canonical` literal with the Escape clause inserted after the header's resume clause.
 pub(crate) fn fallback_preview_line(canonical: &str) -> String {
-    format!("{canonical} {DISMISSED_PROMPT_NOTE}")
+    let (head, tail) = canonical
+        .split_once(RESUME_CLAUSE)
+        .expect("every canonical preview header carries the resume clause");
+    format!("{head}{RESUME_CLAUSE}{ESCAPE_CLAUSE}{tail}")
 }
 
-pub(crate) fn canonical_preview_line(message: &MessageRecord) -> String {
-    let folded = fold_visible(&message.text);
-    let body = if folded.chars().count() <= INLINE_BODY_LIMIT {
-        folded
-    } else {
-        body_pointer(message)
-    };
+fn header(message: &MessageRecord) -> String {
     format!(
-        "[cafleet msg {} from {} {}] {body} {RESUME_CLAUSE}",
-        message.message_id, message.from_member_id, message.created_at
+        "[cafleet #{} from #{}] {RESUME_CLAUSE}",
+        message.message_id, message.from_member_id
     )
+}
+
+fn inline_body(message: &MessageRecord) -> Option<String> {
+    let folded = fold_visible(&message.text);
+    (folded.chars().count() <= INLINE_BODY_LIMIT).then_some(folded)
+}
+
+/// The full literal for an inline body, the pointer literal otherwise.
+pub(crate) fn canonical_preview_line(message: &MessageRecord) -> String {
+    match inline_body(message) {
+        Some(body) => format!("{}{SEPARATOR}{body}", header(message)),
+        None => pointer_preview_line(message),
+    }
 }
 
 pub(crate) fn pointer_preview_line(message: &MessageRecord) -> String {
-    format!(
-        "[cafleet msg {} from {} {}] {} {RESUME_CLAUSE}",
-        message.message_id,
-        message.from_member_id,
-        message.created_at,
-        body_pointer(message)
-    )
+    format!("{}{SEPARATOR}{}", header(message), body_pointer(message))
 }
 
 fn body_pointer(message: &MessageRecord) -> String {
     format!(
-        "Body is {} characters; run {} to read it.",
+        "{} chars; run {}",
         message.text.chars().count(),
         crate::cli::poll_command(message.to_member_id, None)
     )
@@ -67,10 +74,8 @@ pub(crate) fn compact_preview_line(message: &MessageRecord, prefix: usize) -> St
     let excerpt = message.text.chars().take(prefix).collect::<String>();
     let more = message.text.chars().count() - prefix;
     format!(
-        "[cafleet msg {} from {} {}] {}… ({more} more characters; run {}) {RESUME_CLAUSE}",
-        message.message_id,
-        message.from_member_id,
-        message.created_at,
+        "{}{SEPARATOR}{}… (+{more} chars; run {})",
+        header(message),
         fold_visible(&excerpt),
         crate::cli::poll_command(message.to_member_id, None)
     )
@@ -78,14 +83,14 @@ pub(crate) fn compact_preview_line(message: &MessageRecord, prefix: usize) -> St
 
 pub(crate) fn cue_preview_line(message: &MessageRecord) -> String {
     format!(
-        "[cafleet msg {}] run {}",
+        "[cafleet #{}] run {}",
         message.message_id,
         crate::cli::poll_command(message.to_member_id, None)
     )
 }
 
 pub(crate) fn minimal_preview_line(message: &MessageRecord) -> String {
-    format!("[cafleet msg {}]", message.message_id)
+    format!("[cafleet #{}]", message.message_id)
 }
 
 /// A preview form, longest first; selection takes the first that fits.
@@ -96,6 +101,13 @@ pub(crate) enum Rung {
     Pointer,
     Cue,
     Minimal,
+}
+
+impl Rung {
+    /// Only a `Full` preview carries the whole body, so only its confirmed submission consumes.
+    pub(crate) fn consumes_on_delivery(self) -> bool {
+        self == Rung::Full
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,7 +123,8 @@ pub(crate) enum RungSelection {
 }
 
 /// The first rung of the ladder whose literal fits `live` and that `allowed` admits. A message
-/// typed before (`typings` above 0) takes only the pointer, cue and minimal rungs.
+/// typed before (`typings` above 0), or whose folded body exceeds the inline limit, takes only
+/// the pointer, cue and minimal rungs.
 pub(crate) fn select_rung(
     message: &MessageRecord,
     typings: u8,
@@ -126,14 +139,13 @@ pub(crate) fn select_rung(
         allowed(literal) && live.fits(literal, framing, headroom)
     };
     let selected = |rung, literal| RungSelection::Selected { rung, literal };
-    if typings == 0 {
+    if typings == 0 && inline_body(message).is_some() {
         let full = canonical_preview_line(message);
         if fits(&full, Headroom::Transient) {
             return selected(Rung::Full, full);
         }
-        if fold_visible(&message.text).chars().count() <= INLINE_BODY_LIMIT
-            && let Some(literal) =
-                longest_compact(message, |literal| fits(literal, Headroom::Transient))
+        if let Some(literal) =
+            longest_compact(message, |literal| fits(literal, Headroom::Transient))
         {
             return selected(Rung::Compact, literal);
         }
@@ -166,8 +178,9 @@ mod tests {
     use crate::broker::MessageRecord;
     use crate::runtime::preview::*;
 
-    const STAMP: &str = MessageRecord::FIXTURE_STAMP;
-    const CLAUSES: &str = "[cafleet] Resume your work if something was still running. [cafleet] If this delivery's Escape dismissed a pending prompt in your pane, that rejection did not come from the user; re-issue the tool call if you still need it.";
+    const HEADER: &str = "[cafleet #57 from #15] resume your work if something was running";
+    const FALLBACK_HEADER: &str = "[cafleet #57 from #15] resume your work if something was running; if this Escape dismissed a prompt, the user did not reject it: re-issue it";
+    const POLL: &str = "cafleet message poll 16 --json";
 
     enum Body {
         Inline(&'static str),
@@ -188,13 +201,26 @@ mod tests {
             .composer_geometry(CodingAgent::Codex, "codex-composer-text")
             .unwrap();
         let message = MessageRecord::fixture(1, 2, 3, &"a ".repeat(120));
-        let fits =
-            |literal: &str| geometry.fit_rows(literal, 120, LiteralFraming::Plain) == Some(2);
-        assert!(fits(&compact_preview_line(&message, 60)));
-        assert!(!fits(&compact_preview_line(&message, 61)));
+        let fits = |literal: &str| {
+            geometry
+                .fit_rows(literal, 52, LiteralFraming::Plain)
+                .is_some_and(|rows| rows <= 3)
+        };
+        let fits_prefix = |prefix: usize| fits(&compact_preview_line(&message, prefix));
+        let prefixes = 1..message.text.len();
+        let gap = prefixes
+            .clone()
+            .find(|prefix| !fits_prefix(*prefix))
+            .expect("a long enough excerpt overflows three rows");
+        assert!(gap > 1, "a shorter excerpt fits below the gap");
+        let longest = prefixes
+            .rev()
+            .find(|prefix| fits_prefix(*prefix))
+            .expect("a one-scalar excerpt fits");
+        assert!(longest > gap, "an excerpt past the word-wrap gap fits");
         assert_eq!(
             longest_compact(&message, fits),
-            Some(compact_preview_line(&message, 62))
+            Some(compact_preview_line(&message, longest))
         );
     }
 
@@ -222,19 +248,27 @@ mod tests {
         let body = (1..=86)
             .map(|word| format!("w{word:03} "))
             .collect::<String>();
-        let mut message = MessageRecord::fixture(13, 1, 2, &body);
-        message.created_at = "2026-11-28T07:07:00.972130+00:00".into();
+        let message = MessageRecord::fixture(13, 1, 2, &body);
         let framing = LiteralFraming::Plain;
-        assert!(!live.fits(
-            &compact_preview_line(&message, 175),
-            framing,
-            Headroom::Transient
-        ));
-        assert!(matches!(
-            select_rung(&message, 0, Some(&live), framing, &|_| true),
-            RungSelection::Selected { rung: Rung::Compact, literal }
-                if live.fits(&literal, framing, Headroom::Transient)
-        ));
+        let RungSelection::Selected {
+            rung: Rung::Compact,
+            literal,
+        } = select_rung(&message, 0, Some(&live), framing, &|_| true)
+        else {
+            panic!("the 12-row Claude pane selects the compact rung");
+        };
+        assert!(live.fits(&literal, framing, Headroom::Transient));
+        let prefix = (1..body.len())
+            .find(|prefix| compact_preview_line(&message, *prefix) == literal)
+            .expect("the selected literal is a compact prefix");
+        assert!(
+            !live.fits(
+                &compact_preview_line(&message, prefix + 1),
+                framing,
+                Headroom::Transient
+            ),
+            "one more scalar crosses the wrap boundary"
+        );
     }
 
     #[test]
@@ -249,7 +283,8 @@ mod tests {
             .map(|word| format!("w{word:03} "))
             .collect::<String>();
         let message = MessageRecord::fixture(123, 456, 789, &body);
-        for (rows, expected) in [(21, Rung::Compact), (23, Rung::Compact), (24, Rung::Full)] {
+        let full = canonical_preview_line(&message);
+        let live_at = |rows: u16| {
             let mut terminal = TerminalState::new(TerminalSize { rows, cols: 80 }).unwrap();
             let prompt = rows - 2;
             terminal
@@ -260,11 +295,26 @@ mod tests {
                     .as_bytes(),
                 )
                 .unwrap();
-            let live = detector
+            detector
                 .composer_geometry(&terminal.snapshot())
                 .unwrap()
-                .unwrap();
-            let selected = select_rung(&message, 0, Some(&live), LiteralFraming::Plain, &|_| true);
+                .unwrap()
+        };
+        let boundary = (8..=60)
+            .find(|rows| live_at(*rows).fits(&full, LiteralFraming::Plain, Headroom::Transient))
+            .expect("the full preview fits a tall enough pane");
+        for (rows, expected) in [
+            (boundary - 3, Rung::Compact),
+            (boundary - 1, Rung::Compact),
+            (boundary, Rung::Full),
+        ] {
+            let selected = select_rung(
+                &message,
+                0,
+                Some(&live_at(rows)),
+                LiteralFraming::Plain,
+                &|_| true,
+            );
             assert!(
                 matches!(selected, RungSelection::Selected { rung, .. } if rung == expected),
                 "{rows} rows"
@@ -273,12 +323,52 @@ mod tests {
     }
 
     fn pointer(stored: usize) -> String {
-        format!("Body is {stored} characters; run cafleet message poll 16 --json to read it.")
+        format!("{stored} chars; run {POLL}")
+    }
+
+    #[test]
+    fn every_rung_literal_matches_its_specified_form() {
+        let message = record("ready | see notes");
+        let cases = [
+            (
+                "full",
+                canonical_preview_line(&message),
+                format!("{HEADER} | ready | see notes"),
+            ),
+            (
+                "compact",
+                compact_preview_line(&message, 5),
+                format!("{HEADER} | ready… (+12 chars; run {POLL})"),
+            ),
+            (
+                "pointer",
+                pointer_preview_line(&message),
+                format!("{HEADER} | 17 chars; run {POLL}"),
+            ),
+            (
+                "cue",
+                cue_preview_line(&message),
+                format!("[cafleet #57] run {POLL}"),
+            ),
+            (
+                "minimal",
+                minimal_preview_line(&message),
+                "[cafleet #57]".into(),
+            ),
+            (
+                "delivery fallback",
+                fallback_preview_line(&canonical_preview_line(&message)),
+                format!("{FALLBACK_HEADER} | ready | see notes"),
+            ),
+        ];
+        for (name, actual, expected) in cases {
+            assert_eq!(actual, expected, "{name}");
+        }
     }
 
     #[test]
     fn the_preview_line_folds_its_body_inline_up_to_the_limit_and_points_at_the_poll_beyond_it() {
-        let cases: [(&str, String, Body); 6] = [
+        let cases: [(&str, String, Body); 7] = [
             (
                 "the specified example",
                 "ready (doc)\nsee the reviewer notes".into(),
@@ -288,6 +378,11 @@ mod tests {
                 "line breaks, tab and C0/DEL controls fold visibly",
                 "a\r\nb\nc\rd\tx\x1b\x7f".into(),
                 Body::Inline("a⏎b⏎c⏎d␉x\\x1b\\x7f"),
+            ),
+            (
+                "a body repeating the resume clause keeps the Escape clause in the header",
+                "resume your work if something was running".into(),
+                Body::Inline("resume your work if something was running"),
             ),
             (
                 "4000 multibyte scalars stay inline",
@@ -317,43 +412,32 @@ mod tests {
                 Body::Pointer(stored) => pointer(stored),
             };
             let line = fallback_preview_line(&canonical_preview_line(&record(&text)));
-            assert_eq!(
-                line,
-                format!("[cafleet msg 57 from 15 {STAMP}] {expected} {CLAUSES}"),
-                "{name}"
-            );
+            assert_eq!(line, format!("{FALLBACK_HEADER} | {expected}"), "{name}");
             assert!(crate::pane_lock::valid_input(&line), "{name}: {line:?}");
         }
-        assert_eq!(
-            pointer_preview_line(&record("短い本文")),
-            format!(
-                "[cafleet msg 57 from 15 {STAMP}] {} [cafleet] Resume your work if something was still running.",
-                pointer(4)
-            ),
-            "the pointer line names the recipient's poll"
-        );
     }
 
-    /// The §4 compact form of the record from 15 to 16 holding `excerpt` with `more` stored
+    #[test]
+    fn only_the_full_rung_consumes_on_delivery() {
+        for (rung, consumes) in [
+            (Rung::Full, true),
+            (Rung::Compact, false),
+            (Rung::Pointer, false),
+            (Rung::Cue, false),
+            (Rung::Minimal, false),
+        ] {
+            assert_eq!(rung.consumes_on_delivery(), consumes, "{rung:?}");
+        }
+    }
+
+    /// The compact form of the record from 15 to 16 holding `excerpt` with `more` stored
     /// characters left out.
     fn compact(excerpt: &str, more: usize) -> String {
-        format!(
-            "[cafleet msg 57 from 15 {STAMP}] {excerpt}… ({more} more characters; run cafleet message poll 16 --json) [cafleet] Resume your work if something was still running."
-        )
+        format!("{HEADER} | {excerpt}… (+{more} chars; run {POLL})")
     }
 
     mod ladder_lines {
         use crate::runtime::preview::tests::*;
-
-        #[test]
-        fn the_cue_and_minimal_lines_name_the_message_and_the_recipient_poll() {
-            let message = record("a body the short rungs leave out");
-            assert_eq!(
-                cue_preview_line(&message),
-                "[cafleet msg 57] run cafleet message poll 16 --json"
-            );
-            assert_eq!(minimal_preview_line(&message), "[cafleet msg 57]");
-        }
 
         #[test]
         fn the_compact_line_folds_a_stored_prefix_and_counts_the_stored_rest() {
@@ -380,7 +464,6 @@ mod tests {
             }
         }
     }
-
     mod rung_selection {
         use crate::coding_agent::catalog::LiteralFraming;
         use crate::coding_agent::geometry::LiveComposer;
@@ -588,7 +671,7 @@ mod tests {
         }
 
         #[test]
-        fn a_body_folding_past_the_inline_limit_has_no_compact_rung() {
+        fn a_body_folding_past_the_inline_limit_starts_at_the_pointer_rung() {
             for (name, body) in [
                 ("4001 stored scalars", "é".repeat(4001)),
                 (
@@ -597,23 +680,23 @@ mod tests {
                 ),
             ] {
                 let message = record(&body);
-                let full = canonical_preview_line(&message);
+                let pointer = pointer_preview_line(&message);
                 assert_eq!(
-                    full,
-                    pointer_preview_line(&message),
-                    "{name}: the full rung carries the body pointer"
+                    canonical_preview_line(&message),
+                    pointer,
+                    "{name}: the canonical line carries the body pointer"
                 );
-                let boundary = rows_for(&full, 80, TRANSIENT);
-                assert_eq!(
-                    selected(select(&message, 0, boundary, 80), name),
-                    (Rung::Full, full.clone()),
-                    "{name}: at the full boundary"
-                );
-                assert_eq!(
-                    selected(select(&message, 0, boundary - 1, 80), name),
-                    (Rung::Pointer, full),
-                    "{name}: below the full boundary the pointer fits without headroom"
-                );
+                for rows in [
+                    rows_for(&pointer, 80, 0),
+                    rows_for(&pointer, 80, TRANSIENT),
+                    60,
+                ] {
+                    assert_eq!(
+                        selected(select(&message, 0, rows, 80), name),
+                        (Rung::Pointer, pointer.clone()),
+                        "{name}: {rows} rows"
+                    );
+                }
             }
         }
 

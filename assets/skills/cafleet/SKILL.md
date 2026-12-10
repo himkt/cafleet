@@ -68,7 +68,7 @@ On `Operation not permitted` / `Permission denied`, retry a combined invocation 
 cafleet message send --from-member-id <my-member-id> --to-member-id <target-member-id> "Assignment or reply"
 ```
 
-Use `--file PATH` (`--file -` for stdin) for long or multiline text; text output truncates bodies at 200 codepoints and `--json` returns them complete. A send stores the message and returns; the recipient's runner types and retries a preview fitted to the recipient's pane, from a `[cafleet msg ID from SENDER TIMESTAMP]` line carrying the body down to a bare `[cafleet msg ID]` ([push notifications](reference/cli.md#push-notifications)); every form is a wake that calls for one `message poll`. The root Director receives previews the same way, typed into its pane by the fleet's live member runners ([Director previews](reference/cli.md#director-previews)).
+Use `--file PATH` (`--file -` for stdin) for long or multiline text; text output truncates bodies at 200 codepoints and `--json` returns them complete. A send stores the message and returns; the recipient's runner types and retries a preview fitted to the recipient's pane, from a `[cafleet #ID from #SENDER] …` line carrying the whole body down to a bare `[cafleet #ID]` ([push notifications](reference/cli.md#push-notifications)). Every preview is a wake: a `full` preview carries the whole message and needs no poll, and every shorter form calls for one `message poll`. The root Director receives previews the same way, typed into its pane by the fleet's live member runners ([Director previews](reference/cli.md#director-previews)).
 
 Send each body once, one send per recipient, retaining each message ID and reporting each failed recipient ([send outcomes](reference/cli.md#message-send)).
 
@@ -78,7 +78,7 @@ Send each body once, one send per recipient, retaining each message ID and repor
 cafleet message poll <my-member-id> [--json]
 ```
 
-Poll returns and consumes every `input_required` delivery, newest first, with complete bodies under `--json` ([`message poll`](reference/cli.md#message-poll)). Before any other command, record each message's sender, required action and artifact pointers; your role file sets when to poll. `message show MESSAGE_ID --json` reads a consumed message again. Delivery IDs are distinct from host task-list IDs.
+Poll returns and consumes every `input_required` delivery, newest first, with complete bodies under `--json` ([`message poll`](reference/cli.md#message-poll)). Record a `full` preview from the pane and run no poll for it ([preview shapes](reference/cli.md#push-notifications)); a later poll can return the same message, so deduplicate by message ID. Before any other command, record each message's sender, required action and artifact pointers, from the `full` preview or the poll output; your role file sets when to poll. `message show MESSAGE_ID --json` reads a consumed message again. Delivery IDs are distinct from host task-list IDs.
 
 ## Command index
 

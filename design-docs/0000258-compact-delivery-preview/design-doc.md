@@ -1,7 +1,7 @@
 # Compact delivery previews, delivery-time consumption and Claude bare-editor recognition
 
 **Status**: Approved
-**Progress**: 0/54 tasks complete
+**Progress**: 56/56 tasks complete
 **Last Updated**: 2026-12-09
 
 ## Overview
@@ -311,87 +311,89 @@ Place tests per `.claude/rules/code-quality.md` § Test placement; write related
 
 ### Step 1: Specification (`SPEC.md`)
 
-- [ ] Rewrite §6.5 Push notifications: header/clause/separator grammar, the canonical and fallback literals, the rung table, ladder eligibility, whole-body consumption and the recipient rule, rendering every piped table cell per [Piped literals in tables](#surfaces-to-update) <!-- completed: -->
-- [ ] Update the §6.5 Accepted trade-offs intro and its dismissed-prompt, retried-notification, first-uncertain-typing and OpenCode `mini` bullets <!-- completed: -->
-- [ ] Update §6.2 Broker pending-preview paragraph and §6.3 `last_consumed` / `message send` wording <!-- completed: -->
-- [ ] Update §6.6 Receiving and pane input to the recipient rule <!-- completed: -->
-- [ ] Update the claude and codex paragraphs of §6.7 Host evidence and native-input authorization (`[cafleet #…]`, the Escape-clause and resume-clause sentences) <!-- completed: -->
-- [ ] Update the §6.7 Director delivery probe pass conditions (Idle, Burst, Long preview) <!-- completed: -->
-- [ ] Update §6.9 Uncertain preview, Runner pending-preview sweep (Delivery state, late submission), Director delivery sweep (Stamp row, outcome table) and Director consumption and continuation <!-- completed: -->
-- [ ] Update the §6.9 storage invariant rows for `messages` consumption <!-- completed: -->
-- [ ] Update §6.9 Locator evidence, the Director delivery sweep's bare-editor sentence and the Claude Director delivery capability / `composer_busy` wording to the bare-editor rule (the spaces-draft outcome sentence follows Step 8) <!-- completed: -->
+- [x] Rewrite §6.5 Push notifications: header/clause/separator grammar, the canonical and fallback literals, the rung table, ladder eligibility, whole-body consumption and the recipient rule, rendering every piped table cell per [Piped literals in tables](#surfaces-to-update) <!-- completed: 2026-12-10T01:11 -->
+- [x] Update the §6.5 Accepted trade-offs intro and its dismissed-prompt, retried-notification, first-uncertain-typing and OpenCode `mini` bullets <!-- completed: 2026-12-10T01:11 -->
+- [x] Update §6.2 Broker pending-preview paragraph and §6.3 `last_consumed` / `message send` wording <!-- completed: 2026-12-10T01:11 -->
+- [x] Update §6.6 Receiving and pane input to the recipient rule <!-- completed: 2026-12-10T01:11 -->
+- [x] Update the claude and codex paragraphs of §6.7 Host evidence and native-input authorization (`[cafleet #…]`, the Escape-clause and resume-clause sentences) <!-- completed: 2026-12-10T01:11 -->
+- [x] Update the §6.7 Director delivery probe pass conditions (Idle, Burst, Long preview) <!-- completed: 2026-12-10T01:11 -->
+- [x] Update §6.9 Uncertain preview, Runner pending-preview sweep (Delivery state, late submission), Director delivery sweep (Stamp row, outcome table) and Director consumption and continuation <!-- completed: 2026-12-10T01:11 -->
+- [x] Update the §6.9 storage invariant rows for `messages` consumption <!-- completed: 2026-12-10T01:11 -->
+- [x] Update §6.9 Locator evidence, the Director delivery sweep's bare-editor sentence and the Claude Director delivery capability / `composer_busy` wording to the bare-editor rule (the spaces-draft outcome sentence follows Step 8) <!-- completed: 2026-12-10T01:11 -->
 
 ### Step 2: Documentation site
 
-- [ ] Update `docs/docs/concepts/overview.md` core-terms rows <!-- completed: -->
-- [ ] Update `docs/docs/concepts/members.md` § Pane size form table and poll sentence, rendering piped literals with `<code>`/`&#124;` <!-- completed: -->
-- [ ] Update `docs/docs/mixed-backend-team.md` § Receive results <!-- completed: -->
-- [ ] Update `docs/docs/concepts/coding-agents.md` § Director requirements for the recipient rule and Claude bare-editor recognition <!-- completed: -->
-- [ ] Run `mise //docs:build` and inspect the rendered HTML of every changed piped table cell <!-- completed: -->
+- [x] Update `docs/docs/concepts/overview.md` core-terms rows <!-- completed: 2026-12-10T01:11 -->
+- [x] Update `docs/docs/concepts/members.md` § Pane size form table and poll sentence, rendering piped literals with `<code>`/`&#124;` <!-- completed: 2026-12-10T01:11 -->
+- [x] Update `docs/docs/mixed-backend-team.md` § Receive results <!-- completed: 2026-12-10T01:11 -->
+- [x] Update `docs/docs/concepts/coding-agents.md` § Director requirements for the recipient rule and Claude bare-editor recognition <!-- completed: 2026-12-10T01:11 -->
+- [x] Run `mise //docs:build` and inspect the rendered HTML of every changed piped table cell <!-- completed: 2026-12-10T01:11 -->
 
 ### Step 3: Skills and rules
 
-- [ ] Update `assets/skills/cafleet/SKILL.md` § Send and § Poll <!-- completed: -->
-- [ ] Update `assets/skills/cafleet/reference/cli.md` § Push notifications (literals and recipient rule table, piped cells as raw `<code>` with `&#124;`), § Director previews and `message poll` <!-- completed: -->
-- [ ] Update `assets/skills/cafleet/roles/member.md` § On spawn and § Command execution <!-- completed: -->
-- [ ] Update `assets/skills/cafleet/roles/director.md` § Director wake and the spawn-skeleton constraint row <!-- completed: -->
-- [ ] Update the spawn prompt line in `assets/skills/cafleet-design-doc/create/create.md`, `assets/skills/cafleet-design-doc/execute/execute.md` and `.claude/skills/clean-docs/SKILL.md` <!-- completed: -->
-- [ ] Update `.claude/skills/skill-author/SKILL.md` Receiving row and Messaging paragraph to the recipient rule <!-- completed: -->
-- [ ] Update the three Director Basis cells' wake wording in `assets/skills/cafleet/reference/coding-agents.md` (probe data follows in Step 9) <!-- completed: -->
-- [ ] Confirm `grep -rn "cafleet msg" SPEC.md assets/skills docs/docs .claude` returns no line <!-- completed: -->
+- [x] Update `assets/skills/cafleet/SKILL.md` § Send and § Poll <!-- completed: 2026-12-10T01:11 -->
+- [x] Update `assets/skills/cafleet/reference/cli.md` § Push notifications (literals and recipient rule table, piped cells as raw `<code>` with `&#124;`), § Director previews and `message poll` <!-- completed: 2026-12-10T01:11 -->
+- [x] Update `assets/skills/cafleet/roles/member.md` § On spawn and § Command execution <!-- completed: 2026-12-10T01:11 -->
+- [x] Update `assets/skills/cafleet/roles/director.md` § Director wake and the spawn-skeleton constraint row <!-- completed: 2026-12-10T01:11 -->
+- [x] Update the spawn prompt line in `assets/skills/cafleet-design-doc/create/create.md`, `assets/skills/cafleet-design-doc/execute/execute.md` and `.claude/skills/clean-docs/SKILL.md` <!-- completed: 2026-12-10T01:11 -->
+- [x] Update `.claude/skills/skill-author/SKILL.md` Receiving row and Messaging paragraph to the recipient rule <!-- completed: 2026-12-10T01:11 -->
+- [x] Update the three Director Basis cells' wake wording in `assets/skills/cafleet/reference/coding-agents.md` (probe data follows in Step 9) <!-- completed: 2026-12-10T01:11 -->
+- [x] Confirm `grep -rn "cafleet msg" SPEC.md assets/skills docs/docs .claude` returns no line <!-- completed: 2026-12-10T01:11 -->
 
 ### Step 4: Preview literals (`src/runtime/preview.rs`)
 
-- [ ] Write the table-driven literal test and the ladder/`consumes_on_delivery`/fallback-insertion tests; confirm they fail <!-- completed: -->
-- [ ] Implement the constants, `header`, the new tails, `cue`/`minimal`, `fallback_preview_line` insertion and `Rung::consumes_on_delivery` <!-- completed: -->
-- [ ] Restrict `full`/`compact` to inline bodies in `select_rung` <!-- completed: -->
-- [ ] Re-derive the existing fit-boundary tests in `preview.rs` and `src/coding_agent/catalog.rs` from production functions <!-- completed: -->
+- [x] Write the table-driven literal test and the ladder/`consumes_on_delivery`/fallback-insertion tests; confirm they fail <!-- completed: 2026-12-10T02:10 -->
+- [x] Implement the constants, `header`, the new tails, `cue`/`minimal`, `fallback_preview_line` insertion and `Rung::consumes_on_delivery` <!-- completed: 2026-12-10T02:10 -->
+- [x] Restrict `full`/`compact` to inline bodies in `select_rung` <!-- completed: 2026-12-10T02:10 -->
+- [x] Re-derive the existing fit-boundary tests in `preview.rs` and `src/coding_agent/catalog.rs` from production functions <!-- completed: 2026-12-10T02:10 -->
 
 ### Step 5: Consuming stamp (`src/broker/runtime/inputs.rs`)
 
-- [ ] Write the `PreviewStamp` × prior-state table test and the `StampPending { stamp }` tests; confirm they fail <!-- completed: -->
-- [ ] Add `PreviewStamp`, extend `stamp_preview`, `stamp_director_preview` and `PreviewSettlement::StampPending` <!-- completed: -->
+- [x] Write the `PreviewStamp` × prior-state table test and the `StampPending { stamp }` tests; confirm they fail <!-- completed: 2026-12-10T02:10 -->
+- [x] Add `PreviewStamp`, extend `stamp_preview`, `stamp_director_preview` and `PreviewSettlement::StampPending` <!-- completed: 2026-12-10T02:10 -->
 
 ### Step 6: Member runner (`src/runtime/input.rs`)
 
-- [ ] Write the scenario tests for member `full` consumption, non-full rungs, uncertain first typing and the unverified run; confirm they fail <!-- completed: -->
-- [ ] Convert `DeliverySelection` to a named struct with `stamp` and update every `DeliveryChoice::Ready` site <!-- completed: -->
-- [ ] Set `stamp` from the selected rung in `select_delivery` and copy it onto `ComposerDelivery` <!-- completed: -->
-- [ ] Pass `ComposerDelivery.stamp` from `record_state(.., Accepted)` and `Notify` from `record_uncertain` and abandonment <!-- completed: -->
-- [ ] Update the fallback-literal tests to the new clause placement <!-- completed: -->
+- [x] Write the scenario tests for member `full` consumption, non-full rungs, uncertain first typing and the unverified run; confirm they fail <!-- completed: 2026-12-10T02:10 -->
+- [x] Convert `DeliverySelection` to a named struct with `stamp` and update every `DeliveryChoice::Ready` site <!-- completed: 2026-12-10T02:10 -->
+- [x] Set `stamp` from the selected rung in `select_delivery` and copy it onto `ComposerDelivery` <!-- completed: 2026-12-10T02:10 -->
+- [x] Pass `ComposerDelivery.stamp` from `record_state(.., Accepted)` and `Notify` from `record_uncertain` and abandonment <!-- completed: 2026-12-10T02:10 -->
+- [x] Update the fallback-literal tests to the new clause placement <!-- completed: 2026-12-10T02:10 -->
 
 ### Step 7: Director sweep (`src/runtime/service.rs`)
 
-- [ ] Write the scenario tests for Director `full`, `compact`, parked-confirmed `full` and park-consumed outcomes; confirm they fail <!-- completed: -->
-- [ ] Add `stamp` to `DirectorOutcome::Delivered`, `DirectorOutcome::Parked` and `DirectorPark` <!-- completed: -->
-- [ ] Stamp an immediate `Delivered`, map a late submission's `Confirmed` to `StampPending { stamp: park.stamp }`, and pass `Notify` on uncertain second typings and `abandon` <!-- completed: -->
-- [ ] Replace the hand-built preview format in `service.rs` tests (local `RESUME_CLAUSE`, `format!("[cafleet msg …")` helpers and prefix checks) with `preview.rs` production functions, and re-derive rung-boundary expectations <!-- completed: -->
-- [ ] Run `mise //:test`, `mise //:lint` and `mise //docs:build`; fix every failure <!-- completed: -->
+- [x] Write the scenario tests for Director `full`, `compact`, parked-confirmed `full` and park-consumed outcomes; confirm they fail <!-- completed: 2026-12-10T02:10 -->
+- [x] Add `stamp` to `DirectorOutcome::Delivered`, `DirectorOutcome::Parked` and `DirectorPark` <!-- completed: 2026-12-10T02:10 -->
+- [x] Stamp an immediate `Delivered`, map a late submission's `Confirmed` to `StampPending { stamp: park.stamp }`, and pass `Notify` on uncertain second typings and `abandon` <!-- completed: 2026-12-10T02:10 -->
+- [x] Replace the hand-built preview format in `service.rs` tests (local `RESUME_CLAUSE`, `format!("[cafleet msg …")` helpers and prefix checks) with `preview.rs` production functions, and re-derive rung-boundary expectations <!-- completed: 2026-12-10T02:10 -->
+- [x] Run `mise //:test`, `mise //:lint` and `mise //docs:build`; fix every failure <!-- completed: 2026-12-10T02:10 -->
 
 ### Step 8: Claude bare-editor recognition (`src/coding_agent/detector.rs`, `assets/profiles/claude.json`)
 
-- [ ] Capture the nine bare-editor screens on tmux and herdr in private scratch sessions (installed Claude Code; `auto` mode, `default` mode for `running-empty-default-mode`, and a foreground Bash call for the `running-tool-*` screens) <!-- completed: -->
-- [ ] Add the screens to `assets/profiles/claude.json` and cite them from `capabilities.director_delivery.fixture_ids`; confirm provenance validation passes <!-- completed: -->
-- [ ] Write the fixture-table detector test and rewrite the four placeholder-only tests to the new rule; confirm they fail <!-- completed: -->
-- [ ] Implement `claude_bare_editor_empty` and `claude_interrupt_hint`, and add the Claude alternative to `director_composer`'s `empty` expression <!-- completed: -->
-- [ ] Write the idle spaces-draft Director scenario test, record the outcome the comparison produces, and pin it <!-- completed: -->
-- [ ] State the pinned spaces-draft outcome in SPEC §6.9 Director delivery sweep <!-- completed: -->
-- [ ] Run `mise //:test` and `mise //:lint`; fix every failure <!-- completed: -->
+- [x] Capture the nine bare-editor screens on tmux and herdr in private scratch sessions (installed Claude Code; `auto` mode, `default` mode for `running-empty-default-mode`, and a foreground Bash call for the `running-tool-*` screens) <!-- completed: 2026-12-10T02:10 -->
+- [x] Add the screens to `assets/profiles/claude.json` and cite them from `capabilities.director_delivery.fixture_ids`; confirm provenance validation passes <!-- completed: 2026-12-10T02:10 -->
+- [x] Write the fixture-table detector test and rewrite the four placeholder-only tests to the new rule; confirm they fail <!-- completed: 2026-12-10T02:10 -->
+- [x] Implement `claude_bare_editor_empty` and `claude_interrupt_hint`, and add the Claude alternative to `director_composer`'s `empty` expression <!-- completed: 2026-12-10T02:10 -->
+- [x] Write the idle spaces-draft Director scenario test, record the outcome the comparison produces, and pin it <!-- completed: 2026-12-10T02:10 -->
+- [x] State the pinned spaces-draft outcome in SPEC §6.9 Director delivery sweep <!-- completed: 2026-12-10T02:10 -->
+- [x] Run `mise //:test` and `mise //:lint`; fix every failure <!-- completed: 2026-12-10T02:10 -->
 
 ### Step 9: Director delivery probe and eligibility records
 
-- [ ] Build and install the implementation build without disturbing the active fleet's installed runtime <!-- completed: -->
-- [ ] Run the probe for claude on tmux and herdr in one Director session per multiplexer, plus the spaces-draft trial on each <!-- completed: -->
-- [ ] Run the probe for codex on tmux and herdr <!-- completed: -->
-- [ ] Run the probe for opencode on tmux and herdr <!-- completed: -->
-- [ ] Record each run (build, native version, multiplexer version, geometry, message IDs, date) in `SPEC.md` § Role eligibility <!-- completed: -->
-- [ ] Update each backend's Director Basis cell in `assets/skills/cafleet/reference/coding-agents.md` with the new native version and check date <!-- completed: -->
-- [ ] Route any failing step, with its message IDs and observed failure, to the Director; hold the merge on any claude failure per [Merge gate](#director-delivery-probe), and apply SPEC §6.7 to codex and opencode failures <!-- completed: -->
+- [x] Build and install the implementation build without disturbing the active fleet's installed runtime <!-- completed: 2026-12-10T03:50 -->
+- [x] Run the probe for claude on tmux and herdr in one Director session per multiplexer, plus the spaces-draft trial on each <!-- completed: 2026-12-10T03:50 -->
+- [x] Run the probe for codex on tmux and herdr <!-- completed: 2026-12-10T03:50 -->
+- [x] Make the OpenCode Director locator read the footer, menu and bare-editor padding through relative styling, so the OpenCode 2.4 theme palette (gutter `118;153;254`, keys `255;255;255`) is recognized; state it in SPEC §6.9 and the site <!-- completed: 2026-12-10T05:45 -->
+- [x] Make the Claude and Codex Director locators and the OpenCode placeholder read native styles relative to each other instead of fixed palette colours, pinned by a test that repaints every bundled Director screen in another palette; state it in SPEC §6.9 and the site <!-- completed: 2026-12-10T09:30 -->
+- [x] Run the probe for opencode on tmux and herdr, plus the spaces-draft trial on each <!-- completed: 2026-12-10T05:45 -->
+- [x] Record each run (build, native version, multiplexer version, geometry, message IDs, date) in `SPEC.md` § Role eligibility <!-- completed: 2026-12-10T03:50 -->
+- [x] Update each backend's Director Basis cell in `assets/skills/cafleet/reference/coding-agents.md` with the new native version and check date <!-- completed: 2026-12-10T03:50 -->
+- [x] Route any failing step, with its message IDs and observed failure, to the Director; hold the merge on any claude failure per [Merge gate](#director-delivery-probe), and apply SPEC §6.7 to codex and opencode failures <!-- completed: 2026-12-10T03:50 -->
 
 ### Step 10: Final validation
 
-- [ ] Re-run `mise //:test`, `mise //:lint` and `mise //docs:build` after the eligibility edits <!-- completed: -->
-- [ ] Verify the Overhead table against `preview.rs` output for message 57/15/16 <!-- completed: -->
+- [x] Re-run `mise //:test`, `mise //:lint` and `mise //docs:build` after the eligibility edits <!-- completed: 2026-12-10T03:50 -->
+- [x] Verify the Overhead table against `preview.rs` output for message 57/15/16 <!-- completed: 2026-12-10T02:10 -->
 
 ---
 
@@ -403,3 +405,5 @@ Place tests per `.claude/rules/code-quality.md` § Test placement; write related
 | 2026-12-09 | Review round 1: delivery-selection carrier, Director park stamp source, §6.5/§6.7 surfaces, skill-author, piped-cell rendering, test format reuse; accepted the submitted-but-unread loss window; claude bare-`❯` probe failure is a merge blocker |
 | 2026-12-09 | Scope addition: Claude Director bare-editor recognition in this design (idle bare editor counts as empty, spaces-only drafts included; running-turn bare editor needs the footer's `esc to interrupt`), from a native measurement on Claude Code 2.1.332; new fixtures and detector tests; dropped the fresh-session probe recipe and separate-design dependency; any claude probe failure blocks merge |
 | 2026-12-09 | Review round 3: bare match is `❯` + U+00A0; footer hint style measured and matched independently of the glyph; foreground tool-call state measured, with `running-tool-*` fixtures and detector cases; split a fused Surfaces row |
+| 2026-12-10 | Scope addition from the Step 9 opencode probe: OpenCode 2.4.3 changed its default theme palette and the Director locator held every preview, so the locator reads the footer, menu and bare-editor padding through relative styling; a cursor-free spaces-only draft follows the Claude bare-editor outcome |
+| 2026-12-10 | Scope addition after review: the Claude and Codex Director locators and the OpenCode placeholder also read styles relative to the other native parts, so a theme palette change no longer holds Director delivery |

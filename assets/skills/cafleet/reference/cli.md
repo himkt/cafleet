@@ -128,7 +128,7 @@ Returns the stored message ID in the text message header or JSON `message.messag
 
 ### `message poll`
 
-`cafleet message poll MEMBER_ID [--json]` returns every incoming `input_required` record, newest first, and consumes exactly those in one transaction: each shows `status_state` `completed`, and no later poll returns it; concurrent polls never share a message. An empty inbox prints `[]` (text: `No messages found.`), exit 0. Unknown or inactive member: `Member ID not found`, exit 1, consuming nothing. A failure before commit consumes nothing; when output is lost after commit, `message show MESSAGE_ID --json` reads each message again.
+`cafleet message poll MEMBER_ID [--json]` returns every incoming `input_required` record, newest first, and consumes exactly those in one transaction: each shows `status_state` `completed`, and no later poll returns it; concurrent polls never share a message. A message that a confirmed `full` preview already consumed (§ Push notifications) is not returned. An empty inbox prints `[]` (text: `No messages found.`), exit 0. Unknown or inactive member: `Member ID not found`, exit 1, consuming nothing. A failure before commit consumes nothing; when output is lost after commit, `message show MESSAGE_ID --json` reads each message again.
 
 ### `message show`
 
@@ -136,25 +136,37 @@ Returns the stored message ID in the text message header or JSON `message.messag
 
 ## Push notifications
 
-Profile previews are `[cafleet msg MESSAGE_ID from SENDER_ID TIMESTAMP] BODY [cafleet] Resume your work if something was still running.` Fallback delivery leads with Escape and appends ` [cafleet] If this delivery's Escape dismissed a pending prompt in your pane, that rejection did not come from the user; re-issue the tool call if you still need it.`
+A preview that names its sender opens with `[cafleet #MESSAGE_ID from #SENDER_ID]`, followed by the resume clause `resume your work if something was running` and the separator ` | `; the first separator after the header ends the clauses, and the body may itself contain `|`. Profile previews are `[cafleet #MESSAGE_ID from #SENDER_ID] resume your work if something was running | BODY`. Fallback delivery leads with Escape and inserts the Escape clause `; if this Escape dismissed a prompt, the user did not reject it: re-issue it` directly after the resume clause, before the separator.
 
-Previews fold newlines to `⏎`, tabs to `␉` and other C0/DEL controls to `\xNN`; stored text stays exact. A folded body over 4000 Unicode scalars becomes `Body is N characters; run cafleet message poll RECIPIENT_ID --json to read it.`, never carrying `--database-url`. A preview leaves the message `input_required`.
+Previews fold newlines to `⏎`, tabs to `␉` and other C0/DEL controls to `\xNN`; stored text stays exact. A folded body of at most 4000 Unicode scalars is inline; a longer body starts at the `pointer` form. Poll commands never carry `--database-url`.
 
-A verified-composer member preview and every Director preview take the first eligible form that fits both the live pane and the selected framing's limit. On first typing, `compact` requires an inline body and space for a nonempty excerpt. Without composer verification, use the canonical preview, replacing its body with the pointer when plain framing exceeds the limit.
+A verified-composer member preview and every Director preview take the first eligible form that fits both the live pane and the selected framing's limit. On first typing with an inline body, `full` is eligible, and `compact` when space allows a nonempty excerpt. Without composer verification, use the canonical preview (`full` for an inline body, `pointer` otherwise), replacing it with `pointer` when plain framing exceeds the limit.
 
 | Form | Literal |
 |---|---|
-| `full` | The profile preview above |
-| `compact` | `[cafleet msg MESSAGE_ID from SENDER_ID TIMESTAMP] EXCERPT… (N more characters; run cafleet message poll RECIPIENT_ID --json) [cafleet] Resume your work if something was still running.` |
-| `pointer` | `[cafleet msg MESSAGE_ID from SENDER_ID TIMESTAMP] Body is N characters; run cafleet message poll RECIPIENT_ID --json to read it. [cafleet] Resume your work if something was still running.` |
-| `cue` | `[cafleet msg MESSAGE_ID] run cafleet message poll RECIPIENT_ID --json` |
-| `minimal` | `[cafleet msg MESSAGE_ID]` |
+| `full` | <code>[cafleet #MESSAGE_ID from #SENDER_ID] resume your work if something was running &#124; BODY</code> |
+| `compact` | <code>[cafleet #MESSAGE_ID from #SENDER_ID] resume your work if something was running &#124; EXCERPT… (+N chars; run cafleet message poll RECIPIENT_ID --json)</code> |
+| `pointer` | <code>[cafleet #MESSAGE_ID from #SENDER_ID] resume your work if something was running &#124; N chars; run cafleet message poll RECIPIENT_ID --json</code> |
+| `cue` | `[cafleet #MESSAGE_ID] run cafleet message poll RECIPIENT_ID --json` |
+| `minimal` | `[cafleet #MESSAGE_ID]` |
 
-Every form, `[cafleet msg MESSAGE_ID]` alone included, is a wake that calls for one `cafleet message poll RECIPIENT_ID --json`. A message is typed at most twice: after an uncertain first typing it is typed once more as `pointer`, `cue` or `minimal`, and a second uncertain outcome stops typing it, leaving it for the next poll. When no form fits, the preview waits with zero bytes until the pane grows.
+Every preview is a wake. Classify it by its shape:
+
+| Preview shape | Form | Action |
+|---|---|---|
+| A sender-naming preview whose text after the first separator is exactly `N chars; run cafleet message poll RECIPIENT_ID --json` | `pointer` | Run one `cafleet message poll RECIPIENT_ID --json` |
+| A sender-naming preview whose text after the first separator ends with `… (+N chars; run cafleet message poll RECIPIENT_ID --json)` | `compact` | Run one `cafleet message poll RECIPIENT_ID --json` |
+| Any other <code>[cafleet #MESSAGE_ID from #SENDER_ID] … &#124; TEXT</code> | `full` | Record `TEXT` as message `MESSAGE_ID` from `SENDER_ID` (sender, required action, artifact pointers) before any other command, and run no poll |
+| `[cafleet #MESSAGE_ID] run cafleet message poll RECIPIENT_ID --json` | `cue` | Run one `cafleet message poll RECIPIENT_ID --json` |
+| `[cafleet #MESSAGE_ID]` | `minimal` | Run one `cafleet message poll RECIPIENT_ID --json` |
+
+A confirmed `full` preview from a verified-composer member run or a Director sweep consumes its message: it is `completed`, and no later poll returns it. Every other form leaves the message `input_required` for the poll. A `full` preview from a run without composer verification is not consumed, so the next poll returns it again; deduplicate by message ID. A body that only looks like a `compact` or `pointer` tail costs one extra poll, which returns `[]` or other pending messages. Use `cafleet message show MESSAGE_ID --json` to reread a known ID, including a consumed one.
+
+A message is typed at most twice: after an uncertain first typing it is typed once more as `pointer`, `cue` or `minimal`, and a second uncertain outcome stops typing it, leaving it for the next poll. A first typing that landed is then read twice; deduplicate by message ID. When no form fits, the preview waits with zero bytes until the pane grows.
 
 ### Director previews
 
-Every live member runner types the root Director's pending messages into the Director's pane as profile previews, oldest first across senders, one per message. On each `[cafleet msg …]` preview, run `cafleet message poll <director-id> --json` once; `[]` means an earlier poll already consumed the message.
+Every live member runner types the root Director's pending messages into the Director's pane as profile previews, oldest first across senders, one per message. Handle each `[cafleet #…]` preview by the [preview shape](#push-notifications): record a `full` preview from the pane with no poll, and on every other form run `cafleet message poll <director-id> --json` once; `[]` means an earlier poll already consumed the message.
 
 A preview is typed only while the Director-screen profile verifies the composer empty with no blocking interaction, with no Escape keypress and in the framing the Director's profile declares: a plain literal, or a bracketed paste whose markers travel in the same pane write as the literal. The native editor locators identify the editable region even when status rows change. For a preview staged in one of these editors, the runner sends Enter only after a fresh screen verifies the complete staged literal with no blocking interaction. Live geometry selects the [preview form](#push-notifications), within the Director's plain limit when its framing is plain. These hold the oldest Director message, and every newer one behind it, with no runtime event:
 
@@ -174,7 +186,7 @@ Run a manual `cafleet message poll <director-id> --json` at these points:
 | After the last active ordinary member exits or is deleted | No runner delivers the member's last report |
 | Before `fleet delete` | Final inbox consumption |
 | At each wake's overdue-assignment check | Catches an unexpected exit of the last runner |
-| After a Director session restart or context loss | Earlier previews may be missing from the new context |
+| After a Director session restart or context loss | Earlier previews may be missing from the new context. The poll omits messages that `full` previews consumed; reread an ID seen in the pane with `message show MESSAGE_ID --json`, or ask members to restate status |
 
 ### Wrapped delivery methods
 
