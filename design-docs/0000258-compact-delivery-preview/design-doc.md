@@ -1,7 +1,7 @@
 # Compact delivery previews, delivery-time consumption and Claude bare-editor recognition
 
 **Status**: Approved
-**Progress**: 55/55 tasks complete
+**Progress**: 56/56 tasks complete
 **Last Updated**: 2026-12-09
 
 ## Overview
@@ -384,6 +384,7 @@ Place tests per `.claude/rules/code-quality.md` § Test placement; write related
 - [x] Run the probe for claude on tmux and herdr in one Director session per multiplexer, plus the spaces-draft trial on each <!-- completed: 2026-12-10T03:50 -->
 - [x] Run the probe for codex on tmux and herdr <!-- completed: 2026-12-10T03:50 -->
 - [x] Make the OpenCode Director locator read the footer, menu and bare-editor padding through relative styling, so the OpenCode 2.4 theme palette (gutter `118;153;254`, keys `255;255;255`) is recognized; state it in SPEC §6.9 and the site <!-- completed: 2026-12-10T05:45 -->
+- [x] Make the Claude and Codex Director locators and the OpenCode placeholder read native styles relative to each other instead of fixed palette colours, pinned by a test that repaints every bundled Director screen in another palette; state it in SPEC §6.9 and the site <!-- completed: 2026-12-10T09:30 -->
 - [x] Run the probe for opencode on tmux and herdr, plus the spaces-draft trial on each <!-- completed: 2026-12-10T05:45 -->
 - [x] Record each run (build, native version, multiplexer version, geometry, message IDs, date) in `SPEC.md` § Role eligibility <!-- completed: 2026-12-10T03:50 -->
 - [x] Update each backend's Director Basis cell in `assets/skills/cafleet/reference/coding-agents.md` with the new native version and check date <!-- completed: 2026-12-10T03:50 -->
@@ -405,3 +406,4 @@ Place tests per `.claude/rules/code-quality.md` § Test placement; write related
 | 2026-12-09 | Scope addition: Claude Director bare-editor recognition in this design (idle bare editor counts as empty, spaces-only drafts included; running-turn bare editor needs the footer's `esc to interrupt`), from a native measurement on Claude Code 2.1.332; new fixtures and detector tests; dropped the fresh-session probe recipe and separate-design dependency; any claude probe failure blocks merge |
 | 2026-12-09 | Review round 3: bare match is `❯` + U+00A0; footer hint style measured and matched independently of the glyph; foreground tool-call state measured, with `running-tool-*` fixtures and detector cases; split a fused Surfaces row |
 | 2026-12-10 | Scope addition from the Step 9 opencode probe: OpenCode 2.4.3 changed its default theme palette and the Director locator held every preview, so the locator reads the footer, menu and bare-editor padding through relative styling; a cursor-free spaces-only draft follows the Claude bare-editor outcome |
+| 2026-12-10 | Scope addition after review: the Claude and Codex Director locators and the OpenCode placeholder also read styles relative to the other native parts, so a theme palette change no longer holds Director delivery |
