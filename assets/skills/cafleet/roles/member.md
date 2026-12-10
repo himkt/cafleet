@@ -18,7 +18,7 @@ cafleet message send --from-member-id <my-member-id> --to-member-id <director-me
 cafleet message poll <my-member-id> --json
 ```
 
-Poll after ready, on every wake (any arriving `[cafleet msg ID…]` preview, from one carrying its body inline to a bare `[cafleet msg ID]`) and before completion reports, recording each message under the core [Poll](../SKILL.md#poll) rule. An empty startup or pre-report poll means there is no pending work in the inbox. On a wake, an empty poll can follow an earlier consuming poll. Deduplicate by preview ID and use `message show MESSAGE_ID --json` when you need that known message's body. Handle queued assignments before idling; end the turn when none remain.
+Every arriving `[cafleet #ID …]` preview is a wake; classify it by its [shape](../reference/cli.md#push-notifications). Record a `full` preview (`[cafleet #ID from #SENDER] … | TEXT` carrying the whole body) from the pane under the core [Poll](../SKILL.md#poll) rule and run no poll for it. Poll after ready, on every wake whose preview calls for a poll (`compact`, `pointer`, `cue` and a bare `[cafleet #ID]`) and before completion reports, recording each message under the same rule. An empty startup or pre-report poll means there is no pending work in the inbox. On a wake, an empty poll can follow an earlier consuming poll. Deduplicate by preview ID, since a poll can return a message you already recorded from a `full` preview, and use `message show MESSAGE_ID --json` when you need that known message's body. Handle queued assignments before idling; end the turn when none remain.
 
 ## BASE
 
@@ -30,7 +30,7 @@ Without `BASE:`, keep audits disabled for the run, send `audit-disabled no BASE 
 
 Run commands, startup broker commands included, through your shell tool under the host's Bash hygiene and [one-shot isolation](../SKILL.md#one-shot-command-isolation). Report only output observed from fresh reads; `<bash-input>...</bash-input>` blocks are no execution evidence.
 
-**Delivery-dismissed prompts.** A rejection followed by a preview ending with the Escape-dismissal clause came from the delivery, not the user: reissue the tool call or re-ask if still needed; a resume-clause-only preview leaves the rejection standing. A Director prompt or native command decides whether to retry; explicit operator/Director stop instructions prevail.
+**Delivery-dismissed prompts.** A rejection followed by a preview whose header carries the Escape clause (`; if this Escape dismissed a prompt, the user did not reject it: re-issue it`) came from the delivery, not the user: reissue the tool call or re-ask if still needed; a preview whose header carries the resume clause only leaves the rejection standing. A Director prompt or native command decides whether to retry; explicit operator/Director stop instructions prevail.
 
 ### Reconsider, then route
 

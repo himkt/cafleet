@@ -63,13 +63,13 @@ A successful send returns the stored message ID in the text message header or in
 
 ### Receive results
 
-Each message addressed to the Director arrives in its pane as one preview opening with `[cafleet msg ID …]`, typed by a live member runner of the fleet, oldest first across senders. The preview is the full message when the pane fits it, and otherwise a shorter form down to `[cafleet msg ID]` alone ([Pane size](concepts/members.md#pane-size)). A preview starts a turn when the Director is idle, and on each one, whatever its form, the Director runs its poll once:
+Each message addressed to the Director arrives in its pane as one preview opening with `[cafleet #ID …]`, typed by a live member runner of the fleet, oldest first across senders. The preview is the full message when the pane fits it, and otherwise a shorter form down to `[cafleet #ID]` alone ([Pane size](concepts/members.md#pane-size)). A preview starts a turn when the Director is idle. A full preview consumes its message, so the Director records it from the pane and runs no poll. On every shorter form the Director runs its poll once:
 
 ```bash
 cafleet message poll 2 --json
 ```
 
-The poll consumes every message it returns, so the Director records each one's sender, required action and artifact pointers before running any other command. A preview whose message an earlier poll already consumed returns `[]`, which is normal. Keep deferred questions and approvals in host-owned task state; broker events leave pending user decisions pending. `message show MESSAGE_ID --json` reads a consumed message again. The [Director consumption](https://github.com/himkt/cafleet/blob/main/SPEC.md#director-consumption-and-continuation) contract owns the full procedure.
+The full preview or the poll consumes the message, so the Director records each one's sender, required action and artifact pointers before running any other command. A preview whose message an earlier poll already consumed returns `[]`, which is normal. Keep deferred questions and approvals in host-owned task state; broker events leave pending user decisions pending. `message show MESSAGE_ID --json` reads a consumed message again. The [Director consumption](https://github.com/himkt/cafleet/blob/main/SPEC.md#director-consumption-and-continuation) contract owns the full procedure.
 
 Keep the Director's composer clear between turns. Delivery waits for a verified empty composer with no blocking interaction, and the oldest held message blocks newer ones. [Director requirements](concepts/coding-agents.md#director-requirements) explains how each backend takes a preview during a running turn.
 

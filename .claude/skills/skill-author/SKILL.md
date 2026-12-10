@@ -18,7 +18,7 @@ Use CAFleet when independent investigation, implementation or review calls for s
 | Spawning | [Spawn Protocol](../../../assets/skills/cafleet/roles/director.md#spawn-protocol) and [Director policy](../../../assets/skills/cafleet/roles/director.md) | Diagnose environment, register the Director and select members/models |
 | Rendering prompts | [Canonical skeleton](../../../assets/skills/cafleet/roles/director.md#canonical-spawn-prompt-skeleton) and [audit convention](../../../assets/skills/cafleet/roles/director.md#member-create--scratch-and-audit-files) | Supply absolute role/core/backend paths, identity, BASE, host prerequisites and lossless role constraints |
 | Coordination | [Coordination](../../../assets/skills/cafleet-design-doc/reference/coordination.md) | Use artifact pointers and paired issue markers |
-| Receiving | [Director wake](../../../assets/skills/cafleet/roles/director.md#director-wake) and [backend notes](../../../assets/skills/cafleet/reference/coding-agents.md) | Poll once per preview typed into the Director pane, keep the composer clear and poll by hand at the manual poll points |
+| Receiving | [Director wake](../../../assets/skills/cafleet/roles/director.md#director-wake) and [backend notes](../../../assets/skills/cafleet/reference/coding-agents.md) | Record a full preview from the pane and poll once per other preview, keep the composer clear and poll by hand at the manual poll points |
 | Recovery / finish | [Recovery](../../../assets/skills/cafleet/roles/director.md#recovery) / [Shutdown](../../../assets/skills/cafleet/roles/director.md#shutdown) | Preserve context and tear down owned members before the fleet |
 
 Members open their authoritative role first, load their own backend and required skills through its supported loader, then use supplied host-rule equivalents for absent optional files. Ready is the first operational broker command; prerequisite shell reads may precede it only when shell is the available reader.
@@ -29,7 +29,7 @@ Normalize research/design inputs to their task folder before resolving BASE. Age
 
 Render a compact role-by-path prompt to a unique `.prompts/<member>-<UTC-compact>.md` and preserve that pre-spawn audit input. Leave only `{fleet_id}`, `{member_id}`, `{director_member_id}`, `{coding_agent}` and `{database_url}` for CLI substitution; double other literal braces. A missing BASE follows its guarded inline transport branch.
 
-Send individually to selected recipients. Members poll after ready, before reporting and on each wake. Ordinary members receive pane previews; the Director follows [Director wake](../../../assets/skills/cafleet/roles/director.md#director-wake). Native shell dispatch returns submission metadata; inspect output and explicitly continue after completion evidence if the host has not resumed the member.
+Send individually to selected recipients. Members poll after ready, before reporting and on each wake whose preview calls for a poll. Ordinary members receive pane previews; the Director follows [Director wake](../../../assets/skills/cafleet/roles/director.md#director-wake). Native shell dispatch returns submission metadata; inspect output and explicitly continue after completion evidence if the host has not resumed the member.
 
 ## Worked example: summarize-pr
 

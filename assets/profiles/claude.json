@@ -1681,7 +1681,25 @@
           "claude-2.1.325-director-plain-456-herdr-81-1",
           "claude-2.1.325-director-plain-456-tmux-80-1",
           "claude-2.1.325-director-wrap-herdr-120-1",
-          "claude-2.1.325-director-wrap-tmux-120-1"
+          "claude-2.1.325-director-wrap-tmux-120-1",
+          "claude-2.1.333-bare-idle-empty-herdr-120-1",
+          "claude-2.1.333-bare-idle-empty-tmux-120-1",
+          "claude-2.1.333-bare-idle-spaces-end-herdr-120-1",
+          "claude-2.1.333-bare-idle-spaces-end-tmux-120-1",
+          "claude-2.1.333-bare-idle-spaces-home-herdr-120-1",
+          "claude-2.1.333-bare-idle-spaces-home-tmux-120-1",
+          "claude-2.1.333-bare-running-empty-default-mode-herdr-120-1",
+          "claude-2.1.333-bare-running-empty-default-mode-tmux-120-1",
+          "claude-2.1.333-bare-running-empty-herdr-120-1",
+          "claude-2.1.333-bare-running-empty-tmux-120-1",
+          "claude-2.1.333-bare-running-spaces-end-herdr-120-1",
+          "claude-2.1.333-bare-running-spaces-end-tmux-120-1",
+          "claude-2.1.333-bare-running-spaces-home-herdr-120-1",
+          "claude-2.1.333-bare-running-spaces-home-tmux-120-1",
+          "claude-2.1.333-bare-running-tool-empty-herdr-120-1",
+          "claude-2.1.333-bare-running-tool-empty-tmux-120-1",
+          "claude-2.1.333-bare-running-tool-spaces-end-herdr-120-1",
+          "claude-2.1.333-bare-running-tool-spaces-end-tmux-120-1"
         ]
       }
     }
@@ -60478,6 +60496,7015 @@
             }
           ]
         },
+        "answers": {}
+      }
+    },
+    "claude-2.1.333-bare-idle-empty-tmux-120-1": {
+      "native_version": "2.1.333",
+      "rows": 39,
+      "cols": 120,
+      "alternate_screen": true,
+      "screen_seq": 1,
+      "cursor_row": 35,
+      "cursor_col": 2,
+      "lines": [
+        "",
+        " ▐▛███▛█   Claude Code v2.1.333                             ",
+        "▝▜██████▀  Haiku 5.5 · Claude Ultra                         ",
+        " ▝▝   ▝▝   /tmp/cafleet-impl/scratch                        ",
+        "",
+        "",
+        "❯ Reply with only the word ok.                                                                                          ",
+        "",
+        "● ok                          ",
+        "",
+        "✻ Cooked for 1s · done 1:07 AM",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "                                                                            Update available · run mise upgrade claude  ",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "❯                             ",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "  Haiku 5.5 | 📂 /tmp/cafleet-impl/scratch | ○ 32.2K/1M (3%)",
+        "  ⏵⏵ auto mode on (shift+tab to cycle)                                                                                  "
+      ],
+      "masked_rows": [],
+      "cell_backgrounds": [
+        {
+          "row": 1,
+          "start_col": 2,
+          "end_col": 8,
+          "bg": {
+            "index": 16,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 2,
+          "end_col": 7,
+          "bg": {
+            "index": 16,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "index": 237,
+            "kind": "indexed"
+          }
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 8,
+          "faint": false,
+          "foreground": {
+            "index": 174,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 23,
+          "end_col": 31,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 0,
+          "end_col": 9,
+          "faint": false,
+          "foreground": {
+            "index": 174,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 11,
+          "end_col": 35,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 9,
+          "faint": false,
+          "foreground": {
+            "index": 174,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 11,
+          "end_col": 36,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 2,
+          "end_col": 30,
+          "faint": false,
+          "foreground": {
+            "index": 231,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 8,
+          "start_col": 0,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "index": 231,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 10,
+          "start_col": 0,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 10,
+          "start_col": 2,
+          "end_col": 30,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 33,
+          "start_col": 76,
+          "end_col": 118,
+          "faint": false,
+          "foreground": {
+            "index": 220,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 34,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "index": 244,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 36,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "index": 244,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 2,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "index": 231,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 11,
+          "end_col": 12,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 12,
+          "end_col": 13,
+          "faint": true,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 13,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 17,
+          "end_col": 42,
+          "faint": false,
+          "foreground": {
+            "index": 221,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 42,
+          "end_col": 43,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 43,
+          "end_col": 44,
+          "faint": true,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 44,
+          "end_col": 45,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 45,
+          "end_col": 60,
+          "faint": false,
+          "foreground": {
+            "index": 42,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 2,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "index": 220,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 17,
+          "end_col": 38,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {}
+      }
+    },
+    "claude-2.1.333-bare-idle-spaces-end-tmux-120-1": {
+      "native_version": "2.1.333",
+      "rows": 39,
+      "cols": 120,
+      "alternate_screen": true,
+      "screen_seq": 1,
+      "cursor_row": 35,
+      "cursor_col": 6,
+      "lines": [
+        "",
+        " ▐▛███▛█   Claude Code v2.1.333                             ",
+        "▝▜██████▀  Haiku 5.5 · Claude Ultra                         ",
+        " ▝▝   ▝▝   /tmp/cafleet-impl/scratch                        ",
+        "",
+        "",
+        "❯ Reply with only the word ok.                                                                                          ",
+        "",
+        "● ok                          ",
+        "",
+        "✻ Cooked for 1s · done 1:07 AM",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "                                                                            Update available · run mise upgrade claude  ",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "❯                             ",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "  Haiku 5.5 | 📂 /tmp/cafleet-impl/scratch | ○ 32.2K/1M (3%)",
+        "  ⏵⏵ auto mode on (shift+tab to cycle)                                                                                  "
+      ],
+      "masked_rows": [],
+      "cell_backgrounds": [
+        {
+          "row": 1,
+          "start_col": 2,
+          "end_col": 8,
+          "bg": {
+            "index": 16,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 2,
+          "end_col": 7,
+          "bg": {
+            "index": 16,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "index": 237,
+            "kind": "indexed"
+          }
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 8,
+          "faint": false,
+          "foreground": {
+            "index": 174,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 23,
+          "end_col": 31,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 0,
+          "end_col": 9,
+          "faint": false,
+          "foreground": {
+            "index": 174,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 11,
+          "end_col": 35,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 9,
+          "faint": false,
+          "foreground": {
+            "index": 174,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 11,
+          "end_col": 36,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 2,
+          "end_col": 30,
+          "faint": false,
+          "foreground": {
+            "index": 231,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 8,
+          "start_col": 0,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "index": 231,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 10,
+          "start_col": 0,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 10,
+          "start_col": 2,
+          "end_col": 30,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 33,
+          "start_col": 76,
+          "end_col": 118,
+          "faint": false,
+          "foreground": {
+            "index": 220,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 34,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "index": 244,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 36,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "index": 244,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 2,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "index": 231,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 11,
+          "end_col": 12,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 12,
+          "end_col": 13,
+          "faint": true,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 13,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 17,
+          "end_col": 42,
+          "faint": false,
+          "foreground": {
+            "index": 221,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 42,
+          "end_col": 43,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 43,
+          "end_col": 44,
+          "faint": true,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 44,
+          "end_col": 45,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 45,
+          "end_col": 60,
+          "faint": false,
+          "foreground": {
+            "index": 42,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 2,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "index": 220,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 17,
+          "end_col": 38,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {}
+      }
+    },
+    "claude-2.1.333-bare-idle-spaces-home-tmux-120-1": {
+      "native_version": "2.1.333",
+      "rows": 39,
+      "cols": 120,
+      "alternate_screen": true,
+      "screen_seq": 1,
+      "cursor_row": 35,
+      "cursor_col": 2,
+      "lines": [
+        "",
+        " ▐▛███▛█   Claude Code v2.1.333                             ",
+        "▝▜██████▀  Haiku 5.5 · Claude Ultra                         ",
+        " ▝▝   ▝▝   /tmp/cafleet-impl/scratch                        ",
+        "",
+        "",
+        "❯ Reply with only the word ok.                                                                                          ",
+        "",
+        "● ok                          ",
+        "",
+        "✻ Cooked for 1s · done 1:07 AM",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "                                                                            Update available · run mise upgrade claude  ",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "❯                             ",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "  Haiku 5.5 | 📂 /tmp/cafleet-impl/scratch | ○ 32.2K/1M (3%)",
+        "  ⏵⏵ auto mode on (shift+tab to cycle)                                                                                  "
+      ],
+      "masked_rows": [],
+      "cell_backgrounds": [
+        {
+          "row": 1,
+          "start_col": 2,
+          "end_col": 8,
+          "bg": {
+            "index": 16,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 2,
+          "end_col": 7,
+          "bg": {
+            "index": 16,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "index": 237,
+            "kind": "indexed"
+          }
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 8,
+          "faint": false,
+          "foreground": {
+            "index": 174,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 23,
+          "end_col": 31,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 0,
+          "end_col": 9,
+          "faint": false,
+          "foreground": {
+            "index": 174,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 11,
+          "end_col": 35,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 9,
+          "faint": false,
+          "foreground": {
+            "index": 174,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 11,
+          "end_col": 36,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 2,
+          "end_col": 30,
+          "faint": false,
+          "foreground": {
+            "index": 231,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 8,
+          "start_col": 0,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "index": 231,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 10,
+          "start_col": 0,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 10,
+          "start_col": 2,
+          "end_col": 30,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 33,
+          "start_col": 76,
+          "end_col": 118,
+          "faint": false,
+          "foreground": {
+            "index": 220,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 34,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "index": 244,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 36,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "index": 244,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 2,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "index": 231,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 11,
+          "end_col": 12,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 12,
+          "end_col": 13,
+          "faint": true,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 13,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 17,
+          "end_col": 42,
+          "faint": false,
+          "foreground": {
+            "index": 221,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 42,
+          "end_col": 43,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 43,
+          "end_col": 44,
+          "faint": true,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 44,
+          "end_col": 45,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 45,
+          "end_col": 60,
+          "faint": false,
+          "foreground": {
+            "index": 42,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 2,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "index": 220,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 17,
+          "end_col": 38,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {}
+      }
+    },
+    "claude-2.1.333-bare-running-empty-tmux-120-1": {
+      "native_version": "2.1.333",
+      "rows": 39,
+      "cols": 120,
+      "alternate_screen": true,
+      "screen_seq": 1,
+      "cursor_row": 35,
+      "cursor_col": 2,
+      "lines": [
+        "",
+        " ▐▛███▛█   Claude Code v2.1.333                             ",
+        "▝▜██████▀  Haiku 5.5 · Claude Ultra                         ",
+        " ▝▝   ▝▝   /tmp/cafleet-impl/scratch                        ",
+        "",
+        "",
+        "❯ Reply with only the word ok.                                                                                          ",
+        "",
+        "● ok                          ",
+        "",
+        "✻ Cooked for 1s · done 1:07 AM",
+        "",
+        "❯ Write a 3000-word story about a lighthouse keeper. Output only the story text, no tools.                              ",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "✶ Mulling… (0s · thinking)    ",
+        "  ⎿  Tip: Run tasks in the cloud while you keep coding locally · clau.de/web                                            ",
+        "                                                                            Update available · run mise upgrade claude  ",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "❯                                                                                                                       ",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "  Haiku 5.5 | 📂 /tmp/cafleet-impl/scratch | ○ 32.2K/1M (3%)",
+        "  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt                                                               "
+      ],
+      "masked_rows": [],
+      "cell_backgrounds": [
+        {
+          "row": 1,
+          "start_col": 2,
+          "end_col": 8,
+          "bg": {
+            "index": 16,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 2,
+          "end_col": 7,
+          "bg": {
+            "index": 16,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "index": 237,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 12,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "index": 237,
+            "kind": "indexed"
+          }
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 8,
+          "faint": false,
+          "foreground": {
+            "index": 174,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 23,
+          "end_col": 31,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 0,
+          "end_col": 9,
+          "faint": false,
+          "foreground": {
+            "index": 174,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 11,
+          "end_col": 35,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 9,
+          "faint": false,
+          "foreground": {
+            "index": 174,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 11,
+          "end_col": 36,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 2,
+          "end_col": 30,
+          "faint": false,
+          "foreground": {
+            "index": 231,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 8,
+          "start_col": 0,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "index": 231,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 10,
+          "start_col": 0,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 10,
+          "start_col": 2,
+          "end_col": 30,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 12,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 12,
+          "start_col": 2,
+          "end_col": 90,
+          "faint": false,
+          "foreground": {
+            "index": 231,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 31,
+          "start_col": 0,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "index": 174,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 31,
+          "start_col": 2,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "index": 174,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 31,
+          "start_col": 11,
+          "end_col": 26,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 32,
+          "start_col": 0,
+          "end_col": 76,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 33,
+          "start_col": 76,
+          "end_col": 118,
+          "faint": false,
+          "foreground": {
+            "index": 220,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 34,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "index": 244,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 35,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 36,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "index": 244,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 2,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "index": 231,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 11,
+          "end_col": 12,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 12,
+          "end_col": 13,
+          "faint": true,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 13,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 17,
+          "end_col": 42,
+          "faint": false,
+          "foreground": {
+            "index": 221,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 42,
+          "end_col": 43,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 43,
+          "end_col": 44,
+          "faint": true,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 44,
+          "end_col": 45,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 45,
+          "end_col": 60,
+          "faint": false,
+          "foreground": {
+            "index": 42,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 2,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "index": 220,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 17,
+          "end_col": 57,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {}
+      }
+    },
+    "claude-2.1.333-bare-running-spaces-end-tmux-120-1": {
+      "native_version": "2.1.333",
+      "rows": 39,
+      "cols": 120,
+      "alternate_screen": true,
+      "screen_seq": 1,
+      "cursor_row": 35,
+      "cursor_col": 6,
+      "lines": [
+        "",
+        " ▐▛███▛█   Claude Code v2.1.333                             ",
+        "▝▜██████▀  Haiku 5.5 · Claude Ultra                         ",
+        " ▝▝   ▝▝   /tmp/cafleet-impl/scratch                        ",
+        "",
+        "",
+        "❯ Reply with only the word ok.                                                                                          ",
+        "",
+        "● ok                          ",
+        "",
+        "✻ Cooked for 1s · done 1:07 AM",
+        "",
+        "❯ Write a 3000-word story about a lighthouse keeper. Output only the story text, no tools.                              ",
+        "",
+        "● 最後の灯                    ",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "                                                                            Update available · run mise upgrade claude  ",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "❯                                                                                                                       ",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "  Haiku 5.5 | 📂 /tmp/cafleet-impl/scratch | ○ 32.3K/1M (3%)",
+        "  ⏵⏵ auto mode on (shift+tab to cycle)                                                                                  "
+      ],
+      "masked_rows": [],
+      "cell_backgrounds": [
+        {
+          "row": 1,
+          "start_col": 2,
+          "end_col": 8,
+          "bg": {
+            "index": 16,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 2,
+          "end_col": 7,
+          "bg": {
+            "index": 16,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "index": 237,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 12,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "index": 237,
+            "kind": "indexed"
+          }
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 8,
+          "faint": false,
+          "foreground": {
+            "index": 174,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 23,
+          "end_col": 31,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 0,
+          "end_col": 9,
+          "faint": false,
+          "foreground": {
+            "index": 174,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 11,
+          "end_col": 35,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 9,
+          "faint": false,
+          "foreground": {
+            "index": 174,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 11,
+          "end_col": 36,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 2,
+          "end_col": 30,
+          "faint": false,
+          "foreground": {
+            "index": 231,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 8,
+          "start_col": 0,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "index": 231,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 10,
+          "start_col": 0,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 10,
+          "start_col": 2,
+          "end_col": 30,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 12,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 12,
+          "start_col": 2,
+          "end_col": 90,
+          "faint": false,
+          "foreground": {
+            "index": 231,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 14,
+          "start_col": 0,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "index": 231,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 33,
+          "start_col": 76,
+          "end_col": 118,
+          "faint": false,
+          "foreground": {
+            "index": 220,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 34,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "index": 244,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 35,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 36,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "index": 244,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 2,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "index": 231,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 11,
+          "end_col": 12,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 12,
+          "end_col": 13,
+          "faint": true,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 13,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 17,
+          "end_col": 42,
+          "faint": false,
+          "foreground": {
+            "index": 221,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 42,
+          "end_col": 43,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 43,
+          "end_col": 44,
+          "faint": true,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 44,
+          "end_col": 45,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 45,
+          "end_col": 60,
+          "faint": false,
+          "foreground": {
+            "index": 42,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 2,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "index": 220,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 17,
+          "end_col": 38,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {}
+      }
+    },
+    "claude-2.1.333-bare-running-spaces-home-tmux-120-1": {
+      "native_version": "2.1.333",
+      "rows": 39,
+      "cols": 120,
+      "alternate_screen": true,
+      "screen_seq": 1,
+      "cursor_row": 35,
+      "cursor_col": 2,
+      "lines": [
+        "",
+        "❯ Reply with only the word ok.                                                                                          ",
+        "",
+        "● ok                                                                                                                    ",
+        "",
+        "✻ Cooked for 1s · done 1:07 AM",
+        "",
+        "❯ Write a 3000-word story about a lighthouse keeper. Output only the story text, no tools.                              ",
+        "",
+        "● 最後の灯                                                                                                              ",
+        "",
+        "  岬の灯台は、七十年前に建てられてから一度も消えたことがなかった。少なくとも、三代目の灯台守である南雄一はそう聞かされて",
+        "  育った。                    ",
+        "                                                                                                                        ",
+        "  その冬、本土の海上保安部から通知が届いた。来年の春をもって、この灯台は遠隔制御に切り替えられるという。人が常駐する必要",
+        "  はなくなり、雄一の任期も三月で終わる。                    ",
+        "                                                                                                                        ",
+        "  通知書を読み終えた雄一は、しばらく紙を膝に置いたまま動かなかった。窓の外では、灰色の海が岩礁に白く砕けていた。        ",
+        "                                                            ",
+        "  妻の美代子が亡くなったのは五年前の秋だった。それ以来、島の住人は雄一だけになった。島に唯一残った小学校は三年前に閉校し",
+        "  、郵便船は週に二度しか来ない。雄一にとって、毎晩レンズを回し、灯火の点検を続けることが、一日の骨組みだった。          ",
+        "                                                                                                                        ",
+        "  翌朝、雄一は灯室に上がった。                                                                                          ",
+        "                                                                                                                        ",
+        "  レンズは直径二メートルを超える大きなフレネル式で、戦前に輸入されたものだという。真鍮の枠は手入れの油で黒光りしていた。",
+        "  雄一は布で一枚ずつ硝子の面を拭いた。指紋ひとつ残してはならない。それは父の教えだった。父は祖父から、祖父は初代の守から",
+        "  、同じ言葉を受け継いでいた。                                                                                          ",
+        "                                                                                                                        ",
+        "  「灯は船のためにある。船が見えなければ、灯はないのと同じだ」                                                          ",
+        "                                                                                                                        ",
+        "  父はそう言って、雄一が幼い頃から、嵐の夜も欠かさず灯室に上がらせた。雄一はその意味を、長いあいだ考えたことがなかった。",
+        "  ただ、父の背中が毎晩階段を登っていくのを見ていた。                                                                    ",
+        "                                                                                                                        ",
+        "                                                                            Update available · run mise upgrade claude  ",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "❯                                                                                                                       ",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "  Haiku 5.5 | 📂 /tmp/cafleet-impl/scratch | ○ 32.3K/1M (3%)",
+        "  ⏵⏵ auto mode on (shift+tab to cycle)                                                                                  "
+      ],
+      "masked_rows": [],
+      "cell_backgrounds": [
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "index": 237,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 7,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "index": 237,
+            "kind": "indexed"
+          }
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 2,
+          "end_col": 30,
+          "faint": false,
+          "foreground": {
+            "index": 231,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "index": 231,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 5,
+          "start_col": 0,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 5,
+          "start_col": 2,
+          "end_col": 30,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 7,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 7,
+          "start_col": 2,
+          "end_col": 90,
+          "faint": false,
+          "foreground": {
+            "index": 231,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 9,
+          "start_col": 0,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "index": 231,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 33,
+          "start_col": 76,
+          "end_col": 118,
+          "faint": false,
+          "foreground": {
+            "index": 220,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 34,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "index": 244,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 35,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 36,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "index": 244,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 2,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "index": 231,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 11,
+          "end_col": 12,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 12,
+          "end_col": 13,
+          "faint": true,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 13,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 17,
+          "end_col": 42,
+          "faint": false,
+          "foreground": {
+            "index": 221,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 42,
+          "end_col": 43,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 43,
+          "end_col": 44,
+          "faint": true,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 44,
+          "end_col": 45,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 45,
+          "end_col": 60,
+          "faint": false,
+          "foreground": {
+            "index": 42,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 2,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "index": 220,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 17,
+          "end_col": 38,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {}
+      }
+    },
+    "claude-2.1.333-bare-running-empty-default-mode-tmux-120-1": {
+      "native_version": "2.1.333",
+      "rows": 39,
+      "cols": 120,
+      "alternate_screen": true,
+      "screen_seq": 1,
+      "cursor_row": 35,
+      "cursor_col": 2,
+      "lines": [
+        "",
+        " ▐▛███▛█   Claude Code v2.1.333                             ",
+        "▝▜██████▀  Haiku 5.5 · Claude Ultra                         ",
+        " ▝▝   ▝▝   /tmp/cafleet-impl/scratch                        ",
+        "",
+        "",
+        "❯ Write a 3000-word story about a lighthouse keeper. Output only the story text, no tools.                              ",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "· Leavening… (0s · thinking)  ",
+        "                                                                                                    ◐ medium · /effort  ",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "❯                                                                                                                       ",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "  Haiku 5.5 | 📂 /tmp/cafleet-impl/scratch                  ",
+        "  ⏸ manual mode on · esc to interrupt · ← for agents        "
+      ],
+      "masked_rows": [],
+      "cell_backgrounds": [
+        {
+          "row": 1,
+          "start_col": 2,
+          "end_col": 8,
+          "bg": {
+            "index": 16,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 2,
+          "end_col": 7,
+          "bg": {
+            "index": 16,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "index": 237,
+            "kind": "indexed"
+          }
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 8,
+          "faint": false,
+          "foreground": {
+            "index": 174,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 23,
+          "end_col": 31,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 0,
+          "end_col": 9,
+          "faint": false,
+          "foreground": {
+            "index": 174,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 11,
+          "end_col": 35,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 9,
+          "faint": false,
+          "foreground": {
+            "index": 174,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 11,
+          "end_col": 36,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 2,
+          "end_col": 90,
+          "faint": false,
+          "foreground": {
+            "index": 231,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 32,
+          "start_col": 0,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "index": 174,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 32,
+          "start_col": 2,
+          "end_col": 13,
+          "faint": false,
+          "foreground": {
+            "index": 174,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 32,
+          "start_col": 13,
+          "end_col": 19,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 32,
+          "start_col": 19,
+          "end_col": 27,
+          "faint": false,
+          "foreground": {
+            "index": 249,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 32,
+          "start_col": 27,
+          "end_col": 28,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 33,
+          "start_col": 100,
+          "end_col": 118,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 34,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "index": 244,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 35,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 36,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "index": 244,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 2,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "index": 231,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 11,
+          "end_col": 12,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 12,
+          "end_col": 13,
+          "faint": true,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 13,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 17,
+          "end_col": 42,
+          "faint": false,
+          "foreground": {
+            "index": 221,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 2,
+          "end_col": 52,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {}
+      }
+    },
+    "claude-2.1.333-bare-running-tool-empty-tmux-120-1": {
+      "native_version": "2.1.333",
+      "rows": 39,
+      "cols": 120,
+      "alternate_screen": true,
+      "screen_seq": 1,
+      "cursor_row": 35,
+      "cursor_col": 2,
+      "lines": [
+        "  雄一は、その最後の一行で指を止めた。息子とは、父のことだろうか。父が若い頃にも、母が病で臥せった時期があったのか。雄一",
+        "  は、それまで家族の記録を、ほとんど知らずに育ってきたのだと気づいた。                                                  ",
+        "                                                                                                                        ",
+        "  記録簿は、灯台の日々の積み重ねだった。誰も読まない場所に、誰かが毎晩、船のための数字を書き残していた。                ",
+        "                                                                                                                        ",
+        "  その夜、雄一は久しぶりに、一晩中灯室で過ごした。                                                                      ",
+        "                                                                                                                        ",
+        "  北西の風が強まり、海は黒く盛り上がった。レンズが回るたびに、光の筋が闇を切り裂き、遠くの水平線をなぞっていく。雄一は窓",
+        "  際の椅子に座り、ときおり記録簿に短い言葉を書き足した。                                                                ",
+        "                                                                                                                        ",
+        "  午前二時、雨が横殴りになった。                                                                                        ",
+        "                                                                                                                        ",
+        "  そのとき、南の海に小さな灯りが見えた。赤と緑の二つの灯火が、波の谷間で上下に揺れていた。小型の漁船だった。            ",
+        "                                                                                                                        ",
+        "  雄一は立ち上がり、無線の受話器を取った。                                                                              ",
+        "                                                                                                                        ",
+        "  「こちら岬灯台。南方の船、針路を確認されたし。岩礁に寄りすぎている。」                                                ",
+        "                                                                                                                        ",
+        "  返答までに、長い間があった。やがて、若い男の声が雑音の中から聞こえた。                                                ",
+        "                                                                                                                        ",
+        "  「灯台さんか。助かった。エンジンが止まって、流され                                                                    ",
+        "  ⎿  Interrupted · What should Claude do instead?                                                                       ",
+        "",
+        "❯ Run exactly this Bash command in the foreground (not in background) and then reply done: python3 -c 'import time;     ",
+        "  time.sleep(90)'                                                                                                       ",
+        "",
+        "● Sleeping for 90 seconds in the foreground · 2s            ",
+        "  ⎿  $ python3 -c 'import time; time.sleep(90)' (3s)        ",
+        "     (ctrl+b ctrl+b (twice) to run in background)                                                                       ",
+        "                                                                                                                        ",
+        "✽ Grooving… (5s · ↓ 149 tokens)                                                                                         ",
+        "  ⎿  Tip: Size a workflow in your prompt: try \"use at most 5 agents\", or set a default with Dynamic workflow size in    ",
+        "     /config                                                                                                            ",
+        "                                                                            Update available · run mise upgrade claude  ",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "❯                                                                                                                       ",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "  Haiku 5.5 | 📂 /tmp/cafleet-impl/scratch | ○ 34.4K/1M (3%)",
+        "  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt                                                               "
+      ],
+      "masked_rows": [],
+      "cell_backgrounds": [
+        {
+          "row": 23,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "index": 237,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 24,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "index": 237,
+            "kind": "indexed"
+          }
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 21,
+          "start_col": 0,
+          "end_col": 49,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 23,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 23,
+          "start_col": 2,
+          "end_col": 116,
+          "faint": false,
+          "foreground": {
+            "index": 231,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 24,
+          "start_col": 2,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "index": 231,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 26,
+          "start_col": 0,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 26,
+          "start_col": 43,
+          "end_col": 48,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 27,
+          "start_col": 0,
+          "end_col": 52,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 28,
+          "start_col": 5,
+          "end_col": 49,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 30,
+          "start_col": 0,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "index": 174,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 30,
+          "start_col": 2,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "index": 180,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 30,
+          "start_col": 11,
+          "end_col": 12,
+          "faint": false,
+          "foreground": {
+            "index": 174,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 30,
+          "start_col": 12,
+          "end_col": 19,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 30,
+          "start_col": 20,
+          "end_col": 31,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 31,
+          "start_col": 0,
+          "end_col": 46,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 31,
+          "start_col": 46,
+          "end_col": 68,
+          "faint": false,
+          "foreground": {
+            "index": 153,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 31,
+          "start_col": 68,
+          "end_col": 92,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 31,
+          "start_col": 92,
+          "end_col": 113,
+          "faint": false,
+          "foreground": {
+            "index": 153,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 31,
+          "start_col": 113,
+          "end_col": 117,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 32,
+          "start_col": 5,
+          "end_col": 12,
+          "faint": false,
+          "foreground": {
+            "index": 153,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 33,
+          "start_col": 76,
+          "end_col": 118,
+          "faint": false,
+          "foreground": {
+            "index": 220,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 34,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "index": 244,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 35,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 36,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "index": 244,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 2,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "index": 231,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 11,
+          "end_col": 12,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 12,
+          "end_col": 13,
+          "faint": true,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 13,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 17,
+          "end_col": 42,
+          "faint": false,
+          "foreground": {
+            "index": 221,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 42,
+          "end_col": 43,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 43,
+          "end_col": 44,
+          "faint": true,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 44,
+          "end_col": 45,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 45,
+          "end_col": 60,
+          "faint": false,
+          "foreground": {
+            "index": 42,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 2,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "index": 220,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 17,
+          "end_col": 57,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {}
+      }
+    },
+    "claude-2.1.333-bare-running-tool-spaces-end-tmux-120-1": {
+      "native_version": "2.1.333",
+      "rows": 39,
+      "cols": 120,
+      "alternate_screen": true,
+      "screen_seq": 1,
+      "cursor_row": 35,
+      "cursor_col": 6,
+      "lines": [
+        "  雄一は、その最後の一行で指を止めた。息子とは、父のことだろうか。父が若い頃にも、母が病で臥せった時期があったのか。雄一",
+        "  は、それまで家族の記録を、ほとんど知らずに育ってきたのだと気づいた。                                                  ",
+        "                                                                                                                        ",
+        "  記録簿は、灯台の日々の積み重ねだった。誰も読まない場所に、誰かが毎晩、船のための数字を書き残していた。                ",
+        "                                                                                                                        ",
+        "  その夜、雄一は久しぶりに、一晩中灯室で過ごした。                                                                      ",
+        "                                                                                                                        ",
+        "  北西の風が強まり、海は黒く盛り上がった。レンズが回るたびに、光の筋が闇を切り裂き、遠くの水平線をなぞっていく。雄一は窓",
+        "  際の椅子に座り、ときおり記録簿に短い言葉を書き足した。                                                                ",
+        "                                                                                                                        ",
+        "  午前二時、雨が横殴りになった。                                                                                        ",
+        "                                                                                                                        ",
+        "  そのとき、南の海に小さな灯りが見えた。赤と緑の二つの灯火が、波の谷間で上下に揺れていた。小型の漁船だった。            ",
+        "                                                                                                                        ",
+        "  雄一は立ち上がり、無線の受話器を取った。                                                                              ",
+        "                                                                                                                        ",
+        "  「こちら岬灯台。南方の船、針路を確認されたし。岩礁に寄りすぎている。」                                                ",
+        "                                                                                                                        ",
+        "  返答までに、長い間があった。やがて、若い男の声が雑音の中から聞こえた。                                                ",
+        "                                                                                                                        ",
+        "  「灯台さんか。助かった。エンジンが止まって、流され                                                                    ",
+        "  ⎿  Interrupted · What should Claude do instead?                                                                       ",
+        "",
+        "❯ Run exactly this Bash command in the foreground (not in background) and then reply done: python3 -c 'import time;     ",
+        "  time.sleep(90)'                                                                                                       ",
+        "",
+        "● Sleeping for 90 seconds in the foreground · 2s            ",
+        "  ⎿  $ python3 -c 'import time; time.sleep(90)' (3s)        ",
+        "     (ctrl+b ctrl+b (twice) to run in background)                                                                       ",
+        "                                                                                                                        ",
+        "✻ Grooving… (5s · ↓ 149 tokens)                                                                                         ",
+        "  ⎿  Tip: Size a workflow in your prompt: try \"use at most 5 agents\", or set a default with Dynamic workflow size in    ",
+        "     /config                                                                                                            ",
+        "                                                                            Update available · run mise upgrade claude  ",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "❯                                                                                                                       ",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "  Haiku 5.5 | 📂 /tmp/cafleet-impl/scratch | ○ 34.4K/1M (3%)",
+        "  ⏵⏵ auto mode on (shift+tab to cycle)                                                                                  "
+      ],
+      "masked_rows": [],
+      "cell_backgrounds": [
+        {
+          "row": 23,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "index": 237,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 24,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "index": 237,
+            "kind": "indexed"
+          }
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 21,
+          "start_col": 0,
+          "end_col": 49,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 23,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 23,
+          "start_col": 2,
+          "end_col": 116,
+          "faint": false,
+          "foreground": {
+            "index": 231,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 24,
+          "start_col": 2,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "index": 231,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 26,
+          "start_col": 0,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 26,
+          "start_col": 43,
+          "end_col": 48,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 27,
+          "start_col": 0,
+          "end_col": 52,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 28,
+          "start_col": 5,
+          "end_col": 49,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 30,
+          "start_col": 0,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "index": 174,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 30,
+          "start_col": 2,
+          "end_col": 12,
+          "faint": false,
+          "foreground": {
+            "index": 174,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 30,
+          "start_col": 12,
+          "end_col": 19,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 30,
+          "start_col": 20,
+          "end_col": 31,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 31,
+          "start_col": 0,
+          "end_col": 46,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 31,
+          "start_col": 46,
+          "end_col": 68,
+          "faint": false,
+          "foreground": {
+            "index": 153,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 31,
+          "start_col": 68,
+          "end_col": 92,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 31,
+          "start_col": 92,
+          "end_col": 113,
+          "faint": false,
+          "foreground": {
+            "index": 153,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 31,
+          "start_col": 113,
+          "end_col": 117,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 32,
+          "start_col": 5,
+          "end_col": 12,
+          "faint": false,
+          "foreground": {
+            "index": 153,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 33,
+          "start_col": 76,
+          "end_col": 118,
+          "faint": false,
+          "foreground": {
+            "index": 220,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 34,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "index": 244,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 35,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 36,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "index": 244,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 2,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "index": 231,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 11,
+          "end_col": 12,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 12,
+          "end_col": 13,
+          "faint": true,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 13,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 17,
+          "end_col": 42,
+          "faint": false,
+          "foreground": {
+            "index": 221,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 42,
+          "end_col": 43,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 43,
+          "end_col": 44,
+          "faint": true,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 44,
+          "end_col": 45,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 45,
+          "end_col": 60,
+          "faint": false,
+          "foreground": {
+            "index": 42,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 2,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "index": 220,
+            "kind": "indexed"
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 17,
+          "end_col": 38,
+          "faint": false,
+          "foreground": {
+            "index": 246,
+            "kind": "indexed"
+          }
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {}
+      }
+    },
+    "claude-2.1.333-bare-idle-empty-herdr-120-1": {
+      "native_version": "2.1.333",
+      "rows": 40,
+      "cols": 120,
+      "alternate_screen": null,
+      "screen_seq": 1,
+      "cursor_row": null,
+      "cursor_col": null,
+      "lines": [
+        "",
+        " ▐▛███▛█   Claude Code v2.1.333",
+        "▝▜██████▀  Haiku 5.5 · Claude Ultra",
+        " ▝▝   ▝▝   /tmp/cafleet-impl/scratch",
+        "",
+        "",
+        "❯ Reply with only the word ok.                                                                                          ",
+        "",
+        "● ok",
+        "",
+        "✻ Sautéed for 1s · done 1:09 AM",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "                                                                            Update available · run mise upgrade claude",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "❯ ",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "  Haiku 5.5 | 📂 /tmp/cafleet-impl/scratch | ○ 32.3K/1M (3%)",
+        "  ⏵⏵ auto mode on (shift+tab to cycle)"
+      ],
+      "masked_rows": [],
+      "cell_backgrounds": [
+        {
+          "row": 1,
+          "start_col": 2,
+          "end_col": 11,
+          "bg": {
+            "b": 0,
+            "g": 0,
+            "kind": "rgb",
+            "r": 0
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 2,
+          "end_col": 7,
+          "bg": {
+            "b": 0,
+            "g": 0,
+            "kind": "rgb",
+            "r": 0
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 55,
+            "g": 55,
+            "kind": "rgb",
+            "r": 55
+          }
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "b": 87,
+            "g": 119,
+            "kind": "rgb",
+            "r": 215
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 23,
+          "end_col": 31,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 0,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "b": 87,
+            "g": 119,
+            "kind": "rgb",
+            "r": 215
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 11,
+          "end_col": 35,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "b": 87,
+            "g": 119,
+            "kind": "rgb",
+            "r": 215
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 11,
+          "end_col": 36,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 2,
+          "end_col": 30,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 8,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 10,
+          "start_col": 0,
+          "end_col": 31,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 34,
+          "start_col": 76,
+          "end_col": 118,
+          "faint": false,
+          "foreground": {
+            "b": 7,
+            "g": 193,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 35,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "b": 136,
+            "g": 136,
+            "kind": "rgb",
+            "r": 136
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "b": 136,
+            "g": 136,
+            "kind": "rgb",
+            "r": 136
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 2,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 11,
+          "end_col": 12,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 12,
+          "end_col": 13,
+          "faint": true,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 13,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 17,
+          "end_col": 42,
+          "faint": false,
+          "foreground": {
+            "b": 60,
+            "g": 200,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 42,
+          "end_col": 43,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 43,
+          "end_col": 44,
+          "faint": true,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 44,
+          "end_col": 45,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 45,
+          "end_col": 60,
+          "faint": false,
+          "foreground": {
+            "b": 80,
+            "g": 200,
+            "kind": "rgb",
+            "r": 0
+          }
+        },
+        {
+          "row": 39,
+          "start_col": 2,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "b": 7,
+            "g": 193,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 39,
+          "start_col": 17,
+          "end_col": 38,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        }
+      ],
+      "multiplexer": "herdr",
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {}
+      }
+    },
+    "claude-2.1.333-bare-idle-spaces-end-herdr-120-1": {
+      "native_version": "2.1.333",
+      "rows": 40,
+      "cols": 120,
+      "alternate_screen": null,
+      "screen_seq": 1,
+      "cursor_row": null,
+      "cursor_col": null,
+      "lines": [
+        "",
+        " ▐▛███▛█   Claude Code v2.1.333",
+        "▝▜██████▀  Haiku 5.5 · Claude Ultra",
+        " ▝▝   ▝▝   /tmp/cafleet-impl/scratch",
+        "",
+        "",
+        "❯ Reply with only the word ok.                                                                                          ",
+        "",
+        "● ok",
+        "",
+        "✻ Sautéed for 1s · done 1:09 AM",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "                                                                            Update available · run mise upgrade claude",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "❯ ",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "  Haiku 5.5 | 📂 /tmp/cafleet-impl/scratch | ○ 32.3K/1M (3%)",
+        "  ⏵⏵ auto mode on (shift+tab to cycle)"
+      ],
+      "masked_rows": [],
+      "cell_backgrounds": [
+        {
+          "row": 1,
+          "start_col": 2,
+          "end_col": 11,
+          "bg": {
+            "b": 0,
+            "g": 0,
+            "kind": "rgb",
+            "r": 0
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 2,
+          "end_col": 7,
+          "bg": {
+            "b": 0,
+            "g": 0,
+            "kind": "rgb",
+            "r": 0
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 55,
+            "g": 55,
+            "kind": "rgb",
+            "r": 55
+          }
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "b": 87,
+            "g": 119,
+            "kind": "rgb",
+            "r": 215
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 23,
+          "end_col": 31,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 0,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "b": 87,
+            "g": 119,
+            "kind": "rgb",
+            "r": 215
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 11,
+          "end_col": 35,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "b": 87,
+            "g": 119,
+            "kind": "rgb",
+            "r": 215
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 11,
+          "end_col": 36,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 2,
+          "end_col": 30,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 8,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 10,
+          "start_col": 0,
+          "end_col": 31,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 34,
+          "start_col": 76,
+          "end_col": 118,
+          "faint": false,
+          "foreground": {
+            "b": 7,
+            "g": 193,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 35,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "b": 136,
+            "g": 136,
+            "kind": "rgb",
+            "r": 136
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "b": 136,
+            "g": 136,
+            "kind": "rgb",
+            "r": 136
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 2,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 11,
+          "end_col": 12,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 12,
+          "end_col": 13,
+          "faint": true,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 13,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 17,
+          "end_col": 42,
+          "faint": false,
+          "foreground": {
+            "b": 60,
+            "g": 200,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 42,
+          "end_col": 43,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 43,
+          "end_col": 44,
+          "faint": true,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 44,
+          "end_col": 45,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 45,
+          "end_col": 60,
+          "faint": false,
+          "foreground": {
+            "b": 80,
+            "g": 200,
+            "kind": "rgb",
+            "r": 0
+          }
+        },
+        {
+          "row": 39,
+          "start_col": 2,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "b": 7,
+            "g": 193,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 39,
+          "start_col": 17,
+          "end_col": 38,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        }
+      ],
+      "multiplexer": "herdr",
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {}
+      }
+    },
+    "claude-2.1.333-bare-idle-spaces-home-herdr-120-1": {
+      "native_version": "2.1.333",
+      "rows": 40,
+      "cols": 120,
+      "alternate_screen": null,
+      "screen_seq": 1,
+      "cursor_row": null,
+      "cursor_col": null,
+      "lines": [
+        "",
+        " ▐▛███▛█   Claude Code v2.1.333",
+        "▝▜██████▀  Haiku 5.5 · Claude Ultra",
+        " ▝▝   ▝▝   /tmp/cafleet-impl/scratch",
+        "",
+        "",
+        "❯ Reply with only the word ok.                                                                                          ",
+        "",
+        "● ok",
+        "",
+        "✻ Sautéed for 1s · done 1:09 AM",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "                                                                            Update available · run mise upgrade claude",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "❯ ",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "  Haiku 5.5 | 📂 /tmp/cafleet-impl/scratch | ○ 32.3K/1M (3%)",
+        "  ⏵⏵ auto mode on (shift+tab to cycle)"
+      ],
+      "masked_rows": [],
+      "cell_backgrounds": [
+        {
+          "row": 1,
+          "start_col": 2,
+          "end_col": 11,
+          "bg": {
+            "b": 0,
+            "g": 0,
+            "kind": "rgb",
+            "r": 0
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 2,
+          "end_col": 7,
+          "bg": {
+            "b": 0,
+            "g": 0,
+            "kind": "rgb",
+            "r": 0
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 55,
+            "g": 55,
+            "kind": "rgb",
+            "r": 55
+          }
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "b": 87,
+            "g": 119,
+            "kind": "rgb",
+            "r": 215
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 23,
+          "end_col": 31,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 0,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "b": 87,
+            "g": 119,
+            "kind": "rgb",
+            "r": 215
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 11,
+          "end_col": 35,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "b": 87,
+            "g": 119,
+            "kind": "rgb",
+            "r": 215
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 11,
+          "end_col": 36,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 2,
+          "end_col": 30,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 8,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 10,
+          "start_col": 0,
+          "end_col": 31,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 34,
+          "start_col": 76,
+          "end_col": 118,
+          "faint": false,
+          "foreground": {
+            "b": 7,
+            "g": 193,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 35,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "b": 136,
+            "g": 136,
+            "kind": "rgb",
+            "r": 136
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "b": 136,
+            "g": 136,
+            "kind": "rgb",
+            "r": 136
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 2,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 11,
+          "end_col": 12,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 12,
+          "end_col": 13,
+          "faint": true,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 13,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 17,
+          "end_col": 42,
+          "faint": false,
+          "foreground": {
+            "b": 60,
+            "g": 200,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 42,
+          "end_col": 43,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 43,
+          "end_col": 44,
+          "faint": true,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 44,
+          "end_col": 45,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 45,
+          "end_col": 60,
+          "faint": false,
+          "foreground": {
+            "b": 80,
+            "g": 200,
+            "kind": "rgb",
+            "r": 0
+          }
+        },
+        {
+          "row": 39,
+          "start_col": 2,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "b": 7,
+            "g": 193,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 39,
+          "start_col": 17,
+          "end_col": 38,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        }
+      ],
+      "multiplexer": "herdr",
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {}
+      }
+    },
+    "claude-2.1.333-bare-running-empty-herdr-120-1": {
+      "native_version": "2.1.333",
+      "rows": 40,
+      "cols": 120,
+      "alternate_screen": null,
+      "screen_seq": 1,
+      "cursor_row": null,
+      "cursor_col": null,
+      "lines": [
+        "",
+        " ▐▛███▛█   Claude Code v2.1.333",
+        "▝▜██████▀  Haiku 5.5 · Claude Ultra",
+        " ▝▝   ▝▝   /tmp/cafleet-impl/scratch",
+        "",
+        "",
+        "❯ Reply with only the word ok.                                                                                          ",
+        "",
+        "● ok",
+        "",
+        "✻ Sautéed for 1s · done 1:09 AM",
+        "",
+        "❯ Write a 3000-word story about a lighthouse keeper. Output only the story text, no tools.                              ",
+        "",
+        "● The Last Winter at Skerrow Light",
+        "",
+        "  The letter came on the third Tuesday of October, carried out to the rock by the supply boat along with paraffin,",
+        "  tinned peaches, and a crate of lamp mantles that Elin had not ordered. She read it standing in the lantern room with",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "                                                                            Update available · run mise upgrade claude",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "❯ ",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "  Haiku 5.5 | 📂 /tmp/cafleet-impl/scratch | ○ 32.4K/1M (3%)",
+        "  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt"
+      ],
+      "masked_rows": [],
+      "cell_backgrounds": [
+        {
+          "row": 1,
+          "start_col": 2,
+          "end_col": 11,
+          "bg": {
+            "b": 0,
+            "g": 0,
+            "kind": "rgb",
+            "r": 0
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 2,
+          "end_col": 7,
+          "bg": {
+            "b": 0,
+            "g": 0,
+            "kind": "rgb",
+            "r": 0
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 55,
+            "g": 55,
+            "kind": "rgb",
+            "r": 55
+          }
+        },
+        {
+          "row": 12,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 55,
+            "g": 55,
+            "kind": "rgb",
+            "r": 55
+          }
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "b": 87,
+            "g": 119,
+            "kind": "rgb",
+            "r": 215
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 23,
+          "end_col": 31,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 0,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "b": 87,
+            "g": 119,
+            "kind": "rgb",
+            "r": 215
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 11,
+          "end_col": 35,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "b": 87,
+            "g": 119,
+            "kind": "rgb",
+            "r": 215
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 11,
+          "end_col": 36,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 2,
+          "end_col": 30,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 8,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 10,
+          "start_col": 0,
+          "end_col": 31,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 12,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 12,
+          "start_col": 2,
+          "end_col": 90,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 14,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 34,
+          "start_col": 76,
+          "end_col": 118,
+          "faint": false,
+          "foreground": {
+            "b": 7,
+            "g": 193,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 35,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "b": 136,
+            "g": 136,
+            "kind": "rgb",
+            "r": 136
+          }
+        },
+        {
+          "row": 36,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "b": 136,
+            "g": 136,
+            "kind": "rgb",
+            "r": 136
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 2,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 11,
+          "end_col": 12,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 12,
+          "end_col": 13,
+          "faint": true,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 13,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 17,
+          "end_col": 42,
+          "faint": false,
+          "foreground": {
+            "b": 60,
+            "g": 200,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 42,
+          "end_col": 43,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 43,
+          "end_col": 44,
+          "faint": true,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 44,
+          "end_col": 45,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 45,
+          "end_col": 60,
+          "faint": false,
+          "foreground": {
+            "b": 80,
+            "g": 200,
+            "kind": "rgb",
+            "r": 0
+          }
+        },
+        {
+          "row": 39,
+          "start_col": 2,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "b": 7,
+            "g": 193,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 39,
+          "start_col": 17,
+          "end_col": 57,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        }
+      ],
+      "multiplexer": "herdr",
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {}
+      }
+    },
+    "claude-2.1.333-bare-running-spaces-end-herdr-120-1": {
+      "native_version": "2.1.333",
+      "rows": 40,
+      "cols": 120,
+      "alternate_screen": null,
+      "screen_seq": 1,
+      "cursor_row": null,
+      "cursor_col": null,
+      "lines": [
+        "",
+        "❯ Reply with only the word ok.                                                                                          ",
+        "",
+        "● ok",
+        "",
+        "✻ Sautéed for 1s · done 1:09 AM",
+        "",
+        "❯ Write a 3000-word story about a lighthouse keeper. Output only the story text, no tools.                              ",
+        "",
+        "● The Last Winter at Skerrow Light",
+        "",
+        "  The letter came on the third Tuesday of October, carried out to the rock by the supply boat along with paraffin,",
+        "  tinned peaches, and a crate of lamp mantles that Elin had not ordered. She read it standing in the lantern room with",
+        "  the sea going grey beneath her, and then she read it again, because the first time she had only seen the word",
+        "  automation and the second time she saw the date.",
+        "",
+        "  The Northern Lights Authority regretted to inform her that the Skerrow station would be converted to an unattended",
+        "  electric beacon by the spring. Her position would be discontinued at the end of March. A relief vessel would collect",
+        "  her personal effects. The Authority thanked her for forty-one years of faithful service and enclosed a pension",
+        "  summary, which she folded into quarters and put in the pocket of her oilskin without looking at the figures.",
+        "",
+        "  Below her the light turned. It had turned every night since before she was born, its great brass-and-glass lens",
+        "  floating on a bath of mercury so that a child could set it spinning with one hand. The mercury had to be checked. The",
+        "  clockwork weights had to be wound every four hours through the night. The lamp had to be trimmed, the glass polished,",
+        "  the logbook written up in the neat columns her father had taught her to keep: wind direction, visibility, barometer,",
+        "  and the line at the bottom that said Light burning, all correct. ",
+        "",
+        "  She went down the iron stairs, one hundred and twelve steps, counting them the way she always did, and put the kettle",
+        "  on the stove.",
+        "",
+        "  ---",
+        "",
+        "  Skerrow was not much of a rock. It was a grey hump of gneiss a mile and a half off the headland, with a landing shelf",
+        "  on the eastern side that the boats could reach only on a calm day, and a tower of stone that her grandmother's",
+        "                                                                            Update available · run mise upgrade claude",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "❯ ",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "  Haiku 5.5 | 📂 /tmp/cafleet-impl/scratch | ○ 32.4K/1M (3%)",
+        "  ⏵⏵ auto mode on (shift+tab to cycle)"
+      ],
+      "masked_rows": [],
+      "cell_backgrounds": [
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 55,
+            "g": 55,
+            "kind": "rgb",
+            "r": 55
+          }
+        },
+        {
+          "row": 7,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 55,
+            "g": 55,
+            "kind": "rgb",
+            "r": 55
+          }
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 2,
+          "end_col": 30,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 5,
+          "start_col": 0,
+          "end_col": 31,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 7,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 7,
+          "start_col": 2,
+          "end_col": 90,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 9,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 34,
+          "start_col": 76,
+          "end_col": 118,
+          "faint": false,
+          "foreground": {
+            "b": 7,
+            "g": 193,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 35,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "b": 136,
+            "g": 136,
+            "kind": "rgb",
+            "r": 136
+          }
+        },
+        {
+          "row": 36,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "b": 136,
+            "g": 136,
+            "kind": "rgb",
+            "r": 136
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 2,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 11,
+          "end_col": 12,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 12,
+          "end_col": 13,
+          "faint": true,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 13,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 17,
+          "end_col": 42,
+          "faint": false,
+          "foreground": {
+            "b": 60,
+            "g": 200,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 42,
+          "end_col": 43,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 43,
+          "end_col": 44,
+          "faint": true,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 44,
+          "end_col": 45,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 45,
+          "end_col": 60,
+          "faint": false,
+          "foreground": {
+            "b": 80,
+            "g": 200,
+            "kind": "rgb",
+            "r": 0
+          }
+        },
+        {
+          "row": 39,
+          "start_col": 2,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "b": 7,
+            "g": 193,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 39,
+          "start_col": 17,
+          "end_col": 38,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        }
+      ],
+      "multiplexer": "herdr",
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {}
+      }
+    },
+    "claude-2.1.333-bare-running-spaces-home-herdr-120-1": {
+      "native_version": "2.1.333",
+      "rows": 40,
+      "cols": 120,
+      "alternate_screen": null,
+      "screen_seq": 1,
+      "cursor_row": null,
+      "cursor_col": null,
+      "lines": [
+        "  automation and the second time she saw the date.",
+        "",
+        "  The Northern Lights Authority regretted to inform her that the Skerrow station would be converted to an unattended",
+        "  electric beacon by the spring. Her position would be discontinued at the end of March. A relief vessel would collect",
+        "  her personal effects. The Authority thanked her for forty-one years of faithful service and enclosed a pension",
+        "  summary, which she folded into quarters and put in the pocket of her oilskin without looking at the figures.",
+        " ",
+        "  Below her the light turned. It had turned every night since before she was born, its great brass-and-glass lens",
+        "  floating on a bath of mercury so that a child could set it spinning with one hand. The mercury had to be checked. The",
+        "  clockwork weights had to be wound every four hours through the night. The lamp had to be trimmed, the glass polished,",
+        "  the logbook written up in the neat columns her father had taught her to keep: wind direction, visibility, barometer,",
+        "  and the line at the bottom that said Light burning, all correct. ",
+        "",
+        "  She went down the iron stairs, one hundred and twelve steps, counting them the way she always did, and put the kettle",
+        "  on the stove. ",
+        "",
+        "  ---",
+        "",
+        "  Skerrow was not much of a rock. It was a grey hump of gneiss a mile and a half off the headland, with a landing shelf",
+        "  on the eastern side that the boats could reach only on a calm day, and a tower of stone that her grandmother's",
+        "  grandfather had built in 1841 with blocks hauled out by rowing boat. Between the tower and the keeper's cottage there",
+        "  was a patch of thin turf where the wind had flattened the grass into a permanent bow to the land. Gulls nested on the",
+        "  cottage roof. Seals hauled out on the reef at low water and watched the station with the mild suspicion of creatures",
+        "  who have outlived several governments.",
+        "",
+        "  Her father had kept Skerrow before her. He had brought her out as a girl of nine, when her mother died in the mainland",
+        "  hospital and there was nowhere else for her to go, and he had taught her everything: how to read the sea by the",
+        "  colour of its surface, how to tell by smell when a fog was coming in, how to climb the tower in a gale without holding",
+        "  the rail because the rail was slick and the hands were needed for the lamp. He had taught her that the light was not",
+        "  for the keeper. The light was for the ships that could not see the rock, and the keeper's job was to make sure that",
+        "  the ships could always see it, which meant that the keeper's own comfort, sleep, and opinions were of very little",
+        "  account.",
+        "",
+        "  He died in the winter she turned twenty-two, of a stroke, in the cottage kitchen with the kettle still warm. She had",
+        "                                                                            Update available · run mise upgrade claude",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "❯ ",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "  Haiku 5.5 | 📂 /tmp/cafleet-impl/scratch | ○ 32.4K/1M (3%)",
+        "  ⏵⏵ auto mode on (shift+tab to cycle)"
+      ],
+      "masked_rows": [],
+      "cell_backgrounds": [],
+      "cell_styles": [
+        {
+          "row": 34,
+          "start_col": 76,
+          "end_col": 118,
+          "faint": false,
+          "foreground": {
+            "b": 7,
+            "g": 193,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 35,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "b": 136,
+            "g": 136,
+            "kind": "rgb",
+            "r": 136
+          }
+        },
+        {
+          "row": 36,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "b": 136,
+            "g": 136,
+            "kind": "rgb",
+            "r": 136
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 2,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 11,
+          "end_col": 12,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 12,
+          "end_col": 13,
+          "faint": true,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 13,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 17,
+          "end_col": 42,
+          "faint": false,
+          "foreground": {
+            "b": 60,
+            "g": 200,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 42,
+          "end_col": 43,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 43,
+          "end_col": 44,
+          "faint": true,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 44,
+          "end_col": 45,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 45,
+          "end_col": 60,
+          "faint": false,
+          "foreground": {
+            "b": 80,
+            "g": 200,
+            "kind": "rgb",
+            "r": 0
+          }
+        },
+        {
+          "row": 39,
+          "start_col": 2,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "b": 7,
+            "g": 193,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 39,
+          "start_col": 17,
+          "end_col": 38,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        }
+      ],
+      "multiplexer": "herdr",
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {}
+      }
+    },
+    "claude-2.1.333-bare-running-empty-default-mode-herdr-120-1": {
+      "native_version": "2.1.333",
+      "rows": 40,
+      "cols": 120,
+      "alternate_screen": null,
+      "screen_seq": 1,
+      "cursor_row": null,
+      "cursor_col": null,
+      "lines": [
+        "",
+        " ▐▛███▛█   Claude Code v2.1.333",
+        "▝▜██████▀  Haiku 5.5 · Claude Ultra",
+        " ▝▝   ▝▝   /tmp/cafleet-impl/scratch",
+        "",
+        "",
+        "❯ Write a 3000-word story about a lighthouse keeper. Output only the story text, no tools.                              ",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "✻ Frolicking… (3s · ↓ 362 tokens · thinking)",
+        "                                                                                                    ◐ medium · /effort",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "❯ ",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "  Haiku 5.5 | 📂 /tmp/cafleet-impl/scratch",
+        "  ⏸ manual mode on · esc to interrupt · ← for agents"
+      ],
+      "masked_rows": [],
+      "cell_backgrounds": [
+        {
+          "row": 1,
+          "start_col": 2,
+          "end_col": 11,
+          "bg": {
+            "b": 0,
+            "g": 0,
+            "kind": "rgb",
+            "r": 0
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 2,
+          "end_col": 7,
+          "bg": {
+            "b": 0,
+            "g": 0,
+            "kind": "rgb",
+            "r": 0
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 55,
+            "g": 55,
+            "kind": "rgb",
+            "r": 55
+          }
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "b": 87,
+            "g": 119,
+            "kind": "rgb",
+            "r": 215
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 23,
+          "end_col": 31,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 0,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "b": 87,
+            "g": 119,
+            "kind": "rgb",
+            "r": 215
+          }
+        },
+        {
+          "row": 2,
+          "start_col": 11,
+          "end_col": 35,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "b": 87,
+            "g": 119,
+            "kind": "rgb",
+            "r": 215
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 11,
+          "end_col": 36,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 2,
+          "end_col": 90,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 33,
+          "start_col": 0,
+          "end_col": 7,
+          "faint": false,
+          "foreground": {
+            "b": 87,
+            "g": 119,
+            "kind": "rgb",
+            "r": 215
+          }
+        },
+        {
+          "row": 33,
+          "start_col": 7,
+          "end_col": 10,
+          "faint": false,
+          "foreground": {
+            "b": 127,
+            "g": 159,
+            "kind": "rgb",
+            "r": 235
+          }
+        },
+        {
+          "row": 33,
+          "start_col": 10,
+          "end_col": 14,
+          "faint": false,
+          "foreground": {
+            "b": 87,
+            "g": 119,
+            "kind": "rgb",
+            "r": 215
+          }
+        },
+        {
+          "row": 33,
+          "start_col": 14,
+          "end_col": 21,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 33,
+          "start_col": 22,
+          "end_col": 35,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 33,
+          "start_col": 35,
+          "end_col": 43,
+          "faint": false,
+          "foreground": {
+            "b": 188,
+            "g": 188,
+            "kind": "rgb",
+            "r": 188
+          }
+        },
+        {
+          "row": 33,
+          "start_col": 43,
+          "end_col": 44,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 34,
+          "start_col": 100,
+          "end_col": 118,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 35,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "b": 136,
+            "g": 136,
+            "kind": "rgb",
+            "r": 136
+          }
+        },
+        {
+          "row": 36,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "b": 136,
+            "g": 136,
+            "kind": "rgb",
+            "r": 136
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 2,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 11,
+          "end_col": 12,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 12,
+          "end_col": 13,
+          "faint": true,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 13,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 17,
+          "end_col": 42,
+          "faint": false,
+          "foreground": {
+            "b": 60,
+            "g": 200,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 39,
+          "start_col": 2,
+          "end_col": 52,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        }
+      ],
+      "multiplexer": "herdr",
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {}
+      }
+    },
+    "claude-2.1.333-bare-running-tool-empty-herdr-120-1": {
+      "native_version": "2.1.333",
+      "rows": 40,
+      "cols": 120,
+      "alternate_screen": null,
+      "screen_seq": 1,
+      "cursor_row": null,
+      "cursor_col": null,
+      "lines": [
+        "  grey sky and said, \"No, I don't suppose you are.\"",
+        "  ",
+        "  ---",
+        "  ",
+        "  The first night after the letter, she did not sleep. She sat at the table with the logbook open and the lamp turned",
+        "  low and listened to the wind working at the shutters. Every few hours she climbed the stairs to wind the clockwork.",
+        "  She trimmed the wick and checked the mercury float, and each time she stood in the lantern room for a while with her",
+        "  hand on the iron railing, looking out at the dark water and the single pale line of the surf on the reef, before she",
+        "  went down again. ",
+        "",
+        "  At four in the morning she wrote in the log: Wind SW, force 5, sea moderate. Visibility good, four miles. Barometer ",
+        "  falling slightly. Light burning, all correct. Then she sat with the pen above the page for a long time, and wrote",
+        "  nothing else.",
+        "",
+        "  She thought about the mainland. She had been there perhaps a dozen times in forty-one years, always for a day or two,",
+        "  always in a hurry to get back, always feeling as though she had left a stove on or a door open. The town had a cinema",
+        "  and a chemist and a bakery that sold good bread. It had people who said how are you and waited for the answer. She had",
+        "  a cousin in the south whose letters came twice a year and always ended with the same invitation, which she had never",
+        "  once accepted. She did not know anyone who would be glad to see her arrive without a reason.",
+        "",
+        "  She thought about what the light would be like in the new system. A sensor on a pole would detect dusk and switch on a",
+        "  diode array. The array would run on a battery charged by the wind turbine they had already installed on the headland,",
+        "  the one she had watched being raised in the summer, its blades turning very slowly in the distance like the ",
+        "  ⎿  Interrupted · What should Claude do instead?",
+        "",
+        "❯ Run exactly this Bash command in the foreground (not in background) and then reply done: python3 -c 'import time;     ",
+        "  time.sleep(90)'                                                                                                       ",
+        "",
+        "● Sleeping 90 seconds in the foreground · 4s",
+        "  ⎿  $ python3 -c 'import time; time.sleep(90)' (4s)",
+        "     (ctrl+b to run in background)",
+        "",
+        "* Moonwalking… (5s · ↓ 184 tokens)",
+        "  ⎿  Tip: Send a message mid-task to steer Claude",
+        "                                                                            Update available · run mise upgrade claude",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "❯ ",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "  Haiku 5.5 | 📂 /tmp/cafleet-impl/scratch | ○ 34.6K/1M (3%)",
+        "  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt"
+      ],
+      "masked_rows": [],
+      "cell_backgrounds": [
+        {
+          "row": 25,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 55,
+            "g": 55,
+            "kind": "rgb",
+            "r": 55
+          }
+        },
+        {
+          "row": 26,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 55,
+            "g": 55,
+            "kind": "rgb",
+            "r": 55
+          }
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 23,
+          "start_col": 0,
+          "end_col": 49,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 25,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 25,
+          "start_col": 2,
+          "end_col": 116,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 26,
+          "start_col": 2,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 28,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 28,
+          "start_col": 39,
+          "end_col": 44,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 29,
+          "start_col": 0,
+          "end_col": 52,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 30,
+          "start_col": 5,
+          "end_col": 34,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 32,
+          "start_col": 0,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "b": 87,
+            "g": 119,
+            "kind": "rgb",
+            "r": 215
+          }
+        },
+        {
+          "row": 32,
+          "start_col": 2,
+          "end_col": 14,
+          "faint": false,
+          "foreground": {
+            "b": 127,
+            "g": 159,
+            "kind": "rgb",
+            "r": 235
+          }
+        },
+        {
+          "row": 32,
+          "start_col": 14,
+          "end_col": 15,
+          "faint": false,
+          "foreground": {
+            "b": 87,
+            "g": 119,
+            "kind": "rgb",
+            "r": 215
+          }
+        },
+        {
+          "row": 32,
+          "start_col": 15,
+          "end_col": 22,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 32,
+          "start_col": 23,
+          "end_col": 34,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 33,
+          "start_col": 0,
+          "end_col": 49,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 34,
+          "start_col": 76,
+          "end_col": 118,
+          "faint": false,
+          "foreground": {
+            "b": 7,
+            "g": 193,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 35,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "b": 136,
+            "g": 136,
+            "kind": "rgb",
+            "r": 136
+          }
+        },
+        {
+          "row": 36,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "b": 136,
+            "g": 136,
+            "kind": "rgb",
+            "r": 136
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 2,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 11,
+          "end_col": 12,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 12,
+          "end_col": 13,
+          "faint": true,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 13,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 17,
+          "end_col": 42,
+          "faint": false,
+          "foreground": {
+            "b": 60,
+            "g": 200,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 42,
+          "end_col": 43,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 43,
+          "end_col": 44,
+          "faint": true,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 44,
+          "end_col": 45,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 45,
+          "end_col": 60,
+          "faint": false,
+          "foreground": {
+            "b": 80,
+            "g": 200,
+            "kind": "rgb",
+            "r": 0
+          }
+        },
+        {
+          "row": 39,
+          "start_col": 2,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "b": 7,
+            "g": 193,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 39,
+          "start_col": 17,
+          "end_col": 57,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        }
+      ],
+      "multiplexer": "herdr",
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {}
+      }
+    },
+    "claude-2.1.333-bare-running-tool-spaces-end-herdr-120-1": {
+      "native_version": "2.1.333",
+      "rows": 40,
+      "cols": 120,
+      "alternate_screen": null,
+      "screen_seq": 1,
+      "cursor_row": null,
+      "cursor_col": null,
+      "lines": [
+        "  grey sky and said, \"No, I don't suppose you are.\"",
+        "  ",
+        "  ---",
+        "  ",
+        "  The first night after the letter, she did not sleep. She sat at the table with the logbook open and the lamp turned",
+        "  low and listened to the wind working at the shutters. Every few hours she climbed the stairs to wind the clockwork.",
+        "  She trimmed the wick and checked the mercury float, and each time she stood in the lantern room for a while with her",
+        "  hand on the iron railing, looking out at the dark water and the single pale line of the surf on the reef, before she",
+        "  went down again. ",
+        "",
+        "  At four in the morning she wrote in the log: Wind SW, force 5, sea moderate. Visibility good, four miles. Barometer ",
+        "  falling slightly. Light burning, all correct. Then she sat with the pen above the page for a long time, and wrote",
+        "  nothing else.",
+        "",
+        "  She thought about the mainland. She had been there perhaps a dozen times in forty-one years, always for a day or two,",
+        "  always in a hurry to get back, always feeling as though she had left a stove on or a door open. The town had a cinema",
+        "  and a chemist and a bakery that sold good bread. It had people who said how are you and waited for the answer. She had",
+        "  a cousin in the south whose letters came twice a year and always ended with the same invitation, which she had never",
+        "  once accepted. She did not know anyone who would be glad to see her arrive without a reason.",
+        "",
+        "  She thought about what the light would be like in the new system. A sensor on a pole would detect dusk and switch on a",
+        "  diode array. The array would run on a battery charged by the wind turbine they had already installed on the headland,",
+        "  the one she had watched being raised in the summer, its blades turning very slowly in the distance like the ",
+        "  ⎿  Interrupted · What should Claude do instead?",
+        "",
+        "❯ Run exactly this Bash command in the foreground (not in background) and then reply done: python3 -c 'import time;     ",
+        "  time.sleep(90)'                                                                                                       ",
+        "",
+        "● Sleeping 90 seconds in the foreground · 4s",
+        "  ⎿  $ python3 -c 'import time; time.sleep(90)' (4s)",
+        "     (ctrl+b to run in background)",
+        "",
+        "* Moonwalking… (5s · ↓ 184 tokens)",
+        "  ⎿  Tip: Send a message mid-task to steer Claude",
+        "                                                                            Update available · run mise upgrade claude",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "❯ ",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "  Haiku 5.5 | 📂 /tmp/cafleet-impl/scratch | ○ 34.6K/1M (3%)",
+        "  ⏵⏵ auto mode on (shift+tab to cycle)"
+      ],
+      "masked_rows": [],
+      "cell_backgrounds": [
+        {
+          "row": 25,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 55,
+            "g": 55,
+            "kind": "rgb",
+            "r": 55
+          }
+        },
+        {
+          "row": 26,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "b": 55,
+            "g": 55,
+            "kind": "rgb",
+            "r": 55
+          }
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 23,
+          "start_col": 0,
+          "end_col": 49,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 25,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 25,
+          "start_col": 2,
+          "end_col": 116,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 26,
+          "start_col": 2,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 28,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 28,
+          "start_col": 39,
+          "end_col": 44,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 29,
+          "start_col": 0,
+          "end_col": 52,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 30,
+          "start_col": 5,
+          "end_col": 34,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 32,
+          "start_col": 0,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "b": 87,
+            "g": 119,
+            "kind": "rgb",
+            "r": 215
+          }
+        },
+        {
+          "row": 32,
+          "start_col": 2,
+          "end_col": 14,
+          "faint": false,
+          "foreground": {
+            "b": 127,
+            "g": 159,
+            "kind": "rgb",
+            "r": 235
+          }
+        },
+        {
+          "row": 32,
+          "start_col": 14,
+          "end_col": 15,
+          "faint": false,
+          "foreground": {
+            "b": 87,
+            "g": 119,
+            "kind": "rgb",
+            "r": 215
+          }
+        },
+        {
+          "row": 32,
+          "start_col": 15,
+          "end_col": 22,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 32,
+          "start_col": 23,
+          "end_col": 34,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 33,
+          "start_col": 0,
+          "end_col": 49,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 34,
+          "start_col": 76,
+          "end_col": 118,
+          "faint": false,
+          "foreground": {
+            "b": 7,
+            "g": 193,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 35,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "b": 136,
+            "g": 136,
+            "kind": "rgb",
+            "r": 136
+          }
+        },
+        {
+          "row": 36,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "b": 136,
+            "g": 136,
+            "kind": "rgb",
+            "r": 136
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 2,
+          "end_col": 11,
+          "faint": false,
+          "foreground": {
+            "b": 255,
+            "g": 255,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 11,
+          "end_col": 12,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 12,
+          "end_col": 13,
+          "faint": true,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 13,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 17,
+          "end_col": 42,
+          "faint": false,
+          "foreground": {
+            "b": 60,
+            "g": 200,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 42,
+          "end_col": 43,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 43,
+          "end_col": 44,
+          "faint": true,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 44,
+          "end_col": 45,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        },
+        {
+          "row": 38,
+          "start_col": 45,
+          "end_col": 60,
+          "faint": false,
+          "foreground": {
+            "b": 80,
+            "g": 200,
+            "kind": "rgb",
+            "r": 0
+          }
+        },
+        {
+          "row": 39,
+          "start_col": 2,
+          "end_col": 17,
+          "faint": false,
+          "foreground": {
+            "b": 7,
+            "g": 193,
+            "kind": "rgb",
+            "r": 255
+          }
+        },
+        {
+          "row": 39,
+          "start_col": 17,
+          "end_col": 38,
+          "faint": false,
+          "foreground": {
+            "b": 153,
+            "g": 153,
+            "kind": "rgb",
+            "r": 153
+          }
+        }
+      ],
+      "multiplexer": "herdr",
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
         "answers": {}
       }
     }

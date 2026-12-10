@@ -33,7 +33,7 @@ Follow the Director [Spawn Protocol](../../cafleet/roles/director.md#spawn-proto
 | Blocked line | yes | yes | yes | no |
 | START CUE (verbatim) | `Read the design document and wait for the Director to assign your first step.` | `Read the design document and wait for the Director to assign your first step.` | `Read the design document, perform tool discovery and send your tool inventory to the Director.` | `Wait for the Director's ready (doc) to start the review.` |
 
-Render these lines verbatim, one prompt line each, in order: the role constraint lines; `IMPORTANT: If blocked, send a message to the Director immediately instead of assuming.` where Blocked line is `yes`; `IMPORTANT: For every Bash command, follow the member Bash protocol in the cafleet skill (its roles/member.md, including Reconsider, then route), which you load at startup.`; `When you see cafleet message poll output with a message from the Director, act on those instructions.`
+Render these lines verbatim, one prompt line each, in order: the role constraint lines; `IMPORTANT: If blocked, send a message to the Director immediately instead of assuming.` where Blocked line is `yes`; `IMPORTANT: For every Bash command, follow the member Bash protocol in the cafleet skill (its roles/member.md, including Reconsider, then route), which you load at startup.`; `When you see a message from the Director, in a full preview or in cafleet message poll output, act on those instructions.`
 
 ### Step 4: Per-step TDD cycle
 

@@ -622,6 +622,47 @@ impl<'a> DirectorRows<'a> {
         })
     }
 
+    /// A bare Claude Director editor is empty by its prompt glyph's style: always at idle, where
+    /// no native signal separates a spaces-only draft, and during a running turn only while the
+    /// native footer row carries the interrupt hint, which Claude hides for any draft.
+    pub(crate) fn claude_bare_editor_empty(
+        &self,
+        editor_row: u16,
+        footer_rows: std::ops::Range<u16>,
+    ) -> bool {
+        match self.cell(editor_row, 0).fgcolor() {
+            vt100::Color::Default => true,
+            vt100::Color::Idx(246) | vt100::Color::Rgb(153, 153, 153) => footer_rows
+                .rev()
+                .find(|&row| self.claude_native_mode_line(row))
+                .is_some_and(|row| self.claude_interrupt_hint(row)),
+            _ => false,
+        }
+    }
+
+    fn claude_native_mode_line(&self, row: u16) -> bool {
+        let Some(mode) = self.at(row).split(" · ").next() else {
+            return false;
+        };
+        let mode = mode.strip_suffix(" (shift+tab to cycle)").unwrap_or(mode);
+        (mode.starts_with("  ⏵⏵ ") || mode.starts_with("  ⏸ ")) && mode.ends_with(" mode on")
+    }
+
+    fn claude_interrupt_hint(&self, row: u16) -> bool {
+        const HINT: &str = " · esc to interrupt";
+        let text = self.at(row);
+        text.match_indices(HINT)
+            .find(|(at, _)| {
+                let rest = &text[at + HINT.len()..];
+                rest.is_empty() || rest.starts_with(" · ")
+            })
+            .is_some_and(|(at, _)| {
+                [vt100::Color::Idx(246), vt100::Color::Rgb(153, 153, 153)]
+                    .into_iter()
+                    .any(|style| self.has_foreground(row, &text[..at], HINT, style))
+            })
+    }
+
     fn claude_competing_prompt(&self, edit: ScreenRegion) -> bool {
         self.range().any(|row| {
             !(edit.top..edit.bottom).contains(&row)
@@ -858,69 +899,85 @@ impl<'a> DirectorRows<'a> {
             .collect()
     }
 
+    /// Reads the footer through the theme's relative styling, so a palette change
+    /// keeps it recognizable: the mode name shares the editor gutter's colour,
+    /// every separator and hint shares one secondary colour, and each key
+    /// differs from that secondary colour.
     fn opencode_mode_line(&self, row: u16, mode: &regex::Regex, gutter: vt100::Color) -> bool {
-        const KEY: vt100::Color = vt100::Color::Rgb(238, 238, 238);
-        const SECONDARY: vt100::Color = vt100::Color::Rgb(128, 128, 128);
         const SEPARATOR: &str = " · ";
+        const MENU: &str = " · ctrl+p menu";
 
         let text = self.at(row);
         if !mode.is_match(text) {
             return false;
         }
-        if text.ends_with(" · ctrl+p menu") {
-            return self
-                .cell_at_text(row, "ctrl+p")
-                .is_some_and(|cell| cell.fgcolor() == KEY);
-        }
+        let Some((first, _)) = text.split_once(SEPARATOR) else {
+            return false;
+        };
+        let Some(secondary) = self
+            .text_cells(row, first, SEPARATOR)
+            .next()
+            .map(vt100::Cell::fgcolor)
+        else {
+            return false;
+        };
+        let key = |before: &str, key: &str| {
+            let mut cells = self.text_cells(row, before, key);
+            cells.next().is_some_and(|lead| {
+                let color = lead.fgcolor();
+                color != secondary && cells.all(|cell| cell.fgcolor() == color)
+            })
+        };
 
-        let Some((busy, tail)) = text.split_once(SEPARATOR) else {
-            return false;
-        };
-        let Some((spinner, key)) = busy.split_once(' ') else {
-            return false;
-        };
-        if spinner.chars().count() != 1
-            || !matches!(key, "esc interrupt" | "esc stop")
-            || !self.has_foreground(row, &busy[..spinner.len() + 1], key, KEY)
-            || !self.has_foreground(row, busy, SEPARATOR, SECONDARY)
-        {
+        let mut prefix = 0;
+        let busy = first.split_once(' ').filter(|(spinner, control)| {
+            spinner.chars().count() == 1 && matches!(*control, "esc interrupt" | "esc stop")
+        });
+        if let Some((spinner, control)) = busy {
+            if !key(&text[..spinner.len() + 1], control) {
+                return false;
+            }
+            prefix = first.len() + SEPARATOR.len();
+        } else if !text.ends_with(MENU) {
             return false;
         }
-        let (tail, prefix) = if let Some(pending) = tail.strip_prefix("ctrl+x q ") {
-            let Some((count, rest)) = pending.split_once(" pending · ") else {
+        if let Some(pending) = text[prefix..].strip_prefix("ctrl+x q ") {
+            let Some((count, _)) = pending.split_once(" pending · ") else {
                 return false;
             };
-            let prefix = &text[..text.len() - tail.len()];
-            let key = "ctrl+x q";
-            let mode_start = text.len() - rest.len();
+            let hint_start = prefix + "ctrl+x q".len();
+            let hint_end = hint_start + 1 + count.len() + " pending · ".len();
             if count.is_empty()
                 || count.starts_with('0')
                 || !count.bytes().all(|byte| byte.is_ascii_digit())
-                || !self.has_foreground(row, prefix, key, KEY)
+                || !key(&text[..prefix], "ctrl+x q")
                 || !self.has_foreground(
                     row,
-                    &text[..prefix.len() + key.len()],
-                    &text[prefix.len() + key.len()..mode_start],
-                    SECONDARY,
+                    &text[..hint_start],
+                    &text[hint_start..hint_end],
+                    secondary,
                 )
             {
                 return false;
             }
-            (rest, &text[..mode_start])
-        } else {
-            (tail, &text[..text.len() - tail.len()])
-        };
+            prefix = hint_end;
+        }
+        let tail = &text[prefix..];
         let Some((agent, _)) = tail.split_once(SEPARATOR) else {
             return false;
         };
         mode.is_match(tail)
-            && self.has_foreground(row, prefix, agent, gutter)
-            && self.has_foreground(
-                row,
-                &text[..prefix.len() + agent.len()],
-                SEPARATOR,
-                SECONDARY,
-            )
+            && gutter != secondary
+            && self.has_foreground(row, &text[..prefix], agent, gutter)
+            && self.has_foreground(row, &text[..prefix + agent.len()], SEPARATOR, secondary)
+            && (!text.ends_with(MENU)
+                || (key(&text[..text.len() - "ctrl+p menu".len()], "ctrl+p")
+                    && self.has_foreground(
+                        row,
+                        &text[..text.len() - " menu".len()],
+                        " menu",
+                        secondary,
+                    )))
     }
 
     fn codex_partial_approval(&self, mut rows: std::ops::Range<u16>) -> bool {
@@ -981,9 +1038,7 @@ impl<'a> DirectorRows<'a> {
                 matches!(self.at(row).trim(), "Commands" | "Select model")
                     && self
                         .cell_at_text(row, self.at(row).trim())
-                        .is_some_and(|cell| {
-                            cell.bold() && cell.bgcolor() == vt100::Color::Rgb(20, 20, 20)
-                        })
+                        .is_some_and(|cell| cell.bold() && cell.bgcolor() != vt100::Color::Default)
             }),
         }
     }
@@ -996,12 +1051,12 @@ impl<'a> DirectorRows<'a> {
     }
 
     fn opencode_empty_padding(&self, row: u16) -> bool {
+        let margin = self.cell(row, 1).fgcolor();
         let mut padding = 2..self.screen.painted_cols;
         !padding.is_empty()
             && padding.all(|column| {
                 let cell = self.cell(row, column);
-                cell.contents().trim().is_empty()
-                    && cell.fgcolor() == vt100::Color::Rgb(255, 255, 255)
+                cell.contents().trim().is_empty() && cell.fgcolor() == margin
             })
     }
 
@@ -1927,7 +1982,13 @@ impl Detector {
             && (rows.empty_placeholder(editable.top, &styles)
                 || (bare
                     && locator == DirectorComposerLocator::OpencodeMini
-                    && rows.opencode_empty_padding(editable.top)));
+                    && rows.opencode_empty_padding(editable.top))
+                || (bare
+                    && locator == DirectorComposerLocator::ClaudeFrame
+                    && rows.claude_bare_editor_empty(
+                        editable.top,
+                        editable.bottom + 1..screen.covered_rows.end,
+                    )));
         if empty
             && locator == DirectorComposerLocator::CodexEditor
             && (editable.bottom + 1..screen.covered_rows.end)
@@ -2785,21 +2846,62 @@ mod tests {
         }
 
         #[test]
-        fn claude_idle_editor_requires_a_styled_placeholder_for_empty_evidence() {
+        fn claude_bare_editor_fixtures_classify_by_glyph_style_and_interrupt_hint() {
+            const VERSION: &str = "2.1.333";
+            const CASES: [(&str, bool, bool); 9] = [
+                ("idle-empty", true, true),
+                ("idle-spaces-end", false, true),
+                ("idle-spaces-home", true, true),
+                ("running-empty", true, true),
+                ("running-spaces-end", false, false),
+                ("running-spaces-home", false, false),
+                ("running-empty-default-mode", true, true),
+                ("running-tool-empty", true, true),
+                ("running-tool-spaces-end", false, false),
+            ];
+            for (state, tmux_empty, herdr_empty) in CASES {
+                for (mux, expected) in [("tmux", tmux_empty), ("herdr", herdr_empty)] {
+                    let fixture = format!("claude-{VERSION}-bare-{state}-{mux}-120-1");
+                    let screen = replay_as_captured(
+                        &fixture,
+                        |_| {},
+                        fixture_cursor(bundled_fixture_value(&fixture)),
+                    );
+                    let result = observe(CodingAgent::Claude, &screen, None);
+                    assert_eq!(
+                        result.kind == ObservationKind::ComposerEmpty,
+                        expected,
+                        "{fixture}: {:?}",
+                        result.kind
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn claude_idle_bare_editor_counts_as_empty_unless_the_cursor_follows_a_draft() {
             let editor = CLAUDE_EDIT - 1;
             for tmux in [true, false] {
                 let mut lines = vec![String::new(); usize::from(CLAUDE_ROWS)];
                 paint_claude_status_slots(&mut lines, editor);
-                for (name, content, hint, expected) in [
+                for (name, content, hint, cursor, expected) in [
                     (
                         "styled placeholder",
                         "\x1b[2mTry \"fix a test\"\x1b[0m",
                         "",
+                        2,
                         true,
                     ),
-                    ("bare prompt with agents hint", "", " · ← for agents", false),
-                    ("home on a whitespace draft", "    ", "", false),
-                    ("indistinguishable bare prompt", "", "", false),
+                    ("bare prompt", "", "", 2, true),
+                    (
+                        "bare prompt with agents hint",
+                        "",
+                        " · ← for agents",
+                        2,
+                        true,
+                    ),
+                    ("home on a whitespace draft", "    ", "", 2, true),
+                    ("cursor after a whitespace draft", "    ", "", 6, !tmux),
                 ] {
                     let mode_style = if tmux { "38;5;220" } else { "38;2;255;193;7" };
                     let hint_style = if tmux { "38;5;246" } else { "38;2;153;153;153" };
@@ -2807,7 +2909,13 @@ mod tests {
                     lines[59] = format!(
                         "  \x1b[{mode_style}m⏵⏵ auto mode on\x1b[{hint_style}m (shift+tab to cycle){hint}\x1b[0m"
                     );
-                    let screen = claude_sample(&lines, editor, tmux, 0);
+                    let screen = replay(
+                        &lines,
+                        CLAUDE_ROWS,
+                        0,
+                        tmux.then_some((editor, cursor)),
+                        tmux.then_some(false),
+                    );
                     let result = observe(CodingAgent::Claude, &screen, None);
                     assert_eq!(
                         result.kind == ObservationKind::ComposerEmpty,
@@ -2819,9 +2927,9 @@ mod tests {
         }
 
         #[test]
-        fn claude_working_editor_requires_a_styled_placeholder_for_empty_evidence() {
+        fn claude_running_bare_editor_is_empty_only_with_the_footer_interrupt_hint() {
             let editor_row = CLAUDE_EDIT - 1;
-            let bare_empty = [true, false].map(|tmux| {
+            for tmux in [true, false] {
                 let mode_style = if tmux { "38;5;220" } else { "38;2;255;193;7" };
                 let text_style = if tmux { "38;5;246" } else { "38;2;153;153;153" };
                 let mut rows = vec![String::new(); usize::from(CLAUDE_ROWS)];
@@ -2841,57 +2949,61 @@ mod tests {
                         tmux.then_some(true),
                     )
                 };
-
-                rows[editor] = format!("\x1b[{text_style}m❯\u{a0}\x1b[0m    ");
-                for (name, suffix) in [
-                    ("native mode-only footer", ""),
+                for (name, content, suffix, expected) in [
+                    ("bare editor without the hint", "", "", false),
+                    ("bare editor with the hint", "", " · esc to interrupt", true),
                     (
-                        "interrupt controls without the empty hint",
-                        " · esc to interrupt",
+                        "bare editor with the hint before the agents hint",
+                        "",
+                        " · esc to interrupt · ← for agents",
+                        true,
                     ),
                     (
-                        "unstyled arrow",
-                        " · esc to interrupt\x1b[0m · ← for agents",
+                        "bare editor with an unstyled hint",
+                        "",
+                        "\x1b[0m · esc to interrupt",
+                        false,
+                    ),
+                    (
+                        "styled placeholder without the hint",
+                        "\x1b[2mTry \"fix a test\"\x1b[0m",
+                        "",
+                        true,
                     ),
                 ] {
+                    rows[editor] = format!("\x1b[{text_style}m❯\u{a0}\x1b[0m{content}");
                     rows[59] = format!("{footer}{suffix}\x1b[0m");
                     let result = observe(CodingAgent::Claude, &screen(&rows), None);
-                    assert_ne!(
-                        result.kind,
-                        ObservationKind::ComposerEmpty,
+                    assert_eq!(
+                        result.region,
+                        editable(editor_row, editor_row + 1),
+                        "{name}, tmux={tmux}"
+                    );
+                    assert_eq!(
+                        result.kind == ObservationKind::ComposerEmpty,
+                        expected,
                         "{name}, tmux={tmux}"
                     );
                 }
+            }
+        }
 
-                rows[59] = format!("{footer} · esc to interrupt · ← for agents\x1b[0m");
-                rows[editor] =
-                    format!("\x1b[{text_style}m❯\u{a0}\x1b[0m\x1b[2mTry \"fix a test\"\x1b[0m");
-                let result = observe(CodingAgent::Claude, &screen(&rows), None);
-                assert_eq!(result.kind, ObservationKind::ComposerEmpty, "tmux={tmux}");
-
-                rows[editor] = format!("\x1b[{text_style}m❯\u{a0}\x1b[0m");
-                let result = observe(CodingAgent::Claude, &screen(&rows), None);
-                assert_eq!(
-                    result.region,
-                    editable(editor_row, editor_row + 1),
-                    "tmux={tmux}"
-                );
-                result.kind == ObservationKind::ComposerEmpty
-            });
-            assert_eq!(bare_empty, [false; 2], "tmux and herdr");
+        fn running_glyph(tmux: bool) -> String {
+            let style = if tmux { "38;5;246" } else { "38;2;153;153;153" };
+            format!("\x1b[{style}m❯\u{a0}\x1b[0m")
         }
 
         #[test]
-        fn claude_sixteenth_status_slot_cannot_certify_whitespace_draft() {
+        fn claude_sixteenth_status_slot_cannot_certify_a_running_bare_editor() {
             let empty = [true, false].map(|tmux| {
                 let mut rows = vec![String::new(); 40];
                 let width = if tmux { 120 } else { 118 };
                 rows[20] = format!("{:offset$}◐ medium · /effort", "", offset = width - 20);
                 rows[21] = "─".repeat(width);
-                rows[22] = "❯\u{a0}    ".into();
+                rows[22] = running_glyph(tmux);
                 rows[23] = rows[21].clone();
                 for (index, row) in rows[24..39].iter_mut().enumerate() {
-                    *row = format!("  CFSTATUS {index:02} α color");
+                    *row = format!("  CFSTATUS {index:02} \x1b[38;5;246m· esc to interrupt\x1b[0m");
                 }
                 rows[39] = "  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents".into();
                 let screen = replay(&rows, 40, 0, tmux.then_some((22, 2)), tmux.then_some(true));
@@ -2903,11 +3015,17 @@ mod tests {
         }
 
         #[test]
-        fn claude_custom_status_slots_cannot_certify_a_bare_editor() {
+        fn claude_custom_status_slots_cannot_certify_a_running_bare_editor() {
             let empty = [(11, 8), (CLAUDE_ROWS, CLAUDE_EDIT)].map(|(height, editor)| {
                 let mut rows = vec![String::new(); usize::from(height)];
-                claude_frame(&mut rows, editor, false, "    ");
-                paint_claude_status_slots(&mut rows, editor);
+                claude_frame(&mut rows, editor, false, "");
+                rows[usize::from(editor)] = running_glyph(false);
+                let (_, status) = rows[usize::from(editor + 2)..].split_last_mut().unwrap();
+                for (index, row) in status.iter_mut().enumerate() {
+                    *row = format!(
+                        "  CFSTATUS {index:02}\x1b[38;2;153;153;153m · esc to interrupt\x1b[0m"
+                    );
+                }
                 *rows.last_mut().unwrap() = "  \x1b[38;2;255;193;7m⏵⏵ auto mode on\x1b[38;2;153;153;153m (shift+tab to cycle) · ← for agents\x1b[0m".into();
                 let screen = replay(&rows, height, 0, None, None);
                 observe(CodingAgent::Claude, &screen, None).kind == ObservationKind::ComposerEmpty
@@ -2969,7 +3087,6 @@ mod tests {
                 let status_only = claude_sample(&lines, CLAUDE_EDIT, tmux, 0);
                 let result = observe(CodingAgent::Claude, &status_only, Some(literal));
                 assert_ne!(result.queue, DirectorQueueEvidence::Present, "tmux={tmux}");
-                assert_ne!(result.kind, ObservationKind::ComposerEmpty, "tmux={tmux}");
 
                 lines[46..49].fill(String::new());
                 lines[27..30].clone_from_slice(&echo);
@@ -3547,8 +3664,10 @@ mod tests {
         #[test]
         fn opencode_status_text_and_a_prompt_lookalike_do_not_supplant_the_chat_editor() {
             let mut rows = vec![String::new(); 44];
-            rows[4] = "\x1b[38;2;92;156;245m┃\x1b[0m \x1b[38;2;128;128;128mAsk anything, / for commands, @ for context…\x1b[0m".into();
-            rows[6] = "Build · GPT-6 Luna · OpenCode Go · \x1b[38;2;238;238;238mctrl+p\x1b[0m menu"
+            rows[4] = "\x1b[38;2;118;153;254m┃\x1b[0m \x1b[38;2;128;128;128mAsk anything, / for commands, @ for context…\x1b[0m".into();
+            rows[6] = "\x1b[38;2;118;153;254mBuild\x1b[38;2;128;128;128m · \
+                       \x1b[38;2;255;255;255mGPT-6 Luna\x1b[38;2;128;128;128m · OpenCode Go · \
+                       \x1b[38;2;255;255;255mctrl+p\x1b[38;2;128;128;128m menu\x1b[0m"
                 .into();
             rows[39] = rows[4].clone();
             rows[41] = "Build · GPT-6 Luna · OpenCode Go · ctrl+p menu".into();
@@ -3718,6 +3837,105 @@ mod tests {
             }
         }
 
+        const OPENCODE_PALETTES: [(&str, &str, &str); 2] = [
+            ("2.3 palette", "92;156;245", "238;238;238"),
+            ("2.4 palette", "118;153;254", "255;255;255"),
+        ];
+
+        #[test]
+        fn opencode_footer_is_recognized_by_relative_styling_in_every_theme_palette() {
+            let literal = "check the test results";
+            let s = "\x1b[38;2;128;128;128m";
+            for (palette, gutter, key) in OPENCODE_PALETTES {
+                let g = format!("\x1b[38;2;{gutter}m");
+                let k = format!("\x1b[38;2;{key}m");
+                let mode = format!("{g}Build{s} · {k}GPT-6 Luna{s} · OpenCode Go · ");
+                let menu = format!("{k}ctrl+p{s} menu");
+                let busy = format!("{g}🯦{k} esc interrupt{s} · ");
+                let cases = [
+                    ("idle", format!("{mode}{menu}"), true),
+                    ("busy", format!("{busy}{mode}{menu}"), true),
+                    (
+                        "pending",
+                        format!("{busy}{k}ctrl+x q{s} 1 pending · {mode}{menu}"),
+                        true,
+                    ),
+                    (
+                        "compact busy",
+                        format!("{busy}{g}Build{s} · {k}GPT-6 Luna"),
+                        true,
+                    ),
+                    (
+                        "mode name off the gutter colour",
+                        format!("{k}Build{s} · {k}GPT-6 Luna{s} · OpenCode Go · {menu}"),
+                        false,
+                    ),
+                    (
+                        "menu key in the secondary colour",
+                        format!("{mode}ctrl+p menu"),
+                        false,
+                    ),
+                    (
+                        "interrupt key in the secondary colour",
+                        format!("{g}🯦{s} esc interrupt · {mode}{menu}"),
+                        false,
+                    ),
+                    (
+                        "unstyled",
+                        "Build · GPT-6 Luna · OpenCode Go · ctrl+p menu".to_owned(),
+                        false,
+                    ),
+                ];
+                for (name, footer, located) in cases {
+                    let mut rows = vec![String::new(); 50];
+                    rows[46] = format!("{g}┃\x1b[38;2;255;255;255m {k}{literal}\x1b[0m");
+                    rows[48] = format!("{footer}\x1b[0m");
+                    let screen = replay(&rows, 50, 0, Some((46, 24)), Some(false));
+                    let result = observe(CodingAgent::Opencode, &screen, Some(literal));
+                    assert_eq!(
+                        result.comparison == Some(CompareOutcome::Complete),
+                        located,
+                        "{palette}: {name}: {:?}",
+                        result.kind
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn opencode_spaces_drawn_like_the_margin_are_held_only_where_the_cursor_shows_them() {
+            let margin = "\x1b[38;2;255;255;255m";
+            for (mux, cursor, alternate, expected_empty) in [
+                (
+                    "tmux cursor after the spaces",
+                    Some((9, 6)),
+                    Some(false),
+                    false,
+                ),
+                ("cursor-free herdr", None, None, true),
+            ] {
+                let (_, gutter, key) = OPENCODE_PALETTES[1];
+                let mut rows = vec![String::new(); 12];
+                rows[8] = format!("{margin}{:120}\x1b[0m", "");
+                rows[9] = format!("\x1b[38;2;{gutter}m┃{margin} {:118}\x1b[0m", "");
+                rows[10] = rows[8].clone();
+                rows[11] = format!(
+                    "\x1b[38;2;{gutter}mBuild\x1b[38;2;128;128;128m · \x1b[38;2;{key}mGPT-6 Luna\
+                     \x1b[38;2;128;128;128m · OpenCode Go · \x1b[38;2;{key}mctrl+p\
+                     \x1b[38;2;128;128;128m menu{margin}{:63}\x1b[0m",
+                    ""
+                );
+                let screen = replay(&rows, 12, 0, cursor, alternate);
+                let result = observe(CodingAgent::Opencode, &screen, None);
+                assert_eq!(
+                    result.kind == ObservationKind::ComposerEmpty,
+                    expected_empty,
+                    "{mux}: {:?}",
+                    result.kind
+                );
+            }
+        }
+
         #[test]
         fn opencode_director_holds_when_chat_mode_or_positive_empty_evidence_is_missing() {
             let cases = [
@@ -3788,7 +4006,6 @@ mod tests {
                 let before = observation(&captured(&staged, 0, |_| {}));
                 let after = observation(&captured(&submitted, 0, |_| {}));
                 assert_eq!(before.comparison, Some(CompareOutcome::Complete), "{mux}");
-                assert_ne!(after.kind, ObservationKind::ComposerEmpty, "{mux}");
                 assert!(after.transcript_confirms(&before), "{mux}");
 
                 let effort_row = usize::from(before.region.unwrap().top - 2);

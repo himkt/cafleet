@@ -74,13 +74,13 @@ Sources: [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pr
 | Several tool calls in one turn show one form at a time, headed `N of M`. An allow answers only the current form; a deny interrupts the turn and refuses every uncompleted call. | [Runtime handling](../roles/director.md#runtime-events) |
 | `Claude has a question for you — it shows once you send or clear what you're typing.` means a draft hides the auto-default dialog: ask the user to clear the draft, so the dialog arrives for `--choice decline`, or send it with Enter (again while the notice stays), after which the dialog returns at the next launch. | [Observed interactions](../roles/director.md#consume-observed-interactions) |
 | An AskUserQuestion form (numbered options, `Chat about this`, `Enter to select · … · Esc to cancel` or `Review your answers`) opens a `question` with `review_question` and no listed choice. | [Observed interactions](../roles/director.md#consume-observed-interactions) |
-| `The user doesn't want to proceed with this tool use.` is delivery-caused only when an Escape-dismissal preview follows. | [Command execution](../roles/member.md#command-execution) |
+| `The user doesn't want to proceed with this tool use.` is delivery-caused only when a preview whose header carries the Escape clause follows. | [Command execution](../roles/member.md#command-execution) |
 
 ### Role eligibility
 
 | Role | Eligible | Basis |
 |---|---|---|
-| Director | `yes` | `goal` `native` (2.1.296); `pane delivery` on tmux 3.8 and herdr 0.9.5 (2.1.325, checked 2026-11-23); a Director pane too small for the full preview receives a shorter preview form, each a wake for one `message poll` |
+| Director | `yes` | `goal` `native` (2.1.296); `pane delivery` on tmux 3.8 and herdr 0.9.5 (2.1.333, checked 2026-12-10); a full preview consumes its message; a Director pane too small for it receives a shorter preview form, each a wake for one `message poll` |
 | Member | `yes` | Omitted `auto` automatic review; the bundled Claude profile |
 
 ## codex
@@ -137,7 +137,7 @@ Sources: [OpenAI pricing](https://developers.openai.com/api/docs/pricing) and [C
 
 | Role | Eligible | Basis |
 |---|---|---|
-| Director | `yes` | `goal` `native` (0.162.1); `pane delivery` on tmux 3.8 and herdr 0.9.5 (0.172.0, checked 2026-12-07); a Director pane too small for the full preview receives a shorter preview form, each a wake for one `message poll` |
+| Director | `yes` | `goal` `native` (0.162.1); `pane delivery` on tmux 3.8 and herdr 0.9.5 (0.172.0, checked 2026-12-10); a full preview consumes its message; a Director pane too small for it receives a shorter preview form, each a wake for one `message poll` |
 | Member | `yes` | Omitted `--approve-for-me` automatic review; the bundled Codex profile |
 
 ## opencode
@@ -327,5 +327,5 @@ After a restart, the session's next event restores an active goal.
 
 | Role | Eligible | Basis |
 |---|---|---|
-| Director | `yes` | `goal` `extension` through the `cafleet` plugin under `opencode mini --standalone` (2.2.0 minimum); `pane delivery` on tmux 3.8 and herdr 0.9.5 (2.3.0, checked 2026-11-23); a Director pane too small for the full preview receives a shorter preview form, each a wake for one `message poll` |
+| Director | `yes` | `goal` `extension` through the `cafleet` plugin under `opencode mini --standalone` (2.2.0 minimum); `pane delivery` on tmux 3.8 and herdr 0.9.5 (2.4.3, checked 2026-12-10); a full preview consumes its message; a Director pane too small for it receives a shorter preview form, each a wake for one `message poll` |
 | Member | `yes` | Omitted `cafleet-ask`, whose form the bundled OpenCode profile detects and answers; runner acceptance on herdr only |

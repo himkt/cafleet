@@ -619,12 +619,36 @@ fn settle(
     )
 }
 
+/// `Consume`, reserved for a confirmed whole-body preview, also completes a pending message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreviewStamp {
+    Notify,
+    Consume,
+}
+
+impl PreviewStamp {
+    fn statement(self) -> &'static str {
+        match self {
+            PreviewStamp::Notify => {
+                "UPDATE messages SET notified_at=?1, preview_parked_until=NULL WHERE message_id=?2 AND notified_at IS NULL"
+            }
+            PreviewStamp::Consume => {
+                "UPDATE messages SET notified_at=?1, preview_parked_until=NULL,
+                        status_state=CASE WHEN status_state='input_required' THEN 'completed' ELSE status_state END,
+                        status_timestamp=CASE WHEN status_state='input_required' THEN ?1 ELSE status_timestamp END
+                  WHERE message_id=?2 AND notified_at IS NULL"
+            }
+        }
+    }
+}
+
 /// Stamps the message of a preview the run's sweep delivered, under the run's ownership; an
 /// already stamped message stays unchanged.
 pub(crate) fn stamp_preview(
     conn: &mut Connection,
     owner: &RunOwner,
     message_id: i64,
+    stamp: PreviewStamp,
 ) -> Result<(), CafleetError> {
     owned_transaction(conn, owner, |conn, run| {
         let message = crate::broker::messaging::get_message(conn, message_id)?;
@@ -633,10 +657,7 @@ pub(crate) fn stamp_preview(
             "message_id",
             "preview recipient changed",
         )?;
-        conn.execute(
-            "UPDATE messages SET notified_at=?1, preview_parked_until=NULL WHERE message_id=?2 AND notified_at IS NULL",
-            params![now_stamp(), message_id],
-        )?;
+        conn.execute(stamp.statement(), params![now_stamp(), message_id])?;
         Ok(())
     })
 }
@@ -725,6 +746,7 @@ pub(crate) fn stamp_director_preview(
     conn: &mut Connection,
     owner: &RunOwner,
     message_id: i64,
+    stamp: PreviewStamp,
 ) -> Result<bool, CafleetError> {
     owned_transaction(conn, owner, |conn, run| {
         let message = crate::broker::messaging::get_message(conn, message_id)?;
@@ -733,10 +755,7 @@ pub(crate) fn stamp_director_preview(
             "message_id",
             "director preview recipient changed",
         )?;
-        let stamped = conn.execute(
-            "UPDATE messages SET notified_at=?1, preview_parked_until=NULL WHERE message_id=?2 AND notified_at IS NULL",
-            params![now_stamp(), message_id],
-        )?;
+        let stamped = conn.execute(stamp.statement(), params![now_stamp(), message_id])?;
         Ok(stamped == 1)
     })
 }
@@ -750,7 +769,7 @@ pub(crate) struct PreviewReservation {
 
 pub(crate) enum PreviewSettlement {
     ClearPending,
-    StampPending,
+    StampPending { stamp: PreviewStamp },
     CompletedOnly,
 }
 
@@ -808,13 +827,19 @@ impl PreviewReservation {
             {
                 return Ok(None);
             }
-            let changed = if matches!(settlement, PreviewSettlement::StampPending)
+            let changed = if let PreviewSettlement::StampPending { stamp } = settlement
                 && status == MessageStatus::InputRequired
             {
+                let consumed = match stamp {
+                    PreviewStamp::Notify => "",
+                    PreviewStamp::Consume => ", status_state='completed', status_timestamp=?4",
+                };
                 conn.execute(
-                    "UPDATE messages SET notified_at=?4, preview_parked_until=NULL
-                     WHERE message_id=?1 AND preview_typings=?2 AND preview_parked_until=?3
-                       AND status_state='input_required' AND notified_at IS NULL",
+                    &format!(
+                        "UPDATE messages SET notified_at=?4, preview_parked_until=NULL{consumed}
+                         WHERE message_id=?1 AND preview_typings=?2 AND preview_parked_until=?3
+                           AND status_state='input_required' AND notified_at IS NULL"
+                    ),
                     params![
                         self.message_id,
                         self.typings,
@@ -1715,11 +1740,15 @@ mod tests {
             let owner = fixture.activate();
             let message = to_director(&mut fixture, "report for the Director");
             assert_eq!(notified_at(&fixture, message), None);
-            assert!(stamp_director_preview(&mut fixture.conn, &owner, message).unwrap());
+            assert!(
+                stamp_director_preview(&mut fixture.conn, &owner, message, PreviewStamp::Notify)
+                    .unwrap()
+            );
             let stamped =
                 notified_at(&fixture, message).expect("the first stamp records notified_at");
             assert!(
-                !stamp_director_preview(&mut fixture.conn, &owner, message).unwrap(),
+                !stamp_director_preview(&mut fixture.conn, &owner, message, PreviewStamp::Notify)
+                    .unwrap(),
                 "a second stamp finds the column set"
             );
             assert_eq!(notified_at(&fixture, message), Some(stamped));
@@ -1737,7 +1766,10 @@ mod tests {
             )
             .unwrap()
             .message_id;
-            assert!(stamp_director_preview(&mut fixture.conn, &owner, message).is_err());
+            assert!(
+                stamp_director_preview(&mut fixture.conn, &owner, message, PreviewStamp::Notify)
+                    .is_err()
+            );
             assert_eq!(notified_at(&fixture, message), None);
         }
 
@@ -1747,8 +1779,220 @@ mod tests {
             let stale = fixture.activate();
             fixture.activate_next_epoch();
             let message = to_director(&mut fixture, "report after an ownership change");
-            assert!(stamp_director_preview(&mut fixture.conn, &stale, message).is_err());
+            assert!(
+                stamp_director_preview(&mut fixture.conn, &stale, message, PreviewStamp::Notify)
+                    .is_err()
+            );
             assert_eq!(notified_at(&fixture, message), None);
+        }
+    }
+
+    mod preview_consumption {
+        use crate::broker::runtime::test_support::*;
+        use crate::broker::runtime::*;
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct Row {
+            notified_at: Option<String>,
+            status_state: String,
+            status_timestamp: String,
+        }
+
+        fn row(fixture: &Fixture, message_id: i64) -> Row {
+            fixture
+                .conn
+                .query_row(
+                    "SELECT notified_at, status_state, status_timestamp FROM messages WHERE message_id=?1",
+                    [message_id],
+                    |row| {
+                        Ok(Row {
+                            notified_at: row.get(0)?,
+                            status_state: row.get(1)?,
+                            status_timestamp: row.get(2)?,
+                        })
+                    },
+                )
+                .unwrap()
+        }
+
+        #[derive(Clone, Copy)]
+        enum Prior {
+            Pending,
+            PolledByRecipient,
+            AlreadyNotified,
+        }
+
+        #[derive(Clone, Copy)]
+        enum Recipient {
+            Member,
+            Director,
+        }
+
+        const CASES: [(&str, Prior, PreviewStamp); 6] = [
+            ("pending, notify", Prior::Pending, PreviewStamp::Notify),
+            ("pending, consume", Prior::Pending, PreviewStamp::Consume),
+            (
+                "polled, notify",
+                Prior::PolledByRecipient,
+                PreviewStamp::Notify,
+            ),
+            (
+                "polled, consume",
+                Prior::PolledByRecipient,
+                PreviewStamp::Consume,
+            ),
+            (
+                "notified, notify",
+                Prior::AlreadyNotified,
+                PreviewStamp::Notify,
+            ),
+            (
+                "notified, consume",
+                Prior::AlreadyNotified,
+                PreviewStamp::Consume,
+            ),
+        ];
+
+        fn prepare(fixture: &mut Fixture, recipient: Recipient, prior: Prior) -> (i64, i64) {
+            let (from, to) = match recipient {
+                Recipient::Member => (fixture.director, fixture.member),
+                Recipient::Director => (fixture.member, fixture.director),
+            };
+            let message = crate::broker::send_message(&mut fixture.conn, from, to, "body")
+                .unwrap()
+                .message_id;
+            match prior {
+                Prior::Pending => {}
+                Prior::PolledByRecipient => {
+                    crate::broker::messaging::poll_messages(&fixture.conn, to).unwrap();
+                }
+                Prior::AlreadyNotified => {
+                    fixture
+                        .conn
+                        .execute(
+                            "UPDATE messages SET notified_at='2026-01-01T00:00:00.000000+00:00' WHERE message_id=?1",
+                            [message],
+                        )
+                        .unwrap();
+                }
+            }
+            (message, to)
+        }
+
+        fn stamp(
+            fixture: &mut Fixture,
+            owner: &RunOwner,
+            recipient: Recipient,
+            message: i64,
+            stamp: PreviewStamp,
+        ) {
+            match recipient {
+                Recipient::Member => {
+                    stamp_preview(&mut fixture.conn, owner, message, stamp).unwrap();
+                }
+                Recipient::Director => {
+                    stamp_director_preview(&mut fixture.conn, owner, message, stamp).unwrap();
+                }
+            }
+        }
+
+        fn expected(before: &Row, after: &Row, prior: Prior, stamp: PreviewStamp) -> Row {
+            let stamped = after.notified_at.clone();
+            match (prior, stamp) {
+                (Prior::AlreadyNotified, _) => before.clone(),
+                (Prior::PolledByRecipient, _) | (Prior::Pending, PreviewStamp::Notify) => Row {
+                    notified_at: stamped,
+                    ..before.clone()
+                },
+                (Prior::Pending, PreviewStamp::Consume) => Row {
+                    status_state: "completed".into(),
+                    status_timestamp: stamped.clone().expect("the stamp records notified_at"),
+                    notified_at: stamped,
+                },
+            }
+        }
+
+        #[test]
+        fn a_preview_stamp_consumes_only_a_pending_message_under_consume() {
+            for recipient in [Recipient::Member, Recipient::Director] {
+                for (name, prior, preview_stamp) in CASES {
+                    let mut fixture = Fixture::new();
+                    let owner = fixture.activate();
+                    let (message, _) = prepare(&mut fixture, recipient, prior);
+                    let before = row(&fixture, message);
+                    stamp(&mut fixture, &owner, recipient, message, preview_stamp);
+                    let after = row(&fixture, message);
+                    assert_eq!(
+                        after,
+                        expected(&before, &after, prior, preview_stamp),
+                        "{name}"
+                    );
+                    assert!(after.notified_at.is_some(), "{name}: notified_at is set");
+                }
+            }
+        }
+
+        #[test]
+        fn a_consumed_preview_is_absent_from_the_recipients_next_poll() {
+            let mut fixture = Fixture::new();
+            let owner = fixture.activate();
+            let (message, to) = prepare(&mut fixture, Recipient::Member, Prior::Pending);
+            stamp(
+                &mut fixture,
+                &owner,
+                Recipient::Member,
+                message,
+                PreviewStamp::Consume,
+            );
+            assert!(
+                crate::broker::messaging::poll_messages(&fixture.conn, to)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
+        #[test]
+        fn a_stamp_pending_settlement_consumes_only_under_consume() {
+            for (name, preview_stamp, state) in [
+                ("notify", PreviewStamp::Notify, "input_required"),
+                ("consume", PreviewStamp::Consume, "completed"),
+            ] {
+                let mut fixture = Fixture::new();
+                let owner = fixture.activate();
+                let (message, _) = prepare(&mut fixture, Recipient::Director, Prior::Pending);
+                let reservation = PreviewReservation {
+                    message_id: message,
+                    typings: 1,
+                    parked_until: "2099-01-01T00:00:00.000000+00:00".into(),
+                };
+                fixture
+                    .conn
+                    .execute(
+                        "UPDATE messages SET preview_typings=?2, preview_parked_until=?3 WHERE message_id=?1",
+                        rusqlite::params![message, reservation.typings, reservation.parked_until],
+                    )
+                    .unwrap();
+                let mut observed = None;
+                reservation
+                    .settle(
+                        &mut fixture.conn,
+                        &owner,
+                        PreviewSettlement::StampPending {
+                            stamp: preview_stamp,
+                        },
+                        &mut observed,
+                    )
+                    .unwrap();
+                let after = row(&fixture, message);
+                let stamped = after
+                    .notified_at
+                    .clone()
+                    .expect("{name}: notified_at is set");
+                assert_eq!(after.status_state, state, "{name}");
+                if preview_stamp == PreviewStamp::Consume {
+                    assert_eq!(after.status_timestamp, stamped, "{name}");
+                }
+            }
         }
     }
 }

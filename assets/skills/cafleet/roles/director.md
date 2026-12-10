@@ -102,7 +102,7 @@ Leave only the five CLI placeholders as single braces and double every other lit
 | `‹role›` + `‹ROLE-DEF SUFFIX›` | The `roles/<role>.md` filename, plus any addendum after "…role definition." (usually empty), e.g. `Follow the Resume Mode section in particular.`. |
 | `‹cafleet-load purpose›` + `‹EXTRA SKILL LOADS›` | `for communication with the Director` or `for the broker primitives and command routing through the Director`, plus extra startup skills such as `cafleet-design-doc`. |
 | `‹CONTEXT LINES›` | The role inputs the workflow's delta table lists, one labeled line each. |
-| `‹IMPORTANT / ROLE-CONSTRAINT LINES›` | Every `IMPORTANT:` line, hard role constraint and coordination constraint, including the poll-handling line `When you see cafleet message poll output with a message from the Director, act on those instructions.` |
+| `‹IMPORTANT / ROLE-CONSTRAINT LINES›` | Every `IMPORTANT:` line, hard role constraint and coordination constraint, including the Director-message line `When you see a message from the Director, in a full preview or in cafleet message poll output, act on those instructions.` |
 | `‹START CUE›` | The role's closing instruction, e.g. `Start by reading the design document. Then wait for the Director to assign your first step.`; `When complete, send the file path to the Director …`. It follows the ready-signal line without restating it. |
 
 **Lossless rule (non-negotiable).** Render every `IMPORTANT:` line, hard role constraint and start cue **verbatim**; the workflow's per-role delta table is the authoritative inventory of its roles' hard lines.
@@ -254,16 +254,16 @@ The host owns continuation, native tools and user gates; you collect broker, art
 
 ### Director wake
 
-Each preview that the fleet's member runners type into your pane is a wake that calls for one `message poll`, whatever its form, from the full `[cafleet msg ID from SENDER TIMESTAMP] …` line down to a bare `[cafleet msg ID]`; [Director previews](../reference/cli.md#director-previews) owns its form, hold conditions and manual poll points. Previews never start, pause, clear or re-budget a host goal.
+Each preview that the fleet's member runners type into your pane is a wake, from a `full` `[cafleet #ID from #SENDER] …` line carrying the whole body down to a bare `[cafleet #ID]`. A `full` preview consumes its message and needs no poll; each shorter form is a wake for one `message poll`. The [preview shapes](../reference/cli.md#push-notifications) tell the forms apart, and [Director previews](../reference/cli.md#director-previews) owns hold conditions and manual poll points. Previews never start, pause, clear or re-budget a host goal.
 
-1. On each preview, run `cafleet message poll <director-member-id> --json` once, plus the fleet's non-default `--database-url`. A `[]` result means an earlier poll consumed the messages; deduplicate repeated previews by message ID.
-2. Before any other command after a poll, record every returned message's ID, sender, required action and artifact pointers in host-owned state (`message show MESSAGE_ID --json` rereads one), then dispatch ready work. Poll mid-turn as work requires and once before reporting completion.
+1. On a `full` preview, take its text after the first ` | ` as the message and run no poll. On every other preview, run `cafleet message poll <director-member-id> --json` once, plus the fleet's non-default `--database-url`. A `[]` result means an earlier poll consumed the messages; deduplicate repeated previews and poll results by message ID.
+2. Before any other command after a `full` preview or a poll, record every received message's ID, sender, required action and artifact pointers in host-owned state (`message show MESSAGE_ID --json` rereads one), then dispatch ready work. Poll mid-turn as work requires and once before reporting completion.
 3. Keep your composer clear between turns. Delivery waits for a verified empty composer with no blocking interaction, and the oldest held message blocks newer ones.
 4. Run a manual `poll --json` at each manual poll point: after the last active ordinary member exits or is deleted, before `fleet delete`, at the overdue check in step 5 and after a session restart or context loss.
 5. At dispatch, record each assignment's expected reply point from its size. On a wake, check only assignments past that point: one `poll --json`, then `cafleet member list <fleet-id> --json`, `cafleet member capture` and artifacts.
 6. Keep required user decisions pending until the operator answers; broker records are not user answers. Continue independent authorized work where the host permits.
 
-After session or context loss between a poll and its record, treat in-flight assignments as overdue: check panes and artifacts, recover bodies with `message show MESSAGE_ID --json`, or ask the member to restate its status.
+After session or context loss between a poll and its record, treat in-flight assignments as overdue: check panes and artifacts, recover bodies with `message show MESSAGE_ID --json`, or ask the member to restate its status. A manual recovery poll omits messages that `full` previews consumed.
 
 ### Authorization-Scope Guard (CRITICAL)
 

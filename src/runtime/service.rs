@@ -1799,7 +1799,9 @@ impl DirectorHold {
 
 /// How one locked Director attempt ended.
 enum DirectorOutcome {
-    Delivered,
+    Delivered {
+        stamp: storage::PreviewStamp,
+    },
     Held(DirectorHold),
     /// A capture or multiplexer failure before any byte, with its cause.
     Unavailable(String),
@@ -1812,6 +1814,7 @@ enum DirectorOutcome {
         submit: Vec<u8>,
         awaiting_render: bool,
         ready_at: Option<Instant>,
+        stamp: storage::PreviewStamp,
     },
     /// The stop signal or the attempt budget ended the attempt before its first byte.
     NotStarted,
@@ -1828,12 +1831,14 @@ struct DirectorPark {
     until: Instant,
     awaiting_render: bool,
     ready_at: Option<Instant>,
+    /// The stamp the typing attempt chose from its rung; a late submission confirms with it.
+    stamp: storage::PreviewStamp,
 }
 
 #[derive(Clone, Copy)]
 enum DirectorParkEnd {
     Uncertain(&'static str),
-    Confirmed,
+    Confirmed(storage::PreviewStamp),
     Consumed,
 }
 
@@ -2095,12 +2100,13 @@ impl DirectorSweep {
         }
         let second = counted == Some(2);
         match outcome {
-            DirectorOutcome::Delivered => {
+            DirectorOutcome::Delivered { stamp } => {
                 let stamped = self.with_storage_deadline(conn, storage_until(deadline), |conn| {
                     crate::broker::runtime::stamp_director_preview(
                         conn,
                         &self.run.owner(),
                         message_id,
+                        stamp,
                     )
                 });
                 if stamped.is_ok() {
@@ -2141,6 +2147,7 @@ impl DirectorSweep {
                 submit,
                 awaiting_render,
                 ready_at,
+                stamp,
             } => {
                 let until = crate::time::format_utc(
                     self.clock.wall_now()
@@ -2179,6 +2186,7 @@ impl DirectorSweep {
                             until: self.clock.now() + crate::runtime::input::LATE_SUBMISSION_WINDOW,
                             awaiting_render,
                             ready_at,
+                            stamp,
                         });
                     }
                     Ok(false) => self.record(&format!(
@@ -2271,7 +2279,12 @@ impl DirectorSweep {
         cause: &str,
     ) {
         match self.with_storage_deadline(conn, storage_deadline, |conn| {
-            crate::broker::runtime::stamp_director_preview(conn, &self.run.owner(), message_id)
+            crate::broker::runtime::stamp_director_preview(
+                conn,
+                &self.run.owner(),
+                message_id,
+                storage::PreviewStamp::Notify,
+            )
         }) {
             Ok(_) => {
                 self.held = None;
@@ -2293,13 +2306,15 @@ impl DirectorSweep {
         let message_id = reservation.message_id;
         let settlement = match end {
             DirectorParkEnd::Uncertain(_) if reservation.typings == 2 => {
-                storage::PreviewSettlement::StampPending
+                storage::PreviewSettlement::StampPending {
+                    stamp: storage::PreviewStamp::Notify,
+                }
             }
             DirectorParkEnd::Uncertain(_) => storage::PreviewSettlement::ClearPending,
-            DirectorParkEnd::Confirmed => storage::PreviewSettlement::StampPending,
+            DirectorParkEnd::Confirmed(stamp) => storage::PreviewSettlement::StampPending { stamp },
             DirectorParkEnd::Consumed => storage::PreviewSettlement::CompletedOnly,
         };
-        let stamp_pending = matches!(settlement, storage::PreviewSettlement::StampPending);
+        let stamp_pending = matches!(settlement, storage::PreviewSettlement::StampPending { .. });
         let mut observed_status = None;
         let mut committed = None;
         let result = self.with_storage_deadline(conn, storage_deadline, |conn| {
@@ -2328,7 +2343,7 @@ impl DirectorSweep {
                             "director delivery: message {message_id} {result}: {cause}"
                         ));
                     }
-                    DirectorParkEnd::Confirmed => {
+                    DirectorParkEnd::Confirmed(_) => {
                         self.backoff = SWEEP_BACKOFF_FLOOR;
                         self.backoff_until = None;
                     }
@@ -2345,7 +2360,7 @@ impl DirectorSweep {
             Ok(None) => DirectorParkSettlement::Unchanged,
             Err(cause) => {
                 self.keep_park_for_cleanup(reservation);
-                if matches!(end, DirectorParkEnd::Confirmed)
+                if matches!(end, DirectorParkEnd::Confirmed(_))
                     && observed_status != Some(broker::MessageStatus::Completed)
                 {
                     self.record(&format!(
@@ -2507,8 +2522,12 @@ impl DirectorSweep {
             &stopped,
         );
         match outcome {
-            DirectorOutcome::Delivered => {
-                self.end_park(conn, storage_until(deadline), DirectorParkEnd::Confirmed);
+            DirectorOutcome::Delivered { .. } => {
+                self.end_park(
+                    conn,
+                    storage_until(deadline),
+                    DirectorParkEnd::Confirmed(park.stamp),
+                );
             }
             DirectorOutcome::Uncertain(cause) => {
                 self.end_park(
@@ -2636,7 +2655,7 @@ impl DirectorSweep {
             _ => return DirectorOutcome::Held(DirectorHold::ComposerBusy),
         }
         let framing = pane.delivery.literal_framing();
-        let line = match crate::runtime::preview::select_rung(
+        let (rung, line) = match crate::runtime::preview::select_rung(
             &target.message,
             typings,
             initial.observation.live.as_ref(),
@@ -2646,13 +2665,18 @@ impl DirectorSweep {
                     || pane.delivery.plain_literal_allowed(literal)
             },
         ) {
-            crate::runtime::preview::RungSelection::Selected { literal, .. } => literal,
+            crate::runtime::preview::RungSelection::Selected { rung, literal } => (rung, literal),
             crate::runtime::preview::RungSelection::ComposerTooSmall => {
                 return DirectorOutcome::Held(DirectorHold::ComposerTooSmall);
             }
             crate::runtime::preview::RungSelection::ComposerGeometryUnavailable => {
                 return DirectorOutcome::Held(DirectorHold::ComposerGeometryUnavailable);
             }
+        };
+        let stamp = if rung.consumes_on_delivery() {
+            storage::PreviewStamp::Consume
+        } else {
+            storage::PreviewStamp::Notify
         };
         // The multiplexer write adds any paste markers; comparison uses this unframed literal.
         let [literal, submit] = plan
@@ -2732,6 +2756,7 @@ impl DirectorSweep {
                     submit,
                     awaiting_render: !saw_partial && empty,
                     ready_at,
+                    stamp,
                 };
             }
             self.clock.sleep(next_sample.saturating_duration_since(now));
@@ -2742,7 +2767,10 @@ impl DirectorSweep {
         if stopped() {
             return DirectorOutcome::Uncertain("runner_stopped");
         }
-        self.submit_and_verify(&pane, &submit, &literal, &baseline, deadline, &stopped)
+        match self.submit_and_verify(&pane, &submit, &literal, &baseline, deadline, &stopped) {
+            DirectorOutcome::Delivered { .. } => DirectorOutcome::Delivered { stamp },
+            outcome => outcome,
+        }
     }
 
     fn submit_and_verify(
@@ -2781,7 +2809,9 @@ impl DirectorSweep {
                 return DirectorOutcome::Uncertain("runner_stopped");
             }
             if confirmed {
-                return DirectorOutcome::Delivered;
+                return DirectorOutcome::Delivered {
+                    stamp: storage::PreviewStamp::Notify,
+                };
             }
             if self.clock.now() + DIRECTOR_VERIFICATION_POLL > verify_until {
                 return DirectorOutcome::Uncertain("submit_unconfirmed");
@@ -6141,6 +6171,28 @@ pub(crate) mod test_support {
                     .unwrap()
             }
 
+            /// The message's `status_state`, and whether its `status_timestamp` is its
+            /// `notified_at`, as a consuming stamp sets it.
+            pub(crate) fn status(&self, body: &str) -> (String, bool) {
+                self.fixture
+                    .conn
+                    .query_row(
+                        "SELECT status_state, status_timestamp IS notified_at FROM messages WHERE text=?1",
+                        [body],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .unwrap()
+            }
+
+            /// The messages the run's member polls now, consuming them.
+            pub(crate) fn poll(&self) -> Vec<crate::broker::MessageRecord> {
+                crate::broker::messaging::poll_messages(
+                    &self.fixture.conn,
+                    self.fixture.run.member_id,
+                )
+                .unwrap()
+            }
+
             pub(crate) fn typings(&self, body: &str) -> i64 {
                 self.fixture
                     .conn
@@ -7091,7 +7143,6 @@ mod tests {
             );
         }
 
-        const RESUME_CLAUSE: &str = "[cafleet] Resume your work if something was still running.";
         /// Longer than two sweep intervals, so a sweep that could deliver would have done so.
         const SWEEP_WINDOW: Duration = Duration::from_millis(2500);
 
@@ -7101,11 +7152,9 @@ mod tests {
             crate::broker::send_message(&mut fixture.fixture.conn, director, member, body).unwrap()
         }
 
-        /// The canonical preview line of a message whose body needs no folding.
-        fn line(message: &MessageRecord) -> String {
-            format!(
-                "[cafleet msg {} from {} {}] {} {RESUME_CLAUSE}",
-                message.message_id, message.from_member_id, message.created_at, message.text
+        fn fallback_line(message: &MessageRecord) -> String {
+            crate::runtime::preview::fallback_preview_line(
+                &crate::runtime::preview::canonical_preview_line(message),
             )
         }
 
@@ -7200,6 +7249,11 @@ mod tests {
                 runner.notified(BODY),
                 "the stamp precedes the published result"
             );
+            assert_eq!(
+                runner.status(BODY),
+                ("input_required".into(), false),
+                "a run without composer verification never consumes"
+            );
             let results = runner.payloads("input_delivery_result");
             assert_eq!(results.len(), 1);
             assert_eq!(results[0]["message_id"], runner.message(BODY).message_id);
@@ -7207,7 +7261,12 @@ mod tests {
             assert_eq!(results[0]["delivery"]["status"], "uncertain");
             runner.clear_synthetic_screen();
             runner.run_for(SWEEP_WINDOW);
-            assert_eq!(runner.typed(&runner.preview_line(BODY)), 1);
+            assert_eq!(
+                runner.typed(&crate::runtime::preview::fallback_preview_line(
+                    &runner.preview_line(BODY)
+                )),
+                1
+            );
             assert_eq!(runner.typings(BODY), 1);
             assert_eq!(runner.payloads("input_delivery_result"), results);
             runner.finish();
@@ -7258,7 +7317,9 @@ mod tests {
             wait_for(until, "the queued exec and the preview drain", || {
                 let typed = lines(fixture);
                 typed.iter().any(|typed| typed.ends_with("printf behind"))
-                    && typed.iter().any(|typed| typed.contains(&line(&message)))
+                    && typed
+                        .iter()
+                        .any(|typed| typed.contains(&fallback_line(&message)))
             });
             let typed = lines(fixture);
             let exec = typed
@@ -7267,7 +7328,7 @@ mod tests {
                 .unwrap();
             let preview = typed
                 .iter()
-                .position(|typed| typed.contains(&line(&message)))
+                .position(|typed| typed.contains(&fallback_line(&message)))
                 .unwrap();
             assert!(
                 exec < preview,
@@ -7698,6 +7759,11 @@ mod tests {
             runner.repaint(Paint::Whole);
             runner.run_for(Duration::from_secs(3));
             assert!(runner.notified(BODY), "the late submission is confirmed");
+            assert_eq!(
+                runner.status(BODY),
+                ("completed".into(), true),
+                "the parked full preview consumes"
+            );
             assert_eq!(runner.parked_until(BODY), None);
             assert!(submitted_last(&runner), "the submit key follows the reveal");
             assert_eq!(
@@ -7967,9 +8033,46 @@ mod tests {
             runner
         }
 
+        fn input_required() -> (String, bool) {
+            ("input_required".into(), false)
+        }
+
+        #[test]
+        fn a_confirmed_full_preview_consumes_its_message() {
+            let mut runner = synthetic(Paint::Whole);
+            runner.step(Step::Message(BODY));
+            runner.run_for(Duration::from_secs(5));
+            assert_eq!(runner.typed(&runner.preview_line(BODY)), 1, "the full rung");
+            assert_eq!(runner.status(BODY), ("completed".into(), true));
+            assert!(runner.poll().is_empty(), "a later poll does not return it");
+        }
+
+        #[test]
+        fn a_confirmed_compact_preview_leaves_its_message_for_the_poll() {
+            let body: &'static str = "w ".repeat(1500).leak();
+            let mut runner = synthetic(Paint::Whole);
+            runner.step(Step::Message(body));
+            runner.run_for(Duration::from_secs(5));
+            let message = runner.message(body);
+            assert!(
+                (1..body.len()).any(|prefix| runner.typed(
+                    &crate::runtime::preview::compact_preview_line(&message, prefix)
+                ) == 1),
+                "the compact rung"
+            );
+            assert!(runner.notified(body));
+            assert_eq!(runner.status(body), input_required());
+            assert_eq!(runner.poll().len(), 1, "the poll returns it");
+        }
+
         #[test]
         fn the_second_typing_is_the_pointer_rung_and_can_deliver() {
             let mut runner = after_one_uncertain_typing(Paint::Whole);
+            assert_eq!(
+                runner.status(BODY),
+                input_required(),
+                "an uncertain full typing does not consume"
+            );
             runner.run_for(Duration::from_secs(5));
             assert_eq!(runner.typed(&pointer(&runner, BODY)), 1, "the pointer rung");
             assert_eq!(
@@ -7979,6 +8082,11 @@ mod tests {
             );
             assert_eq!(runner.typings(BODY), 2);
             assert!(runner.notified(BODY));
+            assert_eq!(
+                runner.status(BODY),
+                input_required(),
+                "a confirmed pointer does not consume"
+            );
         }
 
         #[test]
@@ -8031,10 +8139,20 @@ mod tests {
             runner.step(Step::Message(NEWER));
             runner.run_for(Duration::from_secs(5));
             assert!(runner.notified(BODY), "the exhausted head is stamped");
+            let head = runner.message(BODY);
             assert_eq!(
-                runner.typed(&format!("[cafleet msg {}", runner.message(BODY).message_id)),
-                0
+                head.status,
+                crate::broker::MessageStatus::InputRequired,
+                "abandonment leaves the head for a poll"
             );
+            for literal in [
+                crate::runtime::preview::canonical_preview_line(&head),
+                crate::runtime::preview::pointer_preview_line(&head),
+                crate::runtime::preview::cue_preview_line(&head),
+                crate::runtime::preview::minimal_preview_line(&head),
+            ] {
+                assert_eq!(runner.typed(&literal), 0, "{literal}");
+            }
             assert!(runner.notified(NEWER), "the next message is delivered");
             assert_eq!(runner.typed(&runner.preview_line(NEWER)), 1);
         }
@@ -10205,6 +10323,18 @@ mod tests {
             crate::runtime::preview::canonical_preview_line(message)
         }
 
+        /// The message is `completed` at its `notified_at`, as a consuming stamp leaves it.
+        fn consumed(run: &DirectorRun, message_id: i64) -> bool {
+            run.fixture
+                .conn
+                .query_row(
+                    "SELECT status_state='completed' AND status_timestamp IS notified_at FROM messages WHERE message_id=?1",
+                    [message_id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        }
+
         /// A second connection holding the exclusive SQLite lock, as a concurrent writer does.
         fn exclusive_lock(path: &str) -> rusqlite::Connection {
             let holder = rusqlite::Connection::open(path).unwrap();
@@ -11091,6 +11221,11 @@ mod tests {
                 submitted_literal: Option<String>,
                 submitted_literals: Vec<String>,
                 transcript_history: bool,
+                /// The Claude footer omits `esc to interrupt`, so a running-turn bare editor
+                /// cannot certify empty and confirmation rests on queue or transcript evidence.
+                hidden_interrupt_hint: bool,
+                /// An idle spaces-only draft the operator left, which typed text follows.
+                spaces_draft: bool,
                 lock_probe: Option<(String, crate::broker::Placement)>,
                 reads: Vec<Read>,
             }
@@ -11106,6 +11241,8 @@ mod tests {
                         submitted_literal: None,
                         submitted_literals: Vec::new(),
                         transcript_history: false,
+                        hidden_interrupt_hint: false,
+                        spaces_draft: false,
                         lock_probe: None,
                         reads: Vec::new(),
                     }
@@ -11273,8 +11410,11 @@ mod tests {
                     } else {
                         "ctrl+x ctrl+s"
                     };
+                    let drafted = format!("    {typed}");
                     let content = if self.paint == Paint::ForgedClaudeModeFooter {
                         vec!["    "]
+                    } else if self.spaces_draft && self.submitted_literal.is_none() {
+                        wrapped(&drafted, cols - 3)
                     } else if !typed.is_empty() {
                         wrapped(typed, cols - 3)
                     } else if self.submitted_literal.is_some()
@@ -11293,11 +11433,15 @@ mod tests {
                     rows[first - 1] = border.clone();
                     rows[editor_end] = border.clone();
                     let prompt = if self.paint == Paint::ShellInput {
-                        "!\u{a0}"
+                        "!\u{a0}".to_owned()
+                    } else if self.submitted_literal.is_some()
+                        || self.paint == Paint::ForgedClaudeModeFooter
+                    {
+                        format!("\x1b[{transcript_style}m❯\u{a0}\x1b[0m")
                     } else {
-                        "❯\u{a0}"
+                        "❯\u{a0}".to_owned()
                     };
-                    paint_editor(rows, first, prompt, "  ", &content);
+                    paint_editor(rows, first, &prompt, "  ", &content);
                     if first > 1 {
                         rows[first - 2] = if self.paint == Paint::ClaudeEffort {
                             let status = "◐ medium · /effort";
@@ -11316,6 +11460,8 @@ mod tests {
                     }
                     let mode_hint = if self.paint == Paint::ForgedClaudeModeFooter {
                         " · ← for agents"
+                    } else if self.hidden_interrupt_hint {
+                        ""
                     } else {
                         " · esc to interrupt"
                     };
@@ -11364,13 +11510,13 @@ mod tests {
                         );
                         return;
                     }
+                    let literal = self.submitted_literal.as_deref().unwrap_or(typed);
+                    let echo = wrapped(literal, cols - 4);
                     let queue = match self.paint {
-                        Paint::QueueAbove => 27,
+                        Paint::QueueAbove => 29 - echo.len(),
                         Paint::QueueInStatus => editor_end + 2,
                         _ => return,
                     };
-                    let literal = self.submitted_literal.as_deref().unwrap_or(typed);
-                    let echo = wrapped(literal, cols - 4);
                     paint_editor(
                         rows,
                         queue,
@@ -11615,6 +11761,7 @@ mod tests {
                         }
                         with_native(&run, |pane| {
                             pane.transcript_history = true;
+                            pane.hidden_interrupt_hint = true;
                             pane.on_type = pre_submit;
                             pane.on_submit = Some(post_submit);
                         });
@@ -11925,6 +12072,7 @@ mod tests {
                 let mut run = native_run(CodingAgent::Claude);
                 run.on_herdr(60, 120, 122);
                 with_native(&run, |pane| {
+                    pane.hidden_interrupt_hint = true;
                     pane.on_type = Some(Paint::ClippedQueueBaseline);
                     pane.on_submit = Some(Paint::QueueAbove);
                 });
@@ -12181,6 +12329,38 @@ mod tests {
             }
 
             #[test]
+            fn claude_idle_spaces_draft_leaves_the_typed_preview_unsubmitted_as_a_mismatch() {
+                let mut run = native_run(CodingAgent::Claude);
+                run.on_herdr(60, 120, 120);
+                with_native(&run, |pane| pane.spaces_draft = true);
+                let message = run.report("a preview typed after an idle spaces draft");
+                let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
+                run.tick(&mut sweep);
+                assert_eq!(run.pane.typed_literals(), line(&message));
+                assert_eq!(run.pane.submits(), 0, "no submit key");
+                assert!(!run.notified(message.message_id), "the head is held");
+                assert_eq!(
+                    run.director_diagnostics(),
+                    [(
+                        format!(
+                            "director delivery: message {} uncertain: literal_mismatch",
+                            message.message_id
+                        ),
+                        1
+                    )]
+                );
+                run.clock
+                    .advance(crate::runtime::service::DIRECTOR_SWEEP_INTERVAL);
+                run.tick(&mut sweep);
+                assert_eq!(
+                    run.pane.typed_literals(),
+                    line(&message),
+                    "the leftover literal holds delivery"
+                );
+                assert_eq!(run.typings(message.message_id), 1);
+            }
+
+            #[test]
             fn claude_confirms_only_a_new_echo_in_the_native_queue() {
                 for (name, pre_submit, post_submit, confirmed) in [
                     ("new native echo", None, Paint::QueueAbove, true),
@@ -12194,6 +12374,7 @@ mod tests {
                 ] {
                     let mut run = native_run(CodingAgent::Claude);
                     with_native(&run, |pane| {
+                        pane.hidden_interrupt_hint = true;
                         pane.on_type = pre_submit;
                         pane.on_submit = Some(post_submit);
                     });
@@ -12239,6 +12420,10 @@ mod tests {
                 "the prompt plan's submit bytes"
             );
             assert!(run.notified(message.message_id));
+            assert!(
+                consumed(&run, message.message_id),
+                "the full preview consumes"
+            );
             assert!(run.director_diagnostics().is_empty());
         }
 
@@ -12629,16 +12814,23 @@ mod tests {
         {
             let mut run = DirectorRun::new();
             let message = run.report(&"a".repeat(300));
-            let mut sweep = run.sweep(catalog(Some(&["tmux", "herdr"]), 120));
-            run.tick(&mut sweep);
-            let typed = run.pane.typed_literals();
+            let limit = crate::runtime::preview::pointer_preview_line(&message)
+                .chars()
+                .count()
+                - 1;
             assert!(
-                crate::runtime::preview::pointer_preview_line(&message)
+                crate::runtime::preview::cue_preview_line(&message)
                     .chars()
                     .count()
-                    > 120,
-                "the pointer exceeds the 120-scalar limit"
+                    <= limit,
+                "the cue fits the limit the pointer exceeds"
             );
+            let mut sweep = run.sweep(catalog(
+                Some(&["tmux", "herdr"]),
+                u64::try_from(limit).unwrap(),
+            ));
+            run.tick(&mut sweep);
+            let typed = run.pane.typed_literals();
             assert_eq!(
                 typed,
                 crate::runtime::preview::cue_preview_line(&message),
@@ -12786,7 +12978,9 @@ mod tests {
                     Rung::Cue
                 } else if typed == minimal_preview_line(message) {
                     Rung::Minimal
-                } else if typed.contains(" more characters; run cafleet message poll ") {
+                } else if (1..message.text.chars().count())
+                    .any(|prefix| typed == compact_preview_line(message, prefix))
+                {
                     Rung::Compact
                 } else {
                     panic!("an unknown rung: {typed:?}")
@@ -12803,6 +12997,7 @@ mod tests {
             #[test]
             fn a_tmux_director_capture_at_every_size_chooses_the_rung_that_fits() {
                 let mut seen = std::collections::BTreeSet::new();
+                let mut confirmed_rungs = std::collections::BTreeSet::new();
                 for (rows, cols) in [
                     (9, 80),
                     (9, 120),
@@ -12827,12 +13022,27 @@ mod tests {
                         want,
                         "{rows}x{cols}"
                     );
+                    let confirmed = run.notified(message.message_id);
+                    assert_eq!(
+                        consumed(&run, message.message_id),
+                        want == Rung::Full && confirmed,
+                        "{rows}x{cols}: only a confirmed full rung consumes"
+                    );
                     seen.insert(format!("{want:?}"));
+                    if confirmed {
+                        confirmed_rungs.insert(format!("{want:?}"));
+                    }
                 }
                 assert!(
                     seen.len() >= 4,
                     "the sizes exercise several rungs: {seen:?}"
                 );
+                for rung in ["Full", "Compact"] {
+                    assert!(
+                        confirmed_rungs.contains(rung),
+                        "a confirmed {rung} rung: {confirmed_rungs:?}"
+                    );
+                }
             }
 
             #[test]
@@ -13402,8 +13612,13 @@ mod tests {
                 run.tick_for(&mut sweep, 2);
                 assert_eq!(run.pane.submits(), 1);
                 assert_eq!(run.pane.typed_literals(), typed);
+                assert_eq!(typed, line(&message), "the parked preview is the full rung");
                 assert_eq!(run.typings(message.message_id), 1);
                 assert!(run.notified(message.message_id));
+                assert!(
+                    consumed(&run, message.message_id),
+                    "a late-submitted full preview consumes"
+                );
                 assert_eq!(run.parked_until(message.message_id), None);
             }
 
@@ -13702,12 +13917,10 @@ mod tests {
                 );
                 run.clock.advance(Duration::from_secs(1));
                 run.tick_for(&mut sweep, 2);
-                assert!(
-                    run.pane
-                        .typed_literals()
-                        .contains(&format!("[cafleet msg {}", head.message_id)),
-                    "the head is typed after the clear: {:?}",
-                    run.pane.typed_literals()
+                assert_eq!(
+                    run.pane.typed_literals(),
+                    line(&head),
+                    "the head is typed after the clear"
                 );
             }
 

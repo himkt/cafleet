@@ -26,7 +26,7 @@ Render each prompt from the [canonical spawn skeleton](../../cafleet/roles/direc
 | CONTEXT LINES | `OUTPUT PATH: [INSERT absolute design-doc path]`, `USER REQUEST: [INSERT the user's request]` | `OUTPUT PATH: [INSERT absolute design-doc path]` | `DESIGN DOCUMENT: [INSERT absolute design-doc path]` |
 | START CUE (verbatim) | `Read the target codebase for context, then send your clarifying questions to the Director.` | `Read the design document, then wait for the Director's revision assignment.` | `Wait for the Director to route the draft with ready (doc).` |
 
-Render these lines verbatim, one prompt line each, in order: for the fresh Drafter, `IMPORTANT: You MUST ask clarifying questions BEFORE writing any design document file.`, `Send your questions to the Director who will relay them to the user.` and `Do NOT create any design document file until you have received answers.`; for the Reviewer, `IMPORTANT: Your only edits are COMMENT(reviewer) markers in the design document.`; then, for every role, `When you see cafleet message poll output with a message from the Director, act on those instructions.`
+Render these lines verbatim, one prompt line each, in order: for the fresh Drafter, `IMPORTANT: You MUST ask clarifying questions BEFORE writing any design document file.`, `Send your questions to the Director who will relay them to the user.` and `Do NOT create any design document file until you have received answers.`; for the Reviewer, `IMPORTANT: Your only edits are COMMENT(reviewer) markers in the design document.`; then, for every role, `When you see a message from the Director, in a full preview or in cafleet message poll output, act on those instructions.`
 
 ### Step 2: Clarification Phase (Director)
 
