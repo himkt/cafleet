@@ -6,8 +6,8 @@ config_roots = [
 ]
 
 [tools]
-"aqua:pnpm/pnpm" = "12.25.0"
-"core:node" = "26.13.1"
+"aqua:pnpm/pnpm" = "12.26.0"
+"core:node" = "26.14.0"
 "core:rust" = { version = "1.100.1", components = ["clippy", "rustfmt", "llvm-tools-preview"] }
 "core:zig" = "0.15.2"
 "cargo:cargo-llvm-cov" = "0.9.2"
