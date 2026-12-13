@@ -1,6 +1,7 @@
 .*
 
 !CLAUDE.md
+!.agents
 !.claude
 !.github
 !.bumpversion.toml
