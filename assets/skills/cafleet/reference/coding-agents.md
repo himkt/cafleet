@@ -82,7 +82,7 @@ Sources: [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pr
 
 | Role | Eligible | Basis |
 |---|---|---|
-| Director | `yes` | `goal` `native` (2.1.296); `pane delivery` on tmux 3.8 and herdr 0.9.5 (2.1.333, checked 2026-12-10); a full preview consumes its message; a Director pane too small for it receives a shorter preview form, each a wake for one `message poll` |
+| Director | `yes` | `goal` `native` (2.1.296); `pane delivery` on tmux 3.8 and herdr 0.9.5 (2.1.337, checked 2026-12-16); a full preview consumes its message; a Director pane too small for it receives a shorter preview form, each a wake for one `message poll` |
 | Member | `yes` | Omitted `auto` automatic review; the bundled Claude profile |
 
 ## codex
@@ -140,7 +140,7 @@ Sources: [OpenAI pricing](https://developers.openai.com/api/docs/pricing.md) and
 
 | Role | Eligible | Basis |
 |---|---|---|
-| Director | `yes` | `goal` `native` (0.162.1); `pane delivery` on tmux 3.8 and herdr 0.9.5 (0.172.0, checked 2026-12-10); a full preview consumes its message; a Director pane too small for it receives a shorter preview form, each a wake for one `message poll` |
+| Director | `yes` | `goal` `native` (0.162.1); `pane delivery` on tmux 3.8 and herdr 0.9.5 (0.177.3, checked 2026-12-16); a full preview consumes its message; a Director pane too small for it receives a shorter preview form, each a wake for one `message poll` |
 | Member | `yes` | Omitted `--approve-for-me` automatic review; the bundled Codex profile |
 
 ## opencode
@@ -333,5 +333,5 @@ After a restart, the session's next event restores an active goal.
 
 | Role | Eligible | Basis |
 |---|---|---|
-| Director | `yes` | `goal` `extension` through the `cafleet` plugin under `opencode mini --standalone` (2.2.0 minimum); `pane delivery` on tmux 3.8 and herdr 0.9.5 (2.4.3, checked 2026-12-10); a full preview consumes its message; a Director pane too small for it receives a shorter preview form, each a wake for one `message poll` |
+| Director | `yes` | `goal` `extension` through the `cafleet` plugin under `opencode mini --standalone` (2.2.0 minimum); `pane delivery` on tmux 3.8 and herdr 0.9.5 (2.4.5, checked 2026-12-16); a full preview consumes its message; a Director pane too small for it receives a shorter preview form, each a wake for one `message poll` |
 | Member | `yes` | Omitted `cafleet-ask`, whose form the bundled OpenCode profile detects and answers; runner acceptance on herdr only |
