@@ -204,7 +204,7 @@ A response answers one request and changes no persistent permission or host poli
 
 Permission responses use the bundled profile's tested answer plan, never fallback. Keyboard or pointer input (terminal replies excluded) or a request/ownership/visibility change invalidates the token.
 
-Retain every `input_id` from stdout, queued results and uncertainty errors, and inspect `cafleet input show INPUT_ID --json`, reading its [`stop_cause`](../reference/cli.md#input-show-and-input-reconcile) with pane evidence; after a client timeout, inspect before selecting another key. An uncertain prompt or exec blocks the member's queue and previews until you reconcile it. An uncertain preview carries no input ID and needs no reconciliation: the runner retypes it, same message ID, once the composer verifies empty.
+Retain every `input_id` from stdout, queued results and uncertainty errors. Read its [`stop_cause`](../reference/cli.md#input-show-and-input-reconcile) with `cafleet input show INPUT_ID --json` and inspect the pane and the runner's composer diagnostic before selecting another key. An uncertain prompt or exec blocks the member's queue and previews until reconciliation. For an uncertain preview use its message ID and [preview recovery](../reference/cli.md#runner-queue). A retained literal after Enter can include a blank edit row.
 
 Only you record evidence-based `input reconcile`, for prompt and exec; its [CLI contract](../reference/cli.md#input-show-and-input-reconcile) owns the preconditions. Route a composer rule that never verifies empty as a bundled-profile defect. You never poll another member's inbox.
 
@@ -263,7 +263,7 @@ Each preview that the fleet's member runners type into your pane is a wake, from
 5. At dispatch, record each assignment's expected reply point from its size. On a wake, check only assignments past that point: one `poll --json`, then `cafleet member list <fleet-id> --json`, `cafleet member capture` and artifacts.
 6. Keep required user decisions pending until the operator answers; broker records are not user answers. Continue independent authorized work where the host permits.
 
-After session or context loss between a poll and its record, treat in-flight assignments as overdue: check panes and artifacts, recover bodies with `message show MESSAGE_ID --json`, or ask the member to restate its status. A manual recovery poll omits messages that `full` previews consumed.
+After session or context loss between a poll and its record, treat in-flight assignments as overdue. Check panes and artifacts, poll for pending messages, and use `message show MESSAGE_ID --json` for a known ID. When a consumed `full` has no visible recipient wake, get its ID from the sender's `message send` result and recover the exact body with `message show`.
 
 ### Authorization-Scope Guard (CRITICAL)
 

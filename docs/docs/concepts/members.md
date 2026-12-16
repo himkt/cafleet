@@ -90,15 +90,17 @@ While an interaction is open or a candidate, the runner queues explicit prompt/e
 | Member state | Delivery | Reported method |
 |---|---|---|
 | A detected interaction is open or a candidate, or earlier input is queued | Prompts and native commands queue with no bytes and previews stay pending; the runner retries after the interaction closes or the earlier input finishes | `null` while queued |
-| Empty composer and a measured submission plan for the operation | Text, a short settle, then the measured submit key, without Escape | `profile` |
+| Verified empty composer and a measured submission plan | The runner types the literal, waits briefly, then sends the measured key only if the entire editor matches | `profile` |
 | Measured submission plan, but a draft or a composer state the runner cannot classify | Waits until the composer empties, then delivered by profile | `null` while queued, then `profile` |
 | No submission plan | Escape, settle, text, settle, Enter | `fallback` |
 
 A preview stays pending while the runner's observer, ownership or storage is unavailable, and the runner retries it. A member with no live runner keeps its messages pending until it polls them.
 
-Only a native interaction that appears while CAFleet types stops delivery. Typing, pasting, mouse input and the terminal's automatic replies leave the delivery running, so your text can mix with the typed line; the runner then sees an unsubmitted result after the submit key. A stopped or unconfirmed preview is typed once more, in a short form, once the composer is verified empty, so it can appear twice with the same message ID; it is never typed a third time and stays readable through `message poll`. A stopped or unconfirmed prompt or native command records an uncertain result that needs a deliberate retry, and until the Director reconciles it no queued input and no preview reaches the member.
+The runner checks the whole editor before typing and again before Enter. An extra character or an additional blank edit row can withhold Enter as `literal_mismatch`. Input arriving between the final comparison and the key can still join the submission. After Enter, a retained literal, including one followed by a blank edit row, keeps the attempt unconfirmed. The runner leaves that draft in place. A stopped or unconfirmed first preview remains pollable and can be typed once more in a short form after the editor clears. Deduplicate by message ID. An uncertain prompt or native command pauses queued input and previews until the Director reconciles its receipt using pane evidence.
 
-Later input waits while text remains in the composer; clearing or submitting it lets a fresh empty-composer observation resume delivery. A composer that shows only a native suggestion, the dimmed or grey hint text some CLIs draw, counts as empty. An OpenCode composer in shell mode never counts as empty, so input waits until the member returns to normal mode. A message the member's poll has consumed is never typed.
+Later input waits while a draft remains. A composer that shows only a native suggestion can qualify as empty. A bare editor can also qualify when the terminal renders spaces exactly like blank padding. In that case the entire typed literal must be visible and match before Enter. OpenCode preview admission requires normal chat mode. A poll that consumes a parked message ends its pending submit attempt without a key.
+
+Use `member show MEMBER_ID --json` to inspect the responsible runner's composer diagnostic. It identifies the phase and whether the runner withheld the key or observed retained input after it. Inspect the native editor before clearing or manually submitting a leftover literal. If an expected message is absent from the poll, recover its ID from the sender's `message send` result and read it with `message show MESSAGE_ID --json`. Screen evidence of a clear can include a manual clear during verification.
 
 A queued prompt or native command has a five-second deadline once its delivery attempt starts. If that attempt expires before typing any bytes, the runner settles it as `not_submitted` even while the terminal is still producing output. Later queued work resumes after settlement commits.
 
@@ -112,7 +114,7 @@ Delivery fallback can interrupt work, mix text with a human draft, or dismiss a 
 
 ### Pane size
 
-With composer verification, the first typing of a message whose folded body is at most 4000 Unicode scalars uses the first eligible form that fits the current pane and framing limit. A longer body and a second typing start at Pointer. No form carries a timestamp.
+With composer verification, the first typing of a message whose rendered body is at most 4000 Unicode scalars uses the first eligible form that fits the current pane and framing limit. A longer body and a second typing start at Pointer. The preview displays trailing ASCII spaces as `␠` and other trailing whitespace left after the control fold as `\u{hex}`. `message show` and `message poll` preserve the exact stored body.
 
 | Form | What the member sees | Member polls |
 |---|---|---|
