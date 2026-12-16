@@ -10003,6 +10003,35 @@ mod tests {
                 Some(InteractionCloseReason::NotVisible)
             );
         }
+
+        #[test]
+        fn tracker_keeps_the_claude_request_open_until_the_editor_boundaries_return() {
+            use crate::coding_agent::detector::test_support::replay_as_captured;
+
+            const WARM: &str = "claude-2.1.337-composer-259-tmux-member-warm-120";
+            const CUT: &str = "missing closing border";
+            let mut run = Run::new(|id| {
+                if id == CUT {
+                    let screen = replay_as_captured(WARM, |lines| lines[37].clear(), None);
+                    let observed = detector(ProfileCatalog::bundled())
+                        .observe(&screen)
+                        .unwrap();
+                    assert!(!observed.verified_noninteraction);
+                    observed
+                } else {
+                    observe(id)
+                }
+            });
+            let opened = run.episode(TIP_FORM, 0, 300);
+            assert_eq!(opened.len(), 1, "{opened:?}");
+            assert_eq!(opened[0].kind, RuntimeEventKind::InteractionOpened);
+            let unresolved = run.episode(CUT, 350, 950);
+            assert!(unresolved.is_empty(), "{unresolved:?}");
+            let closed = run.episode(WARM, 1000, 1600);
+            assert_eq!(closed.len(), 1, "{closed:?}");
+            assert_eq!(closed[0].kind, RuntimeEventKind::InteractionClosed);
+            assert_eq!(closed[0].episode_seq, opened[0].episode_seq);
+        }
     }
 
     mod bundled_claude_2_1_312_tracker {

@@ -6835,7 +6835,7 @@ mod tests {
             }
         }
 
-        mod composer_reliability {
+        pub(super) mod composer_reliability {
             use crate::runtime::input::tests::ordinary_prompt::deferred_queue::{
                 form, queued, row,
             };
@@ -6848,48 +6848,16 @@ mod tests {
             fn after_native_submit(fixture_id: &str, body: impl FnOnce(&mut Host)) {
                 use crate::coding_agent::ComposerOperation;
                 use crate::coding_agent::catalog::LiteralFraming;
-                use crate::coding_agent::detector::test_support::bundled_screen;
-                use crate::coding_agent::detector::test_support::native_fixture_bytes;
 
                 let (backend, file) =
                     crate::coding_agent::catalog::test_support::bundled_file(fixture_id);
                 let screens = file["screens"].as_object().unwrap();
                 let fixture = &screens[fixture_id];
                 let native_version = fixture["native_version"].as_str().unwrap();
-                let reads_empty = |screen: &Value| {
-                    crate::coding_agent::detector::test_support::observe_bundled(
-                        backend,
-                        native_version,
-                        &crate::coding_agent::detector::test_support::replay_fixture_value(
-                            screen,
-                            |_| {},
-                            crate::coding_agent::detector::test_support::fixture_alternate(screen),
-                            None,
-                        ),
-                    )
-                    .kind
-                        == crate::coding_agent::detector::ObservationKind::ComposerEmpty
+                let size = TerminalSize {
+                    rows: u16::try_from(fixture["rows"].as_u64().unwrap()).unwrap(),
+                    cols: u16::try_from(fixture["cols"].as_u64().unwrap()).unwrap(),
                 };
-                let same_geometry: Vec<(&String, &Value)> = screens
-                    .iter()
-                    .filter(|(id, candidate)| {
-                        !id.contains("-director-")
-                            && candidate["native_version"] == fixture["native_version"]
-                            && candidate["rows"] == fixture["rows"]
-                            && candidate["cols"] == fixture["cols"]
-                    })
-                    .collect();
-                let (idle, _) = same_geometry
-                    .iter()
-                    .copied()
-                    .filter(|(id, _)| id.contains("-composer-prompt-idle-mode-2004-"))
-                    .chain(same_geometry.iter().copied())
-                    .find(|(_, candidate)| reads_empty(candidate))
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "{fixture_id}: its backend/geometry has a captured screen its profile reads as an empty composer"
-                        )
-                    });
                 let operation = if fixture_id.contains("-composer-exec-") {
                     ComposerOperation::Exec
                 } else {
@@ -6900,21 +6868,17 @@ mod tests {
                 let plan = catalog.composer_plan(backend, operation).unwrap();
                 let literal = "printf native-verification";
                 assert!(plan.plain_literal_allowed(literal));
-                let expected = plan
-                    .stages(literal, LiteralFraming::Plain)
-                    .unwrap()
-                    .concat();
+                let stages = plan.stages(literal, LiteralFraming::Plain).unwrap();
+                let staged = std::str::from_utf8(&stages[0]).unwrap();
+                let expected = stages.concat();
                 with_profile_host(
                     catalog,
                     expected.clone(),
                     HostProfile {
                         backend,
                         native_version: Some(native_version),
-                        size: TerminalSize {
-                            rows: u16::try_from(fixture["rows"].as_u64().unwrap()).unwrap(),
-                            cols: u16::try_from(fixture["cols"].as_u64().unwrap()).unwrap(),
-                        },
-                        screen: native_fixture_bytes(&bundled_screen(idle)),
+                        size,
+                        screen: staged_native_editor(backend, size, ""),
                         ..HostProfile::metadata()
                     },
                     |host| {
@@ -6938,7 +6902,12 @@ mod tests {
                         } else {
                             InputControlOperation::SubmitPrompt(input)
                         };
-                        assert!(host.handle(request).unwrap().is_none());
+                        if let Some(reply) = host.handle(request).unwrap() {
+                            let reply = submitted(reply);
+                            panic!("{fixture_id}: {:?} {:?}", reply.status, reply.reason);
+                        }
+                        until_written(host, staged.len());
+                        host.show(staged_native_editor(backend, size, staged));
                         until_written(host, expected.len());
                         assert_eq!(host.pty.written, expected, "{fixture_id}");
                         assert!(
@@ -7000,39 +6969,86 @@ mod tests {
                 }
             }
 
-            fn opencode_verification_screen(contents: &[&str], cursor_col: usize) -> Vec<u8> {
-                    let padding = "\x1b[38;2;255;255;255m";
-                    let text = "\x1b[38;2;238;238;238m";
-                    let accent = "\x1b[38;2;92;156;245m";
-                    let secondary = "\x1b[38;2;128;128;128m";
-                    let gap = format!("{padding}{:120}\x1b[0m", "");
-                    let editor = contents
-                        .iter()
-                        .map(|content| {
-                            let width = 118 - content.chars().count();
-                            format!(
-                                "{accent}┃{padding} {text}{content}{padding}{:width$}\x1b[0m",
-                                ""
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\r\n");
-                    let cursor_row = 23 + contents.len() - 1;
-                    format!(
+            pub(in crate::runtime::input::tests) fn opencode_verification_screen_with_width(
+                cols: u16,
+                contents: &[&str],
+                cursor_col: usize,
+            ) -> Vec<u8> {
+                let cols = usize::from(cols);
+                let padding = "\x1b[38;2;255;255;255m";
+                let text = "\x1b[38;2;238;238;238m";
+                let accent = "\x1b[38;2;92;156;245m";
+                let secondary = "\x1b[38;2;128;128;128m";
+                let gap = format!("{padding}{:cols$}\x1b[0m", "");
+                let editor = contents
+                    .iter()
+                    .map(|content| {
+                        let width = cols - 2 - content.chars().count();
+                        format!(
+                            "{accent}┃{padding} {text}{content}{padding}{:width$}\x1b[0m",
+                            ""
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\r\n");
+                let cursor_row = 23 + contents.len() - 1;
+                format!(
                         "\x1b[2J\x1b[22;1H{gap}\r\n{editor}\r\n{gap}\r\n\x1b[38;2;55;90;139m🯦{padding} {text}esc stop{secondary} · {accent}Build{secondary} · {text}Seaglass{secondary} · OpenCode · {text}ctrl+p{secondary} menu\x1b[0m\x1b[{cursor_row};{cursor_col}H"
                     )
                     .into_bytes()
             }
 
+            fn opencode_verification_screen(contents: &[&str], cursor_col: usize) -> Vec<u8> {
+                opencode_verification_screen_with_width(120, contents, cursor_col)
+            }
+
+            fn staged_native_editor(
+                backend: CodingAgent,
+                size: TerminalSize,
+                literal: &str,
+            ) -> Vec<u8> {
+                let end = literal.chars().count() + 3;
+                match backend {
+                    CodingAgent::Opencode => {
+                        opencode_verification_screen_with_width(size.cols, &[literal], end)
+                    }
+                    CodingAgent::Claude => {
+                        let border = "─".repeat(usize::from(size.cols));
+                        let footer = size.rows;
+                        let upper = footer - 3;
+                        let editor = upper + 1;
+                        let transcript = upper - 4;
+                        format!(
+                            "\x1b[2J\x1b[{transcript};1HPrevious conversation\x1b[{upper};1H\x1b[38;5;244m{border}\x1b[0m\r\n❯\u{a0}{literal}\r\n\x1b[38;5;244m{border}\x1b[0m\x1b[{footer};1H  ⏵⏵ auto mode on\x1b[{editor};{end}H"
+                        )
+                        .into_bytes()
+                    }
+                    CodingAgent::Codex => {
+                        crate::runtime::service::test_support::scenario::codex_composer_frame(
+                            size, literal,
+                        )
+                    }
+                }
+            }
+
             fn with_opencode_composer(body: impl FnOnce(&mut Host)) {
+                use crate::coding_agent::detector::test_support::{
+                    bundled_screen, native_fixture_bytes,
+                };
+
                 with_profile_host(
                     ProfileCatalog::bundled().clone(),
                     Vec::new(),
                     HostProfile {
                         backend: CodingAgent::Opencode,
-                        native_version: Some("2.2.7"),
-                        size: TerminalSize { rows: 39, cols: 120 },
-                        screen: opencode_verification_screen(&[""], 3),
+                        native_version: Some("2.4.5"),
+                        size: TerminalSize {
+                            rows: 40,
+                            cols: 120,
+                        },
+                        screen: native_fixture_bytes(&bundled_screen(
+                            "opencode-2.4.5-composer-259-tmux-member-clear-120",
+                        )),
                         ..HostProfile::metadata()
                     },
                     |host| {
@@ -7070,117 +7086,127 @@ mod tests {
                     let name = format!("{case:?}");
                     let idle = opencode_verification_screen(&[""], 3);
                     with_opencode_composer(|host| {
-                            let run = host.fixture.run.clone();
-                            let body = "a full preview for OpenCode";
-                            let message = crate::broker::send_message(
-                                &mut host.fixture.conn,
-                                run.director_member_id,
-                                run.member_id,
-                                body,
-                            )
-                            .unwrap();
-                            let id = message.message_id;
-                            let literal = canonical_preview_line(&message);
-                            let program = [literal.as_bytes(), b"\r"].concat();
-                            host.pty.expect_program(program.clone());
-                            assert!(
-                                host.coordinator
-                                    .handle_preview(
-                                        &mut host.fixture.conn,
-                                        &message,
-                                        &host.controller,
-                                        host.until,
-                                    )
-                                    .unwrap()
-                                    .is_none(),
-                                "{name}: stages a verified preview"
-                            );
-                            until_written(host, literal.len());
-                            let end = literal.chars().count() + 3;
-                            host.show(opencode_verification_screen(&[&literal], end));
-                            until_written(host, program.len());
+                        let run = host.fixture.run.clone();
+                        let body = "a full preview for OpenCode";
+                        let message = crate::broker::send_message(
+                            &mut host.fixture.conn,
+                            run.director_member_id,
+                            run.member_id,
+                            body,
+                        )
+                        .unwrap();
+                        let id = message.message_id;
+                        let literal = canonical_preview_line(&message);
+                        let program = [literal.as_bytes(), b"\r"].concat();
+                        host.pty.expect_program(program.clone());
+                        assert!(
+                            host.coordinator
+                                .handle_preview(
+                                    &mut host.fixture.conn,
+                                    &message,
+                                    &host.controller,
+                                    host.until,
+                                )
+                                .unwrap()
+                                .is_none(),
+                            "{name}: stages a verified preview"
+                        );
+                        until_written(host, literal.len());
+                        let end = literal.chars().count() + 3;
+                        host.show(opencode_verification_screen(&[&literal], end));
+                        until_written(host, program.len());
 
-                            let poll_timestamp = if matches!(case, AfterSubmit::ClearAfterPoll) {
-                                let polled =
-                                    poll_messages(&host.fixture.conn, run.member_id).unwrap();
-                                assert_eq!(polled.len(), 1, "{name}");
-                                assert_eq!(polled[0].message_id, id, "{name}");
-                                assert_eq!(polled[0].text, body, "{name}");
-                                Some(polled[0].status_timestamp.clone())
-                            } else {
-                                None
-                            };
-                            match case {
-                                AfterSubmit::Clear | AfterSubmit::ClearAfterPoll => {
-                                    host.show(idle.clone());
-                                }
-                                AfterSubmit::ClearAfterResize => {
-                                    for rows in [20, 39, 39] {
-                                        host.transport
-                                            .resize(&mut host.pty, TerminalSize { rows, cols: 120 })
-                                            .unwrap();
-                                        assert!(
-                                            turn(host).is_none(),
-                                            "{name}: resize to {rows} without child bytes is not submit evidence"
-                                        );
-                                        assert_eq!(
-                                            get_message(&host.fixture.conn, id).unwrap().status,
-                                            MessageStatus::InputRequired,
-                                            "{name}: resize to {rows} leaves the message pending"
-                                        );
-                                    }
-                                    host.show(idle.clone());
-                                }
-                                AfterSubmit::Retained(blank_rows) => {
-                                    let mut contents = vec![literal.as_str()];
-                                    contents.extend(std::iter::repeat_n("", blank_rows));
-                                    let cursor_col = if blank_rows == 0 { end } else { 3 };
-                                    host.show(opencode_verification_screen(&contents, cursor_col));
-                                }
-                                AfterSubmit::TransientClear => {
-                                    host.show(idle.clone());
+                        let poll_timestamp = if matches!(case, AfterSubmit::ClearAfterPoll) {
+                            let polled = poll_messages(&host.fixture.conn, run.member_id).unwrap();
+                            assert_eq!(polled.len(), 1, "{name}");
+                            assert_eq!(polled[0].message_id, id, "{name}");
+                            assert_eq!(polled[0].text, body, "{name}");
+                            Some(polled[0].status_timestamp.clone())
+                        } else {
+                            None
+                        };
+                        match case {
+                            AfterSubmit::Clear | AfterSubmit::ClearAfterPoll => {
+                                host.show(idle.clone());
+                            }
+                            AfterSubmit::ClearAfterResize => {
+                                for rows in [20, 40, 40] {
+                                    host.transport
+                                        .resize(&mut host.pty, TerminalSize { rows, cols: 120 })
+                                        .unwrap();
                                     assert!(
                                         turn(host).is_none(),
-                                        "{name}: the first clear is provisional"
+                                        "{name}: resize to {rows} without child bytes is not submit evidence"
                                     );
-                                    host.clock.advance(Duration::from_millis(20));
-                                    host.show(opencode_verification_screen(&[&literal, ""], 3));
+                                    assert_eq!(
+                                        get_message(&host.fixture.conn, id).unwrap().status,
+                                        MessageStatus::InputRequired,
+                                        "{name}: resize to {rows} leaves the message pending"
+                                    );
                                 }
-                                AfterSubmit::ClearAtExpiry => {
-                                    host.clock.advance(Duration::from_secs(2));
-                                    host.show(idle.clone());
-                                }
+                                host.show(idle.clone());
                             }
+                            AfterSubmit::Retained(blank_rows) => {
+                                let mut contents = vec![literal.as_str()];
+                                contents.extend(std::iter::repeat_n("", blank_rows));
+                                let cursor_col = if blank_rows == 0 { end } else { 3 };
+                                host.show(opencode_verification_screen(&contents, cursor_col));
+                            }
+                            AfterSubmit::TransientClear => {
+                                host.show(idle.clone());
+                                assert!(
+                                    turn(host).is_none(),
+                                    "{name}: the first clear is provisional"
+                                );
+                                host.clock.advance(Duration::from_millis(20));
+                                host.show(opencode_verification_screen(&[&literal, ""], 3));
+                            }
+                            AfterSubmit::ClearAtExpiry => {
+                                let until = host.clock.now() + POST_SUBMIT_VERIFICATION;
+                                host.clock
+                                    .advance(POST_SUBMIT_VERIFICATION - Duration::from_millis(100));
+                                host.show(idle.clone());
+                                assert!(
+                                    turn(host).is_none(),
+                                    "{name}: the first clear is provisional"
+                                );
+                                host.clock
+                                    .advance(until.saturating_duration_since(host.clock.now()));
+                                host.show(idle.clone());
+                            }
+                        }
 
-                            let confirmed = matches!(
-                                case,
-                                AfterSubmit::Clear | AfterSubmit::ClearAfterPoll | AfterSubmit::ClearAfterResize
-                            );
-                            let redraw_interval = Duration::from_millis(50);
-                            let mut next_redraw = host.clock.now() + redraw_interval;
-                            let reply = (0..150)
-                                .find_map(|_| {
-                                    let reply = turn(host);
-                                    if reply.is_none() {
-                                        host.clock.advance(WAIT_STEP);
-                                        if confirmed && host.clock.now() >= next_redraw {
-                                            host.child_output(&idle);
-                                            next_redraw = host.clock.now() + redraw_interval;
-                                        }
+                        let confirmed = matches!(
+                            case,
+                            AfterSubmit::Clear
+                                | AfterSubmit::ClearAfterPoll
+                                | AfterSubmit::ClearAfterResize
+                        );
+                        let redraw_interval = Duration::from_millis(50);
+                        let mut next_redraw = host.clock.now() + redraw_interval;
+                        let reply = (0..150)
+                            .find_map(|_| {
+                                let reply = turn(host);
+                                if reply.is_none() {
+                                    host.clock.advance(WAIT_STEP);
+                                    if confirmed && host.clock.now() >= next_redraw {
+                                        host.child_output(&idle);
+                                        next_redraw = host.clock.now() + redraw_interval;
                                     }
-                                    reply
-                                })
-                                .unwrap_or_else(|| panic!("{name}: verification settles"));
-                            assert_eq!(reply.stage, SubmissionStage::Submitted, "{name}");
-                            assert_eq!(reply.input_id, None, "{name}");
-                            assert_eq!(host.pty.written, program, "{name}");
-                            assert_eq!(
-                                host.pty.offers,
-                                [literal.into_bytes(), b"\r".to_vec()],
-                                "{name}: one literal and one Enter"
-                            );
-                            host.drain();
-                            let (typings, notified): (i64, Option<String>) = host
+                                }
+                                reply
+                            })
+                            .unwrap_or_else(|| panic!("{name}: verification settles"));
+                        assert_eq!(reply.stage, SubmissionStage::Submitted, "{name}");
+                        assert_eq!(reply.input_id, None, "{name}");
+                        assert_eq!(host.pty.written, program, "{name}");
+                        assert_eq!(
+                            host.pty.offers,
+                            [literal.into_bytes(), b"\r".to_vec()],
+                            "{name}: one literal and one Enter"
+                        );
+                        host.drain();
+                        let (typings, notified): (i64, Option<String>) = host
                                 .fixture
                                 .conn
                                 .query_row(
@@ -7189,45 +7215,44 @@ mod tests {
                                     |row| Ok((row.get(0)?, row.get(1)?)),
                                 )
                                 .unwrap();
-                            assert_eq!(typings, 1, "{name}");
-                            let stored = get_message(&host.fixture.conn, id).unwrap();
-                            let events: Vec<String> = host.fixture.conn.prepare(
+                        assert_eq!(typings, 1, "{name}");
+                        let stored = get_message(&host.fixture.conn, id).unwrap();
+                        let events: Vec<String> = host.fixture.conn.prepare(
                                 "SELECT payload_json FROM member_runtime_events WHERE run_id=?1 AND kind='input_delivery_result' AND json_extract(payload_json,'$.message_id')=?2",
                             ).unwrap().query_map([run.run_id, id], |row| row.get(0))
                                 .unwrap().collect::<rusqlite::Result<_>>().unwrap();
-                            if !confirmed {
-                                assert_eq!(reply.status, SubmissionStatus::Uncertain, "{name}");
-                                assert_eq!(stored.status, MessageStatus::InputRequired, "{name}");
-                                assert_eq!(notified, None, "{name}");
-                                assert_eq!(events.len(), 1, "{name}");
-                                let event: serde_json::Value =
-                                    serde_json::from_str(&events[0]).unwrap();
-                                assert_eq!(event["input_id"], serde_json::Value::Null, "{name}");
-                                assert_eq!(event["stage"], "submitted", "{name}");
-                                assert_eq!(event["cause"]["kind"], "submit_unconfirmed", "{name}");
-                                let polled =
-                                    poll_messages(&host.fixture.conn, run.member_id).unwrap();
-                                assert_eq!(polled.len(), 1, "{name}");
-                                assert_eq!(polled[0].message_id, id, "{name}");
-                                assert_eq!(polled[0].text, body, "{name}");
-                            } else {
-                                assert_eq!(reply.status, SubmissionStatus::Accepted, "{name}");
-                                assert_eq!(stored.status, MessageStatus::Completed, "{name}");
-                                let stamp =
-                                    notified.expect("verified delivery stamps the notification");
-                                assert_eq!(
-                                    stored.status_timestamp.as_str(),
-                                    poll_timestamp.as_deref().unwrap_or(&stamp),
-                                    "{name}"
-                                );
-                                assert!(events.is_empty(), "{name}");
-                            }
-                            assert!(
-                                poll_messages(&host.fixture.conn, run.member_id)
-                                    .unwrap()
-                                    .is_empty(),
-                                "{name}: a subsequent poll returns nothing"
+                        if !confirmed {
+                            assert_eq!(reply.status, SubmissionStatus::Uncertain, "{name}");
+                            assert_eq!(stored.status, MessageStatus::InputRequired, "{name}");
+                            assert_eq!(notified, None, "{name}");
+                            assert_eq!(events.len(), 1, "{name}");
+                            let event: serde_json::Value =
+                                serde_json::from_str(&events[0]).unwrap();
+                            assert_eq!(event["input_id"], serde_json::Value::Null, "{name}");
+                            assert_eq!(event["stage"], "submitted", "{name}");
+                            assert_eq!(event["cause"]["kind"], "submit_unconfirmed", "{name}");
+                            let polled = poll_messages(&host.fixture.conn, run.member_id).unwrap();
+                            assert_eq!(polled.len(), 1, "{name}");
+                            assert_eq!(polled[0].message_id, id, "{name}");
+                            assert_eq!(polled[0].text, body, "{name}");
+                        } else {
+                            assert_eq!(reply.status, SubmissionStatus::Accepted, "{name}");
+                            assert_eq!(stored.status, MessageStatus::Completed, "{name}");
+                            let stamp =
+                                notified.expect("verified delivery stamps the notification");
+                            assert_eq!(
+                                stored.status_timestamp.as_str(),
+                                poll_timestamp.as_deref().unwrap_or(&stamp),
+                                "{name}"
                             );
+                            assert!(events.is_empty(), "{name}");
+                        }
+                        assert!(
+                            poll_messages(&host.fixture.conn, run.member_id)
+                                .unwrap()
+                                .is_empty(),
+                            "{name}: a subsequent poll returns nothing"
+                        );
                     });
                 }
             }
@@ -7272,10 +7297,13 @@ mod tests {
                         }
                         assert_eq!(host.hooks.count("before"), 2, "{change}: Enter is armed");
                         assert_eq!(host.pty.written, literal.as_bytes(), "{change}");
-                        let database_url = format!("sqlite:///{}", host.fixture.conn.path().unwrap());
+                        let database_url =
+                            format!("sqlite:///{}", host.fixture.conn.path().unwrap());
                         let placement = host.placement();
                         assert!(
-                            PaneLock::try_acquire(&database_url, &placement).unwrap().is_none(),
+                            PaneLock::try_acquire(&database_url, &placement)
+                                .unwrap()
+                                .is_none(),
                             "{change}: the final drain happens with the pane locked"
                         );
 
@@ -7289,14 +7317,22 @@ mod tests {
                         let reply = (0..100)
                             .find_map(|_| {
                                 let reply = turn(host);
-                                assert_eq!(host.pty.offers, [literal.as_bytes()], "{change}: never offers Enter");
+                                assert_eq!(
+                                    host.pty.offers,
+                                    [literal.as_bytes()],
+                                    "{change}: never offers Enter"
+                                );
                                 host.clock.advance(WAIT_STEP);
                                 reply
                             })
                             .unwrap_or_else(|| panic!("{change}: verification settles"));
                         assert_eq!(reply.status, SubmissionStatus::Uncertain, "{change}");
                         assert_eq!(reply.stage, SubmissionStage::Partial, "{change}");
-                        assert_eq!(reply.reason.as_deref(), Some("literal_mismatch"), "{change}");
+                        assert_eq!(
+                            reply.reason.as_deref(),
+                            Some("literal_mismatch"),
+                            "{change}"
+                        );
                     });
                 }
             }
@@ -7305,15 +7341,14 @@ mod tests {
             fn claude_sweep_preview_confirms_only_its_exact_native_queue_echo() {
                 use crate::runtime::preview::cue_preview_line;
 
+                let size = TerminalSize { rows: 9, cols: 89 };
                 with_profile_host(
                     ProfileCatalog::bundled().clone(),
                     Vec::new(),
                     HostProfile {
                         backend: CodingAgent::Claude,
-                        size: TerminalSize { rows: 9, cols: 89 },
-                        screen: "\x1b[?1049h\x1b[6;1H───\r\n❯\u{a0}\r\n───\x1b[7;3H"
-                            .as_bytes()
-                            .to_vec(),
+                        size,
+                        screen: staged_native_editor(CodingAgent::Claude, size, ""),
                         ..HostProfile::metadata()
                     },
                     |host| {
@@ -7340,11 +7375,14 @@ mod tests {
                                 .unwrap()
                                 .is_none()
                         );
+                        until_written(host, literal.len());
+                        host.show(staged_native_editor(CodingAgent::Claude, size, &literal));
                         until_written(host, program.len());
                         assert_eq!(host.pty.written, program);
 
+                        let border = "─".repeat(usize::from(size.cols));
                         let queued = |echo: &str| {
-                            format!("\x1b[2J\x1b[3;1H❯ {echo}\r\n  ⎿  Queued · ctrl+enter to send now\x1b[6;1H───\r\n❯\u{a0}Press up to edit queued messages\r\n───\x1b[7;3H").into_bytes()
+                            format!("\x1b[2J\x1b[3;1H\x1b[38;5;246m❯ {echo}\r\n  ⎿  Queued · ctrl+enter to send now\x1b[6;1H\x1b[38;5;244m{border}\x1b[0m\r\n\x1b[38;5;246m❯\u{a0}\x1b[0m\r\n\x1b[38;5;244m{border}\x1b[0m\r\n  ⏵⏵ auto mode on\x1b[7;3H").into_bytes()
                         };
                         for (name, screen) in [
                             (
@@ -7357,8 +7395,7 @@ mod tests {
                             ),
                             (
                                 "the retained draft",
-                                format!("\x1b[2J\x1b[6;1H───\r\n❯\u{a0}{literal}\r\n───\x1b[7;10H")
-                                    .into_bytes(),
+                                staged_native_editor(CodingAgent::Claude, size, &literal),
                             ),
                         ] {
                             host.show(screen);
@@ -7797,27 +7834,27 @@ mod tests {
             #[test]
             fn a_bundled_codex_preview_above_1024_bytes_is_pasted_whole_at_its_full_rung() {
                 use crate::coding_agent::catalog::LiteralFraming;
-                use crate::coding_agent::detector::test_support::bundled_screen;
-                use crate::coding_agent::detector::test_support::native_fixture_bytes;
+                use crate::coding_agent::detector::test_support::{
+                    bundled_screen, native_fixture_bytes,
+                };
                 use crate::runtime::preview::Rung;
                 use crate::runtime::preview::canonical_preview_line;
                 use crate::runtime::preview::select_rung;
 
-                const IDLE: &str = "codex-0.169.0-director-idle-empty-tmux-120-1";
-                let (_, file) = crate::coding_agent::catalog::test_support::bundled_file(IDLE);
-                let idle = &file["screens"][IDLE];
-                let dimension = |key: &str| u16::try_from(idle[key].as_u64().unwrap()).unwrap();
+                let size = TerminalSize {
+                    rows: 40,
+                    cols: 120,
+                };
                 with_profile_host(
                     ProfileCatalog::bundled().clone(),
                     Vec::new(),
                     HostProfile {
                         backend: CodingAgent::Codex,
-                        native_version: Some(idle["native_version"].as_str().unwrap()),
-                        size: TerminalSize {
-                            rows: dimension("rows"),
-                            cols: dimension("cols"),
-                        },
-                        screen: native_fixture_bytes(&bundled_screen(IDLE)),
+                        native_version: Some("0.177.3"),
+                        size,
+                        screen: native_fixture_bytes(&bundled_screen(
+                            "codex-0.177.3-composer-259-tmux-member-clear-120",
+                        )),
                         ..HostProfile::metadata()
                     },
                     |host| {
@@ -7865,6 +7902,8 @@ mod tests {
                                 .unwrap()
                                 .is_none()
                         );
+                        until_written(host, program.len() - 1);
+                        host.show(staged_native_editor(CodingAgent::Codex, size, &full));
                         until_written(host, program.len());
                         assert_eq!(
                             String::from_utf8_lossy(&host.pty.written),
@@ -8151,19 +8190,21 @@ mod tests {
             }
 
             #[test]
-            fn a_newly_opened_interaction_confirms_the_written_submit_key() {
+            fn a_newly_opened_interaction_without_editor_evidence_leaves_the_submit_unconfirmed() {
                 with_catalog_host(
                     permission_configured("plain", Value::Null),
                     encoded(),
                     |host| {
+                        host.confirm_submissions = false;
                         start(host, "prompt:interaction-confirmation", LITERAL);
                         until_written(host, encoded().len());
                         form(host);
-                        let reply = (0..64)
-                            .find_map(|_| turn(host))
-                            .expect("the new interaction confirms the submitted input");
-                        assert_eq!(reply.status, SubmissionStatus::Accepted);
-                        assert_eq!(stored(host, &reply).stop_cause, None);
+                        assert!(host.controller.active_episode_seq().is_some());
+                        assert!(turn(host).is_none());
+                        let reply = finish(host, false);
+                        assert_uncertain(host, &reply, storage::StopCause::SubmitUnconfirmed);
+                        assert_eq!(reply.stage, SubmissionStage::Submitted);
+                        assert_eq!(host.pty.written, encoded());
                     },
                 );
             }
@@ -9170,6 +9211,10 @@ mod tests {
                     host.type_human(b"\x1b[<0;10;20M");
                 }
 
+                fn unsupported_screen(host: &mut Host) {
+                    host.show(b"\x1b[2J\x1b[1;1Hunrecognized editor layout".to_vec());
+                }
+
                 struct StagedEvent {
                     name: &'static str,
                     armed: bool,
@@ -9212,7 +9257,13 @@ mod tests {
                         name: "a keystroke once the submit stage is armed",
                         armed: true,
                         event: keystroke,
-                        cause: None,
+                        cause: Some(storage::StopCause::LiteralMismatch),
+                    },
+                    StagedEvent {
+                        name: "an unsupported layout once the submit stage is armed",
+                        armed: true,
+                        event: unsupported_screen,
+                        cause: Some(storage::StopCause::ComposerUnreadable),
                     },
                     StagedEvent {
                         name: "a lone Escape during the settle",
@@ -9229,7 +9280,7 @@ mod tests {
                 ];
 
                 #[test]
-                fn only_an_appearing_interaction_or_a_literal_mismatch_stops_a_staged_write() {
+                fn the_final_drain_requires_a_complete_literal_with_clear_interaction_gates() {
                     for case in STAGED_EVENTS {
                         with_interaction_host(|host| {
                             host.confirm_submissions = false;
@@ -10873,15 +10924,6 @@ mod tests {
                 composer_catalog(|composer| composer["geometry"]["min_rows"] = json!(30))
             }
 
-            /// A `composer.text` that reads only typed rows, so the verified empty composer
-            /// selects no rule.
-            fn unselectable() -> ProfileCatalog {
-                composer_catalog(|composer| {
-                    composer["text"]["rule_ids"] =
-                        json!([crate::coding_agent::catalog::test_support::SYNTHETIC_TEXT_RULE]);
-                })
-            }
-
             fn with_geometry_host(catalog: ProfileCatalog, body: impl FnOnce(&mut Host)) {
                 with_profile_host_until(
                     catalog,
@@ -11117,25 +11159,24 @@ mod tests {
             }
 
             #[test]
-            fn a_preview_without_a_selected_rule_holds_and_keeps_its_stall_wait() {
-                with_geometry_host(unselectable(), |host| {
+            fn an_unsupported_layout_keeps_a_preview_pending_and_records_one_stall() {
+                with_geometry_host(catalog(), |host| {
+                    host.show(UNRELATED.to_vec());
                     let message = message(host, "held by an undescribed screen");
-                    hold_past_the_stall_bound(host, &message, "composer_geometry_unavailable");
-                    assert!(
-                        sweep_diagnostic_count(
-                            host,
-                            &format!(
-                                "preview delivery: message {} held: composer_geometry_unavailable",
-                                message.message_id
-                            ),
-                        ) > 0,
-                        "the hold is diagnosed"
+                    let mux = host.placement().backend;
+                    let diagnostic = format!(
+                        "composer message={} role=member backend=codex mux={mux} phase=admission stage=zero_bytes layout=unknown cursor=known before=unknown after=unsupported_layout framing=unknown settle_ms=1000 cause=composer_busy",
+                        message.message_id
                     );
+                    assert_eq!(held(host, &message), "composer_busy");
+                    assert_eq!(sweep_diagnostic_count(host, &diagnostic), 0);
+                    hold_past_the_stall_bound(host, &message, "composer_busy");
                     assert_eq!(
                         preview_stalls(host, message.message_id),
                         1,
-                        "only a profile correction resolves it, so the wait runs"
+                        "an unsupported layout at normal size uses the stall timer"
                     );
+                    assert_eq!(sweep_diagnostic_count(host, &diagnostic), 1);
                 });
             }
 
@@ -11172,12 +11213,13 @@ mod tests {
             }
 
             #[test]
-            fn a_prompt_without_a_selected_rule_queues_under_geometry_unavailable() {
-                with_geometry_host(unselectable(), |host| {
+            fn a_prompt_in_an_unsupported_layout_queues_as_composer_busy() {
+                with_geometry_host(catalog(), |host| {
+                    host.show(UNRELATED.to_vec());
                     let id = queued(
                         host,
                         host.request("prompt:unselectable"),
-                        "composer_geometry_unavailable",
+                        "composer_busy",
                     );
                     hold_turns(host);
                     assert!(host.pty.offers.is_empty(), "{:?}", host.pty.offers);
@@ -12418,10 +12460,11 @@ mod tests {
                     };
                     host.drain();
                     if composer_selected {
-                        assert!(matches!(
+                        assert_eq!(
                             host.controller.health(&host.writer).eligibility,
-                            InputEligibility::ComposerEmpty
-                        ));
+                            InputEligibility::ComposerEmpty,
+                            "{backend:?} {native_version:?} at {size:?}: the host starts with an admissible editor"
+                        );
                     }
                     host
                 }
@@ -12809,21 +12852,20 @@ mod tests {
         pub(super) fn with_opencode_inspection(
             body: impl FnOnce(&mut Host, Arc<AtomicUsize>, Arc<AtomicBool>),
         ) {
+            use crate::runtime::input::tests::ordinary_prompt::composer_reliability::opencode_verification_screen_with_width;
+
+            let size = crate::runtime::TerminalSize {
+                rows: 36,
+                cols: 120,
+            };
             with_profile_host(
                 ProfileCatalog::bundled().clone(),
                 b"\r".to_vec(),
                 HostProfile {
                     backend: crate::coding_agent::CodingAgent::Opencode,
                     native_version: Some("2.1.4"),
-                    size: crate::runtime::TerminalSize {
-                        rows: 36,
-                        cols: 120,
-                    },
-                    screen: native_fixture_bytes(
-                        &crate::coding_agent::detector::test_support::bundled_screen(
-                            "opencode-2.1.4-idle-composer-1",
-                        ),
-                    ),
+                    size,
+                    screen: opencode_verification_screen_with_width(size.cols, &[""], 3),
                     ..HostProfile::metadata()
                 },
                 |h| with_counted_tokens(h, body),

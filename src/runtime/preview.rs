@@ -291,7 +291,7 @@ mod tests {
             .expect("a one-scalar excerpt fits");
         assert!(longest > gap, "an excerpt past the word-wrap gap fits");
         assert_eq!(
-            longest_compact(&message, fits),
+            longest_compact(&message, &inline_body(&message).unwrap(), fits),
             Some(compact_preview_line(&message, longest))
         );
     }
