@@ -9873,6 +9873,8 @@ mod tests {
             SetBuffer,
         }
 
+        type SubmitProbe = Box<dyn FnOnce(Duration) -> Result<(), RunError>>;
+
         /// The Director's tmux pane behind a fake `tmux` binary: it answers the capture
         /// commands from its modelled screen, appends literal keys to its composer and empties
         /// the composer on the submit key.
@@ -9890,6 +9892,7 @@ mod tests {
             type_not_started: bool,
             poll_on_capture: Option<(String, i64)>,
             after_capture: Option<Box<dyn FnOnce()>>,
+            before_submit: Option<SubmitProbe>,
             human_key_after_type: Option<&'static str>,
             /// A database the pane locks exclusively when the submit key arrives, as a
             /// concurrent writer that takes the lock between submission and the stamp.
@@ -10089,6 +10092,7 @@ mod tests {
                     type_not_started: false,
                     poll_on_capture: None,
                     after_capture: None,
+                    before_submit: None,
                     human_key_after_type: None,
                     lock_on_submit: None,
                     held_lock: None,
@@ -10316,7 +10320,16 @@ mod tests {
                 }
             }
 
-            fn run_for(&self, argv: &[String], _: Duration) -> Result<String, RunError> {
+            fn run_for(&self, argv: &[String], timeout: Duration) -> Result<String, RunError> {
+                if argv[0] == "tmux"
+                    && argv.get(3).is_some_and(|arg| arg == "send-keys")
+                    && argv.get(6).is_some_and(|arg| arg == "-H")
+                {
+                    let before_submit = self.state().before_submit.take();
+                    if let Some(probe) = before_submit {
+                        probe(timeout)?;
+                    }
+                }
                 let response = self.run(argv);
                 if argv[3] == "capture-pane" && response.is_ok() {
                     let after_capture = self.state().after_capture.take();
@@ -13985,6 +13998,121 @@ mod tests {
                 assert_eq!(run.typings(id), 2);
                 assert!(run.notified(id));
                 assert_eq!(run.parked_until(id), None);
+            }
+
+            #[test]
+            fn a_late_director_key_excludes_poll_until_verification_begins() {
+                use crate::broker::messaging::{get_message, poll_messages};
+
+                let (mut run, mut sweep, message) = parked("poll at the final Director key", clip);
+                let id = message.message_id;
+                let recipient = message.to_member_id;
+                let path = run.fixture.conn.path().unwrap().to_owned();
+                let polled = Rc::new(RefCell::new(None));
+                let observed = polled.clone();
+                let pane = run.pane.clone();
+                run.pane.state().before_submit = Some(Box::new(move |_| {
+                    let rival = rusqlite::Connection::open(path).unwrap();
+                    rival.busy_timeout(Duration::ZERO).unwrap();
+                    let outcome = poll_messages(&rival, recipient);
+                    assert!(
+                        matches!(outcome, Err(crate::error::CafleetError::DatabaseBusy(_))),
+                        "the final reservation check excludes poll through the key: {outcome:?}"
+                    );
+                    pane.state().after_capture = Some(Box::new(move || {
+                        let messages = poll_messages(&rival, recipient)
+                            .expect("verification starts after the write transaction ends");
+                        assert_eq!(messages.len(), 1);
+                        assert_eq!(messages[0].message_id, id);
+                        *observed.borrow_mut() = messages.into_iter().next();
+                    }));
+                    Ok(())
+                }));
+                reveal(&mut run.pane.state());
+                run.tick_for(&mut sweep, 1);
+                assert_eq!(run.pane.submits(), 0);
+                run.tick(&mut sweep);
+
+                let consumed = polled
+                    .borrow_mut()
+                    .take()
+                    .expect("poll won during verification");
+                assert_eq!(consumed.text, message.text);
+                assert_eq!(get_message(&run.fixture.conn, id).unwrap(), consumed);
+                assert!(
+                    poll_messages(&run.fixture.conn, recipient)
+                        .unwrap()
+                        .is_empty()
+                );
+                assert_eq!(run.pane.submits(), 1);
+                assert_eq!(run.pane.typed_literals(), line(&message));
+                assert_eq!(run.typings(id), 1);
+                assert_eq!(run.parked_until(id), None);
+            }
+
+            #[test]
+            fn a_slow_late_director_key_times_out_at_the_park_expiry() {
+                use std::cell::Cell;
+
+                let remaining = Duration::from_millis(600);
+                let response_delay = Duration::from_millis(900);
+                for (name, utc_first) in [("monotonic time", false), ("stored UTC", true)] {
+                    let (mut run, mut sweep, message) = parked("a delayed late Director key", clip);
+                    let id = message.message_id;
+                    reveal(&mut run.pane.state());
+                    run.tick_for(&mut sweep, 1);
+                    assert_eq!(run.pane.submits(), 0, "{name}");
+                    let park = sweep.parked.as_ref().expect("a live park");
+                    let utc_expiry =
+                        chrono::DateTime::parse_from_rfc3339(&park.reservation.parked_until)
+                            .unwrap()
+                            .with_timezone(&chrono::Utc);
+                    let (now, utc) = if utc_first {
+                        (
+                            run.clock.now(),
+                            utc_expiry - chrono::Duration::from_std(remaining).unwrap(),
+                        )
+                    } else {
+                        (park.until - remaining, run.clock.wall_now())
+                    };
+                    run.clock = Arc::new(TestClock::starting_at(now).with_wall_origin(utc));
+                    sweep.clock = run.clock.clone();
+
+                    let called = Rc::new(Cell::new(false));
+                    let invoked = called.clone();
+                    let clock = run.clock.clone();
+                    run.pane.state().before_submit = Some(Box::new(move |timeout| {
+                        invoked.set(true);
+                        clock.advance(timeout.min(response_delay));
+                        if timeout < response_delay {
+                            Err(RunError::Timeout)
+                        } else {
+                            Ok(())
+                        }
+                    }));
+                    run.tick(&mut sweep);
+
+                    assert!(
+                        called.get(),
+                        "{name}: the command runner receives a bounded key attempt"
+                    );
+                    assert_eq!(
+                        run.pane.submits(),
+                        0,
+                        "{name}: the key times out before reaching the pane"
+                    );
+                    assert!(!run.notified(id), "{name}");
+                    assert_eq!(run.typings(id), 1, "{name}");
+                    assert_eq!(run.pane.typed_literals(), line(&message), "{name}");
+                    let polled = crate::broker::messaging::poll_messages(
+                        &run.fixture.conn,
+                        message.to_member_id,
+                    )
+                    .unwrap();
+                    assert_eq!(polled.len(), 1, "{name}");
+                    assert_eq!(polled[0].message_id, id, "{name}");
+                    assert_eq!(polled[0].text, message.text, "{name}");
+                }
             }
 
             #[test]

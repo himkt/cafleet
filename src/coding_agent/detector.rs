@@ -3820,6 +3820,105 @@ mod tests {
         }
 
         #[test]
+        fn codex_suggestion_with_a_painted_suffix_cannot_admit_or_confirm_delivery() {
+            use super::super::{
+                ComposerContext, ComposerOccupancy, ComposerPhase, ComposerSource, ExpectedComposer,
+            };
+            use crate::coding_agent::catalog::ComposerOperation;
+
+            let backend = CodingAgent::Codex;
+            let catalog = ProfileCatalog::bundled();
+            let detector = Detector::new(catalog, backend, None);
+            let capability = catalog.director_delivery(backend).unwrap();
+            let mut lines = vec![String::new(); 44];
+            lines[43] = codex_footer();
+            let expected = ExpectedComposer {
+                chunks: &["delivered literal"],
+                require_visible_literal: false,
+            };
+            let suggestion = "Ask Codex to do anything";
+            let padding = " ".repeat(120 - 2 - suggestion.len() - 1);
+            let plain_edge = format!("{padding} ");
+            let inverse_edge = format!("{padding}\x1b[7m \x1b[0m");
+            for (name, suffix, empty) in [
+                ("suggestion only", "", true),
+                ("suggestion with typed paint", "\x1b[7m \x1b[0m", false),
+                (
+                    "ordinary space before typed paint",
+                    " \x1b[7m \x1b[0m",
+                    false,
+                ),
+                ("italic suffix", "\x1b[3m \x1b[0m", false),
+                ("underlined suffix", "\x1b[4m \x1b[0m", false),
+                (
+                    "plain padding through the last cell",
+                    plain_edge.as_str(),
+                    true,
+                ),
+                (
+                    "inverse space at the last cell",
+                    inverse_edge.as_str(),
+                    false,
+                ),
+            ] {
+                lines[41] = format!("\x1b[1m›\x1b[0m \x1b[2m{suggestion}\x1b[0m{suffix}");
+                for (source_name, source, cursor, mode) in [
+                    (
+                        "member at the prompt",
+                        ComposerSource::Member,
+                        Some((41, 2)),
+                        Some(true),
+                    ),
+                    (
+                        "cursorless Director",
+                        ComposerSource::Director(capability),
+                        None,
+                        None,
+                    ),
+                ] {
+                    let screen = replay(&lines, 44, 0, cursor, mode);
+                    let admission = detector
+                        .inspect_composer(
+                            &screen,
+                            ComposerContext {
+                                source,
+                                phase: ComposerPhase::Admission,
+                                operation: ComposerOperation::Prompt,
+                                fit_cols: screen.cols,
+                                expected: None,
+                            },
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        admission.observation.kind == ObservationKind::ComposerEmpty,
+                        empty,
+                        "{name}: {source_name} admission"
+                    );
+                    let verification = detector
+                        .inspect_composer(
+                            &screen,
+                            ComposerContext {
+                                source,
+                                phase: ComposerPhase::Verify,
+                                operation: ComposerOperation::Prompt,
+                                fit_cols: screen.cols,
+                                expected: Some(expected),
+                            },
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        matches!(
+                            verification.occupancy,
+                            ComposerOccupancy::Empty | ComposerOccupancy::Suggestion
+                        ) || verification.structural_bare_clear(),
+                        empty,
+                        "{name}: {source_name} verification"
+                    );
+                }
+            }
+        }
+
+        #[test]
         fn codex_paired_rules_require_matching_borders_and_native_status() {
             let ruler =
                 |color, columns| format!("\x1b[38;5;{color}m{}\x1b[0m", "─".repeat(columns));

@@ -10657,9 +10657,22 @@ mod tests {
             cursor_col: Option<u16>,
             mode: ComposerMode,
         ) -> ComposerText {
+            measured_text_with_margin(rows, cursor_col, mode, 2)
+        }
+
+        fn measured_text_with_margin(
+            rows: &[&str],
+            cursor_col: Option<u16>,
+            mode: ComposerMode,
+            margin_columns: u16,
+        ) -> ComposerText {
             let mut definition = box_definition("char");
-            definition["codex"]["profile"]["capabilities"]["composer"]["text"]["mode_prefix"] =
-                json!("!");
+            let composer = &mut definition["codex"]["profile"]["capabilities"]["composer"];
+            composer["geometry"]["margin_columns"] = json!(margin_columns);
+            let text = &mut composer["text"];
+            text["mode_prefix"] = json!("!");
+            text["placeholders"][0]["pattern"] =
+                json!(r"\[Pasted (?:Content )?(?P<count>[0-9]+) chars\]");
             let catalog = load(&definition).unwrap();
             let profile = catalog.profile(CodingAgent::Codex).unwrap();
             let rule = profile
@@ -10746,6 +10759,34 @@ mod tests {
                     Contradicts,
                 ),
                 (
+                    "an ordinary space before reverse video on a cursorless row",
+                    "> draft \x1b[7m \x1b[0m",
+                    None,
+                    "draft",
+                    Contradicts,
+                ),
+                (
+                    "a matching cursor before an ordinary space and reverse video",
+                    "> draft \x1b[7m \x1b[0m",
+                    Some(7),
+                    "draft",
+                    Contradicts,
+                ),
+                (
+                    "italic trailing space on a cursorless row",
+                    "> draft\x1b[3m \x1b[0m",
+                    None,
+                    "draft",
+                    Contradicts,
+                ),
+                (
+                    "underlined trailing space past a matching cursor",
+                    "> draft\x1b[4m \x1b[0m",
+                    Some(7),
+                    "draft",
+                    Contradicts,
+                ),
+                (
                     "Unicode spaces are visible content",
                     "> draft\u{a0}\u{3000}",
                     None,
@@ -10770,6 +10811,50 @@ mod tests {
         }
 
         #[test]
+        fn reverse_video_at_the_painted_edge_counts_only_in_the_editable_span() {
+            let padding = " ".repeat(72);
+            let inverse_edge = format!("> draft{padding}\x1b[7m \x1b[0m");
+            let padded_edge = format!("> draft{padding} ");
+            for (name, row, margin, matches) in [
+                ("plain padding through the last cell", &padded_edge, 2, true),
+                (
+                    "inverse video on the last editable cell",
+                    &inverse_edge,
+                    2,
+                    false,
+                ),
+                (
+                    "inverse video in a gutter outside the editable span",
+                    &inverse_edge,
+                    3,
+                    true,
+                ),
+            ] {
+                for cursor in [None, Some(7)] {
+                    let text =
+                        measured_text_with_margin(&[row], cursor, ComposerMode::Chat, margin);
+                    let result =
+                        text.compare_operation(&["draft"], ComposerOperation::Prompt, true);
+                    if matches {
+                        assert_eq!(
+                            result,
+                            CompareOutcome::Complete,
+                            "{name}: cursor={cursor:?}"
+                        );
+                    } else {
+                        assert!(
+                            matches!(
+                                result,
+                                CompareOutcome::Contradicts | CompareOutcome::Unreadable
+                            ),
+                            "{name}: cursor={cursor:?}, {result:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
         fn measured_paste_tokens_respect_visible_text_counts_and_chunk_boundaries() {
             use CompareOutcome::{Complete, Contradicts, Unreadable};
 
@@ -10780,7 +10865,7 @@ mod tests {
                 CompareOutcome,
                 CompareOutcome,
             );
-            let cases: [PasteCase<'_>; 8] = [
+            let cases: [PasteCase<'_>; 11] = [
                 (
                     "exact quoted placeholder",
                     "> quote [Pasted 42 chars] literally",
@@ -10824,6 +10909,27 @@ mod tests {
                     Unreadable,
                 ),
                 (
+                    "a closed placeholder with an unknown count",
+                    "> [Pasted Content ? chars]",
+                    &["staged literal"],
+                    Unreadable,
+                    Unreadable,
+                ),
+                (
+                    "an exact visible quote of a closed placeholder with an unknown count",
+                    "> [Pasted Content ? chars]",
+                    &["[Pasted Content ? chars]"],
+                    Complete,
+                    Complete,
+                ),
+                (
+                    "a closed placeholder with a recognized but different numeric count",
+                    "> [Pasted Content 2 chars]",
+                    &["日本語"],
+                    Contradicts,
+                    Contradicts,
+                ),
+                (
                     "a lines placeholder covers a whole chunk",
                     "> 前[Pasted text #1: 2 lines]後",
                     &["前", "一\n二", "後"],
@@ -10852,6 +10958,40 @@ mod tests {
                         "{name}: require_visible_literal={require_visible_literal}"
                     );
                 }
+            }
+        }
+
+        #[test]
+        fn measured_paste_tokens_only_consume_counts_across_proven_soft_wraps() {
+            let body = "日".repeat(1200);
+            let prefix = "x".repeat(67);
+            let first_row = format!("> {prefix}[Pasted Con");
+            let hard_split = measured_text(
+                &["> [Pasted Con", "  tent 1200 chars]"],
+                None,
+                ComposerMode::Chat,
+            );
+            assert_ne!(
+                hard_split.compare_operation(&[&body], ComposerOperation::Prompt, false),
+                CompareOutcome::Complete,
+                "the visible halves fit on one row"
+            );
+
+            let soft_wrap = measured_text(
+                &[&first_row, "  tent 1200 chars]"],
+                None,
+                ComposerMode::Chat,
+            );
+            let chunks = [prefix.as_str(), body.as_str()];
+            for (visible_only, expected) in [
+                (false, CompareOutcome::Complete),
+                (true, CompareOutcome::Unreadable),
+            ] {
+                assert_eq!(
+                    soft_wrap.compare_operation(&chunks, ComposerOperation::Prompt, visible_only),
+                    expected,
+                    "the placeholder wraps at the physical margin, visible_only={visible_only}"
+                );
             }
         }
 

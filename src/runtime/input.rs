@@ -7887,6 +7887,166 @@ mod tests {
             }
 
             #[test]
+            fn a_parked_member_withholds_the_key_when_utc_expires_before_monotonic_time() {
+                for during_final_check in [false, true] {
+                    assert_parked_member_utc_expiry(during_final_check);
+                }
+            }
+
+            fn assert_parked_member_utc_expiry(during_final_check: bool) {
+                use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+                use std::sync::atomic::{AtomicBool, Ordering};
+
+                struct RolloverClock {
+                    monotonic: Arc<TestClock>,
+                    wall_shift: chrono::TimeDelta,
+                    rolled_over: Arc<AtomicBool>,
+                }
+
+                impl Clock for RolloverClock {
+                    fn now(&self) -> Instant {
+                        self.monotonic.now()
+                    }
+
+                    fn wall_now(&self) -> chrono::DateTime<chrono::Utc> {
+                        let wall = self.monotonic.wall_now();
+                        if self.rolled_over.load(Ordering::SeqCst) {
+                            wall + self.wall_shift
+                        } else {
+                            wall
+                        }
+                    }
+
+                    fn monotonic_sample(&self) -> Result<crate::time::MonotonicSample> {
+                        self.monotonic.monotonic_sample()
+                    }
+
+                    fn sleep(&self, duration: Duration) {
+                        self.monotonic.sleep(duration);
+                    }
+
+                    fn shutdown_unit(&self) -> Duration {
+                        self.monotonic.shutdown_unit()
+                    }
+
+                    fn kind(&self) -> crate::time::ClockKind {
+                        self.monotonic.kind()
+                    }
+                }
+
+                with_opencode_composer(|host| {
+                    let run = host.fixture.run.clone();
+                    let message = crate::broker::send_message(
+                        &mut host.fixture.conn,
+                        run.director_member_id,
+                        run.member_id,
+                        "an expired parked member preview",
+                    )
+                    .unwrap();
+                    let id = message.message_id;
+                    let literal = crate::runtime::preview::canonical_preview_line(&message);
+                    host.pty
+                        .expect_program([literal.as_bytes(), b"\r"].concat());
+                    assert!(
+                        host.coordinator
+                            .handle_preview(
+                                &mut host.fixture.conn,
+                                &message,
+                                &host.controller,
+                                host.until
+                            )
+                            .unwrap()
+                            .is_none()
+                    );
+                    until_written(host, literal.len());
+                    host.show(b"\x1b[2J\x1b[1;1Htemporarily unreadable editor".to_vec());
+                    let expiry = (0..100)
+                        .find_map(|_| {
+                            assert!(turn(host).is_none());
+                            host.clock.advance(WAIT_STEP);
+                            storage::preview_parked_until(&host.fixture.conn, id).unwrap()
+                        })
+                        .expect("the unreadable preview parks");
+                    host.show(opencode_verification_screen(
+                        &[&literal],
+                        literal.chars().count() + 3,
+                    ));
+                    for _ in 0..100 {
+                        if host.pending_snapshot().4 == InputPhase::Armed {
+                            break;
+                        }
+                        assert!(turn(host).is_none());
+                        host.clock.advance(WAIT_STEP);
+                    }
+                    assert!(host.pending_snapshot().4 == InputPhase::Armed);
+                    let late = host
+                        .coordinator
+                        .pending
+                        .as_ref()
+                        .unwrap()
+                        .composer()
+                        .unwrap()
+                        .late
+                        .as_ref()
+                        .expect("the armed key retains the park");
+                    assert!(host.clock.now() < late.until);
+                    assert!(host.clock.wall_stamp() < expiry);
+                    let shifted_wall = chrono::DateTime::parse_from_rfc3339(&expiry)
+                        .unwrap()
+                        .with_timezone(&chrono::Utc);
+                    let rolled_over = Arc::new(AtomicBool::new(!during_final_check));
+                    host.coordinator.services.clock = Arc::new(RolloverClock {
+                        monotonic: host.clock.clone(),
+                        wall_shift: shifted_wall - host.clock.wall_now(),
+                        rolled_over: rolled_over.clone(),
+                    });
+                    if during_final_check {
+                        let clock_signal = rolled_over.clone();
+                        host.fixture
+                            .conn
+                            .authorizer(Some(move |context: AuthContext<'_>| {
+                                if matches!(
+                                    context.action,
+                                    AuthAction::Read {
+                                        table_name: "messages",
+                                        column_name: "preview_parked_until",
+                                    }
+                                ) {
+                                    clock_signal.store(true, Ordering::SeqCst);
+                                }
+                                Authorization::Allow
+                            }))
+                            .unwrap();
+                    }
+                    host.drain();
+                    let reply = host.try_advance();
+                    if during_final_check {
+                        host.fixture
+                            .conn
+                            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+                            .unwrap();
+                    }
+                    let _reply = reply.unwrap();
+                    assert!(
+                        rolled_over.load(Ordering::SeqCst),
+                        "the final reservation read triggered the UTC rollover"
+                    );
+                    assert_eq!(
+                        host.pty.offers,
+                        [literal.as_bytes()],
+                        "no Enter at UTC expiry (rollover inside final check: {during_final_check})"
+                    );
+                    assert_eq!(storage::preview_typings(&host.fixture.conn, id).unwrap(), 1);
+                    let polled =
+                        crate::broker::messaging::poll_messages(&host.fixture.conn, run.member_id)
+                            .unwrap();
+                    assert_eq!(polled.len(), 1);
+                    assert_eq!(polled[0].message_id, id);
+                    assert_eq!(polled[0].text, message.text);
+                });
+            }
+
+            #[test]
             fn opencode_preview_revalidates_the_literal_after_the_submit_stage_is_armed() {
                 for change in ["extra character", "extra blank row"] {
                     with_opencode_composer(|host| {
