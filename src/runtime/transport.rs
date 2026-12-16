@@ -479,6 +479,7 @@ impl Transport {
         let effective = guard.begin_write(self, bytes, deadline)?;
         self.invalidate_input_drain();
         check_deadline(self.clock.now(), effective)?;
+        guard.check_park_expiry()?;
         guard.mark_io_possible();
         let result = pty.try_write(bytes);
         let recorded = guard.record_write_result(&result, bytes.len());

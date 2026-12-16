@@ -1956,6 +1956,15 @@ enum DirectorParkEnd {
     Consumed,
 }
 
+enum DirectorParkWrite {
+    Waiting,
+    Expired,
+    Superseded,
+    Consumed,
+    Submitted,
+    WriteFailed,
+}
+
 enum DirectorParkSettlement {
     Pending,
     Consumed,
@@ -2531,9 +2540,9 @@ impl DirectorSweep {
                 return Ok(());
             }
         }
-        let expired =
-            || clock.now() >= park.until || clock.wall_stamp() >= park.reservation.parked_until;
-        if expired() {
+        let wall_until = crate::time::parse_lenient(&park.reservation.parked_until)
+            .expect("the parked expiry was stored as a UTC timestamp");
+        if clock.now() >= park.until || clock.wall_now() >= wall_until {
             self.end_park(
                 conn,
                 storage_until(deadline),
@@ -2599,50 +2608,34 @@ impl DirectorSweep {
                 return Ok(());
             }
         };
-        if stopped() {
-            return Ok(());
-        }
-        let rechecked = self.with_storage_deadline(conn, storage_until(deadline), |conn| {
-            let tx = conn.transaction()?;
-            storage::validate_owner(&tx, &self.run.owner())?;
-            let status = park.reservation.status(&tx)?;
-            let target = director_target(&tx, &self.run, &self.catalog)?;
-            tx.commit()?;
-            Ok((status, target))
-        });
-        match rechecked {
-            Ok((None, _)) => {
-                self.parked = None;
-                return Ok(());
-            }
-            Ok((Some(broker::MessageStatus::Completed), _)) => {
-                self.end_park(conn, storage_until(deadline), DirectorParkEnd::Consumed);
-                return Ok(());
-            }
-            Ok((Some(broker::MessageStatus::InputRequired), Some(head)))
-                if head.message.message_id == message_id && head.placement == park.placement => {}
-            Ok(_) => return Ok(()),
-            Err(_) => {
-                self.storage_hold(message_id);
-                return Ok(());
-            }
-        }
-        if expired() {
-            self.end_park(
-                conn,
-                storage_until(deadline),
-                DirectorParkEnd::Uncertain(park.cause),
-            );
-            return Ok(());
-        }
-        if stopped()
-            || deadline.saturating_duration_since(clock.now())
-                < DIRECTOR_VERIFICATION + DIRECTOR_WRITE_MARGIN
-        {
-            return Ok(());
-        }
         let outcome =
-            self.submit_and_verify(&pane, &park.preview, &locked.inspection, deadline, &stopped);
+            match self.write_parked_submit(conn, &pane, &park, deadline, wall_until, &stopped) {
+                Ok(DirectorParkWrite::Waiting) => return Ok(()),
+                Ok(DirectorParkWrite::Expired) => {
+                    self.end_park(
+                        conn,
+                        storage_until(deadline),
+                        DirectorParkEnd::Uncertain(park.cause),
+                    );
+                    return Ok(());
+                }
+                Ok(DirectorParkWrite::Superseded) => {
+                    self.parked = None;
+                    return Ok(());
+                }
+                Ok(DirectorParkWrite::Consumed) => {
+                    self.end_park(conn, storage_until(deadline), DirectorParkEnd::Consumed);
+                    return Ok(());
+                }
+                Ok(DirectorParkWrite::Submitted) => {
+                    self.verify_submit(&pane, &park.preview, &locked.inspection, deadline, &stopped)
+                }
+                Ok(DirectorParkWrite::WriteFailed) => DirectorOutcome::Uncertain("write_failed"),
+                Err(_) => {
+                    self.storage_hold(message_id);
+                    return Ok(());
+                }
+            };
         match outcome {
             DirectorOutcome::Delivered { .. } => {
                 self.end_park(
@@ -2665,6 +2658,65 @@ impl DirectorSweep {
         }
         drop(lock);
         Ok(())
+    }
+
+    fn write_parked_submit(
+        &self,
+        conn: &mut Connection,
+        pane: &DirectorPane<'_>,
+        park: &DirectorPark,
+        deadline: Instant,
+        wall_until: chrono::DateTime<chrono::Utc>,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<DirectorParkWrite> {
+        let previous_timeout: u32 = conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
+        conn.busy_timeout(Duration::ZERO)?;
+        let result = (|| {
+            // Poll uses a separate connection and does not take the pane lock.
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            storage::validate_owner(&tx, &self.run.owner())?;
+            match park.reservation.status(&tx)? {
+                None => return Ok(DirectorParkWrite::Superseded),
+                Some(broker::MessageStatus::Completed) => return Ok(DirectorParkWrite::Consumed),
+                Some(broker::MessageStatus::InputRequired) => {}
+            }
+            let target = director_target(&tx, &self.run, &self.catalog)?;
+            if !target.is_some_and(|head| {
+                head.message.message_id == park.reservation.message_id
+                    && head.placement == park.placement
+            }) || stopped()
+            {
+                return Ok(DirectorParkWrite::Waiting);
+            }
+            let real_now = Instant::now();
+            let now = self.clock.now();
+            let wall_remaining = (wall_until - self.clock.wall_now())
+                .to_std()
+                .unwrap_or(Duration::ZERO);
+            let park_remaining = wall_remaining.min(park.until.saturating_duration_since(now));
+            if park_remaining.is_zero() {
+                return Ok(DirectorParkWrite::Expired);
+            }
+            let attempt_remaining = deadline.saturating_duration_since(now);
+            if attempt_remaining < DIRECTOR_VERIFICATION + DIRECTOR_WRITE_MARGIN {
+                return Ok(DirectorParkWrite::Waiting);
+            }
+            let key_budget = park_remaining.min(attempt_remaining - DIRECTOR_VERIFICATION);
+            let key_deadline = crate::time::Deadline::until(real_now + key_budget);
+            let written = pane
+                .mux
+                .bounded(key_deadline)
+                .press_submit(pane.pane, &park.preview.submit);
+            drop(tx);
+            Ok(if written.is_ok() {
+                DirectorParkWrite::Submitted
+            } else {
+                DirectorParkWrite::WriteFailed
+            })
+        })();
+        conn.busy_timeout(Duration::from_millis(u64::from(previous_timeout)))
+            .expect("the open sweep connection accepts its previous busy timeout");
+        result
     }
 
     /// The bounded multiplexer, detector and Director delivery of a Director placement.
@@ -2942,13 +2994,19 @@ impl DirectorSweep {
             }
             self.clock.sleep(next_sample.saturating_duration_since(now));
         };
-        match self.submit_and_verify(&pane, &preview, &baseline, deadline, &stopped) {
+        if stopped() {
+            return DirectorOutcome::Uncertain("runner_stopped");
+        }
+        if pane.mux.press_submit(pane.pane, &preview.submit).is_err() {
+            return DirectorOutcome::Uncertain("write_failed");
+        }
+        match self.verify_submit(&pane, &preview, &baseline, deadline, &stopped) {
             DirectorOutcome::Delivered { .. } => DirectorOutcome::Delivered { stamp },
             outcome => outcome,
         }
     }
 
-    fn submit_and_verify(
+    fn verify_submit(
         &self,
         pane: &DirectorPane<'_>,
         preview: &DirectorPreview,
@@ -2956,12 +3014,6 @@ impl DirectorSweep {
         deadline: Instant,
         stopped: &dyn Fn() -> bool,
     ) -> DirectorOutcome {
-        if stopped() {
-            return DirectorOutcome::Uncertain("runner_stopped");
-        }
-        if pane.mux.press_submit(pane.pane, &preview.submit).is_err() {
-            return DirectorOutcome::Uncertain("write_failed");
-        }
         let verify_until = (self.clock.now() + DIRECTOR_VERIFICATION).min(deadline);
         let mut verification = DirectorVerification {
             bare_since: None,

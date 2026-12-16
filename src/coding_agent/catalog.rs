@@ -798,7 +798,8 @@ struct MeasuredEditor {
     trailing_blank_rows: usize,
     cursor_suffix: usize,
     painted_suffix: bool,
-    possibly_truncated_placeholder: bool,
+    uncertain_suffix: bool,
+    unreadable_placeholder: bool,
     has_unproven_wrap: bool,
 }
 
@@ -811,15 +812,18 @@ struct EditorRow {
     terminal_wrap: bool,
     cursor_suffix: usize,
     painted_suffix: bool,
+    uncertain_suffix: bool,
 }
 
-fn paint_style(cell: &vt100::Cell) -> (vt100::Color, vt100::Color, bool, bool, bool) {
+fn paint_style(cell: &vt100::Cell) -> (vt100::Color, vt100::Color, bool, bool, bool, bool, bool) {
     (
         cell.fgcolor(),
         cell.bgcolor(),
         cell.bold(),
         cell.dim(),
         cell.inverse(),
+        cell.italic(),
+        cell.underline(),
     )
 }
 
@@ -1039,11 +1043,7 @@ impl ComposerTextSpec {
         let final_row = rows.last().expect("editable region contains a row");
         let visible = vec![Segment::Text(text_items(&joined, &breaks).collect())];
         let collapsed = self.segments(&joined, &breaks);
-        let possibly_truncated_placeholder = !self.placeholders.is_empty()
-            && (collapsed.is_none()
-                || joined
-                    .rsplit_once("[Pasted ")
-                    .is_some_and(|(_, tail)| !tail.contains(']')));
+        let unreadable_placeholder = collapsed.is_none();
         Some(ComposerText {
             #[cfg(test)]
             region: editable,
@@ -1065,7 +1065,8 @@ impl ComposerTextSpec {
                 trailing_blank_rows,
                 cursor_suffix: final_row.cursor_suffix,
                 painted_suffix: final_row.painted_suffix,
-                possibly_truncated_placeholder,
+                uncertain_suffix: rows.iter().any(|row| row.uncertain_suffix),
+                unreadable_placeholder,
                 has_unproven_wrap: painted_width < width && rows.len() > 1,
             }),
         })
@@ -1129,22 +1130,48 @@ impl ComposerTextSpec {
             boundaries[start_boundary + 1].1 - payload_start
         };
         let text_end = payload_start + width;
-        let padding_col = last_col.saturating_sub(u16::from(scroll_gutter));
-        let padding_style = paint_style(cell(padding_col));
-        let styled_end = (rendered_end..text_end.min(usize::from(padding_col)))
-            .take_while(|col| {
-                let cell = cell(u16::try_from(*col).expect("column within painted width"));
-                cell.contents() == " " && paint_style(cell) != padding_style
+        let painted_end = usize::from(screen.painted_cols) - usize::from(scroll_gutter);
+        let editable_end = text_end.min(painted_end);
+        let suffix_cell = |col| cell(u16::try_from(col).expect("column within painted width"));
+        let padding_style = (rendered_end..painted_end)
+            .rev()
+            .find(|&col| {
+                let padding = suffix_cell(col);
+                !padding.is_wide_continuation()
+                    && (!padding.has_contents()
+                        || (col >= editable_end && padding.contents() == " " && !padding.inverse()))
             })
-            .last()
+            .map(|col| paint_style(suffix_cell(col)));
+        let styled_end = (rendered_end..editable_end)
+            .rev()
+            .find(|&col| {
+                let space = suffix_cell(col);
+                space.contents() == " "
+                    && (space.inverse()
+                        || padding_style.is_some_and(|padding| paint_style(space) != padding))
+            })
             .map_or(rendered_end, |col| col + 1);
         let cursor_end = screen
             .cursor
             .filter(|&(cursor_row, _)| cursor_row == row)
             .map(|(_, col)| usize::from(col))
-            .filter(|col| (rendered_end..=text_end).contains(col))
+            .filter(|col| (rendered_end..=editable_end).contains(col))
             .unwrap_or(rendered_end);
         let proven_end = styled_end.max(cursor_end);
+        let default_style = (
+            vt100::Color::Default,
+            vt100::Color::Default,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        let uncertain_suffix = padding_style.is_none()
+            && (proven_end..editable_end).any(|col| {
+                let space = suffix_cell(col);
+                space.contents() == " " && paint_style(space) != default_style
+            });
         let mut payload = content.to_owned();
         payload.extend(std::iter::repeat_n(' ', proven_end - rendered_end));
         Some(EditorRow {
@@ -1156,6 +1183,7 @@ impl ComposerTextSpec {
             terminal_wrap: screen.screen.row_wrapped(row),
             cursor_suffix: cursor_end.saturating_sub(styled_end),
             painted_suffix: styled_end > rendered_end,
+            uncertain_suffix,
         })
     }
 
@@ -1256,12 +1284,16 @@ impl ComposerTextSpec {
         let mut text = Vec::new();
         let mut offset = 0;
         let push_text = |text: &mut Vec<TextItem>, from: usize, to: usize| {
+            if !self.placeholders.is_empty() && joined[from..to].contains("[Pasted ") {
+                return None;
+            }
             for (index, character) in joined[from..to].char_indices() {
                 if let Some(&item) = breaks.get(&(from + index)) {
                     text.push(item);
                 }
                 text.push(TextItem::Char(character));
             }
+            Some(())
         };
         loop {
             let next = self
@@ -1275,11 +1307,24 @@ impl ComposerTextSpec {
                 })
                 .min_by_key(|(_, captures)| captures.get(0).expect("group 0").start());
             let Some((unit, captures)) = next else {
-                push_text(&mut text, offset, joined.len());
+                push_text(&mut text, offset, joined.len())?;
                 break;
             };
             let whole = captures.get(0).expect("group 0");
-            push_text(&mut text, offset, whole.start());
+            if whole.is_empty() {
+                return None;
+            }
+            let joins = breaks.range((whole.start() + 1)..whole.end());
+            if joins.clone().next().is_some() {
+                let token = whole.as_str().chars().collect::<Vec<_>>();
+                for (&byte, &join) in joins {
+                    let at = joined[whole.start()..byte].chars().count();
+                    if !match_text_item(&token, BTreeSet::from([at]), join, false).contains(&at) {
+                        return None;
+                    }
+                }
+            }
+            push_text(&mut text, offset, whole.start())?;
             if let Some(&item) = breaks.get(&whole.start()) {
                 text.push(item);
             }
@@ -1294,9 +1339,6 @@ impl ComposerTextSpec {
                 PlaceholderUnit::Scalars => Segment::Scalars(count),
                 PlaceholderUnit::Lines => Segment::Lines(count),
             });
-            if whole.end() == whole.start() {
-                return None;
-            }
             offset = whole.end();
         }
         if !text.is_empty() {
@@ -1435,14 +1477,18 @@ impl ComposerText {
                         .is_some_and(|segments| partial_at(segments, true)));
             return if visible || (hidden && !require_visible_literal) {
                 CompareOutcome::Partial
-            } else if hidden || unproven || editor.possibly_truncated_placeholder {
+            } else if hidden || unproven || editor.unreadable_placeholder {
                 CompareOutcome::Unreadable
             } else {
                 CompareOutcome::Contradicts
             };
         }
         if complete(&editor.visible, 0, &characters) {
-            return CompareOutcome::Complete;
+            return if editor.uncertain_suffix {
+                CompareOutcome::Unreadable
+            } else {
+                CompareOutcome::Complete
+            };
         }
         let trailing = editor.trailing_blank_rows;
         if trailing > 0 && complete(&editor.visible, trailing, &characters) {
@@ -1450,7 +1496,7 @@ impl ComposerText {
         }
         if let Some(collapsed) = &editor.collapsed {
             if complete(collapsed, 0, &characters) {
-                return if require_visible_literal {
+                return if require_visible_literal || editor.uncertain_suffix {
                     CompareOutcome::Unreadable
                 } else {
                     CompareOutcome::Complete
@@ -1471,7 +1517,7 @@ impl ComposerText {
                     complete_at(segments, 0, &characters, true)
                         || (trailing > 0 && complete_at(segments, trailing, &characters, true))
                 });
-        if editor.possibly_truncated_placeholder
+        if editor.unreadable_placeholder
             || unproven
             || (!editor.painted_suffix
                 && plain_len < characters.len()

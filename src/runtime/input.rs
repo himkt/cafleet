@@ -490,6 +490,17 @@ struct LateSubmission {
     reservation: storage::PreviewReservation,
 }
 
+impl LateSubmission {
+    fn wall_until(&self) -> chrono::DateTime<chrono::Utc> {
+        crate::time::parse_lenient(&self.reservation.parked_until)
+            .expect("the park records a canonical UTC expiry")
+    }
+
+    fn expired(&self, clock: &dyn crate::time::Clock) -> bool {
+        clock.now() >= self.until || clock.wall_now() >= self.wall_until()
+    }
+}
+
 struct PermissionSelection {
     request: PermissionRespondInput,
     binding: CurrentRequest,
@@ -799,6 +810,7 @@ pub(crate) struct InputGuard<'a> {
     retained: Option<&'a mut RetainedInput>,
     proof: Option<DrainedInput>,
     deadline: Instant,
+    parked_until: Option<chrono::DateTime<chrono::Utc>>,
     permit: GuardPermit,
     pub(super) deferred: bool,
     clock: Arc<dyn crate::time::Clock>,
@@ -806,6 +818,16 @@ pub(crate) struct InputGuard<'a> {
 }
 
 impl InputGuard<'_> {
+    pub(super) fn check_park_expiry(&self) -> Result<()> {
+        if self
+            .parked_until
+            .is_some_and(|until| self.clock.wall_now() >= until)
+        {
+            return Err(CafleetError::DeadlineExceeded);
+        }
+        Ok(())
+    }
+
     pub(super) fn begin_write(
         &mut self,
         transport: &Transport,
@@ -4299,6 +4321,7 @@ impl InputCoordinator {
                 .deferred()
                 .is_some(),
             deadline,
+            parked_until: None,
             permit: GuardPermit::Fresh,
             clock: self.services.clock.clone(),
             exclusion: std::marker::PhantomData,
@@ -4905,7 +4928,7 @@ impl InputCoordinator {
             .as_ref()
             .and_then(PendingInput::composer)
             .and_then(|composer| composer.late.as_ref())
-            && self.services.clock.now() >= late.until
+            && late.expired(self.services.clock.as_ref())
         {
             return self.parked_turn(
                 conn,
@@ -5144,7 +5167,7 @@ impl InputCoordinator {
             .and_then(|composer| composer.late.as_ref())
             .expect("a parked preview records its park")
             .clone();
-        if now < late.next_check && now < late.until {
+        if now < late.next_check && !late.expired(self.services.clock.as_ref()) {
             return Ok(None);
         }
         self.pending
@@ -5161,22 +5184,23 @@ impl InputCoordinator {
             }
             _ => return self.end_park(conn, "preview_reservation_changed"),
         }
-        let stop = if now >= late.until || Self::composer_eligible(observation) {
-            Some(late.cause)
-        } else {
-            match self.composer_mismatch(id, transport)? {
-                None => {
-                    let pending = self.pending.as_mut().expect("the parked preview remains");
-                    pending.phase = InputPhase::AwaitBeforeWrite;
-                    pending.deadline = now + LATE_SUBMISSION_ATTEMPT;
-                    return Ok(None);
+        let stop =
+            if late.expired(self.services.clock.as_ref()) || Self::composer_eligible(observation) {
+                Some(late.cause)
+            } else {
+                match self.composer_mismatch(id, transport)? {
+                    None => {
+                        let pending = self.pending.as_mut().expect("the parked preview remains");
+                        pending.phase = InputPhase::AwaitBeforeWrite;
+                        pending.deadline = now + LATE_SUBMISSION_ATTEMPT;
+                        return Ok(None);
+                    }
+                    Some(storage::StopCause::LiteralMismatch) => {
+                        Some(storage::StopCause::LiteralMismatch)
+                    }
+                    Some(_) => None,
                 }
-                Some(storage::StopCause::LiteralMismatch) => {
-                    Some(storage::StopCause::LiteralMismatch)
-                }
-                Some(_) => None,
-            }
-        };
+            };
         match stop {
             Some(cause) => {
                 *terminal_bookkeeping = true;
@@ -5343,7 +5367,7 @@ impl InputCoordinator {
             .and_then(PendingInput::composer)
             .and_then(|composer| composer.late.clone());
         if let Some(late) = &late
-            && self.services.clock.now() >= late.until
+            && late.expired(self.services.clock.as_ref())
         {
             return self.parked_turn(
                 conn,
@@ -5397,6 +5421,14 @@ impl InputCoordinator {
                 if let Some(reason) = reason {
                     return Ok(Err(reason));
                 }
+                let wall_until = late.wall_until();
+                let now = guard.clock.now();
+                let wall_remaining = (wall_until - guard.clock.wall_now())
+                    .to_std()
+                    .map_err(|_| CafleetError::DeadlineExceeded)?;
+                let submit_by = now + wall_remaining.min(submit_by.saturating_duration_since(now));
+                check_deadline(now, submit_by)?;
+                guard.parked_until = Some(wall_until);
                 Ok(Ok(
                     transport.write_programmatic(pty, &bytes, &mut guard, submit_by)
                 ))
@@ -5980,6 +6012,7 @@ impl InputCoordinator {
             retained: Some(retained),
             proof: None,
             deadline: effective,
+            parked_until: None,
             permit: GuardPermit::Fresh,
             clock: self.services.clock.clone(),
             exclusion: std::marker::PhantomData,

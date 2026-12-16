@@ -1160,6 +1160,10 @@ impl<'a> DirectorRows<'a> {
                                 && bottom + 1 == shortcuts
                                 && self.codex_shortcuts(shortcuts)
                                 && self.at(top + 1).is_empty()
+                                && !self.has_distinct_trailing_spaces(
+                                    top,
+                                    DirectorComposerLocator::CodexEditor,
+                                )
                                 && self.empty_placeholder(top, styles))
                             || (at_edge
                                 && (bottom - top != codex_visible_rows_cap(self.screen.rows)
@@ -1688,22 +1692,31 @@ impl<'a> DirectorRows<'a> {
         })
     }
 
-    fn has_distinct_spaces(&self, row: u16, locator: DirectorComposerLocator) -> bool {
-        let end = self.screen.painted_cols - 1;
-        let padding = self.cell(row, end);
-        (2..end).any(|col| {
+    fn has_distinct_trailing_spaces(&self, row: u16, locator: DirectorComposerLocator) -> bool {
+        let end = self.screen.painted_cols;
+        let start = (2..end)
+            .rfind(|&col| !matches!(self.cell(row, col).contents(), "" | " "))
+            .map_or(2, |col| col + 1);
+        let padding_col = match locator {
+            DirectorComposerLocator::OpencodeMini if start == 2 => 1,
+            _ => (start..end)
+                .rfind(|&col| {
+                    let cell = self.cell(row, col);
+                    !cell.has_contents() && !cell.is_wide_continuation()
+                })
+                .unwrap_or(end - 1),
+        };
+        let padding = self.cell(row, padding_col);
+        (start..end).any(|col| {
             let cell = self.cell(row, col);
-            if cell.contents() != " " {
-                return false;
-            }
-            if locator == DirectorComposerLocator::OpencodeMini {
-                return cell.fgcolor() != self.cell(row, 1).fgcolor();
-            }
-            cell.fgcolor() != padding.fgcolor()
-                || cell.bgcolor() != padding.bgcolor()
-                || cell.dim() != padding.dim()
-                || cell.bold() != padding.bold()
-                || cell.inverse() != padding.inverse()
+            cell.contents() == " "
+                && (cell.inverse()
+                    || cell.fgcolor() != padding.fgcolor()
+                    || cell.bgcolor() != padding.bgcolor()
+                    || cell.dim() != padding.dim()
+                    || cell.bold() != padding.bold()
+                    || cell.italic() != padding.italic()
+                    || cell.underline() != padding.underline())
         })
     }
 
@@ -2030,7 +2043,7 @@ fn suggestion_only(screen: &ScreenSnapshot, row: u16, col: u16, style: Suggestio
         .collect();
     let Some(last) = cells
         .iter()
-        .rposition(|cell| !cell.contents().trim().is_empty())
+        .rposition(|cell| !matches!(cell.contents(), "" | " "))
     else {
         return true;
     };
@@ -2535,7 +2548,9 @@ impl Detector {
         let missing_opencode_padding = bare
             && locator == DirectorComposerLocator::OpencodeMini
             && !rows.opencode_empty_padding(editable.top);
-        let distinct_spaces = bare && rows.has_distinct_spaces(editable.top, locator);
+        let single_row = editable.bottom - editable.top == 1;
+        let distinct_spaces =
+            single_row && rows.has_distinct_trailing_spaces(editable.top, locator);
         let bare_clear = clear_can_be_observed
             && bare
             && complete_chat
@@ -2544,7 +2559,8 @@ impl Detector {
             && !distinct_spaces;
         let native_suggestion = complete_chat
             && at_prompt
-            && editable.bottom - editable.top == 1
+            && single_row
+            && !distinct_spaces
             && (rows.empty_placeholder(editable.top, &styles)
                 || (locator == DirectorComposerLocator::OpencodeMini
                     && rows.opencode_placeholder(editable.top, editable.bottom + 1)));
