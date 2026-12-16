@@ -7001,6 +7001,214 @@ mod tests {
             }
 
             #[test]
+            fn opencode_full_preview_consumption_requires_the_editor_to_release_the_literal() {
+                fn screen(contents: &[&str], cursor_col: usize) -> Vec<u8> {
+                    let padding = "\x1b[38;2;255;255;255m";
+                    let text = "\x1b[38;2;238;238;238m";
+                    let accent = "\x1b[38;2;92;156;245m";
+                    let secondary = "\x1b[38;2;128;128;128m";
+                    let gap = format!("{padding}{:120}\x1b[0m", "");
+                    let editor = contents
+                        .iter()
+                        .map(|content| {
+                            let width = 118 - content.chars().count();
+                            format!(
+                                "{accent}┃{padding} {text}{content}{padding}{:width$}\x1b[0m",
+                                ""
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\r\n");
+                    let cursor_row = 23 + contents.len() - 1;
+                    format!(
+                        "\x1b[2J\x1b[22;1H{gap}\r\n{editor}\r\n{gap}\r\n\x1b[38;2;55;90;139m🯦{padding} {text}esc stop{secondary} · {accent}Build{secondary} · {text}Seaglass{secondary} · OpenCode · {text}ctrl+p{secondary} menu\x1b[0m\x1b[{cursor_row};{cursor_col}H"
+                    )
+                    .into_bytes()
+                }
+
+                use crate::broker::{MessageStatus, get_message, messaging::poll_messages};
+                use crate::runtime::preview::canonical_preview_line;
+
+                #[derive(Clone, Copy, Debug)]
+                enum AfterSubmit {
+                    Clear,
+                    ClearAfterPoll,
+                    Retained(usize),
+                    TransientClear,
+                    ClearAtExpiry,
+                }
+                let cases = [
+                    AfterSubmit::Clear,
+                    AfterSubmit::ClearAfterPoll,
+                    AfterSubmit::Retained(0),
+                    AfterSubmit::Retained(1),
+                    AfterSubmit::Retained(2),
+                    AfterSubmit::TransientClear,
+                    AfterSubmit::ClearAtExpiry,
+                ];
+                for case in cases {
+                    let name = format!("{case:?}");
+                    let idle = screen(&[""], 3);
+                    with_profile_host(
+                        ProfileCatalog::bundled().clone(),
+                        Vec::new(),
+                        HostProfile {
+                            backend: CodingAgent::Opencode,
+                            native_version: Some("2.2.7"),
+                            size: TerminalSize {
+                                rows: 39,
+                                cols: 120,
+                            },
+                            screen: idle.clone(),
+                            ..HostProfile::metadata()
+                        },
+                        |host| {
+                            host.confirm_submissions = false;
+                            let run = host.fixture.run.clone();
+                            let body = "a full preview for OpenCode";
+                            let message = crate::broker::send_message(
+                                &mut host.fixture.conn,
+                                run.director_member_id,
+                                run.member_id,
+                                body,
+                            )
+                            .unwrap();
+                            let id = message.message_id;
+                            let literal = canonical_preview_line(&message);
+                            let program = [literal.as_bytes(), b"\r"].concat();
+                            host.pty.expect_program(program.clone());
+                            assert!(
+                                host.coordinator
+                                    .handle_preview(
+                                        &mut host.fixture.conn,
+                                        &message,
+                                        &host.controller,
+                                        host.until,
+                                    )
+                                    .unwrap()
+                                    .is_none(),
+                                "{name}: stages a verified preview"
+                            );
+                            until_written(host, literal.len());
+                            let end = literal.chars().count() + 3;
+                            host.show(screen(&[&literal], end));
+                            until_written(host, program.len());
+
+                            let poll_timestamp = if matches!(case, AfterSubmit::ClearAfterPoll) {
+                                let polled =
+                                    poll_messages(&host.fixture.conn, run.member_id).unwrap();
+                                assert_eq!(polled.len(), 1, "{name}");
+                                assert_eq!(polled[0].message_id, id, "{name}");
+                                assert_eq!(polled[0].text, body, "{name}");
+                                Some(polled[0].status_timestamp.clone())
+                            } else {
+                                None
+                            };
+                            match case {
+                                AfterSubmit::Clear | AfterSubmit::ClearAfterPoll => {
+                                    host.show(idle.clone());
+                                }
+                                AfterSubmit::Retained(blank_rows) => {
+                                    let mut contents = vec![literal.as_str()];
+                                    contents.extend(std::iter::repeat_n("", blank_rows));
+                                    let cursor_col = if blank_rows == 0 { end } else { 3 };
+                                    host.show(screen(&contents, cursor_col));
+                                }
+                                AfterSubmit::TransientClear => {
+                                    host.show(idle.clone());
+                                    assert!(
+                                        turn(host).is_none(),
+                                        "{name}: the first clear is provisional"
+                                    );
+                                    host.clock.advance(Duration::from_millis(20));
+                                    host.show(screen(&[&literal, ""], 3));
+                                }
+                                AfterSubmit::ClearAtExpiry => {
+                                    host.clock.advance(Duration::from_secs(2));
+                                    host.show(idle.clone());
+                                }
+                            }
+
+                            let confirmed =
+                                matches!(case, AfterSubmit::Clear | AfterSubmit::ClearAfterPoll);
+                            let redraw_interval = Duration::from_millis(50);
+                            let mut next_redraw = host.clock.now() + redraw_interval;
+                            let reply = (0..150)
+                                .find_map(|_| {
+                                    let reply = turn(host);
+                                    if reply.is_none() {
+                                        host.clock.advance(WAIT_STEP);
+                                        if confirmed && host.clock.now() >= next_redraw {
+                                            host.child_output(&idle);
+                                            next_redraw = host.clock.now() + redraw_interval;
+                                        }
+                                    }
+                                    reply
+                                })
+                                .unwrap_or_else(|| panic!("{name}: verification settles"));
+                            assert_eq!(reply.stage, SubmissionStage::Submitted, "{name}");
+                            assert_eq!(reply.input_id, None, "{name}");
+                            assert_eq!(host.pty.written, program, "{name}");
+                            assert_eq!(
+                                host.pty.offers,
+                                [literal.into_bytes(), b"\r".to_vec()],
+                                "{name}: one literal and one Enter"
+                            );
+                            host.drain();
+                            let (typings, notified): (i64, Option<String>) = host
+                                .fixture
+                                .conn
+                                .query_row(
+                                    "SELECT preview_typings, notified_at FROM messages WHERE message_id=?1",
+                                    [id],
+                                    |row| Ok((row.get(0)?, row.get(1)?)),
+                                )
+                                .unwrap();
+                            assert_eq!(typings, 1, "{name}");
+                            let stored = get_message(&host.fixture.conn, id).unwrap();
+                            let events: Vec<String> = host.fixture.conn.prepare(
+                                "SELECT payload_json FROM member_runtime_events WHERE run_id=?1 AND kind='input_delivery_result' AND json_extract(payload_json,'$.message_id')=?2",
+                            ).unwrap().query_map([run.run_id, id], |row| row.get(0))
+                                .unwrap().collect::<rusqlite::Result<_>>().unwrap();
+                            if !confirmed {
+                                assert_eq!(reply.status, SubmissionStatus::Uncertain, "{name}");
+                                assert_eq!(stored.status, MessageStatus::InputRequired, "{name}");
+                                assert_eq!(notified, None, "{name}");
+                                assert_eq!(events.len(), 1, "{name}");
+                                let event: serde_json::Value =
+                                    serde_json::from_str(&events[0]).unwrap();
+                                assert_eq!(event["input_id"], serde_json::Value::Null, "{name}");
+                                assert_eq!(event["stage"], "submitted", "{name}");
+                                assert_eq!(event["cause"]["kind"], "submit_unconfirmed", "{name}");
+                                let polled =
+                                    poll_messages(&host.fixture.conn, run.member_id).unwrap();
+                                assert_eq!(polled.len(), 1, "{name}");
+                                assert_eq!(polled[0].message_id, id, "{name}");
+                                assert_eq!(polled[0].text, body, "{name}");
+                            } else {
+                                assert_eq!(reply.status, SubmissionStatus::Accepted, "{name}");
+                                assert_eq!(stored.status, MessageStatus::Completed, "{name}");
+                                let stamp =
+                                    notified.expect("verified delivery stamps the notification");
+                                assert_eq!(
+                                    stored.status_timestamp.as_str(),
+                                    poll_timestamp.as_deref().unwrap_or(&stamp),
+                                    "{name}"
+                                );
+                                assert!(events.is_empty(), "{name}");
+                            }
+                            assert!(
+                                poll_messages(&host.fixture.conn, run.member_id)
+                                    .unwrap()
+                                    .is_empty(),
+                                "{name}: a subsequent poll returns nothing"
+                            );
+                        },
+                    );
+                }
+            }
+
+            #[test]
             fn claude_sweep_preview_confirms_only_its_exact_native_queue_echo() {
                 use crate::runtime::preview::cue_preview_line;
 

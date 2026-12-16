@@ -2714,12 +2714,15 @@ mod tests {
         };
         use crate::coding_agent::geometry::Headroom;
         use crate::multiplexer::{DirectorScreenCapture, ScreenCapture};
-        use crate::runtime::{ScreenSnapshot, TerminalState};
+        use crate::runtime::{ScreenSnapshot, TerminalSize, TerminalState};
 
         const CLAUDE_ROWS: u16 = 60;
         const CLAUDE_EDIT: u16 = 43;
         const STARTUP_OPENCODE_TMUX: &str = "opencode-2.3.0-director-idle-empty-tmux-120-1";
         const STARTUP_OPENCODE_HERDR: &str = "opencode-2.3.0-director-idle-empty-herdr-120-1";
+        const OPENCODE_CHAT_FOOTER: &str = "\x1b[38;5;75mBuild\x1b[38;5;244m · \
+            \x1b[38;5;255mGPT-6 Luna\x1b[38;5;244m · OpenCode Go · \
+            \x1b[38;5;255mctrl+p\x1b[38;5;244m menu\x1b[0m";
 
         fn observe(
             backend: CodingAgent,
@@ -3170,6 +3173,83 @@ mod tests {
         }
 
         #[test]
+        fn codex_paired_rules_require_matching_borders_and_native_status() {
+            let ruler = |color, columns| format!("\x1b[38;5;{color}m{}\x1b[0m", "─".repeat(columns));
+            for (name, draft, opening, closing, status, expected) in [
+                (
+                    "empty suggestion",
+                    false,
+                    ruler(244, 120),
+                    ruler(244, 120),
+                    codex_footer(),
+                    ObservationKind::ComposerEmpty,
+                ),
+                (
+                    "draft above native status and a final blank",
+                    true,
+                    ruler(244, 120),
+                    ruler(244, 120),
+                    "  GPT-6.2-Sol medium · Context 100% left".into(),
+                    ObservationKind::ComposerText,
+                ),
+                (
+                    "mismatched rule colors",
+                    true,
+                    ruler(244, 120),
+                    ruler(245, 120),
+                    codex_footer(),
+                    ObservationKind::Unknown,
+                ),
+                (
+                    "short opening rule",
+                    true,
+                    ruler(244, 119),
+                    ruler(244, 120),
+                    codex_footer(),
+                    ObservationKind::Unknown,
+                ),
+                (
+                    "arbitrary footer above a final blank",
+                    true,
+                    ruler(244, 120),
+                    ruler(244, 120),
+                    "  status lookalike".into(),
+                    ObservationKind::Unknown,
+                ),
+            ] {
+                let mut rows = vec![String::new(); 44];
+                rows[39] = opening;
+                rows[40] = if draft {
+                    "\x1b[1m›\x1b[0m draft"
+                } else {
+                    "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m"
+                }
+                .into();
+                rows[41] = closing;
+                if draft {
+                    rows[42] = status;
+                } else {
+                    rows.truncate(43);
+                    rows[42] = status;
+                }
+                let height = u16::try_from(rows.len()).unwrap();
+                for (source, cursor, mode) in [
+                    ("tmux", Some((40, 2)), Some(true)),
+                    ("herdr", None, None),
+                ] {
+                    let screen = replay(&rows, height, 0, cursor, mode);
+                    let result = observe(CodingAgent::Codex, &screen, draft.then_some("draft"));
+                    assert_eq!(result.kind, expected, "{name}: {source}");
+                    assert_eq!(
+                        result.comparison,
+                        (expected == ObservationKind::ComposerText).then_some(CompareOutcome::Complete),
+                        "{name}: {source}"
+                    );
+                }
+            }
+        }
+
+        #[test]
         fn codex_empty_editor_requires_compatible_known_screen_mode() {
             let mut rows = vec![String::new(); 44];
             rows[41] = "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m".into();
@@ -3610,6 +3690,97 @@ mod tests {
                 Some("first line\n\nlast line"),
             );
             assert_ne!(result.comparison, Some(CompareOutcome::Complete));
+        }
+
+        #[test]
+        fn continuation_rows_hold_admission_and_count_in_comparison_on_both_sources() {
+            let catalog = ProfileCatalog::bundled();
+            for (name, backend, prompt, continuation, cursor_row, staged) in [
+                (
+                    "Claude cursor home above a draft",
+                    CodingAgent::Claude,
+                    "❯\u{a0}",
+                    "  X",
+                    40,
+                    "X",
+                ),
+                (
+                    "OpenCode draft above the last bare gutter",
+                    CodingAgent::Opencode,
+                    "\x1b[38;5;75m┃\x1b[0m draft",
+                    "\x1b[38;5;75m┃\x1b[0m ",
+                    41,
+                    "draft",
+                ),
+            ] {
+                let mut rows = vec![String::new(); 44];
+                rows[40] = prompt.into();
+                rows[41] = continuation.into();
+                if backend == CodingAgent::Claude {
+                    let border = format!("\x1b[38;5;244m{}\x1b[0m", "─".repeat(120));
+                    rows[39] = border.clone();
+                    rows[42] = border;
+                    rows[43] = "  \x1b[38;5;220m⏵⏵ auto mode on\x1b[38;5;246m (shift+tab to cycle)\x1b[0m".into();
+                } else {
+                    rows[43] = OPENCODE_CHAT_FOOTER.into();
+                }
+                let detector = Detector::new(catalog, backend, None);
+                let mut terminal = TerminalState::new(TerminalSize { rows: 44, cols: 120 }).unwrap();
+                terminal
+                    .feed(format!("{}\x1b[{};3H", rows.join("\r\n"), cursor_row + 1).as_bytes())
+                    .unwrap();
+                let member = terminal.snapshot();
+                assert_ne!(
+                    detector.observe(&member).unwrap().kind,
+                    ObservationKind::ComposerEmpty,
+                    "{name}: member admission"
+                );
+                assert_ne!(
+                    detector.composer_text(&member).unwrap().map(|text| text.compare(&[staged])),
+                    Some(CompareOutcome::Complete),
+                    "{name}: member comparison"
+                );
+                for (source, cursor, mode) in [
+                    ("tmux", Some((cursor_row, 2)), Some(false)),
+                    ("herdr", None, None),
+                ] {
+                    let screen = replay(&rows, 44, 0, cursor, mode);
+                    let result = observe(backend, &screen, Some(staged));
+                    assert_eq!(result.region, editable(40, 42), "{name}: {source}");
+                    assert_eq!(result.kind, ObservationKind::ComposerText, "{name}: {source}");
+                    assert_eq!(result.comparison, Some(CompareOutcome::Contradicts), "{name}: {source}");
+                }
+            }
+        }
+
+        #[test]
+        fn opencode_fit_at_minimum_height_reserves_all_editor_boundaries() {
+            let catalog = ProfileCatalog::bundled();
+            let detector = Detector::new(catalog, CodingAgent::Opencode, None);
+            let lines = vec![
+                String::new(),
+                format!("\x1b[38;5;75m┃\x1b[38;5;255m{:119}\x1b[0m", ""),
+                String::new(),
+                OPENCODE_CHAT_FOOTER.into(),
+            ];
+            let mut terminal = TerminalState::new(TerminalSize { rows: 4, cols: 120 }).unwrap();
+            terminal
+                .feed(format!("{}\x1b[2;3H", lines.join("\r\n")).as_bytes())
+                .unwrap();
+            let member = detector.composer_geometry(&terminal.snapshot()).unwrap();
+            let tmux = replay(&lines, 4, 0, Some((1, 2)), Some(false));
+            let herdr = replay(&lines, 4, 0, None, None);
+            for (source, geometry) in [
+                ("member", member),
+                ("tmux", observe(CodingAgent::Opencode, &tmux, None).live),
+                ("herdr", observe(CodingAgent::Opencode, &herdr, None).live),
+            ] {
+                let geometry = geometry.unwrap_or_else(|| panic!("{source}: geometry at minimum height"));
+                let one_row = "x".repeat(116);
+                let two_rows = format!("{one_row}x");
+                assert!(geometry.fits(&one_row, LiteralFraming::Plain, Headroom::Zero), "{source}: one row");
+                assert!(!geometry.fits(&two_rows, LiteralFraming::Plain, Headroom::Zero), "{source}: two rows");
+            }
         }
 
         #[test]

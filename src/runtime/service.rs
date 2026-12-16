@@ -11190,6 +11190,7 @@ mod tests {
                 ClaudeAssistantLookalike,
                 ClaudeStatusLookalike,
                 OpencodeCompact,
+                OpencodeRetained { blank_rows: usize },
                 MissingAnchor,
                 ModelSelector,
                 CompetingClaudeFrame,
@@ -11217,6 +11218,7 @@ mod tests {
                 paint: Paint,
                 on_type: Option<Paint>,
                 on_submit: Option<Paint>,
+                after_first_submit_read: Option<Paint>,
                 after_read: Option<Paint>,
                 submitted_literal: Option<String>,
                 submitted_literals: Vec<String>,
@@ -11237,6 +11239,7 @@ mod tests {
                         paint: Paint::Composer,
                         on_type: None,
                         on_submit: None,
+                        after_first_submit_read: None,
                         after_read: None,
                         submitted_literal: None,
                         submitted_literals: Vec::new(),
@@ -11269,6 +11272,9 @@ mod tests {
                     self.submitted_literal = Some(typed.to_owned());
                     self.submitted_literals.push(typed.to_owned());
                     self.paint = self.on_submit.unwrap_or(Paint::Composer);
+                    if let Some(paint) = self.after_first_submit_read.take() {
+                        self.after_read = Some(paint);
+                    }
                 }
 
                 pub(super) fn capture(
@@ -11536,10 +11542,17 @@ mod tests {
                     let secondary = "\x1b[38;2;128;128;128m";
                     let top = rows.len() - 12;
                     rows[top - 1] = format!("{padding}{}\x1b[0m", " ".repeat(cols));
-                    let contents = if typed.is_empty() {
-                        vec![""]
-                    } else {
-                        wrapped(typed, cols - 3)
+                    let contents = match self.paint {
+                        Paint::OpencodeRetained { blank_rows } => {
+                            let retained = self
+                                .submitted_literal
+                                .as_deref()
+                                .expect("the retained frame follows a submit");
+                            let mut contents = wrapped(retained, cols - 3);
+                            contents.extend(std::iter::repeat_n("", blank_rows));
+                            contents
+                        }
+                        _ => wrapped(typed, cols - 3),
                     };
                     for (offset, content) in contents.iter().enumerate() {
                         let pad = cols - 2 - content.len();
@@ -11782,6 +11795,86 @@ mod tests {
                             .iter()
                             .any(|(diagnostic, _)| diagnostic.ends_with("submit_unconfirmed"));
                         assert_eq!(uncertain, !confirmed, "{mux}: {name}");
+                    }
+                }
+            }
+
+            #[test]
+            fn opencode_director_preview_is_consumed_only_after_a_clear() {
+                use crate::broker::{MessageStatus, get_message, messaging::poll_messages};
+
+                let cases = [
+                    (
+                        "retained literal",
+                        Paint::OpencodeRetained { blank_rows: 0 },
+                        None,
+                        false,
+                    ),
+                    (
+                        "retained literal plus a blank row",
+                        Paint::OpencodeRetained { blank_rows: 1 },
+                        None,
+                        false,
+                    ),
+                    (
+                        "retained literal plus two blank rows",
+                        Paint::OpencodeRetained { blank_rows: 2 },
+                        None,
+                        false,
+                    ),
+                    ("cleared editor", Paint::Composer, None, true),
+                    (
+                        "erase followed by a retained literal and blank row",
+                        Paint::Composer,
+                        Some(Paint::OpencodeRetained { blank_rows: 1 }),
+                        false,
+                    ),
+                ];
+                for mux in ["tmux", "herdr"] {
+                    for (name, post_submit, next_paint, confirmed) in cases {
+                        let label = format!("{mux}: {name}");
+                        let mut run = native_run(CodingAgent::Opencode);
+                        if mux == "herdr" {
+                            run.on_herdr(60, 120, 120);
+                        }
+                        with_native(&run, |pane| {
+                            pane.on_submit = Some(post_submit);
+                            pane.after_first_submit_read = next_paint;
+                        });
+                        let body = "a full preview for the OpenCode Director";
+                        let message = run.report(body);
+                        let id = message.message_id;
+                        let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
+                        run.tick(&mut sweep);
+
+                        assert_written(&run, CodingAgent::Opencode, &message, &label);
+                        assert_eq!(run.pane.submits(), 1, "{label}");
+                        assert_eq!(run.typings(id), 1, "{label}");
+                        assert_eq!(run.parked_until(id), None, "{label}");
+                        assert_eq!(run.notified(id), confirmed, "{label}");
+                        let stored = get_message(&run.fixture.conn, id).unwrap();
+                        let diagnostics = run.director_diagnostics();
+                        if confirmed {
+                            assert_eq!(stored.status, MessageStatus::Completed, "{label}");
+                            assert!(diagnostics.is_empty(), "{label}: {diagnostics:?}");
+                        } else {
+                            assert_eq!(stored.status, MessageStatus::InputRequired, "{label}");
+                            assert!(diagnostics.contains(&(
+                                format!("director delivery: message {id} uncertain: submit_unconfirmed"),
+                                1
+                            )), "{label}: {diagnostics:?}");
+                            let polled =
+                                poll_messages(&run.fixture.conn, message.to_member_id).unwrap();
+                            assert_eq!(polled.len(), 1, "{label}");
+                            assert_eq!(polled[0].message_id, id, "{label}");
+                            assert_eq!(polled[0].text, body, "{label}");
+                        }
+                        assert!(
+                            poll_messages(&run.fixture.conn, message.to_member_id)
+                                .unwrap()
+                                .is_empty(),
+                            "{label}: a subsequent poll returns nothing"
+                        );
                     }
                 }
             }
