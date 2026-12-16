@@ -368,7 +368,7 @@ mod tests {
 
     #[test]
     fn the_preview_line_folds_its_body_inline_up_to_the_limit_and_points_at_the_poll_beyond_it() {
-        let cases: [(&str, String, Body); 7] = [
+        let cases = [
             (
                 "the specified example",
                 "ready (doc)\nsee the reviewer notes".into(),
@@ -378,6 +378,16 @@ mod tests {
                 "line breaks, tab and C0/DEL controls fold visibly",
                 "a\r\nb\nc\rd\tx\x1b\x7f".into(),
                 Body::Inline("a⏎b⏎c⏎d␉x\\x1b\\x7f"),
+            ),
+            (
+                "the trailing whitespace run keeps every scalar visible",
+                "日本 e\u{301} ␠\r\n\t \u{a0}\u{2003}\u{3000} ".into(),
+                Body::Inline("日本 e\u{301} ␠⏎␉␠\\u{a0}\\u{2003}\\u{3000}␠"),
+            ),
+            (
+                "folded tabs and newlines end the trailing whitespace run",
+                "a \t \r\n ".into(),
+                Body::Inline("a ␉ ⏎␠"),
             ),
             (
                 "a body repeating the resume clause keeps the Escape clause in the header",
@@ -403,6 +413,11 @@ mod tests {
                 "1001 stored controls fold to 4004 and the pointer counts the stored text",
                 "\u{1}".repeat(1001),
                 Body::Pointer(1001),
+            ),
+            (
+                "a trailing Unicode escape crosses the rendered scalar limit",
+                format!("{}\u{a0}", "日".repeat(3995)),
+                Body::Pointer(3996),
             ),
         ];
         for (name, text, body) in cases {
@@ -455,6 +470,15 @@ mod tests {
                 ("a cut before a control character", "ab\x01cd", 2, "ab", 3),
                 ("a cut after a tab", "a\tb", 2, "a␉", 1),
                 ("multibyte scalars count once", "ééé", 1, "é", 2),
+                ("an interior space at the excerpt boundary", "a b ", 2, "a ", 2),
+                ("a trailing ASCII space", "a \u{a0}", 2, "a␠", 1),
+                (
+                    "a trailing Unicode space becomes an entire escape",
+                    "日本\u{3000} ",
+                    3,
+                    "日本\\u{3000}",
+                    1,
+                ),
             ] {
                 assert_eq!(
                     compact_preview_line(&record(body), prefix),

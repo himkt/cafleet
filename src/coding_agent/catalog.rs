@@ -10214,6 +10214,13 @@ mod tests {
                 matches: true,
             },
             MatchCase {
+                name: "exact visible text resembling a paste placeholder",
+                wrap: "char",
+                rows: &["> quote [Pasted 42 chars] literally"],
+                chunks: &["quote ", "[Pasted 42 chars]", " literally"],
+                matches: true,
+            },
+            MatchCase {
                 name: "a scalars placeholder counts scalars, not bytes",
                 wrap: "char",
                 rows: &["> [Pasted 3 chars]"],
@@ -10385,12 +10392,12 @@ mod tests {
                 outcome: CompareOutcome::Partial,
             },
             CompareCase {
-                name: "a clipped region holding the whole literal",
+                name: "a clipped region holding the literal without its closing boundary",
                 definition: wide,
                 clipped: true,
                 rows: &["> abc"],
                 literal: "abc",
-                outcome: CompareOutcome::Complete,
+                outcome: CompareOutcome::Partial,
             },
             CompareCase {
                 name: "a clipped region holding a later run",
@@ -12421,7 +12428,7 @@ mod tests {
         }
 
         #[test]
-        fn every_bundled_pre_submit_literal_cut_by_the_screen_bottom_stays_readable() {
+        fn every_bundled_pre_submit_literal_cut_by_the_screen_bottom_is_incomplete() {
             let files = bundled_files();
             for (name, file) in files.as_object().unwrap() {
                 let backend = crate::coding_agent::coding_agent(name).unwrap();
@@ -12465,7 +12472,7 @@ mod tests {
                             assert!(
                                 matches!(
                                     outcome,
-                                    Some(CompareOutcome::Partial | CompareOutcome::Complete)
+                                    None | Some(CompareOutcome::Partial)
                                 ),
                                 "{id} cut to {rows} rows: {outcome:?}"
                             );
