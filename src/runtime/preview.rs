@@ -173,6 +173,7 @@ pub(crate) enum RungSelection {
 /// The first rung of the ladder whose literal fits `live` and that `allowed` admits. A message
 /// typed before (`typings` above 0), or whose folded body exceeds the inline limit, takes only
 /// the pointer, cue and minimal rungs.
+#[cfg(test)]
 pub(crate) fn select_rung(
     message: &MessageRecord,
     typings: u8,
@@ -211,7 +212,7 @@ pub(crate) fn select_rung_with_visibility(
             return selected(Rung::Full, full);
         }
         if let Some(literal) =
-            longest_compact(message, |literal| fits(literal, Headroom::Transient))
+            longest_compact(message, &body, |literal| fits(literal, Headroom::Transient))
         {
             return selected(Rung::Compact, literal);
         }
@@ -230,8 +231,11 @@ pub(crate) fn select_rung_with_visibility(
 
 /// The compact literal with the longest stored prefix of at least one scalar that `fits`,
 /// cut outside every CRLF so each fold unit lies wholly inside or outside the excerpt.
-fn longest_compact(message: &MessageRecord, fits: impl Fn(&str) -> bool) -> Option<String> {
-    let body = inline_body(message)?;
+fn longest_compact(
+    message: &MessageRecord,
+    body: &FoldedBody,
+    fits: impl Fn(&str) -> bool,
+) -> Option<String> {
     body.boundaries
         .iter()
         .rev()

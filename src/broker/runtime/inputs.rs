@@ -676,6 +676,23 @@ pub(crate) fn park_preview(
     Ok(parked == 1)
 }
 
+pub(crate) fn park_member_preview(
+    conn: &Connection,
+    reservation: &PreviewReservation,
+) -> Result<bool, CafleetError> {
+    let parked = conn.execute(
+        "UPDATE messages SET preview_parked_until=?3
+          WHERE message_id=?1 AND preview_typings=?2 AND preview_parked_until IS NULL
+            AND notified_at IS NULL AND status_state='input_required'",
+        params![
+            reservation.message_id,
+            reservation.typings,
+            reservation.parked_until
+        ],
+    )?;
+    Ok(parked == 1)
+}
+
 /// Counts one typing of a preview immediately before its first literal byte, returning the
 /// count it reaches. Only pending, unnotified previews below the typing limit and without
 /// an active park are eligible.
@@ -721,6 +738,7 @@ pub(crate) fn preview_typings(conn: &Connection, message_id: i64) -> Result<u8, 
 }
 
 /// Ends a preview's late-submission park.
+#[cfg(test)]
 pub(crate) fn clear_preview_park(conn: &Connection, message_id: i64) -> Result<(), CafleetError> {
     conn.execute(
         "UPDATE messages SET preview_parked_until=NULL WHERE message_id=?1",
@@ -774,6 +792,15 @@ pub(crate) enum PreviewSettlement {
 }
 
 impl PreviewReservation {
+    pub(crate) fn settle_member(
+        &self,
+        conn: &mut Connection,
+        owner: &RunOwner,
+        settlement: PreviewSettlement,
+    ) -> Result<Option<crate::broker::MessageStatus>, CafleetError> {
+        self.settle_for(conn, owner, settlement, &mut None, false)
+    }
+
     pub(crate) fn status(
         &self,
         conn: &Connection,
@@ -796,6 +823,17 @@ impl PreviewReservation {
         settlement: PreviewSettlement,
         observed_status: &mut Option<crate::broker::MessageStatus>,
     ) -> Result<Option<crate::broker::MessageStatus>, CafleetError> {
+        self.settle_for(conn, owner, settlement, observed_status, true)
+    }
+
+    fn settle_for(
+        &self,
+        conn: &mut Connection,
+        owner: &RunOwner,
+        settlement: PreviewSettlement,
+        observed_status: &mut Option<crate::broker::MessageStatus>,
+        director: bool,
+    ) -> Result<Option<crate::broker::MessageStatus>, CafleetError> {
         use crate::broker::MessageStatus;
 
         owned_transaction(conn, owner, |conn, run| {
@@ -814,9 +852,14 @@ impl PreviewReservation {
                     CafleetError::App(format!("Message {} not found", self.message_id))
                 })?;
             require(
-                recipient == run.director_member_id,
+                recipient
+                    == if director {
+                        run.director_member_id
+                    } else {
+                        run.member_id
+                    },
                 "message_id",
-                "director preview recipient changed",
+                "preview recipient changed",
             )?;
             *observed_status = status;
             let Some(status) = status else {

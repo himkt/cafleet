@@ -23,6 +23,8 @@ pub(super) struct DrainedInput {
     human_generation: u64,
     pointer_generation: u64,
     output_seq: u64,
+    child_output_seq: u64,
+    resize_seq: u64,
     health: ObservationHealth,
 }
 
@@ -32,6 +34,14 @@ impl DrainedInput {
     }
     pub(super) fn output_seq(&self) -> u64 {
         self.output_seq
+    }
+
+    pub(super) fn observes_child_output_after(&self, boundary: u64) -> bool {
+        self.child_output_seq > boundary && self.child_output_seq == self.output_seq
+    }
+
+    pub(super) fn resize_seq(&self) -> u64 {
+        self.resize_seq
     }
 }
 
@@ -717,6 +727,8 @@ impl Transport {
                     human_generation: self.human_generation,
                     pointer_generation: self.pointer_generation,
                     output_seq,
+                    child_output_seq: self.terminal.child_output_seq,
+                    resize_seq: self.terminal.resize_seq,
                     health,
                 });
                 return Ok(InputDrain::Quiescent);
@@ -1113,6 +1125,8 @@ pub(crate) struct TerminalState {
     #[cfg(not(test))]
     parser: vt100::Parser,
     sequence: u64,
+    child_output_seq: u64,
+    resize_seq: u64,
 }
 pub(crate) enum TerminalObservationError {
     Parser(CafleetError),
@@ -1144,6 +1158,8 @@ impl TerminalState {
         Ok(Self {
             parser,
             sequence: 0,
+            child_output_seq: 0,
+            resize_seq: 0,
         })
     }
     fn advance_sequence(&mut self, by: u64) -> Result<()> {
@@ -1156,6 +1172,9 @@ impl TerminalState {
     pub(crate) fn feed(&mut self, bytes: &[u8]) -> Result<()> {
         self.advance_sequence(bytes.len() as u64)?;
         self.parser.process(bytes);
+        if !bytes.is_empty() {
+            self.child_output_seq = self.sequence;
+        }
         Ok(())
     }
     #[cfg(test)]
@@ -1207,6 +1226,7 @@ impl TerminalState {
     pub(crate) fn resize(&mut self, size: TerminalSize) -> Result<()> {
         size.validate()?;
         self.advance_sequence(1)?;
+        self.resize_seq = self.sequence;
         self.parser.set_size(
             size.rows.try_into().expect("validated rows"),
             screen_cols(size),
@@ -1215,6 +1235,7 @@ impl TerminalState {
     }
     /// A fresh terminal of the capture's size with each captured row written at its row
     /// position, carrying exactly the cursor and screen mode the capture reports.
+    #[cfg(test)]
     pub(crate) fn replay(capture: &crate::multiplexer::ScreenCapture) -> Result<ScreenSnapshot> {
         Self::replay_rows(capture, 0..capture.rows)
     }
