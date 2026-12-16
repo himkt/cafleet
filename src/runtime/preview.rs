@@ -470,7 +470,13 @@ mod tests {
                 ("a cut before a control character", "ab\x01cd", 2, "ab", 3),
                 ("a cut after a tab", "a\tb", 2, "a␉", 1),
                 ("multibyte scalars count once", "ééé", 1, "é", 2),
-                ("an interior space at the excerpt boundary", "a b ", 2, "a ", 2),
+                (
+                    "an interior space at the excerpt boundary",
+                    "a b ",
+                    2,
+                    "a ",
+                    2,
+                ),
                 ("a trailing ASCII space", "a \u{a0}", 2, "a␠", 1),
                 (
                     "a trailing Unicode space becomes an entire escape",

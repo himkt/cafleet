@@ -12470,10 +12470,7 @@ mod tests {
                                 .unwrap()
                                 .map(|text| text.compare(&[literal]));
                             assert!(
-                                matches!(
-                                    outcome,
-                                    None | Some(CompareOutcome::Partial)
-                                ),
+                                matches!(outcome, None | Some(CompareOutcome::Partial)),
                                 "{id} cut to {rows} rows: {outcome:?}"
                             );
                         }

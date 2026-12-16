@@ -7000,9 +7000,7 @@ mod tests {
                 }
             }
 
-            #[test]
-            fn opencode_full_preview_consumption_requires_the_editor_to_release_the_literal() {
-                fn screen(contents: &[&str], cursor_col: usize) -> Vec<u8> {
+            fn opencode_verification_screen(contents: &[&str], cursor_col: usize) -> Vec<u8> {
                     let padding = "\x1b[38;2;255;255;255m";
                     let text = "\x1b[38;2;238;238;238m";
                     let accent = "\x1b[38;2;92;156;245m";
@@ -7024,8 +7022,28 @@ mod tests {
                         "\x1b[2J\x1b[22;1H{gap}\r\n{editor}\r\n{gap}\r\n\x1b[38;2;55;90;139m🯦{padding} {text}esc stop{secondary} · {accent}Build{secondary} · {text}Seaglass{secondary} · OpenCode · {text}ctrl+p{secondary} menu\x1b[0m\x1b[{cursor_row};{cursor_col}H"
                     )
                     .into_bytes()
-                }
+            }
 
+            fn with_opencode_composer(body: impl FnOnce(&mut Host)) {
+                with_profile_host(
+                    ProfileCatalog::bundled().clone(),
+                    Vec::new(),
+                    HostProfile {
+                        backend: CodingAgent::Opencode,
+                        native_version: Some("2.2.7"),
+                        size: TerminalSize { rows: 39, cols: 120 },
+                        screen: opencode_verification_screen(&[""], 3),
+                        ..HostProfile::metadata()
+                    },
+                    |host| {
+                        host.confirm_submissions = false;
+                        body(host);
+                    },
+                );
+            }
+
+            #[test]
+            fn opencode_full_preview_consumption_requires_the_editor_to_release_the_literal() {
                 use crate::broker::{MessageStatus, get_message, messaging::poll_messages};
                 use crate::runtime::preview::canonical_preview_line;
 
@@ -7033,6 +7051,7 @@ mod tests {
                 enum AfterSubmit {
                     Clear,
                     ClearAfterPoll,
+                    ClearAfterResize,
                     Retained(usize),
                     TransientClear,
                     ClearAtExpiry,
@@ -7040,6 +7059,7 @@ mod tests {
                 let cases = [
                     AfterSubmit::Clear,
                     AfterSubmit::ClearAfterPoll,
+                    AfterSubmit::ClearAfterResize,
                     AfterSubmit::Retained(0),
                     AfterSubmit::Retained(1),
                     AfterSubmit::Retained(2),
@@ -7048,22 +7068,8 @@ mod tests {
                 ];
                 for case in cases {
                     let name = format!("{case:?}");
-                    let idle = screen(&[""], 3);
-                    with_profile_host(
-                        ProfileCatalog::bundled().clone(),
-                        Vec::new(),
-                        HostProfile {
-                            backend: CodingAgent::Opencode,
-                            native_version: Some("2.2.7"),
-                            size: TerminalSize {
-                                rows: 39,
-                                cols: 120,
-                            },
-                            screen: idle.clone(),
-                            ..HostProfile::metadata()
-                        },
-                        |host| {
-                            host.confirm_submissions = false;
+                    let idle = opencode_verification_screen(&[""], 3);
+                    with_opencode_composer(|host| {
                             let run = host.fixture.run.clone();
                             let body = "a full preview for OpenCode";
                             let message = crate::broker::send_message(
@@ -7091,7 +7097,7 @@ mod tests {
                             );
                             until_written(host, literal.len());
                             let end = literal.chars().count() + 3;
-                            host.show(screen(&[&literal], end));
+                            host.show(opencode_verification_screen(&[&literal], end));
                             until_written(host, program.len());
 
                             let poll_timestamp = if matches!(case, AfterSubmit::ClearAfterPoll) {
@@ -7108,11 +7114,28 @@ mod tests {
                                 AfterSubmit::Clear | AfterSubmit::ClearAfterPoll => {
                                     host.show(idle.clone());
                                 }
+                                AfterSubmit::ClearAfterResize => {
+                                    for rows in [20, 39, 39] {
+                                        host.transport
+                                            .resize(&mut host.pty, TerminalSize { rows, cols: 120 })
+                                            .unwrap();
+                                        assert!(
+                                            turn(host).is_none(),
+                                            "{name}: resize to {rows} without child bytes is not submit evidence"
+                                        );
+                                        assert_eq!(
+                                            get_message(&host.fixture.conn, id).unwrap().status,
+                                            MessageStatus::InputRequired,
+                                            "{name}: resize to {rows} leaves the message pending"
+                                        );
+                                    }
+                                    host.show(idle.clone());
+                                }
                                 AfterSubmit::Retained(blank_rows) => {
                                     let mut contents = vec![literal.as_str()];
                                     contents.extend(std::iter::repeat_n("", blank_rows));
                                     let cursor_col = if blank_rows == 0 { end } else { 3 };
-                                    host.show(screen(&contents, cursor_col));
+                                    host.show(opencode_verification_screen(&contents, cursor_col));
                                 }
                                 AfterSubmit::TransientClear => {
                                     host.show(idle.clone());
@@ -7121,7 +7144,7 @@ mod tests {
                                         "{name}: the first clear is provisional"
                                     );
                                     host.clock.advance(Duration::from_millis(20));
-                                    host.show(screen(&[&literal, ""], 3));
+                                    host.show(opencode_verification_screen(&[&literal, ""], 3));
                                 }
                                 AfterSubmit::ClearAtExpiry => {
                                     host.clock.advance(Duration::from_secs(2));
@@ -7129,8 +7152,10 @@ mod tests {
                                 }
                             }
 
-                            let confirmed =
-                                matches!(case, AfterSubmit::Clear | AfterSubmit::ClearAfterPoll);
+                            let confirmed = matches!(
+                                case,
+                                AfterSubmit::Clear | AfterSubmit::ClearAfterPoll | AfterSubmit::ClearAfterResize
+                            );
                             let redraw_interval = Duration::from_millis(50);
                             let mut next_redraw = host.clock.now() + redraw_interval;
                             let reply = (0..150)
@@ -7203,8 +7228,76 @@ mod tests {
                                     .is_empty(),
                                 "{name}: a subsequent poll returns nothing"
                             );
-                        },
-                    );
+                    });
+                }
+            }
+
+            #[test]
+            fn opencode_preview_revalidates_the_literal_after_the_submit_stage_is_armed() {
+                for change in ["extra character", "extra blank row"] {
+                    with_opencode_composer(|host| {
+                        let run = host.fixture.run.clone();
+                        let message = crate::broker::send_message(
+                            &mut host.fixture.conn,
+                            run.director_member_id,
+                            run.member_id,
+                            "a preview changed while armed",
+                        )
+                        .unwrap();
+                        let literal = crate::runtime::preview::canonical_preview_line(&message);
+                        let program = [literal.as_bytes(), b"\r"].concat();
+                        host.pty.expect_program(program);
+                        assert!(
+                            host.coordinator
+                                .handle_preview(
+                                    &mut host.fixture.conn,
+                                    &message,
+                                    &host.controller,
+                                    host.until,
+                                )
+                                .unwrap()
+                                .is_none(),
+                            "{change}"
+                        );
+                        until_written(host, literal.len());
+                        host.show(opencode_verification_screen(
+                            &[&literal],
+                            literal.chars().count() + 3,
+                        ));
+                        for _ in 0..16 {
+                            if host.hooks.count("before") == 2 {
+                                break;
+                            }
+                            assert!(turn(host).is_none(), "{change}");
+                        }
+                        assert_eq!(host.hooks.count("before"), 2, "{change}: Enter is armed");
+                        assert_eq!(host.pty.written, literal.as_bytes(), "{change}");
+                        let database_url = format!("sqlite:///{}", host.fixture.conn.path().unwrap());
+                        let placement = host.placement();
+                        assert!(
+                            PaneLock::try_acquire(&database_url, &placement).unwrap().is_none(),
+                            "{change}: the final drain happens with the pane locked"
+                        );
+
+                        let changed = if change == "extra character" {
+                            let edit = format!("{literal}x");
+                            opencode_verification_screen(&[&edit], edit.chars().count() + 3)
+                        } else {
+                            opencode_verification_screen(&[&literal, ""], 3)
+                        };
+                        host.show(changed);
+                        let reply = (0..100)
+                            .find_map(|_| {
+                                let reply = turn(host);
+                                assert_eq!(host.pty.offers, [literal.as_bytes()], "{change}: never offers Enter");
+                                host.clock.advance(WAIT_STEP);
+                                reply
+                            })
+                            .unwrap_or_else(|| panic!("{change}: verification settles"));
+                        assert_eq!(reply.status, SubmissionStatus::Uncertain, "{change}");
+                        assert_eq!(reply.stage, SubmissionStage::Partial, "{change}");
+                        assert_eq!(reply.reason.as_deref(), Some("literal_mismatch"), "{change}");
+                    });
                 }
             }
 
