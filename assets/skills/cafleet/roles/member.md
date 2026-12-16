@@ -20,6 +20,8 @@ cafleet message poll <my-member-id> --json
 
 Every arriving `[cafleet #ID …]` preview is a wake; classify it by its [shape](../reference/cli.md#push-notifications). Record a `full` preview (`[cafleet #ID from #SENDER] … | TEXT` carrying the whole body) from the pane under the core [Poll](../SKILL.md#poll) rule and run no poll for it. Poll after ready, on every wake whose preview calls for a poll (`compact`, `pointer`, `cue` and a bare `[cafleet #ID]`) and before completion reports, recording each message under the same rule. An empty startup or pre-report poll means there is no pending work in the inbox. On a wake, an empty poll can follow an earlier consuming poll. Deduplicate by preview ID, since a poll can return a message you already recorded from a `full` preview, and use `message show MESSAGE_ID --json` when you need that known message's body. Handle queued assignments before idling; end the turn when none remain.
 
+Use `message show MESSAGE_ID --json` for the exact stored text when a preview's display folding matters. If the Director routes recovery for an expected wake and your poll omits it, read the message by the ID from the sender's send result.
+
 ## BASE
 
 Write scratch, audit and figure files under the literal absolute `BASE:` or an explicit consumer-supplied absolute output target: agent-only artifacts in hidden folders, user deliverables in visible ones.

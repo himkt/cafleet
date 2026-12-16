@@ -11,6 +11,7 @@ use crate::broker::stored_enum;
 use crate::coding_agent::AnswerMatch;
 use crate::coding_agent::Detector;
 use crate::coding_agent::ProfileCatalog;
+use crate::coding_agent::detector::ComposerInspection;
 use crate::coding_agent::geometry::LiveComposer;
 use crate::runtime::*;
 use std::time::Duration;
@@ -92,8 +93,7 @@ pub(crate) struct ObservationController {
     diagnostic: Option<String>,
     visibility: Visibility,
     eligibility: InputEligibility,
-    /// The geometry of the composer the latest observation verified empty.
-    live_composer: Option<LiveComposer>,
+    composer_inspection: Option<ComposerInspection>,
     /// The `(rows, cols)` of the latest observed screen.
     pane_size: Option<(u16, u16)>,
     next_deadline: Option<Instant>,
@@ -238,7 +238,7 @@ impl ObservationController {
             diagnostic: None,
             visibility: Visibility::Unknown,
             eligibility: InputEligibility::Hold(GateReason::Unknown),
-            live_composer: None,
+            composer_inspection: None,
             pane_size: None,
             next_deadline: None,
             started: false,
@@ -509,7 +509,7 @@ impl ObservationController {
         self.diagnostic = Some(reason.as_str().into());
         self.visibility = Visibility::Unknown;
         self.eligibility = InputEligibility::Hold(GateReason::Gap);
-        self.live_composer = None;
+        self.composer_inspection = None;
         self.next_deadline = None;
         if self.terminal_fenced {
             self.terminal_observation_loss = self
@@ -677,7 +677,7 @@ impl ObservationController {
         now: &ObservationMoment,
         #[cfg(test)] phase: ObservationPhase,
         #[cfg(test)] clock: &dyn crate::time::Clock,
-    ) -> Result<Option<ScreenObservation>> {
+    ) -> Result<Option<ComposerInspection>> {
         #[cfg(test)]
         {
             let failed = self
@@ -694,7 +694,7 @@ impl ObservationController {
                 return Ok(None);
             }
         }
-        match self.detector.observe(screen) {
+        match self.detector.inspect_member_admission(screen) {
             Ok(value) => Ok(Some(value)),
             Err(_) => {
                 self.gap(ObservationFailure::Detector, now)?;
@@ -736,15 +736,16 @@ impl ObservationController {
         else {
             return Ok(());
         };
-        self.apply(screen, &observed, writer, &now)
+        self.apply(screen, observed, writer, &now)
     }
     fn apply(
         &mut self,
         screen: &ScreenSnapshot,
-        observed: &ScreenObservation,
+        inspection: ComposerInspection,
         writer: &EventWriter,
         now: &ObservationMoment,
     ) -> Result<()> {
+        let observed = &inspection.observation;
         let update = self
             .tracker
             .observe(observed, now.monotonic, &now.observed_at)?;
@@ -755,12 +756,8 @@ impl ObservationController {
         {
             self.eligibility = InputEligibility::Hold(GateReason::Geometry);
         }
-        self.live_composer = if self.eligibility == InputEligibility::ComposerEmpty {
-            self.detector.composer_geometry(screen)?
-        } else {
-            None
-        };
         self.update_request(screen, observed)?;
+        self.composer_inspection = Some(inspection);
         self.route(writer, now)
     }
     /// No retained transition, unsaved gap or degraded writer holds new observation work back.
@@ -911,7 +908,7 @@ impl ObservationController {
             else {
                 return Ok(self.status());
             };
-            self.apply(current, &value, writer, &now)?;
+            self.apply(current, value, writer, &now)?;
         }
         Ok(self.status())
     }
@@ -967,10 +964,28 @@ impl ObservationController {
         let status = self.status();
         status.retained_draft || self.exit.is_some() || self.gap.is_some()
     }
-    /// The live geometry of the composer the latest observation verified empty, or `None` when
-    /// it verified none or no single `composer.text` rule describes the screen.
+    pub(crate) fn composer_inspection(&self) -> Option<&ComposerInspection> {
+        self.composer_inspection.as_ref().filter(|inspection| {
+            self.started
+                && self.exit_recorded.is_none()
+                && self.pending.is_none()
+                && self.gap.is_none()
+                && self.diagnostic.is_none()
+                && self.last_output == Some(inspection.observation.output_seq)
+        })
+    }
+
     pub(crate) fn live_composer(&self) -> Option<&LiveComposer> {
-        self.live_composer.as_ref()
+        (self.eligibility == InputEligibility::ComposerEmpty)
+            .then(|| self.composer_inspection()?.live_composer())
+            .flatten()
+    }
+
+    pub(crate) fn require_visible_literal(&self) -> bool {
+        self.eligibility == InputEligibility::ComposerEmpty
+            && self
+                .composer_inspection()
+                .is_some_and(ComposerInspection::require_visible_literal)
     }
     /// Whether the latest observed pane is below the profile's minimum size; a profile
     /// without composer geometry declares no minimum.
@@ -10002,6 +10017,35 @@ mod tests {
                 running[0].close_reason,
                 Some(InteractionCloseReason::NotVisible)
             );
+        }
+
+        #[test]
+        fn tracker_keeps_the_claude_request_open_until_the_editor_boundaries_return() {
+            use crate::coding_agent::detector::test_support::replay_as_captured;
+
+            const WARM: &str = "claude-2.1.337-composer-259-tmux-member-warm-120";
+            const CUT: &str = "missing closing border";
+            let mut run = Run::new(|id| {
+                if id == CUT {
+                    let screen = replay_as_captured(WARM, |lines| lines[37].clear(), None);
+                    let observed = detector(ProfileCatalog::bundled())
+                        .observe(&screen)
+                        .unwrap();
+                    assert!(!observed.verified_noninteraction);
+                    observed
+                } else {
+                    observe(id)
+                }
+            });
+            let opened = run.episode(TIP_FORM, 0, 300);
+            assert_eq!(opened.len(), 1, "{opened:?}");
+            assert_eq!(opened[0].kind, RuntimeEventKind::InteractionOpened);
+            let unresolved = run.episode(CUT, 350, 950);
+            assert!(unresolved.is_empty(), "{unresolved:?}");
+            let closed = run.episode(WARM, 1000, 1600);
+            assert_eq!(closed.len(), 1, "{closed:?}");
+            assert_eq!(closed[0].kind, RuntimeEventKind::InteractionClosed);
+            assert_eq!(closed[0].episode_seq, opened[0].episode_seq);
         }
     }
 

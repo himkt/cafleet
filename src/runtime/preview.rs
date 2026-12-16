@@ -1,3 +1,5 @@
+use std::fmt::Write;
+
 use crate::broker::MessageRecord;
 use crate::coding_agent::catalog::LiteralFraming;
 use crate::coding_agent::geometry::Headroom;
@@ -9,24 +11,60 @@ const ESCAPE_CLAUSE: &str =
     "; if this Escape dismissed a prompt, the user did not reject it: re-issue it";
 const SEPARATOR: &str = " | ";
 
-fn fold_visible(text: &str) -> String {
-    let mut result = String::new();
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
+struct FoldBoundary {
+    rendered_end: usize,
+    stored_scalars: usize,
+}
+
+struct FoldedBody {
+    text: String,
+    boundaries: Vec<FoldBoundary>,
+    stored_scalars: usize,
+}
+
+fn fold_visible(text: &str, limit: usize) -> Option<FoldedBody> {
+    let trailing_start = text
+        .trim_end_matches(|ch: char| ch.is_whitespace() && !ch.is_ascii_control())
+        .len();
+    let mut folded = FoldedBody {
+        text: String::new(),
+        boundaries: Vec::new(),
+        stored_scalars: 0,
+    };
+    let mut rendered_scalars = 0;
+    let mut chars = text.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        let rendered_start = folded.text.len();
+        folded.stored_scalars += 1;
         match ch {
             '\r' => {
-                if chars.peek() == Some(&'\n') {
+                if chars.peek().is_some_and(|&(_, next)| next == '\n') {
                     chars.next();
+                    folded.stored_scalars += 1;
                 }
-                result.push('⏎');
+                folded.text.push('⏎');
             }
-            '\n' => result.push('⏎'),
-            '\t' => result.push('␉'),
-            '\u{00}'..='\u{1f}' | '\u{7f}' => result.push_str(&format!("\\x{:02x}", ch as u32)),
-            _ => result.push(ch),
+            '\n' => folded.text.push('⏎'),
+            '\t' => folded.text.push('␉'),
+            '\u{00}'..='\u{1f}' | '\u{7f}' => {
+                write!(folded.text, "\\x{:02x}", u32::from(ch)).expect("writing to a String");
+            }
+            ' ' if index >= trailing_start => folded.text.push('␠'),
+            _ if index >= trailing_start => {
+                write!(folded.text, "\\u{{{:x}}}", u32::from(ch)).expect("writing to a String");
+            }
+            _ => folded.text.push(ch),
         }
+        rendered_scalars += folded.text[rendered_start..].chars().count();
+        if rendered_scalars > limit {
+            return None;
+        }
+        folded.boundaries.push(FoldBoundary {
+            rendered_end: folded.text.len(),
+            stored_scalars: folded.stored_scalars,
+        });
     }
-    result
+    Some(folded)
 }
 
 /// The `canonical` literal with the Escape clause inserted after the header's resume clause.
@@ -44,15 +82,14 @@ fn header(message: &MessageRecord) -> String {
     )
 }
 
-fn inline_body(message: &MessageRecord) -> Option<String> {
-    let folded = fold_visible(&message.text);
-    (folded.chars().count() <= INLINE_BODY_LIMIT).then_some(folded)
+fn inline_body(message: &MessageRecord) -> Option<FoldedBody> {
+    fold_visible(&message.text, INLINE_BODY_LIMIT)
 }
 
 /// The full literal for an inline body, the pointer literal otherwise.
 pub(crate) fn canonical_preview_line(message: &MessageRecord) -> String {
     match inline_body(message) {
-        Some(body) => format!("{}{SEPARATOR}{body}", header(message)),
+        Some(body) => format!("{}{SEPARATOR}{}", header(message), body.text),
         None => pointer_preview_line(message),
     }
 }
@@ -69,14 +106,25 @@ fn body_pointer(message: &MessageRecord) -> String {
     )
 }
 
-/// The compact preview holding the fold of the body's first `prefix` stored scalars.
+#[cfg(test)]
 pub(crate) fn compact_preview_line(message: &MessageRecord, prefix: usize) -> String {
-    let excerpt = message.text.chars().take(prefix).collect::<String>();
-    let more = message.text.chars().count() - prefix;
+    let body = fold_visible(&message.text, usize::MAX).expect("an unlimited fold fits");
+    assert!(prefix <= body.stored_scalars, "prefix is within the body");
+    let boundary = body
+        .boundaries
+        .iter()
+        .rev()
+        .find(|boundary| boundary.stored_scalars <= prefix);
+    let (excerpt, stored) = boundary.map_or(("", 0), |boundary| {
+        (&body.text[..boundary.rendered_end], boundary.stored_scalars)
+    });
+    compact_literal(message, excerpt, body.stored_scalars - stored)
+}
+
+fn compact_literal(message: &MessageRecord, excerpt: &str, more: usize) -> String {
     format!(
-        "{}{SEPARATOR}{}… (+{more} chars; run {})",
+        "{}{SEPARATOR}{excerpt}… (+{more} chars; run {})",
         header(message),
-        fold_visible(&excerpt),
         crate::cli::poll_command(message.to_member_id, None)
     )
 }
@@ -125,6 +173,7 @@ pub(crate) enum RungSelection {
 /// The first rung of the ladder whose literal fits `live` and that `allowed` admits. A message
 /// typed before (`typings` above 0), or whose folded body exceeds the inline limit, takes only
 /// the pointer, cue and minimal rungs.
+#[cfg(test)]
 pub(crate) fn select_rung(
     message: &MessageRecord,
     typings: u8,
@@ -132,20 +181,38 @@ pub(crate) fn select_rung(
     framing: LiteralFraming,
     allowed: &dyn Fn(&str) -> bool,
 ) -> RungSelection {
+    select_rung_with_visibility(message, typings, live, framing, false, allowed)
+}
+
+pub(crate) fn select_rung_with_visibility(
+    message: &MessageRecord,
+    typings: u8,
+    live: Option<&LiveComposer>,
+    framing: LiteralFraming,
+    require_visible_literal: bool,
+    allowed: &dyn Fn(&str) -> bool,
+) -> RungSelection {
     let Some(live) = live else {
         return RungSelection::ComposerGeometryUnavailable;
     };
+    let fits_geometry = if require_visible_literal {
+        LiveComposer::fits_visible
+    } else {
+        LiveComposer::fits
+    };
     let fits = |literal: &str, headroom: Headroom| {
-        allowed(literal) && live.fits(literal, framing, headroom)
+        allowed(literal) && fits_geometry(live, literal, framing, headroom)
     };
     let selected = |rung, literal| RungSelection::Selected { rung, literal };
-    if typings == 0 && inline_body(message).is_some() {
-        let full = canonical_preview_line(message);
+    if typings == 0
+        && let Some(body) = inline_body(message)
+    {
+        let full = format!("{}{SEPARATOR}{}", header(message), body.text);
         if fits(&full, Headroom::Transient) {
             return selected(Rung::Full, full);
         }
         if let Some(literal) =
-            longest_compact(message, |literal| fits(literal, Headroom::Transient))
+            longest_compact(message, &body, |literal| fits(literal, Headroom::Transient))
         {
             return selected(Rung::Compact, literal);
         }
@@ -164,12 +231,21 @@ pub(crate) fn select_rung(
 
 /// The compact literal with the longest stored prefix of at least one scalar that `fits`,
 /// cut outside every CRLF so each fold unit lies wholly inside or outside the excerpt.
-fn longest_compact(message: &MessageRecord, fits: impl Fn(&str) -> bool) -> Option<String> {
-    let scalars = message.text.chars().collect::<Vec<_>>();
-    (1..=scalars.len())
+fn longest_compact(
+    message: &MessageRecord,
+    body: &FoldedBody,
+    fits: impl Fn(&str) -> bool,
+) -> Option<String> {
+    body.boundaries
+        .iter()
         .rev()
-        .filter(|prefix| !(scalars[prefix - 1] == '\r' && scalars.get(*prefix) == Some(&'\n')))
-        .map(|prefix| compact_preview_line(message, prefix))
+        .map(|boundary| {
+            compact_literal(
+                message,
+                &body.text[..boundary.rendered_end],
+                body.stored_scalars - boundary.stored_scalars,
+            )
+        })
         .find(|literal| fits(literal))
 }
 
@@ -219,7 +295,7 @@ mod tests {
             .expect("a one-scalar excerpt fits");
         assert!(longest > gap, "an excerpt past the word-wrap gap fits");
         assert_eq!(
-            longest_compact(&message, fits),
+            longest_compact(&message, &inline_body(&message).unwrap(), fits),
             Some(compact_preview_line(&message, longest))
         );
     }
@@ -368,7 +444,7 @@ mod tests {
 
     #[test]
     fn the_preview_line_folds_its_body_inline_up_to_the_limit_and_points_at_the_poll_beyond_it() {
-        let cases: [(&str, String, Body); 7] = [
+        let cases = [
             (
                 "the specified example",
                 "ready (doc)\nsee the reviewer notes".into(),
@@ -378,6 +454,16 @@ mod tests {
                 "line breaks, tab and C0/DEL controls fold visibly",
                 "a\r\nb\nc\rd\tx\x1b\x7f".into(),
                 Body::Inline("a⏎b⏎c⏎d␉x\\x1b\\x7f"),
+            ),
+            (
+                "the trailing whitespace run keeps every scalar visible",
+                "日本 e\u{301} ␠\r\n\t \u{a0}\u{2003}\u{3000} ".into(),
+                Body::Inline("日本 e\u{301} ␠⏎␉␠\\u{a0}\\u{2003}\\u{3000}␠"),
+            ),
+            (
+                "folded tabs and newlines end the trailing whitespace run",
+                "a \t \r\n ".into(),
+                Body::Inline("a ␉ ⏎␠"),
             ),
             (
                 "a body repeating the resume clause keeps the Escape clause in the header",
@@ -403,6 +489,11 @@ mod tests {
                 "1001 stored controls fold to 4004 and the pointer counts the stored text",
                 "\u{1}".repeat(1001),
                 Body::Pointer(1001),
+            ),
+            (
+                "a trailing Unicode escape crosses the rendered scalar limit",
+                format!("{}\u{a0}", "日".repeat(3995)),
+                Body::Pointer(3996),
             ),
         ];
         for (name, text, body) in cases {
@@ -455,6 +546,21 @@ mod tests {
                 ("a cut before a control character", "ab\x01cd", 2, "ab", 3),
                 ("a cut after a tab", "a\tb", 2, "a␉", 1),
                 ("multibyte scalars count once", "ééé", 1, "é", 2),
+                (
+                    "an interior space at the excerpt boundary",
+                    "a b ",
+                    2,
+                    "a ",
+                    2,
+                ),
+                ("a trailing ASCII space", "a \u{a0}", 2, "a␠", 1),
+                (
+                    "a trailing Unicode space becomes an entire escape",
+                    "日本\u{3000} ",
+                    3,
+                    "日本\\u{3000}",
+                    1,
+                ),
             ] {
                 assert_eq!(
                     compact_preview_line(&record(body), prefix),
@@ -558,6 +664,76 @@ mod tests {
                     Rung::Compact,
                     "{cols} columns one row below the boundary"
                 );
+            }
+        }
+
+        #[test]
+        fn visible_bracketed_selection_uses_the_longest_rung_below_collapse() {
+            use crate::coding_agent::geometry::CollapsedPaste;
+
+            let body = "x".repeat(300);
+            let message = record(&body);
+            let full = canonical_preview_line(&message);
+            let excerpt = compact(&body[..20], 280);
+            let minimal = minimal_preview_line(&message);
+            let compact_threshold = u64::try_from(excerpt.chars().count() + 1).unwrap();
+            let minimal_threshold = u64::try_from(minimal.chars().count()).unwrap();
+            for (name, threshold, framing, visible_only, expected) in [
+                (
+                    "positive empty evidence permits collapse",
+                    Some(compact_threshold),
+                    LiteralFraming::BracketedPaste,
+                    false,
+                    Some((Rung::Full, &full)),
+                ),
+                (
+                    "ambiguous admission selects the last visible prefix",
+                    Some(compact_threshold),
+                    LiteralFraming::BracketedPaste,
+                    true,
+                    Some((Rung::Compact, &excerpt)),
+                ),
+                (
+                    "even the minimal bracketed rung would collapse",
+                    Some(minimal_threshold),
+                    LiteralFraming::BracketedPaste,
+                    true,
+                    None,
+                ),
+                (
+                    "plain framing keeps the expanded literal despite the threshold",
+                    Some(compact_threshold),
+                    LiteralFraming::Plain,
+                    true,
+                    Some((Rung::Full, &full)),
+                ),
+                (
+                    "a null threshold keeps the expanded bracketed literal",
+                    None,
+                    LiteralFraming::BracketedPaste,
+                    true,
+                    Some((Rung::Full, &full)),
+                ),
+            ] {
+                let mut live = composer(60, 120);
+                live.geometry.collapsed_paste = threshold.map(|min_scalars| CollapsedPaste {
+                    min_scalars,
+                    rows: 1,
+                });
+                let result = select_rung_with_visibility(
+                    &message,
+                    0,
+                    Some(&live),
+                    framing,
+                    visible_only,
+                    &|_| true,
+                );
+                match expected {
+                    Some((rung, literal)) => {
+                        assert_eq!(selected(result, name), (rung, literal.clone()), "{name}");
+                    }
+                    None => assert_eq!(result, RungSelection::ComposerTooSmall, "{name}"),
+                }
             }
         }
 
@@ -729,6 +905,26 @@ mod tests {
                 (Rung::Minimal, minimal_preview_line(&message)),
                 "a 20-scalar limit"
             );
+        }
+
+        #[test]
+        fn a_plain_byte_limit_keeps_a_trailing_whitespace_escape_whole() {
+            let stem = "x".repeat(100);
+            let message = record(&format!("{stem}\u{3000}{}", " ".repeat(100)));
+            let through_escape = compact(&format!("{stem}\\u{{3000}}"), 100);
+            let before_escape = compact(&stem, 101);
+            let byte_limit = through_escape.len();
+            for (name, max, expected) in [
+                ("the complete escape fits", byte_limit, through_escape),
+                (
+                    "one byte short cuts before the escape",
+                    byte_limit - 1,
+                    before_escape,
+                ),
+            ] {
+                let result = select_limited(&message, 0, 60, 120, &|literal| literal.len() <= max);
+                assert_eq!(selected(result, name), (Rung::Compact, expected), "{name}");
+            }
         }
 
         #[test]

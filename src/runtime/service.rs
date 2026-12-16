@@ -2,14 +2,15 @@ use crate::broker;
 use crate::broker::runtime as storage;
 use crate::broker::runtime::*;
 use crate::coding_agent::Detector;
-use crate::coding_agent::MatchEvidence;
 use crate::coding_agent::ObservationKind;
 use crate::coding_agent::catalog::CompareOutcome;
+use crate::coding_agent::catalog::ComposerOperation;
 use crate::coding_agent::catalog::DirectorDelivery;
 use crate::coding_agent::catalog::LiteralFraming;
-use crate::coding_agent::detector::DirectorComposerObservation;
-use crate::coding_agent::detector::DirectorQueueEvidence;
-use crate::coding_agent::detector::DirectorTranscriptEvidence;
+use crate::coding_agent::detector::{
+    ComposerContext, ComposerGuard, ComposerInspection, ComposerOccupancy, ComposerPhase,
+    ComposerSource, DirectorQueueEvidence, ExpectedComposer,
+};
 use crate::config::Settings;
 use crate::db::{SharedDeadline, with_shared_database_deadline};
 use crate::multiplexer::{DirectorCaptureWindow, LiteralWrite, Multiplexer, MuxBackend};
@@ -1575,102 +1576,137 @@ const DIRECTOR_VERIFICATION_POLL: Duration = Duration::from_millis(100);
 const DIRECTOR_WRITE_MARGIN: Duration = Duration::from_millis(250);
 const DIRECTOR_HELD_REPORT: Duration = Duration::from_secs(180);
 
-#[derive(Clone, Copy)]
-enum DirectorPhase<'a> {
-    Initial,
-    PreSubmit(&'a str),
-    Parked(&'a str),
-    PostSubmit(Option<&'a str>),
+const DIRECTOR_BARE_CONFIRMATION: Duration = Duration::from_millis(50);
+
+#[derive(Clone)]
+struct DirectorPreview {
+    literal: String,
+    submit: Vec<u8>,
+    framing: LiteralFraming,
+    require_visible_literal: bool,
 }
 
-impl<'a> DirectorPhase<'a> {
-    fn literal(self) -> Option<&'a str> {
-        match self {
-            Self::Initial => None,
-            Self::PreSubmit(literal) | Self::Parked(literal) => Some(literal),
-            Self::PostSubmit(literal) => literal,
-        }
-    }
-
-    fn conclusive(self, observation: &DirectorComposerObservation) -> bool {
-        match observation.kind {
-            ObservationKind::Interaction(_) | ObservationKind::PermissionContinuation => true,
-            ObservationKind::ComposerEmpty => {
-                observation.region.is_some()
-                    && (!matches!(self, Self::Initial) || observation.live.is_some())
-            }
-            ObservationKind::ComposerText => {
-                observation.region.is_some()
-                    && match self {
-                        Self::PreSubmit(_) | Self::Parked(_) => matches!(
-                            observation.comparison,
-                            Some(CompareOutcome::Complete | CompareOutcome::Contradicts)
-                        ),
-                        Self::Initial | Self::PostSubmit(_) => true,
-                    }
-            }
-            ObservationKind::Unknown => false,
-        }
-    }
+enum DirectorPhase<'a> {
+    Admission,
+    PreSubmit(&'a DirectorPreview),
+    Parked(&'a DirectorPreview),
+    Verify(&'a DirectorPreview),
 }
 
 struct DirectorSample {
     rows: u16,
     cols: u16,
-    observation: DirectorComposerObservation,
+    painted_cols: u16,
+    inspection: ComposerInspection,
+}
+
+impl DirectorSample {
+    fn comparison(&self) -> CompareOutcome {
+        if self.inspection.guard == ComposerGuard::Clear {
+            self.inspection.comparison
+        } else {
+            CompareOutcome::Unreadable
+        }
+    }
+
+    fn admitted(&self) -> bool {
+        self.inspection.guard == ComposerGuard::Clear
+            && self.inspection.observation.kind == ObservationKind::ComposerEmpty
+    }
 }
 
 struct DirectorPane<'a> {
     mux: Box<dyn Multiplexer>,
     pane: &'a str,
     backend: MuxBackend,
+    agent: crate::coding_agent::CodingAgent,
+    message_id: i64,
     detector: Detector,
     delivery: DirectorDelivery,
+    clock: Arc<dyn crate::time::Clock>,
 }
 
 impl DirectorPane<'_> {
     fn sample(
         &self,
         phase: DirectorPhase<'_>,
+        until: Instant,
         stopped: &dyn Fn() -> bool,
     ) -> std::result::Result<DirectorSample, String> {
-        if self.delivery.composer_locator().is_none() {
-            return self.legacy_sample(phase);
-        }
-        let window =
-            if self.backend == MuxBackend::Tmux && !matches!(phase, DirectorPhase::Parked(_)) {
+        let (phase, preview) = match phase {
+            DirectorPhase::Admission => (ComposerPhase::Admission, None),
+            DirectorPhase::PreSubmit(preview) => (ComposerPhase::PreSubmit, Some(preview)),
+            DirectorPhase::Parked(preview) => (ComposerPhase::Parked, Some(preview)),
+            DirectorPhase::Verify(preview) => (ComposerPhase::Verify, Some(preview)),
+        };
+        let mut requested =
+            if self.backend == MuxBackend::Tmux && !matches!(phase, ComposerPhase::Parked) {
                 self.detector.director_capture_window(&self.delivery)
             } else {
                 None
             };
-        let mut requested = window;
+        let chunks = preview.map(|preview| [preview.literal.as_str()]);
+        let expected = preview
+            .zip(chunks.as_ref())
+            .map(|(preview, chunks)| ExpectedComposer {
+                chunks,
+                require_visible_literal: preview.require_visible_literal,
+            });
         loop {
-            if stopped() {
-                return Err("Director capture stopped".into());
+            if stopped() || self.clock.now() >= until {
+                return Err("Director capture stopped or expired".into());
             }
+            let capture_deadline = crate::time::Deadline::until(
+                Instant::now() + until.saturating_duration_since(self.clock.now()),
+            );
             let frame = self
                 .mux
+                .bounded(capture_deadline)
                 .capture_director_screen(self.pane, requested)
                 .map_err(|cause| cause.to_string())?;
-            if requested.is_none() && frame.first_row != 0 {
-                return Err("whole Director capture omitted viewport rows".into());
-            }
             let cols = fit_columns(self.backend, &frame.screen);
             let screen = TerminalState::replay_director(&frame)
                 .map_err(|cause| cause.message().into_owned())?;
-            let observation = self
+            let full = screen.covered_rows == (0..screen.rows);
+            if requested.is_none() && !full {
+                return Err("whole Director capture omitted viewport rows".into());
+            }
+            let inspection = self
                 .detector
-                .director_composer(&screen, &self.delivery, cols, phase.literal())
+                .inspect_composer(
+                    &screen,
+                    ComposerContext {
+                        source: ComposerSource::Director(&self.delivery),
+                        phase,
+                        operation: ComposerOperation::Prompt,
+                        fit_cols: cols,
+                        expected,
+                    },
+                )
                 .map_err(|cause| cause.message().into_owned())?;
-            if frame.first_row == 0
-                || requested.is_some_and(|window| {
-                    Self::covers_window(&screen, window) && phase.conclusive(&observation)
-                })
+            let conclusive = inspection.editor.is_some()
+                && match phase {
+                    ComposerPhase::Admission => {
+                        inspection.occupancy != ComposerOccupancy::Unknown
+                            && inspection.live_composer().is_some()
+                    }
+                    ComposerPhase::PreSubmit | ComposerPhase::Parked => matches!(
+                        inspection.comparison,
+                        CompareOutcome::Complete
+                            | CompareOutcome::TrailingNewline
+                            | CompareOutcome::Contradicts
+                    ),
+                    ComposerPhase::Verify => inspection.occupancy != ComposerOccupancy::Unknown,
+                };
+            if full
+                || requested
+                    .is_some_and(|window| Self::covers_window(&screen, window) && conclusive)
             {
                 return Ok(DirectorSample {
                     rows: screen.rows,
                     cols,
-                    observation,
+                    painted_cols: screen.painted_cols,
+                    inspection,
                 });
             }
             requested = None;
@@ -1690,91 +1726,171 @@ impl DirectorPane<'_> {
                 .clone()
                 .any(|row| screen.screen.row_wrapped(row))
     }
+}
 
-    fn legacy_sample(
-        &self,
-        phase: DirectorPhase<'_>,
-    ) -> std::result::Result<DirectorSample, String> {
-        let initial = matches!(phase, DirectorPhase::Initial);
-        let (screen, cols) = if initial {
-            fitted_capture(self.mux.as_ref(), self.pane, self.backend)?
-        } else {
-            let screen = capture(self.mux.as_ref(), self.pane)?;
-            let cols = screen.cols;
-            (screen, cols)
-        };
-        let comparison = match phase {
-            DirectorPhase::PreSubmit(literal) | DirectorPhase::Parked(literal) => self
-                .detector
-                .composer_text(&screen)
-                .ok()
-                .flatten()
-                .map(|text| text.compare(&[literal])),
-            _ => None,
-        };
-        let kind = if matches!(phase, DirectorPhase::PreSubmit(_))
-            && comparison == Some(CompareOutcome::Complete)
-        {
-            ObservationKind::ComposerText
-        } else {
-            match self
-                .detector
-                .observe_director(&screen, self.delivery.rule_ids())
+#[derive(Clone, Copy)]
+struct DirectorEvidence {
+    layout: &'static str,
+    cursor: &'static str,
+    after: &'static str,
+}
+
+impl DirectorEvidence {
+    const UNKNOWN: Self = Self {
+        layout: "unknown",
+        cursor: "unknown",
+        after: "unknown",
+    };
+
+    fn from_inspection(inspection: &ComposerInspection) -> Self {
+        Self {
+            layout: inspection.layout_name(),
+            cursor: inspection.cursor_name(),
+            after: inspection.after_name(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DirectorClearState {
+    rows: u16,
+    cols: u16,
+    painted_cols: u16,
+    layout: crate::coding_agent::detector::ComposerLayout,
+    editable: crate::coding_agent::detector::ScreenRegion,
+}
+
+struct DirectorVerification {
+    bare_since: Option<(Instant, DirectorClearState)>,
+    evidence: DirectorEvidence,
+    retained_newline: bool,
+}
+
+impl DirectorVerification {
+    fn confirms(
+        &mut self,
+        sample: &DirectorSample,
+        before: &ComposerInspection,
+        now: Instant,
+    ) -> bool {
+        let inspection = &sample.inspection;
+        let evidence = DirectorEvidence::from_inspection(inspection);
+        let newline = inspection.comparison == CompareOutcome::TrailingNewline;
+        if newline || !self.retained_newline {
+            self.evidence = evidence;
+        }
+        self.retained_newline |= newline;
+        let retained = inspection.occupancy == ComposerOccupancy::Draft
+            || matches!(
+                inspection.comparison,
+                CompareOutcome::Complete
+                    | CompareOutcome::TrailingNewline
+                    | CompareOutcome::Partial
+            );
+        if !retained && inspection.guard == ComposerGuard::Clear {
+            let cleared = sample.admitted() || inspection.structural_bare_clear();
+            if inspection.occupancy == ComposerOccupancy::Suggestion
+                || (cleared
+                    && ((before.queue == DirectorQueueEvidence::Absent
+                        && inspection.queue == DirectorQueueEvidence::Present)
+                        || inspection.transcript_confirms(before)))
             {
-                Ok(observed)
-                    if observed.kind == ObservationKind::ComposerEmpty
-                        && observed.match_evidence != MatchEvidence::Complete =>
-                {
-                    ObservationKind::Unknown
-                }
-                Ok(observed) => observed.kind,
-                Err(cause) if initial => return Err(cause.message().into_owned()),
-                Err(_) => ObservationKind::Unknown,
+                return true;
             }
+        }
+        let Some(editor) = inspection.editor.as_ref().filter(|_| {
+            !retained && sample.admitted() && inspection.occupancy == ComposerOccupancy::Empty
+        }) else {
+            self.bare_since = None;
+            return false;
         };
-        let live = if initial && kind == ObservationKind::ComposerEmpty {
-            self.detector
-                .composer_geometry(&screen)
-                .map_err(|cause| cause.message().into_owned())?
-                .map(|live| crate::coding_agent::geometry::LiveComposer { cols, ..live })
-        } else {
-            None
+        let clear = DirectorClearState {
+            rows: sample.rows,
+            cols: sample.cols,
+            painted_cols: sample.painted_cols,
+            layout: editor.layout,
+            editable: editor.editable,
         };
-        let queue = if comparison == Some(CompareOutcome::Complete)
-            || (kind != ObservationKind::ComposerEmpty
-                && matches!(phase, DirectorPhase::PostSubmit(Some(_))))
+        if let Some((first, previous)) = self.bare_since
+            && clear == previous
         {
-            let literal = phase
-                .literal()
-                .expect("queue evidence has a staged literal");
-            match self.detector.has_queued_preview(&screen, literal) {
-                Ok(true) => DirectorQueueEvidence::Present,
-                Ok(false) => DirectorQueueEvidence::Absent,
-                Err(_) => DirectorQueueEvidence::Unavailable,
-            }
+            return now.saturating_duration_since(first) >= DIRECTOR_BARE_CONFIRMATION;
+        }
+        self.bare_since = Some((now, clear));
+        false
+    }
+}
+
+enum DirectorDiagnosticPhase {
+    Admission,
+    PreSubmit { before: &'static str },
+    Verify,
+}
+
+impl DirectorDiagnosticPhase {
+    fn fields(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Admission => ("admission", "zero_bytes", "unknown"),
+            Self::PreSubmit { before } => ("pre_submit", "partial", before),
+            Self::Verify => ("verify", "submitted", "literal_complete"),
+        }
+    }
+}
+
+struct DirectorDiagnostic {
+    phase: DirectorDiagnosticPhase,
+    evidence: DirectorEvidence,
+    cause: &'static str,
+}
+
+impl DirectorDiagnostic {
+    fn render(
+        self,
+        message_id: i64,
+        agent: &str,
+        backend: &str,
+        preview: Option<&DirectorPreview>,
+    ) -> String {
+        let (phase, stage, before) = self.phase.fields();
+        let DirectorEvidence {
+            layout,
+            cursor,
+            after,
+        } = self.evidence;
+        let mut record = format!(
+            "composer message={message_id} role=director backend={agent} mux={backend} phase={phase} stage={stage} layout={layout} cursor={cursor} before={before} after={after}"
+        );
+        use std::fmt::Write as _;
+        if let Some(preview) = preview {
+            let framing = match preview.framing {
+                LiteralFraming::Plain => "plain",
+                LiteralFraming::BracketedPaste => "bracketed_paste",
+            };
+            write!(
+                record,
+                " framing={framing} bytes={} scalars={}",
+                preview.literal.len(),
+                preview.literal.chars().count(),
+            )
+            .expect("writing to a string succeeds");
         } else {
-            DirectorQueueEvidence::Unavailable
-        };
-        Ok(DirectorSample {
-            rows: screen.rows,
-            cols,
-            observation: DirectorComposerObservation {
-                kind,
-                region: None,
-                live,
-                comparison,
-                queue,
-                transcript: DirectorTranscriptEvidence::Unavailable,
-                transcript_anchor: None,
-            },
-        })
+            record.push_str(" framing=unknown");
+        }
+        write!(
+            record,
+            " settle_ms={} cause={}",
+            DIRECTOR_RENDER_SETTLE.as_millis(),
+            self.cause,
+        )
+        .expect("writing to a string succeeds");
+        record
     }
 }
 
 /// Why a Director preview waits with zero bytes written.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum DirectorHold {
-    ComposerBusy,
+    ComposerBusy(DirectorEvidence),
     /// No rung fits the verified empty composer, or no rule matches a pane below the minimum.
     ComposerTooSmall,
     /// The verified empty screen selects no single `composer.text` rule.
@@ -1787,7 +1903,7 @@ enum DirectorHold {
 impl DirectorHold {
     fn reason(self) -> &'static str {
         match self {
-            Self::ComposerBusy => "composer_busy",
+            Self::ComposerBusy(_) => "composer_busy",
             Self::ComposerTooSmall => "composer_too_small",
             Self::ComposerGeometryUnavailable => "composer_geometry_unavailable",
             Self::InteractionOpen => "interaction_open",
@@ -1810,8 +1926,7 @@ enum DirectorOutcome {
     /// The typed literal waits for a fresh attempt to authorize submission.
     Parked {
         cause: &'static str,
-        literal: String,
-        submit: Vec<u8>,
+        preview: DirectorPreview,
         awaiting_render: bool,
         ready_at: Option<Instant>,
         stamp: storage::PreviewStamp,
@@ -1825,8 +1940,7 @@ enum DirectorOutcome {
 struct DirectorPark {
     reservation: storage::PreviewReservation,
     placement: broker::Placement,
-    literal: String,
-    submit: Vec<u8>,
+    preview: DirectorPreview,
     cause: &'static str,
     until: Instant,
     awaiting_render: bool,
@@ -1840,6 +1954,15 @@ enum DirectorParkEnd {
     Uncertain(&'static str),
     Confirmed(storage::PreviewStamp),
     Consumed,
+}
+
+enum DirectorParkWrite {
+    Waiting,
+    Expired,
+    Superseded,
+    Consumed,
+    Submitted,
+    WriteFailed,
 }
 
 enum DirectorParkSettlement {
@@ -1936,7 +2059,7 @@ impl DirectorSweep {
 
     /// Holds `message_id` for storage and backs off.
     fn storage_hold(&mut self, message_id: i64) {
-        self.note_hold(message_id, DirectorHold::StorageUnavailable);
+        self.note_hold(message_id, DirectorHold::StorageUnavailable, None);
         self.back_off(self.clock.now());
     }
 
@@ -2079,8 +2202,20 @@ impl DirectorSweep {
         let mut count = || {
             let wall_now = crate::time::format_utc(self.clock.wall_now());
             self.with_storage_deadline(conn, storage_until(deadline), |conn| {
+                let tx =
+                    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                storage::validate_owner(&tx, &self.run.owner())?;
+                let current = director_target(&tx, &self.run, &self.catalog)?;
+                if !current.is_some_and(|head| {
+                    head.message.message_id == message_id && head.placement == target.placement
+                }) || storage::preview_typings(&tx, message_id)? != typings
+                {
+                    return Ok(false);
+                }
+                let reserved = storage::count_preview_typing(&tx, message_id, &wall_now)?;
+                tx.commit()?;
                 // The deadline wrapper can report expiration after the update commits.
-                counted = storage::count_preview_typing(conn, message_id, &wall_now)?;
+                counted = reserved;
                 Ok(counted.is_some())
             })
         };
@@ -2120,7 +2255,9 @@ impl DirectorSweep {
                     self.back_off(self.clock.now());
                 }
             }
-            DirectorOutcome::Held(hold) => self.note_hold(message_id, hold),
+            DirectorOutcome::Held(hold) => {
+                self.note_hold(message_id, hold, Some(&target.placement))
+            }
             DirectorOutcome::Unavailable(cause) => {
                 let pane = target
                     .placement
@@ -2130,7 +2267,7 @@ impl DirectorSweep {
                 self.record(&format!(
                     "director delivery: pane {pane} unavailable: {cause}"
                 ));
-                self.note_hold(message_id, DirectorHold::PaneUnavailable);
+                self.note_hold(message_id, DirectorHold::PaneUnavailable, None);
                 self.back_off(now);
             }
             DirectorOutcome::Uncertain(cause) if second => {
@@ -2143,8 +2280,7 @@ impl DirectorSweep {
             }
             DirectorOutcome::Parked {
                 cause,
-                literal,
-                submit,
+                preview,
                 awaiting_render,
                 ready_at,
                 stamp,
@@ -2180,8 +2316,7 @@ impl DirectorSweep {
                                 parked_until: until,
                             },
                             placement: target.placement.clone(),
-                            literal,
-                            submit,
+                            preview,
                             cause,
                             until: self.clock.now() + crate::runtime::input::LATE_SUBMISSION_WINDOW,
                             awaiting_render,
@@ -2405,9 +2540,9 @@ impl DirectorSweep {
                 return Ok(());
             }
         }
-        let expired =
-            || clock.now() >= park.until || clock.wall_stamp() >= park.reservation.parked_until;
-        if expired() {
+        let wall_until = crate::time::parse_lenient(&park.reservation.parked_until)
+            .expect("the parked expiry was stored as a UTC timestamp");
+        if clock.now() >= park.until || clock.wall_now() >= wall_until {
             self.end_park(
                 conn,
                 storage_until(deadline),
@@ -2416,15 +2551,16 @@ impl DirectorSweep {
             return Ok(());
         }
         let stopped = || stop.load(Ordering::Acquire);
-        let Ok(pane) = self.director_tools(&park.placement, deadline) else {
+        let Ok(pane) = self.director_tools(&park.placement, message_id, deadline) else {
             return Ok(());
         };
-        let phase = DirectorPhase::Parked(&park.literal);
-        let Ok(sample) = pane.sample(phase, &stopped) else {
+        let sample_until = deadline.min(park.until);
+        let Ok(sample) = pane.sample(DirectorPhase::Parked(&park.preview), sample_until, &stopped)
+        else {
             self.parked.as_mut().expect("a parked preview").ready_at = None;
             return Ok(());
         };
-        if sample.observation.kind == ObservationKind::ComposerEmpty {
+        if sample.admitted() {
             if !park.awaiting_render {
                 self.end_park(
                     conn,
@@ -2434,21 +2570,21 @@ impl DirectorSweep {
             }
             return Ok(());
         }
-        let comparison = sample.observation.comparison;
+        let comparison = sample.comparison();
         let pending = self.parked.as_mut().expect("a parked preview");
-        pending.awaiting_render &= comparison.is_none();
-        if comparison != Some(CompareOutcome::Complete) {
+        pending.awaiting_render &= comparison == CompareOutcome::Unreadable;
+        if comparison != CompareOutcome::Complete {
             pending.ready_at = None;
         }
         match comparison {
-            Some(CompareOutcome::Complete) => {
+            CompareOutcome::Complete => {
                 let now = clock.now();
                 let ready_at = pending.ready_at.get_or_insert(now + DIRECTOR_RENDER_SETTLE);
                 if now < *ready_at {
                     return Ok(());
                 }
             }
-            Some(CompareOutcome::Contradicts) => {
+            CompareOutcome::Contradicts | CompareOutcome::TrailingNewline => {
                 self.end_park(
                     conn,
                     storage_until(deadline),
@@ -2456,7 +2592,7 @@ impl DirectorSweep {
                 );
                 return Ok(());
             }
-            Some(CompareOutcome::Partial) | None => return Ok(()),
+            CompareOutcome::Partial | CompareOutcome::Unreadable => return Ok(()),
         }
         let database_url = director_database_url(conn)?;
         let Ok(Some(lock)) =
@@ -2464,63 +2600,42 @@ impl DirectorSweep {
         else {
             return Ok(());
         };
-        let locked = match pane.sample(phase, &stopped) {
-            Ok(sample) if sample.observation.comparison == Some(CompareOutcome::Complete) => sample,
+        let locked = match pane.sample(DirectorPhase::Parked(&park.preview), sample_until, &stopped)
+        {
+            Ok(sample) if sample.comparison() == CompareOutcome::Complete => sample,
             _ => {
                 self.parked.as_mut().expect("a parked preview").ready_at = None;
                 return Ok(());
             }
         };
-        if stopped() {
-            return Ok(());
-        }
-        let rechecked = self.with_storage_deadline(conn, storage_until(deadline), |conn| {
-            let tx = conn.transaction()?;
-            storage::validate_owner(&tx, &self.run.owner())?;
-            let status = park.reservation.status(&tx)?;
-            let target = director_target(&tx, &self.run, &self.catalog)?;
-            tx.commit()?;
-            Ok((status, target))
-        });
-        match rechecked {
-            Ok((None, _)) => {
-                self.parked = None;
-                return Ok(());
-            }
-            Ok((Some(broker::MessageStatus::Completed), _)) => {
-                self.end_park(conn, storage_until(deadline), DirectorParkEnd::Consumed);
-                return Ok(());
-            }
-            Ok((Some(broker::MessageStatus::InputRequired), Some(head)))
-                if head.message.message_id == message_id && head.placement == park.placement => {}
-            Ok(_) => return Ok(()),
-            Err(_) => {
-                self.storage_hold(message_id);
-                return Ok(());
-            }
-        }
-        if expired() {
-            self.end_park(
-                conn,
-                storage_until(deadline),
-                DirectorParkEnd::Uncertain(park.cause),
-            );
-            return Ok(());
-        }
-        if stopped()
-            || deadline.saturating_duration_since(clock.now())
-                < DIRECTOR_VERIFICATION + DIRECTOR_WRITE_MARGIN
-        {
-            return Ok(());
-        }
-        let outcome = self.submit_and_verify(
-            &pane,
-            &park.submit,
-            &park.literal,
-            &locked.observation,
-            deadline,
-            &stopped,
-        );
+        let outcome =
+            match self.write_parked_submit(conn, &pane, &park, deadline, wall_until, &stopped) {
+                Ok(DirectorParkWrite::Waiting) => return Ok(()),
+                Ok(DirectorParkWrite::Expired) => {
+                    self.end_park(
+                        conn,
+                        storage_until(deadline),
+                        DirectorParkEnd::Uncertain(park.cause),
+                    );
+                    return Ok(());
+                }
+                Ok(DirectorParkWrite::Superseded) => {
+                    self.parked = None;
+                    return Ok(());
+                }
+                Ok(DirectorParkWrite::Consumed) => {
+                    self.end_park(conn, storage_until(deadline), DirectorParkEnd::Consumed);
+                    return Ok(());
+                }
+                Ok(DirectorParkWrite::Submitted) => {
+                    self.verify_submit(&pane, &park.preview, &locked.inspection, deadline, &stopped)
+                }
+                Ok(DirectorParkWrite::WriteFailed) => DirectorOutcome::Uncertain("write_failed"),
+                Err(_) => {
+                    self.storage_hold(message_id);
+                    return Ok(());
+                }
+            };
         match outcome {
             DirectorOutcome::Delivered { .. } => {
                 self.end_park(
@@ -2545,10 +2660,70 @@ impl DirectorSweep {
         Ok(())
     }
 
+    fn write_parked_submit(
+        &self,
+        conn: &mut Connection,
+        pane: &DirectorPane<'_>,
+        park: &DirectorPark,
+        deadline: Instant,
+        wall_until: chrono::DateTime<chrono::Utc>,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<DirectorParkWrite> {
+        let previous_timeout: u32 = conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
+        conn.busy_timeout(Duration::ZERO)?;
+        let result = (|| {
+            // Poll uses a separate connection and does not take the pane lock.
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            storage::validate_owner(&tx, &self.run.owner())?;
+            match park.reservation.status(&tx)? {
+                None => return Ok(DirectorParkWrite::Superseded),
+                Some(broker::MessageStatus::Completed) => return Ok(DirectorParkWrite::Consumed),
+                Some(broker::MessageStatus::InputRequired) => {}
+            }
+            let target = director_target(&tx, &self.run, &self.catalog)?;
+            if !target.is_some_and(|head| {
+                head.message.message_id == park.reservation.message_id
+                    && head.placement == park.placement
+            }) || stopped()
+            {
+                return Ok(DirectorParkWrite::Waiting);
+            }
+            let real_now = Instant::now();
+            let now = self.clock.now();
+            let wall_remaining = (wall_until - self.clock.wall_now())
+                .to_std()
+                .unwrap_or(Duration::ZERO);
+            let park_remaining = wall_remaining.min(park.until.saturating_duration_since(now));
+            if park_remaining.is_zero() {
+                return Ok(DirectorParkWrite::Expired);
+            }
+            let attempt_remaining = deadline.saturating_duration_since(now);
+            if attempt_remaining < DIRECTOR_VERIFICATION + DIRECTOR_WRITE_MARGIN {
+                return Ok(DirectorParkWrite::Waiting);
+            }
+            let key_budget = park_remaining.min(attempt_remaining - DIRECTOR_VERIFICATION);
+            let key_deadline = crate::time::Deadline::until(real_now + key_budget);
+            let written = pane
+                .mux
+                .bounded(key_deadline)
+                .press_submit(pane.pane, &park.preview.submit);
+            drop(tx);
+            Ok(if written.is_ok() {
+                DirectorParkWrite::Submitted
+            } else {
+                DirectorParkWrite::WriteFailed
+            })
+        })();
+        conn.busy_timeout(Duration::from_millis(u64::from(previous_timeout)))
+            .expect("the open sweep connection accepts its previous busy timeout");
+        result
+    }
+
     /// The bounded multiplexer, detector and Director delivery of a Director placement.
     fn director_tools<'pane>(
         &self,
         placement: &'pane broker::Placement,
+        message_id: i64,
         deadline: Instant,
     ) -> std::result::Result<DirectorPane<'pane>, String> {
         let backend = crate::coding_agent::coding_agent(&placement.coding_agent)
@@ -2574,6 +2749,9 @@ impl DirectorSweep {
             backend: MuxBackend::parse(&placement.backend).map_err(|cause| cause.to_string())?,
             detector,
             delivery: delivery.clone(),
+            agent: backend,
+            message_id,
+            clock: self.clock.clone(),
         })
     }
 
@@ -2590,7 +2768,12 @@ impl DirectorSweep {
         );
     }
 
-    fn note_hold(&mut self, message_id: i64, hold: DirectorHold) {
+    fn note_hold(
+        &mut self,
+        message_id: i64,
+        hold: DirectorHold,
+        placement: Option<&broker::Placement>,
+    ) {
         let now = self.clock.now();
         let held = match self.held.take() {
             Some(held) if held.message_id == message_id => held,
@@ -2600,7 +2783,7 @@ impl DirectorSweep {
                 reported: false,
             },
         };
-        let reached = hold == DirectorHold::ComposerTooSmall
+        let reached = matches!(hold, DirectorHold::ComposerTooSmall)
             || now.saturating_duration_since(held.since) >= DIRECTOR_HELD_REPORT;
         let reported = held.reported || reached;
         if reached && !held.reported {
@@ -2608,6 +2791,24 @@ impl DirectorSweep {
                 "director delivery: message {message_id} held: {}",
                 hold.reason()
             ));
+            if let DirectorHold::ComposerBusy(evidence) = hold
+                && matches!(evidence.after, "unsupported_layout" | "ambiguous_layout")
+            {
+                let placement = placement.expect("a composer hold has a Director placement");
+                self.record(
+                    &DirectorDiagnostic {
+                        phase: DirectorDiagnosticPhase::Admission,
+                        evidence,
+                        cause: hold.reason(),
+                    }
+                    .render(
+                        message_id,
+                        &placement.coding_agent,
+                        &placement.backend,
+                        None,
+                    ),
+                );
+            }
         }
         self.held = Some(HeldHead { reported, ..held });
     }
@@ -2628,38 +2829,48 @@ impl DirectorSweep {
             .composer_plan(backend, crate::coding_agent::ComposerOperation::Prompt)
             .expect("Director delivery requires a prompt plan");
         let stopped = || stop.load(Ordering::Acquire);
-        let pane = match self.director_tools(placement, deadline) {
+        let pane = match self.director_tools(placement, target.message.message_id, deadline) {
             Ok(tools) => tools,
             Err(cause) => return DirectorOutcome::Unavailable(cause),
         };
         if stopped() {
             return DirectorOutcome::NotStarted;
         }
-        let initial = match pane.sample(DirectorPhase::Initial, &stopped) {
+        let required = DIRECTOR_RENDER_SETTLE + DIRECTOR_VERIFICATION + DIRECTOR_WRITE_MARGIN;
+        let admission_until = deadline - required;
+        let initial = match pane.sample(DirectorPhase::Admission, admission_until, &stopped) {
             Ok(sample) => sample,
-            Err(_) if stopped() => return DirectorOutcome::NotStarted,
+            Err(_) if stopped() || self.clock.now() >= admission_until => {
+                return DirectorOutcome::NotStarted;
+            }
             Err(cause) => return DirectorOutcome::Unavailable(cause),
         };
-        match initial.observation.kind {
-            ObservationKind::ComposerEmpty => {}
-            ObservationKind::Interaction(_) | ObservationKind::PermissionContinuation => {
-                return DirectorOutcome::Held(DirectorHold::InteractionOpen);
-            }
-            ObservationKind::Unknown
-                if self.catalog.composer_minimum(backend).is_some_and(
-                    |(min_rows, min_columns)| initial.rows < min_rows || initial.cols < min_columns,
-                ) =>
-            {
-                return DirectorOutcome::Held(DirectorHold::ComposerTooSmall);
-            }
-            _ => return DirectorOutcome::Held(DirectorHold::ComposerBusy),
+        if !initial.admitted() {
+            return DirectorOutcome::Held(match initial.inspection.guard {
+                ComposerGuard::Interaction | ComposerGuard::Menu => DirectorHold::InteractionOpen,
+                ComposerGuard::Clear
+                    if initial.inspection.occupancy == ComposerOccupancy::Unknown
+                        && self.catalog.composer_minimum(backend).is_some_and(
+                            |(min_rows, min_columns)| {
+                                initial.rows < min_rows || initial.cols < min_columns
+                            },
+                        ) =>
+                {
+                    DirectorHold::ComposerTooSmall
+                }
+                _ => DirectorHold::ComposerBusy(DirectorEvidence::from_inspection(
+                    &initial.inspection,
+                )),
+            });
         }
         let framing = pane.delivery.literal_framing();
-        let (rung, line) = match crate::runtime::preview::select_rung(
+        let require_visible_literal = initial.inspection.require_visible_literal();
+        let (rung, line) = match crate::runtime::preview::select_rung_with_visibility(
             &target.message,
             typings,
-            initial.observation.live.as_ref(),
+            initial.inspection.live_composer(),
             framing,
+            require_visible_literal,
             &|literal| {
                 framing == LiteralFraming::BracketedPaste
                     || pane.delivery.plain_literal_allowed(literal)
@@ -2678,13 +2889,17 @@ impl DirectorSweep {
         } else {
             storage::PreviewStamp::Notify
         };
-        // The multiplexer write adds any paste markers; comparison uses this unframed literal.
+        // The multiplexer applies framing at the write. Comparison uses the unframed literal.
         let [literal, submit] = plan
             .stages(&line, LiteralFraming::Plain)
             .expect("a measured Director prompt plan encodes a plain preview line");
-        let literal = String::from_utf8(literal).expect("an encoded preview is UTF-8");
-        let required = DIRECTOR_RENDER_SETTLE + DIRECTOR_VERIFICATION + DIRECTOR_WRITE_MARGIN;
-        if stopped() || deadline.saturating_duration_since(self.clock.now()) < required {
+        let preview = DirectorPreview {
+            literal: String::from_utf8(literal).expect("an encoded preview is UTF-8"),
+            submit,
+            framing,
+            require_visible_literal,
+        };
+        if stopped() || self.clock.now() >= admission_until {
             return DirectorOutcome::NotStarted;
         }
         match count() {
@@ -2692,12 +2907,12 @@ impl DirectorSweep {
             Ok(false) => return DirectorOutcome::NotStarted,
             Err(_) => return DirectorOutcome::Held(DirectorHold::StorageUnavailable),
         }
-        if stopped() {
+        if stopped() || self.clock.now() >= admission_until {
             return DirectorOutcome::NotStarted;
         }
         match pane
             .mux
-            .type_literal_until(pane.pane, &literal, framing, &stopped)
+            .type_literal_until(pane.pane, &preview.literal, preview.framing, &stopped)
         {
             Ok(LiteralWrite::Complete) => {}
             Ok(LiteralWrite::StoppedUnwritten) => return DirectorOutcome::NotStarted,
@@ -2718,106 +2933,140 @@ impl DirectorSweep {
         let mut ready_at = None;
         let baseline = loop {
             let sample = pane
-                .sample(DirectorPhase::PreSubmit(&literal), &stopped)
+                .sample(DirectorPhase::PreSubmit(&preview), window_until, &stopped)
                 .ok();
             if stopped() {
                 return DirectorOutcome::Uncertain("runner_stopped");
             }
             let comparison = sample
                 .as_ref()
-                .and_then(|sample| sample.observation.comparison);
+                .map_or(CompareOutcome::Unreadable, DirectorSample::comparison);
             let now = self.clock.now();
-            if comparison == Some(CompareOutcome::Complete) {
+            if comparison == CompareOutcome::Complete {
                 let ready = *ready_at.get_or_insert(now + DIRECTOR_RENDER_SETTLE);
                 if now >= ready && now <= window_until {
-                    let sample = sample.expect("the complete literal came from a capture");
-                    break sample.observation;
+                    break sample
+                        .expect("the complete literal came from a capture")
+                        .inspection;
                 }
             } else {
                 ready_at = None;
             }
-            saw_partial |= comparison == Some(CompareOutcome::Partial);
+            saw_partial |= comparison == CompareOutcome::Partial;
             let next_sample = ready_at.unwrap_or(now + DIRECTOR_VERIFICATION_POLL);
-            if now > window_until || next_sample > window_until {
-                let empty = sample.is_some_and(|sample| {
-                    sample.observation.kind == ObservationKind::ComposerEmpty
-                });
+            if now >= window_until || next_sample >= window_until {
+                let empty = sample.as_ref().is_some_and(DirectorSample::admitted);
                 let cause = match comparison {
-                    Some(CompareOutcome::Complete) => "deadline_expired",
-                    Some(CompareOutcome::Partial) => "composer_clipped",
-                    Some(CompareOutcome::Contradicts) if !empty => {
-                        return DirectorOutcome::Uncertain("literal_mismatch");
-                    }
+                    CompareOutcome::Complete => "deadline_expired",
+                    CompareOutcome::Partial => "composer_clipped",
+                    CompareOutcome::TrailingNewline => "literal_mismatch",
+                    CompareOutcome::Contradicts if !empty => "literal_mismatch",
                     _ => "composer_unreadable",
                 };
+                let evidence = sample.as_ref().map_or(DirectorEvidence::UNKNOWN, |sample| {
+                    DirectorEvidence::from_inspection(&sample.inspection)
+                });
+                self.record(
+                    &DirectorDiagnostic {
+                        phase: DirectorDiagnosticPhase::PreSubmit {
+                            before: initial.inspection.after_name(),
+                        },
+                        evidence,
+                        cause,
+                    }
+                    .render(
+                        pane.message_id,
+                        pane.agent.name(),
+                        pane.backend.name(),
+                        Some(&preview),
+                    ),
+                );
+                if cause == "literal_mismatch" {
+                    return DirectorOutcome::Uncertain(cause);
+                }
                 return DirectorOutcome::Parked {
                     cause,
-                    literal,
-                    submit,
+                    preview,
                     awaiting_render: !saw_partial && empty,
                     ready_at,
                     stamp,
                 };
             }
             self.clock.sleep(next_sample.saturating_duration_since(now));
-            if stopped() {
-                return DirectorOutcome::Uncertain("runner_stopped");
-            }
         };
         if stopped() {
             return DirectorOutcome::Uncertain("runner_stopped");
         }
-        match self.submit_and_verify(&pane, &submit, &literal, &baseline, deadline, &stopped) {
+        if pane.mux.press_submit(pane.pane, &preview.submit).is_err() {
+            return DirectorOutcome::Uncertain("write_failed");
+        }
+        match self.verify_submit(&pane, &preview, &baseline, deadline, &stopped) {
             DirectorOutcome::Delivered { .. } => DirectorOutcome::Delivered { stamp },
             outcome => outcome,
         }
     }
 
-    fn submit_and_verify(
+    fn verify_submit(
         &self,
         pane: &DirectorPane<'_>,
-        submit: &[u8],
-        literal: &str,
-        baseline: &DirectorComposerObservation,
+        preview: &DirectorPreview,
+        baseline: &ComposerInspection,
         deadline: Instant,
         stopped: &dyn Fn() -> bool,
     ) -> DirectorOutcome {
+        let verify_until = (self.clock.now() + DIRECTOR_VERIFICATION).min(deadline);
+        let mut verification = DirectorVerification {
+            bare_since: None,
+            evidence: DirectorEvidence::UNKNOWN,
+            retained_newline: false,
+        };
+        while self.clock.now() < verify_until {
+            if stopped() {
+                return DirectorOutcome::Uncertain("runner_stopped");
+            }
+            let sample = pane.sample(DirectorPhase::Verify(preview), verify_until, stopped);
+            let now = self.clock.now();
+            if stopped() {
+                return DirectorOutcome::Uncertain("runner_stopped");
+            }
+            if now >= verify_until {
+                break;
+            }
+            match sample {
+                Ok(sample) if verification.confirms(&sample, baseline, now) => {
+                    return DirectorOutcome::Delivered {
+                        stamp: storage::PreviewStamp::Notify,
+                    };
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    verification.bare_since = None;
+                    if !verification.retained_newline {
+                        verification.evidence = DirectorEvidence::UNKNOWN;
+                    }
+                }
+            }
+            self.clock
+                .sleep(DIRECTOR_VERIFICATION_POLL.min(verify_until.saturating_duration_since(now)));
+        }
         if stopped() {
             return DirectorOutcome::Uncertain("runner_stopped");
         }
-        if pane.mux.press_submit(pane.pane, submit).is_err() {
-            return DirectorOutcome::Uncertain("write_failed");
-        }
-        let check_queue = baseline.queue == DirectorQueueEvidence::Absent;
-        let read_literal = (check_queue
-            || baseline.transcript == DirectorTranscriptEvidence::Absent)
-            .then_some(literal);
-        let verify_until = (self.clock.now() + DIRECTOR_VERIFICATION).min(deadline);
-        loop {
-            if stopped() {
-                return DirectorOutcome::Uncertain("runner_stopped");
+        let cause = "submit_unconfirmed";
+        self.record(
+            &DirectorDiagnostic {
+                phase: DirectorDiagnosticPhase::Verify,
+                evidence: verification.evidence,
+                cause,
             }
-            let confirmed = pane
-                .sample(DirectorPhase::PostSubmit(read_literal), stopped)
-                .is_ok_and(|sample| {
-                    sample.observation.kind == ObservationKind::ComposerEmpty
-                        || (check_queue
-                            && sample.observation.queue == DirectorQueueEvidence::Present)
-                        || sample.observation.transcript_confirms(baseline)
-                });
-            if stopped() {
-                return DirectorOutcome::Uncertain("runner_stopped");
-            }
-            if confirmed {
-                return DirectorOutcome::Delivered {
-                    stamp: storage::PreviewStamp::Notify,
-                };
-            }
-            if self.clock.now() + DIRECTOR_VERIFICATION_POLL > verify_until {
-                return DirectorOutcome::Uncertain("submit_unconfirmed");
-            }
-            self.clock.sleep(DIRECTOR_VERIFICATION_POLL);
-        }
+            .render(
+                pane.message_id,
+                pane.agent.name(),
+                pane.backend.name(),
+                Some(preview),
+            ),
+        );
+        DirectorOutcome::Uncertain(cause)
     }
 }
 
@@ -2848,33 +3097,6 @@ pub(crate) fn fit_columns(
             .saturating_sub(HERDR_PANE_CHROME_COLUMNS)
             .min(capture.widest_row_columns()),
     }
-}
-
-/// The Director pane's screen as a replayed snapshot with the columns a preview fits into, or
-/// the capture failure's text.
-fn fitted_capture(
-    mux: &dyn crate::multiplexer::Multiplexer,
-    pane: &str,
-    backend: MuxBackend,
-) -> std::result::Result<(ScreenSnapshot, u16), String> {
-    let capture = mux
-        .capture_screen(pane)
-        .map_err(|cause| cause.to_string())?;
-    let columns = fit_columns(backend, &capture);
-    let screen = crate::runtime::TerminalState::replay(&capture)
-        .map_err(|cause| cause.message().into_owned())?;
-    Ok((screen, columns))
-}
-
-/// The Director pane's screen as a replayed snapshot, or the capture failure's text.
-fn capture(
-    mux: &dyn crate::multiplexer::Multiplexer,
-    pane: &str,
-) -> std::result::Result<ScreenSnapshot, String> {
-    let capture = mux
-        .capture_screen(pane)
-        .map_err(|cause| cause.to_string())?;
-    crate::runtime::TerminalState::replay(&capture).map_err(|cause| cause.message().into_owned())
 }
 
 /// The in-flight immediate input attempt that later turns drive to its reply.
@@ -2987,13 +3209,19 @@ impl InputTurns {
                 coordinator.pending_deadline().unwrap_or(*deadline)
             }
         };
-        let result = match io.quiesce(coordinator, deadline) {
-            Err(failure) => coordinator
+        let verify_until = coordinator.verification_deadline();
+        let drain_until = verify_until.map_or(deadline, |until| deadline.min(until));
+        let verification_expired = |now| verify_until.is_some_and(|until| now >= until);
+        let drain = (!verification_expired(io.clock().now()))
+            .then(|| io.quiesce(coordinator, drain_until))
+            .filter(|_| !verification_expired(io.clock().now()));
+        let result = match drain {
+            Some(Err(failure)) => coordinator
                 .pending_attempt_failed(conn, io.controller(), failure)
                 .map(Some)
                 .map_err(CafleetError::from),
-            Ok(InputDrain::Pending) => Ok(None),
-            Ok(InputDrain::Quiescent) => {
+            Some(Ok(InputDrain::Pending)) => Ok(None),
+            Some(Ok(InputDrain::Quiescent)) | None => {
                 if io.terminate_requested() {
                     return Ok(InputTurnOutcome::Shutdown(io.shutdown_deadlines()));
                 }
@@ -5496,6 +5724,34 @@ pub(crate) mod test_support {
             native_fixture_bytes(&bundled_screen(id))
         }
 
+        pub(crate) fn codex_composer_frame(size: TerminalSize, literal: &str) -> Vec<u8> {
+            let border = "─".repeat(usize::from(size.cols));
+            let width = usize::from(size.cols) - 3;
+            let mut remaining = literal;
+            let mut lines = Vec::new();
+            while let Some((end, _)) = remaining.char_indices().nth(width) {
+                let boundary = if remaining[end..].starts_with(' ') {
+                    end
+                } else {
+                    remaining[..end]
+                        .rfind(' ')
+                        .expect("the modelled long Codex literal has word breaks")
+                };
+                lines.push(&remaining[..boundary]);
+                remaining = &remaining[boundary + 1..];
+            }
+            lines.push(if literal.is_empty() {
+                "\x1b[2mAsk Codex\x1b[0m"
+            } else {
+                remaining
+            });
+            let editor_end = size.rows - 2;
+            let upper = size.rows - 2 - u16::try_from(lines.len()).unwrap();
+            let cursor = remaining.chars().count() + 3;
+            let shown = lines.join("\r\n  ");
+            format!("\x1b[?1049h\x1b[2J\x1b[{upper};1H{border}\r\n\x1b[1m›\x1b[0m {shown}\r\n{border}\r\n  GPT-6\x1b[{editor_end};{cursor}H").into_bytes()
+        }
+
         struct NativeScreen {
             backend: CodingAgent,
             version: String,
@@ -5612,6 +5868,7 @@ pub(crate) mod test_support {
             turns: InputTurns,
             /// How a synthetic runner's child paints written text.
             paint: Option<Rc<Cell<Paint>>>,
+            tracks_real_time: bool,
             finished: bool,
         }
 
@@ -5664,11 +5921,17 @@ pub(crate) mod test_support {
                 clock_lead: Duration,
             ) -> Self {
                 let native = native_screen(screen);
-                let painter = crate::coding_agent::catalog::test_support::native_composer_painter(
-                    native.backend,
-                    native.size,
-                    &screen_bytes(screen),
-                );
+                let painter: Option<crate::coding_agent::catalog::test_support::ComposerPainter> =
+                    if native.backend == CodingAgent::Codex {
+                        let size = native.size;
+                        Some(Box::new(move |typed| codex_composer_frame(size, typed)))
+                    } else {
+                        crate::coding_agent::catalog::test_support::native_composer_painter(
+                            native.backend,
+                            native.size,
+                            &screen_bytes(screen),
+                        )
+                    };
                 Self::build(
                     ProfileCatalog::bundled(),
                     native,
@@ -5889,6 +6152,7 @@ pub(crate) mod test_support {
                     writer_hooks,
                     turns: InputTurns::new(),
                     paint: None,
+                    tracks_real_time: clock_lead.is_zero(),
                     finished: false,
                 }
             }
@@ -6004,6 +6268,7 @@ pub(crate) mod test_support {
 
             pub(crate) fn try_turn(&mut self) -> Result<()> {
                 self.await_writer();
+                self.catch_up_to_real_time();
                 let clock = self.clock.clone();
                 let progress = self
                     .coordinator
@@ -6019,6 +6284,7 @@ pub(crate) mod test_support {
                 self.controller
                     .poll(&self.transport.snapshot(), &self.writer, clock.as_ref())
                     .unwrap();
+                self.catch_up_to_real_time();
                 let mut io = ScenarioIo {
                     clock: clock.as_ref(),
                     controller: &mut self.controller,
@@ -6051,6 +6317,14 @@ pub(crate) mod test_support {
                     clock.sleep(pause);
                 }
                 Ok(())
+            }
+
+            // SQLite checks real monotonic deadlines in the delayed-commit scenario.
+            fn catch_up_to_real_time(&self) {
+                if self.tracks_real_time {
+                    self.clock
+                        .advance(Instant::now().saturating_duration_since(self.clock.now()));
+                }
             }
 
             /// Moves the clock to the next turn that can do work, or to `limit`, while nothing is
@@ -6099,6 +6373,7 @@ pub(crate) mod test_support {
 
             /// Admits a control request the way the runner serves an input client.
             pub(crate) fn submit(&mut self, operation: InputControlOperation) {
+                self.catch_up_to_real_time();
                 let expires = self.clock.now() + Duration::from_secs(30);
                 let request = InputControlRequest {
                     identity: ControlIdentity::from_run(&self.fixture.run),
@@ -8191,9 +8466,8 @@ mod tests {
         use crate::runtime::service::test_support::scenario::*;
         use crate::runtime::*;
 
-        const IDLE: &str = "codex-0.167.0-composer-idle-empty-tmux-120-1";
+        const IDLE: &str = "codex-0.177.3-composer-259-tmux-member-clear-120";
         const APPROVAL: &str = "codex-0.167.0-allow-pre-stage-tmux-120-1";
-        const STATUS: &str = "codex-0.167.0-auto-status-tmux-120-1";
         const REJECT_OPENING: FaultPlan = FaultPlan::Abort {
             trigger: "scenario_reject_opening",
             on: "BEFORE INSERT ON member_runtime_events WHEN NEW.kind='interaction_opened'",
@@ -8225,13 +8499,13 @@ mod tests {
                 },
                 Scenario {
                     name: "an approval form opens an interaction that a later screen closes",
-                    screen: STATUS,
+                    screen: IDLE,
                     redraw: None,
                     interrupt: None,
                     steps: &[
                         Step::Screen(APPROVAL),
                         Step::Run(Duration::from_secs(1)),
-                        Step::Screen(STATUS),
+                        Step::Screen(IDLE),
                         Step::Run(Duration::from_secs(1)),
                     ],
                     events: &["interaction_opened", "interaction_closed"],
@@ -8283,7 +8557,7 @@ mod tests {
             assert_eq!(runner.finish(), (0, 0));
         }
 
-        const DRAFT: &str = "codex-0.167.0-composer-prompt-plain-41-literal-tmux-120-1";
+        const DRAFT: &str = "codex-0.177.3-composer-259-tmux-member-draft-120";
 
         mod deferred_deadlines {
             use super::*;
@@ -8300,6 +8574,7 @@ mod tests {
                     .unwrap()
             }
 
+            #[track_caller]
             fn turn_until(runner: &mut Runner, done: impl Fn(&Runner) -> bool) {
                 for _ in 0..2000 {
                     if done(runner) {
@@ -9527,7 +9802,7 @@ mod tests {
         fn an_event_storage_fault_holds_input_until_the_writer_persists_again() {
             const FAULTED: Scenario = Scenario {
                 name: "event fault",
-                screen: STATUS,
+                screen: IDLE,
                 redraw: None,
                 interrupt: None,
                 steps: &[
@@ -9622,8 +9897,6 @@ mod tests {
         const ROWS: u16 = 24;
         const COLS: u16 = 80;
         const HERDR_PANE: &str = "w1:p2";
-        const TMUX_LIMIT: &str = "director-tmux-limit";
-        const HERDR_LIMIT: &str = "director-herdr-limit";
 
         const PASTE_START: &str = "\x1b[200~";
         const PASTE_END: &str = "\x1b[201~";
@@ -9652,6 +9925,8 @@ mod tests {
             SetBuffer,
         }
 
+        type SubmitProbe = Box<dyn FnOnce(Duration) -> Result<(), RunError>>;
+
         /// The Director's tmux pane behind a fake `tmux` binary: it answers the capture
         /// commands from its modelled screen, appends literal keys to its composer and empties
         /// the composer on the submit key.
@@ -9669,6 +9944,7 @@ mod tests {
             type_not_started: bool,
             poll_on_capture: Option<(String, i64)>,
             after_capture: Option<Box<dyn FnOnce()>>,
+            before_submit: Option<SubmitProbe>,
             human_key_after_type: Option<&'static str>,
             /// A database the pane locks exclusively when the submit key arrives, as a
             /// concurrent writer that takes the lock between submission and the stamp.
@@ -9681,7 +9957,7 @@ mod tests {
             /// How many typed scalars the composer shows, as a composer whose window hides the
             /// rest; `None` shows them all.
             visible_prefix: Option<usize>,
-            /// The typed composer loses its `State end` row, so the pane bottom closes it.
+            /// The typed composer shows its scroll marker when only part of the input is visible.
             clip_footer: bool,
             /// The first typed chunk replaces the composer with plain output.
             plain_after_type: bool,
@@ -9738,23 +10014,10 @@ mod tests {
                 Ok(String::new())
             }
 
-            /// Each logical row split into rows of the pane width, as tmux shows wrapped text.
+            /// The modelled pane as tmux shows it, including the Codex editor's painted chrome.
             fn rows(&self) -> Vec<String> {
                 let logical: Vec<String> = match self.shown {
-                    Shown::Composer if self.typed.is_empty() => {
-                        vec!["Synthetic state".into(), "State end".into()]
-                    }
-                    Shown::Composer => {
-                        let shown = match self.visible_prefix {
-                            Some(count) => self.typed.chars().take(count).collect(),
-                            None => self.typed.clone(),
-                        };
-                        let mut rows = vec![profiles::synthetic_composer_line(&shown)];
-                        if !self.clip_footer {
-                            rows.push("State end".into());
-                        }
-                        rows
-                    }
+                    Shown::Composer => return self.codex_rows(),
                     Shown::Permission => [
                         "Synthetic permission request",
                         "Operation: rm -rf build",
@@ -9790,14 +10053,69 @@ mod tests {
                 screen
             }
 
+            fn codex_rows(&self) -> Vec<String> {
+                use unicode_width::UnicodeWidthChar;
+
+                let rows = usize::from(self.height);
+                let cols = usize::from(self.cols);
+                let mut screen = vec![String::new(); rows];
+                if rows < 4 || cols < 10 {
+                    return screen;
+                }
+                let first = if self.typed.is_empty() {
+                    "\x1b[1m›\x1b[0m \x1b[2mAsk Codex\x1b[0m".to_owned()
+                } else {
+                    "\x1b[1m›\x1b[0m \x1b[38;5;252m".to_owned()
+                };
+                let mut editor = vec![first];
+                let mut col = 2;
+                let displayed = self
+                    .visible_prefix
+                    .unwrap_or_else(|| self.typed.chars().count());
+                for ch in self.typed.chars().take(displayed) {
+                    let width = ch.width().unwrap_or(0);
+                    if col + width >= cols {
+                        editor.push("  \x1b[38;5;252m".into());
+                        col = 2;
+                    }
+                    editor
+                        .last_mut()
+                        .expect("the composer has a prompt")
+                        .push(ch);
+                    col += width;
+                }
+                if self.clip_footer && !self.typed.is_empty() {
+                    let padding = cols.saturating_sub(col + 1);
+                    editor
+                        .last_mut()
+                        .expect("the composer has a prompt")
+                        .push_str(&format!("\x1b[0;2m{:padding$}↑\x1b[0m", ""));
+                }
+                let bottom = rows - 2;
+                let start = bottom.saturating_sub(editor.len()).max(1);
+                for (row, line) in screen[start..bottom].iter_mut().zip(editor) {
+                    *row = format!("{line}\x1b[0m");
+                }
+                screen[rows - 1] = "  GPT-6".into();
+                if self.herdr_rect.is_some() && start > 1 {
+                    screen[0] = "─".repeat(cols);
+                }
+                screen
+            }
+
             fn metadata(&self) -> String {
                 if let Some(native) = &self.native {
                     return native.metadata(self.height, self.cols);
                 }
-                let rows = self.rows();
-                let last = rows.len() - 1;
-                let cursor_col = rows[last].chars().count().min(usize::from(self.cols));
-                format!("{} {} {last} {cursor_col} 0\n", self.height, self.cols)
+                let screen = self.rows();
+                if self.shown == Shown::Composer
+                    && let Some(row) = screen.iter().position(|row| row.starts_with("\x1b[1m›"))
+                {
+                    return format!("{} {} {row} 2 1\n", self.height, self.cols);
+                }
+                let last = screen.len() - 1;
+                let cursor_col = screen[last].chars().count().min(usize::from(self.cols));
+                format!("{} {} {last} {cursor_col} 1\n", self.height, self.cols)
             }
 
             fn stop(&self, stage: StopAt) {
@@ -9826,6 +10144,7 @@ mod tests {
                     type_not_started: false,
                     poll_on_capture: None,
                     after_capture: None,
+                    before_submit: None,
                     human_key_after_type: None,
                     lock_on_submit: None,
                     held_lock: None,
@@ -9985,8 +10304,7 @@ mod tests {
                                 herdr_rect.is_some(),
                             ));
                         }
-                        assert_eq!(bounds, 0..state.height, "{argv:?}");
-                        let mut body = if state.unrendered > 0 {
+                        let rows = if state.unrendered > 0 {
                             state.unrendered -= 1;
                             let typed = std::mem::take(&mut state.typed);
                             let rows = state.rows();
@@ -9994,8 +10312,9 @@ mod tests {
                             rows
                         } else {
                             state.rows()
-                        }
-                        .join("\n");
+                        };
+                        let mut body =
+                            rows[usize::from(bounds.start)..usize::from(bounds.end)].join("\n");
                         body.push('\n');
                         Ok(body)
                     }
@@ -10053,7 +10372,16 @@ mod tests {
                 }
             }
 
-            fn run_for(&self, argv: &[String], _: Duration) -> Result<String, RunError> {
+            fn run_for(&self, argv: &[String], timeout: Duration) -> Result<String, RunError> {
+                if argv[0] == "tmux"
+                    && argv.get(3).is_some_and(|arg| arg == "send-keys")
+                    && argv.get(6).is_some_and(|arg| arg == "-H")
+                {
+                    let before_submit = self.state().before_submit.take();
+                    if let Some(probe) = before_submit {
+                        probe(timeout)?;
+                    }
+                }
                 let response = self.run(argv);
                 if argv[3] == "capture-pane" && response.is_ok() {
                     let after_capture = self.state().after_capture.take();
@@ -10073,15 +10401,7 @@ mod tests {
             }
         }
 
-        fn limit_screen(multiplexer: &str, max: u64) -> Value {
-            json!({"native_version":profiles::VERSION,"composer_evidence":[
-                {"operation":"prompt","multiplexer":multiplexer,"kind":"unsubmitted_literal",
-                 "expected_literal":{"repeat":"a","count":max,"prefix":""}}
-            ]})
-        }
-
-        /// The synthetic codex profile with a permission request rule and, when `multiplexers`
-        /// is given, Director delivery on them with a `max`-scalar plain limit.
+        /// The Codex layout with test geometry, a test permission rule and a plain delivery limit.
         fn catalog(multiplexers: Option<&[&str]>, max: u64) -> ProfileCatalog {
             catalog_with(multiplexers, max, |_| {})
         }
@@ -10096,8 +10416,14 @@ mod tests {
             max: u64,
             change: impl FnOnce(&mut Value),
         ) -> ProfileCatalog {
-            let mut value = profiles::definition(Some("0d"), Some("0d"));
-            change(&mut value["codex"]["profile"]["capabilities"]["composer"]);
+            let mut value = profiles::bundled_files();
+            let composer = &mut value["codex"]["profile"]["capabilities"]["composer"];
+            composer["geometry"] = profiles::synthetic_geometry();
+            composer["geometry"]["margin_columns"] = json!(3);
+            composer["geometry"]["reserved_rows"] = json!(3);
+            composer["geometry"]["text_window"] = Value::Null;
+            composer["text"]["wrap"] = json!("char");
+            change(composer);
             let permission =
                 profiles::synthetic_definitions()["codex"]["profile"]["rules"][0].clone();
             value["codex"]["profile"]["rules"]
@@ -10107,18 +10433,17 @@ mod tests {
             value["codex"]["profile"]["capabilities"]["detection"] =
                 json!({"rule_ids":[profiles::RULE],"fixture_ids":[profiles::FIXTURE]});
             if let Some(multiplexers) = multiplexers {
-                value["codex"]["screens"][TMUX_LIMIT] = limit_screen("tmux", max);
-                value["codex"]["screens"][HERDR_LIMIT] = limit_screen("herdr", max);
-                value["codex"]["profile"]["capabilities"]["director_delivery"] = json!({
-                    "coverage":"tested",
-                    "multiplexers":multiplexers,
-                    "rule_ids":[profiles::EMPTY, profiles::SYNTHETIC_TEXT_RULE],
-                    "literal_framing":"plain",
-                    "plain_limit":{"unit":"scalars","max":max},
-                    "fixture_ids":[TMUX_LIMIT, HERDR_LIMIT]
-                });
+                let delivery = &mut value["codex"]["profile"]["capabilities"]["director_delivery"];
+                delivery["multiplexers"] = json!(multiplexers);
+                delivery["literal_framing"] = json!("plain");
+                delivery["plain_limit"] = json!({"unit":"scalars","max":max});
+            } else {
+                value["codex"]["profile"]["capabilities"]
+                    .as_object_mut()
+                    .expect("the Codex capability registry is an object")
+                    .remove("director_delivery");
             }
-            profiles::load(&value).unwrap_or_else(|error| panic!("{}", error.message()))
+            ProfileCatalog::from_files(&value).unwrap_or_else(|error| panic!("{}", error.message()))
         }
 
         fn delivering() -> ProfileCatalog {
@@ -10279,6 +10604,13 @@ mod tests {
                         entry.source == storage::RunnerDiagnosticSource::DirectorDelivery
                     })
                     .map(|entry| (entry.message, entry.count))
+                    .collect()
+            }
+
+            fn director_delivery_reports(&self) -> Vec<(String, i64)> {
+                self.director_diagnostics()
+                    .into_iter()
+                    .filter(|(text, _)| text.starts_with("director delivery: "))
                     .collect()
             }
 
@@ -11190,6 +11522,7 @@ mod tests {
                 ClaudeAssistantLookalike,
                 ClaudeStatusLookalike,
                 OpencodeCompact,
+                OpencodeRetained { blank_rows: usize },
                 MissingAnchor,
                 ModelSelector,
                 CompetingClaudeFrame,
@@ -11217,6 +11550,8 @@ mod tests {
                 paint: Paint,
                 on_type: Option<Paint>,
                 on_submit: Option<Paint>,
+                after_first_submit_read: Option<Paint>,
+                post_submit_capture_delay: Option<(Arc<TestClock>, Duration)>,
                 after_read: Option<Paint>,
                 submitted_literal: Option<String>,
                 submitted_literals: Vec<String>,
@@ -11237,6 +11572,8 @@ mod tests {
                         paint: Paint::Composer,
                         on_type: None,
                         on_submit: None,
+                        after_first_submit_read: None,
+                        post_submit_capture_delay: None,
                         after_read: None,
                         submitted_literal: None,
                         submitted_literals: Vec::new(),
@@ -11269,6 +11606,9 @@ mod tests {
                     self.submitted_literal = Some(typed.to_owned());
                     self.submitted_literals.push(typed.to_owned());
                     self.paint = self.on_submit.unwrap_or(Paint::Composer);
+                    if let Some(paint) = self.after_first_submit_read.take() {
+                        self.after_read = Some(paint);
+                    }
                 }
 
                 pub(super) fn capture(
@@ -11279,6 +11619,11 @@ mod tests {
                     typed: &str,
                     cursor_free: bool,
                 ) -> String {
+                    if self.submitted_literal.is_some()
+                        && let Some((clock, delay)) = self.post_submit_capture_delay.take()
+                    {
+                        clock.advance(delay);
+                    }
                     let mut rows = vec![String::new(); usize::from(height)];
                     match self.backend {
                         CodingAgent::Claude => {
@@ -11536,13 +11881,20 @@ mod tests {
                     let secondary = "\x1b[38;2;128;128;128m";
                     let top = rows.len() - 12;
                     rows[top - 1] = format!("{padding}{}\x1b[0m", " ".repeat(cols));
-                    let contents = if typed.is_empty() {
-                        vec![""]
-                    } else {
-                        wrapped(typed, cols - 3)
+                    let contents = match self.paint {
+                        Paint::OpencodeRetained { blank_rows } => {
+                            let retained = self
+                                .submitted_literal
+                                .as_deref()
+                                .expect("the retained frame follows a submit");
+                            let mut contents = wrapped(retained, cols - 3);
+                            contents.extend(std::iter::repeat_n("", blank_rows));
+                            contents
+                        }
+                        _ => wrapped(typed, cols - 3),
                     };
                     for (offset, content) in contents.iter().enumerate() {
-                        let pad = cols - 2 - content.len();
+                        let pad = cols - 2 - unicode_width::UnicodeWidthStr::width(*content);
                         rows[top + offset] = format!(
                             "{gutter}{padding} {text}{content}{padding}{:pad$}\x1b[0m",
                             ""
@@ -11783,6 +12135,249 @@ mod tests {
                             .any(|(diagnostic, _)| diagnostic.ends_with("submit_unconfirmed"));
                         assert_eq!(uncertain, !confirmed, "{mux}: {name}");
                     }
+                }
+            }
+
+            #[test]
+            fn opencode_director_preview_is_consumed_only_after_a_clear() {
+                use crate::broker::{MessageStatus, get_message, messaging::poll_messages};
+
+                let cases = [
+                    (
+                        "retained literal",
+                        Paint::OpencodeRetained { blank_rows: 0 },
+                        None,
+                        false,
+                    ),
+                    (
+                        "retained literal plus a blank row",
+                        Paint::OpencodeRetained { blank_rows: 1 },
+                        None,
+                        false,
+                    ),
+                    (
+                        "retained literal plus two blank rows",
+                        Paint::OpencodeRetained { blank_rows: 2 },
+                        None,
+                        false,
+                    ),
+                    ("cleared editor", Paint::Composer, None, true),
+                    (
+                        "erase followed by a retained literal and blank row",
+                        Paint::Composer,
+                        Some(Paint::OpencodeRetained { blank_rows: 1 }),
+                        false,
+                    ),
+                ];
+                for mux in ["tmux", "herdr"] {
+                    for (name, post_submit, next_paint, confirmed) in cases {
+                        let label = format!("{mux}: {name}");
+                        let mut run = native_run(CodingAgent::Opencode);
+                        if mux == "herdr" {
+                            run.on_herdr(60, 120, 120);
+                        }
+                        with_native(&run, |pane| {
+                            pane.on_submit = Some(post_submit);
+                            pane.after_first_submit_read = next_paint;
+                        });
+                        let body = "a full preview for the OpenCode Director";
+                        let message = run.report(body);
+                        let id = message.message_id;
+                        let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
+                        run.tick(&mut sweep);
+
+                        assert_written(&run, CodingAgent::Opencode, &message, &label);
+                        assert_eq!(run.pane.submits(), 1, "{label}");
+                        assert_eq!(run.typings(id), 1, "{label}");
+                        assert_eq!(run.parked_until(id), None, "{label}");
+                        assert_eq!(run.notified(id), confirmed, "{label}");
+                        let stored = get_message(&run.fixture.conn, id).unwrap();
+                        let diagnostics = run.director_diagnostics();
+                        if confirmed {
+                            assert_eq!(stored.status, MessageStatus::Completed, "{label}");
+                            assert!(diagnostics.is_empty(), "{label}: {diagnostics:?}");
+                        } else {
+                            assert_eq!(stored.status, MessageStatus::InputRequired, "{label}");
+                            assert!(diagnostics.contains(&(
+                                format!("director delivery: message {id} uncertain: submit_unconfirmed"),
+                                1
+                            )), "{label}: {diagnostics:?}");
+                            let polled =
+                                poll_messages(&run.fixture.conn, message.to_member_id).unwrap();
+                            assert_eq!(polled.len(), 1, "{label}");
+                            assert_eq!(polled[0].message_id, id, "{label}");
+                            assert_eq!(polled[0].text, body, "{label}");
+                        }
+                        assert!(
+                            poll_messages(&run.fixture.conn, message.to_member_id)
+                                .unwrap()
+                                .is_empty(),
+                            "{label}: a subsequent poll returns nothing"
+                        );
+                    }
+                }
+            }
+
+            #[test]
+            fn opencode_director_rejects_a_clear_captured_at_or_after_verification_expiry() {
+                use crate::runtime::service::DIRECTOR_VERIFICATION;
+
+                let cases = [
+                    ("at expiry", DIRECTOR_VERIFICATION),
+                    (
+                        "after expiry",
+                        DIRECTOR_VERIFICATION + Duration::from_millis(1),
+                    ),
+                ];
+                for (name, delay) in cases {
+                    let mut run = native_run(CodingAgent::Opencode);
+                    run.on_herdr(60, 120, 120);
+                    with_native(&run, |pane| {
+                        pane.post_submit_capture_delay = Some((run.clock.clone(), delay));
+                    });
+                    let message = run.report("a preview with a late clear");
+                    let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
+                    run.tick(&mut sweep);
+
+                    assert_written(&run, CodingAgent::Opencode, &message, name);
+                    assert_eq!(run.pane.submits(), 1, "{name}");
+                    assert_eq!(run.typings(message.message_id), 1, "{name}");
+                    assert!(!run.notified(message.message_id), "{name}");
+                    assert!(
+                        run.director_diagnostics().contains(&(
+                            format!(
+                                "director delivery: message {} uncertain: submit_unconfirmed",
+                                message.message_id
+                            ),
+                            1
+                        )),
+                        "{name}: {:?}",
+                        run.director_diagnostics()
+                    );
+                    let polled = crate::broker::messaging::poll_messages(
+                        &run.fixture.conn,
+                        message.to_member_id,
+                    )
+                    .unwrap();
+                    assert_eq!(polled.len(), 1, "{name}");
+                    assert_eq!(polled[0].message_id, message.message_id, "{name}");
+                    assert_eq!(polled[0].text, message.text, "{name}");
+                }
+            }
+
+            #[test]
+            fn opencode_director_uncertainty_emits_one_payload_free_composer_diagnostic() {
+                let mut run = native_run(CodingAgent::Opencode);
+                run.on_herdr(60, 120, 120);
+                with_native(&run, |pane| {
+                    pane.on_submit = Some(Paint::OpencodeRetained { blank_rows: 1 });
+                });
+                let body = "sensitive regression marker café";
+                let message = run.report(body);
+                let literal = line(&message);
+                let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
+                run.tick(&mut sweep);
+                let diagnostics = run.director_diagnostics();
+                let mut composer = diagnostics
+                    .iter()
+                    .filter(|(text, _)| text.starts_with("composer "));
+                let (record, count) = composer.next().unwrap_or_else(|| {
+                    panic!("the uncertain result has a companion: {diagnostics:?}")
+                });
+                assert!(composer.next().is_none(), "{diagnostics:?}");
+                assert_eq!(*count, 1);
+                assert!(!record.contains(body), "{record}");
+                assert!(!record.contains(&literal), "{record}");
+                assert!(record.len() <= 512, "{record}");
+                for field in [
+                    format!("message={}", message.message_id),
+                    "role=director".into(),
+                    "backend=opencode".into(),
+                    "mux=herdr".into(),
+                    "phase=verify".into(),
+                    "stage=submitted".into(),
+                    "before=literal_complete".into(),
+                    "after=literal_with_trailing_newline".into(),
+                    "framing=plain".into(),
+                    format!("bytes={}", literal.len()),
+                    format!("scalars={}", literal.chars().count()),
+                    "cause=submit_unconfirmed".into(),
+                ] {
+                    assert!(
+                        record.split_ascii_whitespace().any(|part| part == field),
+                        "missing {field}: {record}"
+                    );
+                }
+                assert_eq!(run.pane.submits(), 1);
+                assert!(!run.notified(message.message_id));
+            }
+
+            #[test]
+            fn director_admission_diagnostics_follow_the_existing_stall_and_classify_the_hold() {
+                let cases = [
+                    (
+                        CodingAgent::Codex,
+                        Paint::MissingAnchor,
+                        "unsupported_layout",
+                    ),
+                    (
+                        CodingAgent::Claude,
+                        Paint::CompetingClaudeFrame,
+                        "ambiguous_layout",
+                    ),
+                ];
+                for (backend, paint, after) in cases {
+                    let mut run = native_run(backend);
+                    run.on_herdr(60, 120, 120);
+                    with_native(&run, |pane| pane.paint = paint);
+                    let message = run.report("a stalled preview must keep this body private");
+                    let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
+                    run.tick_for(&mut sweep, 180);
+                    assert!(
+                        run.director_diagnostics().is_empty(),
+                        "{after}: before the stall"
+                    );
+                    run.tick_for(&mut sweep, 62);
+
+                    let diagnostics = run.director_diagnostics();
+                    assert!(
+                        diagnostics.contains(&(
+                            format!(
+                                "director delivery: message {} held: composer_busy",
+                                message.message_id
+                            ),
+                            1
+                        )),
+                        "{after}: {diagnostics:?}"
+                    );
+                    let companions: Vec<_> = diagnostics
+                        .iter()
+                        .filter(|(text, _)| text.starts_with("composer "))
+                        .collect();
+                    assert_eq!(companions.len(), 1, "{after}: {diagnostics:?}");
+                    let (record, count) = companions[0];
+                    assert_eq!(*count, 1, "{after}: one companion per stalled head");
+                    for field in [
+                        format!("message={}", message.message_id),
+                        "phase=admission".into(),
+                        "stage=zero_bytes".into(),
+                        format!("after={after}"),
+                        "cause=composer_busy".into(),
+                    ] {
+                        assert!(
+                            record.split_ascii_whitespace().any(|part| part == field),
+                            "{after}: missing {field}: {record}"
+                        );
+                    }
+                    for field in ["bytes=", "scalars=", &message.text] {
+                        assert!(
+                            !record.contains(field),
+                            "{after}: unexpected {field}: {record}"
+                        );
+                    }
+                    assert!(run.pane.typed_literals().is_empty(), "{after}");
+                    assert_eq!(run.pane.submits(), 0, "{after}");
+                    assert_eq!(run.typings(message.message_id), 0, "{after}");
                 }
             }
 
@@ -12340,7 +12935,7 @@ mod tests {
                 assert_eq!(run.pane.submits(), 0, "no submit key");
                 assert!(!run.notified(message.message_id), "the head is held");
                 assert_eq!(
-                    run.director_diagnostics(),
+                    run.director_delivery_reports(),
                     [(
                         format!(
                             "director delivery: message {} uncertain: literal_mismatch",
@@ -12705,7 +13300,7 @@ mod tests {
                 );
                 run.tick_for(&mut sweep, 360);
                 assert_eq!(
-                    run.director_diagnostics(),
+                    run.director_delivery_reports(),
                     [(
                         format!(
                             "director delivery: message {} held: composer_busy",
@@ -12740,14 +13335,19 @@ mod tests {
         }
 
         #[test]
-        fn a_verified_empty_composer_selecting_no_rule_types_nothing() {
+        fn a_director_profile_without_a_composer_locator_holds_even_a_native_empty_editor() {
             let mut run = DirectorRun::new();
             let message = run.report("held by an undescribed Director screen");
-            let mut sweep = run.sweep(delivering_with(|composer| {
-                composer["text"]["rule_ids"] = json!([profiles::SYNTHETIC_TEXT_RULE]);
-            }));
+            let mut value = profiles::bundled_files();
+            value["codex"]["profile"]["capabilities"]["director_delivery"]
+                .as_object_mut()
+                .expect("the Codex Director delivery declaration is an object")
+                .remove("composer_locator");
+            let mut sweep = run.sweep(ProfileCatalog::from_files(&value).unwrap());
             run.tick_for(&mut sweep, 5);
             assert!(run.pane.typed_literals().is_empty(), "zero bytes");
+            assert_eq!(run.typings(message.message_id), 0);
+            assert_eq!(run.pane.submits(), 0);
             assert!(!run.notified(message.message_id));
         }
 
@@ -12764,7 +13364,7 @@ mod tests {
             );
             run.tick_for(&mut sweep, 360);
             assert_eq!(
-                run.director_diagnostics(),
+                run.director_delivery_reports(),
                 [(
                     format!(
                         "director delivery: message {} held: composer_busy",
@@ -12927,13 +13527,13 @@ mod tests {
             use crate::runtime::preview::minimal_preview_line;
             use crate::runtime::preview::pointer_preview_line;
 
-            /// Full-width char-wrapped text rows above one reserved row, with no headroom.
+            /// Char-wrapped text with native horizontal margins, two insets and a status row.
             fn fitted() -> ProfileCatalog {
                 delivering_with(|composer| {
                     composer["geometry"] = json!({
-                        "margin_columns":0,"first_row_margin_columns":0,"text_window":null,
-                        "reserved_rows":1,"transient_rows":0,"wrap_slack_rows":0,"carried_space":false,"fit_wrap":"char",
-                        "collapsed_paste":null,"min_rows":2,"min_columns":10
+                        "margin_columns":3,"first_row_margin_columns":0,"text_window":null,
+                        "reserved_rows":3,"transient_rows":0,"wrap_slack_rows":0,"carried_space":false,"fit_wrap":"char",
+                        "collapsed_paste":null,"min_rows":4,"min_columns":10
                     });
                 })
             }
@@ -12951,9 +13551,12 @@ mod tests {
             /// The §4 rung an ASCII preview of `message` takes at `rows` x `cols` under
             /// [`fitted`].
             fn expected(message: &crate::broker::MessageRecord, rows: u16, cols: u16) -> Rung {
-                let visible = usize::from(rows).saturating_sub(1);
-                let fits =
-                    |literal: &str| literal.chars().count().div_ceil(usize::from(cols)) <= visible;
+                let rows = usize::from(rows);
+                let native_window = (rows * 2 / 3).max(8).min(rows).saturating_sub(2);
+                let visible = rows.saturating_sub(3).min(native_window);
+                let fits = |literal: &str| {
+                    literal.chars().count().div_ceil(usize::from(cols - 3)) <= visible
+                };
                 [
                     (Rung::Full, canonical_preview_line(message)),
                     (Rung::Compact, compact_preview_line(message, 1)),
@@ -12988,10 +13591,7 @@ mod tests {
             }
 
             fn body() -> String {
-                (1..=150)
-                    .map(|n| format!("w{n:03}"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
+                "w".repeat(749)
             }
 
             #[test]
@@ -13003,6 +13603,7 @@ mod tests {
                     (9, 120),
                     (12, 80),
                     (12, 120),
+                    (15, 120),
                     (3, 20),
                     (5, 40),
                     (2, 10),
@@ -13052,18 +13653,19 @@ mod tests {
                     ("a PTY wider than its rect", 120, 82, 80),
                 ] {
                     let mut run = DirectorRun::new();
-                    run.on_herdr(9, pty_cols, rect_width);
+                    let height = 15;
+                    run.on_herdr(height, pty_cols, rect_width);
                     let message = run.report(&body());
                     let mut sweep = run.sweep(fitted());
                     run.tick(&mut sweep);
                     assert_eq!(
                         typed_rung(&run.pane.typed_literals(), &message),
-                        expected(&message, 9, effective),
+                        expected(&message, height, effective),
                         "{name}: fitted to {effective} columns"
                     );
                     assert_ne!(
-                        expected(&message, 9, effective),
-                        expected(&message, 9, pty_cols.max(rect_width - 2)),
+                        expected(&message, height, effective),
+                        expected(&message, height, pty_cols.max(rect_width - 2)),
                         "{name}: the wider reading would choose another rung"
                     );
                 }
@@ -13451,6 +14053,121 @@ mod tests {
             }
 
             #[test]
+            fn a_late_director_key_excludes_poll_until_verification_begins() {
+                use crate::broker::messaging::{get_message, poll_messages};
+
+                let (mut run, mut sweep, message) = parked("poll at the final Director key", clip);
+                let id = message.message_id;
+                let recipient = message.to_member_id;
+                let path = run.fixture.conn.path().unwrap().to_owned();
+                let polled = Rc::new(RefCell::new(None));
+                let observed = polled.clone();
+                let pane = run.pane.clone();
+                run.pane.state().before_submit = Some(Box::new(move |_| {
+                    let rival = rusqlite::Connection::open(path).unwrap();
+                    rival.busy_timeout(Duration::ZERO).unwrap();
+                    let outcome = poll_messages(&rival, recipient);
+                    assert!(
+                        matches!(outcome, Err(crate::error::CafleetError::DatabaseBusy(_))),
+                        "the final reservation check excludes poll through the key: {outcome:?}"
+                    );
+                    pane.state().after_capture = Some(Box::new(move || {
+                        let messages = poll_messages(&rival, recipient)
+                            .expect("verification starts after the write transaction ends");
+                        assert_eq!(messages.len(), 1);
+                        assert_eq!(messages[0].message_id, id);
+                        *observed.borrow_mut() = messages.into_iter().next();
+                    }));
+                    Ok(())
+                }));
+                reveal(&mut run.pane.state());
+                run.tick_for(&mut sweep, 1);
+                assert_eq!(run.pane.submits(), 0);
+                run.tick(&mut sweep);
+
+                let consumed = polled
+                    .borrow_mut()
+                    .take()
+                    .expect("poll won during verification");
+                assert_eq!(consumed.text, message.text);
+                assert_eq!(get_message(&run.fixture.conn, id).unwrap(), consumed);
+                assert!(
+                    poll_messages(&run.fixture.conn, recipient)
+                        .unwrap()
+                        .is_empty()
+                );
+                assert_eq!(run.pane.submits(), 1);
+                assert_eq!(run.pane.typed_literals(), line(&message));
+                assert_eq!(run.typings(id), 1);
+                assert_eq!(run.parked_until(id), None);
+            }
+
+            #[test]
+            fn a_slow_late_director_key_times_out_at_the_park_expiry() {
+                use std::cell::Cell;
+
+                let remaining = Duration::from_millis(600);
+                let response_delay = Duration::from_millis(900);
+                for (name, utc_first) in [("monotonic time", false), ("stored UTC", true)] {
+                    let (mut run, mut sweep, message) = parked("a delayed late Director key", clip);
+                    let id = message.message_id;
+                    reveal(&mut run.pane.state());
+                    run.tick_for(&mut sweep, 1);
+                    assert_eq!(run.pane.submits(), 0, "{name}");
+                    let park = sweep.parked.as_ref().expect("a live park");
+                    let utc_expiry =
+                        chrono::DateTime::parse_from_rfc3339(&park.reservation.parked_until)
+                            .unwrap()
+                            .with_timezone(&chrono::Utc);
+                    let (now, utc) = if utc_first {
+                        (
+                            run.clock.now(),
+                            utc_expiry - chrono::Duration::from_std(remaining).unwrap(),
+                        )
+                    } else {
+                        (park.until - remaining, run.clock.wall_now())
+                    };
+                    run.clock = Arc::new(TestClock::starting_at(now).with_wall_origin(utc));
+                    sweep.clock = run.clock.clone();
+
+                    let called = Rc::new(Cell::new(false));
+                    let invoked = called.clone();
+                    let clock = run.clock.clone();
+                    run.pane.state().before_submit = Some(Box::new(move |timeout| {
+                        invoked.set(true);
+                        clock.advance(timeout.min(response_delay));
+                        if timeout < response_delay {
+                            Err(RunError::Timeout)
+                        } else {
+                            Ok(())
+                        }
+                    }));
+                    run.tick(&mut sweep);
+
+                    assert!(
+                        called.get(),
+                        "{name}: the command runner receives a bounded key attempt"
+                    );
+                    assert_eq!(
+                        run.pane.submits(),
+                        0,
+                        "{name}: the key times out before reaching the pane"
+                    );
+                    assert!(!run.notified(id), "{name}");
+                    assert_eq!(run.typings(id), 1, "{name}");
+                    assert_eq!(run.pane.typed_literals(), line(&message), "{name}");
+                    let polled = crate::broker::messaging::poll_messages(
+                        &run.fixture.conn,
+                        message.to_member_id,
+                    )
+                    .unwrap();
+                    assert_eq!(polled.len(), 1, "{name}");
+                    assert_eq!(polled[0].message_id, id, "{name}");
+                    assert_eq!(polled[0].text, message.text, "{name}");
+                }
+            }
+
+            #[test]
             fn a_parked_preview_revealed_whole_is_submitted_without_retyping() {
                 let (mut run, mut sweep, message) = parked("revealed after the park", clip);
                 let typed = run.pane.typed_literals();
@@ -13511,7 +14228,7 @@ mod tests {
                 assert!(!run.notified(id));
                 assert_eq!(run.parked_until(id), Some(deadline));
                 assert_eq!(
-                    run.director_diagnostics(),
+                    run.director_delivery_reports(),
                     [uncertain(&message, "storage_unavailable")]
                 );
                 assert_eq!(sweep.backoff_until(), None);
@@ -13561,7 +14278,7 @@ mod tests {
                 );
                 assert_eq!(run.parked_until(id).as_deref(), Some(deadline.as_str()));
                 assert_eq!(
-                    run.director_diagnostics().as_slice(),
+                    run.director_delivery_reports().as_slice(),
                     std::slice::from_ref(&uncertainty)
                 );
 
@@ -13592,7 +14309,7 @@ mod tests {
                 let consumed_diagnostic =
                     format!("director delivery: message {id} park ended: consumed");
                 assert_eq!(
-                    run.director_diagnostics(),
+                    run.director_delivery_reports(),
                     [uncertainty, (consumed_diagnostic, 1)]
                 );
             }

@@ -75,6 +75,29 @@ pub(crate) struct LiveComposer {
 impl LiveComposer {
     /// Whether the rendered `literal` fits the visible text rows with `headroom`.
     pub(crate) fn fits(&self, literal: &str, framing: LiteralFraming, headroom: Headroom) -> bool {
+        self.geometry
+            .fit_rows(literal, self.fit_columns(), framing)
+            .is_some_and(|rows| rows <= self.available_rows(headroom))
+    }
+
+    pub(crate) fn fits_visible(
+        &self,
+        literal: &str,
+        framing: LiteralFraming,
+        headroom: Headroom,
+    ) -> bool {
+        self.geometry.collapsed_rows(literal, framing).is_none()
+            && self
+                .geometry
+                .expanded_rows(literal, self.fit_columns())
+                .is_some_and(|rows| rows <= self.available_rows(headroom))
+    }
+
+    fn fit_columns(&self) -> u16 {
+        self.cols.saturating_sub(self.wrap_margin_columns)
+    }
+
+    fn available_rows(&self, headroom: Headroom) -> usize {
         let extra = self
             .measured_reserved_rows
             .zip(self.geometry.reserved_rows_at(self.rows))
@@ -85,16 +108,8 @@ impl LiveComposer {
             .geometry
             .visible_text_rows(self.rows, headroom)
             .saturating_sub(extra);
-        let available = self
-            .visible_rows_cap
-            .map_or(available, |cap| available.min(usize::from(cap)));
-        self.geometry
-            .fit_rows(
-                literal,
-                self.cols.saturating_sub(self.wrap_margin_columns),
-                framing,
-            )
-            .is_some_and(|rows| rows <= available)
+        self.visible_rows_cap
+            .map_or(available, |cap| available.min(usize::from(cap)))
     }
 }
 
@@ -174,24 +189,38 @@ impl ComposerGeometry {
         framing: LiteralFraming,
     ) -> Option<usize> {
         let text = self.text_columns(cols)?;
-        if framing == LiteralFraming::BracketedPaste
-            && let Some(paste) = self.collapsed_paste
-            && u64::try_from(literal.chars().count()).expect("a scalar count fits in u64")
-                >= paste.min_scalars
-        {
-            return Some(usize::from(paste.rows));
+        Some(
+            self.collapsed_rows(literal, framing)
+                .unwrap_or_else(|| self.wrapped_rows(literal, text)),
+        )
+    }
+
+    fn collapsed_rows(&self, literal: &str, framing: LiteralFraming) -> Option<usize> {
+        if framing != LiteralFraming::BracketedPaste {
+            return None;
         }
+        let paste = self.collapsed_paste?;
+        let scalars = u64::try_from(literal.chars().count()).expect("a scalar count fits in u64");
+        (scalars >= paste.min_scalars).then_some(usize::from(paste.rows))
+    }
+
+    fn expanded_rows(&self, literal: &str, cols: u16) -> Option<usize> {
+        self.text_columns(cols)
+            .map(|text| self.wrapped_rows(literal, text))
+    }
+
+    fn wrapped_rows(&self, literal: &str, text: usize) -> usize {
         let mut rows = Rows::new(text - usize::from(self.first_row_margin_columns), text);
         match self.fit_wrap {
             TextWrap::Char => {
                 literal.chars().for_each(|scalar| rows.fill(width(scalar)));
-                Some(rows.count)
+                rows.count
             }
             TextWrap::Word => {
                 for (index, word) in literal.split(' ').enumerate() {
                     rows.place_word(word, index > 0, self.carried_space);
                 }
-                Some(rows.count + usize::from(self.wrap_slack_rows))
+                rows.count + usize::from(self.wrap_slack_rows)
             }
         }
     }

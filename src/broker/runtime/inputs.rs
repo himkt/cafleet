@@ -676,6 +676,23 @@ pub(crate) fn park_preview(
     Ok(parked == 1)
 }
 
+pub(crate) fn park_member_preview(
+    conn: &Connection,
+    reservation: &PreviewReservation,
+) -> Result<bool, CafleetError> {
+    let parked = conn.execute(
+        "UPDATE messages SET preview_parked_until=?3
+          WHERE message_id=?1 AND preview_typings=?2 AND preview_parked_until IS NULL
+            AND notified_at IS NULL AND status_state='input_required'",
+        params![
+            reservation.message_id,
+            reservation.typings,
+            reservation.parked_until
+        ],
+    )?;
+    Ok(parked == 1)
+}
+
 /// Counts one typing of a preview immediately before its first literal byte, returning the
 /// count it reaches. Only pending, unnotified previews below the typing limit and without
 /// an active park are eligible.
@@ -721,6 +738,7 @@ pub(crate) fn preview_typings(conn: &Connection, message_id: i64) -> Result<u8, 
 }
 
 /// Ends a preview's late-submission park.
+#[cfg(test)]
 pub(crate) fn clear_preview_park(conn: &Connection, message_id: i64) -> Result<(), CafleetError> {
     conn.execute(
         "UPDATE messages SET preview_parked_until=NULL WHERE message_id=?1",
@@ -774,6 +792,15 @@ pub(crate) enum PreviewSettlement {
 }
 
 impl PreviewReservation {
+    pub(crate) fn settle_member(
+        &self,
+        conn: &mut Connection,
+        owner: &RunOwner,
+        settlement: PreviewSettlement,
+    ) -> Result<Option<crate::broker::MessageStatus>, CafleetError> {
+        self.settle_for(conn, owner, settlement, &mut None, false)
+    }
+
     pub(crate) fn status(
         &self,
         conn: &Connection,
@@ -796,6 +823,17 @@ impl PreviewReservation {
         settlement: PreviewSettlement,
         observed_status: &mut Option<crate::broker::MessageStatus>,
     ) -> Result<Option<crate::broker::MessageStatus>, CafleetError> {
+        self.settle_for(conn, owner, settlement, observed_status, true)
+    }
+
+    fn settle_for(
+        &self,
+        conn: &mut Connection,
+        owner: &RunOwner,
+        settlement: PreviewSettlement,
+        observed_status: &mut Option<crate::broker::MessageStatus>,
+        director: bool,
+    ) -> Result<Option<crate::broker::MessageStatus>, CafleetError> {
         use crate::broker::MessageStatus;
 
         owned_transaction(conn, owner, |conn, run| {
@@ -814,9 +852,14 @@ impl PreviewReservation {
                     CafleetError::App(format!("Message {} not found", self.message_id))
                 })?;
             require(
-                recipient == run.director_member_id,
+                recipient
+                    == if director {
+                        run.director_member_id
+                    } else {
+                        run.member_id
+                    },
                 "message_id",
-                "director preview recipient changed",
+                "preview recipient changed",
             )?;
             *observed_status = status;
             let Some(status) = status else {
@@ -1946,6 +1989,209 @@ mod tests {
             );
             assert!(
                 crate::broker::messaging::poll_messages(&fixture.conn, to)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
+        #[test]
+        fn a_member_can_park_only_its_current_unnotified_pending_typing() {
+            use crate::broker::MessageStatus;
+
+            for (name, prior, typings, expected) in [
+                ("current typing", Prior::Pending, 1, true),
+                ("stale typing", Prior::Pending, 2, false),
+                ("poll won", Prior::PolledByRecipient, 1, false),
+                ("already notified", Prior::AlreadyNotified, 1, false),
+            ] {
+                let mut fixture = Fixture::new();
+                let owner = fixture.activate();
+                let (id, _) = prepare(&mut fixture, Recipient::Member, Prior::Pending);
+                let now = "2026-12-16T00:00:00.000000+00:00";
+                assert_eq!(
+                    count_preview_typing(&fixture.conn, id, now).unwrap(),
+                    Some(1),
+                    "{name}"
+                );
+                match prior {
+                    Prior::Pending => {}
+                    Prior::PolledByRecipient => {
+                        let polled =
+                            crate::broker::messaging::poll_messages(&fixture.conn, fixture.member)
+                                .unwrap();
+                        assert_eq!(polled[0].message_id, id, "{name}");
+                    }
+                    Prior::AlreadyNotified => {
+                        stamp_preview(&mut fixture.conn, &owner, id, PreviewStamp::Notify).unwrap();
+                    }
+                }
+                let reservation = PreviewReservation {
+                    message_id: id,
+                    typings,
+                    parked_until: "2026-12-16T00:02:00.000000+00:00".into(),
+                };
+                assert_eq!(
+                    park_member_preview(&fixture.conn, &reservation).unwrap(),
+                    expected,
+                    "{name}"
+                );
+                assert_eq!(
+                    reservation.status(&fixture.conn).unwrap(),
+                    expected.then_some(MessageStatus::InputRequired),
+                    "{name}"
+                );
+                if expected {
+                    let replacement = PreviewReservation {
+                        parked_until: "2026-12-16T00:04:00.000000+00:00".into(),
+                        ..reservation.clone()
+                    };
+                    assert!(
+                        !park_member_preview(&fixture.conn, &replacement).unwrap(),
+                        "{name}: an active reservation keeps its expiry"
+                    );
+                    replacement
+                        .settle_member(&mut fixture.conn, &owner, PreviewSettlement::ClearPending)
+                        .unwrap();
+                    assert_eq!(
+                        reservation.status(&fixture.conn).unwrap(),
+                        Some(MessageStatus::InputRequired),
+                        "{name}: settlement also compares the expiry"
+                    );
+                }
+                assert_eq!(preview_typings(&fixture.conn, id).unwrap(), 1, "{name}");
+                assert_eq!(
+                    preview_parked_until(&fixture.conn, id).unwrap(),
+                    expected.then_some(reservation.parked_until),
+                    "{name}"
+                );
+            }
+        }
+
+        #[test]
+        fn an_expired_member_reservation_cannot_settle_a_new_typing() {
+            use crate::broker::MessageStatus;
+
+            for (name, settlement) in [
+                ("clear", PreviewSettlement::ClearPending),
+                (
+                    "notify",
+                    PreviewSettlement::StampPending {
+                        stamp: PreviewStamp::Notify,
+                    },
+                ),
+                (
+                    "consume",
+                    PreviewSettlement::StampPending {
+                        stamp: PreviewStamp::Consume,
+                    },
+                ),
+            ] {
+                let mut fixture = Fixture::new();
+                let owner = fixture.activate();
+                let (id, _) = prepare(&mut fixture, Recipient::Member, Prior::Pending);
+                let before = "2026-12-16T00:00:00.000000+00:00";
+                let expiry = "2026-12-16T00:02:00.000000+00:00";
+                let replacement_expiry = "2026-12-16T00:04:00.000000+00:00";
+                assert_eq!(
+                    count_preview_typing(&fixture.conn, id, before).unwrap(),
+                    Some(1),
+                    "{name}"
+                );
+                let first = PreviewReservation {
+                    message_id: id,
+                    typings: 1,
+                    parked_until: expiry.into(),
+                };
+                assert!(
+                    park_member_preview(&fixture.conn, &first).unwrap(),
+                    "{name}"
+                );
+                assert_eq!(
+                    count_preview_typing(&fixture.conn, id, before).unwrap(),
+                    None,
+                    "{name}"
+                );
+                let rival = fixture.reopen();
+                assert_eq!(
+                    count_preview_typing(&rival, id, expiry).unwrap(),
+                    Some(2),
+                    "{name}"
+                );
+                clear_preview_park(&rival, id).unwrap();
+                let replacement = PreviewReservation {
+                    message_id: id,
+                    typings: 2,
+                    parked_until: replacement_expiry.into(),
+                };
+                assert!(park_member_preview(&rival, &replacement).unwrap(), "{name}");
+                first
+                    .settle_member(&mut fixture.conn, &owner, settlement)
+                    .unwrap();
+                assert_eq!(first.status(&rival).unwrap(), None, "{name}");
+                assert_eq!(
+                    replacement.status(&rival).unwrap(),
+                    Some(MessageStatus::InputRequired),
+                    "{name}"
+                );
+                assert_eq!(
+                    preview_parked_until(&rival, id).unwrap().as_deref(),
+                    Some(replacement_expiry),
+                    "{name}"
+                );
+                assert_eq!(preview_typings(&rival, id).unwrap(), 2, "{name}");
+                assert_eq!(row(&fixture, id).notified_at, None, "{name}");
+            }
+        }
+
+        #[test]
+        fn a_member_reservation_clears_after_a_winning_poll_without_stamping_it() {
+            use crate::broker::MessageStatus;
+
+            let mut fixture = Fixture::new();
+            let owner = fixture.activate();
+            let (id, to) = prepare(&mut fixture, Recipient::Member, Prior::Pending);
+            let now = "2026-12-16T00:00:00.000000+00:00";
+            assert_eq!(
+                count_preview_typing(&fixture.conn, id, now).unwrap(),
+                Some(1)
+            );
+            let reservation = PreviewReservation {
+                message_id: id,
+                typings: 1,
+                parked_until: "2026-12-16T00:02:00.000000+00:00".into(),
+            };
+            assert!(park_member_preview(&fixture.conn, &reservation).unwrap());
+            assert_eq!(
+                reservation.status(&fixture.conn).unwrap(),
+                Some(MessageStatus::InputRequired)
+            );
+            let rival = fixture.reopen();
+            let polled = crate::broker::messaging::poll_messages(&rival, to).unwrap();
+            assert_eq!(polled.len(), 1);
+            assert_eq!(polled[0].message_id, id);
+            assert_eq!(polled[0].text, "body");
+            assert_eq!(
+                reservation.status(&fixture.conn).unwrap(),
+                Some(MessageStatus::Completed)
+            );
+            reservation
+                .settle_member(
+                    &mut fixture.conn,
+                    &owner,
+                    PreviewSettlement::StampPending {
+                        stamp: PreviewStamp::Consume,
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                crate::broker::messaging::get_message(&rival, id).unwrap(),
+                polled[0]
+            );
+            assert_eq!(row(&fixture, id).notified_at, None);
+            assert_eq!(preview_typings(&rival, id).unwrap(), 1);
+            assert_eq!(preview_parked_until(&rival, id).unwrap(), None);
+            assert!(
+                crate::broker::messaging::poll_messages(&rival, to)
                     .unwrap()
                     .is_empty()
             );
