@@ -11216,11 +11216,7 @@ mod tests {
             fn a_prompt_in_an_unsupported_layout_queues_as_composer_busy() {
                 with_geometry_host(catalog(), |host| {
                     host.show(UNRELATED.to_vec());
-                    let id = queued(
-                        host,
-                        host.request("prompt:unselectable"),
-                        "composer_busy",
-                    );
+                    let id = queued(host, host.request("prompt:unselectable"), "composer_busy");
                     hold_turns(host);
                     assert!(host.pty.offers.is_empty(), "{:?}", host.pty.offers);
                     assert_eq!(row(host, id).state, storage::InputState::Ready);

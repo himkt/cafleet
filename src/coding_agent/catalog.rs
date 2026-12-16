@@ -2415,6 +2415,11 @@ impl ProfileCatalog {
 pub(crate) mod test_support {
     use crate::coding_agent::NativeVersion;
     use crate::coding_agent::catalog::*;
+    use crate::coding_agent::detector::ComposerContext;
+    use crate::coding_agent::detector::ComposerGuard;
+    use crate::coding_agent::detector::ComposerPhase;
+    use crate::coding_agent::detector::ComposerSource;
+    use crate::coding_agent::detector::ExpectedComposer;
     use crate::coding_agent::detector::MatchEvidence;
     use crate::coding_agent::detector::ScreenObservation;
     use crate::coding_agent::geometry::Headroom;
@@ -2671,6 +2676,7 @@ pub(crate) mod test_support {
             "cell_backgrounds",
             "cell_styles",
             "multiplexer",
+            "painted_cols",
         ];
         let fields = ["native_version"]
             .into_iter()
@@ -2686,6 +2692,15 @@ pub(crate) mod test_support {
         let styles = m.contains_key("cell_styles");
         let rows = positive(&m["rows"])?;
         let cols = positive(&m["cols"])?;
+        let painted_cols = m
+            .get("painted_cols")
+            .map(positive)
+            .transpose()?
+            .unwrap_or(cols);
+        require(
+            painted_cols <= cols,
+            "fixture painted width exceeds its geometry",
+        )?;
         m["screen_seq"]
             .as_u64()
             .ok_or_else(|| invalid("fixture screen sequence required"))?;
@@ -2734,10 +2749,10 @@ pub(crate) mod test_support {
             )?;
         }
         if backgrounds {
-            verify_cell_backgrounds(&m["cell_backgrounds"], rows, cols, &masked)?;
+            verify_cell_backgrounds(&m["cell_backgrounds"], rows, painted_cols, &masked)?;
         }
         if styles {
-            verify_cell_styles(&m["cell_styles"], rows, cols, &masked)?;
+            verify_cell_styles(&m["cell_styles"], rows, painted_cols, &masked)?;
         }
         verify_expected_observation(&m["expected_observation"])
     }
@@ -2778,7 +2793,15 @@ pub(crate) mod test_support {
         };
         let mut spans = BTreeMap::<u64, Vec<(u64, u64)>>::new();
         for run in array(value)? {
-            let run = object(run, &["row", "start_col", "end_col", "faint", "foreground"])?;
+            let fields = ["row", "start_col", "end_col", "faint", "foreground"]
+                .into_iter()
+                .chain(
+                    ["bold", "inverse"]
+                        .into_iter()
+                        .filter(|key| run.get(*key).is_some()),
+                )
+                .collect::<Vec<_>>();
+            let run = object(run, &fields)?;
             let row = index(&run["row"], u64::from(rows) - 1)?;
             let start = index(&run["start_col"], u64::from(cols))?;
             let end = index(&run["end_col"], u64::from(cols))?;
@@ -2788,12 +2811,18 @@ pub(crate) mod test_support {
                 "style run inside a masked row",
             )?;
             let faint = boolean(&run["faint"])?;
+            let bold = run.get("bold").map(boolean).transpose()?.unwrap_or(false);
+            let inverse = run
+                .get("inverse")
+                .map(boolean)
+                .transpose()?
+                .unwrap_or(false);
             let foreground = &run["foreground"];
             if !foreground.is_null() {
                 verify_colour(foreground)?;
             }
             require(
-                faint || !foreground.is_null(),
+                bold || faint || inverse || !foreground.is_null(),
                 "style run requires a non-default attribute",
             )?;
             spans.entry(row).or_default().push((start, end));
@@ -2890,7 +2919,7 @@ pub(crate) mod test_support {
                     for item in items {
                         match item {
                             TextItem::Char(c) => run.push(*c),
-                            TextItem::Break => {
+                            TextItem::Break | TextItem::RowJoin { .. } => {
                                 if !run.is_empty() {
                                     values.push(json!(std::mem::take(&mut run)));
                                 }
@@ -2926,9 +2955,20 @@ pub(crate) mod test_support {
         let detector = Detector::new(catalog, backend, None);
         let observed = detector.observe(&snapshot)?;
         let director = match catalog.director_delivery(backend) {
-            Some(delivery) => {
-                observation_value(&detector.observe_director(&snapshot, delivery.rule_ids())?)
-            }
+            Some(delivery) => observation_value(
+                &detector
+                    .inspect_composer(
+                        &snapshot,
+                        ComposerContext {
+                            source: ComposerSource::Director(delivery),
+                            phase: ComposerPhase::Admission,
+                            operation: ComposerOperation::Prompt,
+                            fit_cols: snapshot.cols,
+                            expected: None,
+                        },
+                    )?
+                    .observation,
+            ),
             None => Value::Null,
         };
         let composer_text = detector
@@ -3572,22 +3612,37 @@ pub(crate) mod test_support {
             return Ok(true);
         };
         let framing = literal_framing(file, record.operation)?;
-        let rendered = format!(
-            "{}{}",
-            String::from_utf8(record.operation.prefix().to_vec())
-                .expect("an operation prefix is UTF-8"),
-            record.literal
-        );
-        Ok(live
-            .geometry
-            .fit_rows(&rendered, live.cols, framing)
-            .is_some_and(|rows| rows <= live.geometry.visible_text_rows(live.rows, Headroom::Zero)))
+        Ok(live.fits(&record.literal, framing, Headroom::Zero))
     }
 
-    /// Every pre-submit screen that paints its rows (a `lines` field) extracts, through its
-    /// backend's `composer.text`, a composer region overlapping no masked row. Its text
-    /// compares `Complete` with the screen's `expected_literal`, or `Partial` when the literal
-    /// does not fit the screen's visible text rows.
+    fn pre_submit_inspection(
+        detector: &Detector,
+        snapshot: &ScreenSnapshot,
+        source: ComposerSource<'_>,
+        record: &PreSubmitRecord,
+    ) -> Result<crate::coding_agent::detector::ComposerInspection> {
+        let prefix =
+            std::str::from_utf8(record.operation.prefix()).expect("UTF-8 operation prefix");
+        let body = record
+            .literal
+            .strip_prefix(prefix)
+            .ok_or_else(|| invalid("pre-submit literal lacks its operation prefix"))?;
+        let chunks = [prefix, body];
+        detector.inspect_composer(
+            snapshot,
+            ComposerContext {
+                source,
+                phase: ComposerPhase::PreSubmit,
+                operation: record.operation,
+                fit_cols: snapshot.cols,
+                expected: Some(ExpectedComposer {
+                    chunks: &chunks,
+                    require_visible_literal: false,
+                }),
+            },
+        )
+    }
+
     pub(crate) fn validate_pre_submit_fixtures(
         files: &Value,
         catalog: &ProfileCatalog,
@@ -3598,7 +3653,10 @@ pub(crate) mod test_support {
         {
             let backend = crate::coding_agent::coding_agent(name)
                 .ok_or_else(|| invalid(format!("unknown backend {name}")))?;
-            let detector = crate::coding_agent::Detector::new(catalog, backend, None);
+            let detector = Detector::new(catalog, backend, None);
+            let delivery = catalog.director_delivery(backend);
+            let director_citations =
+                file["profile"]["capabilities"]["director_delivery"]["fixture_ids"].as_array();
             for (id, screen) in file["screens"]
                 .as_object()
                 .ok_or_else(|| invalid("object required"))?
@@ -3607,7 +3665,6 @@ pub(crate) mod test_support {
                     if screen.get("lines").is_none() {
                         continue;
                     }
-                    let literal = &record.literal;
                     let snapshot =
                         crate::coding_agent::detector::test_support::replay_native_fixture(
                             &crate::digest::canonical_json(screen),
@@ -3615,32 +3672,56 @@ pub(crate) mod test_support {
                             crate::coding_agent::detector::test_support::fixture_alternate(screen),
                             None,
                         );
-                    let composer = detector.composer_text(&snapshot)?.ok_or_else(|| {
-                        invalid(format!(
-                            "pre-submit fixture {id} has no extractable composer text"
-                        ))
-                    })?;
-                    let region = composer.region();
-                    for mask in array(&screen["masked_rows"])? {
-                        let row = mask["row"]
-                            .as_u64()
-                            .ok_or_else(|| invalid("masked row index required"))?;
+                    let member = snapshot.cursor.is_some().then_some(ComposerSource::Member);
+                    let director = delivery
+                        .filter(|delivery| delivery.covers(record.multiplexer))
+                        .filter(|_| {
+                            member.is_none()
+                                || (record.operation == ComposerOperation::Prompt
+                                    && director_citations
+                                        .is_some_and(|ids| ids.iter().any(|value| value == id)))
+                        })
+                        .map(ComposerSource::Director);
+                    for source in member.into_iter().chain(director) {
+                        let inspected =
+                            pre_submit_inspection(&detector, &snapshot, source, &record)?;
+                        if let Some(editor) = &inspected.editor {
+                            for mask in array(&screen["masked_rows"])? {
+                                let row = mask["row"]
+                                    .as_u64()
+                                    .ok_or_else(|| invalid("masked row index required"))?;
+                                require(
+                                    !(u64::from(editor.editable.top)
+                                        ..u64::from(editor.editable.bottom))
+                                        .contains(&row),
+                                    &format!("pre-submit fixture {id} masks a composer row"),
+                                )?;
+                            }
+                        }
+                        let fits = literal_fits(file, inspected.live_composer(), &record)?;
+                        let clipped = inspected
+                            .editor
+                            .as_ref()
+                            .is_some_and(|editor| editor.clipped || editor.scrolled);
+                        let projection = match source {
+                            ComposerSource::Member => "observe",
+                            ComposerSource::Director(_) => "director",
+                        };
+                        let recorded_hold = screen.get("painted_cols").is_none()
+                            && screen["expected_observation"][projection]["kind"] == "unknown"
+                            && inspected.observation.kind == ObservationKind::Unknown
+                            && inspected.comparison == CompareOutcome::Unreadable;
                         require(
-                            !(u64::from(region.top)..u64::from(region.bottom)).contains(&row),
-                            &format!("pre-submit fixture {id} masks a composer row"),
+                            (inspected.guard == ComposerGuard::Clear
+                                && (inspected.comparison == CompareOutcome::Complete
+                                    || ((!fits || clipped)
+                                        && inspected.comparison == CompareOutcome::Partial)))
+                                || recorded_hold,
+                            &format!(
+                                "pre-submit fixture {id} does not render its expected_literal"
+                            ),
                         )?;
                     }
-                    let outcome = composer.compare(&[literal.as_str()]);
-                    let fits = literal_fits(
-                        file,
-                        detector.composer_geometry(&snapshot)?.as_ref(),
-                        &record,
-                    )?;
-                    require(
-                        outcome == CompareOutcome::Complete
-                            || (!fits && outcome == CompareOutcome::Partial),
-                        &format!("pre-submit fixture {id} does not render its expected_literal"),
-                    )?;
                 }
             }
         }
@@ -3817,6 +3898,7 @@ pub(crate) mod test_support {
                 continue;
             }
             let detector = crate::coding_agent::Detector::new(catalog, backend, None);
+            let delivery = catalog.director_delivery(backend);
             for (id, screen) in file["screens"]
                 .as_object()
                 .ok_or_else(|| invalid("object required"))?
@@ -3835,10 +3917,42 @@ pub(crate) mod test_support {
                     crate::coding_agent::detector::test_support::fixture_alternate(screen),
                     None,
                 );
-                let live = detector.composer_geometry(&snapshot)?;
-                let observed = detector.observe(&snapshot)?.kind;
+                if records.iter().any(|record| {
+                    matches!(
+                        record,
+                        ComposerEvidence::GeometryHold {
+                            expected_eligibility: HoldEligibility::HoldGeometry,
+                            ..
+                        }
+                    )
+                }) {
+                    let (rows, cols) = catalog.composer_minimum(backend).ok_or_else(|| {
+                        invalid(format!("geometry_hold fixture {id} has no minimum"))
+                    })?;
+                    require(
+                        snapshot.rows < rows || snapshot.cols < cols,
+                        &format!("geometry_hold fixture {id} reaches both geometry minima"),
+                    )?;
+                    continue;
+                }
+                let source = match (snapshot.cursor, delivery) {
+                    (None, Some(delivery)) => ComposerSource::Director(delivery),
+                    _ => ComposerSource::Member,
+                };
+                let inspected = detector.inspect_composer(
+                    &snapshot,
+                    ComposerContext {
+                        source,
+                        phase: ComposerPhase::Admission,
+                        operation: ComposerOperation::Prompt,
+                        fit_cols: snapshot.cols,
+                        expected: None,
+                    },
+                )?;
+                let observed = inspected.observation.kind;
                 require(
-                    observed != ObservationKind::ComposerEmpty || live.is_some(),
+                    observed != ObservationKind::ComposerEmpty
+                        || inspected.live_composer().is_some(),
                     &format!("verified-empty fixture {id} selects no single composer.text rule"),
                 )?;
                 if records.iter().any(|record| {
@@ -3850,12 +3964,13 @@ pub(crate) mod test_support {
                         }
                     )
                 }) {
-                    validate_composer_empty_hold(id, file, observed, live.as_ref())?;
+                    validate_composer_empty_hold(id, file, observed, inspected.live_composer())?;
                 }
                 let geometry = geometry_records(&records);
                 if geometry.is_empty() {
                     continue;
                 }
+                let live = detector.composer_geometry(&snapshot)?;
                 if geometry.iter().any(|record| record.typed_literal.is_some()) {
                     require(
                         records
@@ -3971,7 +4086,7 @@ pub(crate) mod test_support {
                     let clipped =
                         screen["rows"].as_u64() == Some(u64::from(composer.region().bottom));
                     require(
-                        fitted <= visible || clipped || text_rows == visible,
+                        fitted <= visible || clipped || text_rows >= visible,
                         &format!(
                             "geometry fixture {id} records text_rows {text_rows}, not the window {visible}"
                         ),
@@ -6620,6 +6735,25 @@ mod tests {
         }
 
         #[test]
+        fn style_validation_preserves_bold_and_inverse_padding_within_painted_width() {
+            for (name, painted_cols, end_col, valid) in [
+                ("padding through the painted edge", 79, 79, true),
+                ("padding past the painted edge", 79, 80, false),
+                ("painted width past the capture width", 81, 79, false),
+            ] {
+                let mut fixture = NativeFixtureCatalog::masked();
+                fixture.change_primary(|screen| {
+                    screen["painted_cols"] = json!(painted_cols);
+                    screen["cell_styles"] = json!([
+                        {"row":23,"start_col":60,"end_col":65,"faint":false,"foreground":null,"bold":true},
+                        {"row":23,"start_col":65,"end_col":end_col,"faint":false,"foreground":null,"inverse":true}
+                    ]);
+                });
+                assert_eq!(fixture.load().is_ok(), valid, "{name}");
+            }
+        }
+
+        #[test]
         fn cell_styles_outside_the_reviewed_shape_are_rejected() {
             let rgb = json!({"kind":"rgb","r":1,"g":2,"b":3});
             let indexed = json!({"kind":"indexed","index":8});
@@ -6655,7 +6789,7 @@ mod tests {
                 ),
                 (
                     "run with an extra field",
-                    json!([{"row":0,"start_col":0,"end_col":4,"faint":true,"foreground":null,"bold":true}]),
+                    json!([{"row":0,"start_col":0,"end_col":4,"faint":true,"foreground":null,"italic":true}]),
                 ),
                 (
                     "row below the geometry",
@@ -6681,6 +6815,14 @@ mod tests {
                 (
                     "non-boolean faint",
                     json!([{"row":0,"start_col":0,"end_col":4,"faint":1,"foreground":null}]),
+                ),
+                (
+                    "non-boolean bold",
+                    json!([{"row":0,"start_col":0,"end_col":4,"faint":false,"foreground":null,"bold":1}]),
+                ),
+                (
+                    "non-boolean inverse",
+                    json!([{"row":0,"start_col":0,"end_col":4,"faint":false,"foreground":null,"inverse":"true"}]),
                 ),
                 (
                     "default foreground colour",
@@ -8423,7 +8565,12 @@ mod tests {
                     observed.raw_evidence["rule_id"], expected["rule_id"],
                     "{id}"
                 );
-                assert_eq!(observed.match_evidence, MatchEvidence::Complete, "{id}");
+                let evidence = match observed.match_evidence {
+                    MatchEvidence::Complete => "complete",
+                    MatchEvidence::Conflicting => "conflicting",
+                    MatchEvidence::Absent => "absent",
+                };
+                assert_eq!(evidence, expected["match_evidence"], "{id}");
                 if matches!(observed.kind, ObservationKind::Interaction(_)) {
                     assert_eq!(
                         observed.raw_evidence["operation"], expected["operation"],
@@ -8440,9 +8587,12 @@ mod tests {
                     );
                     assert!(observed.fingerprint.is_some(), "{id}");
                     assert!(!observed.verified_noninteraction, "{id}");
-                } else {
-                    assert!(observed.verified_noninteraction, "{id}");
                 }
+                assert_eq!(
+                    observed.verified_noninteraction,
+                    expected["verified_noninteraction"].as_bool().unwrap(),
+                    "{id}"
+                );
             }
         }
 
@@ -9358,11 +9508,10 @@ mod tests {
         }
 
         #[test]
-        fn bundled_opencode_narrow_idle_composer_is_a_verified_empty_composer() {
+        fn bundled_opencode_legacy_narrow_capture_without_styles_holds_admission() {
             let observed = observe(&replay(&fixture(NARROW_IDLE_FIXTURE)));
-            assert_eq!(observed.kind, ObservationKind::ComposerEmpty);
-            assert_eq!(observed.rule_id, IDLE_RULE);
-            assert!(observed.verified_noninteraction);
+            assert_eq!(observed.kind, ObservationKind::Unknown);
+            assert!(!observed.verified_noninteraction);
         }
 
         #[test]
@@ -9527,25 +9676,23 @@ mod tests {
 
         #[test]
         fn bundled_opencode_idle_composer_is_a_verified_non_interaction_boundary() {
-            let idle = observe(&replay(&fixture(IDLE_FIXTURE)));
+            let clear = fixture("opencode-2.4.5-composer-259-tmux-member-clear-120");
+            let idle = observe(&replay(&clear));
             assert_eq!(idle.kind, ObservationKind::ComposerEmpty);
             assert_eq!(idle.match_evidence, MatchEvidence::Complete);
             assert!(idle.verified_noninteraction);
             assert_eq!(idle.rule_id, IDLE_RULE);
             assert_eq!(idle.raw_evidence["operation"], Value::Null);
             assert!(idle.fingerprint.is_none());
-            let draft = observe(&replay_changed(
-                &fixture(IDLE_FIXTURE),
-                |lines| lines[11] = "┃ hello".into(),
-                Some((11, 7)),
-            ));
-            assert_ne!(draft.kind, ObservationKind::ComposerEmpty, "typed draft");
-            assert!(!draft.verified_noninteraction);
-            let away = observe(&replay_changed(
-                &fixture(IDLE_FIXTURE),
-                |_| {},
-                Some((11, 0)),
-            ));
+            let draft = observe(&replay(&fixture(
+                "opencode-2.4.5-composer-259-tmux-member-draft-120",
+            )));
+            assert_eq!(draft.kind, ObservationKind::ComposerText, "typed draft");
+            assert!(draft.verified_noninteraction);
+            let mut away = replay(&clear);
+            let (row, _) = away.cursor.expect("tmux records the cursor position");
+            away.cursor = Some((row, 0));
+            let away = observe(&away);
             assert_ne!(
                 away.kind,
                 ObservationKind::ComposerEmpty,
@@ -9927,7 +10074,7 @@ mod tests {
     #[test]
     fn composer_prompt_preserves_literal_utf8_between_empty_prefix_and_tested_submit_bytes() {
         let catalog = composer_catalog(Some("7e"), None);
-        let literal = "  literal 世界 '$x' `backticks` \\\"quotes\\\"  ";
+        let literal = "  literal 世界 '$x' `backticks` \\\"quotes\\\" ␠⏎\t\r\ne\u{301} \u{a0} ";
         let bytes = plan(&catalog, ComposerOperation::Prompt)
             .encode(literal)
             .unwrap();
@@ -9938,7 +10085,7 @@ mod tests {
     #[test]
     fn composer_exec_owns_exact_bang_space_prefix_without_changing_the_caller_literal() {
         let catalog = composer_catalog(None, Some("6b6c"));
-        let literal = "printf '%s' 世界 '$x' `literal`";
+        let literal = "printf '%s' 世界 '$x' `literal` ␠⏎\t\r\ne\u{301} \u{3000} ";
         let bytes = plan(&catalog, ComposerOperation::Exec)
             .encode(literal)
             .unwrap();
@@ -10092,6 +10239,310 @@ mod tests {
             Detector::new(&catalog, CodingAgent::Codex, None)
         }
 
+        fn measured_text(
+            rows: &[&str],
+            cursor_col: Option<u16>,
+            mode: ComposerMode,
+        ) -> ComposerText {
+            let mut definition = box_definition("char");
+            definition["codex"]["profile"]["capabilities"]["composer"]["text"]["mode_prefix"] =
+                json!("!");
+            let catalog = load(&definition).unwrap();
+            let profile = catalog.profile(CodingAgent::Codex).unwrap();
+            let rule = profile
+                .rules
+                .iter()
+                .find(|rule| rule.id == BOX_TEXT)
+                .unwrap();
+            let mut screen = box_screen(rows);
+            screen.cursor = cursor_col.map(|col| (17, col));
+            profile
+                .composer_text
+                .as_ref()
+                .unwrap()
+                .read_editor(
+                    rule,
+                    &screen,
+                    ScreenRegion {
+                        top: 17,
+                        bottom: 17 + u16::try_from(rows.len()).unwrap(),
+                    },
+                    &profile.composer_geometry(BOX_TEXT).unwrap(),
+                    EditorTextEvidence {
+                        clipped: false,
+                        scrolled: false,
+                        mode,
+                        wrap_cols: screen.painted_cols,
+                    },
+                )
+                .expect("the synthetic editor has measured boundaries and matching row prefixes")
+        }
+
+        #[test]
+        fn measured_trailing_spaces_require_an_exact_cursor_or_independent_paint() {
+            use CompareOutcome::{Complete, Contradicts, Unreadable};
+
+            for (name, row, cursor, literal, expected) in [
+                (
+                    "exact cursor endpoint",
+                    "> draft  ",
+                    Some(9),
+                    "draft  ",
+                    Complete,
+                ),
+                (
+                    "shorter cursor endpoint",
+                    "> draft  ",
+                    Some(8),
+                    "draft  ",
+                    Unreadable,
+                ),
+                (
+                    "cursor returned home",
+                    "> draft  ",
+                    Some(2),
+                    "draft  ",
+                    Unreadable,
+                ),
+                (
+                    "cursorless unpainted suffix",
+                    "> draft  ",
+                    None,
+                    "draft  ",
+                    Unreadable,
+                ),
+                (
+                    "exact painted suffix",
+                    "> draft\x1b[41m  \x1b[0m",
+                    None,
+                    "draft  ",
+                    Complete,
+                ),
+                (
+                    "shorter painted suffix",
+                    "> draft\x1b[41m \x1b[0m",
+                    None,
+                    "draft  ",
+                    Contradicts,
+                ),
+                (
+                    "longer painted suffix despite a matching cursor",
+                    "> draft\x1b[41m   \x1b[0m",
+                    Some(9),
+                    "draft  ",
+                    Contradicts,
+                ),
+                (
+                    "Unicode spaces are visible content",
+                    "> draft\u{a0}\u{3000}",
+                    None,
+                    "draft\u{a0}\u{3000}",
+                    Complete,
+                ),
+                (
+                    "a visible Unicode space differs from ASCII space",
+                    "> draft\u{a0}",
+                    None,
+                    "draft ",
+                    Contradicts,
+                ),
+            ] {
+                let text = measured_text(&[row], cursor, ComposerMode::Chat);
+                assert_eq!(
+                    text.compare_operation(&[literal], ComposerOperation::Prompt, true),
+                    expected,
+                    "{name}"
+                );
+            }
+        }
+
+        #[test]
+        fn measured_paste_tokens_respect_visible_text_counts_and_chunk_boundaries() {
+            use CompareOutcome::{Complete, Contradicts, Unreadable};
+
+            type PasteCase<'a> = (
+                &'a str,
+                &'a str,
+                &'a [&'a str],
+                CompareOutcome,
+                CompareOutcome,
+            );
+            let cases: [PasteCase<'_>; 8] = [
+                (
+                    "exact quoted placeholder",
+                    "> quote [Pasted 42 chars] literally",
+                    &["quote ", "[Pasted 42 chars]", " literally"],
+                    Complete,
+                    Complete,
+                ),
+                (
+                    "whole scalar placeholder",
+                    "> [Pasted 3 chars]",
+                    &["日本語"],
+                    Complete,
+                    Unreadable,
+                ),
+                (
+                    "mixed placeholder and visible text",
+                    "> 前[Pasted 3 chars]後",
+                    &["前", "日本語", "後"],
+                    Complete,
+                    Unreadable,
+                ),
+                (
+                    "mixed placeholder with a changed visible suffix",
+                    "> 前[Pasted 3 chars]違",
+                    &["前", "日本語", "後"],
+                    Contradicts,
+                    Contradicts,
+                ),
+                (
+                    "wrong scalar count",
+                    "> 前[Pasted 2 chars]後",
+                    &["前", "日本語", "後"],
+                    Contradicts,
+                    Contradicts,
+                ),
+                (
+                    "truncated placeholder",
+                    "> 前[Pasted 3 chars",
+                    &["前", "日本語"],
+                    Unreadable,
+                    Unreadable,
+                ),
+                (
+                    "a lines placeholder covers a whole chunk",
+                    "> 前[Pasted text #1: 2 lines]後",
+                    &["前", "一\n二", "後"],
+                    Complete,
+                    Unreadable,
+                ),
+                (
+                    "a lines placeholder cannot cover part of a chunk",
+                    "> 前[Pasted text #1: 2 lines]後",
+                    &["前一\n二後"],
+                    Contradicts,
+                    Contradicts,
+                ),
+            ];
+            for (name, row, chunks, ordinary, visible_only) in cases {
+                let text = measured_text(&[row], None, ComposerMode::Chat);
+                for (require_visible_literal, expected) in [(false, ordinary), (true, visible_only)]
+                {
+                    assert_eq!(
+                        text.compare_operation(
+                            chunks,
+                            ComposerOperation::Prompt,
+                            require_visible_literal
+                        ),
+                        expected,
+                        "{name}: require_visible_literal={require_visible_literal}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn a_maximum_count_placeholder_after_visible_text_contradicts_a_short_literal() {
+            let row = format!("> prefix[Pasted {} chars]", usize::MAX);
+            let text = measured_text(&[&row], None, ComposerMode::Chat);
+            assert_eq!(
+                text.compare_operation(&["prefix", "short"], ComposerOperation::Prompt, false),
+                CompareOutcome::Contradicts
+            );
+        }
+
+        #[test]
+        fn measured_comparison_preserves_blank_continuations_at_each_end() {
+            use CompareOutcome::{Complete, Contradicts, TrailingNewline};
+
+            let cases: [(&str, &[&str], &str, CompareOutcome); 5] = [
+                (
+                    "a blank after the literal",
+                    &["> draft", ""],
+                    "draft",
+                    TrailingNewline,
+                ),
+                (
+                    "two blanks after the literal",
+                    &["> draft", "", ""],
+                    "draft",
+                    TrailingNewline,
+                ),
+                (
+                    "a required trailing newline",
+                    &["> draft", ""],
+                    "draft\n",
+                    Complete,
+                ),
+                ("a blank before the draft", &["> ", "  X"], "X", Contradicts),
+                (
+                    "a blank before a further edit",
+                    &["> draft", "", "  X"],
+                    "draft",
+                    Contradicts,
+                ),
+            ];
+            for (name, rows, literal, expected) in cases {
+                let text = measured_text(rows, None, ComposerMode::Chat);
+                assert_eq!(
+                    text.compare_operation(&[literal], ComposerOperation::Prompt, true),
+                    expected,
+                    "{name}"
+                );
+            }
+        }
+
+        #[test]
+        fn measured_exec_requires_shell_evidence_to_consume_its_prefix() {
+            use CompareOutcome::{Complete, Contradicts};
+
+            for (name, mode, operation, row, expected) in [
+                (
+                    "prompt starting with bang",
+                    ComposerMode::Chat,
+                    ComposerOperation::Prompt,
+                    "> ! true",
+                    Complete,
+                ),
+                (
+                    "prompt loses its literal bang",
+                    ComposerMode::Chat,
+                    ComposerOperation::Prompt,
+                    ">  true",
+                    Contradicts,
+                ),
+                (
+                    "exec loses its shell mode and bang",
+                    ComposerMode::Chat,
+                    ComposerOperation::Exec,
+                    ">  true",
+                    Contradicts,
+                ),
+                (
+                    "exec keeps its literal prefix in chat",
+                    ComposerMode::Chat,
+                    ComposerOperation::Exec,
+                    "> ! true",
+                    Complete,
+                ),
+                (
+                    "shell consumes the native bang",
+                    ComposerMode::Shell,
+                    ComposerOperation::Exec,
+                    ">  true",
+                    Complete,
+                ),
+            ] {
+                let text = measured_text(&[row], None, mode);
+                assert_eq!(
+                    text.compare_operation(&["!", " true"], operation, true),
+                    expected,
+                    "{name}"
+                );
+            }
+        }
+
         struct MatchCase {
             name: &'static str,
             wrap: &'static str,
@@ -10211,13 +10662,6 @@ mod tests {
                 wrap: "char",
                 rows: &["> [Pasted 5 chars]a"],
                 chunks: &["あいうえおa"],
-                matches: true,
-            },
-            MatchCase {
-                name: "exact visible text resembling a paste placeholder",
-                wrap: "char",
-                rows: &["> quote [Pasted 42 chars] literally"],
-                chunks: &["quote ", "[Pasted 42 chars]", " literally"],
                 matches: true,
             },
             MatchCase {
@@ -10392,12 +10836,12 @@ mod tests {
                 outcome: CompareOutcome::Partial,
             },
             CompareCase {
-                name: "a clipped region holding the literal without its closing boundary",
+                name: "a clipped region holding the whole literal",
                 definition: wide,
                 clipped: true,
                 rows: &["> abc"],
                 literal: "abc",
-                outcome: CompareOutcome::Partial,
+                outcome: CompareOutcome::Complete,
             },
             CompareCase {
                 name: "a clipped region holding a later run",
@@ -10676,9 +11120,10 @@ mod tests {
 
         #[test]
         fn a_drafted_composer_text_rule_observes_no_empty_composer() {
-            let observation = detector(&box_definition("char"))
-                .observe(&box_screen(&["> draft"]))
-                .unwrap();
+            let observation = crate::coding_agent::detector::test_support::observation(
+                &box_definition("char"),
+                &box_screen(&["> draft"]),
+            );
             assert_eq!(observation.rule_id, BOX_TEXT);
             assert_ne!(observation.kind, ObservationKind::ComposerEmpty);
         }
@@ -10868,15 +11313,17 @@ mod tests {
 
         #[test]
         fn an_empty_composer_both_rules_match_classifies_empty() {
+            use crate::coding_agent::detector::test_support::observation;
+
             let mut value = box_definition("char");
             for rule in value["codex"]["profile"]["rules"].as_array_mut().unwrap() {
                 rule["region"]["start_pattern"] = json!("^>");
             }
             value["codex"]["profile"]["rules"][1]["matchers"][0]["pattern"] = json!("^>");
-            let observation = detector(&value).observe(&box_screen(&["> "])).unwrap();
-            assert_eq!(observation.kind, ObservationKind::ComposerEmpty);
-            assert_eq!(observation.rule_id, BOX_EMPTY);
-            let drafted = detector(&value).observe(&box_screen(&["> draft"])).unwrap();
+            let empty = observation(&value, &box_screen(&["> "]));
+            assert_eq!(empty.kind, ObservationKind::ComposerEmpty);
+            assert_eq!(empty.rule_id, BOX_EMPTY);
+            let drafted = observation(&value, &box_screen(&["> draft"]));
             assert_eq!(drafted.rule_id, BOX_TEXT);
             assert_ne!(drafted.kind, ObservationKind::ComposerEmpty);
         }
@@ -11594,15 +12041,26 @@ mod tests {
             value
         }
 
-        fn painted(rows: u16, cols: u16, composer: &[String], evidence: Value) -> Value {
+        fn painted(
+            rows: u16,
+            cols: u16,
+            composer: &[String],
+            clipped: bool,
+            evidence: Value,
+        ) -> Value {
             let mut lines = vec![String::new(); usize::from(rows)];
-            for (index, row) in composer.iter().enumerate() {
-                lines[index] = row.clone();
+            let top = if clipped {
+                lines.len() - composer.len()
+            } else {
+                0
+            };
+            lines[top..top + composer.len()].clone_from_slice(composer);
+            if !clipped {
+                lines[composer.len()] = "-- footer".into();
             }
-            lines[composer.len()] = "-- footer".into();
             json!({
                 "native_version":VERSION,"rows":rows,"cols":cols,"alternate_screen":false,
-                "screen_seq":0,"cursor_row":0,"cursor_col":2,"lines":lines,"masked_rows":[],
+                "screen_seq":0,"cursor_row":top,"cursor_col":2,"lines":lines,"masked_rows":[],
                 "composer_evidence":evidence
             })
         }
@@ -11644,18 +12102,22 @@ mod tests {
             let empty = vec!["> ".to_owned()];
             if !typeable(width, visible) {
                 let hold = json!({"operation":"prompt","multiplexer":multiplexer,"kind":"geometry_hold","expected_eligibility":"composer_empty"});
-                return vec![("hold", painted(rows, cols, &empty, json!([hold])))];
+                return vec![("hold", painted(rows, cols, &empty, false, json!([hold])))];
             }
             let literal_screen = |literal: String, shown: usize, text_rows: usize| {
                 painted(
                     rows,
                     cols,
                     &box_rows(&literal, width, shown),
+                    literal.len() > width * shown,
                     json!([unsubmitted(&literal), geometry(text_rows)]),
                 )
             };
             vec![
-                ("empty", painted(rows, cols, &empty, json!([geometry(1)]))),
+                (
+                    "empty",
+                    painted(rows, cols, &empty, false, json!([geometry(1)])),
+                ),
                 ("one", literal_screen("www".into(), 1, 1)),
                 (
                     "v0",
@@ -11963,10 +12425,10 @@ mod tests {
             for (offset, row) in rows.iter().enumerate() {
                 lines[17 + offset] = (*row).into();
             }
-            lines[18 + rows.len()] = "-- footer".into();
+            lines[17 + rows.len()] = "-- footer".into();
             json!({
                 "native_version":VERSION,"rows":24,"cols":80,"alternate_screen":false,
-                "screen_seq":0,"cursor_row":17,"cursor_col":5,"lines":lines,"masked_rows":[],
+                "screen_seq":0,"cursor_row":17,"cursor_col":2,"lines":lines,"masked_rows":[],
                 "composer_evidence":evidence
             })
         }
@@ -12086,11 +12548,11 @@ mod tests {
                     format!("geometry fixture {SCREEN} records visible_text_rows 23, not 7"),
                 ),
                 (
-                    "a fitting literal painted over more rows than it fits",
+                    "a short literal split across rows without wrap evidence",
                     &["> ab", "  c"][..],
                     "abc",
                     geometry(78, 2),
-                    format!("geometry fixture {SCREEN} records text_rows 2, not the fitted 1..=1"),
+                    format!("pre-submit fixture {SCREEN} does not render its expected_literal"),
                 ),
                 (
                     "text columns that ignore the margin",
@@ -12108,8 +12570,8 @@ mod tests {
                 ),
                 (
                     "a text row count below the extracted rows",
-                    &["> ab", "  c"][..],
-                    "abc",
+                    &[first_row.as_str(), "  bbb"][..],
+                    wrapped.as_str(),
                     geometry(78, 1),
                     format!("geometry fixture {SCREEN} records text_rows 1, not the extracted 2"),
                 ),
@@ -12148,16 +12610,17 @@ mod tests {
         }
 
         #[test]
-        fn a_word_wrapped_pre_submit_record_may_take_up_to_its_slack_rows_fewer() {
-            let one_word_per_row = || {
+        fn a_measured_word_wrap_may_use_the_lower_end_of_the_geometry_slack() {
+            let first_word = "a".repeat(76);
+            let wrapped = || {
                 painted(
-                    &["> a", "  b"],
-                    json!([unsubmitted("a b"), geometry(78, 2)]),
+                    &[&format!("> {first_word}"), "  bb"],
+                    json!([unsubmitted(&format!("{first_word} bb")), geometry(78, 2)]),
                 )
             };
             accepted(
-                &on(word_wrapped(1), one_word_per_row()),
-                "a wasted row within the slack",
+                &on(word_wrapped(1), wrapped()),
+                "a measured wrap using two rows within the slack",
             );
             accepted(
                 &on(
@@ -12166,10 +12629,9 @@ mod tests {
                 ),
                 "the greedy row count below the slack bound",
             );
-            assert_rejected(
-                &on(word_wrapped(0), one_word_per_row()),
-                &format!("geometry fixture {SCREEN} records text_rows 2, not the fitted 1..=1"),
-                "a wasted row without slack",
+            accepted(
+                &on(word_wrapped(0), wrapped()),
+                "a measured wrap without slack",
             );
             assert_rejected(
                 &on(
@@ -12179,8 +12641,8 @@ mod tests {
                         json!([unsubmitted("a b c"), geometry(78, 3)]),
                     ),
                 ),
-                &format!("geometry fixture {SCREEN} records text_rows 3, not the fitted 1..=2"),
-                "two wasted rows past a one-row slack",
+                &format!("pre-submit fixture {SCREEN} does not render its expected_literal"),
+                "geometry slack does not authorize a short hard split",
             );
         }
 
@@ -12216,14 +12678,13 @@ mod tests {
         }
 
         #[test]
-        fn every_verified_empty_screen_selects_one_composer_text_rule() {
+        fn the_shared_locator_resolves_geometry_when_empty_and_text_matchers_overlap() {
             accepted(&with_screen(painted_empty(None)), "one matching rule");
-            let mut ambiguous = with_screen(painted_empty(None));
-            rule_mut(&mut ambiguous, BOX_TEXT)["matchers"][0]["pattern"] = json!("^>");
-            assert_rejected(
-                &ambiguous,
-                &format!("verified-empty fixture {SCREEN} selects no single composer.text rule"),
-                "both composer.text rules match the empty screen",
+            let mut overlapping = with_screen(painted_empty(None));
+            rule_mut(&mut overlapping, BOX_TEXT)["matchers"][0]["pattern"] = json!("^>");
+            accepted(
+                &overlapping,
+                "overlapping regex matches still describe a single bounded editor",
             );
         }
 
@@ -12312,7 +12773,7 @@ mod tests {
         }
 
         #[test]
-        fn a_pre_submit_screen_compares_partial_only_for_a_literal_past_its_window() {
+        fn a_pre_submit_screen_requires_clipping_evidence_for_a_partial_comparison() {
             let window = || windowed(3);
             let three = box_rows("abc");
             let three = three.iter().map(String::as_str).collect::<Vec<_>>();
@@ -12326,7 +12787,7 @@ mod tests {
                 ),
                 "a literal filling the window",
             );
-            accepted(
+            assert_rejected(
                 &on(
                     window(),
                     painted(
@@ -12334,7 +12795,8 @@ mod tests {
                         json!([unsubmitted(&rows_literal("abcd")), geometry_with(78, 3, 3)]),
                     ),
                 ),
-                "a literal one row past the window scrolls",
+                &format!("pre-submit fixture {SCREEN} does not render its expected_literal"),
+                "a full window with both boundaries does not imply clipping",
             );
             accepted(
                 &on(
@@ -12346,13 +12808,12 @@ mod tests {
                 ),
                 "a literal past the window clipped by the screen bottom",
             );
-            assert_rejected(
+            accepted(
                 &on(
                     window(),
                     painted_bottom(&box_rows("ab"), json!([unsubmitted(&rows_literal("abc"))])),
                 ),
-                &format!("pre-submit fixture {SCREEN} does not render its expected_literal"),
-                "a clipped literal that fits the window",
+                "a clipped editor is partial even if its expanded literal fits the window",
             );
         }
 
@@ -12364,22 +12825,29 @@ mod tests {
                 format!("  {}", full_row('c')),
             ];
             let rows = rows.iter().map(String::as_str).collect::<Vec<_>>();
-            assert_rejected(
-                &on(
-                    top_marked(3),
-                    painted(
-                        &rows,
-                        json!([unsubmitted(&rows_literal("abcd")), geometry_with(78, 3, 2)]),
-                    ),
+            let fixtures = on(
+                top_marked(3),
+                painted(
+                    &rows,
+                    json!([unsubmitted(&rows_literal("abcd")), geometry_with(78, 3, 2)]),
                 ),
-                &format!("geometry fixture {SCREEN} records text_rows 2, not the window 3"),
-                "a marked region showing fewer rows than its window",
+            );
+            let catalog = ProfileCatalog::from_files(&fixtures).unwrap();
+            let error = validate_geometry_fixtures(&fixtures, &catalog).unwrap_err();
+            assert!(
+                error.message().contains(&format!(
+                    "geometry fixture {SCREEN} records text_rows 2, not the window 3"
+                )),
+                "{error}"
             );
         }
     }
 
     mod bundled_compare {
         use crate::coding_agent::catalog::tests::*;
+        use crate::coding_agent::detector::{
+            ComposerContext, ComposerPhase, ComposerSource, ExpectedComposer,
+        };
 
         /// `screen` cut to its first `rows` rows and replayed cursor-free, as a pane whose
         /// bottom edge closes the composer.
@@ -12430,17 +12898,25 @@ mod tests {
         #[test]
         fn every_bundled_pre_submit_literal_cut_by_the_screen_bottom_is_incomplete() {
             let files = bundled_files();
+            let mut checked_cuts = 0;
             for (name, file) in files.as_object().unwrap() {
                 let backend = crate::coding_agent::coding_agent(name).unwrap();
-                let detector = Detector::new(ProfileCatalog::bundled(), backend, None);
+                let catalog = ProfileCatalog::bundled();
+                let detector = Detector::new(catalog, backend, None);
                 for (id, screen) in file["screens"].as_object().unwrap() {
                     if screen.get("lines").is_none() {
                         continue;
                     }
                     for record in pre_submit_records(screen).unwrap() {
                         let literal = record.literal.as_str();
+                        let prefix = std::str::from_utf8(record.operation.prefix()).unwrap();
+                        let body = literal.strip_prefix(prefix).unwrap_or_else(|| {
+                            panic!("{id}: pre-submit evidence carries its operation prefix")
+                        });
+                        let chunks = [prefix, body];
+                        let original = replay(screen);
                         let composer = detector
-                            .composer_text(&replay(screen))
+                            .composer_text(&original)
                             .unwrap()
                             .unwrap_or_else(|| panic!("{id}: the pre-submit composer reads"));
                         if composer.compare(&[literal]) != CompareOutcome::Complete {
@@ -12463,20 +12939,51 @@ mod tests {
                                 );
                             }
                         }
-                        let region = composer.region();
-                        for rows in usize::from(region.top) + 2..usize::from(region.bottom) {
-                            let outcome = detector
-                                .composer_text(&cut(screen, rows))
-                                .unwrap()
-                                .map(|text| text.compare(&[literal]));
-                            assert!(
-                                matches!(outcome, None | Some(CompareOutcome::Partial)),
-                                "{id} cut to {rows} rows: {outcome:?}"
-                            );
+                        let director = catalog.director_delivery(backend);
+                        let sources = std::iter::once(ComposerSource::Member)
+                            .chain(director.map(ComposerSource::Director));
+                        for source in sources {
+                            let context = ComposerContext {
+                                source,
+                                phase: ComposerPhase::PreSubmit,
+                                operation: record.operation,
+                                fit_cols: original.cols,
+                                expected: Some(ExpectedComposer {
+                                    chunks: &chunks,
+                                    require_visible_literal: false,
+                                }),
+                            };
+                            let inspected = detector.inspect_composer(&original, context).unwrap();
+                            if inspected.comparison != CompareOutcome::Complete {
+                                continue;
+                            }
+                            let region = inspected
+                                .editor
+                                .expect("complete comparison locates the editor")
+                                .editable;
+                            for rows in usize::from(region.top) + 1..=usize::from(region.bottom) {
+                                let snapshot = cut(screen, rows);
+                                let outcome = detector
+                                    .inspect_composer(&snapshot, context)
+                                    .unwrap()
+                                    .comparison;
+                                checked_cuts += 1;
+                                assert!(
+                                    matches!(
+                                        outcome,
+                                        CompareOutcome::Partial | CompareOutcome::Unreadable
+                                    ),
+                                    "{id} cut to {rows} rows: {outcome:?}"
+                                );
+                            }
                         }
                     }
                 }
             }
+            assert!(
+                checked_cuts > 0,
+                "bundled captures exercise the bottom-cut comparison"
+            );
         }
     }
 
@@ -13088,13 +13595,12 @@ mod tests {
 
         const SCREEN: &str = "box-pre-submit-tmux-80-1";
 
-        /// A painted pre-submit screen: the composer box at rows 17 through 20 holding `abc`,
-        /// then a blank row and the footer.
         fn painted(masked: &[u64], literal: &str) -> Value {
             let mut lines = vec![String::new(); 24];
             lines[2] = "transcript".into();
             lines[17] = "> abc".into();
-            lines[19] = "-- footer".into();
+            let footer = if literal.ends_with('\n') { 19 } else { 18 };
+            lines[footer] = "-- footer".into();
             for row in masked {
                 lines[usize::try_from(*row).unwrap()] = String::new();
             }
@@ -13130,7 +13636,7 @@ mod tests {
         #[test]
         fn a_pre_submit_screen_masks_no_row_of_its_composer_region() {
             assert_rejected(
-                &with_screen(painted(&[18], "abc")),
+                &with_screen(painted(&[18], "abc\n")),
                 &format!("pre-submit fixture {SCREEN} masks a composer row"),
                 "a masked row inside the composer region",
             );
@@ -13142,7 +13648,7 @@ mod tests {
             screen["lines"][17] = json!("plain output");
             assert_rejected(
                 &with_screen(screen),
-                &format!("pre-submit fixture {SCREEN} has no extractable composer text"),
+                &format!("pre-submit fixture {SCREEN} does not render its expected_literal"),
                 "no composer on the screen",
             );
         }
@@ -13358,19 +13864,31 @@ mod tests {
         }
 
         #[test]
-        fn opencode_composer_rules_accept_any_agent_name_in_the_status_line() {
-            let (_, file) = bundled_file("opencode-2.1.4-idle-composer-1");
-            for id in ["opencode-idle-composer", "opencode-suggestion-composer"] {
-                bundled_rule(file, id);
-            }
-            for agent in ["Build", "Plan", "cafleet", "cafleet-ask", "review bot"] {
-                for observation in observations(
-                    CodingAgent::Opencode,
-                    "opencode-2.1.4-idle-composer-1",
-                    |lines| lines[13] = lines[13].replacen("cafleet-ask", agent, 1),
-                ) {
-                    assert_eq!(observation.kind, ObservationKind::ComposerEmpty, "{agent}");
-                }
+        fn opencode_composer_locators_accept_custom_agent_names_in_the_status_line() {
+            let catalog = ProfileCatalog::bundled();
+            let backend = CodingAgent::Opencode;
+            let detector = Detector::new(catalog, backend, None);
+            let director = catalog.director_delivery(backend).unwrap();
+            for agent in ["Build agent", "Review mode", "Custom mode"] {
+                let screen = replay_as_captured(
+                    "opencode-2.4.5-composer-259-tmux-member-clear-120",
+                    |lines| lines[11] = lines[11].replacen("cafleet-ask", agent, 1),
+                    None,
+                );
+                assert_eq!(
+                    detector.observe(&screen).unwrap().kind,
+                    ObservationKind::ComposerEmpty,
+                    "{agent}: member"
+                );
+                let screen = cursor_free(screen);
+                assert_eq!(
+                    detector
+                        .director_composer(&screen, director, screen.cols, None)
+                        .unwrap()
+                        .kind,
+                    ObservationKind::ComposerEmpty,
+                    "{agent}: Director"
+                );
             }
         }
 

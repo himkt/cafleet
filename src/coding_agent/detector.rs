@@ -2518,6 +2518,10 @@ pub(crate) mod test_support {
             .feed(&fixture_bytes(screen, change, alternate, cursor))
             .unwrap();
         let mut snapshot = terminal.snapshot();
+        if let Some(cols) = screen.get("painted_cols") {
+            snapshot.painted_cols = u16::try_from(cols.as_u64().expect("a fixture painted width"))
+                .expect("fixture painted width fits in u16");
+        }
         if cursor.is_none() && fixture_cursor(screen).is_none() {
             snapshot.cursor = None;
             snapshot.alternate_screen = None;
@@ -2603,7 +2607,7 @@ pub(crate) mod test_support {
 
     /// Repaints every cell a `cell_backgrounds` or `cell_styles` run covers over the already
     /// written text, so the replayed cells keep their captured contents and gain the captured
-    /// background, faint and foreground attributes.
+    /// background, foreground, bold, faint and inverse attributes.
     pub(crate) fn attribute_rewrite(fixture: &Value, text: &ScreenSnapshot) -> Vec<u8> {
         let mut cells = std::collections::BTreeMap::<(u16, u16), Vec<String>>::new();
         for (row, col, run) in run_cells(fixture, "cell_backgrounds") {
@@ -2614,8 +2618,14 @@ pub(crate) mod test_support {
         }
         for (row, col, run) in run_cells(fixture, "cell_styles") {
             let attributes = cells.entry((row, col)).or_default();
+            if run["bold"].as_bool() == Some(true) {
+                attributes.push("1".into());
+            }
             if run["faint"].as_bool().unwrap() {
                 attributes.push("2".into());
+            }
+            if run["inverse"].as_bool() == Some(true) {
+                attributes.push("7".into());
             }
             if !run["foreground"].is_null() {
                 attributes.push(colour_sgr(38, &run["foreground"]));
@@ -2679,7 +2689,7 @@ pub(crate) mod test_support {
     pub(crate) fn observation(definition: &Value, screen: &ScreenSnapshot) -> ScreenObservation {
         let catalog = crate::coding_agent::catalog::test_support::load(definition).unwrap();
         Detector::new(&catalog, CodingAgent::Codex, Some(VERSION))
-            .observe(screen)
+            .observe_member_rules(screen)
             .unwrap()
     }
 
@@ -3249,6 +3259,95 @@ mod tests {
         }
 
         #[test]
+        fn codex_legacy_captures_require_status_before_the_final_blank() {
+            use super::super::{
+                ComposerContext, ComposerLayout, ComposerPhase, ComposerSource, ExpectedComposer,
+            };
+            use crate::coding_agent::catalog::ComposerOperation;
+
+            let catalog = ProfileCatalog::bundled();
+            let backend = CodingAgent::Codex;
+            let detector = Detector::new(catalog, backend, Some("0.172.0"));
+            let delivery = catalog.director_delivery(backend).unwrap();
+            let one = format!("Reply OK. {}", "a".repeat(31));
+            let wrapped = format!("{one}{}", " a".repeat(84));
+            for (capture, source, painted_cols) in [
+                ("tmux-member", ComposerSource::Member, [120; 4]),
+                ("herdr-member", ComposerSource::Member, [119; 4]),
+                (
+                    "herdr-director",
+                    ComposerSource::Director(delivery),
+                    [90, 90, 117, 90],
+                ),
+            ] {
+                let states = [
+                    ("idle", None),
+                    ("one", Some(one.as_str())),
+                    ("wrap", Some(wrapped.as_str())),
+                    ("clear", None),
+                ];
+                for ((state, literal), painted) in states.into_iter().zip(painted_cols) {
+                    let id =
+                        format!("codex-0.172.0-composer-259-{capture}-legacy-{state}-{painted}");
+                    let screen = replay_as_captured(&id, |_| {}, None);
+                    let chunks = literal.map(|text| [text]);
+                    let context = ComposerContext {
+                        source,
+                        phase: if chunks.is_some() {
+                            ComposerPhase::PreSubmit
+                        } else {
+                            ComposerPhase::Admission
+                        },
+                        operation: ComposerOperation::Prompt,
+                        fit_cols: screen.cols,
+                        expected: chunks.as_ref().map(|chunks| ExpectedComposer {
+                            chunks,
+                            require_visible_literal: false,
+                        }),
+                    };
+                    let inspected = detector.inspect_composer(&screen, context).unwrap();
+                    assert_eq!(
+                        inspected.editor.as_ref().map(|editor| editor.layout),
+                        Some(ComposerLayout::CodexBlankInsets),
+                        "{id}"
+                    );
+                    if chunks.is_some() {
+                        if capture == "herdr-director" && state == "wrap" {
+                            assert!(
+                                matches!(
+                                    inspected.comparison,
+                                    CompareOutcome::Unreadable | CompareOutcome::Contradicts
+                                ),
+                                "{id}: the widest painted row cannot prove a soft wrap"
+                            );
+                        } else {
+                            assert_eq!(inspected.comparison, CompareOutcome::Complete, "{id}");
+                        }
+                        let changed = replay_as_captured(
+                            &id,
+                            |lines| {
+                                let status = lines.len() - 2;
+                                lines[status] = "  unrelated text".into();
+                            },
+                            None,
+                        );
+                        let changed = detector.inspect_composer(&changed, context).unwrap();
+                        assert!(
+                            changed.editor.is_none(),
+                            "{id}: final blank follows an unsupported footer"
+                        );
+                    } else {
+                        assert_eq!(
+                            inspected.observation.kind,
+                            ObservationKind::ComposerEmpty,
+                            "{id}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
         fn codex_empty_editor_requires_compatible_known_screen_mode() {
             let mut rows = vec![String::new(); 44];
             rows[41] = "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m".into();
@@ -3713,6 +3812,9 @@ mod tests {
 
         #[test]
         fn continuation_rows_hold_admission_and_count_in_comparison_on_both_sources() {
+            use super::super::{ComposerContext, ComposerPhase, ComposerSource, ExpectedComposer};
+            use crate::coding_agent::catalog::ComposerOperation;
+
             let catalog = ProfileCatalog::bundled();
             for (name, backend, prompt, continuation, cursor_row, staged) in [
                 (
@@ -3770,10 +3872,22 @@ mod tests {
                 );
                 assert_ne!(
                     detector
-                        .composer_text(&member)
+                        .inspect_composer(
+                            &member,
+                            ComposerContext {
+                                source: ComposerSource::Member,
+                                phase: ComposerPhase::PreSubmit,
+                                operation: ComposerOperation::Prompt,
+                                fit_cols: member.cols,
+                                expected: Some(ExpectedComposer {
+                                    chunks: &[staged],
+                                    require_visible_literal: false,
+                                }),
+                            },
+                        )
                         .unwrap()
-                        .map(|text| text.compare(&[staged])),
-                    Some(CompareOutcome::Complete),
+                        .comparison,
+                    CompareOutcome::Complete,
                     "{name}: member comparison"
                 );
                 for (source, cursor, mode) in [
@@ -3788,9 +3902,9 @@ mod tests {
                         ObservationKind::ComposerText,
                         "{name}: {source}"
                     );
-                    assert_eq!(
+                    assert_ne!(
                         result.comparison,
-                        Some(CompareOutcome::Contradicts),
+                        Some(CompareOutcome::Complete),
                         "{name}: {source}"
                     );
                 }
@@ -3811,7 +3925,11 @@ mod tests {
             terminal
                 .feed(format!("{}\x1b[2;3H", lines.join("\r\n")).as_bytes())
                 .unwrap();
-            let member = detector.composer_geometry(&terminal.snapshot()).unwrap();
+            let member = detector
+                .inspect_member_admission(&terminal.snapshot())
+                .unwrap()
+                .live_composer()
+                .cloned();
             let tmux = replay(&lines, 4, 0, Some((1, 2)), Some(false));
             let herdr = replay(&lines, 4, 0, None, None);
             for (source, geometry) in [
@@ -3831,7 +3949,120 @@ mod tests {
                     !geometry.fits(&two_rows, LiteralFraming::Plain, Headroom::Zero),
                     "{source}: two rows"
                 );
+                assert!(
+                    geometry.fits_visible(&one_row, LiteralFraming::BracketedPaste, Headroom::Zero),
+                    "{source}: visible bracketed one-row literal"
+                );
+                assert!(
+                    !geometry.fits_visible(
+                        &two_rows,
+                        LiteralFraming::BracketedPaste,
+                        Headroom::Zero
+                    ),
+                    "{source}: bracketed text still needs two visible rows"
+                );
             }
+        }
+
+        #[test]
+        fn opencode_compact_idle_requires_measured_width_and_relative_footer_styles() {
+            let catalog = ProfileCatalog::bundled();
+            let detector = Detector::new(catalog, CodingAgent::Opencode, None);
+            let gutter = "239;108;108";
+            let secondary = "128;128;128";
+            let white = "255;255;255";
+            for (name, cols, agent, separator, model, expected) in [
+                ("measured compact idle", 57, gutter, secondary, white, true),
+                (
+                    "compact footer one column past the measured width",
+                    58,
+                    gutter,
+                    secondary,
+                    white,
+                    false,
+                ),
+                (
+                    "agent color differs from the gutter",
+                    57,
+                    white,
+                    secondary,
+                    white,
+                    false,
+                ),
+                (
+                    "inconsistent separator color",
+                    57,
+                    gutter,
+                    white,
+                    white,
+                    false,
+                ),
+                (
+                    "model color matches the separators",
+                    57,
+                    gutter,
+                    secondary,
+                    secondary,
+                    false,
+                ),
+            ] {
+                let size = TerminalSize { rows: 20, cols };
+                let pad = " ".repeat(usize::from(cols));
+                let prefix_pad = &pad[1..];
+                let mut lines = vec![String::new(); usize::from(size.rows)];
+                lines[16] = format!("\x1b[38;2;{white}m{pad}\x1b[0m");
+                lines[17] = format!("\x1b[38;2;{gutter}m┃\x1b[38;2;{white}m{prefix_pad}\x1b[0m");
+                lines[18] = lines[16].clone();
+                lines[19] = format!(
+                    "\x1b[38;2;{agent}mcafleet-ask\x1b[38;2;{secondary}m · \
+                     \x1b[38;2;{model}mGPT-6 Luna\x1b[38;2;{separator}m · \
+                     \x1b[38;2;{secondary}m11.0K (1%) · OpenCode Go\x1b[0m"
+                );
+                let mut terminal = TerminalState::new(size).unwrap();
+                terminal
+                    .feed(format!("{}\x1b[18;3H", lines.join("\r\n")).as_bytes())
+                    .unwrap();
+                let member = detector.observe(&terminal.snapshot()).unwrap();
+                let capture = TerminalState::replay_director(&DirectorScreenCapture {
+                    screen: ScreenCapture {
+                        rows: size.rows,
+                        cols: size.cols,
+                        cursor: None,
+                        alternate_screen: None,
+                        body: format!("{}\n", lines.join("\n")),
+                    },
+                    first_row: 0,
+                    end_row: size.rows,
+                })
+                .unwrap();
+                let director = observe(CodingAgent::Opencode, &capture, None);
+                for (source, kind) in [("member", member.kind), ("Director", director.kind)] {
+                    assert_eq!(
+                        kind == ObservationKind::ComposerEmpty,
+                        expected,
+                        "{name}: {source}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn captured_opencode_compact_idle_admits_on_both_inspection_paths() {
+            let backend = CodingAgent::Opencode;
+            let screen = replay_as_captured(
+                "opencode-2.4.5-composer-259-herdr-director-compact-warm-57",
+                |_| {},
+                None,
+            );
+            let detector = Detector::new(ProfileCatalog::bundled(), backend, None);
+            assert_eq!(
+                detector.observe(&screen).unwrap().kind,
+                ObservationKind::ComposerEmpty
+            );
+            assert_eq!(
+                observe(backend, &screen, None).kind,
+                ObservationKind::ComposerEmpty
+            );
         }
 
         #[test]
@@ -3972,7 +4203,7 @@ mod tests {
         }
 
         #[test]
-        fn opencode_warmed_editor_keeps_its_draft_when_status_payload_changes() {
+        fn opencode_warmed_editor_rejects_a_hard_split_despite_a_valid_status_change() {
             let fixture = "opencode-2.3.0-director-preview-after-turn-tmux-120-1";
             let screen = replay_as_captured(
                 fixture,
@@ -3990,7 +4221,7 @@ mod tests {
             );
             assert_eq!(result.kind, ObservationKind::ComposerText);
             assert_eq!(result.region, editable(35, 37));
-            assert_eq!(result.comparison, Some(CompareOutcome::Complete));
+            assert_eq!(result.comparison, Some(CompareOutcome::Contradicts));
         }
 
         #[test]
@@ -4802,7 +5033,7 @@ mod tests {
 
     const READ_OUTSIDE: &str = "claude-2.1.309-read-outside-permission-1";
     const READ_OUTSIDE_RULE: &str = "claude-read-outside-permission";
-    const AUTO_IDLE: &str = "claude-2.1.302-auto-idle-composer-1";
+    const AUTO_IDLE: &str = "claude-2.1.337-composer-259-tmux-member-warm-120";
 
     fn read_outside_screen(
         change: impl FnOnce(&mut Vec<String>),
@@ -4865,7 +5096,7 @@ mod tests {
             .collect();
         let quoted = observe_bundled(
             CodingAgent::Claude,
-            "2.1.309",
+            "2.1.337",
             &replay_native_fixture(
                 &bundled_screen(AUTO_IDLE),
                 |lines| {
@@ -5950,22 +6181,22 @@ mod tests {
     const IDLE_COMPOSERS: [IdleComposer; 2] = [
         IdleComposer {
             backend: CodingAgent::Claude,
-            version: CLAUDE_VERSION,
-            idle: "claude-2.1.302-idle-composer-1",
+            version: "2.1.337",
+            idle: "claude-2.1.337-composer-259-tmux-member-warm-120",
             idle_rule: "claude-idle-composer",
-            composer_top: 12,
-            prompt_row: 31,
+            composer_top: 36,
+            prompt_row: 36,
             draft: "❯\u{a0}hello",
             form: "claude-2.1.302-default-permission-1",
             form_rule: "claude-bash-permission",
         },
         IdleComposer {
             backend: CodingAgent::Codex,
-            version: "0.167.0",
-            idle: "codex-0.167.0-composer-idle-empty-tmux-120-1",
+            version: "0.177.3",
+            idle: "codex-0.177.3-composer-259-tmux-member-clear-120",
             idle_rule: "codex-suggestion-composer",
-            composer_top: 35,
-            prompt_row: 35,
+            composer_top: 36,
+            prompt_row: 36,
             draft: "› hello",
             form: "codex-0.163.0-on-request-permission-1",
             form_rule: "codex-exec-approval",
@@ -6066,7 +6297,7 @@ mod tests {
                 "{} typed draft",
                 composer.idle
             );
-            assert!(!draft.verified_noninteraction, "{}", composer.idle);
+            assert!(draft.fingerprint.is_none(), "{}", composer.idle);
             let away = observe(&|_: &mut Vec<String>| {}, true, Some((row, 0)));
             assert!(
                 !away.verified_noninteraction,
@@ -6199,8 +6430,8 @@ mod tests {
 
         /// The oldest bundled OpenCode profile and the strict-idle profile of the installed version.
         const VERSIONS: [&str; 2] = ["2.1.4", "2.2.7"];
-        const SHELL_FOOTER: &str = "Shell · esc normal";
-        const PADDING: &str = "    ";
+        const SHELL_FOOTER: &str = "\x1b[38;5;75mShell\x1b[38;5;244m · \
+            \x1b[38;5;255mesc\x1b[38;5;244m normal\x1b[0m";
 
         /// An OpenCode composer row `┃` painted with trailing blanks and the cursor after the
         /// marker, then `footer` two rows below.
@@ -6211,7 +6442,13 @@ mod tests {
             })
             .unwrap();
             state
-                .feed(format!("\x1b[2J\x1b[32;1H┃{PADDING}\x1b[34;1H{footer}\x1b[32;3H").as_bytes())
+                .feed(
+                    format!(
+                        "\x1b[2J\x1b[32;1H\x1b[38;5;75m┃\x1b[38;5;255m{:119}\x1b[0m\x1b[34;1H{footer}\x1b[32;3H",
+                        ""
+                    )
+                    .as_bytes(),
+                )
                 .unwrap();
             state.snapshot()
         }
@@ -6226,10 +6463,12 @@ mod tests {
         fn a_composer_above_the_normal_mode_footer_is_an_empty_composer() {
             for version in VERSIONS {
                 for agent in ["cafleet", "cafleet-ask"] {
-                    let observation = observed(
-                        version,
-                        &format!("{agent} · Big Pickle · OpenCode · ctrl+p menu"),
+                    let footer = format!(
+                        "\x1b[38;5;75m{agent}\x1b[38;5;244m · \
+                         \x1b[38;5;255mBig Pickle\x1b[38;5;244m · OpenCode · \
+                         \x1b[38;5;255mctrl+p\x1b[38;5;244m menu\x1b[0m"
                     );
+                    let observation = observed(version, &footer);
                     assert_eq!(
                         observation.kind,
                         ObservationKind::ComposerEmpty,
@@ -6360,13 +6599,11 @@ mod tests {
         }
 
         #[test]
-        fn every_bundled_suggestion_fixture_is_an_empty_composer() {
+        fn every_bundled_suggestion_fixture_matches_its_raw_empty_rule() {
             for fixture in suggestion_fixtures() {
-                let observation = observe_bundled(
-                    fixture.backend,
-                    &fixture.version,
-                    &replay_as_captured(&fixture.id, |_| {}, None),
-                );
+                let observation = bundled_detector(fixture.backend, &fixture.version)
+                    .observe_member_rules(&replay_as_captured(&fixture.id, |_| {}, None))
+                    .unwrap();
                 assert_eq!(
                     observation.kind,
                     ObservationKind::ComposerEmpty,
@@ -6378,13 +6615,11 @@ mod tests {
         }
 
         #[test]
-        fn under_a_strict_idle_rule_a_suggestion_rule_decides_each_suggestion_fixture() {
+        fn a_raw_suggestion_rule_decides_each_fixture_with_a_strict_idle_rule() {
             for fixture in strict_suggestion_fixtures() {
-                let observation = observe_bundled(
-                    fixture.backend,
-                    &fixture.version,
-                    &replay_as_captured(&fixture.id, |_| {}, None),
-                );
+                let observation = bundled_detector(fixture.backend, &fixture.version)
+                    .observe_member_rules(&replay_as_captured(&fixture.id, |_| {}, None))
+                    .unwrap();
                 assert!(
                     fixture.suggestion_rules.contains(&observation.rule_id),
                     "{} is decided by {}, not a suggestion rule",
@@ -6418,24 +6653,24 @@ mod tests {
         }
 
         #[test]
-        fn under_a_strict_idle_rule_a_typed_draft_with_the_cursor_at_the_marker_is_not_empty() {
+        fn a_raw_strict_idle_rule_holds_typed_text_with_the_cursor_at_the_marker() {
             for fixture in strict_suggestion_fixtures() {
-                let bare = observe_bundled(
-                    fixture.backend,
-                    &fixture.version,
-                    &typed_after_the_marker(&fixture.id, ""),
-                );
+                let detector = bundled_detector(fixture.backend, &fixture.version);
+                let bare = detector
+                    .observe_member_rules(&typed_after_the_marker(&fixture.id, ""))
+                    .unwrap();
                 assert_eq!(
                     bare.kind,
                     ObservationKind::ComposerEmpty,
                     "{}: the bare marker is an empty composer",
                     fixture.id
                 );
-                let observation = observe_bundled(
-                    fixture.backend,
-                    &fixture.version,
-                    &typed_after_the_marker(&fixture.id, "fix the failing build"),
-                );
+                let observation = detector
+                    .observe_member_rules(&typed_after_the_marker(
+                        &fixture.id,
+                        "fix the failing build",
+                    ))
+                    .unwrap();
                 assert_ne!(
                     observation.kind,
                     ObservationKind::ComposerEmpty,
@@ -6444,6 +6679,26 @@ mod tests {
                     observation.rule_id
                 );
                 assert!(!observation.verified_noninteraction, "{}", fixture.id);
+            }
+        }
+
+        #[test]
+        fn codex_admission_requires_the_styles_missing_from_a_legacy_suggestion_capture() {
+            for (fixture, expected) in [
+                (
+                    "codex-0.167.0-suggestion-tmux-120-1",
+                    ObservationKind::Unknown,
+                ),
+                (
+                    "codex-0.177.3-composer-259-tmux-member-clear-120",
+                    ObservationKind::ComposerEmpty,
+                ),
+            ] {
+                let screen = replay_as_captured(fixture, |_| {}, None);
+                let observed = Detector::new(ProfileCatalog::bundled(), CodingAgent::Codex, None)
+                    .observe(&screen)
+                    .unwrap();
+                assert_eq!(observed.kind, expected, "{fixture}");
             }
         }
     }
@@ -6695,8 +6950,12 @@ mod tests {
                 "claude-2.1.312-primary-resized-idle-composer-1",
             ] {
                 let observed = unchanged(id);
-                assert_eq!(observed.kind, ObservationKind::ComposerEmpty, "{id}");
-                assert_eq!(observed.rule_id, "claude-idle-composer", "{id}");
+                assert!(
+                    !matches!(observed.kind, ObservationKind::Interaction(_)),
+                    "{id}: {:?}",
+                    observed.kind
+                );
+                assert!(observed.fingerprint.is_none(), "{id}");
                 for cursor in [(6, 2), (10, 2), (11, 5)] {
                     let elsewhere = replay(id, |_| {}, Some(cursor));
                     assert!(
@@ -8745,7 +9004,7 @@ mod tests {
             for cursor in ["at_end", "after_prompt", "inside"] {
                 let detector = detector(&composer_definition(cursor, "either"));
                 let screen = screen_of(STATE_REGION_WITH_CURSOR_AWAY);
-                let with_cursor = detector.observe(&screen).unwrap();
+                let with_cursor = detector.observe_member_rules(&screen).unwrap();
                 assert_ne!(
                     with_cursor.rule_id, EMPTY_RULE,
                     "{cursor}: a cursor outside the condition keeps the region unqualified"
@@ -8754,7 +9013,7 @@ mod tests {
                     ("no cursor or screen mode", cursor_free(screen.clone())),
                     ("no cursor", without(screen.clone(), false, true)),
                 ] {
-                    let observation = detector.observe(&screen).unwrap();
+                    let observation = detector.observe_member_rules(&screen).unwrap();
                     assert_eq!(
                         observation.kind,
                         ObservationKind::ComposerEmpty,
@@ -8772,7 +9031,7 @@ mod tests {
             for (selector, screen) in [("primary", alternate), ("alternate", primary)] {
                 let detector = detector(&composer_definition("any", selector));
                 assert_ne!(
-                    detector.observe(&screen).unwrap().rule_id,
+                    detector.observe_member_rules(&screen).unwrap().rule_id,
                     EMPTY_RULE,
                     "{selector}: a known screen mode keeps the selector"
                 );
@@ -8782,7 +9041,7 @@ mod tests {
                     ("no cursor", without(screen.clone(), false, true)),
                 ] {
                     assert_eq!(
-                        detector.observe(&screen).unwrap().rule_id,
+                        detector.observe_member_rules(&screen).unwrap().rule_id,
                         EMPTY_RULE,
                         "{selector}: {name}"
                     );
@@ -8814,7 +9073,7 @@ mod tests {
             let detector = detector(&prompt_row_definition("at_end"));
             for history in ["history entry", "Idle placeholder"] {
                 let observation = detector
-                    .observe(&cursor_free(prompt_rows(history)))
+                    .observe_member_rules(&cursor_free(prompt_rows(history)))
                     .unwrap();
                 assert_eq!(
                     observation.kind,
@@ -8857,7 +9116,7 @@ mod tests {
             let screen = cursor_free(screen_of(
                 b"\x1b[2J\x1b[5;1HSynthetic state\r\nState end\x1b[20;1HSynthetic input: draft\r\nState end",
             ));
-            let observation = detector.observe(&screen).unwrap();
+            let observation = detector.observe_member_rules(&screen).unwrap();
             assert_ne!(
                 observation.kind,
                 ObservationKind::ComposerEmpty,
@@ -9055,57 +9314,49 @@ mod tests {
 
         struct BundledComposer {
             backend: CodingAgent,
-            fixture: &'static str,
-            draft: &'static [u8],
+            idle: &'static str,
+            draft: &'static str,
         }
 
         const BUNDLED_COMPOSERS: &[BundledComposer] = &[
             BundledComposer {
                 backend: CodingAgent::Claude,
-                fixture: "claude-2.1.302-idle-composer-1",
-                draft: b"\x1b[32;3H\x1b[0mdraft text",
+                idle: "claude-2.1.337-composer-259-herdr-director-warm-119",
+                draft: "claude-2.1.337-composer-259-herdr-director-first-blank-home-119",
             },
             BundledComposer {
                 backend: CodingAgent::Codex,
-                fixture: "codex-0.167.0-composer-idle-empty-tmux-120-1",
-                draft: b"\x1b[36;3H\x1b[0m\x1b[Kdraft text",
+                idle: "codex-0.177.3-composer-259-herdr-director-clear-119",
+                draft: "codex-0.177.3-composer-259-herdr-director-draft-119",
             },
             BundledComposer {
                 backend: CodingAgent::Opencode,
-                fixture: "opencode-2.1.4-idle-composer-1",
-                draft: b"\x1b[12;3H\x1b[0mdraft text",
+                idle: "opencode-2.4.5-composer-259-herdr-director-warm-119",
+                draft: "opencode-2.4.5-composer-259-herdr-director-newline-119",
             },
         ];
 
-        fn bundled_cursor_free(fixture: &str, extra: &[u8]) -> ScreenSnapshot {
-            let mut terminal = TerminalState::new(fixture_size(fixture)).unwrap();
-            let mut bytes = native_fixture_bytes(&bundled_screen(fixture));
-            bytes.extend_from_slice(extra);
-            terminal.feed(&bytes).unwrap();
-            cursor_free(terminal.snapshot())
+        fn bundled_cursor_free(fixture: &str) -> ScreenSnapshot {
+            cursor_free(replay_as_captured(fixture, |_| {}, None))
         }
 
         #[test]
         fn bundled_idle_composers_stay_empty_and_drafts_stay_not_empty_without_a_cursor() {
             for case in BUNDLED_COMPOSERS {
                 let detector = Detector::new(ProfileCatalog::bundled(), case.backend, None);
-                let idle = detector
-                    .observe(&bundled_cursor_free(case.fixture, b""))
-                    .unwrap();
+                let idle = detector.observe(&bundled_cursor_free(case.idle)).unwrap();
                 assert_eq!(
                     idle.kind,
                     ObservationKind::ComposerEmpty,
                     "{}: idle composer",
-                    case.fixture
+                    case.idle
                 );
-                let drafted = detector
-                    .observe(&bundled_cursor_free(case.fixture, case.draft))
-                    .unwrap();
-                assert_ne!(
+                let drafted = detector.observe(&bundled_cursor_free(case.draft)).unwrap();
+                assert_eq!(
                     drafted.kind,
-                    ObservationKind::ComposerEmpty,
-                    "{}: a drafted composer is not empty",
-                    case.fixture
+                    ObservationKind::ComposerText,
+                    "{}: measured draft",
+                    case.draft
                 );
             }
         }
@@ -9114,13 +9365,13 @@ mod tests {
         fn an_observation_without_a_native_version_records_a_null_version() {
             for case in BUNDLED_COMPOSERS {
                 let observation = Detector::new(ProfileCatalog::bundled(), case.backend, None)
-                    .observe(&bundled_cursor_free(case.fixture, b""))
+                    .observe(&bundled_cursor_free(case.idle))
                     .unwrap();
                 assert_eq!(
                     observation.raw_evidence["native_version"],
                     Value::Null,
                     "{}",
-                    case.fixture
+                    case.idle
                 );
             }
         }

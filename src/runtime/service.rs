@@ -5496,6 +5496,34 @@ pub(crate) mod test_support {
             native_fixture_bytes(&bundled_screen(id))
         }
 
+        pub(crate) fn codex_composer_frame(size: TerminalSize, literal: &str) -> Vec<u8> {
+            let border = "─".repeat(usize::from(size.cols));
+            let width = usize::from(size.cols) - 3;
+            let mut remaining = literal;
+            let mut lines = Vec::new();
+            while let Some((end, _)) = remaining.char_indices().nth(width) {
+                let boundary = if remaining[end..].starts_with(' ') {
+                    end
+                } else {
+                    remaining[..end]
+                        .rfind(' ')
+                        .expect("the modelled long Codex literal has word breaks")
+                };
+                lines.push(&remaining[..boundary]);
+                remaining = &remaining[boundary + 1..];
+            }
+            lines.push(if literal.is_empty() {
+                "\x1b[2mAsk Codex\x1b[0m"
+            } else {
+                remaining
+            });
+            let editor_end = size.rows - 2;
+            let upper = size.rows - 2 - u16::try_from(lines.len()).unwrap();
+            let cursor = remaining.chars().count() + 3;
+            let shown = lines.join("\r\n  ");
+            format!("\x1b[?1049h\x1b[2J\x1b[{upper};1H{border}\r\n\x1b[1m›\x1b[0m {shown}\r\n{border}\r\n  GPT-6\x1b[{editor_end};{cursor}H").into_bytes()
+        }
+
         struct NativeScreen {
             backend: CodingAgent,
             version: String,
@@ -5612,6 +5640,7 @@ pub(crate) mod test_support {
             turns: InputTurns,
             /// How a synthetic runner's child paints written text.
             paint: Option<Rc<Cell<Paint>>>,
+            tracks_real_time: bool,
             finished: bool,
         }
 
@@ -5664,11 +5693,17 @@ pub(crate) mod test_support {
                 clock_lead: Duration,
             ) -> Self {
                 let native = native_screen(screen);
-                let painter = crate::coding_agent::catalog::test_support::native_composer_painter(
-                    native.backend,
-                    native.size,
-                    &screen_bytes(screen),
-                );
+                let painter: Option<crate::coding_agent::catalog::test_support::ComposerPainter> =
+                    if native.backend == CodingAgent::Codex {
+                        let size = native.size;
+                        Some(Box::new(move |typed| codex_composer_frame(size, typed)))
+                    } else {
+                        crate::coding_agent::catalog::test_support::native_composer_painter(
+                            native.backend,
+                            native.size,
+                            &screen_bytes(screen),
+                        )
+                    };
                 Self::build(
                     ProfileCatalog::bundled(),
                     native,
@@ -5889,6 +5924,7 @@ pub(crate) mod test_support {
                     writer_hooks,
                     turns: InputTurns::new(),
                     paint: None,
+                    tracks_real_time: clock_lead.is_zero(),
                     finished: false,
                 }
             }
@@ -6004,6 +6040,7 @@ pub(crate) mod test_support {
 
             pub(crate) fn try_turn(&mut self) -> Result<()> {
                 self.await_writer();
+                self.catch_up_to_real_time();
                 let clock = self.clock.clone();
                 let progress = self
                     .coordinator
@@ -6019,6 +6056,7 @@ pub(crate) mod test_support {
                 self.controller
                     .poll(&self.transport.snapshot(), &self.writer, clock.as_ref())
                     .unwrap();
+                self.catch_up_to_real_time();
                 let mut io = ScenarioIo {
                     clock: clock.as_ref(),
                     controller: &mut self.controller,
@@ -6051,6 +6089,14 @@ pub(crate) mod test_support {
                     clock.sleep(pause);
                 }
                 Ok(())
+            }
+
+            // SQLite checks real monotonic deadlines in the delayed-commit scenario.
+            fn catch_up_to_real_time(&self) {
+                if self.tracks_real_time {
+                    self.clock
+                        .advance(Instant::now().saturating_duration_since(self.clock.now()));
+                }
             }
 
             /// Moves the clock to the next turn that can do work, or to `limit`, while nothing is
@@ -6099,6 +6145,7 @@ pub(crate) mod test_support {
 
             /// Admits a control request the way the runner serves an input client.
             pub(crate) fn submit(&mut self, operation: InputControlOperation) {
+                self.catch_up_to_real_time();
                 let expires = self.clock.now() + Duration::from_secs(30);
                 let request = InputControlRequest {
                     identity: ControlIdentity::from_run(&self.fixture.run),
@@ -8299,6 +8346,7 @@ mod tests {
                     .unwrap()
             }
 
+            #[track_caller]
             fn turn_until(runner: &mut Runner, done: impl Fn(&Runner) -> bool) {
                 for _ in 0..2000 {
                     if done(runner) {
