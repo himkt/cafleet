@@ -3174,7 +3174,8 @@ mod tests {
 
         #[test]
         fn codex_paired_rules_require_matching_borders_and_native_status() {
-            let ruler = |color, columns| format!("\x1b[38;5;{color}m{}\x1b[0m", "─".repeat(columns));
+            let ruler =
+                |color, columns| format!("\x1b[38;5;{color}m{}\x1b[0m", "─".repeat(columns));
             for (name, draft, opening, closing, status, expected) in [
                 (
                     "empty suggestion",
@@ -3197,7 +3198,7 @@ mod tests {
                     true,
                     ruler(244, 120),
                     ruler(245, 120),
-                    codex_footer(),
+                    "  GPT-6.2-Sol medium · Context 100% left".into(),
                     ObservationKind::Unknown,
                 ),
                 (
@@ -3205,7 +3206,7 @@ mod tests {
                     true,
                     ruler(244, 119),
                     ruler(244, 120),
-                    codex_footer(),
+                    "  GPT-6.2-Sol medium · Context 100% left".into(),
                     ObservationKind::Unknown,
                 ),
                 (
@@ -3226,23 +3227,21 @@ mod tests {
                 }
                 .into();
                 rows[41] = closing;
-                if draft {
-                    rows[42] = status;
-                } else {
+                rows[42] = status;
+                if !draft {
                     rows.truncate(43);
-                    rows[42] = status;
                 }
                 let height = u16::try_from(rows.len()).unwrap();
-                for (source, cursor, mode) in [
-                    ("tmux", Some((40, 2)), Some(true)),
-                    ("herdr", None, None),
-                ] {
+                for (source, cursor, mode) in
+                    [("tmux", Some((40, 2)), Some(true)), ("herdr", None, None)]
+                {
                     let screen = replay(&rows, height, 0, cursor, mode);
                     let result = observe(CodingAgent::Codex, &screen, draft.then_some("draft"));
                     assert_eq!(result.kind, expected, "{name}: {source}");
                     assert_eq!(
                         result.comparison,
-                        (expected == ObservationKind::ComposerText).then_some(CompareOutcome::Complete),
+                        (expected == ObservationKind::ComposerText)
+                            .then_some(CompareOutcome::Complete),
                         "{name}: {source}"
                     );
                 }
@@ -3693,6 +3692,26 @@ mod tests {
         }
 
         #[test]
+        fn codex_blank_status_slot_cannot_hide_a_possible_trailing_edit_row() {
+            let mut rows = vec![String::new(); 44];
+            rows[40] = "\x1b[1m›\x1b[0m draft".into();
+            rows[43] = codex_footer();
+            for (source, cursor, mode) in [
+                ("tmux cursor at the prompt", Some((40, 2)), Some(true)),
+                ("herdr without a cursor", None, None),
+            ] {
+                let screen = replay(&rows, 44, 0, cursor, mode);
+                let result = observe(CodingAgent::Codex, &screen, Some("draft"));
+                assert_ne!(result.kind, ObservationKind::ComposerEmpty, "{source}");
+                assert_ne!(
+                    result.comparison,
+                    Some(CompareOutcome::Complete),
+                    "{source}"
+                );
+            }
+        }
+
+        #[test]
         fn continuation_rows_hold_admission_and_count_in_comparison_on_both_sources() {
             let catalog = ProfileCatalog::bundled();
             for (name, backend, prompt, continuation, cursor_row, staged) in [
@@ -3712,6 +3731,14 @@ mod tests {
                     41,
                     "draft",
                 ),
+                (
+                    "Claude two short lines cannot be a soft wrap",
+                    CodingAgent::Claude,
+                    "❯\u{a0}ab",
+                    "  cd",
+                    40,
+                    "abcd",
+                ),
             ] {
                 let mut rows = vec![String::new(); 44];
                 rows[40] = prompt.into();
@@ -3720,12 +3747,18 @@ mod tests {
                     let border = format!("\x1b[38;5;244m{}\x1b[0m", "─".repeat(120));
                     rows[39] = border.clone();
                     rows[42] = border;
-                    rows[43] = "  \x1b[38;5;220m⏵⏵ auto mode on\x1b[38;5;246m (shift+tab to cycle)\x1b[0m".into();
+                    rows[43] =
+                        "  \x1b[38;5;220m⏵⏵ auto mode on\x1b[38;5;246m (shift+tab to cycle)\x1b[0m"
+                            .into();
                 } else {
                     rows[43] = OPENCODE_CHAT_FOOTER.into();
                 }
                 let detector = Detector::new(catalog, backend, None);
-                let mut terminal = TerminalState::new(TerminalSize { rows: 44, cols: 120 }).unwrap();
+                let mut terminal = TerminalState::new(TerminalSize {
+                    rows: 44,
+                    cols: 120,
+                })
+                .unwrap();
                 terminal
                     .feed(format!("{}\x1b[{};3H", rows.join("\r\n"), cursor_row + 1).as_bytes())
                     .unwrap();
@@ -3736,7 +3769,10 @@ mod tests {
                     "{name}: member admission"
                 );
                 assert_ne!(
-                    detector.composer_text(&member).unwrap().map(|text| text.compare(&[staged])),
+                    detector
+                        .composer_text(&member)
+                        .unwrap()
+                        .map(|text| text.compare(&[staged])),
                     Some(CompareOutcome::Complete),
                     "{name}: member comparison"
                 );
@@ -3747,8 +3783,16 @@ mod tests {
                     let screen = replay(&rows, 44, 0, cursor, mode);
                     let result = observe(backend, &screen, Some(staged));
                     assert_eq!(result.region, editable(40, 42), "{name}: {source}");
-                    assert_eq!(result.kind, ObservationKind::ComposerText, "{name}: {source}");
-                    assert_eq!(result.comparison, Some(CompareOutcome::Contradicts), "{name}: {source}");
+                    assert_eq!(
+                        result.kind,
+                        ObservationKind::ComposerText,
+                        "{name}: {source}"
+                    );
+                    assert_eq!(
+                        result.comparison,
+                        Some(CompareOutcome::Contradicts),
+                        "{name}: {source}"
+                    );
                 }
             }
         }
@@ -3775,11 +3819,18 @@ mod tests {
                 ("tmux", observe(CodingAgent::Opencode, &tmux, None).live),
                 ("herdr", observe(CodingAgent::Opencode, &herdr, None).live),
             ] {
-                let geometry = geometry.unwrap_or_else(|| panic!("{source}: geometry at minimum height"));
+                let geometry =
+                    geometry.unwrap_or_else(|| panic!("{source}: geometry at minimum height"));
                 let one_row = "x".repeat(116);
                 let two_rows = format!("{one_row}x");
-                assert!(geometry.fits(&one_row, LiteralFraming::Plain, Headroom::Zero), "{source}: one row");
-                assert!(!geometry.fits(&two_rows, LiteralFraming::Plain, Headroom::Zero), "{source}: two rows");
+                assert!(
+                    geometry.fits(&one_row, LiteralFraming::Plain, Headroom::Zero),
+                    "{source}: one row"
+                );
+                assert!(
+                    !geometry.fits(&two_rows, LiteralFraming::Plain, Headroom::Zero),
+                    "{source}: two rows"
+                );
             }
         }
 
