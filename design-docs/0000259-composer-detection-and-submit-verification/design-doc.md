@@ -1,6 +1,6 @@
 # Whole-composer detection and submit verification
 
-**Status**: In Progress
+**Status**: Complete
 **Progress**: 20/20 tasks complete
 **Last Updated**: 2026-12-16
 
@@ -224,7 +224,7 @@ All six sessions produced these outcomes through the release CLI and native pane
 | 8–19 | During an 80-second foreground sleep the first pair completed within 11 seconds and the burst of ten followed. The busy indicator remained at 60 seconds. Every ID had one typing, a stamp and completion without polling. |
 | 20–21 | With spaces alone, tmux held at the end of the draft. Cursorless herdr on Claude and OpenCode exposed extra leading spaces after one typing, withheld the key and returned ID 20 on poll. At Home, Claude withheld the key on both multiplexers, OpenCode withheld it on tmux and accepted one fully visible preview on herdr, and Codex held on both. |
 
-Run C exposed a missing OpenCode warm footer at 57 columns. The compact-layout correction passed in D and G. The first OpenCode/herdr burst in D began with the approval dialog still open. Its poll returned untyped messages, invalidating that trial. F did not open the required dialog. G waited for the native approval form and its dismissal before starting the foreground test. The eligibility records use the successful runs above.
+Run C exposed a missing OpenCode warm footer at 57 columns. The compact-layout correction passed in D and G. The first OpenCode/herdr burst in D began with the approval dialog still open. Its poll returned untyped messages, invalidating that trial. F did not open the required dialog. G waited for the native approval form and its dismissal before starting the foreground test. The eligibility records use the successful runs above. Run N repeated IDs 1–6 after the final review fixes on all six combinations. Each passed member delivery, idle, draft, race and long-preview checks.
 
 Run H repeated draft protection across resize and restoration in both roles on each backend and multiplexer. tmux resized the window to 202×34 and back to 242×40. Herdr switched between split and zoomed panes. Messages 1 (to the member) and 2 (to the Director) were pending with zero typings before shrink. All twelve recovered after growth and draft clear. Both Claude Directors accepted the native text but required the shorter retry and poll for completion. The harness sampled before shrink and after growth. It made no intermediate database assertion. The four-row Codex hold uses captured PTY replay. The resize trial itself kept the panes above that minimum.
 
