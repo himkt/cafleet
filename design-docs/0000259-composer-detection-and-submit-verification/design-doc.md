@@ -230,22 +230,24 @@ Run H repeated draft protection across resize and restoration in both roles on e
 
 **Member interactions.** Run I used Claude default on tmux (IDs 1, 2) and the OpenCode ask preset on both multiplexers (1, 3). A narrow Claude herdr form remained open during earlier probes and pending messages were recovered by poll. M canceled the visible dialog (1, 2). J ran Codex on-request with user review on both multiplexers (2, 5). Every dialog held the first message at zero typings. In each successful control both recipient rows subsequently completed with one typing and one stamp. J used a PTY adapter to turn native mode 2004 enable into disable. Both short Codex controls (ID 1) recorded a plain literal and Enter, without paste markers. The initial adapter lacked terminal size propagation and supplied no usable evidence.
 
-**Capture audit.** Added 53 reviewed native snapshots. Codex 0.172.0 and 0.177.3 have positive idle, populated and clear coverage. The older cursorless wrap measured only 117 painted columns in a 120-column viewport and deliberately withholds authorization. Member captures with measured PTY width confirm the wrap. Old captures missing required boundary or style evidence remain holds. Release checks passed with 1662 Rust tests, 11 ignored, Clippy, formatting, the documentation build and branch whitespace validation. A separate four-thread test run exceeded a 300 ms process deadline in the native-version test. The normal full run passed without changing that test.
+**Capture audit.** Added 53 reviewed native snapshots. Codex 0.172.0 and 0.177.3 have positive idle, populated and clear coverage. The older cursorless wrap measured only 117 painted columns in a 120-column viewport and deliberately withholds authorization. Member captures with measured PTY width confirm the wrap. Old captures missing required boundary or style evidence remain holds. Release checks passed with 1668 Rust tests, 11 ignored, Clippy, formatting, the documentation build and branch whitespace validation. A separate four-thread test run exceeded a 300 ms process deadline in the native-version test. The normal full run passed without changing that test.
 
-**Paste experiment.** The isolated PTY harness observed mode 2004 before each matrix. Each row covers both role settle intervals (500 ms member, 1 s Director), both starting states (idle and working), short and near-limit texts (456 Claude, 380 OpenCode scalars for the longer text), and five repetitions per combination. The same text and carriage return were used for each pair. The harness required a matching rendered literal before Enter and sampled the editor and native queue or transcript afterward. Durations are median milliseconds from start to write return, write return to first matching render and submit return to outcome.
+**Paste experiment.** The isolated PTY harness observed mode 2004 before each matrix. The tmux PTYs were 242×40 and the herdr PTYs were 119×40. Each row covers both role settle intervals (500 ms member, 1 s Director), both starting states (idle and working), short and near-limit texts (456 Claude, 380 OpenCode scalars for the longer text), and five repetitions per combination. The same text and carriage return were used for each pair. Durations are median milliseconds from start to write return, write return to first matching render and submit return to the end of observation.
 
-| Backend | Mux | Framing | Submission | Queue | Working indicator still visible at Enter | Write / render / verify |
-|---|---|---|---:|---:|---:|---|
-| claude | tmux | plain | 39 | 1 | 0/20 | 7.5 / 7 / 162 |
-| claude | tmux | bracketed | 39 | 1 | 0/20 | 8 / 8 / 161.5 |
-| claude | herdr | plain | 34 | 6 | 0/20 | 9 / 10 / 164 |
-| claude | herdr | bracketed | 34 | 6 | 0/20 | 9.5 / 9 / 163 |
-| opencode | tmux | plain | 29 | 11 | 13/20 | 8 / 67 / 162 |
-| opencode | tmux | bracketed | 27 | 13 | 15/20 | 7.5 / 38.5 / 162 |
-| opencode | herdr | plain | 27 | 13 | 15/20 | 10 / 68.5 / 164 |
-| opencode | herdr | bracketed | 28 | 12 | 16/20 | 11 / 41.5 / 164 |
+The first series inspected accumulated history and could misattribute an old echo. The replacement series recorded a pair-specific token, the pre-write frame, the last complete pre-key frame and subsequent observations. The analysis counted a submission only when the complete prompt-prefixed text appears more often outside the editor than in both baselines, normalizing whitespace across wrapped rows. It counted a queue only with the matching new Claude echo and adjacent queue notice or a native OpenCode pending count above both baselines. A clear without attributable evidence remains indeterminate.
 
-Across the 320 final trials there were zero observed retained newlines, withheld keys or unclassified outcomes. The working indicator was present before typing in all 160 working trials and still visible at submit in 59. Activity at the key remains uncertain in the other 101. Sustained-work comparisons are unsupported for those trials. Both halves retained the indicator in 13 of 20 OpenCode pairs per multiplexer, including all member pairs. Earlier startup and queue-recognition pilots were inconclusive and excluded. These measurements neither establish the cause of intermittent newline insertion nor justify changing framing.
+| Backend | Mux | Framing | Submission | Queue | Indeterminate | Working indicator still visible at Enter | Write / render / verify |
+|---|---|---|---:|---:|---:|---:|---|
+| claude | tmux | plain | 40 | 0 | 0 | 0/20 | 9.5 / 9 / 368 |
+| claude | tmux | bracketed | 40 | 0 | 0 | 0/20 | 10 / 9.5 / 378 |
+| claude | herdr | plain | 40 | 0 | 0 | 0/20 | 13 / 12.5 / 370 |
+| claude | herdr | bracketed | 40 | 0 | 0 | 0/20 | 13 / 11 / 371.5 |
+| opencode | tmux | plain | 29 | 3 | 8 | 13/20 | 10 / 10.5 / 553 |
+| opencode | tmux | bracketed | 30 | 3 | 7 | 12/20 | 10 / 9.5 / 552 |
+| opencode | herdr | plain | 29 | 7 | 4 | 16/20 | 13 / 36 / 553 |
+| opencode | herdr | bracketed | 30 | 8 | 2 | 17/20 | 12.5 / 43 / 554.5 |
+
+All 320 final trials showed a cleared editor with no retained newline or withheld key. The stricter comparison identified 278 submissions and 21 queues, leaving 21 indeterminate. All pre-write frames matched the requested initial state. Of 160 working trials, 58 retained the working indicator at Enter. Both halves retained it in 11 of 20 OpenCode pairs on tmux and 16 of 20 on herdr. The other pairs cannot support a comparison under sustained work. The cause of intermittent newline insertion remains open. Production framing stays unchanged.
 
 ---
 
