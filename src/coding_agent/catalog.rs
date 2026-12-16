@@ -3,25 +3,26 @@ use crate::broker::runtime::InteractionClass;
 use crate::broker::runtime::PermissionDecision;
 use crate::coding_agent::CodingAgent;
 use crate::coding_agent::detector::ObservationKind;
+use crate::coding_agent::detector::ScreenRegion;
 use crate::coding_agent::geometry::CollapsedPaste;
 use crate::coding_agent::geometry::ComposerGeometry;
 use crate::coding_agent::geometry::ReservedRows;
 use crate::coding_agent::geometry::TextWindow;
 use crate::error::CafleetError;
 use crate::error::Result;
+use crate::runtime::ScreenSnapshot;
 use regex::Regex;
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::de::Error as _;
 use serde::de::IgnoredAny;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
 #[cfg(test)]
 use crate::coding_agent::detector::Detector;
-#[cfg(test)]
-use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AnswerKey {
@@ -659,9 +660,9 @@ pub(super) struct Profile {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum TextWrap {
-    /// Rows join with nothing.
+    /// Wrap at the next cell that exceeds the text width.
     Char,
-    /// A row break matches nothing or exactly one literal space.
+    /// Wrap at a word boundary when the next word and its separator exceed the text width.
     Word,
 }
 
@@ -761,6 +762,7 @@ pub(crate) struct ComposerText {
     rows: usize,
     #[cfg(test)]
     rule_id: String,
+    #[cfg(test)]
     segments: Vec<Segment>,
     /// Leading literal text the native CLI consumes as a mode switch instead of drawing it.
     mode_prefix: Option<String>,
@@ -769,8 +771,56 @@ pub(crate) struct ComposerText {
     /// The native's window hides earlier text rows: its scroll marker shows, or, for a rule
     /// without one, the text fills the native window `V₀`.
     scrolled: bool,
-    /// The screen displays a native marker for hidden text.
+    #[cfg(test)]
     explicit_scroll: bool,
+    measured: Option<MeasuredEditor>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ComposerMode {
+    Chat,
+    Shell,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct EditorTextEvidence {
+    pub(super) clipped: bool,
+    pub(super) scrolled: bool,
+    pub(super) mode: ComposerMode,
+    pub(super) wrap_cols: u16,
+}
+
+#[derive(Debug, Clone)]
+struct MeasuredEditor {
+    mode: ComposerMode,
+    visible: Vec<Segment>,
+    collapsed: Option<Vec<Segment>>,
+    trailing_blank_rows: usize,
+    cursor_suffix: usize,
+    painted_suffix: bool,
+    possibly_truncated_placeholder: bool,
+    has_unproven_wrap: bool,
+}
+
+struct EditorRow {
+    payload: String,
+    remaining: usize,
+    painted_remaining: usize,
+    first_cell_width: usize,
+    first_word_width: usize,
+    terminal_wrap: bool,
+    cursor_suffix: usize,
+    painted_suffix: bool,
+}
+
+fn paint_style(cell: &vt100::Cell) -> (vt100::Color, vt100::Color, bool, bool, bool) {
+    (
+        cell.fgcolor(),
+        cell.bgcolor(),
+        cell.bold(),
+        cell.dim(),
+        cell.inverse(),
+    )
 }
 
 /// How pre-submit composer text compares with the written literal.
@@ -783,6 +833,8 @@ pub(crate) enum CompareOutcome {
     Partial,
     /// Any other text, including text extending beyond the literal.
     Contradicts,
+    TrailingNewline,
+    Unreadable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -797,12 +849,34 @@ enum TextItem {
     Char(char),
     /// A word-wrap row break, which can hide consecutive literal spaces.
     Break,
+    RowJoin {
+        remaining: usize,
+        painted_remaining: usize,
+        word_width: usize,
+        next_cell_width: usize,
+        terminal_wrap: bool,
+        word_wrap: bool,
+    },
+}
+
+fn text_items<'a>(
+    text: &'a str,
+    breaks: &'a BTreeMap<usize, TextItem>,
+) -> impl Iterator<Item = TextItem> + 'a {
+    text.char_indices().flat_map(|(index, character)| {
+        breaks
+            .get(&index)
+            .copied()
+            .into_iter()
+            .chain([TextItem::Char(character)])
+    })
 }
 
 fn match_text_item(
     literal: &[char],
     positions: BTreeSet<usize>,
     item: TextItem,
+    allow_unproven_wrap: bool,
 ) -> BTreeSet<usize> {
     match item {
         TextItem::Char(character) => positions
@@ -821,6 +895,42 @@ fn match_text_item(
             }
             joined
         }
+        TextItem::RowJoin {
+            remaining,
+            painted_remaining,
+            word_width,
+            next_cell_width,
+            terminal_wrap,
+            word_wrap,
+        } => {
+            let remaining = if allow_unproven_wrap {
+                painted_remaining
+            } else {
+                remaining
+            };
+            let mut joined = BTreeSet::new();
+            for at in positions {
+                if literal.get(at) == Some(&'\n') {
+                    joined.insert(at + 1);
+                }
+                if terminal_wrap || next_cell_width > remaining {
+                    joined.insert(at);
+                }
+                if word_wrap {
+                    let spaces = literal[at..]
+                        .iter()
+                        .take_while(|&&character| character == ' ')
+                        .take(remaining + 1)
+                        .count();
+                    for spaces in 1..=spaces {
+                        if word_width + spaces > remaining {
+                            joined.insert(at + spaces);
+                        }
+                    }
+                }
+            }
+            joined
+        }
     }
 }
 
@@ -834,7 +944,7 @@ pub(super) fn matches_word_wrapped_rows(literal: &str, rows: &[&str]) -> bool {
     });
     items
         .fold(BTreeSet::from([0]), |positions, item| {
-            match_text_item(&literal, positions, item)
+            match_text_item(&literal, positions, item, false)
         })
         .contains(&literal.len())
 }
@@ -847,22 +957,213 @@ fn anchored_end(regex: &Regex, text: &str) -> Option<usize> {
         .map(|found| found.end())
 }
 
-#[derive(Clone, Copy)]
-enum ComposerRead {
-    Legacy { clipped: bool },
-    Director { clipped: bool },
-}
-
 impl ComposerTextSpec {
     /// The wrap mode of the regions `rule` bounds: its `text_wrap` over the profile's `wrap`.
     pub(super) fn wrap_of(&self, rule: &Rule) -> TextWrap {
         rule.text_wrap.unwrap_or(self.wrap)
     }
 
+    pub(super) fn read_editor(
+        &self,
+        rule: &Rule,
+        screen: &ScreenSnapshot,
+        editable: ScreenRegion,
+        geometry: &ComposerGeometry,
+        evidence: EditorTextEvidence,
+    ) -> Option<ComposerText> {
+        if editable.top >= editable.bottom
+            || editable.top < screen.covered_rows.start
+            || editable.bottom > screen.covered_rows.end
+            || (rule.text_framed.unwrap_or(self.framed)
+                && editable.top == screen.covered_rows.start)
+        {
+            return None;
+        }
+        let width = geometry.text_columns(evidence.wrap_cols)?;
+        let painted_width = geometry
+            .text_columns(screen.painted_cols)
+            .map_or(width, |painted| painted.min(width));
+        let prefixes = rule.text_prefixes.as_ref().unwrap_or(&self.prefixes);
+        let rows = (editable.top..editable.bottom)
+            .map(|row| {
+                let first = row == editable.top;
+                let inset = usize::from(geometry.first_row_margin_columns) * usize::from(first);
+                let prefix = if first {
+                    &prefixes.first_prefix
+                } else {
+                    &prefixes.continuation_prefix
+                };
+                let alternate_prefix =
+                    (first && evidence.scrolled).then_some(&prefixes.continuation_prefix);
+                Self::read_editor_row(
+                    rule,
+                    screen,
+                    row,
+                    prefix,
+                    alternate_prefix,
+                    width - inset,
+                    painted_width - inset,
+                )
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let mut joined = String::new();
+        let mut breaks = BTreeMap::new();
+        let mut previous: Option<&EditorRow> = None;
+        for row in &rows {
+            if let Some(previous) = previous {
+                if previous.payload.is_empty() || row.payload.is_empty() {
+                    joined.push('\n');
+                } else {
+                    breaks.insert(
+                        joined.len(),
+                        TextItem::RowJoin {
+                            remaining: previous.remaining,
+                            painted_remaining: previous.painted_remaining,
+                            word_width: row.first_word_width,
+                            next_cell_width: row.first_cell_width,
+                            terminal_wrap: previous.terminal_wrap,
+                            word_wrap: self.wrap_of(rule) == TextWrap::Word,
+                        },
+                    );
+                }
+            }
+            joined.push_str(&row.payload);
+            previous = Some(row);
+        }
+        let trailing_blank_rows = rows
+            .iter()
+            .rev()
+            .take_while(|row| row.payload.is_empty())
+            .count()
+            .min(rows.len() - 1);
+        let final_row = rows.last().expect("editable region contains a row");
+        let visible = vec![Segment::Text(text_items(&joined, &breaks).collect())];
+        let collapsed = self.segments(&joined, &breaks);
+        let possibly_truncated_placeholder = !self.placeholders.is_empty()
+            && (collapsed.is_none()
+                || joined
+                    .rsplit_once("[Pasted ")
+                    .is_some_and(|(_, tail)| !tail.contains(']')));
+        Some(ComposerText {
+            #[cfg(test)]
+            region: editable,
+            #[cfg(test)]
+            rows: rows.len(),
+            #[cfg(test)]
+            rule_id: rule.id.clone(),
+            #[cfg(test)]
+            segments: collapsed.clone().unwrap_or_else(|| visible.clone()),
+            mode_prefix: self.mode_prefix.clone(),
+            clipped: evidence.clipped,
+            scrolled: evidence.scrolled,
+            #[cfg(test)]
+            explicit_scroll: evidence.scrolled,
+            measured: Some(MeasuredEditor {
+                mode: evidence.mode,
+                visible,
+                collapsed,
+                trailing_blank_rows,
+                cursor_suffix: final_row.cursor_suffix,
+                painted_suffix: final_row.painted_suffix,
+                possibly_truncated_placeholder,
+                has_unproven_wrap: painted_width < width && rows.len() > 1,
+            }),
+        })
+    }
+
+    fn read_editor_row(
+        rule: &Rule,
+        screen: &ScreenSnapshot,
+        row: u16,
+        prefix: &Regex,
+        alternate_prefix: Option<&Regex>,
+        width: usize,
+        painted_width: usize,
+    ) -> Option<EditorRow> {
+        let last_col = screen.painted_cols.checked_sub(1)?;
+        let cell = |col| {
+            screen
+                .screen
+                .cell(row, col)
+                .expect("editor row inside screen")
+        };
+        let mut painted = String::new();
+        let mut boundaries = vec![(0, 0)];
+        for col in 0..screen.painted_cols {
+            let cell = cell(col);
+            if !cell.is_wide_continuation() {
+                painted.push_str(if cell.has_contents() {
+                    cell.contents()
+                } else {
+                    " "
+                });
+                let columns = if cell.is_wide() { 2 } else { 1 };
+                boundaries.push((painted.len(), usize::from(col) + columns));
+            }
+        }
+        let scroll_gutter = cell(last_col).dim() && matches!(cell(last_col).contents(), "↑" | "↓");
+        if scroll_gutter
+            && let Some(marker) = &rule.scroll_marker
+            && let Some(found) = marker.find_iter(&painted).last()
+            && found.end() == painted.len()
+        {
+            painted.truncate(found.start());
+        }
+        let offset = anchored_end(prefix, &painted)
+            .or_else(|| alternate_prefix.and_then(|prefix| anchored_end(prefix, &painted)))?;
+        let content = painted[offset..].trim_end_matches(' ');
+        let boundary = |byte| boundaries.partition_point(|&(end, _)| end < byte);
+        let start_boundary = boundary(offset);
+        let column = |byte| boundaries[boundary(byte)].1;
+        let payload_start = column(offset);
+        let rendered_end = column(offset + content.len());
+        let first_word = content.trim_start_matches(' ');
+        let word_start = offset + content.len() - first_word.len();
+        let word_end = word_start + first_word.find(' ').unwrap_or(first_word.len());
+        let first_word_width = column(word_end) - column(word_start);
+        let first_cell_width = if content.is_empty() {
+            1
+        } else if boundaries[start_boundary].0 > offset {
+            0
+        } else {
+            boundaries[start_boundary + 1].1 - payload_start
+        };
+        let text_end = payload_start + width;
+        let padding_col = last_col.saturating_sub(u16::from(scroll_gutter));
+        let padding_style = paint_style(cell(padding_col));
+        let styled_end = (rendered_end..text_end.min(usize::from(padding_col)))
+            .take_while(|col| {
+                let cell = cell(u16::try_from(*col).expect("column within painted width"));
+                cell.contents() == " " && paint_style(cell) != padding_style
+            })
+            .last()
+            .map_or(rendered_end, |col| col + 1);
+        let cursor_end = screen
+            .cursor
+            .filter(|&(cursor_row, _)| cursor_row == row)
+            .map(|(_, col)| usize::from(col))
+            .filter(|col| (rendered_end..=text_end).contains(col))
+            .unwrap_or(rendered_end);
+        let proven_end = styled_end.max(cursor_end);
+        let mut payload = content.to_owned();
+        payload.extend(std::iter::repeat_n(' ', proven_end - rendered_end));
+        Some(EditorRow {
+            payload,
+            remaining: text_end.saturating_sub(proven_end),
+            painted_remaining: (payload_start + painted_width).saturating_sub(proven_end),
+            first_cell_width,
+            first_word_width,
+            terminal_wrap: screen.screen.row_wrapped(row),
+            cursor_suffix: cursor_end.saturating_sub(styled_end),
+            painted_suffix: styled_end > rendered_end,
+        })
+    }
+
     /// The composer text of the trimmed `rows` of `region` that `rule` bounds, or `None` when
     /// the first row opens with neither prefix it may take. `clipped` records that the screen's
     /// bottom edge closed the region, and `window` is the native window `V₀` at the screen's
     /// size, which classifies a rule without a scroll marker as scrolled.
+    #[cfg(test)]
     pub(super) fn read(
         &self,
         rule: &Rule,
@@ -872,41 +1173,16 @@ impl ComposerTextSpec {
         window: Option<usize>,
         can_mark_scroll: impl Fn(usize) -> bool,
     ) -> Option<ComposerText> {
-        self.read_rows(
-            rule,
-            region,
-            rows,
-            ComposerRead::Legacy { clipped },
-            window,
-            can_mark_scroll,
-        )
+        self.read_rows(rule, region, rows, clipped, window, can_mark_scroll)
     }
 
-    pub(super) fn read_director(
-        &self,
-        rule: &Rule,
-        region: crate::coding_agent::detector::ScreenRegion,
-        rows: &[String],
-        clipped: bool,
-        window: Option<usize>,
-        can_mark_scroll: impl Fn(usize) -> bool,
-    ) -> Option<ComposerText> {
-        self.read_rows(
-            rule,
-            region,
-            rows,
-            ComposerRead::Director { clipped },
-            window,
-            can_mark_scroll,
-        )
-    }
-
+    #[cfg(test)]
     fn read_rows(
         &self,
         rule: &Rule,
         region: crate::coding_agent::detector::ScreenRegion,
         rows: &[String],
-        read: ComposerRead,
+        clipped: bool,
         window: Option<usize>,
         can_mark_scroll: impl Fn(usize) -> bool,
     ) -> Option<ComposerText> {
@@ -941,33 +1217,23 @@ impl ComposerTextSpec {
                 .then(|| anchored_end(&prefixes.continuation_prefix, first))
                 .flatten()
         })?;
-        let director = matches!(read, ComposerRead::Director { .. });
-        let mut previous = &first[opening..];
-        let mut joined = previous.to_owned();
-        let mut breaks = BTreeSet::new();
+        let mut joined = first[opening..].to_owned();
+        let mut breaks = BTreeMap::new();
         let mut count = 1;
         for row in rest {
             let Some(end) = anchored_end(&prefixes.continuation_prefix, row) else {
-                if director {
-                    return None;
-                }
                 break;
             };
             let content = &row[end..];
-            if director && (previous.is_empty() || content.is_empty()) {
-                joined.push('\n');
-            } else {
-                breaks.insert(joined.len());
+            if wrap == TextWrap::Word {
+                breaks.insert(joined.len(), TextItem::Break);
             }
             joined.push_str(content);
-            previous = content;
             count += 1;
         }
-        #[cfg(not(test))]
-        let _ = region;
         let scrolled = match &rule.scroll_marker {
             Some(_) => marked,
-            None => window == Some(count),
+            None => window.is_some_and(|window| count >= window),
         };
         Some(ComposerText {
             #[cfg(test)]
@@ -976,29 +1242,23 @@ impl ComposerTextSpec {
             rows: count,
             #[cfg(test)]
             rule_id: rule.id.clone(),
-            segments: self.segments(&joined, &breaks, wrap)?,
+            segments: self.segments(&joined, &breaks)?,
             mode_prefix: self.mode_prefix.clone(),
-            clipped: match read {
-                ComposerRead::Legacy { clipped } | ComposerRead::Director { clipped } => clipped,
-            },
+            clipped,
             scrolled,
             explicit_scroll: marked,
+            measured: None,
         })
     }
 
-    fn segments(
-        &self,
-        joined: &str,
-        breaks: &BTreeSet<usize>,
-        wrap: TextWrap,
-    ) -> Option<Vec<Segment>> {
+    fn segments(&self, joined: &str, breaks: &BTreeMap<usize, TextItem>) -> Option<Vec<Segment>> {
         let mut segments = Vec::new();
         let mut text = Vec::new();
         let mut offset = 0;
         let push_text = |text: &mut Vec<TextItem>, from: usize, to: usize| {
             for (index, character) in joined[from..to].char_indices() {
-                if wrap == TextWrap::Word && breaks.contains(&(from + index)) {
-                    text.push(TextItem::Break);
+                if let Some(&item) = breaks.get(&(from + index)) {
+                    text.push(item);
                 }
                 text.push(TextItem::Char(character));
             }
@@ -1020,13 +1280,16 @@ impl ComposerTextSpec {
             };
             let whole = captures.get(0).expect("group 0");
             push_text(&mut text, offset, whole.start());
-            if wrap == TextWrap::Word && breaks.contains(&whole.start()) {
-                text.push(TextItem::Break);
+            if let Some(&item) = breaks.get(&whole.start()) {
+                text.push(item);
             }
             if !text.is_empty() {
                 segments.push(Segment::Text(std::mem::take(&mut text)));
             }
-            let count = captures["count"].parse().ok()?;
+            let count = captures["count"]
+                .parse::<std::num::NonZeroUsize>()
+                .ok()?
+                .get();
             segments.push(match unit {
                 PlaceholderUnit::Scalars => Segment::Scalars(count),
                 PlaceholderUnit::Lines => Segment::Lines(count),
@@ -1092,20 +1355,161 @@ impl ComposerText {
     /// its own characters, a scalars placeholder its count of scalars and a lines placeholder
     /// one whole chunk of its line count. A literal beginning with the mode prefix compares
     /// with or without it, because the native CLI may draw or consume the prefix.
+    #[cfg(test)]
     pub(crate) fn compare(&self, chunks: &[&str]) -> CompareOutcome {
+        if self.measured.is_some() {
+            return self.compare_operation(chunks, ComposerOperation::Prompt, false);
+        }
+        self.compare_legacy(chunks)
+    }
+
+    pub(crate) fn compare_operation(
+        &self,
+        chunks: &[&str],
+        operation: ComposerOperation,
+        require_visible_literal: bool,
+    ) -> CompareOutcome {
+        let editor = self
+            .measured
+            .as_ref()
+            .expect("verified comparisons use the measured editor");
+        if editor.mode == ComposerMode::Shell && operation != ComposerOperation::Exec {
+            return CompareOutcome::Unreadable;
+        }
         let characters = chunks
             .iter()
             .flat_map(|chunk| chunk.chars())
             .collect::<Vec<_>>();
-        let consumed = self
-            .mode_prefix
-            .as_ref()
-            .map(|prefix| prefix.chars().collect::<Vec<_>>())
-            .filter(|prefix| characters.starts_with(prefix))
-            .map(|prefix| prefix.len());
+        let skipped = match editor.mode {
+            ComposerMode::Chat => 0,
+            ComposerMode::Shell => {
+                let Some(consumed) = self.consumed_prefix(&characters) else {
+                    return CompareOutcome::Contradicts;
+                };
+                consumed
+            }
+        };
+        let complete_at =
+            |segments: &[Segment], trailing, literal: &[char], allow_unproven_wrap| {
+                literal.len().checked_sub(skipped).is_some_and(|length| {
+                    Self::ends_after(
+                        segments,
+                        chunks,
+                        literal,
+                        skipped,
+                        false,
+                        trailing,
+                        allow_unproven_wrap,
+                    )
+                    .contains(&length)
+                })
+            };
+        let complete = |segments: &[Segment], trailing, literal: &[char]| {
+            complete_at(segments, trailing, literal, false)
+        };
+        if self.clipped || self.scrolled {
+            let partial_at = |segments: &[Segment], allow_unproven_wrap| {
+                !segments.is_empty()
+                    && !matches!(segments, [Segment::Text(items)] if items.is_empty())
+                    && !Self::ends_after(
+                        segments,
+                        chunks,
+                        &characters,
+                        skipped,
+                        self.scrolled,
+                        0,
+                        allow_unproven_wrap,
+                    )
+                    .is_empty()
+            };
+            let visible = partial_at(&editor.visible, false);
+            let hidden = editor
+                .collapsed
+                .as_deref()
+                .is_some_and(|segments| partial_at(segments, false));
+            let unproven = editor.has_unproven_wrap
+                && (partial_at(&editor.visible, true)
+                    || editor
+                        .collapsed
+                        .as_deref()
+                        .is_some_and(|segments| partial_at(segments, true)));
+            return if visible || (hidden && !require_visible_literal) {
+                CompareOutcome::Partial
+            } else if hidden || unproven || editor.possibly_truncated_placeholder {
+                CompareOutcome::Unreadable
+            } else {
+                CompareOutcome::Contradicts
+            };
+        }
+        if complete(&editor.visible, 0, &characters) {
+            return CompareOutcome::Complete;
+        }
+        let trailing = editor.trailing_blank_rows;
+        if trailing > 0 && complete(&editor.visible, trailing, &characters) {
+            return CompareOutcome::TrailingNewline;
+        }
+        if let Some(collapsed) = &editor.collapsed {
+            if complete(collapsed, 0, &characters) {
+                return if require_visible_literal {
+                    CompareOutcome::Unreadable
+                } else {
+                    CompareOutcome::Complete
+                };
+            }
+            if trailing > 0 && complete(collapsed, trailing, &characters) {
+                return CompareOutcome::TrailingNewline;
+            }
+        }
+        let plain_len = characters
+            .iter()
+            .rposition(|&character| character != ' ')
+            .map_or(0, |index| index + 1);
+        let unproven = editor.has_unproven_wrap
+            && std::iter::once(editor.visible.as_slice())
+                .chain(editor.collapsed.as_deref())
+                .any(|segments| {
+                    complete_at(segments, 0, &characters, true)
+                        || (trailing > 0 && complete_at(segments, trailing, &characters, true))
+                });
+        if editor.possibly_truncated_placeholder
+            || unproven
+            || (!editor.painted_suffix
+                && plain_len < characters.len()
+                && complete(
+                    &editor.visible,
+                    editor.cursor_suffix,
+                    &characters[..plain_len],
+                ))
+        {
+            CompareOutcome::Unreadable
+        } else {
+            CompareOutcome::Contradicts
+        }
+    }
+
+    fn consumed_prefix(&self, characters: &[char]) -> Option<usize> {
+        let prefix = self.mode_prefix.as_ref()?.chars().collect::<Vec<_>>();
+        characters.starts_with(&prefix).then_some(prefix.len())
+    }
+
+    #[cfg(test)]
+    fn compare_legacy(&self, chunks: &[&str]) -> CompareOutcome {
+        let characters = chunks
+            .iter()
+            .flat_map(|chunk| chunk.chars())
+            .collect::<Vec<_>>();
+        let consumed = self.consumed_prefix(&characters);
         let skips = std::iter::once(0).chain(consumed).collect::<Vec<_>>();
         let ends = |skipped: usize, any_offset: bool| {
-            self.ends_after(chunks, &characters, skipped, any_offset)
+            Self::ends_after(
+                &self.segments,
+                chunks,
+                &characters,
+                skipped,
+                any_offset,
+                0,
+                false,
+            )
         };
         if !self.explicit_scroll
             && skips
@@ -1128,11 +1532,13 @@ impl ComposerText {
     /// The literal offsets, past the `skipped` prefix, at which the segments can finish when
     /// they start at its first scalar, or at any offset when `any_offset`.
     fn ends_after(
-        &self,
+        segments: &[Segment],
         chunks: &[&str],
         characters: &[char],
         skipped: usize,
         any_offset: bool,
+        trailing_newlines: usize,
+        allow_unproven_wrap: bool,
     ) -> BTreeSet<usize> {
         let literal = &characters[skipped..];
         let mut whole_chunks = std::collections::BTreeMap::new();
@@ -1149,14 +1555,21 @@ impl ComposerText {
         } else {
             BTreeSet::from([0])
         };
-        for segment in &self.segments {
+        for (index, segment) in segments.iter().enumerate() {
             positions = match segment {
-                Segment::Text(items) => items.iter().fold(positions, |positions, &item| {
-                    match_text_item(literal, positions, item)
-                }),
+                Segment::Text(items) => {
+                    let count = if index + 1 == segments.len() {
+                        items.len() - trailing_newlines
+                    } else {
+                        items.len()
+                    };
+                    items[..count].iter().fold(positions, |positions, &item| {
+                        match_text_item(literal, positions, item, allow_unproven_wrap)
+                    })
+                }
                 Segment::Scalars(count) => positions
                     .iter()
-                    .map(|at| at + count)
+                    .filter_map(|at| at.checked_add(*count))
                     .filter(|at| *at <= literal.len())
                     .collect(),
                 Segment::Lines(count) => positions

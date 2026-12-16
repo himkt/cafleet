@@ -1138,7 +1138,8 @@
           "claude-2.1.322-composer-prompt-plain-4000-post-submit-herdr-092-1",
           "claude-2.1.322-composer-exec-plain-41-literal-herdr-092-1",
           "claude-2.1.322-composer-exec-plain-41-post-submit-herdr-092-1",
-          "claude-2.1.322-composer-exec-plain-4000-post-submit-herdr-092-1"
+          "claude-2.1.322-composer-exec-plain-4000-post-submit-herdr-092-1",
+          "claude-2.1.337-composer-259-tmux-member-warm-120"
         ],
         "geometry": {
           "margin_columns": 4,
@@ -1291,7 +1292,9 @@
               "claude-2.1.322-composer-exec-plain-4000-post-submit-herdr-092-1",
               "claude-2.1.322-composer-exec-wrap-literal-tmux-120-1",
               "claude-2.1.322-composer-exec-plain-456-literal-tmux-80-1",
-              "claude-2.1.322-composer-exec-plain-456-literal-herdr-81-1"
+              "claude-2.1.322-composer-exec-plain-456-literal-herdr-81-1",
+              "claude-2.1.337-composer-259-tmux-member-exec-120",
+              "claude-2.1.337-composer-259-tmux-member-execwrap-120"
             ],
             "literal_framing": "plain",
             "plain_literal_limit": {
@@ -1699,7 +1702,8 @@
           "claude-2.1.333-bare-running-tool-empty-herdr-120-1",
           "claude-2.1.333-bare-running-tool-empty-tmux-120-1",
           "claude-2.1.333-bare-running-tool-spaces-end-herdr-120-1",
-          "claude-2.1.333-bare-running-tool-spaces-end-tmux-120-1"
+          "claude-2.1.333-bare-running-tool-spaces-end-tmux-120-1",
+          "claude-2.1.337-composer-259-herdr-director-warm-119"
         ]
       }
     }
@@ -1770,12 +1774,12 @@
       "masked_rows": [],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -1783,7 +1787,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -1942,12 +1946,12 @@
       "masked_rows": [],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -1955,7 +1959,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -4068,21 +4072,21 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": null,
@@ -9680,21 +9684,21 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": null,
@@ -9767,21 +9771,21 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": null,
@@ -13157,21 +13161,21 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": null,
@@ -13327,12 +13331,12 @@
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_text",
-          "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -13418,12 +13422,12 @@
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_text",
-          "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -13515,12 +13519,12 @@
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_text",
-          "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -13611,12 +13615,12 @@
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_text",
-          "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -25476,12 +25480,12 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -25489,7 +25493,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -26588,21 +26592,21 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": null,
@@ -27332,12 +27336,12 @@
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_text",
-          "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -28049,21 +28053,21 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": null,
@@ -28826,21 +28830,21 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": null,
@@ -29122,12 +29126,12 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -29135,7 +29139,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -30421,21 +30425,21 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": null,
@@ -31229,12 +31233,12 @@
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_text",
-          "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -32006,21 +32010,21 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": null,
@@ -32855,21 +32859,21 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": null,
@@ -42241,12 +42245,12 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -42254,7 +42258,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -42432,12 +42436,12 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -42445,7 +42449,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -42872,21 +42876,21 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": null,
@@ -43275,12 +43279,12 @@
       "multiplexer": "herdr",
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -43288,7 +43292,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -43484,12 +43488,12 @@
       "multiplexer": "herdr",
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -43497,7 +43501,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -43517,7 +43521,8 @@
           ]
         },
         "answers": {}
-      }
+      },
+      "painted_cols": 119
     },
     "claude-2.1.325-director-busy-herdr-120-1": {
       "native_version": "2.1.325",
@@ -43863,21 +43868,21 @@
       "multiplexer": "herdr",
       "expected_observation": {
         "observe": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": null,
@@ -44141,12 +44146,12 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -44154,7 +44159,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -44448,12 +44453,12 @@
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_text",
-          "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -44635,12 +44640,12 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -44648,7 +44653,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -44868,12 +44873,12 @@
       "multiplexer": "herdr",
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -44881,7 +44886,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -44917,7 +44922,8 @@
           ]
         },
         "answers": {}
-      }
+      },
+      "painted_cols": 80
     },
     "claude-2.1.322-composer-prompt-plain-456-literal-tmux-80-1": {
       "native_version": "2.1.322",
@@ -45089,12 +45095,12 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -45102,7 +45108,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -45331,12 +45337,12 @@
       "multiplexer": "herdr",
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -45344,7 +45350,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -45380,7 +45386,8 @@
           ]
         },
         "answers": {}
-      }
+      },
+      "painted_cols": 80
     },
     "claude-2.1.322-composer-exec-plain-456-literal-tmux-80-1": {
       "native_version": "2.1.322",
@@ -45557,12 +45564,12 @@
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_text",
-          "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -45795,12 +45802,12 @@
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_text",
-          "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -47481,12 +47488,12 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -47494,7 +47501,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -47657,12 +47664,12 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -47670,7 +47677,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -47801,12 +47808,12 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -47814,7 +47821,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -47933,12 +47940,12 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -47946,7 +47953,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -48102,12 +48109,12 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -48115,7 +48122,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -48271,12 +48278,12 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -48284,7 +48291,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -48402,12 +48409,12 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -48415,7 +48422,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -48533,12 +48540,12 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -48546,7 +48553,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -48716,8 +48723,8 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
           "match_evidence": "absent",
           "operation": null,
           "choices": null,
@@ -48727,10 +48734,10 @@
         "director": {
           "kind": "composer_text",
           "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -48907,8 +48914,8 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
           "match_evidence": "absent",
           "operation": null,
           "choices": null,
@@ -48918,10 +48925,10 @@
         "director": {
           "kind": "composer_text",
           "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -49068,12 +49075,12 @@
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_text",
-          "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -49204,12 +49211,12 @@
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_text",
-          "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -49373,8 +49380,8 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
           "match_evidence": "absent",
           "operation": null,
           "choices": null,
@@ -49384,10 +49391,10 @@
         "director": {
           "kind": "composer_text",
           "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -49555,8 +49562,8 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
           "match_evidence": "absent",
           "operation": null,
           "choices": null,
@@ -49566,10 +49573,10 @@
         "director": {
           "kind": "composer_text",
           "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -49703,12 +49710,12 @@
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_text",
-          "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -49838,12 +49845,12 @@
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_text",
-          "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -50016,8 +50023,8 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
           "match_evidence": "absent",
           "operation": null,
           "choices": null,
@@ -50027,10 +50034,10 @@
         "director": {
           "kind": "composer_text",
           "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -50207,8 +50214,8 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
           "match_evidence": "absent",
           "operation": null,
           "choices": null,
@@ -50218,10 +50225,10 @@
         "director": {
           "kind": "composer_text",
           "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -50392,12 +50399,12 @@
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_text",
-          "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -50552,12 +50559,12 @@
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_text",
-          "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -50721,8 +50728,8 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
           "match_evidence": "absent",
           "operation": null,
           "choices": null,
@@ -50732,10 +50739,10 @@
         "director": {
           "kind": "composer_text",
           "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -50903,8 +50910,8 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
           "match_evidence": "absent",
           "operation": null,
           "choices": null,
@@ -50914,10 +50921,10 @@
         "director": {
           "kind": "composer_text",
           "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -51071,12 +51078,12 @@
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_text",
-          "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -51226,12 +51233,12 @@
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_text",
-          "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -51380,12 +51387,12 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -51393,7 +51400,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -51547,12 +51554,12 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -51560,7 +51567,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -51709,12 +51716,12 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -51722,7 +51729,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -51871,12 +51878,12 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -51884,7 +51891,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -52589,21 +52596,21 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": null,
@@ -52789,21 +52796,21 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": null,
@@ -53440,21 +53447,21 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": null,
@@ -53635,21 +53642,21 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": null,
@@ -54228,12 +54235,12 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -54241,7 +54248,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -54488,12 +54495,12 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -54501,7 +54508,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -54680,12 +54687,12 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -54693,7 +54700,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -54908,12 +54915,12 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -54921,7 +54928,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -55137,12 +55144,12 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -55150,7 +55157,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -55376,12 +55383,12 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -55389,7 +55396,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -55577,12 +55584,12 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -55590,7 +55597,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -55768,12 +55775,12 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -55781,7 +55788,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -56023,8 +56030,8 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
           "match_evidence": "absent",
           "operation": null,
           "choices": null,
@@ -56034,10 +56041,10 @@
         "director": {
           "kind": "composer_text",
           "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -56298,8 +56305,8 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
           "match_evidence": "absent",
           "operation": null,
           "choices": null,
@@ -56309,10 +56316,10 @@
         "director": {
           "kind": "composer_text",
           "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -56507,12 +56514,12 @@
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_text",
-          "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -56739,12 +56746,12 @@
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_text",
-          "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -56958,8 +56965,8 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
           "match_evidence": "absent",
           "operation": null,
           "choices": null,
@@ -56969,10 +56976,10 @@
         "director": {
           "kind": "composer_text",
           "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -57200,8 +57207,8 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
           "match_evidence": "absent",
           "operation": null,
           "choices": null,
@@ -57211,10 +57218,10 @@
         "director": {
           "kind": "composer_text",
           "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -57418,12 +57425,12 @@
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_text",
-          "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -57623,12 +57630,12 @@
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_text",
-          "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -57873,8 +57880,8 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
           "match_evidence": "absent",
           "operation": null,
           "choices": null,
@@ -57884,10 +57891,10 @@
         "director": {
           "kind": "composer_text",
           "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -58148,8 +58155,8 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
           "match_evidence": "absent",
           "operation": null,
           "choices": null,
@@ -58159,10 +58166,10 @@
         "director": {
           "kind": "composer_text",
           "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -58369,12 +58376,12 @@
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_text",
-          "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -58613,12 +58620,12 @@
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_text",
-          "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -58842,8 +58849,8 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
           "match_evidence": "absent",
           "operation": null,
           "choices": null,
@@ -58853,10 +58860,10 @@
         "director": {
           "kind": "composer_text",
           "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -59084,8 +59091,8 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
           "match_evidence": "absent",
           "operation": null,
           "choices": null,
@@ -59095,10 +59102,10 @@
         "director": {
           "kind": "composer_text",
           "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -59312,12 +59319,12 @@
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_text",
-          "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -59517,12 +59524,12 @@
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_text",
-          "rule_id": "claude-composer-text",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": {
@@ -59755,12 +59762,12 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -59768,7 +59775,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -60006,12 +60013,12 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -60019,7 +60026,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -60238,12 +60245,12 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -60251,7 +60258,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -60460,12 +60467,12 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -60473,7 +60480,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -61186,12 +61193,12 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -61199,7 +61206,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -62376,12 +62383,12 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -62389,7 +62396,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -62701,21 +62708,21 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": null,
@@ -63895,12 +63902,12 @@
       ],
       "expected_observation": {
         "observe": {
-          "kind": "unknown",
-          "rule_id": "unmatched-screen",
-          "match_evidence": "absent",
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
           "operation": null,
           "choices": null,
-          "verified_noninteraction": false,
+          "verified_noninteraction": true,
           "continues_rule_id": null
         },
         "director": {
@@ -63908,7 +63915,7 @@
           "rule_id": "claude-composer-text",
           "match_evidence": "complete",
           "operation": null,
-          "choices": [],
+          "choices": null,
           "verified_noninteraction": true,
           "continues_rule_id": null
         },
@@ -65919,21 +65926,21 @@
       "multiplexer": "herdr",
       "expected_observation": {
         "observe": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": null,
@@ -66177,21 +66184,21 @@
       "multiplexer": "herdr",
       "expected_observation": {
         "observe": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "director": {
-          "kind": "composer_empty",
-          "rule_id": "claude-idle-composer",
-          "match_evidence": "complete",
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
           "operation": null,
-          "choices": [],
-          "verified_noninteraction": true,
+          "choices": null,
+          "verified_noninteraction": false,
           "continues_rule_id": null
         },
         "composer_text": null,
@@ -67487,6 +67494,1271 @@
       "multiplexer": "herdr",
       "expected_observation": {
         "observe": {
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {}
+      }
+    },
+    "claude-2.1.337-composer-259-herdr-member-first-blank-home-119": {
+      "native_version": "2.1.337",
+      "rows": 40,
+      "cols": 119,
+      "painted_cols": 119,
+      "alternate_screen": true,
+      "screen_seq": 1,
+      "cursor_row": 35,
+      "cursor_col": 2,
+      "lines": [
+        "",
+        " ▐▛███▛█   Claude Code v2.1.337",
+        "",
+        " ▝▝   ▝▝   ~/work/cafleet",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "                                                                                                   ◐ medium · /effort",
+        "───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "❯ ",
+        "  X",
+        "───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "",
+        "  ⏸ manual mode on"
+      ],
+      "masked_rows": [
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 5,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_backgrounds": [
+        {
+          "row": 1,
+          "start_col": 2,
+          "end_col": 8,
+          "bg": {
+            "kind": "rgb",
+            "r": 0,
+            "g": 0,
+            "b": 0
+          }
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 8,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 215,
+            "g": 119,
+            "b": 87
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 11,
+          "end_col": 22,
+          "bold": true,
+          "faint": false,
+          "inverse": false,
+          "foreground": null
+        },
+        {
+          "row": 1,
+          "start_col": 23,
+          "end_col": 31,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 153,
+            "g": 153,
+            "b": 153
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 9,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 215,
+            "g": 119,
+            "b": 87
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 11,
+          "end_col": 25,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 153,
+            "g": 153,
+            "b": 153
+          }
+        },
+        {
+          "row": 33,
+          "start_col": 99,
+          "end_col": 117,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 153,
+            "g": 153,
+            "b": 153
+          }
+        },
+        {
+          "row": 34,
+          "start_col": 0,
+          "end_col": 119,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 136,
+            "g": 136,
+            "b": 136
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 0,
+          "end_col": 119,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 136,
+            "g": 136,
+            "b": 136
+          }
+        },
+        {
+          "row": 39,
+          "start_col": 2,
+          "end_col": 18,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 153,
+            "g": 153,
+            "b": 153
+          }
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {}
+      }
+    },
+    "claude-2.1.337-composer-259-herdr-member-spaces-exposed-119": {
+      "native_version": "2.1.337",
+      "rows": 40,
+      "cols": 119,
+      "painted_cols": 119,
+      "alternate_screen": true,
+      "screen_seq": 1,
+      "cursor_row": 36,
+      "cursor_col": 6,
+      "lines": [
+        "",
+        " ▐▛███▛█   Claude Code v2.1.337",
+        "",
+        " ▝▝   ▝▝   ~/work/cafleet",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "                                                      ◐ medium · /effort · Update available · run mise upgrade claude",
+        "───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "❯    X",
+        "───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "",
+        "  ⏸ manual mode on"
+      ],
+      "masked_rows": [
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 5,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_backgrounds": [
+        {
+          "row": 1,
+          "start_col": 2,
+          "end_col": 8,
+          "bg": {
+            "kind": "rgb",
+            "r": 0,
+            "g": 0,
+            "b": 0
+          }
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 8,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 215,
+            "g": 119,
+            "b": 87
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 11,
+          "end_col": 22,
+          "bold": true,
+          "faint": false,
+          "inverse": false,
+          "foreground": null
+        },
+        {
+          "row": 1,
+          "start_col": 23,
+          "end_col": 31,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 153,
+            "g": 153,
+            "b": 153
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 9,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 215,
+            "g": 119,
+            "b": 87
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 11,
+          "end_col": 25,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 153,
+            "g": 153,
+            "b": 153
+          }
+        },
+        {
+          "row": 34,
+          "start_col": 54,
+          "end_col": 74,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 153,
+            "g": 153,
+            "b": 153
+          }
+        },
+        {
+          "row": 34,
+          "start_col": 75,
+          "end_col": 98,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 193,
+            "b": 7
+          }
+        },
+        {
+          "row": 34,
+          "start_col": 98,
+          "end_col": 117,
+          "bold": true,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 193,
+            "b": 7
+          }
+        },
+        {
+          "row": 35,
+          "start_col": 0,
+          "end_col": 119,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 136,
+            "g": 136,
+            "b": 136
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 0,
+          "end_col": 119,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 136,
+            "g": 136,
+            "b": 136
+          }
+        },
+        {
+          "row": 39,
+          "start_col": 2,
+          "end_col": 18,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 153,
+            "g": 153,
+            "b": 153
+          }
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "   X"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      }
+    },
+    "claude-2.1.337-composer-259-herdr-director-first-blank-home-119": {
+      "native_version": "2.1.337",
+      "rows": 40,
+      "cols": 120,
+      "painted_cols": 119,
+      "alternate_screen": null,
+      "screen_seq": 1,
+      "cursor_row": null,
+      "cursor_col": null,
+      "lines": [
+        "",
+        " ▐▛███▛█   Claude Code v2.1.337",
+        "",
+        " ▝▝   ▝▝   ~/work/cafleet",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "                                                                                                   ◐ medium · /effort",
+        "───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "❯ ",
+        "  X",
+        "───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "",
+        "  ⏸ manual mode on"
+      ],
+      "masked_rows": [
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 5,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_backgrounds": [
+        {
+          "row": 1,
+          "start_col": 2,
+          "end_col": 11,
+          "bg": {
+            "kind": "rgb",
+            "r": 0,
+            "g": 0,
+            "b": 0
+          }
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 11,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 215,
+            "g": 119,
+            "b": 87
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 11,
+          "end_col": 23,
+          "bold": true,
+          "faint": false,
+          "inverse": false,
+          "foreground": null
+        },
+        {
+          "row": 1,
+          "start_col": 23,
+          "end_col": 31,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 153,
+            "g": 153,
+            "b": 153
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 11,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 215,
+            "g": 119,
+            "b": 87
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 11,
+          "end_col": 25,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 153,
+            "g": 153,
+            "b": 153
+          }
+        },
+        {
+          "row": 33,
+          "start_col": 99,
+          "end_col": 117,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 153,
+            "g": 153,
+            "b": 153
+          }
+        },
+        {
+          "row": 34,
+          "start_col": 0,
+          "end_col": 119,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 136,
+            "g": 136,
+            "b": 136
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 0,
+          "end_col": 119,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 136,
+            "g": 136,
+            "b": 136
+          }
+        },
+        {
+          "row": 39,
+          "start_col": 2,
+          "end_col": 18,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 153,
+            "g": 153,
+            "b": 153
+          }
+        }
+      ],
+      "multiplexer": "herdr",
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {}
+      }
+    },
+    "claude-2.1.337-composer-259-herdr-director-spaces-exposed-119": {
+      "native_version": "2.1.337",
+      "rows": 40,
+      "cols": 120,
+      "painted_cols": 119,
+      "alternate_screen": null,
+      "screen_seq": 1,
+      "cursor_row": null,
+      "cursor_col": null,
+      "lines": [
+        "",
+        " ▐▛███▛█   Claude Code v2.1.337",
+        "",
+        " ▝▝   ▝▝   ~/work/cafleet",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "                                                      ◐ medium · /effort · Update available · run mise upgrade claude",
+        "───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "❯    X",
+        "───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "",
+        "  ⏸ manual mode on"
+      ],
+      "masked_rows": [
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 5,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_backgrounds": [
+        {
+          "row": 1,
+          "start_col": 2,
+          "end_col": 11,
+          "bg": {
+            "kind": "rgb",
+            "r": 0,
+            "g": 0,
+            "b": 0
+          }
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 11,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 215,
+            "g": 119,
+            "b": 87
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 11,
+          "end_col": 23,
+          "bold": true,
+          "faint": false,
+          "inverse": false,
+          "foreground": null
+        },
+        {
+          "row": 1,
+          "start_col": 23,
+          "end_col": 31,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 153,
+            "g": 153,
+            "b": 153
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 11,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 215,
+            "g": 119,
+            "b": 87
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 11,
+          "end_col": 25,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 153,
+            "g": 153,
+            "b": 153
+          }
+        },
+        {
+          "row": 34,
+          "start_col": 54,
+          "end_col": 75,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 153,
+            "g": 153,
+            "b": 153
+          }
+        },
+        {
+          "row": 34,
+          "start_col": 75,
+          "end_col": 98,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 193,
+            "b": 7
+          }
+        },
+        {
+          "row": 34,
+          "start_col": 98,
+          "end_col": 117,
+          "bold": true,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 193,
+            "b": 7
+          }
+        },
+        {
+          "row": 35,
+          "start_col": 0,
+          "end_col": 119,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 136,
+            "g": 136,
+            "b": 136
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 0,
+          "end_col": 119,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 136,
+            "g": 136,
+            "b": 136
+          }
+        },
+        {
+          "row": 39,
+          "start_col": 2,
+          "end_col": 18,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 153,
+            "g": 153,
+            "b": 153
+          }
+        }
+      ],
+      "multiplexer": "herdr",
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "claude-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "   X"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      }
+    },
+    "claude-2.1.337-composer-259-tmux-member-warm-120": {
+      "native_version": "2.1.337",
+      "rows": 40,
+      "cols": 120,
+      "painted_cols": 120,
+      "alternate_screen": true,
+      "screen_seq": 1,
+      "cursor_row": 36,
+      "cursor_col": 2,
+      "lines": [
+        "",
+        " ▐▛███▛█   Claude Code v2.1.337",
+        "",
+        " ▝▝   ▝▝   ~/work/cafleet",
+        "",
+        "",
+        "❯ Reply only with WARM259. Use no tools.                                                                                ",
+        "",
+        "⏺ WARM259",
+        "",
+        "✻ Cooked for 0s · done 9:51 PM",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "  tmux focus-events off · add 'set -g focus-events on' to ~/.tmux.conf a… · Update available · run mise upgrade claude",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "❯ ",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "",
+        "  ⏸ manual mode on"
+      ],
+      "masked_rows": [
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_backgrounds": [
+        {
+          "row": 1,
+          "start_col": 2,
+          "end_col": 8,
+          "bg": {
+            "kind": "indexed",
+            "index": 16
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "kind": "indexed",
+            "index": 237
+          }
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 8,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 174
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 11,
+          "end_col": 22,
+          "bold": true,
+          "faint": false,
+          "inverse": false,
+          "foreground": null
+        },
+        {
+          "row": 1,
+          "start_col": 23,
+          "end_col": 31,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 9,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 174
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 11,
+          "end_col": 25,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 2,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 2,
+          "end_col": 40,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 231
+          }
+        },
+        {
+          "row": 8,
+          "start_col": 0,
+          "end_col": 1,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 231
+          }
+        },
+        {
+          "row": 10,
+          "start_col": 0,
+          "end_col": 1,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 10,
+          "start_col": 2,
+          "end_col": 30,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 34,
+          "start_col": 2,
+          "end_col": 75,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 34,
+          "start_col": 76,
+          "end_col": 99,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 220
+          }
+        },
+        {
+          "row": 34,
+          "start_col": 99,
+          "end_col": 118,
+          "bold": true,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 220
+          }
+        },
+        {
+          "row": 35,
+          "start_col": 0,
+          "end_col": 120,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 244
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 0,
+          "end_col": 120,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 244
+          }
+        },
+        {
+          "row": 39,
+          "start_col": 2,
+          "end_col": 18,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        }
+      ],
+      "expected_observation": {
+        "observe": {
           "kind": "composer_empty",
           "rule_id": "claude-idle-composer",
           "match_evidence": "complete",
@@ -67505,6 +68777,788 @@
           "continues_rule_id": null
         },
         "composer_text": null,
+        "answers": {}
+      }
+    },
+    "claude-2.1.337-composer-259-herdr-director-warm-119": {
+      "native_version": "2.1.337",
+      "rows": 40,
+      "cols": 120,
+      "painted_cols": 119,
+      "alternate_screen": null,
+      "screen_seq": 1,
+      "cursor_row": null,
+      "cursor_col": null,
+      "lines": [
+        "",
+        " ▐▛███▛█   Claude Code v2.1.337",
+        "",
+        " ▝▝   ▝▝   ~/work/cafleet",
+        "",
+        "",
+        "❯ Reply only with WARM259. Use no tools.                                                                               ",
+        "",
+        "⏺ WARM259",
+        "",
+        "✻ Crunched for 0s · done 9:51 PM",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "                                                                           Update available · run mise upgrade claude",
+        "───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "❯ ",
+        "───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "",
+        "  ⏸ manual mode on"
+      ],
+      "masked_rows": [
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_backgrounds": [
+        {
+          "row": 1,
+          "start_col": 2,
+          "end_col": 11,
+          "bg": {
+            "kind": "rgb",
+            "r": 0,
+            "g": 0,
+            "b": 0
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 119,
+          "bg": {
+            "kind": "rgb",
+            "r": 55,
+            "g": 55,
+            "b": 55
+          }
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 11,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 215,
+            "g": 119,
+            "b": 87
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 11,
+          "end_col": 23,
+          "bold": true,
+          "faint": false,
+          "inverse": false,
+          "foreground": null
+        },
+        {
+          "row": 1,
+          "start_col": 23,
+          "end_col": 31,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 153,
+            "g": 153,
+            "b": 153
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 11,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 215,
+            "g": 119,
+            "b": 87
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 11,
+          "end_col": 25,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 153,
+            "g": 153,
+            "b": 153
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 0,
+          "end_col": 2,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 153,
+            "g": 153,
+            "b": 153
+          }
+        },
+        {
+          "row": 6,
+          "start_col": 2,
+          "end_col": 40,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          }
+        },
+        {
+          "row": 8,
+          "start_col": 0,
+          "end_col": 2,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          }
+        },
+        {
+          "row": 10,
+          "start_col": 0,
+          "end_col": 32,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 153,
+            "g": 153,
+            "b": 153
+          }
+        },
+        {
+          "row": 34,
+          "start_col": 75,
+          "end_col": 98,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 193,
+            "b": 7
+          }
+        },
+        {
+          "row": 34,
+          "start_col": 98,
+          "end_col": 117,
+          "bold": true,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 193,
+            "b": 7
+          }
+        },
+        {
+          "row": 35,
+          "start_col": 0,
+          "end_col": 119,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 136,
+            "g": 136,
+            "b": 136
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 0,
+          "end_col": 119,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 136,
+            "g": 136,
+            "b": 136
+          }
+        },
+        {
+          "row": 39,
+          "start_col": 2,
+          "end_col": 18,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 153,
+            "g": 153,
+            "b": 153
+          }
+        }
+      ],
+      "multiplexer": "herdr",
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_empty",
+          "rule_id": "claude-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {}
+      }
+    },
+    "claude-2.1.337-composer-259-tmux-member-exec-120": {
+      "native_version": "2.1.337",
+      "rows": 40,
+      "cols": 120,
+      "painted_cols": 120,
+      "alternate_screen": true,
+      "screen_seq": 1,
+      "cursor_row": 36,
+      "cursor_col": 15,
+      "lines": [
+        "",
+        " ▐▛███▛█   Claude Code v2.1.337",
+        "",
+        " ▝▝   ▝▝   ~/work/cafleet",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "                                                                                                    ◐ medium · /effort",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "!  echo test259",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "",
+        "  ! for shell mode"
+      ],
+      "masked_rows": [
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_backgrounds": [
+        {
+          "row": 1,
+          "start_col": 2,
+          "end_col": 8,
+          "bg": {
+            "kind": "indexed",
+            "index": 16
+          }
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 8,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 174
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 11,
+          "end_col": 22,
+          "bold": true,
+          "faint": false,
+          "inverse": false,
+          "foreground": null
+        },
+        {
+          "row": 1,
+          "start_col": 23,
+          "end_col": 31,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 9,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 174
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 11,
+          "end_col": 25,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 34,
+          "start_col": 100,
+          "end_col": 118,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 35,
+          "start_col": 0,
+          "end_col": 120,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 211
+          }
+        },
+        {
+          "row": 36,
+          "start_col": 0,
+          "end_col": 2,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 211
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 0,
+          "end_col": 120,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 211
+          }
+        },
+        {
+          "row": 39,
+          "start_col": 2,
+          "end_col": 18,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 211
+          }
+        }
+      ],
+      "composer_evidence": [
+        {
+          "operation": "exec",
+          "multiplexer": "tmux",
+          "kind": "unsubmitted_literal",
+          "expected_literal": "! echo test259"
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                " echo test259"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      }
+    },
+    "claude-2.1.337-composer-259-tmux-member-execwrap-120": {
+      "native_version": "2.1.337",
+      "rows": 40,
+      "cols": 120,
+      "painted_cols": 120,
+      "alternate_screen": true,
+      "screen_seq": 1,
+      "cursor_row": 36,
+      "cursor_col": 67,
+      "lines": [
+        "",
+        " ▐▛███▛█   Claude Code v2.1.337",
+        "",
+        " ▝▝   ▝▝   ~/work/cafleet",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "                                                       ◐ medium · /effort · Update available · run mise upgrade claude",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "!  echo test259 a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a",
+        "  a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "",
+        "  ! for shell mode"
+      ],
+      "masked_rows": [
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_backgrounds": [
+        {
+          "row": 1,
+          "start_col": 2,
+          "end_col": 8,
+          "bg": {
+            "kind": "indexed",
+            "index": 16
+          }
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 8,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 174
+          }
+        },
+        {
+          "row": 1,
+          "start_col": 11,
+          "end_col": 22,
+          "bold": true,
+          "faint": false,
+          "inverse": false,
+          "foreground": null
+        },
+        {
+          "row": 1,
+          "start_col": 23,
+          "end_col": 31,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 9,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 174
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 11,
+          "end_col": 25,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 33,
+          "start_col": 55,
+          "end_col": 75,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 33,
+          "start_col": 76,
+          "end_col": 99,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 220
+          }
+        },
+        {
+          "row": 33,
+          "start_col": 99,
+          "end_col": 118,
+          "bold": true,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 220
+          }
+        },
+        {
+          "row": 34,
+          "start_col": 0,
+          "end_col": 120,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 211
+          }
+        },
+        {
+          "row": 35,
+          "start_col": 0,
+          "end_col": 2,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 211
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 0,
+          "end_col": 120,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 211
+          }
+        },
+        {
+          "row": 39,
+          "start_col": 2,
+          "end_col": 18,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 211
+          }
+        }
+      ],
+      "composer_evidence": [
+        {
+          "operation": "exec",
+          "multiplexer": "tmux",
+          "kind": "unsubmitted_literal",
+          "expected_literal": "! echo test259 a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a"
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "unknown",
+          "rule_id": "unmatched-screen",
+          "match_evidence": "absent",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                " echo test259 a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a",
+                {
+                  "break": true
+                },
+                "a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a"
+              ]
+            }
+          ]
+        },
         "answers": {}
       }
     }
