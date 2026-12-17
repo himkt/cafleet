@@ -172,7 +172,9 @@ Without a plan or profile, fallback `submission_plan_unavailable` sends Escape, 
 
 ### Runner queue
 
-Prompt and exec return durable `ready` with `deferred_at`, `defer_reason` and an input ID. The queue drains automatically ahead of previews. Inspect with [input show](#input-show-and-input-reconcile). The Director receives one `input_delivery_result` for each queued input's first outcome and each stopped immediate write.
+A successful immediate prompt or exec reports `delivery.status=submitted` in the command output and durable receipt. Its `deferred_at` and `defer_reason` are null. Read the outcome from the command output or [input show](#input-show-and-input-reconcile). An immediate success emits no `input_delivery_result` event. A stopped immediate staged write reports `uncertain` and emits that event.
+
+A queued prompt or exec reports `delivery.status=queued` and returns the ID of a durable `ready` receipt with `deferred_at` and `defer_reason` set. The queue drains automatically ahead of previews. The Director receives one `input_delivery_result` event for the queued input's first `submitted`, `not_submitted` or `uncertain` outcome.
 
 Zero-byte reasons are `pane_input_busy,storage_unavailable,observer_unavailable,delivery_budget_exhausted,composer_too_small,composer_geometry_unavailable,plain_limit_exceeded,target_inactive,target_changed,runner_stopped,runner_lost`. A native suggestion can count as empty. An editor with indistinguishable spaces requires the complete staged literal before Enter. `literal_mismatch` proves a difference. `composer_clipped` or `composer_unreadable` can park a preview for up to 120 seconds pending a complete comparison under lock. `submit_unconfirmed` records a written key without release evidence.
 

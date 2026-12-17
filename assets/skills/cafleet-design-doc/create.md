@@ -4,7 +4,7 @@
 
 Own user decisions, Git and lifecycle under the [Director guide](../cafleet/director.md). Preserve user scope, answers and annotations. Use the [coordination protocol](SKILL.md#coordination-protocol) and judge completion by evidence.
 
-1. **Resolve the path and mode.** Apply [File layout](guidelines.md#file-layout), [numbering](guidelines.md#numbering) and [BASE resolution](guidelines.md#task-scope-resolution). An existing draft with user-relay markers enters resume mode. For another existing document, ask whether the user wants review or a fresh draft.
+1. **Resolve the path and mode.** Apply [File layout](guidelines.md#file-layout), [numbering](guidelines.md#numbering) and [BASE resolution](guidelines.md#task-scope-resolution). Send every existing document with a `COMMENT(user-relay)` marker to [Resume Mode](#resume-mode) regardless of its Status. For any other existing document, ask whether the user wants review or a fresh draft.
 2. **Register and spawn.** Run `cafleet doctor`, register the Director, spawn the Drafter and Reviewer with the [delta](#spawn-delta), and assign work under the [Spawn protocol](../cafleet/director.md#spawn-protocol).
 3. **Clarify.** Relay each fresh Drafter clarification round through {decision_surface} and return the answers faithfully before drafting.
 4. **Review internally.** Route each complete draft to the Reviewer with `ready (doc)`, then route findings to the Drafter. Arbitrate specification decisions, report blockers immediately and repeat until the Reviewer approves.

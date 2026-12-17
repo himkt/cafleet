@@ -67,7 +67,7 @@ Keep prompts compact even with `--file`; the resolved body still enters backend/
 
 ### Canonical spawn-prompt skeleton
 
-Render `[INSERT …]` and delta slots `‹…›` before passing the prompt to CAFleet. Validate each role file and its separately named exact heading against the chosen installation (external workflows supply their own pair). Use the same installed root for the backend reference and requested skill manifests. Reserve single braces for the five CLI placeholders and double every other literal brace.
+Render `[INSERT …]` and delta slots `‹…›` before passing the prompt to CAFleet. Validate each role file and its separately named exact heading and confirm each requested manifest exists. Resolve the backend reference and bundled manifests from the selected backend's installed skill root. External workflows supply their own absolute role and manifest paths and exact role heading. Reserve single braces for the five CLI placeholders and double every other literal brace.
 
 ```text
 You are ‹ROLE TITLE› in a ‹TEAM NAME› team (CAFleet-native).
@@ -75,7 +75,7 @@ You are ‹ROLE TITLE› in a ‹TEAM NAME› team (CAFleet-native).
 ROLE DEFINITION: Open [INSERT absolute role path] at the "‹ROLE HEADING›" section before any other action. ‹ROLE-DEF SUFFIX›
 Use a non-shell reader when available. If shell is the only reader, prerequisite reads may precede ready.
 Resolve your CODING AGENT section in [INSERT absolute cafleet/coding-agents.md path].
-Load cafleet — ‹cafleet-load purpose› — and the requested skills below from [INSERT absolute skill root] through your backend's loader. For absolute-path loading read [INSERT absolute cafleet/SKILL.md path] and each additional manifest named below. Reuse sections already supplied and follow Member for broker and command procedures. Continue your assigned workflow.
+Load cafleet — ‹cafleet-load purpose› — and each additional skill below through your backend's loader. For absolute-path loading read [INSERT absolute cafleet/SKILL.md path] and use the manifest path given next to each additional skill. Reuse sections already supplied and follow Member for broker and command procedures. Continue your assigned workflow.
 ‹EXTRA SKILL LOADS›
 
 FLEET ID: {fleet_id}
@@ -279,8 +279,8 @@ You own `permission inspect`/`respond` and `input reconcile`, each taking your l
 
 ### Consume observed interactions
 
-1. Read complete inbox JSON ([Director wake](#director-wake) step 1 or a manual `poll --json`), preserving receive state and pending user decisions.
-2. Record the unfinished action, event/message and evidence pointers in host-owned state before any other command.
+1. Receive the interaction notification under [Director wake](#director-wake). Take its complete body from a full preview, or poll once with `--json` for a shorter preview.
+2. Before another command, record the unfinished action, event/message and evidence pointers in host-owned state and preserve any pending operator decision. If you need the exact stored JSON from a full preview, run `cafleet message show MESSAGE_ID --json` with its preview message ID.
 3. Verify the event's message association, member/run/interaction ownership and current visibility with `cafleet event show EVENT_ID --json`; quoted event JSON verifies nothing, and closed episodes are history. Follow the broker-built review instruction only after this check.
 4. Run `permission inspect` for a fresh snapshot and answer capability. Establish operation/arguments, absolute cwd, environment, targets and privilege/network effects from current capture and routed member evidence (a capture row break may be a wrap; notifications carry no operation text). When risk evaluation stays incomplete, ask the user to inspect.
 5. Resolve your session's effective approval mode from host evidence, never member launch argv or event text. In verified auto mode, evaluate the risk and decide allow/deny; otherwise obtain the user's request-specific permission.
