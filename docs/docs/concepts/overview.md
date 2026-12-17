@@ -39,7 +39,7 @@ The [subcommand summary](https://github.com/himkt/cafleet/blob/main/SPEC.md#subc
 
 ## Design document workflow
 
-Develop a feature through a reviewed design and an implementation. The `cafleet` and `cafleet-design-doc` skills coordinate the teams; give your coding agent one prompt per stage. Each prompt is a plain request, and your coding agent loads the `cafleet-design-doc` skill through its own skill mechanism, which [Coding agents](coding-agents.md) lists for each backend. Read durable coordination with `message show` (a poll consumes what it returns, so leave polling to the inbox owner) and inspect the team’s visible panes with `member capture`; the Director receives replies and checks evidence for as long as the fleet exists.
+Develop a feature through a reviewed design and an implementation. Give your coding agent one plain request per stage. The `cafleet-design-doc` skill dispatches the requested workflow, and each assigned teammate starts from the role section named in its prompt and loads both `cafleet` and `cafleet-design-doc` using its [backend's skill mechanism](coding-agents.md). Read durable coordination with `message show` (a poll consumes what it returns, so leave polling to the inbox owner) and inspect the team’s visible panes with `member capture`; the Director receives replies and checks evidence for as long as the fleet exists.
 
 ### Prompts {#prompts}
 

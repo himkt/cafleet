@@ -39,6 +39,10 @@ Run `mise //:test` and `mise //:lint` to validate Rust changes and `mise //:cove
 
 Setup installs the assets embedded at binary build time; run `mise //:skill-install` after setup to install your working-tree skills instead. Preserve an active executing team's installed assets until its workflow finishes.
 
+Keep bundled Markdown files at the root of their skill directory. CAFleet's `SKILL.md` owns the member handshake and command routing, `director.md` owns supervision, spawn rendering and model selection, and `cli.md` owns command contracts. Put runtime bindings, notes, eligibility and model data under the corresponding backend heading in `coding-agents.md`.
+
+Give each spawn prompt the installed absolute role path and exact heading. Members open that section first, resolve their own backend bindings and load the requested skills. The design-document workflows own their role sections in `create.md` and `execute.md` and share coordination through the design-document manifest. See the [rendered member example](mixed-backend-team.md#create-and-dispatch-a-member) for the handshake and preview rules.
+
 ## Building docs locally
 
 The documentation site retains its Node/pnpm toolchain and lockfile. Run `mise //docs:install`, then `mise //docs:build`; the build checks links. Use `mise tasks --all` for preview and other available documentation operations. Update dependencies through the manifest and regenerate its pnpm lockfile deliberately.
@@ -74,7 +78,7 @@ Evaluate a candidate backend against the role bar before it ships:
 2. Check each role's Eligible-tier requirements in [SPEC §6.7 Role requirements](https://github.com/himkt/cafleet/blob/main/SPEC.md#role-requirements) against an installed native version, recording the version per requirement group: official documentation and installed `--help` / `--version` for host capabilities, CAFleet PTY probes on each registered multiplexer for runtime behavior. Record the Director `goal` source (`native` or `extension`), and establish `pane delivery` with the backend's `director_delivery` profile capability and a passing [Director delivery probe](#run-a-cafleet-director-delivery-probe) on both tmux and herdr.
 3. A verdict is `yes` only when every requirement is established, otherwise `no` with "not established" or the observed failure; the Director `verdict` is `yes` only when `goal` and `pane delivery` are both `yes`, otherwise it names the unmet requirements.
 4. For a Member-eligible candidate, claim detection and request-bound allow and deny answers for every approval form the default mode renders, and record the profile's layout limits (`W_min`, wrapped or clipped operations, uncaptured geometries); a default mode rendering no approval form needs no request rules. Claim other bundled-support capabilities with the evidence in the table below; an unclaimed optional capability ships as `unknown` coverage.
-5. On shipping, copy the rows into the SPEC Role eligibility table, summarize each role as a `Role | Eligible | Basis` row (sources, checked versions and runtime caveats) in the backend's Role eligibility subsection of `assets/skills/cafleet/reference/coding-agents.md`, and ship only the roles marked `yes`.
+5. On shipping, copy the rows into the SPEC Role eligibility table, summarize each role as a `Role | Eligible | Basis` row (sources, checked versions and runtime caveats) in the backend's Role eligibility subsection of `assets/skills/cafleet/coding-agents.md`, and ship only the roles marked `yes`.
 
 | Capability | Required native evidence |
 |---|---|

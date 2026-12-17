@@ -22,7 +22,7 @@ This example uses HOME `/home/cafleet-demo` and workspace `/home/cafleet-demo/wo
 cafleet doctor --json
 ```
 
-Resolve diagnosis issues. Load the Director role, backend reference and supervision procedure from the installed CAFleet skill, then register the calling session:
+Resolve diagnosis issues. Load the CAFleet skill, resolve your backend bindings and read the installed Director guide before registering the calling session:
 
 ```bash
 cafleet fleet create --name demo --coding-agent claude
@@ -36,8 +36,8 @@ Save this prompt as `/home/cafleet-demo/work/demo/.prompts/member.md` with a fre
 
 ```text
 You are an ordinary CAFleet member.
-ROLE DEFINITION: Open /home/cafleet-demo/.claude/skills/cafleet/roles/member.md BEFORE any other action. Follow that role definition.
-Read /home/cafleet-demo/.claude/skills/cafleet/reference/coding-agents.md and resolve your backend, then load /home/cafleet-demo/.claude/skills/cafleet/SKILL.md as an assigned member. Follow the BASE section in /home/cafleet-demo/.claude/skills/cafleet/roles/member.md and the supplied host instructions before task work.
+ROLE DEFINITION: Open /home/cafleet-demo/.claude/skills/cafleet/SKILL.md at the "Member" section before any other action. Use a non-shell text reader when available.
+Resolve your CODING AGENT heading in /home/cafleet-demo/.claude/skills/cafleet/coding-agents.md, then load cafleet from /home/cafleet-demo/.claude/skills through your backend's loader. Reuse sections the loader supplied. Follow the Member section for BASE and command execution, and honor host prerequisites before dependent actions.
 FLEET ID: {fleet_id}
 DIRECTOR MEMBER ID: {director_member_id}
 YOUR MEMBER ID: {member_id}
@@ -45,15 +45,18 @@ BASE: /home/cafleet-demo/work/demo
 CODING AGENT: {coding_agent}
 DATABASE URL: {database_url}
 When DATABASE URL is not default, pass --database-url <that URL> on every cafleet command.
-As your first operational broker command, send: cafleet message send --from-member-id {member_id} --to-member-id {director_member_id} "ready"
-Poll your assignment and record it, perform it, poll before reporting completion and on every wake, then handle queued assignments before becoming idle.
+Send ready as your first operational broker command, then poll. Use separate shell invocations and append --database-url with the rendered value to each command when the database is non-default.
+cafleet message send --from-member-id {member_id} --to-member-id {director_member_id} "ready"
+cafleet message poll {member_id} --json
+If the role file or heading is unavailable, complete that handshake, send role-unavailable with the path and heading, and hold work until the Director resolves it.
+Record full previews directly and poll once per shorter preview. Deduplicate by message ID, poll before reporting completion, and handle queued work before becoming idle.
 ```
 
 ```bash
 cafleet member create --fleet-id 1 --name alice --description "Independent review" --file /home/cafleet-demo/work/demo/.prompts/member.md
 ```
 
-Suppose the returned ID is `3`. Receive its ready message through your poll, then dispatch the assignment:
+Suppose the returned ID is `3`. Record its ready from the full preview or poll on a shorter preview, then dispatch the assignment:
 
 ```bash
 cafleet message send --from-member-id 2 --to-member-id 3 "Review the change and report findings."
@@ -126,4 +129,4 @@ Fleet deletion retains history, and pending messages stay available for later re
 
 ## Backend variations
 
-Create a mixed team with explicit member backend/model flags, resolving role defaults and models through [model choice](concepts/coding-agents.md#model-choice). OpenCode members work through their selected provider/model, workspace tools, broker and native shell path. Each member receives its own installed role/core paths, shared BASE and host prerequisites.
+Create a mixed team with explicit member backend/model flags, resolving role defaults and models through [model choice](concepts/coding-agents.md#model-choice). OpenCode members work through their selected provider/model, workspace tools, broker and native shell path. Give each member an absolute role path, the exact heading, the installed skill root, shared BASE and host prerequisites.
