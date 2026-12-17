@@ -1,7 +1,7 @@
 # Simplify bundled skills
 
 **Status**: In Progress
-**Progress**: 5/7 tasks complete
+**Progress**: 7/7 tasks complete
 **Last Updated**: 2026-12-17
 
 ## Overview
@@ -13,7 +13,7 @@ Flatten the CAFleet and design-document skill bundles into eight files. Give sha
 - [x] The source bundle and each supported backend's isolated installation contain the exact eight paths specified below. Reinstalling a prior layout removes its obsolete files and preserves unrelated skills.
 - [x] Every live prompt, rule, skill and documentation example uses the new paths and headings. Relative Markdown links and spawn role targets resolve, and the create and execute phase gates, CLI behavior, permission boundaries and model policy are preserved.
 - [x] Static walkthroughs of the startup examples show a single instruction to read each required section, both requested skill loads for design members, and correct ready, poll and dispatch behavior. Report the bundle and startup measurements against the estimates.
-- [ ] A fresh design-document team demonstrates role selection, handshake and role-specific activity from an isolated candidate installation. The live record includes observed reads, loader overhead and verified teardown.
+- [x] A fresh design-document team demonstrates role selection, handshake and role-specific activity from an isolated candidate installation. The live record includes observed reads, loader overhead and verified teardown.
 
 ---
 
@@ -119,8 +119,8 @@ The executing Director owns isolated setup, probe launch, lifecycle and teardown
 ### Step 3: Verify installation and startup
 
 - [x] Run `mise //:test` and `mise //:lint`. Have the executing Director verify isolated fresh installation and replacement across supported targets and install paths. <!-- completed: 2026-12-17T20:02 -->
-- [ ] Run the bounded live create-team startup, retain sanitized role selection and handshake evidence, and verify teardown. <!-- completed: -->
-- [ ] Report the bundle and startup measurements, address contract gaps, and record how the resulting startup traces compare with the baseline. <!-- completed: -->
+- [x] Run the bounded live create-team startup, retain sanitized role selection and handshake evidence, and verify teardown. <!-- completed: 2026-12-17T20:15 -->
+- [x] Report the bundle and startup measurements, address contract gaps, and record how the resulting startup traces compare with the baseline. <!-- completed: 2026-12-17T20:15 -->
 
 ### Verification record
 
@@ -136,4 +136,6 @@ Counting the full required files and the complete Codex section gives 350 lines 
 
 The documentation build, lint, release build and Rust tests passed (1,668 passed, 11 ignored). Isolated setup reproduced the source bytes on every backend, replaced the baseline directory trees and preserved an unrelated skill. The interactive checkout installer writes Codex skills to `~/.agents/skills` and retained 15 nested files on an in-place update. Following the contributor guide to back up the matching directories outside skill discovery first produced the eight expected paths at each destination and preserved the backup and unrelated skills. Local Markdown and role targets resolved.
 
-The isolated Codex Director reached sign-in before registration. The probe fleet list was empty and the dedicated tmux server was stopped. Observed role reads, readiness exchange and teardown of a running team remain open.
+An authenticated retry on a dedicated tmux server completed the live check with Codex 0.177.3. The Director verified its pane explicitly after doctor reported shared-server attribution limits. The Drafter and Reviewer each opened their own section of the installed `create.md` first, sent one initial `ready` and immediately polled their own inbox. The Drafter sent a clarification round about 42 seconds after the first spawn attempt. The Reviewer waited for the draft. The Director stopped before answering, verified a root-only roster after member deletion and then deleted the fleet. The fleet list was empty, and the dedicated server and temporary state were removed.
+
+Both members opened four distinct bundled files through their first activity, with no repeated file reads observed. The Reviewer extracted the Codex section and read both manifests in full. The Drafter requested the full backend reference and both manifests in parallel. The tool clipped part of the OpenCode catalog while retaining the Codex section and requested manifests. These traces agree with the static create file count. The Programmer comparison of seven files to four remains a static measurement.
