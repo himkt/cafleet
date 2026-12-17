@@ -124,7 +124,7 @@ The executing Director owns isolated setup, probe launch, lifecycle and teardown
 
 ### Verification record
 
-The candidate uses eight flat files. `wc -l -w` over the tracked bundle reports 1,562 lines and 21,454 words. CLI contracts and backend data account for 806 lines, including exact errors, recovery conditions and the full model catalog. These details explain most of the difference from the estimated range.
+The candidate uses eight flat files. `wc -l -w` over the tracked bundle reports 1,564 lines and 21,556 words. CLI contracts and backend data account for 808 lines, including exact errors, recovery conditions and the full model catalog. These details explain most of the difference from the estimated range.
 
 | Static walkthrough | Files through handshake | Files through first assignment | Reading order |
 | --- | --- | --- | --- |
@@ -132,10 +132,12 @@ The candidate uses eight flat files. `wc -l -w` over the tracked bundle reports 
 | Codex Programmer | 4 | 4 | Programmer and composition in `execute.md`, Codex bindings, CAFleet Member, design coordination. |
 | Plain member without BASE | 2 | 2 | CAFleet Member, own backend, reuse core for disabled audits and ordinary messages. |
 
-Counting the full required files and the complete Codex section gives 350 lines and 4,380 words for the Programmer. Static renders covered create modes, execution compositions, plain membership, missing-role handling and the handshake. Each design member requests both skill loads.
+Counting the full required files and the complete Codex section gives 350 lines and 4,380 words for the Programmer. Static renders covered create modes, execution compositions, plain membership, missing-role handling, the handshake and both local `clean-docs` roles. The latter resolve the installed CAFleet and the repository-local manifest separately. Each design member requests both skill loads.
 
 The documentation build, lint, release build and Rust tests passed (1,668 passed, 11 ignored). Isolated setup reproduced the source bytes on every backend, replaced the baseline directory trees and preserved an unrelated skill. The interactive checkout installer writes Codex skills to `~/.agents/skills` and retained 15 nested files on an in-place update. Following the contributor guide to back up the matching directories outside skill discovery first produced the eight expected paths at each destination and preserved the backup and unrelated skills. Local Markdown and role targets resolved.
 
 An authenticated retry on a dedicated tmux server completed the live check with Codex 0.177.3. The Director verified its pane explicitly after doctor reported shared-server attribution limits. The Drafter and Reviewer each opened their own section of the installed `create.md` first, sent one initial `ready` and immediately polled their own inbox. The Drafter sent a clarification round about 42 seconds after the first spawn attempt. The Reviewer waited for the draft. The Director stopped before answering, verified a root-only roster after member deletion and then deleted the fleet. The fleet list was empty, and the dedicated server and temporary state were removed.
 
 Both members opened four distinct bundled files through their first activity, with no repeated file reads observed. The Reviewer extracted the Codex section and read both manifests in full. The Drafter requested the full backend reference and both manifests in parallel. The tool clipped part of the OpenCode catalog while retaining the Codex section and requested manifests. These traces agree with the static create file count. The Programmer comparison of seven files to four remains a static measurement.
+
+After review changes to the shared prompt, a new isolated run confirmed the same handshake and teardown in under a minute from member launch. The Drafter located the heading, read its section, opened the full backend reference alongside the CAFleet manifest, and loaded the design manifest. The Reviewer extracted its section, read the full backend reference and loaded both manifests. Each used four files through the handshake. The Drafter made an additional on-demand lookup in `cli.md` before sending the clarification, bringing the count through that payload to five. The Reviewer waited with four. These observed reads vary with the task and loader.
