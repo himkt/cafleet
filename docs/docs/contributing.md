@@ -37,7 +37,13 @@ Run `mise //:test` and `mise //:lint` to validate Rust changes and `mise //:cove
 
 ### Installing the skills from your checkout
 
-Setup installs the assets embedded at binary build time; run `mise //:skill-install` after setup to install your working-tree skills instead. Preserve an active executing team's installed assets until its workflow finishes.
+For Codex, `cafleet setup` installs the binary's embedded skills under `$CODEX_HOME/skills` (by default `~/.codex/skills`). The checkout task uses `gh skill install`, which installs Codex skills separately under `~/.agents/skills`. Refresh both locations when upgrading a checkout:
+
+1. Let active teams finish with their current installed skills.
+2. Run `cafleet setup` with the current binary to refresh its embedded assets.
+3. In `~/.agents/skills`, find existing directories whose names match the parent directories of `assets/skills/*/SKILL.md`. Move those directories to a backup outside skill discovery so the checkout install starts with clean targets. Leave unrelated skills in place.
+4. Run `mise //:skill-install`. Select the bundled skills at each agent's interactive prompt.
+5. Compare the installed bundle paths with `assets/skills/`. Each bundled Markdown file should sit directly in its skill directory.
 
 Keep bundled Markdown files at the root of their skill directory. CAFleet's `SKILL.md` owns the member handshake and command routing, `director.md` owns supervision, spawn rendering and model selection, and `cli.md` owns command contracts. Put runtime bindings, notes, eligibility and model data under the corresponding backend heading in `coding-agents.md`.
 

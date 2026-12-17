@@ -1,7 +1,7 @@
 # Simplify bundled skills
 
 **Status**: In Progress
-**Progress**: 4/7 tasks complete
+**Progress**: 5/7 tasks complete
 **Last Updated**: 2026-12-17
 
 ## Overview
@@ -118,6 +118,22 @@ The executing Director owns isolated setup, probe launch, lifecycle and teardown
 
 ### Step 3: Verify installation and startup
 
-- [ ] Run `mise //:test` and `mise //:lint`. Have the executing Director verify isolated fresh installation and replacement across supported targets and install paths. <!-- completed: -->
+- [x] Run `mise //:test` and `mise //:lint`. Have the executing Director verify isolated fresh installation and replacement across supported targets and install paths. <!-- completed: 2026-12-17T20:02 -->
 - [ ] Run the bounded live create-team startup, retain sanitized role selection and handshake evidence, and verify teardown. <!-- completed: -->
 - [ ] Report the bundle and startup measurements, address contract gaps, and record how the resulting startup traces compare with the baseline. <!-- completed: -->
+
+### Verification record
+
+The candidate uses eight flat files. `wc -l -w` over the tracked bundle reports 1,562 lines and 21,454 words. CLI contracts and backend data account for 806 lines, including exact errors, recovery conditions and the full model catalog. These details explain most of the difference from the estimated range.
+
+| Static walkthrough | Files through handshake | Files through first assignment | Reading order |
+| --- | --- | --- | --- |
+| Codex Drafter | 4 | 4 | Drafter in `create.md`, Codex bindings, CAFleet Member, design coordination. The template adds one file when drafting begins. |
+| Codex Programmer | 4 | 4 | Programmer and composition in `execute.md`, Codex bindings, CAFleet Member, design coordination. |
+| Plain member without BASE | 2 | 2 | CAFleet Member, own backend, reuse core for disabled audits and ordinary messages. |
+
+Counting the full required files and the complete Codex section gives 350 lines and 4,380 words for the Programmer. Static renders covered create modes, execution compositions, plain membership, missing-role handling and the handshake. Each design member requests both skill loads.
+
+The documentation build, lint, release build and Rust tests passed (1,668 passed, 11 ignored). Isolated setup reproduced the source bytes on every backend, replaced the baseline directory trees and preserved an unrelated skill. The interactive checkout installer writes Codex skills to `~/.agents/skills` and retained 15 nested files on an in-place update. Following the contributor guide to back up the matching directories outside skill discovery first produced the eight expected paths at each destination and preserved the backup and unrelated skills. Local Markdown and role targets resolved.
+
+The isolated Codex Director reached sign-in before registration. The probe fleet list was empty and the dedicated tmux server was stopped. Observed role reads, readiness exchange and teardown of a running team remain open.
