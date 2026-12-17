@@ -26,9 +26,9 @@ roles are defined in [roles.md](roles.md).
 ## Required reading
 
 Identify the executing backend (members use `CODING AGENT`), resolve its
-[runtime bindings](../../../assets/skills/cafleet/reference/coding-agents.md), and load
+[runtime bindings](../../../assets/skills/cafleet/coding-agents.md), and load
 `cafleet` for BASE, member startup or Director orchestration. Read
-[coordination](../../../assets/skills/cafleet-design-doc/reference/coordination.md) for
+[coordination](../../../assets/skills/cafleet-design-doc/SKILL.md#coordination-protocol) for
 verbs, pointers and marker pairing, then this shared spine once. Read the
 selected workflow section and its required references before scanning or
 reviewing. For a spawn, follow the CAFleet Director's model-selection policy using the selected member backend's Model catalog, Role defaults, effort and launch capabilities. Use documented defaults only in their allowed cases. Apply supplied session equivalents for absent optional host-rule files and route essential unknown prerequisites to the Director before dependent work.
@@ -102,9 +102,7 @@ ownership.
 
 ## Coordination
 
-Use the `cafleet` verb + pointer schema
-(`assets/skills/cafleet-design-doc/reference/coordination.md`) with these skill-local
-extensions:
+Use the [design-document coordination protocol](../../../assets/skills/cafleet-design-doc/SKILL.md#coordination-protocol) with these extensions.
 
 - Add the `scanner` role for `COMMENT(scanner)` markers.
 - The whole-run pointer denotes the canonical artifact: `inventory` for
@@ -118,7 +116,7 @@ extensions:
 2. **Bootstrap** — run `cafleet doctor`, then
    `cafleet fleet create --name <name> --coding-agent <backend> --json`; retain
    the returned literal IDs, then follow
-   [Director wake](../../../assets/skills/cafleet/roles/director.md#director-wake).
+   [Director wake](../../../assets/skills/cafleet/director.md#director-wake).
 3. **Spawn workers** — scanners for disjoint slices using the other-member
    defaults, plus a reviewer using `--model {reviewer_model}` and supported
    reviewer effort. Render prompts per [Spawn deltas](#spawn-deltas) at
@@ -171,7 +169,7 @@ is the deliverable; the run artifact is its audit record.
 ## BASE convention
 
 Resolve task-scoped BASE through the shared
-[task-scope resolver](../../../assets/skills/cafleet-design-doc/reference/guidelines.md#task-scope-resolution):
+[task-scope resolver](../../../assets/skills/cafleet-design-doc/guidelines.md#task-scope-resolution):
 `researches/clean-docs-<workflow>-<UTC-compact>/` (gitignored, one folder per run).
 Use dot-prefixed folders for agent-only scratch: `.prompts/` for spawn renders
 and `.apply/` for staged harness-denied writes.
@@ -179,18 +177,18 @@ and `.apply/` for staged harness-denied writes.
 ## Spawn deltas
 
 Render each member prompt from the
-[canonical spawn skeleton](../../../assets/skills/cafleet/roles/director.md#canonical-spawn-prompt-skeleton)
-with the role file referenced by absolute path and this delta. Render each
+[canonical spawn skeleton](../../../assets/skills/cafleet/director.md#canonical-spawn-prompt-skeleton)
+with the verified role file and heading below. Each assigned section links to the shared member rules. Render each
 IMPORTANT item as a separate prompt line, verbatim with `<run pointer>`
 substituted.
 
 | Slot | Scanner | Reviewer |
 |---|---|---|
 | ROLE TITLE / TEAM | `a scanner` / `clean-docs <workflow>` | `the reviewer` / `clean-docs <workflow>` |
-| role-file | `roles.md` | `roles.md` |
-| ROLE-DEF SUFFIX | `Follow the Scanner section.` | `Follow the Reviewer section.` |
+| Role file | Absolute path to `roles.md` | Absolute path to `roles.md` |
+| Role heading | `Scanner` | `Reviewer` |
 | cafleet-load purpose | `for the broker primitives and command routing through the Director` | `for the broker primitives and command routing through the Director` |
-| EXTRA SKILL LOADS | `clean-docs` (shared spine and your workflow's mechanics) | `clean-docs` (shared spine and your workflow's mechanics) |
+| EXTRA SKILL LOADS | `clean-docs` (absolute manifest path, shared rules and selected workflow) | `clean-docs` (absolute manifest path, shared rules and selected workflow) |
 | CONTEXT LINES | `WORKFLOW: [INSERT workflow]`, `YOUR SLICE: [INSERT the slice's path list]`, `OUTPUT FILE: [INSERT partial-artifact path]` | `WORKFLOW: [INSERT workflow]`, `MERGED ARTIFACT: [INSERT merged-artifact path]` |
 | IMPORTANT / ROLE-CONSTRAINT LINES (verbatim) | `IMPORTANT: Follow the CAFleet member Bash protocol (.claude/rules/commands.md § Bash tool) and the host's Bash hygiene rule for all Bash commands.`, `IMPORTANT: If blocked, send a message to the Director immediately instead of assuming.`, `IMPORTANT: Do NOT edit any repository file until the Director relays the reviewer's approved (<run pointer>). The scan phase is read + propose only.`, `IMPORTANT: Do NOT commit code or run git write operations — the Director handles all git.`, `When you see a message from the Director, in a full preview or in cafleet message poll output, act on those instructions.` | `IMPORTANT: Follow the CAFleet member Bash protocol (.claude/rules/commands.md § Bash tool) and the host's Bash hygiene rule for all Bash commands.`, `IMPORTANT: If blocked, send a message to the Director immediately instead of assuming.`, `IMPORTANT: Do NOT edit any repository file; your writes are verdict annotations in the run artifact.`, `IMPORTANT: Do NOT commit code or run git write operations — the Director handles all git.`, `When you see a message from the Director, in a full preview or in cafleet message poll output, act on those instructions.` |
 | start cue (verbatim) | `Begin the scan of your slice.` | `Wait for ready (<run pointer>) from the Director.` |

@@ -2,7 +2,7 @@
 
 Rules for keeping the project's documentation in sync with its code. These apply
 to every change that touches a user- or contract-facing surface; the design-doc
-numbering/format rules live in the shared [design-document guidelines](../../assets/skills/cafleet-design-doc/reference/guidelines.md#file-layout).
+numbering/format rules live in the shared [design-document guidelines](../../assets/skills/cafleet-design-doc/guidelines.md#file-layout).
 
 ## Documentation owners and update triggers
 
@@ -13,8 +13,8 @@ Update each affected owner in the same design cycle. For implementation, edit `S
 | Reimplementers — `SPEC.md` | Update every changed observable contract, including CLI validation and output, errors, environment, storage, wire formats, runtime, multiplexer and backend behavior. §6.7 owns role requirements and eligibility, Director extensions, spawn argv, model and effort validation, permission posture, presets and host evidence. |
 | Users — `docs/` | Update features, concepts and the setup, configuration or decisions users perform. Give a new architectural axis its own Concepts page and keep recommended user permission profiles and backend differences in the site. |
 | New users — `README.md` | Use the `update-readme` skill when the pitch, installation steps, release assets, first-fleet guide, site landing page or specification destination changes. |
-| Agents — `assets/skills/` | Update the CLI reference when a command fact an agent acts on changes, including invocations, flags, required arguments, environment, output, errors and next commands. Role files own procedures and link the CLI reference for command behavior. |
-| Backend-specific agent instructions — `assets/skills/cafleet/reference/coding-agents.md` | Update the [runtime overlay](#coding-agent-overlay) when a backend-specific binding or capability changes. |
+| Agents — `assets/skills/` | Update the CLI reference when a command fact an agent acts on changes, including invocations, flags, required arguments, environment, output, errors and next commands. Role sections own procedures and link the CLI reference for command behavior. |
+| Backend-specific agent instructions — `assets/skills/cafleet/coding-agents.md` | Update the [runtime overlay](#coding-agent-overlay) when a backend-specific binding or capability changes. |
 | Contributors — `docs/docs/contributing.md` and `.claude/rules/` | Update the contributor guide for implementation, build, test and release changes, and the owning project rule for a changed convention. |
 
 Use the `update-readme` skill to reconcile SPEC with the shipped CLI. SPEC stands alone for reimplementation and conformance testing. Specify external contracts such as SQLite tables, embedded asset paths, multiplexer and backend programs, and extension host APIs in implementation-neutral terms. Restate behavior that a library defines incidentally. Keep deployed skills self-contained within the installed skill tree and SPEC independent of the site.
@@ -108,7 +108,7 @@ Write CAFleet base instructions so they read the same on every backend: family `
 
 ### Where backend specifics live
 
-`assets/skills/cafleet/reference/coding-agents.md` is the canonical backend reference. Each self-contained backend section contains these five subsections in order:
+`assets/skills/cafleet/coding-agents.md` is the canonical backend reference. Each self-contained backend section contains these five subsections in order:
 
 1. **Runtime bindings**: the five runtime placeholders for decision surface, permission flags, pane title, skill loader, and effort levels.
 2. **Role defaults**: the concrete model and effort assignments for reviewers and other members; models come from the backend catalog (or are `—` when the backend has no maintained catalog) and effort matches its runtime capability.
@@ -116,11 +116,11 @@ Write CAFleet base instructions so they read the same on every backend: family `
 4. **Note → applies at**: constraints bound to their tokens and consuming instructions.
 5. **Role eligibility**: a `Role | Eligible | Basis` table with a Director row and a Member row. Basis carries each requirement's source and checked native version plus the runtime caveats an agent acts on, while the evidence prose lives in `SPEC.md` § Role eligibility.
 
-Backend-specific `####` subsections, such as a Director launch and goal recipe, may follow Note → applies at and precede Role eligibility. Add a backend by copying the Template in this rule and supplying all five subsections. Keep each section complete for its own backend, with shared policy and supervision linked to their authoritative homes. Model selection belongs to `assets/skills/cafleet/roles/director.md` § Model selection, whose resolution procedures live in `assets/skills/cafleet/reference/model-selection.md`. The `cafleet-model-list-refresh` skill exclusively maintains model catalogs, provenance/context notes, canonical Role defaults and shared freshness metadata from official sources, refreshing model data at least every 30 days. Runtime documentation maintenance owns Runtime bindings, bound runtime notes, Role eligibility and worked resolutions, and re-checks eligibility whenever a bundled profile or `Evidence:` line changes; structural reorganization preserves the model freshness date.
+Backend-specific `####` subsections, such as a Director launch and goal recipe, may follow Note → applies at and precede Role eligibility. Add a backend by copying the Template in this rule and supplying all five subsections. Keep each section complete for its own backend, with shared policy and supervision linked to their authoritative homes. Keep model selection policy and the procedures it triggers in `assets/skills/cafleet/director.md` under Model selection. The `cafleet-model-list-refresh` skill exclusively maintains model catalogs, provenance/context notes, canonical Role defaults and shared freshness metadata from official sources, refreshing model data at least every 30 days. Runtime documentation maintenance owns Runtime bindings, bound runtime notes, Role eligibility and worked resolutions, and re-checks eligibility whenever a bundled profile or `Evidence:` line changes; structural reorganization preserves the model freshness date.
 
 ### How the base and overlay connect
 
-Each reader entry point places its runtime overlay first in its Required-reading block — as the first table row or the first prose reference — gated before action. Link `coding-agents.md#<name>`, substituting the reader's concrete backend anchor when used. The reader resolves the overlay with the procedure in `assets/skills/cafleet/SKILL.md` § Resolve your overlay, which owns the subject selection, materialization, note application, emission self-check and documented neutral defaults. Report a missing required supported-backend section, malformed table, or broken reference as a documentation defect.
+Members open their assigned role section first. Each reader resolves the executing backend before applying its bindings. Reuse sections loaded earlier in the same workflow. Link `coding-agents.md#<name>`, substituting the reader's concrete backend anchor when used. The reader resolves the overlay with the procedure in `assets/skills/cafleet/SKILL.md` § Resolve your overlay, which owns the subject selection, materialization, note application, emission self-check and documented neutral defaults. Report a missing required supported-backend section, malformed table, or broken reference as a documentation defect.
 
 State shared operational facts in each home for its audience.
 
@@ -142,7 +142,7 @@ Set `{reviewer_model}` and `{other_model}` to catalog tokens or aliases. A backe
 
 #### Model catalog
 
-List exact spawn tokens, valid aliases, reviewed most-to-least capability ordering, classes, and standard provider USD/MTok input/output prices. Include relevant context windows and availability constraints, required prefixes and official pricing/availability/configuration sources. Follow the freshness contract and [Director policy](../../assets/skills/cafleet/roles/director.md#model-selection). A backend without a maintained catalog states "No maintained catalog", its `--model` pass-through rule and the source of the operator's configured default instead.
+List exact spawn tokens, valid aliases, reviewed most-to-least capability ordering, classes, and standard provider USD/MTok input/output prices. Include relevant context windows and availability constraints, required prefixes and official pricing/availability/configuration sources. Follow the freshness contract and [Director policy](../../assets/skills/cafleet/director.md#model-selection). A backend without a maintained catalog states "No maintained catalog", its `--model` pass-through rule and the source of the operator's configured default instead.
 
 #### Note → applies at
 

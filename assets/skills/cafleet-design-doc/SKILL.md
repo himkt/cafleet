@@ -1,45 +1,73 @@
 ---
 name: cafleet-design-doc
 description: >-
-  Use when the user asks to create a design doc, design document, specification,
-  or technical spec (create workflow → Director/Drafter/Reviewer team); or to
-  implement or execute a design doc (execute workflow → TDD or Programmer-only
-  team). Also the standardized format spec — consult the template and
-  guidelines when editing a design doc. Always invoke this skill and route into
-  the matching workflow, orchestrated as a CAFleet team. Teammates in member teams
-  load the core and assigned references through their backend's supported
-  skill-loader without starting another team.
+  Create or execute a design document, specification, or technical spec with a
+  CAFleet team. Use the guidelines for document format alone. Assigned members
+  load the skill and continue their existing team workflow.
 allowed-tools: Read, Write, Edit, Glob, Grep, Bash, WebSearch, WebFetch, AskUserQuestion
 ---
 
-# Design Document Skill (CAFleet Edition)
-
-This skill holds the design-document format spec and the CAFleet workflows in [Dispatch](#dispatch). Assigned teammates continue their existing workflow through [Member startup](#member-startup) without starting a second team.
-
-## Required reading
-
-Before routing or consulting a reference, resolve your section of [coding-agents.md](../cafleet/reference/coding-agents.md) per the cafleet core's *Resolve your overlay*, identified by your spawn prompt's `CODING AGENT:` line or, as a main-session reader, your own identity.
-
-Consult directly, without a team, when the task needs it:
-
-- [reference/guidelines.md](reference/guidelines.md): the template, section guidelines, quality standards and formatting rules.
-- [reference/coordination.md](reference/coordination.md): the inter-member verb + pointer + `COMMENT(role)` schema.
+# Design Document Skill
 
 ## Dispatch
 
-When a main-session request matches a row below, invoke this skill and run the linked workflow as a full CAFleet team at once, without waiting for the user to say "use cafleet". The Director registers its session with `cafleet fleet create`, spawns the team, drives review rounds through approval and handles every preview under [Director wake](../cafleet/roles/director.md#director-wake) until fleet deletion; the workflow body owns its phase gates.
+Main sessions start the matching CAFleet team when asked to create or execute a design document. Before registering or spawning, resolve your [backend](../cafleet/coding-agents.md) through the [CAFleet core](../cafleet/SKILL.md#resolve-your-overlay) and read the [Director guide](../cafleet/director.md). Follow its [wake procedure](../cafleet/director.md#director-wake) through fleet deletion. Each workflow owns its phase gates.
 
-| When the user wants to… | Run |
+| Request | Entry point |
 |---|---|
-| Create a design doc / specification / technical spec | the **create** workflow ([create/create.md](create/create.md)) — Director/Drafter/Reviewer team |
-| Implement / execute a design doc | the **execute** workflow ([execute/execute.md](execute/execute.md)) — TDD or Programmer-only team |
+| Create a design document, specification or technical spec | [Create](create.md), with a Drafter and independent Reviewer |
+| Implement or execute a design document | [Execute](execute.md), with the assigned [composition](execute.md#team-composition) |
+| Consult or edit the format alone | [Guidelines](guidelines.md), directly |
 
 ## Member startup
 
-Every team member opens its role file first, follows the CAFleet [reader and ready rule](../cafleet/SKILL.md#required-reading), then completes these reads in order before its first substantive assignment:
+Continue your assigned workflow in your assigned session. Open your named role section first and return to it when unsure of protocol. Use the [CAFleet Member](../cafleet/SKILL.md#member) startup and command protocol. Use the prompt's installed paths and backend loader for both skill loads and reuse sections already read. Read the coordination protocol below before the first substantive payload. Consult [guidelines](guidelines.md) when the assignment requires format, numbering, task-scope resolution or a completeness check.
 
-1. Your `CODING AGENT:` section in [coding-agents.md](../cafleet/reference/coding-agents.md): Runtime bindings, skill loader and bound notes.
-2. [CAFleet core](../cafleet/SKILL.md) and [member role](../cafleet/roles/member.md): identity, ready, broker commands, authority and shutdown.
-3. [BASE](../cafleet/roles/member.md#base), before task work.
-4. This core, [guidelines](reference/guidelines.md) and the assigned workflow's role references, before document work.
-5. [Coordination](reference/coordination.md), before payloads, markers and status messages.
+Only the Director may spawn subagents, launch another coding-agent session (by backend binary or `cafleet member create`), write Git state or communicate with the user on the team's behalf. Members use role-authorized read-only Git checks and route requests and blockers through the Director using their own member broker commands.
+
+## Coordination protocol
+
+This protocol applies to design-document teams and workflows that explicitly adopt it. Send one line as `<verb> (<pointer>)`, optionally followed by ` — <one-line summary>` (aim for ≤ 80 codepoints and at most three items). Put substantive feedback, reports and reasoning in markers at the pointer. Keep file lists and test inventories in the artifacts.
+
+| Verb | Direction | Use |
+|---|---|---|
+| `ready` | Director ↔ member | Assign work, route markers or nudge a stalled member at the same pointer with the same expected action |
+| `complete` | Member → Director | Report a fresh deliverable, such as a draft, tests, implementation or FIXME sweep |
+| `addressed` | Member → Director | Confirm resolution of markers already present when the turn began or completion of a finalize assignment |
+| `blocked` | Member → Director | Report a dependency, environment or specification blocker with a marker |
+| `escalating` | Member → Director | Escalate a suspected defect or disagreement with a marker |
+| `approved` | Reviewer → Director | Confirm that all review criteria pass, typically at `doc` |
+
+On each `ready (...)`, act on markers addressed to your role or relevant to your phase.
+
+### Pointer forms
+
+Use the tightest pointer. Place each paired marker at the same pointer as the message, including Director arbitration and reviewer findings. Copy the full step heading verbatim for assignments, escalations and rechecks.
+
+| Form | Marker location |
+|---|---|
+| `paragraph-<HeadingPath>` | Within the heading's section. Join the verbatim headings with ` > `, as in `paragraph-Implementation > Step 2: Retry on timeout`. |
+| `<file>:<line>` or `<file>:<start>-<end>` | At or above the target line in the file's comment syntax |
+| `doc` | Under the document metadata, before the first section heading |
+
+### COMMENT(role) marker
+
+Write one `COMMENT(<role>): <substantive content>` per issue with the change it needs. Writers use their role name, with `user-relay` reserved for the Director relaying ordinary-language user feedback faithfully. The Director places relayed feedback at the affected pointer, asks about ambiguous meaning or scope, and routes it to the workflow's owner. User-written markers follow the same rules.
+
+Reviewer tags are `[COMPLIANCE]` (requirement or template violation), `[GAP]` (missing or incomplete coverage), `[UNCLEAR]` (ambiguity), `[INCORRECT]` (error or inconsistency) and `[IMPROVEMENT]` (meaningful improvement). Verifier markers include evidence and the fix category (implementation bug, test gap or specification issue). Send status in messages. The resolver removes the marker with the fix, including source review markers in their fix commits. Approval and completion require a marker-free document.
+
+### Payload exemptions
+
+Send full payloads for these exchanges using the [CAFleet send and poll rules](../cafleet/SKILL.md#send-unicast), with `--file` for long bodies and `--json` for full reads:
+
+- **Create clarification**: the Drafter's questions and Director's faithful answer relay before the fresh draft. The Drafter may keep clarification artifacts under hidden BASE paths.
+- **Execute tool discovery**: the Verifier's initial tool, MCP and skill inventory after the startup handshake.
+- **Execute evidence without writable BASE**: the Verifier's sanitized record of every criterion, command, result and observation. The Director passes the message ID and complete sanitized content to the fresh Reviewer.
+
+### Anchorless status
+
+Use a short parenthesis-free phrase without a marker for a status without a target, such as `ack`, `restarted` or `still working`. Send bare `ready` for startup. Follow the [member procedure](../cafleet/SKILL.md#member) for a missing role or BASE. Frequent anchorless reports trigger the [Director's stall response](../cafleet/director.md#stall-response).
+
+### Director per-file detail recovery
+
+For every execute commit recover file details with `git status`, `git diff --stat <base>..HEAD`, `git log <base>..HEAD --name-only` and `git diff <base>..HEAD -- <pattern>`.

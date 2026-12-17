@@ -1,10 +1,10 @@
 # Coding Agents
 
-Use your own backend's Runtime bindings and notes; before a spawn, apply [Resolve your overlay](../SKILL.md#resolve-your-overlay) to the selected backend.
+Apply [Resolve your overlay](SKILL.md#resolve-your-overlay) to your own backend. For spawns, follow [Director model selection](director.md#model-selection) and resolve bindings for the selected backend.
 
 Model data is refreshed at least every 30 days (last refreshed: 2026-12-13). Prices are planning estimates in standard provider USD/MTok; catalogs use reviewed most-to-least capability order. Claude context notes govern model suffixes.
 
-`{permission_flags}` gives the omitted-policy default; `member create --permission-mode MODE` selects another of the backend's [permission choices and mode classes](cli.md#member-create).
+`{permission_flags}` gives the omitted-policy default. Select a different mode with [`member create --permission-mode MODE`](cli.md#member-create).
 
 ## Role requirements
 
@@ -13,7 +13,7 @@ A role is eligible (`yes`) only when evidence establishes every requirement; oth
 - **Pane delivery**: the bundled profile declares Director-screen coverage on tmux and herdr, and a live Director delivery probe passed on both for the installed native version. The fleet's member runners then type each pending message's preview into the Director's pane only while its composer is verified empty with no dialog open; a preview starts a turn on an idle session and arrives no later than the end of a busy turn.
 - **Goal**: native goal lifecycle controls, or a CAFleet extension verified live for lifecycle, persistence and continuation.
 
-An eligible Director whose delivery is held or unavailable reads by manual poll ([Director wake](../roles/director.md#director-wake)).
+Follow [Director wake](director.md#director-wake) when delivery is held or unavailable.
 
 A Member needs a runner-compatible PTY and a default mode classed `auto` or `manual` whose bundled profile declares its coverage, detects every approval form (a native permission request blocking the member) and answers allow and deny per request. Renderings past the profile's layout limits are answered manually; a backend without a bundled profile launches with `coverage=unknown`.
 
@@ -65,18 +65,18 @@ Sources: [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pr
 
 | Note | Applies at |
 |---|---|
-| `AskUserQuestion` offers up to four options plus a free-text Other. | `{decision_surface}`; [user relay](../roles/director.md#user-delegation-protocol) |
-| A separate evaluator checks the goal against the transcript; native background work defers it. | [Director wake](../roles/director.md#director-wake) |
-| A preview typed into the Director pane during a running turn waits for the end of the turn. An open tool approval or `AskUserQuestion` form in the Director pane holds every preview until it closes. | [Director wake](../roles/director.md#director-wake) |
-| Native `!` shell probes showed the output followed by a model turn; its trigger and permission check are unestablished. | [Command authorization](../roles/director.md#director-side-dispatch) |
-| Default `auto` (class `auto`, as are `dontAsk` and `bypassPermissions`; `manual`: `default`, `manual`, `acceptEdits`, `plan`) runs spawn-allowed broker tools and host allows, and its classifier reviews other calls; route refused calls. `manual`-class forms (`Read file`, `Edit file`, `Create file`, three-choice Bash) and outside-workspace file access wait for a request-bound answer. | `{permission_flags}`; [routing](../roles/member.md#reconsider-then-route); [runtime handling](../roles/director.md#runtime-events) |
-| Resolve native folder trust before unattended startup. | `{permission_flags}`; [observed interactions](../roles/director.md#consume-observed-interactions) |
-| `Make auto mode your default permission mode?` (user settings pin a non-`auto` `defaultMode`) opens a `question` with `review_question`; inspection lists `decline` (`No, keep …`), and `Yes, set auto mode as my default permission mode` has no answer. In Director auto mode answer `--choice decline`; otherwise relay it. | `{permission_flags}`; [Member launch policy](../roles/director.md#member-launch-policy); [observed interactions](../roles/director.md#consume-observed-interactions) |
-| `Teach auto mode about your environment?` lists `not-now` (7-day snooze) and `dont-show-again`; `1. Yes` has no answer, and the user answers its wizard, a separate no-choice `question`, natively. In Director auto mode answer `--choice not-now`, asking the user before `dont-show-again`; otherwise relay both. | `{permission_flags}`; [Member launch policy](../roles/director.md#member-launch-policy); [observed interactions](../roles/director.md#consume-observed-interactions) |
-| Several tool calls in one turn show one form at a time, headed `N of M`. An allow answers only the current form; a deny interrupts the turn and refuses every uncompleted call. | [Runtime handling](../roles/director.md#runtime-events) |
-| `Claude has a question for you — it shows once you send or clear what you're typing.` means a draft hides the auto-default dialog: ask the user to clear the draft, so the dialog arrives for `--choice decline`, or send it with Enter (again while the notice stays), after which the dialog returns at the next launch. | [Observed interactions](../roles/director.md#consume-observed-interactions) |
-| An AskUserQuestion form (numbered options, `Chat about this`, `Enter to select · … · Esc to cancel` or `Review your answers`) opens a `question` with `review_question` and no listed choice. | [Observed interactions](../roles/director.md#consume-observed-interactions) |
-| `The user doesn't want to proceed with this tool use.` is delivery-caused only when a preview whose header carries the Escape clause follows. | [Command execution](../roles/member.md#command-execution) |
+| `AskUserQuestion` offers up to four options plus a free-text Other. | `{decision_surface}`; [user relay](director.md#user-delegation-protocol) |
+| A separate evaluator checks the goal against the transcript; native background work defers it. | [Director wake](director.md#director-wake) |
+| A preview typed into the Director pane during a running turn waits for the end of the turn. An open tool approval or `AskUserQuestion` form in the Director pane holds every preview until it closes. | [Director wake](director.md#director-wake) |
+| Native `!` shell probes showed the output followed by a model turn; its trigger and permission check are unestablished. | [Command authorization](director.md#director-side-dispatch) |
+| Default `auto` (class `auto`, as are `dontAsk` and `bypassPermissions`; `manual`: `default`, `manual`, `acceptEdits`, `plan`) runs spawn-allowed broker tools and host allows, and its classifier reviews other calls; route refused calls. `manual`-class forms (`Read file`, `Edit file`, `Create file`, three-choice Bash) and outside-workspace file access wait for a request-bound answer. | `{permission_flags}`; [routing](SKILL.md#reconsider-then-route); [runtime handling](director.md#runtime-events) |
+| Resolve native folder trust before unattended startup. | `{permission_flags}`; [observed interactions](director.md#consume-observed-interactions) |
+| `Make auto mode your default permission mode?` (user settings pin a non-`auto` `defaultMode`) opens a `question` with `review_question`; inspection lists `decline` (`No, keep …`), and `Yes, set auto mode as my default permission mode` has no answer. In Director auto mode answer `--choice decline`; otherwise relay it. | `{permission_flags}`; [Member launch policy](director.md#member-launch-policy); [observed interactions](director.md#consume-observed-interactions) |
+| `Teach auto mode about your environment?` lists `not-now` (7-day snooze) and `dont-show-again`; `1. Yes` has no answer, and the user answers its wizard, a separate no-choice `question`, natively. In Director auto mode answer `--choice not-now`, asking the user before `dont-show-again`; otherwise relay both. | `{permission_flags}`; [Member launch policy](director.md#member-launch-policy); [observed interactions](director.md#consume-observed-interactions) |
+| Several tool calls in one turn show one form at a time, headed `N of M`. An allow answers only the current form; a deny interrupts the turn and refuses every uncompleted call. | [Runtime handling](director.md#runtime-events) |
+| `Claude has a question for you — it shows once you send or clear what you're typing.` means a draft hides the auto-default dialog: ask the user to clear the draft, so the dialog arrives for `--choice decline`, or send it with Enter (again while the notice stays), after which the dialog returns at the next launch. | [Observed interactions](director.md#consume-observed-interactions) |
+| An AskUserQuestion form (numbered options, `Chat about this`, `Enter to select · … · Esc to cancel` or `Review your answers`) opens a `question` with `review_question` and no listed choice. | [Observed interactions](director.md#consume-observed-interactions) |
+| `The user doesn't want to proceed with this tool use.` is delivery-caused only when a preview whose header carries the Escape clause follows. | [Command execution](SKILL.md#command-execution) |
 
 ### Role eligibility
 
@@ -127,14 +127,14 @@ Sources: [OpenAI pricing](https://developers.openai.com/api/docs/pricing.md) and
 
 | Note | Applies at |
 |---|---|
-| A preview typed into the Director pane during a running turn joins that turn without interrupting it; previews interleave with native goal continuation turns. | [Director wake](../roles/director.md#director-wake) |
-| Native `!` shell shows command, exit code and output; its sandbox boundary and permission check are unestablished. | [Native authorization and continuation](../roles/director.md#director-side-dispatch) |
-| Default `approve-for-me` (class `auto`, as is `never`; `on-request` is `manual`): run host-permitted workspace commands; automatic review decides escalations; route a necessary refused command. Explicit `on-request` uses the native form and runtime-event procedure. | `{permission_flags}`; [member routing](../roles/member.md#reconsider-then-route) |
-| Restart Codex to load the installed `<codex home>/rules/cafleet.rules`, whose allows run outside the sandbox. Run one CAFleet command per invocation; wrappers and variable expansion can affect matching. | `{permission_flags}`; [command execution](../roles/member.md#command-execution) |
-| The Director's approval policy permits escalation requests, with `approvals_reviewer` selecting user or automatic review; `never` cannot obtain a new approval. Member `--permission-mode` sets only that member's policy. | `{permission_flags}`; [Member launch policy](../roles/director.md#member-launch-policy) |
-| A Director's tool commands run under the shared `codex app-server` daemon, so `fleet create` needs Director pane identification. | Director launch; [Director pane identification](../roles/director.md#director-pane-identification) |
-| Three consecutive automatic denials interrupt the turn; ask a member idle without a report whether refused operations are still needed. | `{permission_flags}`; [Member launch policy](../roles/director.md#member-launch-policy) |
-| Resolve native `Trust this folder?` before unattended startup; worktree trust follows the native repository scope. | `{permission_flags}`; [observed interactions](../roles/director.md#consume-observed-interactions) |
+| A preview typed into the Director pane during a running turn joins that turn without interrupting it; previews interleave with native goal continuation turns. | [Director wake](director.md#director-wake) |
+| Native `!` shell shows command, exit code and output; its sandbox boundary and permission check are unestablished. | [Native authorization and continuation](director.md#director-side-dispatch) |
+| Default `approve-for-me` (class `auto`, as is `never`; `on-request` is `manual`): run host-permitted workspace commands; automatic review decides escalations; route a necessary refused command. Explicit `on-request` uses the native form and runtime-event procedure. | `{permission_flags}`; [member routing](SKILL.md#reconsider-then-route) |
+| Restart Codex to load the installed `<codex home>/rules/cafleet.rules`, whose allows run outside the sandbox. Run one CAFleet command per invocation; wrappers and variable expansion can affect matching. | `{permission_flags}`; [command execution](SKILL.md#command-execution) |
+| The Director's approval policy permits escalation requests, with `approvals_reviewer` selecting user or automatic review; `never` cannot obtain a new approval. Member `--permission-mode` sets only that member's policy. | `{permission_flags}`; [Member launch policy](director.md#member-launch-policy) |
+| A Director's tool commands run under the shared `codex app-server` daemon, so `fleet create` needs Director pane identification. | Director launch; [Director pane identification](director.md#director-pane-identification) |
+| Three consecutive automatic denials interrupt the turn; ask a member idle without a report whether refused operations are still needed. | `{permission_flags}`; [Member launch policy](director.md#member-launch-policy) |
+| Resolve native `Trust this folder?` before unattended startup; worktree trust follows the native repository scope. | `{permission_flags}`; [observed interactions](director.md#consume-observed-interactions) |
 
 ### Role eligibility
 
@@ -166,7 +166,7 @@ Sources: [OpenAI pricing](https://developers.openai.com/api/docs/pricing.md) and
 
 ### Model catalog
 
-The table lists active OpenCode Console models with per-token input and output rates in the provider’s Pricing table; the `opencode/` prefix is part of the `--model` value. Any other `<provider-id>/<model-id>` value is a manual spawn with explicit `--coding-agent opencode --model` flags on `member create`. `0.00` marks an explicitly free rate; a model free at both rates is a limited-time OpenCode Console offer. A Claude or GPT row gives its OpenCode spawn token; a bare model name selects the native backend under [Director model selection](../roles/director.md#model-selection). [OpenCode Go](#opencode-go) lists the subscription-provider models.
+The OpenCode Console table lists input and output prices in USD per million tokens. `0.00` marks an explicitly free rate. Models free at both rates are limited-time OpenCode Console offers. Pass the full prefixed token to `--model`. Follow [Director model selection](director.md#model-selection) for bare Claude or GPT names and manual OpenCode spawns with `--coding-agent opencode --model <provider-id>/<model-id>`. See [OpenCode Go](#opencode-go) for subscription models.
 
 | Model | Class | Input $/MTok | Output $/MTok |
 |---|---|---|---|
@@ -261,7 +261,7 @@ Source: [OpenCode Console models and pricing](https://opencode.ai/v2/docs/consol
 
 #### OpenCode Go
 
-The table lists every chat model returned by the OpenCode Go models endpoint; the `opencode-go/` prefix is part of the `--model` value. These tokens are available only when the operator's configured providers include an OpenCode Go subscription; the Director checks availability per spawn under [Director model selection](../roles/director.md#model-selection).
+The table lists every chat model returned by the OpenCode Go models endpoint; the `opencode-go/` prefix is part of the `--model` value. These tokens are available only when the operator's configured providers include an OpenCode Go subscription; the Director checks availability per spawn under [Director model selection](director.md#model-selection).
 
 | Model | Class | Input $/MTok | Output $/MTok |
 |---|---|---|---|
@@ -310,15 +310,15 @@ Sources: [OpenCode Go models endpoint](https://opencode.ai/inference/go/v1/model
 | Note | Applies at |
 |---|---|
 | [Setup](cli.md#setup-and-doctor) installs the plugin `<preset base>/plugins/cafleet.ts`, providing `/cafleet-goal`, `cafleet_goal_status`, `cafleet_goal_progress` and `cafleet_goal_complete`. | setup; [Director launch and goal](#opencode-director-launch-and-goal) |
-| Plugin tools need the `cafleet` permission action, allowed by default on a Director and denied by member presets; an operator `ask`/`deny` override needs `{ "action": "cafleet", "resource": "*", "effect": "allow" }`. Each tool takes the literal `director_id` (plus `database_url` when non-default) and otherwise refuses with `cafleet tools run only in a Director session: <stderr>`. | [Director wake](../roles/director.md#director-wake); [member routing](../roles/member.md#reconsider-then-route) |
-| An active goal continues through queued `[cafleet goal]` turns; pause, resume, clear and complete drop undelivered continuations, though one queued at a pause may still run. The goal pauses after 3 continuations without `cafleet_goal_progress` or `cafleet_goal_complete`, after 50, or on a user interrupt, queuing `[cafleet goal] paused: …`; `/cafleet-goal resume` resets both counts. Spawning a member queues nothing into the Director. | [Director wake](../roles/director.md#director-wake); [Director launch and goal](#opencode-director-launch-and-goal) |
+| Plugin tools need the `cafleet` permission action, allowed by default on a Director and denied by member presets; an operator `ask`/`deny` override needs `{ "action": "cafleet", "resource": "*", "effect": "allow" }`. Each tool takes the literal `director_id` (plus `database_url` when non-default) and otherwise refuses with `cafleet tools run only in a Director session: <stderr>`. | [Director wake](director.md#director-wake); [member routing](SKILL.md#reconsider-then-route) |
+| An active goal continues through queued `[cafleet goal]` turns; pause, resume, clear and complete drop undelivered continuations, though one queued at a pause may still run. The goal pauses after 3 continuations without `cafleet_goal_progress` or `cafleet_goal_complete`, after 50, or on a user interrupt, queuing `[cafleet goal] paused: …`; `/cafleet-goal resume` resets both counts. Spawning a member queues nothing into the Director. | [Director wake](director.md#director-wake); [Director launch and goal](#opencode-director-launch-and-goal) |
 | OpenCode loads presets from `~/.config/opencode` and `OPENCODE_CONFIG_DIR`, which `member create` forwards when set; same-name agents can merge, so inspect the effective configuration when customizing a preset. | `{permission_flags}`; preset discovery; member spawn |
-| Presets allow `cafleet message send *`, `poll *` and `show *`, with any `--database-url <url>` after the subcommand. MCP permission evaluation and compound-shell matching are unverified: keep MCP servers out of loaded configurations and submit one command per invocation. | `{permission_flags}`; [member routing](../roles/member.md#reconsider-then-route); [command isolation](../SKILL.md#one-shot-command-isolation) |
-| Mini receives previews and prompts as submitted user turns; a preview typed during a running turn waits for the end of the turn, and the Director's own agent name in the status line is recognized. Captures may show only the status bar; check session records for input/output and `message show` `completed` for consumption. | [Push notifications](cli.md#push-notifications); [prompt dispatch](cli.md#member-prompt); [Director wake](../roles/director.md#director-wake) |
-| Leading-`!` runs a native shell command in `mini`; its permission boundary is unestablished. | [Native dispatch](../roles/director.md#director-side-dispatch) |
-| Default `cafleet-ask` asks for every shell command beyond the broker allows; the member waits while the Director answers through the [runtime procedure](../roles/director.md#runtime-events). A `message send --file` naming a `.env` file copies its contents despite `.env` file-tool denials. | `{permission_flags}`; [runtime procedure](../roles/director.md#consume-observed-interactions) |
-| Explicit `cafleet` denies every shell command beyond the broker allows without a form; route required denials, and relay any permission popup as an issue. | `{permission_flags}`; [member routing](../roles/member.md#reconsider-then-route) |
-| A deny submits an empty reason and ends the member's turn with `Step interrupted`. The bundled profile detects the form at widths of at least `W_min` = 36 columns (rules `opencode-shell-permission`, `opencode-shell-permission-compact`, `opencode-reject-reason-compact`); a narrower pane or a clipped command opens no `interaction_opened` and is answered manually, as is any reason. | [Runtime procedure](../roles/director.md#consume-observed-interactions) step 7 |
+| Presets allow `cafleet message send *`, `poll *` and `show *`, with any `--database-url <url>` after the subcommand. MCP permission evaluation and compound-shell matching are unverified: keep MCP servers out of loaded configurations and submit one command per invocation. | `{permission_flags}`; [member routing](SKILL.md#reconsider-then-route); [command isolation](SKILL.md#one-shot-command-isolation) |
+| Mini receives previews and prompts as submitted user turns; a preview typed during a running turn waits for the end of the turn, and the Director's own agent name in the status line is recognized. Captures may show only the status bar; check session records for input/output and `message show` `completed` for consumption. | [Push notifications](cli.md#push-notifications); [prompt dispatch](cli.md#member-prompt); [Director wake](director.md#director-wake) |
+| Leading-`!` runs a native shell command in `mini`; its permission boundary is unestablished. | [Native dispatch](director.md#director-side-dispatch) |
+| Default `cafleet-ask` asks for every shell command beyond the broker allows; the member waits while the Director answers through the [runtime procedure](director.md#runtime-events). A `message send --file` naming a `.env` file copies its contents despite `.env` file-tool denials. | `{permission_flags}`; [runtime procedure](director.md#consume-observed-interactions) |
+| Explicit `cafleet` denies every shell command beyond the broker allows without a form; route required denials, and relay any permission popup as an issue. | `{permission_flags}`; [member routing](SKILL.md#reconsider-then-route) |
+| A deny submits an empty reason and ends the member's turn with `Step interrupted`. The bundled profile detects the form at widths of at least `W_min` = 36 columns (rules `opencode-shell-permission`, `opencode-shell-permission-compact`, `opencode-reject-reason-compact`); a narrower pane or a clipped command opens no `interaction_opened` and is answered manually, as is any reason. | [Runtime procedure](director.md#consume-observed-interactions) step 7 |
 
 #### OpenCode Director launch and goal
 

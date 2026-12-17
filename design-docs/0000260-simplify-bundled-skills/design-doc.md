@@ -1,7 +1,7 @@
 # Simplify bundled skills
 
 **Status**: In Progress
-**Progress**: 1/7 tasks complete
+**Progress**: 4/7 tasks complete
 **Last Updated**: 2026-12-17
 
 ## Overview
@@ -10,9 +10,9 @@ Flatten the CAFleet and design-document skill bundles into eight files. Give sha
 
 ## Success Criteria
 
-- [ ] The source bundle and each supported backend's isolated installation contain the exact eight paths specified below. Reinstalling a prior layout removes its obsolete files and preserves unrelated skills.
-- [ ] Every live prompt, rule, skill and documentation example uses the new paths and headings. Relative Markdown links and spawn role targets resolve, and the create and execute phase gates, CLI behavior, permission boundaries and model policy are preserved.
-- [ ] Static walkthroughs of the startup examples show a single instruction to read each required section, both requested skill loads for design members, and correct ready, poll and dispatch behavior. Report the bundle and startup measurements against the estimates.
+- [x] The source bundle and each supported backend's isolated installation contain the exact eight paths specified below. Reinstalling a prior layout removes its obsolete files and preserves unrelated skills.
+- [x] Every live prompt, rule, skill and documentation example uses the new paths and headings. Relative Markdown links and spawn role targets resolve, and the create and execute phase gates, CLI behavior, permission boundaries and model policy are preserved.
+- [x] Static walkthroughs of the startup examples show a single instruction to read each required section, both requested skill loads for design members, and correct ready, poll and dispatch behavior. Report the bundle and startup measurements against the estimates.
 - [ ] A fresh design-document team demonstrates role selection, handshake and role-specific activity from an isolated candidate installation. The live record includes observed reads, loader overhead and verified teardown.
 
 ---
@@ -109,12 +109,12 @@ The executing Director owns isolated setup, probe launch, lifecycle and teardown
 ### Step 1: Align site guidance and bundled skills
 
 - [x] Check `SPEC.md` for affected contracts, migrate site examples and contributor guidance, then check README coverage in documentation-maintenance order. <!-- completed: 2026-12-17T19:46 -->
-- [ ] Flatten the CAFleet skill, consolidate member and Director procedures, and verify CLI and backend contract coverage against the source sections. <!-- completed: -->
-- [ ] Flatten the design-document skill, move roles into named workflow sections, and separate shared coordination in the manifest from on-demand guidelines. <!-- completed: -->
+- [x] Flatten the CAFleet skill, consolidate member and Director procedures, and verify CLI and backend contract coverage against the source sections. <!-- completed: 2026-12-17T19:51 -->
+- [x] Flatten the design-document skill, move roles into named workflow sections, and separate shared coordination in the manifest from on-demand guidelines. <!-- completed: 2026-12-17T19:51 -->
 
 ### Step 2: Migrate startup and consumers
 
-- [ ] Update the shared spawn skeleton, workflow deltas, project rules and local skills in that order. Inspect rendered prompts, resolve links, search for obsolete references and run `mise //docs:build`. <!-- completed: -->
+- [x] Update the shared spawn skeleton, workflow deltas, project rules and local skills in that order. Inspect rendered prompts, resolve links, search for obsolete references and run `mise //docs:build`. <!-- completed: 2026-12-17T19:54 -->
 
 ### Step 3: Verify installation and startup
 

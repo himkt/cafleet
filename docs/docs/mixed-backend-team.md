@@ -44,11 +44,10 @@ YOUR MEMBER ID: {member_id}
 BASE: /home/cafleet-demo/work/demo
 CODING AGENT: {coding_agent}
 DATABASE URL: {database_url}
-When DATABASE URL is not default, pass --database-url <that URL> on every cafleet command.
 Send ready as your first operational broker command, then poll. Use separate shell invocations and append --database-url with the rendered value to each command when the database is non-default.
 cafleet message send --from-member-id {member_id} --to-member-id {director_member_id} "ready"
 cafleet message poll {member_id} --json
-If the role file or heading is unavailable, complete that handshake, send role-unavailable with the path and heading, and hold work until the Director resolves it.
+If the role file or heading is unavailable, complete that handshake, send role-unavailable path=<absolute-path> heading=Member, and hold work until the Director resolves it.
 Record full previews directly and poll once per shorter preview. Deduplicate by message ID, poll before reporting completion, and handle queued work before becoming idle.
 ```
 
