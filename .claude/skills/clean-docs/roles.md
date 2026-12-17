@@ -11,14 +11,14 @@ your Scanner obligations or Reviewer checks.
 
 ### Required reading
 
-Open this role definition first. Identify `CODING AGENT` from your spawn prompt,
+Open your assigned role section first, then follow these shared rules. Identify `CODING AGENT` from your spawn prompt,
 then complete these reads before substantive work:
 
 | # | Read | Required action and timing |
 |---|---|---|
-| 1 | Your backend's [runtime bindings](../../../assets/skills/cafleet/reference/coding-agents.md) | Select the heading matching `CODING AGENT:` in your spawn prompt and resolve its loader before loading skills or using tokens. |
-| 2 | [CAFleet core](../../../assets/skills/cafleet/SKILL.md), [BASE](../../../assets/skills/cafleet/roles/member.md#base) and [member startup](../../../assets/skills/cafleet/roles/member.md) | Load `cafleet` through the resolved loader; follow BASE/member states and role-first prerequisites, with ready as the first operational broker command. |
-| 3 | [Clean-docs shared spine](SKILL.md) | Load `clean-docs`; read coordination and review/application gates. Scanners read full-file staging before application. |
+| 1 | Your backend's [runtime bindings](../../../assets/skills/cafleet/coding-agents.md) | Select the heading matching `CODING AGENT:` in your spawn prompt and resolve its loader before loading skills or using tokens. |
+| 2 | [CAFleet core](../../../assets/skills/cafleet/SKILL.md), [BASE](../../../assets/skills/cafleet/SKILL.md#base) and [member startup](../../../assets/skills/cafleet/SKILL.md#member) | Load `cafleet` through the resolved loader; follow BASE/member states and role-first prerequisites, with ready as the first operational broker command. |
+| 3 | [Clean-docs shared spine](SKILL.md) | Load `clean-docs`; read the [coordination protocol](../../../assets/skills/cafleet-design-doc/SKILL.md#coordination-protocol) and review/application gates. Scanners read full-file staging before application. |
 | 4 | Your complete workflow section: [residue](SKILL.md#residue), [affirmative](SKILL.md#affirmative) or [simplification](SKILL.md#simplification) | Read its classes, required references and your role's obligations/checks before scanning or reviewing. |
 
 Resolve tokens before use. Apply supplied host-rule equivalents and route
@@ -29,9 +29,7 @@ essential unknown prerequisites to the Director before dependent work.
 Communicate through the Director via the broker; user communication and all Git
 writes belong to the Director. Git use is read-only (`diff`, `status`,
 `ls-files`). Use literal IDs from your spawn prompt's `FLEET ID:`,
-`YOUR MEMBER ID:` and `DIRECTOR MEMBER ID:` lines. Poll with
-`cafleet message poll`, which consumes every message it returns, record each
-one before other work and act on Director instructions.
+`YOUR MEMBER ID:` and `DIRECTOR MEMBER ID:` lines. Follow the [receive rules](../../../assets/skills/cafleet/SKILL.md#poll) and act on Director instructions.
 
 Send single-line `<verb> (<pointer>)` messages; substance lives in the run
 artifact or your role's `COMMENT(scanner)` / `COMMENT(reviewer)` markers.
@@ -44,7 +42,7 @@ and return to the prompt.
 
 ## Scanner
 
-Own the Director-assigned **disjoint whole-file slice**: run its selected
+Follow [Shared member rules](#shared-member-rules). Own the Director-assigned **disjoint whole-file slice**: run its selected
 workflow's scan mechanics, propose actions by its rubric, record observations
 separately and write the partial artifact under `${BASE}`. Edit only files
 inside your slice, after the Director relays reviewer approval.
@@ -79,7 +77,7 @@ or the appropriate blocked report.
 
 ## Reviewer
 
-Validate the Director's merged run artifact **before any edit lands**. After
+Follow [Shared member rules](#shared-member-rules). Validate the Director's merged run artifact **before any edit lands**. After
 application, confirm the diff stays within approved rows and preserves what
 the selected workflow guards. Review proposals and their file context;
 scanners alone perform scans and apply repository edits. Your writes are

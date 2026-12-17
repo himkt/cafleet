@@ -2,11 +2,11 @@
 
 Select a member backend through the CLI’s `--coding-agent` choices; mixed-backend members share the same broker contracts, and the placement's `coding_agent` column records the value.
 
-| Backend | Product | How the pane loads the cafleet skill |
+| Backend | Product | How the pane loads requested skills |
 |---|---|---|
-| `claude` | Claude Code | Loads the Claude Code skills directly |
-| `codex` | OpenAI Codex CLI | Reads the cafleet skill files by absolute path |
-| `opencode` | opencode.ai | Reads the cafleet skill files by absolute path |
+| `claude` | Claude Code | Invokes each installed skill through the Skill tool |
+| `codex` | OpenAI Codex CLI | Reads installed manifests and referenced sections by absolute path |
+| `opencode` | opencode.ai | Reads installed manifests and referenced sections by absolute path |
 
 Plain `cafleet setup` installs assets for every supported backend in one run, and `--coding-agent` narrows the selection; [Quickstart](../quickstart.md#configure) gives the starting configuration.
 
@@ -44,6 +44,8 @@ Every Codex member runs with `--no-daemon`, as its own Codex session outside the
 The Director handles an approval prompt the member's bundled runner profile recognizes as a [runtime event](members.md#consume-a-runtime-event); an unrecognized one, such as in a pane narrower than the profile's captured layouts, is answered manually on the member's native surface. A Member-eligible backend's profile recognizes every approval prompt its default mode can show outside its recorded layout limits ([Role requirements](https://github.com/himkt/cafleet/blob/main/SPEC.md#role-requirements)). Each backend's launch configuration supplies broker access, subject to native and managed rules. [Choose a native policy](members.md#choose-a-native-policy) covers mode selection and profile coverage; the [spawn argv contract](https://github.com/himkt/cafleet/blob/main/SPEC.md#per-backend-spawn-argv-exact-token-by-token) specifies child arguments, defaults and sandbox boundaries.
 
 ## cafleet usage from a member pane
+
+An assigned member opens the exact role heading in its spawn prompt first, then resolves its own backend bindings and loads the requested skills. Design-document team members load both `cafleet` and `cafleet-design-doc` and continue their assigned workflow. The [member prompt example](../mixed-backend-team.md#create-and-dispatch-a-member) shows the ready and poll commands and when previews require a poll.
 
 The cafleet CLI works unchanged from any backend pane. `cafleet member create` renders the spawn prompt's identity and database placeholders to literals, so a member reads its IDs as plain text lines (e.g. `FLEET ID: 1`, `YOUR MEMBER ID: 4`) and passes them explicitly on every command, including a non-default database as [Storage](storage.md#backend) describes; the [spawn-prompt substitution contract](https://github.com/himkt/cafleet/blob/main/SPEC.md#spawn-prompt-substitution) lists each placeholder and its label line. Each backend honors a leading-`!` shell shortcut on its input line, including the minimal `mini` interface of OpenCode member panes; [backend capabilities](https://github.com/himkt/cafleet/blob/main/SPEC.md#backend-capabilities) compares their sandbox and shell-command posture. `cafleet member exec` submits a visible native command through the runner ([Deliver generated input](members.md#deliver-generated-input)), and a member routes a command its harness does not run through the Director ([Command routing](members.md#command-routing)). The [CLI specification](https://github.com/himkt/cafleet/blob/main/SPEC.md#63-cli) is the full command reference.
 
@@ -94,7 +96,7 @@ Start with the recommended `auto` profile in [Quickstart](../quickstart.md#claud
 | Entry | Profile | Needed by | Why |
 |---|---|---|---|
 | `Bash(cafleet *)` | Other modes | The Director | One pattern pre-approves every subcommand the Director runs, for every fleet, because IDs are literal integer arguments |
-| `Skill(cafleet)`, `Skill(cafleet-design-doc)` | Both | The Director and every member | Each loads the installed skills through the Skill tool |
+| `Skill(cafleet)`, `Skill(cafleet-design-doc)` | Both | The Director and design-document team members | Design teams load both installed skills through the Skill tool. Plain CAFleet teams load `cafleet`. |
 | `Read(~/.claude/skills/**)` | Both | The Director and every member | Role and reference pages of an installed skill sit outside the working directory; under a relocated `CLAUDE_CONFIG_DIR`, use that directory's `skills/**` |
 | `Edit`, `Write` | Both | Every member that writes files | A matching entry pre-approves the member's edits; no entry covers a protected path such as `.git` or `.claude` |
 | The `member prompt`, `member exec` and `member press` prefixes under `ask` | Both, optional | The Director | The operator confirms each Director dispatch, including each `member exec` for a member's denied or refused command; `ask` entries outrank allow entries |

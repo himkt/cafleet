@@ -10,4 +10,4 @@ Use the pinned build and installation tasks to embed skills, presets and extensi
 
 Run one command per shell invocation, pass literal IDs and use a file writer for output. Work within the assigned role's scope and the executing backend's host rules. The Director owns lifecycle and Git operations.
 
-Follow the installed CAFleet [member command protocol](../../assets/skills/cafleet/roles/member.md#command-execution) for observed output, including native `! COMMAND` dispatch, and [Reconsider, then route](../../assets/skills/cafleet/roles/member.md#reconsider-then-route) for required command or file-edit denials.
+Follow the installed CAFleet [member command protocol](../../assets/skills/cafleet/SKILL.md#command-execution) for observed output, including native `! COMMAND` dispatch, and [Reconsider, then route](../../assets/skills/cafleet/SKILL.md#reconsider-then-route) for required command or file-edit denials.
