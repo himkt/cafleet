@@ -987,7 +987,7 @@ status,member_id,run_id,owner_epoch,interaction_id,event_id,decision,choice,stag
 
 `status` is `accepted`, `held`, `rejected` or `uncertain`. Decision and choice retain their command values; exactly one of them is non-null. `stage` is `zero_bytes`, `partial`, `submitted` or `unknown`: accepted has `submitted`, held/rejected `zero_bytes`, and uncertainty the observed partial/submitted stage or `unknown`. `output_seq` is an unsigned integer, null when no current sequence can be established. `reason` is a bounded explanation. An accepted reply may use null. Every held, rejected or uncertain reply gives a nonblank reason. An uncertain reply reports its stop cause (§6.9 Stop cause), or `manual_input` when keyboard or pointer input, or failed manual-input accounting, revoked the answer's authority after a written stage.
 
-The runner accepts one answer per episode (§6.9 One answer per episode). Nothing about a response is stored: no input receipt, audit or claim, so `input show` and `input reconcile` have no permission rows.
+The runner tracks one answer per episode in memory (§6.9 One answer per episode). Failures can produce sanitized diagnostics. Only prompt and exec create durable receipts for `input show` and `input reconcile`.
 
 Response text is:
 
@@ -2683,7 +2683,7 @@ Persist a transition, its event and a normal `input_required` inbox message to t
 
 An observed transition carries nullable `episode_seq`, kind, original observation time and immutable evidence. Its commit transaction allocates `event_seq` and allocates or resolves interaction/event/message IDs and produces the final public payload. Idempotence compares these original transition fields, excluding generated IDs and commit timestamps.
 
-The runner writes events and inbox messages through its own database transactions and never depends on its child invoking `cafleet message send`. A persisted notification remains pending through Director absence, a held Director delivery or a fleet with no live member runner. Live events use `notification_state=inbox`; active ownership and the sender/recipient fleet checks remain mandatory. After closure, ordinary observation stops. Exclusive recovery may commit its recovery events as `notification_state=archived`, `message_id=null`, with `archive_reason=member_inactive|fleet_deleted|director_inactive`, retaining the event/interaction history without inserting a message from an inactive sender or claiming Director notification.
+The runner writes events and inbox messages through its own database transactions and never depends on its child invoking `cafleet message send`. A notification stays pending until a poll or attributable full delivery consumes it. A bound Director can receive the notification after the last ordinary runner exits. Live events use `notification_state=inbox`; active ownership and the sender/recipient fleet checks remain mandatory. After closure, ordinary observation stops. Exclusive recovery may commit its recovery events as `notification_state=archived`, `message_id=null`, with `archive_reason=member_inactive|fleet_deleted|director_inactive`, retaining the event/interaction history without inserting a message from an inactive sender or claiming Director notification.
 
 The live runner fills every `event_seq` it materializes; persistence never leaves a slot empty, because a later transition requires the next sequence value. Two delivery records commit as silent archived rows (`notification_state=archived`, `message_id=null`, no inbox message) at their own `event_seq`, with the normal payload built from the record so an idempotent retry compares equal. Both apply only when historical ownership supplies no archive reason, and `duplicate_delivery` takes precedence over `head_not_ready`:
 
@@ -2936,7 +2936,7 @@ Live input authorization distinguishes native-write authority and receipt-only w
 
 A process loss, ownership change or unavailable receipt preserves durable uncertainty. Explicit prompt/exec use generated keys and printed input IDs and require a separate deliberate action.
 
-Native-exec success means submission, not execution success. A pending message keeps `notified_at` unset until the sweep stamps it (§ Runner pending-preview sweep); a consuming poll (§6.3 `message poll`) removes it from preview eligibility. Queueing supplies no new permission event and never closes the native request.
+Native-exec success establishes submission only. Queueing creates no permission event and leaves the native request open. § Message accounting governs preview state, including races with poll.
 
 Screen observation cannot create an atomic native request API: unread child output may race with a write, an unknown CLI can redraw unexpectedly, and a person can type concurrently. The runner therefore guarantees zero ordinary-input bytes for detected and candidate interactions and refuses uncertain states; tested composer profiles bound the remaining race for profile delivery without asserting universal prompt preservation. Release evidence must include this race and preserve uncertainty instead of authorizing a second submission.
 
@@ -2950,7 +2950,7 @@ Apply these rules in order to member sweep previews, `member prompt` and `member
 2. A candidate or open detected interaction queues ordinary input with zero bytes. An obscured interaction remains preserved, and `permission_request`, `question` and `unknown_interaction` are all blocking interactions.
 3. A verified empty composer with the operation's executable plan uses profile delivery without Escape (§ Measured submission plans and settle intervals). The literal must fit the live composer: a preview takes the first rung that fits or holds, and a prompt or exec queues with zero bytes under `composer_too_small`, or `composer_geometry_unavailable` when the screen selects no single `composer.text` rule, until it fits (§ Composer geometry and fit). This includes a working member whose composer row is empty: the native CLI queues the submitted input behind its current turn without interrupting it.
 4. With an executable plan and a busy composer, queue with zero bytes under `composer_busy` and drain by profile delivery when verified empty. On a verified-composer run every preview and queued input waits for a verified empty composer.
-5. With no executable plan for this operation, including when the profile is absent, use delivery fallback. Send Escape, settle 500 ms, write the literal prefix and text, wait for the literal settle interval, then send Enter (`0d`).
+5. With no executable plan for this operation, including when the profile is absent, use delivery fallback. Send Escape, settle 500 ms, write the literal prefix and text, wait for the fallback literal settle interval, then send Enter (`0d`).
 
 | Selection | Bytes | `delivery.method` | Selection reason |
 |---|---|---|---|
