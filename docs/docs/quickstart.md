@@ -101,9 +101,7 @@ See [Director sessions](concepts/director.md#launch-and-register) for other
 agents, model selection, resume options and a separate database example.
 A direct session can create a fleet and receive replies by manual poll.
 
-Keep private notes outside the Director's editor. A preview waiting behind
-an unchanged draft for 10 minutes can be appended and
-[submitted with the draft](concepts/director.md#automatic-submission).
+Keep the Director's chat editor clear for [automatic submission](concepts/director.md#automatic-submission). CAFleet waits for drafts and dialogs to clear.
 
 ## Simple example — invoke from a coding agent
 

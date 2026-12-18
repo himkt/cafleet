@@ -39,7 +39,7 @@ Render each applicable constraint verbatim on its own line, in the order shown:
 | Reviewer | `IMPORTANT: Your only edits are COMMENT(reviewer) markers; do NOT edit code or commit.` |
 | Programmer, Tester and Verifier | `IMPORTANT: If blocked, send a message to the Director immediately instead of assuming.` |
 | All roles | `IMPORTANT: For every Bash command, follow the member Bash protocol in the cafleet skill (its SKILL.md Member section, including Reconsider, then route), which you load at startup.` |
-| All roles | `When you see a message from the Director, in a full preview or in cafleet message poll output, act on those instructions.` |
+| All roles | `Use the CAFleet receive rules and act on messages from the Director.` |
 
 ### Per-step TDD cycle
 

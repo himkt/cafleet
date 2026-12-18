@@ -6,7 +6,7 @@ Register the calling session as Director, then create independent member panes a
 
 `fleet create` overwrites the current Director window/tab name with `cafleet-<fleet_id>-0`, verifies the name and pane location, then atomically registers the Director with that placement and multiplexer server. Every later command drives the multiplexer through the recorded placement. When CAFleet cannot confirm the Director's pane, registration needs one step from you ([Director pane verification](#director-pane-verification)). A naming or verification failure rolls back uncommitted registration and leaves the Director pane running; an applied name remains, and the error identifies the attempted target for inspection. `member create` inherits that Director's backend unless overridden, validates model/effort, native policy and prompt identity before registration, then starts the member's owned PTY runner. A failed member creation rolls back or deregisters its pending member and reports the original cause with any cleanup error ([creation failure compensation](https://github.com/himkt/cafleet/blob/main/SPEC.md#creation-failure-compensation)).
 
-Members send ready, then poll their inbox; the Director can assign a member once its ready arrives.
+Members send `ready` first. The Director can assign work once it receives that message.
 
 ### Director pane verification
 
@@ -77,7 +77,7 @@ Launchability, permission detection, composer input and permission answers have 
 
 ### Consume a runtime event
 
-The Director's poll consumes the inbox record; the Director records the unfinished action at once, then verifies its durable event association with `event show EVENT_ID --json`. It then runs `permission inspect` for a fresh snapshot and answer capability, establishes the operation's arguments, cwd, environment, targets and effects from authorized evidence, and resolves its own session's effective mode: in verified auto mode it decides allow/deny or picks a listed question choice itself; otherwise it obtains your request-specific permission or choice. It answers with a request-bound `permission respond` (`--decision` or `--choice`), or presents that command for you to run; without answer capability the request stays on the member's native surface. Afterward it inspects the durable receipt, actual output and resumed work — a submitted hotkey, closed form or consumed message proves no execution result. Input queued during the request is delivered once it closes and reported as `input_delivery_result` events, with no further send. The [Director consumption contract](https://github.com/himkt/cafleet/blob/main/SPEC.md#director-consumption-and-continuation) and the [permission command contract](https://github.com/himkt/cafleet/blob/main/SPEC.md#permission-commands) own the exact steps, flags and outputs.
+The Director receives the notification and records the unfinished action at once, then verifies its durable event association with `event show EVENT_ID --json`. It then runs `permission inspect` for a fresh snapshot and answer capability, establishes the operation's arguments, cwd, environment, targets and effects from authorized evidence, and resolves its own session's effective mode: in verified auto mode it decides allow/deny or picks a listed question choice itself; otherwise it obtains your request-specific permission or choice. It answers with a request-bound `permission respond` (`--decision` or `--choice`), or presents that command for you to run; without answer capability the request stays on the member's native surface. Afterward it inspects the durable receipt, actual output and resumed work — a submitted hotkey, closed form or consumed message proves no execution result. Input queued during the request is delivered once it closes and reported as `input_delivery_result` events, with no further send. The [Director consumption contract](https://github.com/himkt/cafleet/blob/main/SPEC.md#director-consumption-and-continuation) and the [permission command contract](https://github.com/himkt/cafleet/blob/main/SPEC.md#permission-commands) own the exact steps, flags and outputs.
 
 Runtime events reach the Director through Director delivery under the [Director receive lifecycle](../mixed-backend-team.md#receive-results). Host interruption, goal activation and model consumption timing remain host-owned.
 
@@ -87,18 +87,16 @@ While an interaction is open or a candidate, the runner queues explicit prompt/e
 
 ### Deliver generated input
 
-`cafleet message send` only stores a message; the recipient's own runner types its preview when the member is ready, oldest message first, with no further command from anyone. Queued prompts and native commands go before any preview. The runner chooses how each preview, `member prompt` and `member exec` reaches a wrapped member:
+A successful `cafleet message send` stores the message. The recipient's PTY loop selects the oldest queued message once earlier explicit input has cleared. Messages wait for a supported, verified empty editor. The runner and Director use the same [automatic submission](director.md#automatic-submission) rules.
 
-| Member state | Delivery | Reported method |
-|---|---|---|
-| A detected interaction is open or a candidate, or earlier input is queued | Prompts and native commands queue with no bytes and previews stay pending; the runner retries after the interaction closes or the earlier input finishes | `null` while queued |
-| Verified empty composer and a measured submission plan | The runner stages a preview for [automatic submission](director.md#automatic-submission). Explicit prompts and commands require a complete literal match before Enter | `profile` |
-| Measured submission plan, but a draft or a composer state the runner cannot classify | Waits until the composer empties, then delivered by profile | `null` while queued, then `profile` |
-| No submission plan | Escape, settle, text, settle, Enter | `fallback` |
+| Message state | Recipient action |
+|---|---|
+| `queued` | Wait for delivery or recover through manual polling if the PTY is unavailable. |
+| `sent` | Read the body or follow the fetch notice. Verify any retained draft before submitting or clearing it. |
+| `manual_only` | Retrieve self-sends and partial or uncertain writes with `cafleet message poll MEMBER_ID --json`. Check the editor for partial text. |
+| `completed` | A manual poll already returned the message. Use `cafleet message show MESSAGE_ID --json` to read it again. |
 
-A preview stays pending while the runner's observer, ownership or storage is unavailable, and the runner retries it. A member with no live runner keeps its messages pending until it polls them.
-
-**Reserve `[cafleet #` at the start of a chat draft.** After a quiet second, a verified composer can submit the whole marked draft, including edits, pasted text and previews already polled. Put `> ` before the marker to quote it. [Automatic submission](director.md#automatic-submission) describes timing, holds and recovery. An unconfirmed preview stays pollable. Deduplicate confirmed previews and poll results by message ID.
+An open interaction or uncertain explicit input blocks further injection. Once CAFleet writes a complete message, later queued prompts and commands wait for the staged editor to clear.
 
 For an explicit prompt or native command the runner checks the whole editor before typing and again before Enter. Extra characters or a blank edit row can withhold Enter as `literal_mismatch`. Input arriving between that final check and the key can still join the submission. A retained literal leaves the attempt unconfirmed. An uncertain prompt or native command pauses queued input and previews until the Director reconciles its receipt using pane evidence.
 
@@ -108,24 +106,24 @@ A queued prompt or native command has a five-second deadline once its delivery a
 
 ### Stalled queues
 
-When a queued prompt or native command starts no delivery attempt within 3 minutes of reaching the front of the queue, or a message preview waits 3 minutes behind text in the composer, the Director receives one `input_delivery_stalled` event for it. Time an open interaction blocks the input does not count, because the interaction already has its own event, and neither does time the pane spends too small for the input or below its backend's minimum size. The event carries one instruction: the Director captures the pane and submits or clears the composer's text with `member press`, or asks you to clear or submit it on the member's native surface. When queued input or a message preview instead waits 3 minutes behind an earlier prompt or native command whose delivery is uncertain, the Director receives one `input_delivery_stalled` event that names that uncertain input; the Director inspects it and the pane and settles it with `input reconcile`, after which the waiting input resumes. The [stalled-event contract](https://github.com/himkt/cafleet/blob/main/SPEC.md#input-delivery-stalled-event) owns the exact fields.
+When a queued prompt or native command starts no delivery attempt within 3 minutes of reaching the front of the queue, the Director receives one `input_delivery_stalled` event for it. Time an open interaction blocks the input does not count, because the interaction already has its own event, and neither does time the pane spends too small for the input or below its backend's minimum size. The event carries one instruction: the Director captures the pane and submits or clears the composer's text with `member press`, or asks you to clear or submit it on the member's native surface. When queued input instead waits 3 minutes behind an earlier prompt or native command whose delivery is uncertain, the Director receives one `input_delivery_stalled` event that names that uncertain input; the Director inspects it and the pane and settles it with `input reconcile`, after which the waiting input resumes. The [stalled-event contract](https://github.com/himkt/cafleet/blob/main/SPEC.md#input-delivery-stalled-event) owns the exact fields.
 
 The runner uses bracketed paste when the backend's delivery plan supports it and the child has enabled it. With plain framing, the profile's length limit also applies when choosing a [preview form](#pane-size). An oversized explicit prompt or native command without a safe delivery mechanism is refused before typing.
 
-Delivery fallback can interrupt work, mix text with a human draft, or dismiss a native prompt the runner did not detect, so its previews carry the Escape clause in their header, which tells the member that a rejection the Escape caused did not come from the user. Command output reports status, method and reason; `input show INPUT_ID --json` gives the eventual result and `stop_cause`. An uncertain prompt or native command needs pane evidence and Director reconciliation. The [delivery reporting contract](https://github.com/himkt/cafleet/blob/main/SPEC.md#delivery-reporting) owns exact statuses and reasons.
+For explicit prompts and native commands without a submission plan, fallback sends Escape before typing. This can interrupt work, change a draft or dismiss a native prompt. Command output reports status, method and reason; `input show INPUT_ID --json` gives the eventual result and `stop_cause`. An uncertain prompt or native command needs pane evidence and Director reconciliation. The [delivery reporting contract](https://github.com/himkt/cafleet/blob/main/SPEC.md#delivery-reporting) owns exact statuses and reasons.
 
 ### Pane size
 
-With composer verification, a message whose rendered body is at most 4000 Unicode scalars uses the first eligible form that fits the current pane and framing limit. A longer body starts at Pointer. The preview displays trailing ASCII spaces as `␠` and other trailing whitespace left after the control fold as `\u{hex}`. `message show` and `message poll` preserve the exact stored body.
+When the rendered body fits, the recipient sees a line like this one.
 
-| Form | What the member sees | Member polls |
-|---|---|---|
-| Full | The sender and the whole body: <code>[cafleet #ID from #SENDER] resume your work if something was running &#124; BODY</code> | no |
-| Excerpt | The longest fitting nonempty excerpt, the remaining character count and the `message poll` command | yes |
-| Pointer | The message length and the `message poll` command | yes |
-| Cue | `[cafleet #ID] run cafleet message poll MEMBER_ID --json` | yes |
-| Minimal | `[cafleet #ID]` alone | yes |
+```text
+[cafleet #42 from #3] resume your work if something was running | body: Review the changes
+```
 
-Without composer verification, the runner uses the canonical line, Full for an inline body and Pointer otherwise, substituting Pointer when the plain limit requires it. A Full preview carries the whole message, so the member records it from the pane; once the runner confirms its submission on a run with composer verification, the message is consumed and no poll returns it. Every shorter form asks the member to poll its inbox with `cafleet message poll MEMBER_ID --json` for the full stored text. When no form fits, the preview waits with nothing typed, raises no stalled event and arrives once the pane grows; a prompt or native command that does not fit queues the same way. If the pane shrinks while a line is typed and hides part of it, the runner waits for a fully visible, stable draft before considering Enter. The [bundled profile contract](https://github.com/himkt/cafleet/blob/main/SPEC.md#composer-geometry-and-fit) owns each backend's measured composer size and minimum.
+If the editor or framing limit is too small, CAFleet tries a shorter notice.
 
-For Claude Code, visible status rows below the composer's border can shorten a preview even when the pane size stays the same. The same pre-submit check applies when the status display changes during delivery.
+```text
+[cafleet #42 from #3] resume your work if something was running | fetch: cafleet message show 42 --json
+```
+
+Read the tag immediately after the first ` | `. Use the message ID in the header and your usual database for `show`. This also recovers exact newlines, tabs and trailing spaces from an inline message. When neither form fits, enlarge the pane or use manual polling. [Composer geometry](https://github.com/himkt/cafleet/blob/main/SPEC.md#composer-geometry-and-fit) describes how the visible area is measured.

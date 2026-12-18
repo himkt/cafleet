@@ -18,7 +18,7 @@ Use CAFleet when independent investigation, implementation or review calls for s
 | Spawning | [Spawn Protocol](../../../assets/skills/cafleet/director.md#spawn-protocol) and [Director policy](../../../assets/skills/cafleet/director.md) | Diagnose environment, register the Director and select members/models |
 | Rendering prompts | [Canonical skeleton](../../../assets/skills/cafleet/director.md#canonical-spawn-prompt-skeleton) and [audit convention](../../../assets/skills/cafleet/director.md#member-create--scratch-and-audit-files) | Verify the installed absolute role path and exact heading. Supply core and backend paths, identity, BASE, host prerequisites and verbatim role constraints |
 | For workflows using design-document coordination | [Coordination](../../../assets/skills/cafleet-design-doc/SKILL.md#coordination-protocol) | Adopt this protocol explicitly for workflows that need artifact pointers and paired issue markers. Other teams use ordinary text. |
-| Receiving | [Director wake](../../../assets/skills/cafleet/director.md#director-wake) and [backend notes](../../../assets/skills/cafleet/coding-agents.md) | Record a full preview from the pane and poll once per other preview, keep the composer clear and poll by hand at the manual poll points |
+| Receiving | [Director wake](../../../assets/skills/cafleet/director.md#director-wake) and [backend notes](../../../assets/skills/cafleet/coding-agents.md) | Record inline bodies and fetch exact text by message ID. Keep the editor clear for delivery. |
 | Recovery / finish | [Recovery](../../../assets/skills/cafleet/director.md#recovery) / [Shutdown](../../../assets/skills/cafleet/director.md#shutdown) | Preserve context and tear down owned members before the fleet |
 
 Members open the assigned role section first, load their own backend and required skills through its supported loader, then use supplied host-rule equivalents for absent optional files. Ready is the first operational broker command; prerequisite shell reads may precede it only when shell is the available reader.
@@ -29,7 +29,7 @@ Normalize research/design inputs to their task folder before resolving BASE. Age
 
 Render a compact prompt naming the role file and heading to a unique `.prompts/<member>-<UTC-compact>.md` and preserve that pre-spawn audit input. Leave only `{fleet_id}`, `{member_id}`, `{director_member_id}`, `{coding_agent}` and `{database_url}` for CLI substitution; double other literal braces. A missing BASE follows its guarded inline transport branch.
 
-Send individually to selected recipients. Members poll after ready, before reporting and on each wake whose preview calls for a poll. Ordinary members receive pane previews; the Director follows [Director wake](../../../assets/skills/cafleet/director.md#director-wake). Native shell dispatch returns submission metadata; inspect output and explicitly continue after completion evidence if the host has not resumed the member.
+Send individually to selected recipients. Ordinary members receive pane previews; the Director follows [Director wake](../../../assets/skills/cafleet/director.md#director-wake). Native shell dispatch returns submission metadata; inspect output and explicitly continue after completion evidence if the host has not resumed the member.
 
 ## Worked example: summarize-pr
 
@@ -49,7 +49,7 @@ Suppose this returns fleet 7 and Director 8. From then on, member replies arrive
 
 ### Render and spawn
 
-The prompt names the absolute role file and the exact heading `Summarizer`, installed CAFleet core/backend references and the member role's BASE section, host-rule source, assignment, literal identity placeholders, ready and poll commands, database selection and missing-role handling. Its output scope names the summary artifact; Git and user communication remain Director-owned.
+The prompt names the absolute role file and the exact heading `Summarizer`, installed CAFleet core/backend references and the member role's BASE section, host-rule source, assignment, literal identity placeholders, the ready command, database selection and missing-role handling. Its output scope names the summary artifact; Git and user communication remain Director-owned.
 
 ```bash
 cafleet member create --fleet-id 7 --name summarizer --description "Summarizes a PR diff and three risks" --file /repo/researches/pr-1234/.prompts/summarizer-20260911T100100Z.md --json
@@ -65,4 +65,4 @@ Read and record the completed report, inspect the summary and present it. Record
 
 ### Teardown
 
-After the authorized outcome, run a final poll, delete fleet 7 and confirm it is absent from the active list. Fleet deletion ends each ordinary member as member deletion does, closing its pane, then deregisters the registry while keeping the Director's pane and retaining history. Preserve artifacts and immutable prompt inputs.
+After the authorized outcome, delete fleet 7 and confirm it is absent from the active list. Fleet deletion ends each ordinary member as member deletion does, closing its pane, then deregisters the registry while keeping the Director's pane and retaining history. Preserve artifacts and immutable prompt inputs.

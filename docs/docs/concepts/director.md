@@ -37,13 +37,9 @@ Each launch can host one active fleet at a time. If registration fails, check th
 
 After registration, a Director running an exact native version supported by the bundled profile checks its inbox every 250 ms. It continues receiving messages after the last member exits. CAFleet writes the oldest pending preview as soon as it verifies an empty chat editor.
 
-**Your draft can be sent with a preview.** Keep private notes outside the Director's chat editor. When the same preview waits behind an unchanged, fully visible chat draft for 10 minutes with the cursor at the end, CAFleet appends a space and the longest eligible [preview form](members.md#pane-size) that fits. A change to the draft, a resize, a dialog or moving the cursor away from the end restarts the wait. Shell input and slash commands stay under manual control.
+Directors and members share the same submission checks. CAFleet waits for an empty chat editor, then writes a [body or fetch notice](members.md#pane-size). The message becomes `sent` as soon as the complete text is written. The agent may still be waiting for Enter.
 
-CAFleet presses Enter only when it can verify the whole expected text. In an empty editor that is the preview CAFleet wrote. After an append it is the original draft plus the space and preview. Editing the result prevents submission while the text differs. A manually typed `[cafleet #` prefix alone cannot trigger Enter in the Director. [Member editors](members.md#deliver-generated-input) have their own reserved prefix.
-
-The text, cursor and geometry must stay stable for one second. Mouse movement restarts that second even if the agent leaves the screen unchanged. After a keystroke, click, drag or scroll, CAFleet waits for fresh output before checking the editor again. A poll leaves an already visible preview eligible for submission. Check the underlying message and permissions before acting.
-
-A manual Enter or an automatic Enter that may have reached the agent suppresses another automatic submit for that draft. CAFleet retries Enter once after another quiet second only if the first attempt wrote zero bytes. Inspect and submit or clear any retained draft. An uncertain preview stays available for polling.
+CAFleet presses Enter only for the unchanged text it wrote after one second with stable text, cursor and geometry. Dialogs, resizing and mouse motion restart the wait. Editing or manually submitting the draft cancels automatic submission. If the first Enter wrote zero bytes, CAFleet retries once after another quiet second. Inspect and submit or clear any retained draft before the next message can arrive.
 
 ## Manual polling
 
@@ -53,6 +49,6 @@ Run `cafleet doctor` to check the active fleet's Director delivery and geometry.
 cafleet message poll 42 --json --database-url sqlite:////tmp/director-example.db
 ```
 
-A poll consumes all pending messages and leaves any visible draft in place. Match previews and poll results by message ID. Use `cafleet message show MESSAGE_ID --json` to recover a known body. See [Receive results](../mixed-backend-team.md#receive-results) for the Director's review procedure.
+A poll consumes `queued` and `manual_only` messages. Use `cafleet message show MESSAGE_ID --json` with the same database to recover a `sent` message. See [Receive results](../mixed-backend-team.md#receive-results) for the Director's review procedure.
 
 Exiting the Director leaves members and the inbox intact. Keep the original IDs for polling, member commands and [teardown](members.md#teardown). A fresh launch receives automatic previews only for a fleet it creates. If forced termination leaves the outer shell in raw mode, run `stty sane` there.

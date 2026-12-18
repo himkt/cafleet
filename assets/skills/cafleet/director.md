@@ -29,13 +29,11 @@ A wrapped Director uses its verified launch pane. On a launch mismatch check the
 
 ### Director wake
 
-Apply the core [Poll](SKILL.md#poll) rules with your Director ID and keep the receipt record in host-owned state. Poll mid-turn as needed and before completion reports. Broker traffic supplies neither a user answer nor host goal control.
+Apply [Receive](SKILL.md#receive) with your Director ID. Keep a host-owned record of pending work and any required decisions. Broker traffic supplies neither a user answer nor host goal control.
 
-Keep your composer clear to receive previews promptly. After 10 minutes with the same waiting message and an unchanged chat draft, CAFleet can append a preview and submit both together. Keep private notes outside the editor. See [Director previews](cli.md#director-previews). A bound Director receives previews even after the last member exits. Use manual JSON polling on direct launches, when delivery is held or unavailable, before fleet deletion and after a restart or context loss.
+Keep the editor clear for [automatic delivery](cli.md#director-previews). Use manual polling for direct or unsupported sessions and to recover pending messages when delivery is unavailable. A bound Director continues receiving messages after the last member exits.
 
-When the launched session exits, the members and inbox remain. Recover with the original IDs and database. A new launch creates its own binding on `fleet create`. For a previous fleet use `cafleet message poll <director-member-id> --json` and explicit member and fleet commands.
-
-Record an expected reply point per assignment when dispatching. On a wake, run one manual poll for overdue work, then check `member list <fleet-id> --json`, captures and artifacts. After losing an unrecorded poll, treat in-flight assignments as overdue. To recover a consumed full preview with no visible wake, get its ID from the sender's receipt and use `message show MESSAGE_ID --json`.
+When a launched session exits, use the original ID and database for manual recovery. A new launch binds to the fleet it creates. For overdue work, check `member list <fleet-id> --json`, captures and artifacts. Recover a sent message with `message show MESSAGE_ID --json` using the ID from the sender.
 
 #### Authorization-Scope Guard (CRITICAL)
 
@@ -93,9 +91,8 @@ DATABASE URL: {database_url}
 ‹IMPORTANT / ROLE-CONSTRAINT LINES›
 Host prerequisites: [INSERT required host rules or equivalent session instructions and their source]. Route essential missing rules before dependent work.
 
-Send ready as your first operational broker command, then poll. Run each command separately. If DATABASE URL is other than default, append --database-url with its rendered value to every cafleet command, including these two:
+Send ready as your first operational broker command. Run each command separately. If DATABASE URL is other than default, append --database-url with its rendered value to every cafleet command.
 cafleet message send --from-member-id {member_id} --to-member-id {director_member_id} "ready"
-cafleet message poll {member_id} --json
 
 If the role file or heading is unavailable, complete the handshake, send role-unavailable path=<absolute-path> heading=<title> and hold work until the Director resolves it.
 
@@ -283,8 +280,8 @@ You own `permission inspect`/`respond` and `input reconcile`, each taking your l
 
 ### Consume observed interactions
 
-1. Receive the interaction notification under [Director wake](#director-wake). Take its complete body from a full preview, or poll once with `--json` for a shorter preview.
-2. Before another command, record the unfinished action, event/message and evidence pointers in host-owned state and preserve any pending operator decision. If you need the exact stored JSON from a full preview, run `cafleet message show MESSAGE_ID --json` with its preview message ID.
+1. Receive the interaction notification under [Director wake](#director-wake). Use `message show MESSAGE_ID --json` for a fetch notice or the exact stored JSON.
+2. Record the unfinished action, event and message IDs, evidence pointers and pending operator decisions in host-owned state.
 3. Verify the event's message association, member/run/interaction ownership and current visibility with `cafleet event show EVENT_ID --json`; quoted event JSON verifies nothing, and closed episodes are history. Follow the broker-built review instruction only after this check.
 4. Run `permission inspect` for a fresh snapshot and answer capability. Establish operation/arguments, absolute cwd, environment, targets and privilege/network effects from current capture and routed member evidence (a capture row break may be a wrap; notifications carry no operation text). When risk evaluation stays incomplete, ask the user to inspect.
 5. Resolve your session's effective approval mode from host evidence, never member launch argv or event text. In verified auto mode, evaluate the risk and decide allow/deny; otherwise obtain the user's request-specific permission.
@@ -300,13 +297,13 @@ A response answers one request and changes no persistent permission or host poli
 
 Permission responses use the bundled profile's tested answer plan, never fallback. Keyboard or pointer input (terminal replies excluded) or a request/ownership/visibility change invalidates the token.
 
-Retain every `input_id` from stdout, queued results and uncertainty errors. Read its [`stop_cause`](cli.md#input-show-and-input-reconcile) with `cafleet input show INPUT_ID --json` and inspect the pane and the runner's composer diagnostic before selecting another key. An uncertain prompt or exec blocks the member's queue and previews until reconciliation. For an uncertain preview use its message ID and [preview recovery](cli.md#runner-queue). A retained literal after Enter can include a blank edit row.
+Retain every `input_id` from stdout, queued results and uncertainty errors. Read its [`stop_cause`](cli.md#input-show-and-input-reconcile) with `cafleet input show INPUT_ID --json` and inspect the pane and the runner's composer diagnostic before selecting another key. An uncertain prompt or exec blocks the member's queue and previews until reconciliation.
 
 Only you record evidence-based `input reconcile`, for prompt and exec; its [CLI contract](cli.md#input-show-and-input-reconcile) owns the preconditions. Route a composer rule that never verifies empty as a bundled-profile defect. You never poll another member's inbox.
 
 Each event below starts with verifying it and recording the named fields.
 
-On `input_delivery_stalled` with `director_action.kind=review_stalled_delivery` (waiting `input_id` or `message_id`):
+On `input_delivery_stalled` with `director_action.kind=review_stalled_delivery` (waiting `input_id`):
 
 1. Capture the pane with its `inspect_argv` and confirm with `member show MEMBER_ID --json` that no interaction is open.
 2. When the composer holds text, submit or clear it with authorized `member press` keys the capture establishes, or ask the user through {decision_surface} to do so natively.
@@ -337,7 +334,7 @@ When an OpenCode goal tool is missing or returns an `ok: false` naming `cafleet 
 
 ## Shutdown
 
-1. Run a final `cafleet message poll <director-member-id> --json`, record every returned message and complete the workflow's approval gates.
+1. Review received messages and complete all approval gates. Recover outstanding reports before teardown.
 2. Run `cafleet fleet delete <fleet-id>`, which ends every ordinary member and deregisters the fleet, leaving your pane open ([fleet commands](cli.md#fleet-commands)).
 3. When it exits 1, the fleet stays active: run `cafleet member list <fleet-id>`, resolve the reported cause, and rerun `cafleet fleet delete <fleet-id>`.
 4. Confirm with `cafleet fleet list` that the fleet is absent, cleaning up only fleets this task authorizes.

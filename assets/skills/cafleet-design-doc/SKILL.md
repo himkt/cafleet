@@ -58,7 +58,7 @@ Reviewer tags are `[COMPLIANCE]` (requirement or template violation), `[GAP]` (m
 
 ### Payload exemptions
 
-Send full payloads for these exchanges using the [CAFleet send and poll rules](../cafleet/SKILL.md#send-unicast), with `--file` for long bodies and `--json` for full reads:
+Send full payloads for these exchanges using the [CAFleet send and receive rules](../cafleet/SKILL.md#send-unicast), with `--file` for long bodies and `--json` for full reads:
 
 - **Create clarification**: the Drafter's questions and Director's faithful answer relay before the fresh draft. The Drafter may keep clarification artifacts under hidden BASE paths.
 - **Execute tool discovery**: the Verifier's initial tool, MCP and skill inventory after the startup handshake.

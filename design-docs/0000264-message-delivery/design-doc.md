@@ -1,7 +1,7 @@
 # Message Delivery Through Existing PTY Loops
 
 **Status**: In Progress
-**Progress**: 2/3 tasks complete
+**Progress**: 3/3 tasks complete
 **Last Updated**: 2026-12-18
 
 ## Overview
@@ -12,9 +12,9 @@ Routine agent delivery uses the PTY loop, with `show` to retrieve a body when a 
 
 ## Success Criteria
 
-- [ ] Both PTY loops use one message delivery path. Ordinary messages arrive in recipient order without polling, and long messages arrive with a working command for retrieving the exact body.
-- [ ] A complete literal write marks the row sent before Enter. Zero-byte, partial-write, poll-race, editor-change and dialog scenarios follow the rules below in both loops.
-- [ ] The implementation has a negative net production line delta against `c426f60a` and removes message-specific submission accounting from both loops. Explicit input receipts and permission handling retain their behavior.
+- [x] Both PTY loops use one message delivery path. Ordinary messages arrive in recipient order without polling, and long messages arrive with a working command for retrieving the exact body.
+- [x] A complete literal write marks the row sent before Enter. Zero-byte, partial-write, poll-race, editor-change and dialog scenarios follow the rules below in both loops.
+- [x] The implementation has a negative net production line delta against `c426f60a` and removes message-specific submission accounting from both loops. Explicit input receipts and permission handling retain their behavior.
 
 ---
 
@@ -71,4 +71,12 @@ Remove the preview ladder, typing reservations, preview-specific post-Enter veri
 
 ### Step 3: Verify the reduction and update the workflow
 
-- [ ] Update the CLI, runtime specification and shipped skills to describe automatic delivery and manual recovery. Run `mise //:test` and `mise //:lint`. Compare added and deleted production lines against `c426f60a` across all affected runtime, broker, CLI, schema and bundled configuration code, including production sections in mixed test files. Exclude tests, fixtures and prose. Require strictly more deletions than additions before proceeding. <!-- completed: -->
+- [x] Update the CLI, runtime specification and shipped skills to describe automatic delivery and manual recovery. Run `mise //:test` and `mise //:lint`. Compare added and deleted production lines against `c426f60a` across all affected runtime, broker, CLI, schema and bundled configuration code, including production sections in mixed test files. Exclude tests, fixtures and prose. Require strictly more deletions than additions before proceeding. <!-- completed: 2026-12-18T20:23 -->
+
+## Verification
+
+- `mise //:test` with four test threads passed 1,526 tests with 11 ignored. The full suite requires access to local sockets and process information. Both PTY harnesses exercise delivery and dialogs. The retry scenario advances the test clock explicitly between inspections.
+- `mise //:lint`, `mise //:build` and `mise //docs:build` passed.
+- The release CLI used a temporary database with a space in its path and an isolated agent home. Fresh setup, untouched rejection of the prior application ID at the same release, exact 16,018-byte retrieval by ID, concurrent manual recovery and roster timestamps passed.
+- Against `c426f60a`, production changes added 760 lines and removed 2,610, a net reduction of 1,850. Compare each changed Rust file after removing test-only code, blank lines and comment lines. Include the executable SQL block from SPEC §8 and bundled configuration, including preset front matter. Exclude prose and fixtures. Count unmatched lines per file with Python's `difflib.SequenceMatcher` with `autojunk=False`.
+- PTY tests use controlled native screen and write fixtures. The live fleet remained on its installed version throughout the change.

@@ -31,7 +31,7 @@ Render each applicable constraint verbatim on its own line, in the order shown:
 | Fresh Drafter | `Send your questions to the Director who will relay them to the user.` |
 | Fresh Drafter | `Do NOT create any design document file until you have received answers.` |
 | Reviewer | `IMPORTANT: Your only edits are COMMENT(reviewer) markers in the design document.` |
-| All roles | `When you see a message from the Director, in a full preview or in cafleet message poll output, act on those instructions.` |
+| All roles | `Use the CAFleet receive rules and act on messages from the Director.` |
 
 ## Drafter
 
