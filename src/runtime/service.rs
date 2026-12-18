@@ -3902,6 +3902,7 @@ pub(crate) mod test_support {
             screens: FakeInput,
             pub(crate) written: Vec<u8>,
             pub(crate) write_limit: Option<usize>,
+            pub(crate) refuse_paste_close: bool,
             pub(crate) before_next_write: Option<Box<dyn FnOnce() -> io::Result<()>>>,
             redraw: Option<(Vec<u8>, Vec<u8>)>,
             interrupt: Option<(Vec<u8>, Vec<u8>)>,
@@ -3955,6 +3956,9 @@ pub(crate) mod test_support {
             fn try_write(&mut self, bytes: &[u8]) -> io::Result<usize> {
                 if let Some(before) = self.before_next_write.take() {
                     before()?;
+                }
+                if self.refuse_paste_close && bytes == b"\x1b[201~" {
+                    return Ok(0);
                 }
                 let bytes = &bytes[..self.write_limit.map_or(bytes.len(), |n| n.min(bytes.len()))];
                 if bytes.is_empty() {
@@ -4424,6 +4428,7 @@ pub(crate) mod test_support {
                     screens: FakeInput::default(),
                     written: Vec::new(),
                     write_limit: None,
+                    refuse_paste_close: false,
                     before_next_write: None,
                     redraw,
                     interrupt: None,
@@ -4699,10 +4704,12 @@ pub(crate) mod test_support {
                 crate::broker::send_message(&mut self.fixture.conn, director, member, body).unwrap()
             }
 
-            /// The preview line the sweep types for the message with this body.
-            pub(crate) fn preview_line(&self, body: &str) -> String {
+            pub(crate) fn message_line(&self, body: &str) -> String {
                 let message = self.message(body);
-                crate::runtime::preview::canonical_preview_line(&message)
+                format!(
+                    "[cafleet #{} from #{}] resume your work if something was running | body: {body}",
+                    message.message_id, message.from_member_id,
+                )
             }
 
             pub(crate) fn message(&self, body: &str) -> crate::broker::MessageRecord {
@@ -4732,28 +4739,8 @@ pub(crate) mod test_support {
                     .unwrap_or_else(|| panic!("the child received {text:?}"))
             }
 
-            pub(crate) fn notified(&self, body: &str) -> bool {
-                self.fixture
-                    .conn
-                    .query_row(
-                        "SELECT notified_at IS NOT NULL FROM messages WHERE text=?1",
-                        [body],
-                        |row| row.get(0),
-                    )
-                    .unwrap()
-            }
-
-            /// The message's `status_state`, and whether its `status_timestamp` is its
-            /// `notified_at`, as a consuming stamp sets it.
-            pub(crate) fn status(&self, body: &str) -> (String, bool) {
-                self.fixture
-                    .conn
-                    .query_row(
-                        "SELECT status_state, status_timestamp IS notified_at FROM messages WHERE text=?1",
-                        [body],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .unwrap()
+            pub(crate) fn message_status(&self, body: &str) -> crate::broker::MessageStatus {
+                self.message(body).status
             }
 
             /// The messages the run's member polls now, consuming them.
@@ -4765,54 +4752,12 @@ pub(crate) mod test_support {
                 .unwrap()
             }
 
-            pub(crate) fn typings(&self, body: &str) -> i64 {
-                self.fixture
-                    .conn
-                    .query_row(
-                        "SELECT preview_typings FROM messages WHERE text=?1",
-                        [body],
-                        |row| row.get(0),
-                    )
-                    .unwrap()
-            }
-
-            pub(crate) fn set_typings(&self, body: &str, typings: i64) {
-                self.fixture
-                    .conn
-                    .execute(
-                        "UPDATE messages SET preview_typings=?2 WHERE text=?1",
-                        rusqlite::params![body, typings],
-                    )
-                    .unwrap();
-            }
-
-            /// Consumes every message pending for the member, as its `message poll` does.
-            pub(crate) fn poll_all(&self) {
-                self.fixture
-                    .conn
-                    .execute(
-                        "UPDATE messages SET status_state='completed' WHERE to_member_id=?1",
-                        [self.fixture.run.member_id],
-                    )
-                    .unwrap();
-            }
-
             /// Switches how the synthetic child paints text it receives from now on.
             pub(crate) fn set_paint(&self, paint: Paint) {
                 self.paint
                     .as_ref()
                     .expect("a synthetic runner paints")
                     .set(paint);
-            }
-
-            /// The cause kinds of the delivery results that name the message with this body.
-            pub(crate) fn result_causes(&self, body: &str) -> Vec<Option<String>> {
-                let message_id = self.message(body).message_id;
-                self.payloads("input_delivery_result")
-                    .into_iter()
-                    .filter(|payload| payload["message_id"] == message_id)
-                    .map(|payload| payload["cause"]["kind"].as_str().map(str::to_owned))
-                    .collect()
             }
 
             pub(crate) fn payloads(&self, kind: &str) -> Vec<serde_json::Value> {
@@ -4841,11 +4786,6 @@ pub(crate) mod test_support {
                     .unwrap()
                     .collect::<rusqlite::Result<_>>()
                     .unwrap()
-            }
-
-            /// When the run-wide sweep backoff next allows a sweep, once a failed attempt armed it.
-            pub(crate) fn sweep_backoff_until(&self) -> Option<Instant> {
-                self.turns.preview_sweep.backoff_until
             }
 
             pub(crate) fn eligibility(&self) -> InputEligibility {
@@ -6257,191 +6197,179 @@ mod tests {
         }
     }
 
-    mod marked_preview_scenarios {
+    mod message_delivery {
+        use crate::broker::MessageStatus::{Completed, ManualOnly, Queued, Sent};
         use crate::runtime::service::test_support::scenario::*;
         use std::time::Duration;
 
-        const BODY: &str = "a preview the pane first clips";
-        const NEWER: &str = "a preview behind the staged head";
+        const BODY: &str = "first message";
+        const NEXT: &str = "next message";
 
         fn staged(paint: Paint) -> Runner {
             let mut runner = Runner::preview_runner(paint);
-            runner.settle();
             runner.step(Step::Message(BODY));
-            runner.run_for(Duration::from_secs(5));
-            assert_eq!(runner.typed(&runner.preview_line(BODY)), 1);
-            assert!(!runner.child.written.ends_with(b"\r"));
-            assert!(!runner.notified(BODY));
-            assert!(runner.result_causes(BODY).is_empty());
+            runner.run_for(Duration::from_millis(400));
+            assert_eq!(runner.child.written, runner.message_line(BODY).as_bytes());
+            assert_eq!(runner.message_status(BODY), Sent);
             runner
         }
 
         #[test]
-        fn a_marked_preview_waits_for_full_rendering_without_a_timeout() {
-            for paint in [Paint::Clipped, Paint::Empty, Paint::Unrelated] {
-                let mut runner = staged(paint);
-                runner.clock.advance(Duration::from_secs(121));
-                runner.run_for(Duration::from_secs(1));
-                assert_eq!(runner.typings(BODY), 1);
-                assert!(!runner.child.written.ends_with(b"\r"));
-                runner.repaint(Paint::Whole);
-                runner.run_for(Duration::from_secs(3));
-                assert_eq!(runner.status(BODY), ("completed".into(), true));
-                assert!(runner.child.written.ends_with(b"\r"));
-                assert_eq!(runner.typed(&runner.preview_line(BODY)), 1);
-            }
-        }
-
-        #[test]
-        fn a_poll_preserves_staged_text_and_the_late_submit_preserves_the_poll() {
-            let mut runner = staged(Paint::Clipped);
-            runner.poll_all();
-            let polled = runner.message(BODY);
-            runner.step(Step::Message(NEWER));
-            runner.run_for(Duration::from_secs(5));
-            assert_eq!(runner.typings(NEWER), 0);
-            runner.repaint(Paint::Whole);
-            runner.run_for(Duration::from_millis(1500));
-            assert!(runner.child.written.contains(&b'\r'));
-            assert_eq!(runner.status(BODY), ("completed".into(), false));
-            assert_eq!(
-                runner.message(BODY).status_timestamp,
-                polled.status_timestamp
-            );
-            assert!(!runner.notified(BODY));
-            assert!(runner.result_causes(BODY).is_empty());
-            runner.run_for(Duration::from_secs(5));
-            assert!(runner.notified(NEWER));
-        }
-
-        #[test]
-        fn clearing_a_rendered_draft_ends_typing_and_preserves_the_body_for_poll() {
-            let mut runner = staged(Paint::Contradicting);
-            runner.repaint(Paint::Empty);
-            runner.run_for(Duration::from_secs(5));
-            assert_eq!(runner.typings(BODY), 1);
-            assert!(runner.notified(BODY));
-            assert_eq!(
-                runner.result_causes(BODY),
-                [Some("literal_mismatch".to_string())]
-            );
-            assert_eq!(runner.poll().len(), 1);
-        }
-
-        #[test]
-        fn a_manual_submit_before_rendering_prevents_a_second_enter() {
-            let mut runner = staged(Paint::Clipped);
-            runner.step(Step::Type(b"\r"));
-            runner.run_for(Duration::from_secs(1));
-            let mut draft = runner.preview_line(BODY);
-            draft.push_str(" edited");
-            runner.child.draw(
-                format!("\x1b[23;1H\x1b[2KSynthetic input: {draft}\r\n\x1b[2KState end")
-                    .into_bytes(),
-            );
-            runner.run_for(Duration::from_secs(4));
-            assert_eq!(
-                runner.child.written.iter().filter(|&&b| b == b'\r').count(),
-                1
-            );
-            assert!(runner.notified(BODY));
-            assert_eq!(runner.poll().len(), 1);
-        }
-
-        #[test]
-        fn an_edited_marker_still_submits_but_does_not_consume_the_message() {
-            let mut runner = staged(Paint::Clipped);
-            runner.set_paint(Paint::Whole);
-            runner.step(Step::Type(b"x"));
-            runner.run_for(Duration::from_secs(4));
-            assert!(runner.child.written.ends_with(b"x\r"));
-            assert!(runner.notified(BODY));
-            assert_eq!(runner.poll().len(), 1);
-        }
-
-        #[test]
-        fn an_edited_bracketed_preview_waits_for_paste_mode_to_return() {
-            let mut runner = Runner::synthetic_with(
-                std::rc::Rc::new(std::cell::Cell::new(Paint::Whole)),
-                |composer| {
-                    composer["submission"]["prompt"]["literal_framing"] = "bracketed_paste".into();
-                },
-            );
-            runner
-                .transport
-                .resize(
-                    &mut runner.child,
-                    crate::runtime::TerminalSize {
-                        rows: 24,
-                        cols: 160,
-                    },
-                )
-                .unwrap();
-            runner.clear_synthetic_screen();
-            runner.child.draw(b"\x1b[?2004h".to_vec());
-            runner.settle();
-            runner.step(Step::Message("edit"));
-            runner.run_for(Duration::from_millis(1400));
-            assert!(runner.child.written.starts_with(b"\x1b[200~"));
-            runner.child.draw(b"\x1b[?2004l".to_vec());
-            runner.step(Step::Type(b"x"));
-            runner.run_for(Duration::from_secs(4));
-            assert!(runner.child.written.ends_with(b"x"));
-            assert!(runner.notified("edit"));
-            runner.child.draw(b"\x1b[?2004h".to_vec());
+        fn a_sent_draft_waits_for_render_and_quiet_before_enter_and_preserves_fifo() {
+            let mut runner = staged(Paint::Empty);
+            let first = runner.message(BODY);
+            runner.step(Step::Message(NEXT));
             runner.run_for(Duration::from_secs(3));
-            assert!(runner.child.written.ends_with(b"x\r"));
-            assert_eq!(runner.poll().len(), 1);
+            assert_eq!(runner.child.written, runner.message_line(BODY).as_bytes());
+            assert_eq!(runner.message_status(NEXT), Queued);
+            runner.repaint(Paint::Whole);
+            runner.run_for(Duration::from_millis(900));
+            assert_eq!(runner.child.written, runner.message_line(BODY).as_bytes());
+            runner.run_for(Duration::from_secs(4));
+            let expected = format!("{}\r{}\r", runner.message_line(BODY), runner.message_line(NEXT));
+            assert_eq!(runner.child.written, expected.as_bytes());
+            assert_eq!(runner.message(BODY), first);
+            assert_eq!(runner.message_status(NEXT), Sent);
+            assert!(runner.poll().is_empty());
         }
 
         #[test]
-        fn a_positive_short_write_stops_the_preview_even_if_the_prefix_is_complete() {
+        fn an_overflow_notice_retrieves_the_exact_sent_body() {
+            use crate::cli::test_support::CAPTURED_OUTPUT;
+
+            const LONG: &str = "日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語\nsecond line \x1b \"quoted\"";
             let mut runner = Runner::preview_runner(Paint::Whole);
-            runner.child.write_limit = Some(20);
-            runner.step(Step::Message(BODY));
-            runner.run_for(Duration::from_secs(6));
-            assert_eq!(
-                runner.child.written,
-                runner.preview_line(BODY).as_bytes()[..20]
+            runner.step(Step::Message(LONG));
+            runner.run_for(Duration::from_secs(4));
+
+            let message = runner.message(LONG);
+            let expected = format!(
+                "[cafleet #{} from #{}] resume your work if something was running | fetch: cafleet message show {} --json\r",
+                message.message_id, message.from_member_id, message.message_id
             );
-            assert_eq!(runner.typings(BODY), 1);
-            assert!(runner.notified(BODY));
-            assert_eq!(runner.poll().len(), 1);
+            assert_eq!(runner.child.written, expected.as_bytes());
+            assert_eq!(message.status, Sent);
+            let url = format!("sqlite:///{}", runner.fixture.conn.path().unwrap());
+            let id = message.message_id.to_string();
+            CAPTURED_OUTPUT.with(|output| {
+                assert!(output.replace(Some(String::new())).is_none());
+            });
+            let result = crate::cli::run_args(
+                ["cafleet", "--database-url", &url, "message", "show", &id, "--json"]
+                    .map(std::ffi::OsString::from),
+            );
+            let output = CAPTURED_OUTPUT.with(|output| output.take().unwrap());
+            result.unwrap();
+            let fetched: serde_json::Value = serde_json::from_str(&output).unwrap();
+            assert_eq!(fetched["message"]["text"], LONG);
+            assert_eq!(fetched["message"]["status_state"], "sent");
         }
 
         #[test]
-        fn a_busy_zero_byte_release_retries_before_the_next_preview() {
+        fn a_poll_before_the_pane_becomes_available_prevents_literal_injection() {
             let mut runner = Runner::preview_runner(Paint::Whole);
-            runner.settle();
+            runner.step(Step::HoldPane);
             runner.step(Step::Message(BODY));
-            for _ in 0..1000 {
-                runner.turn();
-                if runner.typings(BODY) == 1 {
-                    break;
+            runner.run_for(Duration::from_secs(1));
+            assert!(runner.child.written.is_empty());
+            let records = runner.poll();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].status, Completed);
+            runner.step(Step::ReleasePane);
+            runner.run_for(Duration::from_secs(3));
+            assert!(runner.child.written.is_empty());
+            assert_eq!(runner.message(BODY), records[0]);
+        }
+
+        #[test]
+        fn a_zero_byte_literal_keeps_the_head_queued_and_a_short_literal_is_recoverable() {
+            for (limit, status) in [(0, Queued), (20, ManualOnly)] {
+                let mut runner = Runner::preview_runner(Paint::Whole);
+                runner.child.write_limit = Some(limit);
+                runner.step(Step::Message(BODY));
+                runner.run_for(Duration::from_secs(3));
+                let literal = runner.message_line(BODY);
+                assert_eq!(runner.child.written, literal.as_bytes()[..limit], "{limit}");
+                assert_eq!(runner.message_status(BODY), status, "{limit}");
+                runner.child.write_limit = None;
+                if limit == 0 {
+                    runner.run_for(Duration::from_secs(4));
+                    assert_eq!(runner.child.written, format!("{literal}\r").as_bytes());
+                    assert_eq!(runner.message_status(BODY), Sent);
+                } else {
+                    let polled = runner.poll();
+                    assert_eq!(polled.len(), 1);
+                    assert_eq!(polled[0].text, BODY);
+                    runner.run_for(Duration::from_secs(3));
+                    assert_eq!(runner.child.written, literal.as_bytes()[..limit]);
                 }
             }
-            assert_eq!(runner.typings(BODY), 1);
-            assert!(runner.child.written.is_empty());
-            let other = rusqlite::Connection::open(runner.fixture.conn.path().unwrap()).unwrap();
-            other.execute_batch("BEGIN IMMEDIATE").unwrap();
-            runner.step(Step::Type(b"x"));
-            runner.run_for(Duration::from_secs(2));
-            assert_eq!(runner.child.written, b"x");
-            assert_eq!(runner.typings(BODY), 1);
-            assert!(!runner.notified(BODY));
-            other.execute_batch("ROLLBACK").unwrap();
-            runner.run_for(Duration::from_secs(2));
-            assert_eq!(runner.typings(BODY), 0);
-            runner.step(Step::Type(b"\r"));
-            runner.run_for(Duration::from_secs(5));
-            assert_eq!(runner.typed(&runner.preview_line(BODY)), 1);
-            assert_eq!(runner.status(BODY), ("completed".into(), true));
-            assert!(runner.result_causes(BODY).is_empty());
         }
 
         #[test]
-        fn a_zero_byte_enter_gets_one_retry_after_another_quiet_interval() {
-            let mut runner = staged(Paint::Clipped);
+        fn an_edit_disarms_enter_and_occupies_the_editor_until_it_clears() {
+            let mut runner = staged(Paint::Whole);
+            let literal = runner.message_line(BODY);
+            runner.step(Step::Type(b"x"));
+            runner.step(Step::Message(NEXT));
+            runner.run_for(Duration::from_secs(4));
+            assert_eq!(runner.child.written, format!("{literal}x").as_bytes());
+            assert_eq!(runner.message_status(BODY), Sent);
+            assert_eq!(runner.message_status(NEXT), Queued);
+            runner.repaint(Paint::Empty);
+            runner.run_for(Duration::from_millis(400));
+            assert_eq!(runner.message_status(NEXT), Sent);
+            assert_eq!(runner.typed(&runner.message_line(NEXT)), 1);
+        }
+
+        #[test]
+        fn later_explicit_input_yields_to_the_staged_messages_enter() {
+            let mut runner = staged(Paint::Empty);
+            let literal = runner.message_line(BODY);
+            runner.step(Step::Prompt {
+                key: "prompt:after-message",
+                literal: "later explicit prompt",
+            });
+            runner.run_for(Duration::from_secs(2));
+            assert_eq!(runner.child.written, literal.as_bytes());
+            runner.repaint(Paint::Whole);
+            runner.run_for(Duration::from_secs(5));
+            assert_eq!(
+                runner.child.written,
+                format!("{literal}\rlater explicit prompt\r").as_bytes()
+            );
+            assert_eq!(runner.message_status(BODY), Sent);
+        }
+
+        #[test]
+        fn an_unfinishable_paste_leaves_the_message_manual_only() {
+            use crate::runtime::TerminalSize;
+            use std::cell::Cell;
+            use std::rc::Rc;
+
+            for (name, limit) in [("split opener", 2), ("failed close", 12)] {
+                let mut runner = Runner::synthetic_with(Rc::new(Cell::new(Paint::Whole)), |composer| {
+                    composer["submission"]["prompt"]["literal_framing"] = "bracketed_paste".into();
+                });
+                runner.transport.resize(&mut runner.child, TerminalSize { rows: 24, cols: 160 }).unwrap();
+                runner.clear_synthetic_screen();
+                runner.child.draw(b"\x1b[?2004h".to_vec());
+                runner.settle();
+                runner.child.write_limit = Some(limit);
+                runner.child.refuse_paste_close = limit >= 6;
+                runner.step(Step::Message(BODY));
+                let failure = (0..1000)
+                    .find_map(|_| runner.try_turn().err())
+                    .expect("an unfinishable paste fails the relay");
+                assert_eq!(runner.child.written.len(), limit, "{name}: {failure}");
+                assert_eq!(runner.message_status(BODY), ManualOnly, "{name}");
+                assert_eq!(runner.poll()[0].text, BODY, "{name}");
+            }
+        }
+
+        #[test]
+        fn a_zero_byte_enter_gets_one_retry_after_fresh_verification_and_quiet() {
+            let mut runner = staged(Paint::Empty);
             runner.repaint(Paint::Whole);
             let attempted = std::rc::Rc::new(std::cell::Cell::new(false));
             let signal = attempted.clone();
@@ -6449,27 +6377,15 @@ mod tests {
                 signal.set(true);
                 Err(std::io::ErrorKind::WouldBlock.into())
             }));
-            runner.run_for(Duration::from_millis(1800));
+            runner.run_for(Duration::from_millis(1500));
             assert!(attempted.get());
             assert!(!runner.child.written.ends_with(b"\r"));
-            runner.run_for(Duration::from_secs(3));
-            assert!(runner.child.written.ends_with(b"\r"));
-            assert_eq!(runner.status(BODY), ("completed".into(), true));
-        }
-
-        #[test]
-        fn a_manual_marker_submits_without_an_inbox_record() {
-            let mut runner = Runner::preview_runner(Paint::Whole);
-            runner.settle();
-            let draft = crate::coding_agent::catalog::test_support::synthetic_composer_echo(
-                "[cafleet #example",
-            );
-            runner.child.draw(draft);
-            runner.run_for(Duration::from_millis(950));
-            assert!(runner.child.written.is_empty());
-            runner.run_for(Duration::from_secs(3));
-            assert_eq!(runner.child.written, b"\r");
-            assert!(runner.payloads("input_delivery_result").is_empty());
+            runner.repaint(Paint::Whole);
+            runner.run_for(Duration::from_millis(800));
+            assert!(!runner.child.written.ends_with(b"\r"));
+            runner.run_for(Duration::from_secs(2));
+            assert_eq!(runner.child.written, format!("{}\r", runner.message_line(BODY)).as_bytes());
+            assert_eq!(runner.message_status(BODY), Sent);
         }
     }
 
@@ -6516,93 +6432,6 @@ mod tests {
             assert_eq!(geometry(&runner), (18, 80, 20, 18, true), "after a shrink");
             resize(&mut runner, 24);
             assert_eq!(geometry(&runner), (24, 80, 20, 18, false), "after a grow");
-        }
-    }
-
-    mod preview_accounting_scenarios {
-        use std::time::Duration;
-
-        use crate::runtime::service::test_support::scenario::*;
-
-        const BODY: &str = "a preview typed once";
-        const NEWER: &str = "a preview queued behind it";
-
-        fn synthetic(paint: Paint) -> Runner {
-            let mut runner = Runner::preview_runner(paint);
-            runner.settle();
-            runner
-        }
-
-        fn input_required() -> (String, bool) {
-            ("input_required".into(), false)
-        }
-
-        #[test]
-        fn a_confirmed_full_preview_consumes_its_message() {
-            let mut runner = synthetic(Paint::Whole);
-            runner.step(Step::Message(BODY));
-            runner.run_for(Duration::from_secs(5));
-            assert_eq!(runner.typed(&runner.preview_line(BODY)), 1, "the full rung");
-            assert_eq!(runner.status(BODY), ("completed".into(), true));
-            assert!(runner.poll().is_empty(), "a later poll does not return it");
-        }
-
-        #[test]
-        fn a_confirmed_compact_preview_leaves_its_message_for_the_poll() {
-            let body: &'static str = "w ".repeat(1500).leak();
-            let mut runner = synthetic(Paint::Whole);
-            runner.step(Step::Message(body));
-            runner.run_for(Duration::from_secs(5));
-            let message = runner.message(body);
-            assert!(
-                (1..body.len()).any(|prefix| runner.typed(
-                    &crate::runtime::preview::compact_preview_line(&message, prefix)
-                ) == 1),
-                "the compact rung"
-            );
-            assert!(runner.notified(body));
-            assert_eq!(runner.status(body), input_required());
-            assert_eq!(runner.poll().len(), 1, "the poll returns it");
-        }
-
-        #[test]
-        fn a_reservation_held_with_zero_bytes_counts_no_typing() {
-            let mut runner = synthetic(Paint::Whole);
-            runner.step(Step::HoldPane);
-            runner.step(Step::Message(BODY));
-            runner.run_for(Duration::from_secs(5));
-            assert_eq!(runner.typed(&runner.preview_line(BODY)), 0, "zero bytes");
-            assert_eq!(runner.typings(BODY), 0, "a held reservation counts nothing");
-            runner.step(Step::ReleasePane);
-            runner.run_for(Duration::from_secs(5));
-            assert!(runner.notified(BODY));
-            assert_eq!(runner.typings(BODY), 1);
-        }
-
-        #[test]
-        fn an_exhausted_head_is_stamped_and_the_next_message_is_delivered() {
-            let mut runner = synthetic(Paint::Whole);
-            runner.step(Step::Message(BODY));
-            runner.set_typings(BODY, 1);
-            runner.step(Step::Message(NEWER));
-            runner.run_for(Duration::from_secs(5));
-            assert!(runner.notified(BODY), "the exhausted head is stamped");
-            let head = runner.message(BODY);
-            assert_eq!(
-                head.status,
-                crate::broker::MessageStatus::InputRequired,
-                "abandonment leaves the head for a poll"
-            );
-            for literal in [
-                crate::runtime::preview::canonical_preview_line(&head),
-                crate::runtime::preview::pointer_preview_line(&head),
-                crate::runtime::preview::cue_preview_line(&head),
-                crate::runtime::preview::minimal_preview_line(&head),
-            ] {
-                assert_eq!(runner.typed(&literal), 0, "{literal}");
-            }
-            assert!(runner.notified(NEWER), "the next message is delivered");
-            assert_eq!(runner.typed(&runner.preview_line(NEWER)), 1);
         }
     }
 
