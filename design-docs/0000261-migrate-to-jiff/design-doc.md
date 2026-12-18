@@ -1,7 +1,7 @@
 # Migrate CAFleet wall-clock time to Jiff
 
 **Status**: In Progress
-**Progress**: 1/11 tasks complete
+**Progress**: 11/11 tasks complete
 **Last Updated**: 2026-12-18
 
 ## Overview
@@ -10,10 +10,10 @@ The Chrono maintainers have ended maintenance and recommend migrating to Jiff or
 
 ## Success Criteria
 
-- [ ] The committed manifest and lockfile resolve Jiff 1.1.1 with the `std` feature and default features disabled. The dependency graph and active source contain no Chrono, and the build uses no Jiff time-zone database or system time-zone features.
-- [ ] `SPEC.md` is byte-identical, and the existing SQLite schema, database identity/version guard, canonical timestamp bytes, SQL ordering and CLI and runner protocol contracts pass regression checks.
-- [ ] RFC 3339 parsing passes the validation matrix below, including the four-digit local year boundaries, UTC offset spellings, leap seconds and fractions longer than nine digits. Idle age, doctor gap age, and park behavior pass the arithmetic and clock regression checks.
-- [ ] `mise //:test` and `mise //:lint` pass, and the existing release build matrix links successfully.
+- [x] The committed manifest and lockfile resolve Jiff 1.1.1 with the `std` feature and default features disabled. The dependency graph and active source contain no Chrono, and the build uses no Jiff time-zone database or system time-zone features.
+- [x] `SPEC.md` is byte-identical, and the existing SQLite schema, database identity/version guard, canonical timestamp bytes, SQL ordering and CLI and runner protocol contracts pass regression checks.
+- [x] RFC 3339 parsing passes the validation matrix below, including the four-digit local year boundaries, UTC offset spellings, leap seconds and fractions longer than nine digits. Idle age, doctor gap age, and park behavior pass the arithmetic and clock regression checks.
+- [x] `mise //:test` and `mise //:lint` pass, and the existing release build matrix links successfully.
 
 ---
 
@@ -79,6 +79,16 @@ run = [
 
 Run `mise //:verify-release-link <target>` separately for every `target` in the workflow build matrix and record the build results. Keep the task local to the validation checkout.
 
+### Verification results
+
+On 2026-12-18, `mise //:test` passed 1,673 tests with 11 ignored and `mise //:lint` passed. The locked dependency graph enabled only `std` and its implied `alloc` feature on Jiff 1.1.1. The build-only checks used cargo-zigbuild 0.25.0 on macOS.
+
+| Target | Link result |
+| --- | --- |
+| `aarch64-apple-darwin` | Passed. The arm64 Mach-O executable links libiconv, libcharset and libSystem. |
+| `aarch64-unknown-linux-musl` | Passed. The AArch64 ELF executable is statically linked. |
+| `x86_64-unknown-linux-musl` | Passed with the isolated pipx bin directory on PATH. The x86-64 ELF executable is statically linked. |
+
 ---
 
 ## Implementation
@@ -91,16 +101,16 @@ Run `mise //:verify-release-link <target>` separately for every `target` in the 
 
 Apply the step as one buildable unit. Change `Clock::wall_now`, its implementations and its consumers together before running the crate checks.
 
-- [ ] Update `src/time.rs` with the Jiff wall clock, canonical formatter, shared RFC 3339 parser and deterministic clock support. Add the inline write and parser cases. <!-- completed: -->
-- [ ] Update member activity arithmetic and doctor gap-age calculations with the signed conversion and error policies. Add the corresponding inline caller cases. <!-- completed: -->
-- [ ] Migrate capture and broker/observation validation. Update the observation clock attribution and associated capture, event and health assertions. <!-- completed: -->
-- [ ] Migrate member and Director preview park calculations and their injected-clock scenarios. Preserve reservation text and the existing two-clock budget checks. <!-- completed: -->
-- [ ] Migrate the remaining clock implementations and test fixtures to Jiff and standard-library durations. <!-- completed: -->
+- [x] Update `src/time.rs` with the Jiff wall clock, canonical formatter, shared RFC 3339 parser and deterministic clock support. Add the inline write and parser cases. <!-- completed: 2026-12-18T09:23 -->
+- [x] Update member activity arithmetic and doctor gap-age calculations with the signed conversion and error policies. Add the corresponding inline caller cases. <!-- completed: 2026-12-18T09:23 -->
+- [x] Migrate capture and broker/observation validation. Update the observation clock attribution and associated capture, event and health assertions. <!-- completed: 2026-12-18T09:23 -->
+- [x] Migrate member and Director preview park calculations and their injected-clock scenarios. Preserve reservation text and the existing two-clock budget checks. <!-- completed: 2026-12-18T09:23 -->
+- [x] Migrate the remaining clock implementations and test fixtures to Jiff and standard-library durations. <!-- completed: 2026-12-18T09:23 -->
 
 ### Step 3: Remove Chrono and validate the contract
 
-- [ ] Remove Chrono from the manifest and regenerate the lockfile with minimal unrelated churn. Confirm its absence from the resolved graph and current source, and check Jiff's resolved features. <!-- completed: -->
-- [ ] Verify unchanged `SPEC.md`, schema and timestamp wire coverage. Add the inline fleet and member placement equality assertions, retain self-send coverage, and verify one-sample reuse at the three write call sites and canonical text ordering in the broker fixtures. <!-- completed: -->
-- [ ] Run `mise //:test` through the normal crate entry point. <!-- completed: -->
-- [ ] Run `mise //:lint` for clippy and formatting. <!-- completed: -->
-- [ ] Run the build-only release validation task for every target in the existing release matrix and record the link results. <!-- completed: -->
+- [x] Remove Chrono from the manifest and regenerate the lockfile with minimal unrelated churn. Confirm its absence from the resolved graph and current source, and check Jiff's resolved features. <!-- completed: 2026-12-18T09:25 -->
+- [x] Verify unchanged `SPEC.md`, schema and timestamp wire coverage. Add the inline fleet and member placement equality assertions, retain self-send coverage, and verify one-sample reuse at the three write call sites and canonical text ordering in the broker fixtures. <!-- completed: 2026-12-18T09:25 -->
+- [x] Run `mise //:test` through the normal crate entry point. <!-- completed: 2026-12-18T09:25 -->
+- [x] Run `mise //:lint` for clippy and formatting. <!-- completed: 2026-12-18T09:25 -->
+- [x] Run the build-only release validation task for every target in the existing release matrix and record the link results. <!-- completed: 2026-12-18T09:28 -->
