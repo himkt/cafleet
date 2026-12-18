@@ -655,7 +655,7 @@ test("a rejected tool leaves the next command ahead of a concurrent event", asyn
   assert.equal(h.items.length, 1)
 })
 
-test("only a successful progress write clears a delivered turn", async () => {
+test("successful progress clears the idle streak and completion advances the goal generation", async () => {
   const h = await host()
   await h.command("objective")
   await h.deliver()
@@ -666,7 +666,12 @@ test("only a successful progress write clears a delivered turn", async () => {
   await h.deliver()
   await h.tool("cafleet_goal_progress", { note: "step" })
   await h.emit("session.execution.succeeded")
-  assert.equal(h.goal().idle_streak, 0)
+  const active = h.goal()
+  assert.equal(active.idle_streak, 0)
+  assert.deepEqual(await h.tool("cafleet_goal_complete", { summary: "done" }), { ok: true })
+  assert.deepEqual(await h.tool("cafleet_goal_status"), {
+    ...active, status: "complete", generation: active.generation + 1,
+  })
 })
 
 test("a user interrupt pauses the goal and clears the delivered turn", async () => {
