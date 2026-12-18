@@ -331,7 +331,7 @@ pub(crate) fn verified_env_pane(
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub(crate) struct DeletionPlacement {
     member_id: i64,
     placement: Placement,
@@ -408,9 +408,7 @@ pub(crate) trait DeletionHost {
 
 pub(crate) struct MultiplexerDeletionHost<M> {
     mux: M,
-    /// The bounded multiplexer of the last pane close; layout restoration reads the window it
-    /// recorded.
-    closing: Option<Box<dyn Multiplexer>>,
+    closing: Option<(Box<dyn Multiplexer>, String)>,
 }
 
 impl<M: std::ops::Deref<Target: Multiplexer>> MultiplexerDeletionHost<M> {
@@ -429,18 +427,19 @@ impl<M: std::ops::Deref<Target: Multiplexer>> DeletionHost for MultiplexerDeleti
             .mux_pane_id
             .as_deref()
             .expect("deletion target has a concrete pane");
-        Ok(self
-            .closing
-            .insert(self.mux.bounded(deadline))
-            .close_pane(pane, placement.concrete_window_id())?)
+        let window = placement.concrete_window_id();
+        let mux = self.mux.bounded(deadline);
+        mux.close_pane(pane)?;
+        self.closing = Some((mux, window.to_owned()));
+        Ok(())
     }
 
     fn restore_layout(&mut self) -> Result<(), CafleetError> {
-        Ok(self
+        let (mux, window) = self
             .closing
-            .as_ref()
-            .expect("layout restoration follows a pane close")
-            .restore_after_close()?)
+            .take()
+            .expect("layout restoration follows a pane close");
+        Ok(mux.restore_after_close(&window)?)
     }
 }
 
@@ -692,12 +691,12 @@ pub(crate) fn delete_fleet_with_layout_wait(
                 .collect();
             Ok((snapshot, targets))
         },
-        |conn, snapshot, _guards| {
+        |conn, snapshot| {
             if deletion_placements(conn, settings, fleet_id)? != *snapshot {
                 return Ok(None);
             }
             let mut members = Vec::new();
-            for target in snapshot.iter() {
+            for target in snapshot {
                 let member = active_member(conn, target.member_id)?;
                 if member.kind != crate::broker::MemberKind::Director {
                     members.push(member);
@@ -713,7 +712,7 @@ pub(crate) fn delete_fleet_with_layout_wait(
     )?;
     let (layout, deadline) =
         acquire_deletion_layout(settings, fleet_id, deadline, layout_wait, "fleet")?;
-    let mut remaining = locked.snapshot.clone();
+    let mut remaining = std::mem::take(&mut locked.snapshot);
     let mut members = std::mem::take(&mut locked.value);
     let mut ended = Vec::new();
     for member in &mut members {

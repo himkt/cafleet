@@ -102,10 +102,16 @@ pub(crate) fn member_exec(
         "input_id":input_id,"delivery":delivery})
 }
 
-pub(crate) fn member_capture(capture: &crate::cli::MemberCapture) -> Value {
-    let snapshot = &capture.snapshot;
-    json!({"member_id":capture.member_id,"pane_id":capture.pane_id,"lines":capture.lines,
-        "content":snapshot.content,"captured_at":snapshot.captured_at,"content_sha256":snapshot.content_sha256})
+pub(crate) fn member_capture(
+    member_id: i64,
+    pane_id: &str,
+    lines: i64,
+    content: &str,
+    captured_at: &str,
+    content_sha256: &str,
+) -> Value {
+    json!({"member_id":member_id,"pane_id":pane_id,"lines":lines,
+        "content":content,"captured_at":captured_at,"content_sha256":content_sha256})
 }
 
 pub(crate) fn fleet(row: &FleetRecord) -> Value {

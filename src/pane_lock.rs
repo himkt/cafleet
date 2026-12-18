@@ -297,11 +297,11 @@ pub(crate) fn lock_deletion<S, T>(
     settings: &Settings,
     deadline: Deadline,
     mut load: impl FnMut(&mut Connection) -> Result<(S, Vec<(i64, Placement)>), CafleetError>,
-    mut revalidate: impl FnMut(&mut Connection, &mut S, &[PaneLock]) -> Result<Option<T>, CafleetError>,
+    mut revalidate: impl FnMut(&mut Connection, &S) -> Result<Option<T>, CafleetError>,
     busy: impl Fn(i64) -> CafleetError,
 ) -> Result<LockedDeletion<S, T>, CafleetError> {
     loop {
-        let (mut snapshot, targets) = with_database_budget(conn, deadline, &mut load)?;
+        let (snapshot, targets) = with_database_budget(conn, deadline, &mut load)?;
         let mut targets = targets
             .into_iter()
             .map(|(member_id, placement)| {
@@ -315,17 +315,13 @@ pub(crate) fn lock_deletion<S, T>(
         let mut guards = Vec::new();
         for (_, member_id, placement) in targets {
             deadline.remaining()?;
-            let guard = retry_until(deadline, || {
-                PaneLock::try_acquire(&settings.database_url, &placement)
-                    .map_err(member_pane_input_error(member_id))
-            })?
-            .ok_or_else(|| busy(member_id))?;
+            let guard = PaneLock::acquire_within(&settings.database_url, &placement, deadline)
+                .map_err(member_pane_input_error(member_id))?
+                .ok_or_else(|| busy(member_id))?;
             guards.push(guard);
         }
         let span = crate::time::DeferTermination::begin()?;
-        let value = with_database_budget(conn, deadline, |conn| {
-            revalidate(conn, &mut snapshot, &guards)
-        })?;
+        let value = with_database_budget(conn, deadline, |conn| revalidate(conn, &snapshot))?;
         if let Some(value) = value {
             return Ok(LockedDeletion {
                 snapshot,

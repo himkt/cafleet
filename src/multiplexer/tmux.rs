@@ -11,7 +11,6 @@ use crate::multiplexer::RunError;
 use crate::multiplexer::SpawnedPane;
 use crate::multiplexer::argv;
 use crate::multiplexer::layout::ColumnSide;
-use std::cell::RefCell;
 use std::rc::Rc;
 
 const PANE_GONE_MARKERS: [&str; 2] = ["can't find pane", "no such pane"];
@@ -25,7 +24,6 @@ fn is_pane_gone(stderr: &str) -> bool {
 
 pub(crate) struct TmuxMultiplexer {
     core: BackendCore,
-    closed_window: RefCell<Option<String>>,
 }
 
 impl TmuxMultiplexer {
@@ -38,7 +36,6 @@ impl TmuxMultiplexer {
                 server_flag: "-S",
                 server: socket.to_owned(),
             },
-            closed_window: RefCell::new(None),
         }
     }
 
@@ -64,7 +61,6 @@ impl Multiplexer for TmuxMultiplexer {
     fn bounded(&self, deadline: crate::time::Deadline) -> Box<dyn Multiplexer> {
         Box::new(Self {
             core: self.core.bounded(deadline),
-            closed_window: RefCell::new(None),
         })
     }
 
@@ -207,42 +203,30 @@ impl Multiplexer for TmuxMultiplexer {
         Ok(spawned)
     }
 
-    /// Capture the last `lines` drawn lines of the pane buffer via the shared
-    /// capture windowing ([`crate::multiplexer::capture_window`]).
-    fn capture_pane(&self, target_pane_id: &str, lines: i64) -> Result<String, MultiplexerError> {
-        crate::multiplexer::check_capture_lines(lines)?;
-        let fetch_depth = lines + crate::multiplexer::CAPTURE_OVER_FETCH_LINES;
-        let raw = self.core.run(&self.core.argv(&[
+    fn read_pane(&self, pane_id: &str, fetch_depth: i64) -> Result<String, MultiplexerError> {
+        self.core.run(&self.core.argv(&[
             "tmux",
             "capture-pane",
             "-p",
             "-e",
             "-t",
-            target_pane_id,
+            pane_id,
             "-S",
             &format!("-{fetch_depth}"),
-        ]))?;
-        Ok(crate::multiplexer::capture_window(&raw, lines))
+        ]))
     }
 
-    /// Reads the metadata, the body, then the metadata again, and retries the whole capture
-    /// while the two metadata lines differ.
-    fn close_pane(&self, target_pane_id: &str, window_id: &str) -> Result<(), MultiplexerError> {
+    fn close_pane(&self, target_pane_id: &str) -> Result<(), MultiplexerError> {
         self.core.run_tolerating_missing(&self.core.argv(&[
             "tmux",
             "kill-pane",
             "-t",
             target_pane_id,
-        ]))?;
-        *self.closed_window.borrow_mut() = Some(window_id.to_owned());
-        Ok(())
+        ]))
     }
 
-    fn restore_after_close(&self) -> Result<(), MultiplexerError> {
-        match self.closed_window.take() {
-            Some(window_id) => self.equalize_window(&window_id),
-            None => Ok(()),
-        }
+    fn restore_after_close(&self, window_id: &str) -> Result<(), MultiplexerError> {
+        self.equalize_window(window_id)
     }
 }
 

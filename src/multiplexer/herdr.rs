@@ -11,7 +11,6 @@ use crate::multiplexer::PaneTarget;
 use crate::multiplexer::SpawnedPane;
 use crate::multiplexer::layout::ColumnSide;
 use serde_json::Value;
-use std::cell::RefCell;
 use std::rc::Rc;
 
 const PANE_NOT_FOUND: &str = "pane_not_found";
@@ -31,10 +30,10 @@ fn error_code(stderr: &str) -> Option<String> {
 }
 
 fn parse_envelope(out: &str) -> Result<Value, MultiplexerError> {
-    let payload: Value = serde_json::from_str(out)
+    let mut payload: Value = serde_json::from_str(out)
         .map_err(|_| MultiplexerError::new(format!("herdr returned non-JSON output: {out:?}")))?;
-    match payload.get("result") {
-        Some(result) if result.is_object() => Ok(result.clone()),
+    match payload.get_mut("result") {
+        Some(result) if result.is_object() => Ok(result.take()),
         _ => Err(MultiplexerError::new(format!(
             "herdr output missing 'result' object: {out:?}"
         ))),
@@ -87,10 +86,23 @@ fn shlex_join(command: &[String]) -> String {
         .join(" ")
 }
 
-fn panes_of(result: &Value) -> Result<&Vec<Value>, MultiplexerError> {
-    result["panes"]
+fn array_field<'a>(
+    value: &'a Value,
+    context: &str,
+    key: &str,
+) -> Result<&'a [Value], MultiplexerError> {
+    value[key]
         .as_array()
-        .ok_or_else(|| MultiplexerError::new("herdr pane list missing 'panes' field"))
+        .map(Vec::as_slice)
+        .ok_or_else(|| MultiplexerError::new(format!("herdr {context} missing '{key}' field")))
+}
+
+fn layout_arrays(result: &Value) -> Result<(&[Value], &[Value]), MultiplexerError> {
+    let layout = &result["layout"];
+    Ok((
+        array_field(layout, "pane layout", "panes")?,
+        array_field(layout, "pane layout", "splits")?,
+    ))
 }
 
 fn sort_by_y(panes: &mut [&Value]) {
@@ -104,8 +116,6 @@ fn sort_by_y(panes: &mut [&Value]) {
 
 pub(crate) struct HerdrMultiplexer {
     core: BackendCore,
-    /// The tab the last `close_pane` recorded, which `restore_after_close` rebalances.
-    closed_tab: RefCell<Option<String>>,
 }
 
 impl HerdrMultiplexer {
@@ -118,7 +128,6 @@ impl HerdrMultiplexer {
                 server_flag: "--session",
                 server: session.to_owned(),
             },
-            closed_tab: RefCell::new(None),
         }
     }
 
@@ -140,11 +149,12 @@ impl HerdrMultiplexer {
         }
     }
 
-    /// `pane`'s `rect.width` from the `api snapshot` layouts and its `scroll.viewport_rows` from
-    /// the snapshot's `panes`, joined by pane id.
-    fn list_panes(&self) -> Result<Vec<Value>, MultiplexerError> {
-        let result = self.run_json(&self.core.argv(&["herdr", "pane", "list"]))?;
-        panes_of(&result).cloned()
+    fn read_tab_layout(&self, anchor: &str) -> Result<Value, MultiplexerError> {
+        self.run_json(
+            &self
+                .core
+                .argv(&["herdr", "pane", "layout", "--pane", anchor]),
+        )
     }
 }
 
@@ -156,7 +166,6 @@ impl Multiplexer for HerdrMultiplexer {
     fn bounded(&self, deadline: crate::time::Deadline) -> Box<dyn Multiplexer> {
         Box::new(Self {
             core: self.core.bounded(deadline),
-            closed_tab: RefCell::new(None),
         })
     }
 
@@ -172,7 +181,7 @@ impl Multiplexer for HerdrMultiplexer {
             false,
         )?)?;
         let mut matches = 0;
-        for pane in panes_of(&result)? {
+        for pane in array_field(&result, "pane list", "panes")? {
             let pane_id = str_field(pane, "pane list", "pane_id")?;
             let workspace = str_field(pane, "pane list", "workspace_id")?;
             let tab = str_field(pane, "pane list", "tab_id")?;
@@ -237,17 +246,11 @@ impl Multiplexer for HerdrMultiplexer {
         assert!(!anchors.is_empty(), "a window height read names an anchor");
         let mut last_error = None;
         for anchor in anchors {
-            let read = self
-                .run_json(
-                    &self
-                        .core
-                        .argv(&["herdr", "pane", "layout", "--pane", anchor]),
-                )
-                .and_then(|result| {
-                    result["layout"]["area"]["height"].as_i64().ok_or_else(|| {
-                        MultiplexerError::new("herdr pane layout missing 'area' field")
-                    })
-                });
+            let read = self.read_tab_layout(anchor).and_then(|result| {
+                result["layout"]["area"]["height"]
+                    .as_i64()
+                    .ok_or_else(|| MultiplexerError::new("herdr pane layout missing 'area' field"))
+            });
             match read {
                 Ok(height) => return Ok(height),
                 Err(error) => last_error = Some(error),
@@ -299,45 +302,40 @@ impl Multiplexer for HerdrMultiplexer {
         Ok(spawned)
     }
 
-    /// `herdr pane read` prints the raw terminal buffer (no envelope); the
-    /// shared capture windowing ([`crate::multiplexer::capture_window`]) enforces the last-N
-    /// window client-side — the daemon may return more rows than requested.
-    fn capture_pane(&self, target_pane_id: &str, lines: i64) -> Result<String, MultiplexerError> {
-        crate::multiplexer::check_capture_lines(lines)?;
-        let fetch_depth = lines + crate::multiplexer::CAPTURE_OVER_FETCH_LINES;
-        let raw = self.core.run(&self.core.argv(&[
+    fn read_pane(&self, pane_id: &str, fetch_depth: i64) -> Result<String, MultiplexerError> {
+        self.core.run(&self.core.argv(&[
             "herdr",
             "pane",
             "read",
-            target_pane_id,
+            pane_id,
             "--format",
             "ansi",
             "--source",
             "recent-unwrapped",
             "--lines",
             &fetch_depth.to_string(),
-        ]))?;
-        Ok(crate::multiplexer::capture_window(&raw, lines))
+        ]))
     }
 
-    /// herdr exposes neither the cursor nor the screen mode. The visible read keeps leading and
-    /// interior blank rows at their positions and drops only trailing blank rows, so its lines
-    /// fill the screen from the top.
-    fn close_pane(&self, target_pane_id: &str, window_id: &str) -> Result<(), MultiplexerError> {
+    fn close_pane(&self, target_pane_id: &str) -> Result<(), MultiplexerError> {
         self.core.run_tolerating_missing(&self.core.argv(&[
             "herdr",
             "pane",
             "close",
             target_pane_id,
-        ]))?;
-        *self.closed_tab.borrow_mut() = Some(window_id.to_owned());
-        Ok(())
+        ]))
     }
 
-    fn restore_after_close(&self) -> Result<(), MultiplexerError> {
-        match self.closed_tab.take() {
-            Some(tab_id) => self.resize_after_close(&tab_id),
-            None => Ok(()),
+    fn restore_after_close(&self, tab_id: &str) -> Result<(), MultiplexerError> {
+        let Some(anchor) = self.surviving_pane_in_tab(tab_id)? else {
+            return Ok(());
+        };
+        let result = self.read_tab_layout(&anchor)?;
+        let (panes, splits) = layout_arrays(&result)?;
+        if let [pane] = panes {
+            self.restore_lone_pane_full_width(pane, splits)
+        } else {
+            self.equalize_columns(panes, splits)
         }
     }
 }
@@ -386,8 +384,9 @@ impl HerdrMultiplexer {
             .first()
             .or(column.other_panes.first())
             .expect("a column target names a pane of its window");
-        let (panes, _) = self.read_tab_layout(anchor)?;
-        let chain = columns_of(&panes)?
+        let result = self.read_tab_layout(anchor)?;
+        let (panes, _) = layout_arrays(&result)?;
+        let chain = columns_of(panes)?
             .into_iter()
             .find(|chain| chain.iter().any(|pane| pane == anchor))
             .ok_or_else(|| {
@@ -483,14 +482,13 @@ impl HerdrMultiplexer {
 
     /// The `move_result` of a `pane move` that actually moved `pane`.
     fn moved(&self, pane: &str, parts: &[&str]) -> Result<Value, MultiplexerError> {
-        let result = self.run_json(&self.core.argv(parts))?;
-        let move_result = result["move_result"].clone();
-        if move_result["changed"].as_bool() != Some(true) {
+        let mut result = self.run_json(&self.core.argv(parts))?;
+        if result["move_result"]["changed"].as_bool() != Some(true) {
             return Err(MultiplexerError::new(format!(
                 "herdr pane move of {pane} changed nothing: {result}"
             )));
         }
-        Ok(move_result)
+        Ok(result["move_result"].take())
     }
 
     /// Moves `pane` into a new unfocused tab and returns that temporary tab's ID.
@@ -528,30 +526,11 @@ impl HerdrMultiplexer {
         Ok(())
     }
 
-    fn read_tab_layout(
-        &self,
-        anchor_pane_id: &str,
-    ) -> Result<(Vec<Value>, Vec<Value>), MultiplexerError> {
-        let result =
-            self.run_json(
-                &self
-                    .core
-                    .argv(&["herdr", "pane", "layout", "--pane", anchor_pane_id]),
-            )?;
-        let layout = &result["layout"];
-        let panes = layout["panes"]
-            .as_array()
-            .ok_or_else(|| MultiplexerError::new("herdr pane layout missing 'panes' field"))?;
-        let splits = layout["splits"]
-            .as_array()
-            .ok_or_else(|| MultiplexerError::new("herdr pane layout missing 'splits' field"))?;
-        Ok((panes.clone(), splits.clone()))
-    }
-
     /// Equalizes every column of the anchor's tab.
     fn equalize_tab(&self, anchor_pane_id: &str) -> Result<(), MultiplexerError> {
-        let (panes, splits) = self.read_tab_layout(anchor_pane_id)?;
-        self.equalize_columns(&panes, &splits)
+        let result = self.read_tab_layout(anchor_pane_id)?;
+        let (panes, splits) = layout_arrays(&result)?;
+        self.equalize_columns(panes, splits)
     }
 
     fn equalize_columns(&self, panes: &[Value], splits: &[Value]) -> Result<(), MultiplexerError> {
@@ -611,20 +590,9 @@ impl HerdrMultiplexer {
         Ok(())
     }
 
-    fn resize_after_close(&self, tab_id: &str) -> Result<(), MultiplexerError> {
-        let Some(anchor_pane_id) = self.surviving_pane_in_tab(tab_id)? else {
-            return Ok(());
-        };
-        let (panes, splits) = self.read_tab_layout(&anchor_pane_id)?;
-        if panes.len() == 1 {
-            self.restore_lone_pane_full_width(&panes[0], &splits)
-        } else {
-            self.equalize_columns(&panes, &splits)
-        }
-    }
-
     fn surviving_pane_in_tab(&self, tab_id: &str) -> Result<Option<String>, MultiplexerError> {
-        for pane in &self.list_panes()? {
+        let result = self.run_json(&self.core.argv(&["herdr", "pane", "list"]))?;
+        for pane in array_field(&result, "pane list", "panes")? {
             if pane["tab_id"].as_str() == Some(tab_id) {
                 return Ok(Some(str_field(pane, "pane list", "pane_id")?.to_string()));
             }

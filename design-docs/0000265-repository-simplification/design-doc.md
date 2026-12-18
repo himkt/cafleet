@@ -1,7 +1,7 @@
 # Repository simplification
 
 **Status**: In Progress
-**Progress**: 25/44 tasks complete
+**Progress**: 30/44 tasks complete
 **Last Updated**: 2026-12-18
 
 ## Overview
@@ -117,9 +117,9 @@ Repeat with bundled SQLite, the complete §8 schema, foreign keys and file-backe
 
 ### Step 8: Simplify CLI and installation paths
 
-- [ ] In `src/cli/member.rs`, scan prompt literals and slots once before allocation and render the allocated ID without reparsing replacements. Test adjacent IDs, escaped braces, Unicode, literal braces in URLs and syntax-before-citation errors. Preserve one prompt argument and launch preflight order. Move the prepared spawn specification into the descriptor in `src/runtime/lifecycle.rs`. <!-- completed: -->
-- [ ] In `src/cli/setup.rs`, keep doctor status and row types local, resolve configuration once per backend and retain independent executable discovery. Share owned preset and extension file replacement in `src/assets.rs`. Check invalid overrides, the fixed OpenCode skill root, symlinks, blocked parents, record-write failure, partial output and ordered parallel probe results. <!-- completed: -->
-- [ ] In `src/cli/member.rs` and `src/multiplexer/`, share capture validation and suffix slicing, retaining backend-specific reads. Move raw content and compute read-time metadata and digest only for JSON. Verify visual blanks, CR redraws, ANSI, Unicode, over-returned rows, trailing LF and output failures on both adapters. <!-- completed: -->
+- [x] In `src/cli/member.rs`, scan prompt literals and slots once before allocation and render the allocated ID without reparsing replacements. Test adjacent IDs, escaped braces, Unicode, literal braces in URLs and syntax-before-citation errors. Preserve one prompt argument and launch preflight order. Move the prepared spawn specification into the descriptor in `src/runtime/lifecycle.rs`. <!-- completed: 2026-12-18T22:09 -->
+- [x] In `src/cli/setup.rs`, keep doctor status and row types local, resolve configuration once per backend and retain independent executable discovery. Share owned preset and extension file replacement in `src/assets.rs`. Check invalid overrides, the fixed OpenCode skill root, symlinks, blocked parents, record-write failure, partial output and ordered parallel probe results. <!-- completed: 2026-12-18T22:09 -->
+- [x] In `src/cli/member.rs` and `src/multiplexer/`, share capture validation and suffix slicing, retaining backend-specific reads. Move raw content and compute read-time metadata and digest only for JSON. Verify visual blanks, CR redraws, ANSI, Unicode, over-returned rows, trailing LF and output failures on both adapters. <!-- completed: 2026-12-18T22:09 -->
 
 ### Step 9: Remove duplicate serialization
 
@@ -129,8 +129,8 @@ Repeat with bundled SQLite, the complete §8 schema, foreign keys and file-backe
 
 ### Step 10: Clarify adapter and extension ownership
 
-- [ ] Move validated herdr envelope results and borrow pane and split arrays. Validate moves before taking the result so failures retain the complete object. Pass the closed window with the bounded adapter through `src/cli/fleet.rs` for one restoration attempt. Narrow `src/pane_lock.rs` deletion revalidation to the borrowed snapshot and connection. Check sorted guards, replaced inodes, missing panes, both layout directions, close failure and post-commit restoration. <!-- completed: -->
-- [ ] In `assets/extensions/opencode/cafleet.ts`, share goal-tool authorization and serialized execution. Track sessions awaiting progress with a set. Remove a settled queue tail only when still current and return original failures. Retain first-touch, generation and inbox state. Extend the installed Node harness in `src/assets.rs` to capture tools and events. Test refusal before storage, overlapping failed and blocked calls, failed progress, interrupt and both pause limits. <!-- completed: -->
+- [x] Move validated herdr envelope results and borrow pane and split arrays. Validate moves before taking the result so failures retain the complete object. Pass the closed window with the bounded adapter through `src/cli/fleet.rs` for one restoration attempt. Narrow `src/pane_lock.rs` deletion revalidation to the borrowed snapshot and connection. Check sorted guards, replaced inodes, missing panes, both layout directions, close failure and post-commit restoration. <!-- completed: 2026-12-18T22:09 -->
+- [x] In `assets/extensions/opencode/cafleet.ts`, share goal-tool authorization and serialized execution. Track sessions awaiting progress with a set. Remove a settled queue tail only when still current and return original failures. Retain first-touch, generation and inbox state. Extend the installed Node harness in `src/assets.rs` to capture tools and events. Test refusal before storage, overlapping failed and blocked calls, failed progress, interrupt and both pause limits. <!-- completed: 2026-12-18T22:09 -->
 
 ### Step 11: Reuse validated database reads
 

@@ -490,8 +490,14 @@ pub(crate) fn create_with_layout_wait(
         .expect("canonical database path");
     let prompt_database_url =
         spawn_database_url(canonical_path, &crate::config::default_database_url()?)?;
-    let cites_database_url = prompt_cites_database_url(&prompt_body)?;
-    if prompt_database_url != DEFAULT_DATABASE && !cites_database_url {
+    let prompt = SpawnPrompt::parse(
+        &prompt_body,
+        fleet_id,
+        director_id,
+        agent_name,
+        &prompt_database_url,
+    )?;
+    if prompt_database_url != DEFAULT_DATABASE && !prompt.cites_database_url() {
         return Err(CafleetError::App(
             "the fleet database is not the default; the spawn prompt must include {database_url} so the member passes --database-url".into(),
         ));
@@ -565,14 +571,7 @@ pub(crate) fn create_with_layout_wait(
         |conn, pending| {
             let artifacts =
                 runner::RunArtifacts::create_with_deadline(conn, pending.run.run_id, deadline)?;
-            let prompt = substitute_spawn_placeholders(
-                &prompt_body,
-                fleet_id,
-                pending.member.member_id,
-                director_id,
-                agent_name,
-                &prompt_database_url,
-            )?;
+            let prompt = prompt.render(pending.member.member_id);
             let argv = backend.launch_argv(
                 &executable,
                 &prompt,
@@ -584,7 +583,7 @@ pub(crate) fn create_with_layout_wait(
             let spawn = runner::SpawnSpec {
                 argv,
                 cwd,
-                environment: forwarded_config.clone().into_iter().collect(),
+                environment: forwarded_config.into_iter().collect(),
                 size,
             };
             Ok((artifacts, spawn))
@@ -641,7 +640,7 @@ fn lock_member_deletion(
             };
             Ok((member, targets))
         },
-        |conn, snapshot, _guards| {
+        |conn, snapshot| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let current = crate::broker::members::active_member(&tx, member_id)?;
             if !crate::cli::fleet::member_deletion_matches(snapshot, &current) {
@@ -1121,9 +1120,10 @@ fn capture(
         member_id,
         pane_id,
         lines,
-        snapshot: CaptureSnapshot::from_raw(&raw, ansi, Timestamp::now()),
+        raw,
+        ansi,
     };
-    write_member_capture(&mut std::io::stdout(), &capture, json)
+    write_member_capture(&mut std::io::stdout(), capture, json, Timestamp::now)
 }
 
 const DEFAULT_DATABASE: &str = "default";
@@ -1137,137 +1137,125 @@ fn spawn_database_url(canonical_path: &str, default_url: &str) -> Result<String,
 
 const BRACE_HINT: &str = "Double literal braces ({{, }}) to keep them as text.";
 
-const SPAWN_PLACEHOLDERS: [&str; 5] = [
-    "fleet_id",
-    "member_id",
-    "director_member_id",
-    "coding_agent",
-    "database_url",
-];
-
-/// The spawn-placeholder mini-formatter used by `member create`:
-/// Python brace grammar — `{{` / `}}` escapes, the five placeholders, and the
-/// unknown-vs-malformed usage-error taxonomy (both exit 2).
-pub(crate) fn substitute_spawn_placeholders(
-    body: &str,
-    fleet_id: i64,
-    member_id: i64,
-    director_member_id: i64,
-    coding_agent: &str,
-    database_url: &str,
-) -> Result<String, CafleetError> {
-    render_spawn_placeholders(body, |key| match key {
-        "fleet_id" => fleet_id.to_string(),
-        "member_id" => member_id.to_string(),
-        "director_member_id" => director_member_id.to_string(),
-        "coding_agent" => coding_agent.to_owned(),
-        "database_url" => database_url.to_owned(),
-        other => unreachable!("{other} is a spawn placeholder"),
-    })
+pub(crate) struct SpawnPrompt {
+    text: String,
+    member_offsets: Vec<usize>,
+    cites_database_url: bool,
 }
 
-fn prompt_cites_database_url(body: &str) -> Result<bool, CafleetError> {
-    let mut cited = false;
-    render_spawn_placeholders(body, |key| {
-        cited |= key == "database_url";
-        String::new()
-    })?;
-    Ok(cited)
-}
-
-fn render_spawn_placeholders(
-    body: &str,
-    mut value: impl FnMut(&str) -> String,
-) -> Result<String, CafleetError> {
-    let mut out = String::with_capacity(body.len());
-    let mut chars = body.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '{' => {
-                if chars.peek() == Some(&'{') {
-                    chars.next();
-                    out.push('{');
-                    continue;
+impl SpawnPrompt {
+    pub(crate) fn parse(
+        mut body: &str,
+        fleet_id: i64,
+        director_member_id: i64,
+        coding_agent: &str,
+        database_url: &str,
+    ) -> Result<Self, CafleetError> {
+        let mut text = String::with_capacity(body.len());
+        let mut member_offsets = Vec::new();
+        let mut cites_database_url = false;
+        while let Some(index) = body.find(['{', '}']) {
+            text.push_str(&body[..index]);
+            let brace = &body[index..=index];
+            body = &body[index + 1..];
+            if let Some(rest) = body.strip_prefix(brace) {
+                text.push_str(brace);
+                body = rest;
+                continue;
+            }
+            if brace == "}" {
+                return Err(malformed("single '}' encountered outside a placeholder"));
+            }
+            let end = body
+                .find(['{', '}'])
+                .ok_or_else(|| malformed("expected '}' before end of string"))?;
+            if body.as_bytes()[end] == b'{' {
+                return Err(malformed("unexpected '{' in placeholder name"));
+            }
+            match &body[..end] {
+                "fleet_id" => text.push_str(&fleet_id.to_string()),
+                "member_id" => member_offsets.push(text.len()),
+                "director_member_id" => text.push_str(&director_member_id.to_string()),
+                "coding_agent" => text.push_str(coding_agent),
+                "database_url" => {
+                    cites_database_url = true;
+                    text.push_str(database_url);
                 }
-                let mut key = String::new();
-                loop {
-                    match chars.next() {
-                        Some('}') => break,
-                        Some('{') => {
-                            return Err(malformed("unexpected '{' in placeholder name"));
-                        }
-                        Some(k) => key.push(k),
-                        None => return Err(malformed("expected '}' before end of string")),
-                    }
-                }
-                if !SPAWN_PLACEHOLDERS.contains(&key.as_str()) {
+                key => {
                     return Err(CafleetError::Usage(format!(
                         "Unknown placeholder '{key}' in custom prompt. Supported \
                          placeholders: {{fleet_id}}, {{member_id}}, \
                          {{director_member_id}}, {{coding_agent}}, {{database_url}}. {BRACE_HINT}"
                     )));
                 }
-                out.push_str(&value(&key));
             }
-            '}' => {
-                if chars.peek() == Some(&'}') {
-                    chars.next();
-                    out.push('}');
-                } else {
-                    return Err(malformed("single '}' encountered outside a placeholder"));
-                }
-            }
-            other => out.push(other),
+            body = &body[end + 1..];
         }
+        text.push_str(body);
+        Ok(Self {
+            text,
+            member_offsets,
+            cites_database_url,
+        })
     }
-    Ok(out)
+
+    fn cites_database_url(&self) -> bool {
+        self.cites_database_url
+    }
+
+    pub(crate) fn render(self, member_id: i64) -> String {
+        if self.member_offsets.is_empty() {
+            return self.text;
+        }
+        let id = member_id.to_string();
+        let mut out = String::with_capacity(self.text.len() + self.member_offsets.len() * id.len());
+        let mut start = 0;
+        for offset in self.member_offsets {
+            out.push_str(&self.text[start..offset]);
+            out.push_str(&id);
+            start = offset;
+        }
+        out.push_str(&self.text[start..]);
+        out
+    }
 }
 
 fn malformed(detail: &str) -> CafleetError {
     CafleetError::Usage(format!("Malformed custom prompt: {detail}. {BRACE_HINT}"))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CaptureSnapshot {
-    pub(crate) content: String,
-    pub(crate) captured_at: String,
-    pub(crate) content_sha256: String,
-}
-impl CaptureSnapshot {
-    pub(crate) fn from_raw(raw: &str, ansi: bool, now: Timestamp) -> Self {
-        let content = if ansi {
-            raw.to_owned()
-        } else {
-            output::strip_ansi(raw)
-        };
-        let content_sha256 = crate::digest::sha256_hex(content.as_bytes());
-        Self {
-            content,
-            captured_at: time::format_utc(now),
-            content_sha256,
-        }
-    }
+struct MemberCapture {
+    member_id: i64,
+    pane_id: String,
+    lines: i64,
+    raw: String,
+    ansi: bool,
 }
 
-pub(crate) struct MemberCapture {
-    pub(crate) member_id: i64,
-    pub(crate) pane_id: String,
-    pub(crate) lines: i64,
-    pub(crate) snapshot: CaptureSnapshot,
-}
-pub(crate) fn write_member_capture(
+fn write_member_capture(
     out: &mut dyn Write,
-    capture: &MemberCapture,
+    capture: MemberCapture,
     json: bool,
+    now: impl FnOnce() -> Timestamp,
 ) -> Result<(), CafleetError> {
-    let result = if json {
-        writeln!(
-            out,
-            "{}",
-            output::format_json(&crate::output::json::member_capture(capture))
-        )
+    let captured_at = json.then(now);
+    let content = if capture.ansi {
+        capture.raw
     } else {
-        out.write_all(capture.snapshot.content.as_bytes())
+        output::strip_ansi(&capture.raw)
+    };
+    let result = if let Some(timestamp) = captured_at {
+        let value = output::json::member_capture(
+            capture.member_id,
+            &capture.pane_id,
+            capture.lines,
+            &content,
+            &time::format_utc(timestamp),
+            &crate::digest::sha256_hex(content.as_bytes()),
+        );
+        writeln!(out, "{}", output::format_json(&value))
+    } else {
+        out.write_all(content.as_bytes())
     };
     crate::cli::output_result(result)
 }

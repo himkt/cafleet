@@ -516,7 +516,7 @@ pub(crate) fn create_registered(
         armed: true,
         clock: host.clock(),
     };
-    let (mut artifacts, spawn) = match prepare(guard.conn, &pending) {
+    let (artifacts, spawn) = match prepare(guard.conn, &pending) {
         Ok(value) => value,
         Err(cause) => {
             return Err(guard.rollback(
@@ -531,8 +531,8 @@ pub(crate) fn create_registered(
         &mut guard,
         pending,
         &member.window_name,
-        &mut artifacts,
-        &spawn,
+        &artifacts,
+        spawn,
         host,
         deadline,
     )
@@ -542,8 +542,8 @@ fn launch_registered(
     guard: &mut PendingGuard<'_>,
     pending: PendingRegistration,
     window_name: &str,
-    artifacts: &mut RunArtifacts,
-    spawn: &SpawnSpec,
+    artifacts: &RunArtifacts,
+    spawn: SpawnSpec,
     host: &mut impl LaunchHost,
     deadline: Instant,
 ) -> Result<LaunchOutcome> {
@@ -557,7 +557,7 @@ fn launch_registered(
             "prepared artifacts belong to a different pending run",
         )?;
         validate_run_paths(guard.conn, &run)?;
-        let descriptor = LaunchDescriptor::new(&run, spawn.clone())?;
+        let descriptor = LaunchDescriptor::new(&run, spawn)?;
         if artifacts.paths.descriptor.try_exists().map_err(io_error)? {
             let existing = load_descriptor(guard.conn, &artifacts.paths.descriptor)?;
             ensure(
