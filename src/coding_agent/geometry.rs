@@ -51,8 +51,7 @@ pub(crate) struct CollapsedPaste {
     pub(crate) rows: u16,
 }
 
-/// Whether a fit keeps room for transient chrome: the full and compact rungs and prompt/exec
-/// do, the short rungs do not.
+/// Messages use the visible rows. Explicit input reserves room for transient chrome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Headroom {
     Zero,

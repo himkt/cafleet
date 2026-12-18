@@ -1676,7 +1676,7 @@ fn publish_stopped_results(
 
 const IDLE_TICK_SLEEP: Duration = Duration::from_millis(2);
 const DEFERRED_RETRY_INTERVAL: Duration = Duration::from_millis(100);
-pub(crate) const PREVIEW_SWEEP_INTERVAL: Duration = Duration::from_millis(100);
+pub(crate) const PREVIEW_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 const QUEUE_HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(1);
 #[derive(Default)]
 struct PreviewSweep {

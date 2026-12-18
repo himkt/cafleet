@@ -448,6 +448,10 @@ impl Transport {
         self.replies.submit.generation
     }
 
+    pub(super) fn manual_output_boundary(&self) -> Option<u64> {
+        self.manual_output_boundary
+    }
+
     pub(super) fn manual_input_pending(&self) -> bool {
         // A standalone Escape can close a native menu. Keep matching longer sequences
         // across pauses, but let the editor resume after the child has redrawn.

@@ -1,4 +1,5 @@
 use super::{PtyIo, Result, ScreenSnapshot, Transport, ensure, error, io_error, nap_until};
+use crate::coding_agent::catalog::LiteralFraming;
 use std::time::{Duration, Instant};
 
 const QUIET: Duration = Duration::from_secs(1);
@@ -40,9 +41,10 @@ pub(super) struct Marker {
 struct Staged {
     message_id: i64,
     literal: String,
+    framing: LiteralFraming,
     armed: bool,
     can_release: bool,
-    chat_seen: bool,
+    verified_chat_seq: Option<u64>,
     after_output: u64,
     activity: Activity,
     quiet: Option<(Cursor, Instant)>,
@@ -69,14 +71,27 @@ impl Marker {
         self.staged.is_some()
     }
 
-    pub(super) fn stage(&mut self, message_id: i64, literal: &str, transport: &Transport) {
+    pub(super) fn requires_paste(&self) -> bool {
+        self.staged
+            .as_ref()
+            .is_some_and(|draft| draft.framing == LiteralFraming::BracketedPaste)
+    }
+
+    pub(super) fn stage(
+        &mut self,
+        message_id: i64,
+        literal: &str,
+        transport: &Transport,
+        framing: LiteralFraming,
+    ) {
         assert!(!self.busy(), "message would overlap an occupied editor");
         self.staged = Some(Staged {
             message_id,
             literal: literal.into(),
+            framing,
             armed: true,
             can_release: false,
-            chat_seen: true,
+            verified_chat_seq: Some(transport.screen_seq()),
             after_output: transport.screen_seq(),
             activity: Activity::read(transport),
             quiet: None,
@@ -93,6 +108,7 @@ impl Marker {
 
     pub(super) fn reset_quiet(&mut self) {
         if let Some(draft) = self.staged.as_mut() {
+            draft.verified_chat_seq = None;
             draft.quiet = None;
         }
     }
@@ -138,7 +154,11 @@ impl Marker {
             {
                 draft.armed = false;
             }
-            if draft.chat_seen && draft.activity.submit != activity.submit {
+            if draft.activity.submit != activity.submit
+                && text.is_some()
+                && draft.verified_chat_seq.is_some()
+                && draft.verified_chat_seq == transport.manual_output_boundary()
+            {
                 draft.can_release = true;
             }
             draft.activity = activity;
@@ -146,11 +166,11 @@ impl Marker {
         let Some(text) = text
             .filter(|_| !transport.manual_input_pending() && transport.preview_screen_current())
         else {
-            draft.chat_seen = false;
+            draft.verified_chat_seq = None;
             draft.quiet = None;
             return false;
         };
-        draft.chat_seen = true;
+        draft.verified_chat_seq = Some(screen.screen_seq);
         if screen.screen_seq <= draft.after_output {
             return false;
         }

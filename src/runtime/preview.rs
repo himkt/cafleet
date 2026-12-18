@@ -153,8 +153,12 @@ impl Delivery<'_> {
         if marker.fenced() {
             return Ok(DeliveryReport::held("storage_unavailable"));
         }
-        let can_paste = framing != LiteralFraming::BracketedPaste || io.transport.bracketed_paste();
-        if !can_paste {
+        let requires_paste = if marker.busy() {
+            marker.requires_paste()
+        } else {
+            framing == LiteralFraming::BracketedPaste
+        };
+        if requires_paste && !io.transport.bracketed_paste() {
             marker.reset_quiet();
             return Ok(DeliveryReport::held("paste_disabled"));
         }
@@ -251,7 +255,7 @@ impl Delivery<'_> {
                 Action::Literal { .. } if unwritten => return Ok(()),
                 Action::Literal { id, text, .. } => {
                     may_have_written = true;
-                    marker.stage(*id, text, io.transport);
+                    marker.stage(*id, text, io.transport, framing);
                     let status = match write {
                         Ok(ProgrammaticWrite::Complete { .. }) => MessageStatus::Sent,
                         outcome => {
@@ -301,7 +305,10 @@ impl Delivery<'_> {
                     )),
                 };
             }
-            Err(cause) if cause.transient_storage() => marker.reset_quiet(),
+            Err(cause) if cause.transient_storage() => {
+                marker.reset_quiet();
+                report.reason = "storage_unavailable";
+            }
             Err(cause) => return Err(cause),
             Ok(()) => {}
         }
