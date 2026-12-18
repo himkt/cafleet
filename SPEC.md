@@ -508,7 +508,9 @@ A walk that records 4096 entries stops at the last recorded pid.
 | Platform | Parent and argv | Nested PID namespace |
 |---|---|---|
 | Linux | `/proc/<pid>/stat` field 4 (the second field after the last `)`) is the parent, and `/proc/<pid>/cmdline` split on NUL is the argv, with a trailing empty segment dropped and an empty `cmdline` giving an empty argv. An `ENOENT` (file not found) read of either file means the process no longer exists | `/proc/self/status` `NSpid:` lists more than one pid; no `NSpid:` line means not nested |
-| Other (macOS) | Use `ps -o ppid= -o args= -p <pid>` for the parent and `KERN_PROCARGS2` for the original argument tokens. Output with no non-blank line means the process no longer exists | Never nested |
+| Other (macOS) | Use `/bin/ps -o ppid= -o args= -p <pid>` for the parent and `KERN_PROCARGS2` for the original argument tokens. Output with no non-blank line means the process no longer exists | Never nested |
+
+On macOS, a non-root caller may continue after `KERN_PROCARGS2` returns `EINVAL` only for its verified system login. Require `proc_pidpath` to return exactly `/usr/bin/login` and `PROC_PIDT_SHORTBSDINFO` to confirm the PID, parent PID, effective UID 0 and real UID equal to the caller's effective UID. Verify that the process is still alive with the start time observed before reading its parent. Record the verified executable path as the sole token and continue at the parent. Any failed check leaves the walk unreadable.
 
 | Reader | Condition | Error |
 |---|---|---|
