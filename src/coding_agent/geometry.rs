@@ -211,17 +211,22 @@ impl ComposerGeometry {
 
     fn wrapped_rows(&self, literal: &str, text: usize) -> usize {
         let mut rows = Rows::new(text - usize::from(self.first_row_margin_columns), text);
-        match self.fit_wrap {
-            TextWrap::Char => {
-                literal.chars().for_each(|scalar| rows.fill(width(scalar)));
-                rows.count
+        for (index, line) in literal.split('\n').enumerate() {
+            if index > 0 {
+                rows.break_row();
             }
-            TextWrap::Word => {
-                for (index, word) in literal.split(' ').enumerate() {
-                    rows.place_word(word, index > 0, self.carried_space);
+            match self.fit_wrap {
+                TextWrap::Char => line.chars().for_each(|scalar| rows.fill(width(scalar))),
+                TextWrap::Word => {
+                    for (index, word) in line.split(' ').enumerate() {
+                        rows.place_word(word, index > 0, self.carried_space);
+                    }
                 }
-                rows.count + usize::from(self.wrap_slack_rows)
             }
+        }
+        match self.fit_wrap {
+            TextWrap::Char => rows.count,
+            TextWrap::Word => rows.count + usize::from(self.wrap_slack_rows),
         }
     }
 }

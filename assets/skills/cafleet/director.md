@@ -31,7 +31,7 @@ A wrapped Director uses its verified launch pane. On a launch mismatch check the
 
 Apply the core [Poll](SKILL.md#poll) rules with your Director ID and keep the receipt record in host-owned state. Poll mid-turn as needed and before completion reports. Broker traffic supplies neither a user answer nor host goal control.
 
-Keep your composer clear to receive previews. A draft or dialog can hold newer messages behind the oldest one. Prefix any quote of `[cafleet #` with `> ` to keep CAFleet from submitting the draft, even after a poll. See [Director previews](cli.md#director-previews). A bound Director receives previews even after the last member exits. Use manual JSON polling on direct launches, when delivery is held or unavailable, before fleet deletion and after a restart or context loss.
+Keep your composer clear to receive previews promptly. After 10 minutes with the same waiting message and an unchanged chat draft, CAFleet can append a preview and submit both together. Keep private notes outside the editor. See [Director previews](cli.md#director-previews). A bound Director receives previews even after the last member exits. Use manual JSON polling on direct launches, when delivery is held or unavailable, before fleet deletion and after a restart or context loss.
 
 When the launched session exits, the members and inbox remain. Recover with the original IDs and database. A new launch creates its own binding on `fleet create`. For a previous fleet use `cafleet message poll <director-member-id> --json` and explicit member and fleet commands.
 

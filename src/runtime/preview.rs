@@ -188,6 +188,17 @@ pub(crate) fn select_rung_with_visibility(
     require_visible_literal: bool,
     allowed: &dyn Fn(&str) -> bool,
 ) -> RungSelection {
+    select_rung_after(message, "", live, framing, require_visible_literal, allowed)
+}
+
+pub(super) fn select_rung_after(
+    message: &MessageRecord,
+    prefix: &str,
+    live: Option<&LiveComposer>,
+    framing: LiteralFraming,
+    require_visible_literal: bool,
+    allowed: &dyn Fn(&str) -> bool,
+) -> RungSelection {
     let Some(live) = live else {
         return RungSelection::ComposerGeometryUnavailable;
     };
@@ -197,7 +208,12 @@ pub(crate) fn select_rung_with_visibility(
         LiveComposer::fits
     };
     let fits = |literal: &str, headroom: Headroom| {
-        allowed(literal) && fits_geometry(live, literal, framing, headroom)
+        allowed(literal)
+            && if prefix.is_empty() {
+                fits_geometry(live, literal, framing, headroom)
+            } else {
+                fits_geometry(live, &format!("{prefix}{literal}"), framing, headroom)
+            }
     };
     let selected = |rung, literal| RungSelection::Selected { rung, literal };
     if let Some(body) = inline_body(message) {

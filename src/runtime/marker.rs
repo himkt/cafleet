@@ -34,6 +34,7 @@ struct Draft {
 }
 
 pub(super) struct Marker {
+    exact_only: bool,
     armed: bool,
     occupied: bool,
     rendered: bool,
@@ -49,6 +50,7 @@ pub(super) struct Marker {
 impl Marker {
     pub(super) fn new() -> Self {
         Self {
+            exact_only: false,
             armed: false,
             occupied: false,
             rendered: false,
@@ -62,6 +64,17 @@ impl Marker {
         }
     }
 
+    pub(super) fn director() -> Self {
+        Self {
+            exact_only: true,
+            ..Self::new()
+        }
+    }
+
+    pub(super) fn expected(&self) -> Option<&str> {
+        self.expected.as_deref()
+    }
+
     pub(super) fn busy(&self) -> bool {
         self.occupied
     }
@@ -73,15 +86,24 @@ impl Marker {
     }
 
     pub(super) fn stage(&mut self, literal: &str, transport: &Transport) {
+        self.stage_after("", literal, transport);
+    }
+
+    pub(super) fn stage_after(&mut self, prefix: &str, literal: &str, transport: &Transport) {
         assert!(!self.busy(), "preview would overlap an occupied editor");
+        assert!(
+            prefix.is_empty() || self.exact_only,
+            "appending requires exact verification"
+        );
         assert!(
             literal.starts_with(PREFIX),
             "preview must start with the reserved marker"
         );
         *self = Self {
+            exact_only: self.exact_only,
             armed: true,
             occupied: true,
-            expected: Some(literal.into()),
+            expected: Some(format!("{prefix}{literal}")),
             activity: Some(Activity::read(transport)),
             ..Self::new()
         };
@@ -95,6 +117,7 @@ impl Marker {
 
     pub(super) fn released(&mut self) {
         *self = Self {
+            exact_only: self.exact_only,
             armed: true,
             activity: self.activity,
             ..Self::new()
@@ -147,12 +170,19 @@ impl Marker {
         }
         self.empty = None;
         self.rendered = true;
-        if !self.armed || self.suppressed || !text.starts_with(PREFIX) {
+        let matches = if self.exact_only {
+            self.expected() == Some(text)
+        } else {
+            text.starts_with(PREFIX)
+        };
+        if !self.armed || self.suppressed || !matches {
             self.quiet = None;
             return false;
         }
         self.occupied = true;
-        if let Some(expected) = &self.expected {
+        if !self.exact_only
+            && let Some(expected) = &self.expected
+        {
             if expected.len() > text.len() && expected.starts_with(text) {
                 self.quiet = None;
                 return false;

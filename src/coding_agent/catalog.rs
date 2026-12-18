@@ -796,6 +796,7 @@ pub(super) struct EditorTextEvidence {
 #[derive(Debug, Clone)]
 struct MeasuredEditor {
     mode: ComposerMode,
+    cursor_at_end: bool,
     visible: Vec<Segment>,
     collapsed: Option<Vec<Segment>>,
     trailing_blank_rows: usize,
@@ -808,6 +809,7 @@ struct MeasuredEditor {
 
 struct EditorRow {
     payload: String,
+    cursor_at_end: bool,
     remaining: usize,
     painted_remaining: usize,
     first_cell_width: usize,
@@ -1100,6 +1102,7 @@ impl ComposerTextSpec {
             explicit_scroll: evidence.scrolled,
             measured: Some(MeasuredEditor {
                 mode: evidence.mode,
+                cursor_at_end: final_row.cursor_at_end,
                 visible,
                 collapsed,
                 trailing_blank_rows,
@@ -1241,6 +1244,9 @@ impl ComposerTextSpec {
         payload.extend(std::iter::repeat_n(' ', proven_end - rendered_end));
         Some(EditorRow {
             payload,
+            cursor_at_end: screen
+                .cursor
+                .is_some_and(|(y, x)| y == row && usize::from(x) == proven_end),
             remaining: text_end.saturating_sub(proven_end),
             painted_remaining: (payload_start + painted_width).saturating_sub(proven_end),
             first_cell_width,
@@ -1442,6 +1448,12 @@ impl ComposerText {
 }
 
 impl ComposerText {
+    pub(super) fn cursor_at_end(&self) -> bool {
+        self.measured
+            .as_ref()
+            .is_some_and(|editor| editor.cursor_at_end)
+    }
+
     pub(super) fn chat_text(&self) -> Option<String> {
         let measured = self.measured.as_ref()?;
         if measured.mode != ComposerMode::Chat

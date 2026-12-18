@@ -185,6 +185,7 @@ pub(crate) struct ComposerInspection {
     pub(crate) transcript_anchor: Option<DirectorTranscriptAnchor>,
     reason: Option<ComposerReason>,
     cursor_known: bool,
+    pub(crate) cursor_at_end: bool,
     structural_bare_clear: bool,
     chat_text: Option<String>,
 }
@@ -2387,6 +2388,7 @@ impl Detector {
             transcript_anchor: None,
             reason: Some(ComposerReason::UnsupportedLayout),
             cursor_known: screen.cursor.is_some(),
+            cursor_at_end: false,
             structural_bare_clear: false,
             chat_text: None,
         };
@@ -2650,6 +2652,7 @@ impl Detector {
             )
         {
             inspection.chat_text = text.chat_text();
+            inspection.cursor_at_end = text.cursor_at_end();
             if let Some(expected) = context.expected {
                 inspection.comparison = text.compare_operation(
                     expected.chunks,

@@ -25,7 +25,7 @@ A Director backend provides goal lifecycle controls through native features or a
 | `codex` | Codex with `--no-daemon` | Joins the running turn without interrupting it | Native `/goal` |
 | `opencode` | OpenCode 2.2.0 or later as `opencode mini --standalone` from the project directory, with the default agent | Waits for the end of the turn | The CAFleet plugin's `/cafleet-goal` command |
 
-CAFleet reads the active chat editor from the owned terminal. It stages previews in a verified empty editor using bracketed paste for Codex and plain text for Claude Code and OpenCode. A dialog or unrecognized layout holds delivery. See [Automatic submission](director.md#automatic-submission) for the reserved prefix and how to quote it.
+CAFleet reads the active chat editor from the owned terminal. It stages previews using bracketed paste for Codex and plain text for Claude Code and OpenCode. A dialog or unrecognized layout holds delivery. See [Automatic submission](director.md#automatic-submission) for when a waiting preview can be sent with a Director's draft.
 
 Each preview is fitted to the Director pane's current size, so a small pane receives a shorter form that still asks for `message poll`, while a full preview carries the whole message and is consumed at delivery. A pane too small for any form waits until it grows ([Pane size](members.md#pane-size)). `cafleet doctor` warns about a Director pane below its backend's minimum. A herdr tab that is not on screen keeps the size it last had on screen, so a preview into a hidden Director tab can be shorter than the tab's layout suggests. [Receive results](../mixed-backend-team.md#receive-results) covers the points where the Director polls by hand.
 

@@ -188,7 +188,7 @@ pub(crate) struct InputCoordinator {
     waiting_preview: Option<PendingInput>,
     unwritten_preview: Option<(i64, u8)>,
     marker: super::marker::Marker,
-    staged_activity: Option<(u64, u64)>,
+    staged_activity: Option<u64>,
     staged_bracketed_paste: bool,
     marker_gaps: u64,
     pub(super) preview_framing_failed: bool,
@@ -2713,7 +2713,7 @@ impl InputCoordinator {
     ) -> Result<Option<InputControlReply>> {
         let associated = self.pending.is_some();
         let ready = self.observe_marker(transport, observation);
-        let activity = (transport.human_generation(), transport.pointer_generation());
+        let activity = transport.editor_input_generation();
         let stop = |this: &mut Self, conn: &mut Connection, cause| {
             this.stop_composer_stages(
                 conn,
@@ -5499,8 +5499,7 @@ impl InputCoordinator {
                 let literal = composer_stage_text(ComposerOperation::Prompt, &bytes)?[1];
                 self.marker.stage(literal, transport);
                 self.staged_bracketed_paste = bytes.starts_with(PASTE_OPEN);
-                self.staged_activity =
-                    Some((transport.human_generation(), transport.pointer_generation()));
+                self.staged_activity = Some(transport.editor_input_generation());
                 let pending = self.pending.as_mut().expect("the staged preview remains");
                 let composer = pending
                     .composer_mut()
@@ -6128,8 +6127,7 @@ impl InputCoordinator {
             .expect("active verification is required");
         let verify_by = verification.until.min(effective);
         if id == AttemptKey::SweepPreview
-            && self.staged_activity
-                != Some((transport.human_generation(), transport.pointer_generation()))
+            && self.staged_activity != Some(transport.editor_input_generation())
         {
             return self.stop_composer_stages(
                 conn,

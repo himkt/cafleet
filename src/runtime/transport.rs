@@ -90,6 +90,7 @@ pub(crate) struct Transport {
     manual_output_boundary: Option<u64>,
     escape_boundary: Option<u64>,
     manual_queued: bool,
+    editor_input_generation: u64,
     human_generation: u64,
     pointer_generation: u64,
     replies: ReplyClassifier,
@@ -188,6 +189,7 @@ impl Transport {
             manual_output_boundary: None,
             escape_boundary: None,
             manual_queued: false,
+            editor_input_generation: 0,
             human_generation: 0,
             pointer_generation: 0,
             replies: ReplyClassifier::default(),
@@ -383,7 +385,7 @@ impl Transport {
 
     fn retain_human(&mut self, bytes: Vec<u8>) {
         let classified = self.replies.feed(&bytes, self.clock.now());
-        self.manual_queued |= classified.manual > 0 || classified.pointer > 0;
+        self.manual_queued |= classified.affects_editor();
         self.count_input(classified);
         self.input.extend(bytes);
     }
@@ -412,8 +414,12 @@ impl Transport {
     }
 
     fn count_input(&mut self, classified: Classified) {
-        if classified.manual > 0 || classified.pointer > 0 {
+        if classified.affects_editor() {
             self.manual_output_boundary = Some(self.screen_seq());
+            self.editor_input_generation = self
+                .editor_input_generation
+                .checked_add(1)
+                .expect("editor input generation fits u64");
         }
         self.human_generation = self
             .human_generation
@@ -426,6 +432,10 @@ impl Transport {
     }
     pub(super) fn human_generation(&self) -> u64 {
         self.human_generation
+    }
+
+    pub(super) fn editor_input_generation(&self) -> u64 {
+        self.editor_input_generation
     }
 
     pub(super) fn set_preview_submit(&mut self, key: &[u8]) {
@@ -1027,22 +1037,35 @@ impl ManualSubmit {
 pub(super) struct Classified {
     pub(super) manual: usize,
     pub(super) pointer: usize,
+    pointer_action: bool,
 }
 
 impl Classified {
+    fn affects_editor(&self) -> bool {
+        self.manual > 0 || self.pointer_action
+    }
+
     fn manual(count: usize) -> Self {
         Self {
             manual: count,
-            pointer: 0,
+            ..Self::default()
         }
     }
 
-    fn pointer(count: usize) -> Self {
+    fn pointer(count: usize, motion_only: bool) -> Self {
         Self {
             manual: 0,
             pointer: count,
+            pointer_action: !motion_only,
         }
     }
+}
+
+fn buttonless_motion(code: u8) -> bool {
+    const MODIFIERS: u8 = 4 | 8 | 16;
+    const MOTION: u8 = 32;
+    const NO_BUTTON: u8 = 3;
+    code & !MODIFIERS == (MOTION | NO_BUTTON)
 }
 
 impl ReplyClassifier {
@@ -1052,6 +1075,7 @@ impl ReplyClassifier {
             let classified = self.classify(byte, now);
             total.manual += classified.manual;
             total.pointer += classified.pointer;
+            total.pointer_action |= classified.pointer_action;
         }
         total
     }
@@ -1162,7 +1186,11 @@ impl ReplyClassifier {
             },
             State::X10 { remaining } => match byte {
                 0x20..=0xff if remaining == 1 => {
-                    Classified::pointer(std::mem::take(&mut self.pending) + 1)
+                    let code = self.unclassified[3] - 0x20;
+                    Classified::pointer(
+                        std::mem::take(&mut self.pending) + 1,
+                        buttonless_motion(code),
+                    )
                 }
                 0x20..=0xff => self.extend(State::X10 {
                     remaining: remaining.checked_sub(1).expect("X10 payload remains"),
@@ -1230,11 +1258,19 @@ impl ReplyClassifier {
         }
         let length = std::mem::take(&mut self.pending) + 1;
         if matches!(final_byte, b'M' | b'm')
-            && parameters
-                .strip_prefix(b"<")
-                .is_some_and(|list| parameter_count(list) == Some(3))
+            && let Some(list) = parameters.strip_prefix(b"<")
+            && parameter_count(list) == Some(3)
         {
-            return Classified::pointer(length);
+            let code = list
+                .split(|&b| b == b';')
+                .next()
+                .expect("three SGR parameters");
+            let motion_only = final_byte == b'M'
+                && std::str::from_utf8(code)
+                    .expect("validated decimal SGR parameter")
+                    .parse::<u8>()
+                    .is_ok_and(buttonless_motion);
+            return Classified::pointer(length, motion_only);
         }
         if is_csi_reply(parameters, final_byte) {
             return Classified::default();

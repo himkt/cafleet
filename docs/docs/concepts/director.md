@@ -35,17 +35,13 @@ Each launch can host one active fleet at a time. If registration fails, check th
 
 ## Automatic submission
 
-After registration, a Director running an exact native version supported by the bundled profile checks its inbox every 250 ms. It continues receiving messages after the last member exits. Each recipient's own runner stages the oldest pending preview that is due, waiting for a verified empty editor and fitting the [preview form](members.md#pane-size) to the pane.
+After registration, a Director running an exact native version supported by the bundled profile checks its inbox every 250 ms. It continues receiving messages after the last member exits. CAFleet writes the oldest pending preview as soon as it verifies an empty chat editor.
 
-**Reserve `[cafleet #` at the start of a draft.** In a bound Director or a member with a verified composer, CAFleet can press Enter on the entire marked draft, including pasted text and your edits. To quote a preview, put `> ` or ordinary text before the marker.
+**Your draft can be sent with a preview.** Keep private notes outside the Director's chat editor. When the same preview waits behind an unchanged, fully visible chat draft for 10 minutes with the cursor at the end, CAFleet appends a space and the longest eligible [preview form](members.md#pane-size) that fits. A change to the draft, a resize, a dialog or moving the cursor away from the end restarts the wait. Shell input and slash commands stay under manual control.
 
-| Active draft | Result |
-|---|---|
-| `[cafleet #42]` | Can submit even if a poll already consumed message 42 |
-| `[cafleet #example` | Can submit even if typed by hand |
-| `> [cafleet #42]` | Stays in the editor |
+CAFleet presses Enter only when it can verify the whole expected text. In an empty editor that is the preview CAFleet wrote. After an append it is the original draft plus the space and preview. Editing the result prevents submission while the text differs. A manually typed `[cafleet #` prefix alone cannot trigger Enter in the Director. [Member editors](members.md#deliver-generated-input) have their own reserved prefix.
 
-CAFleet first needs to see the empty editor. It then checks for the exact case-sensitive prefix in the fully visible chat draft. It waits for one second of stable text, cursor and geometry. Keystrokes, mouse input, resizing, a dialog or incomplete rendering interrupt that check. It ignores transcript lines, suggestions and tool output. Treat the prefix only as a submission trigger. Check the underlying message and permissions before acting.
+The text, cursor and geometry must stay stable for one second. Mouse movement restarts that second even if the agent leaves the screen unchanged. After a keystroke, click, drag or scroll, CAFleet waits for fresh output before checking the editor again. A poll leaves an already visible preview eligible for submission. Check the underlying message and permissions before acting.
 
 A manual Enter or an automatic Enter that may have reached the agent suppresses another automatic submit for that draft. CAFleet retries Enter once after another quiet second only if the first attempt wrote zero bytes. Inspect and submit or clear any retained draft. An uncertain preview stays available for polling.
 
