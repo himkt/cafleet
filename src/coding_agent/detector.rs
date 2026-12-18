@@ -2314,8 +2314,8 @@ impl Detector {
                     context.operation,
                     expected.require_visible_literal,
                 );
-                if inspection.comparison == CompareOutcome::Complete
-                    && inspection.chat_text.is_some()
+                if expected.require_visible_literal
+                    && inspection.comparison == CompareOutcome::Complete
                 {
                     inspection.chat_text = Some(expected.chunks.concat());
                 }
