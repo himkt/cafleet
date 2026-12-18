@@ -172,7 +172,7 @@ Compared with `35ee2fdd`, using UTF-8 bytes summed over the same tracked paths.
 | Surface | Before | After | Saved |
 |---|---:|---:|---:|
 | SPEC | 514,389 | 508,459 | 5,930 |
-| Site Markdown | 93,814 | 86,655 | 7,159 |
+| Site Markdown | 93,814 | 86,859 | 6,955 |
 | Bundled skill Markdown | 151,740 | 147,954 | 3,786 |
 | Development rules and local skills | 71,273 | 64,298 | 6,975 |
 | README | 2,923 | 2,923 | 0 |
@@ -263,3 +263,5 @@ Build time ranges overlapped the variation between unchanged controls. Local com
 At `1705cc6d`, `mise //:test` with four threads passed 1,600 tests, failed zero and ignored 11 (baseline 1,533 passed and 11 ignored). `mise //:lint`, `mise //:build`, `mise //docs:build` and `git diff --check main` passed. The fresh site control used `mise //docs:install`. Checked removed symbols across living files and compared all protected data. Test additions dominate the diff. The Rust implementation commits reduced `src/` by a net 131 lines while the test and fixture commits added a net 2,054.
 
 Compared release executables from the original archive and this branch. Exit codes, stdout and stderr matched across 30 help pages, the version command and four invalid argument cases. Ran setup twice per binary with default paths and again with isolated overrides. All eight runs succeeded. Output matched after normalizing home paths. Verified each revision’s 28 installed payloads against Git, the absolute executable records, database integrity, fixed OpenCode skill location and installed role links. The active installation stayed in place. Native adapter cases used simulated command runners. Verification covered local subprocesses, sockets and PTYs without live external providers.
+
+The site recheck distinguished the queue head’s delivery timer from the independent wait on an uncertain receipt. All six `stall_watchdog` tests passed. The site totals above include that correction.

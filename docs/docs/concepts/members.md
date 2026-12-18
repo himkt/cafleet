@@ -120,7 +120,7 @@ If a queued attempt expires before typing, it settles as `not_submitted` and the
 
 ### Stalled queues
 
-An [`input_delivery_stalled` event](https://github.com/himkt/cafleet/blob/main/SPEC.md#input-delivery-stalled-event) identifies which wait needs attention. An open interaction or insufficient pane space resets the wait.
+An interaction, insufficient pane space or a blocking `uncertain` receipt resets the queue head's wait for its first delivery attempt. A separate timer runs while the same receipt blocks queued input. Even during a dialog or in a small pane, the Director can receive an [`input_delivery_stalled` event](https://github.com/himkt/cafleet/blob/main/SPEC.md#input-delivery-stalled-event) naming that receipt for reconciliation.
 
 | Wait | Director action |
 |---|---|
