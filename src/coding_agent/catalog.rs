@@ -2973,6 +2973,7 @@ pub(crate) mod test_support {
     use crate::coding_agent::detector::ExpectedComposer;
     use crate::coding_agent::detector::MatchEvidence;
     use crate::coding_agent::detector::ScreenObservation;
+    use crate::coding_agent::detector::test_support::replay_captured_value;
     use crate::coding_agent::geometry::Headroom;
     use serde_json::Map;
     use serde_json::json;
@@ -3107,8 +3108,8 @@ pub(crate) mod test_support {
     });
 
     /// Every embedded profile file, keyed by its backend name.
-    pub(crate) fn bundled_files() -> Value {
-        BUNDLED_FILES.clone()
+    pub(crate) fn bundled_files() -> &'static Value {
+        &BUNDLED_FILES
     }
 
     const SYNTAX_LETTER_ESCAPES: &[char] = &['t', 'n', 'r', 'f', 'v', 'x', 'p', 'A', 'z'];
@@ -3497,12 +3498,7 @@ pub(crate) mod test_support {
         backend: CodingAgent,
         screen: &Value,
     ) -> Result<Value> {
-        let snapshot = crate::coding_agent::detector::test_support::replay_native_fixture(
-            &crate::digest::canonical_json(screen),
-            |_| {},
-            crate::coding_agent::detector::test_support::fixture_alternate(screen),
-            None,
-        );
+        let snapshot = replay_captured_value(screen);
         let detector = Detector::new(catalog, backend, None);
         let observed = detector.observe(&snapshot)?;
         let director = match catalog.director_profile(backend) {
@@ -4215,13 +4211,7 @@ pub(crate) mod test_support {
                     if screen.get("lines").is_none() {
                         continue;
                     }
-                    let snapshot =
-                        crate::coding_agent::detector::test_support::replay_native_fixture(
-                            &crate::digest::canonical_json(screen),
-                            |_| {},
-                            crate::coding_agent::detector::test_support::fixture_alternate(screen),
-                            None,
-                        );
+                    let snapshot = replay_captured_value(screen);
                     let member = snapshot.cursor.is_some().then_some(ComposerSource::Member);
                     let director = delivery
                         .filter(|_| {
@@ -4465,12 +4455,7 @@ pub(crate) mod test_support {
                         .map_err(|cause| invalid(cause.to_string()))?,
                     None => Vec::new(),
                 };
-                let snapshot = crate::coding_agent::detector::test_support::replay_native_fixture(
-                    &crate::digest::canonical_json(screen),
-                    |_| {},
-                    crate::coding_agent::detector::test_support::fixture_alternate(screen),
-                    None,
-                );
+                let snapshot = replay_captured_value(screen);
                 if records.iter().any(|record| {
                     matches!(
                         record,
@@ -4807,15 +4792,7 @@ pub(crate) mod test_support {
                                     missing(multiplexer, format!("{at}: empty or hold"))
                                 })?;
                             let screen = &file["screens"][empty_id.as_str()];
-                            let snapshot =
-                                crate::coding_agent::detector::test_support::replay_native_fixture(
-                                    &crate::digest::canonical_json(screen),
-                                    |_| {},
-                                    crate::coding_agent::detector::test_support::fixture_alternate(
-                                        screen,
-                                    ),
-                                    None,
-                                );
+                            let snapshot = replay_captured_value(screen);
                             let live = detector.composer_geometry(&snapshot)?.ok_or_else(|| {
                                 invalid(format!(
                                     "geometry fixture {empty_id} selects no single composer.text rule"
@@ -5212,10 +5189,6 @@ pub(crate) mod test_support {
                 (backend, file)
             })
             .unwrap_or_else(|| panic!("the bundled catalog contains {id}"))
-    }
-
-    pub(crate) fn bundled_fixture(id: &str) -> String {
-        crate::digest::canonical_json(bundled_fixture_value(id))
     }
 
     pub(crate) fn bundled_fixture_value(id: &str) -> &'static Value {
@@ -5690,6 +5663,16 @@ mod tests {
     use serde_json::json;
     use std::collections::BTreeSet;
 
+    fn profile_without_screens(name: &str) -> Value {
+        let file = &bundled_files()[name];
+        json!({name: {
+            "schema_version": file["schema_version"],
+            "backend": file["backend"],
+            "profile": file["profile"],
+            "screens": {}
+        }})
+    }
+
     mod verified_composer {
         use crate::coding_agent::catalog::tests::*;
 
@@ -5952,16 +5935,6 @@ mod tests {
             }
         }
 
-        fn bundled_composer_profile(files: &mut Value) -> &mut Value {
-            files
-                .as_object_mut()
-                .unwrap()
-                .values_mut()
-                .map(|file| &mut file["profile"])
-                .find(|profile| !profile["capabilities"]["composer"].is_null())
-                .expect("a bundled executable composer profile")
-        }
-
         #[test]
         fn bundled_guard_requires_an_empty_composer_rule_for_executable_plans() {
             let mut value =
@@ -5978,10 +5951,21 @@ mod tests {
 
         #[test]
         fn bundled_guard_requires_plan_fixture_citations_for_measured_delivery() {
-            let mut value = bundled_files();
-            let profile = bundled_composer_profile(&mut value);
-            profile["capabilities"]["composer"]["submission"]["prompt"]["fixture_ids"] = json!([]);
-            assert!(validate_provenance(&value).is_err());
+            let (name, file) = bundled_files()
+                .as_object()
+                .unwrap()
+                .iter()
+                .find(|(_, file)| {
+                    !file["profile"]["capabilities"]["composer"]["submission"]["prompt"].is_null()
+                })
+                .expect("a bundled prompt plan");
+            let mut value = json!({name: file});
+            validate_provenance(&value).unwrap();
+            let prompt =
+                &mut value[name]["profile"]["capabilities"]["composer"]["submission"]["prompt"];
+            prompt["fixture_ids"] = json!([]);
+            let error = validate_provenance(&value).unwrap_err();
+            assert!(error.message().contains("capability provenance required"));
         }
     }
 
@@ -6725,6 +6709,7 @@ mod tests {
         use crate::coding_agent::catalog::test_support::parse_bundled_text;
         use crate::coding_agent::catalog::test_support::with_recorded_observations;
         use crate::coding_agent::catalog::tests::definitions;
+        use crate::coding_agent::catalog::tests::profile_without_screens;
         use crate::error::CafleetError;
         use serde_json::Value;
         use serde_json::json;
@@ -7074,7 +7059,7 @@ mod tests {
         #[test]
         fn every_bundled_request_fixture_of_an_answer_records_its_answer_rule() {
             let files = bundled_files();
-            let catalog = ProfileCatalog::from_files(&files).unwrap();
+            let catalog = ProfileCatalog::from_files(files).unwrap();
             for &backend in CodingAgent::all() {
                 let Some(file) = files.get(backend.name()) else {
                     continue;
@@ -7411,8 +7396,8 @@ mod tests {
                 style_run(0, 6, 10, false, &json!({"kind":"indexed","index":8})),
                 style_run(0, 11, 15, true, &json!({"kind":"rgb","r":10,"g":20,"b":30})),
             ]);
-            let replayed = crate::coding_agent::detector::test_support::replay_native_fixture(
-                &crate::digest::canonical_json(&fixture),
+            let replayed = crate::coding_agent::detector::test_support::replay_fixture_value(
+                &fixture,
                 |_| {},
                 true,
                 None,
@@ -7445,7 +7430,7 @@ mod tests {
         #[test]
         fn the_bundled_catalog_spells_every_pattern_class_explicitly() {
             assert_eq!(
-                implicit_pattern_classes(&bundled_files()),
+                implicit_pattern_classes(bundled_files()),
                 Vec::<String>::new()
             );
         }
@@ -7469,8 +7454,8 @@ mod tests {
         }
 
         fn with_pattern(suffix: &str, pattern: &str) -> (Value, String) {
-            let mut files = bundled_files();
-            let (backend, rule) = rule_with(&files, suffix);
+            let (backend, rule) = rule_with(bundled_files(), suffix);
+            let mut files = profile_without_screens(&backend);
             let file = &mut files[&backend];
             *file["profile"]["rules"][rule].pointer_mut(suffix).unwrap() = json!(pattern);
             let location = format!(
@@ -9068,11 +9053,8 @@ mod tests {
             ("claude-2.1.312-panel-default-allow-pre-stage-1", 92),
         ];
 
-        fn document(id: &str) -> Value {
-            serde_json::from_str(&bundled_fixture(id)).unwrap()
-        }
         fn replay_document(document: &Value, alternate: bool) -> ScreenSnapshot {
-            replay_native_fixture(&document.to_string(), |_| {}, alternate, None)
+            replay_fixture_value(document, |_| {}, alternate, None)
         }
         fn screen(id: &str) -> ScreenSnapshot {
             replay_as_captured(id, |_| {}, None)
@@ -9140,9 +9122,9 @@ mod tests {
         #[test]
         fn primary_screen_fixtures_match_their_alternate_screen_rendering() {
             for id in PRIMARY {
-                let document = document(id);
-                let primary = observe_screen(&replay_document(&document, false));
-                let alternate = observe_screen(&replay_document(&document, true));
+                let document = bundled_fixture_value(id);
+                let primary = observe_screen(&replay_document(document, false));
+                let alternate = observe_screen(&replay_document(document, true));
                 assert_primary_matches_alternate(id, &primary, &alternate);
                 assert!(
                     matches!(primary.kind, ObservationKind::Interaction(_)),
@@ -9167,10 +9149,9 @@ mod tests {
         #[test]
         fn sidebar_fixtures_match_their_full_width_rendering() {
             for (id, separator) in PANEL {
-                let document = document(id);
-                let beside = observe_screen(&replay_document(&document, true));
-                let full =
-                    observe_screen(&replay_document(&full_width(&document, separator), true));
+                let document = bundled_fixture_value(id);
+                let beside = observe_screen(&replay_document(document, true));
+                let full = observe_screen(&replay_document(&full_width(document, separator), true));
                 assert_primary_matches_alternate(id, &beside, &full);
                 assert_eq!(beside.rule_id, BASH, "{id}");
             }
@@ -9263,7 +9244,7 @@ mod tests {
         fn a_heading_counter_changes_no_identity_on_every_heading_anchored_form() {
             let mut rules = BTreeSet::new();
             for (id, rule) in HEADED_FORMS {
-                let width = document(id)["cols"].as_u64().unwrap() as usize;
+                let width = bundled_fixture_value(id)["cols"].as_u64().unwrap() as usize;
                 let single = observe_changed(id, |_| {});
                 assert_eq!(single.rule_id, rule, "{id}");
                 let counted = observe_changed(id, |lines| with_counter(lines, width, "10 of 12"));
@@ -9573,9 +9554,8 @@ mod tests {
             }
         }
 
-        /// The bundled catalog without the two AskUserQuestion rules.
         fn without_ask_rules() -> ProfileCatalog {
-            let mut files = bundled_files();
+            let mut files = profile_without_screens("claude");
             let claude = &mut files["claude"]["profile"];
             let ask = |id: &Value| id == FORM_RULE || id == REVIEW_RULE;
             claude["rules"]
@@ -9776,33 +9756,16 @@ mod tests {
 
         type LineChange = Box<dyn Fn(&mut Vec<String>)>;
 
-        fn fixture(id: &str) -> Vec<u8> {
-            bundled_fixture(id).into_bytes()
-        }
-
-        fn parsed(bytes: &[u8]) -> Value {
-            serde_json::from_slice(bytes).unwrap()
-        }
-
-        fn lines(bytes: &[u8]) -> Vec<String> {
-            parsed(bytes)["lines"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|line| line.as_str().unwrap().to_owned())
-                .collect()
-        }
-
-        fn replay(bytes: &[u8]) -> ScreenSnapshot {
-            replay_changed(bytes, |_| {}, None)
+        fn replay(id: &str) -> ScreenSnapshot {
+            replay_changed(id, |_| {}, None)
         }
 
         fn replay_changed(
-            bytes: &[u8],
+            id: &str,
             change: impl FnOnce(&mut Vec<String>),
             cursor: Option<(u16, u16)>,
         ) -> ScreenSnapshot {
-            replay_native_fixture(std::str::from_utf8(bytes).unwrap(), change, false, cursor)
+            replay_fixture_value(bundled_fixture_value(id), change, false, cursor)
         }
 
         fn detector() -> Detector {
@@ -9896,7 +9859,7 @@ mod tests {
         #[test]
         fn bundled_opencode_detects_every_narrow_and_compact_form_fixture() {
             for (id, request, rows, focus) in NARROW_FORMS {
-                let observed = observe(&replay(&fixture(id)));
+                let observed = observe(&replay(id));
                 assert_eq!(
                     observed.kind,
                     ObservationKind::Interaction(InteractionClass::PermissionRequest),
@@ -9914,7 +9877,7 @@ mod tests {
                 );
                 assert!(observed.fingerprint.is_some(), "{id}");
                 assert_eq!(
-                    focused_on(request, &replay(&fixture(id))).as_deref(),
+                    focused_on(request, &replay(id)).as_deref(),
                     Some(focus),
                     "{id}"
                 );
@@ -9948,7 +9911,7 @@ mod tests {
             ] {
                 let allow = plan_for(request, PermissionDecision::Allow);
                 let deny = plan_for(request, PermissionDecision::Deny);
-                let cells_focus = focused_on(request, &replay(&fixture(cells)));
+                let cells_focus = focused_on(request, &replay(cells));
                 assert_eq!(
                     cells_focus.as_deref(),
                     allow.stages()[0].required_focus_choice_id(),
@@ -9960,11 +9923,11 @@ mod tests {
                     "{cells} deny stage 1"
                 );
                 assert_eq!(
-                    focused_on(request, &replay(&fixture(deny_2))).as_deref(),
+                    focused_on(request, &replay(deny_2)).as_deref(),
                     deny.stages()[1].required_focus_choice_id(),
                     "{deny_2}"
                 );
-                let dialog = observe(&replay(&fixture(deny_3)));
+                let dialog = observe(&replay(deny_3));
                 assert_eq!(
                     dialog.kind,
                     ObservationKind::PermissionContinuation,
@@ -9985,7 +9948,7 @@ mod tests {
                 for plan in [&allow, &deny] {
                     assert!(
                         detector()
-                            .match_answer(&replay(&fixture(deny_3)), plan)
+                            .match_answer(&replay(deny_3), plan)
                             .unwrap()
                             .is_none(),
                         "{deny_3}: the rejection-reason dialog is not an answerable form"
@@ -10001,12 +9964,12 @@ mod tests {
                 COMPACT_DENY_3_FIXTURE,
                 MIN_DENY_3_FIXTURE,
             ] {
-                let placeholder = lines(&fixture(id))
+                let placeholder = fixture_lines(id)
                     .iter()
                     .rposition(|line| line.contains("Tell OpenCode what to do differently"))
                     .expect("the dialog shows its placeholder");
                 let typed = observe(&replay_changed(
-                    &fixture(id),
+                    id,
                     |lines| {
                         lines[placeholder] = lines[placeholder].replacen(
                             "Tell OpenCode what to do differently",
@@ -10024,7 +9987,7 @@ mod tests {
 
         #[test]
         fn bundled_opencode_clipped_long_command_yields_no_request() {
-            let observed = observe(&replay(&fixture(NARROW_LONG_FIXTURE)));
+            let observed = observe(&replay(NARROW_LONG_FIXTURE));
             assert_ne!(
                 observed.kind,
                 ObservationKind::Interaction(InteractionClass::PermissionRequest)
@@ -10037,7 +10000,7 @@ mod tests {
                     assert!(
                         detector()
                             .match_answer(
-                                &replay(&fixture(NARROW_LONG_FIXTURE)),
+                                &replay(NARROW_LONG_FIXTURE),
                                 &plan_for(request, decision)
                             )
                             .unwrap()
@@ -10050,7 +10013,7 @@ mod tests {
 
         #[test]
         fn bundled_opencode_legacy_narrow_capture_without_styles_holds_admission() {
-            let observed = observe(&replay(&fixture(NARROW_IDLE_FIXTURE)));
+            let observed = observe(&replay(NARROW_IDLE_FIXTURE));
             assert_eq!(observed.kind, ObservationKind::Unknown);
             assert!(!observed.verified_noninteraction);
         }
@@ -10058,23 +10021,18 @@ mod tests {
         #[test]
         fn bundled_opencode_detects_each_native_form_from_its_live_region() {
             for (form, case, probe) in FORM_FIXTURES {
-                let bytes = fixture(form);
-                let observation = observe(&replay(&bytes));
+                let observation = observe(&replay(form));
                 assert_form(&observation, case, probe);
                 assert!(observation.fingerprint.is_some());
             }
             let detector = detector();
-            let a = detector.observe(&replay(&fixture(DENY_1_FIXTURE))).unwrap();
-            let b = detector.observe(&replay(&fixture(DENY_2_FIXTURE))).unwrap();
+            let a = detector.observe(&replay(DENY_1_FIXTURE)).unwrap();
+            let b = detector.observe(&replay(DENY_2_FIXTURE)).unwrap();
             assert!(
                 a.fingerprint != b.fingerprint,
                 "different cases carry different operations"
             );
-            let cursor_elsewhere = observe(&replay_changed(
-                &fixture(DENY_1_FIXTURE),
-                |_| {},
-                Some((5, 0)),
-            ));
+            let cursor_elsewhere = observe(&replay_changed(DENY_1_FIXTURE, |_| {}, Some((5, 0))));
             assert_form(&cursor_elsewhere, "opencode-ans-deny-001", "deny");
         }
 
@@ -10087,16 +10045,14 @@ mod tests {
                 (DENY_2_FIXTURE, Some("deny-once")),
                 (ALWAYS_FIXTURE, None),
             ] {
-                let bytes = fixture(id);
-                assert_eq!(focused(&replay(&bytes)).as_deref(), expected, "{id}");
+                assert_eq!(focused(&replay(id)).as_deref(), expected, "{id}");
             }
-            let mut text_only = parsed(&fixture(PERMISSION_FIXTURE));
+            let mut text_only = bundled_fixture_value(PERMISSION_FIXTURE).clone();
             text_only
                 .as_object_mut()
                 .unwrap()
                 .remove("cell_backgrounds");
-            let text_only = serde_json::to_vec(&text_only).unwrap();
-            let screen = replay(&text_only);
+            let screen = replay_fixture_value(&text_only, |_| {}, false, None);
             assert_form(&observe(&screen), "opencode-cells-001", "allow");
             assert_eq!(
                 focused(&screen),
@@ -10107,12 +10063,12 @@ mod tests {
 
         #[test]
         fn bundled_opencode_focus_resolution_is_independent_of_the_theme_colours() {
-            for (bytes, expected) in [
-                (&fixture(PERMISSION_FIXTURE), Some("allow-once")),
-                (&fixture(DENY_2_FIXTURE), Some("deny-once")),
-                (&fixture(ALWAYS_FIXTURE), None),
+            for (id, expected) in [
+                (PERMISSION_FIXTURE, Some("allow-once")),
+                (DENY_2_FIXTURE, Some("deny-once")),
+                (ALWAYS_FIXTURE, None),
             ] {
-                let mut screen = parsed(bytes);
+                let mut screen = bundled_fixture_value(id).clone();
                 for run in screen["cell_backgrounds"].as_array_mut().unwrap() {
                     let rgb = (
                         run["bg"]["r"].clone(),
@@ -10127,8 +10083,8 @@ mod tests {
                         json!({"kind":"indexed","index":250})
                     };
                 }
-                let rethemed = serde_json::to_vec(&screen).unwrap();
-                assert_eq!(focused(&replay(&rethemed)).as_deref(), expected);
+                let rethemed = replay_fixture_value(&screen, |_| {}, false, None);
+                assert_eq!(focused(&rethemed).as_deref(), expected, "{id}");
             }
         }
 
@@ -10136,19 +10092,19 @@ mod tests {
         fn bundled_opencode_stage_gates_hold_on_their_pre_stage_fixtures() {
             let allow = plan(PermissionDecision::Allow);
             assert_eq!(
-                focused(&replay(&fixture(ALLOW_FIXTURE))).as_deref(),
+                focused(&replay(ALLOW_FIXTURE)).as_deref(),
                 allow.stages()[0].required_focus_choice_id()
             );
             let deny = plan(PermissionDecision::Deny);
             assert_eq!(
-                focused(&replay(&fixture(DENY_1_FIXTURE))).as_deref(),
+                focused(&replay(DENY_1_FIXTURE)).as_deref(),
                 deny.stages()[0].required_focus_choice_id()
             );
             assert_eq!(
-                focused(&replay(&fixture(DENY_2_FIXTURE))).as_deref(),
+                focused(&replay(DENY_2_FIXTURE)).as_deref(),
                 deny.stages()[1].required_focus_choice_id()
             );
-            let dialog = observe(&replay(&fixture(DENY_3_FIXTURE)));
+            let dialog = observe(&replay(DENY_3_FIXTURE));
             assert_eq!(dialog.kind, ObservationKind::PermissionContinuation);
             assert_eq!(dialog.match_evidence, MatchEvidence::Complete);
             assert_eq!(
@@ -10159,13 +10115,13 @@ mod tests {
             for decision in [PermissionDecision::Allow, PermissionDecision::Deny] {
                 assert!(
                     detector()
-                        .match_answer(&replay(&fixture(DENY_3_FIXTURE)), &plan(decision))
+                        .match_answer(&replay(DENY_3_FIXTURE), &plan(decision))
                         .unwrap()
                         .is_none(),
                     "the rejection-reason dialog is not an answerable form"
                 );
             }
-            let always = focused(&replay(&fixture(ALWAYS_FIXTURE)));
+            let always = focused(&replay(ALWAYS_FIXTURE));
             for stage in allow.stages().iter().chain(deny.stages()) {
                 if let Some(gate) = stage.required_focus_choice_id() {
                     assert_ne!(
@@ -10180,7 +10136,7 @@ mod tests {
         #[test]
         fn bundled_opencode_reject_reason_requires_the_empty_placeholder_textarea() {
             let typed = observe(&replay_changed(
-                &fixture(DENY_3_FIXTURE),
+                DENY_3_FIXTURE,
                 |lines| {
                     lines[21] = lines[21].replacen(
                         "Tell OpenCode what to do differently",
@@ -10193,7 +10149,7 @@ mod tests {
             assert_ne!(typed.kind, ObservationKind::PermissionContinuation);
             assert_ne!(typed.rule_id, REASON_RULE);
             let appended = observe(&replay_changed(
-                &fixture(DENY_3_FIXTURE),
+                DENY_3_FIXTURE,
                 |lines| {
                     lines[21] = lines[21].replacen(
                         "Tell OpenCode what to do differently ",
@@ -10208,7 +10164,7 @@ mod tests {
                 "the span equals the placeholder exactly"
             );
             let without_prompt = observe(&replay_changed(
-                &fixture(DENY_3_FIXTURE),
+                DENY_3_FIXTURE,
                 |lines| lines[12] = String::new(),
                 None,
             ));
@@ -10217,20 +10173,18 @@ mod tests {
 
         #[test]
         fn bundled_opencode_idle_composer_is_a_verified_non_interaction_boundary() {
-            let clear = fixture("opencode-2.4.5-composer-259-tmux-member-clear-120");
-            let idle = observe(&replay(&clear));
+            let clear = "opencode-2.4.5-composer-259-tmux-member-clear-120";
+            let idle = observe(&replay(clear));
             assert_eq!(idle.kind, ObservationKind::ComposerEmpty);
             assert_eq!(idle.match_evidence, MatchEvidence::Complete);
             assert!(idle.verified_noninteraction);
             assert_eq!(idle.rule_id, IDLE_RULE);
             assert_eq!(idle.raw_evidence["operation"], Value::Null);
             assert!(idle.fingerprint.is_none());
-            let draft = observe(&replay(&fixture(
-                "opencode-2.4.5-composer-259-tmux-member-draft-120",
-            )));
+            let draft = observe(&replay("opencode-2.4.5-composer-259-tmux-member-draft-120"));
             assert_eq!(draft.kind, ObservationKind::ComposerText, "typed draft");
             assert!(draft.verified_noninteraction);
-            let mut away = replay(&clear);
+            let mut away = replay(clear);
             let (row, _) = away.cursor.expect("tmux records the cursor position");
             away.cursor = Some((row, 0));
             let away = observe(&away);
@@ -10240,15 +10194,15 @@ mod tests {
                 "cursor before the prefix end"
             );
             assert!(!away.verified_noninteraction);
-            let working = observe(&replay(&fixture(PERMISSION_FIXTURE)));
+            let working = observe(&replay(PERMISSION_FIXTURE));
             assert!(!working.verified_noninteraction);
             assert_ne!(working.kind, ObservationKind::ComposerEmpty);
         }
 
         #[test]
         fn bundled_opencode_detects_nothing_from_form_or_dialog_text_outside_a_live_region() {
-            let form = lines(&fixture(PERMISSION_FIXTURE));
-            let dialog = lines(&fixture(DENY_3_FIXTURE));
+            let form = fixture_lines(PERMISSION_FIXTURE);
+            let dialog = fixture_lines(DENY_3_FIXTURE);
             let cases: [(&str, LineChange); 6] = [
                 ("idle screen", Box::new(|_| {})),
                 (
@@ -10285,11 +10239,7 @@ mod tests {
                 ),
             ];
             for (case, change) in cases {
-                let observation = observe(&replay_changed(
-                    &fixture(IDLE_FIXTURE),
-                    |lines| change(lines),
-                    None,
-                ));
+                let observation = observe(&replay_changed(IDLE_FIXTURE, change, None));
                 assert!(
                     !matches!(
                         observation.kind,
@@ -12287,7 +12237,7 @@ mod tests {
                     continue;
                 }
                 executable += 1;
-                let mut single = json!({ name: file.clone() });
+                let mut single = profile_without_screens(name);
                 ProfileCatalog::from_files(&single)
                     .unwrap_or_else(|error| panic!("{name}: {}", error.message()));
                 single[name]["profile"]["capabilities"]["composer"]
@@ -13558,16 +13508,7 @@ mod tests {
                     );
                 }
             }
-            replay(&cut)
-        }
-
-        fn replay(screen: &Value) -> ScreenSnapshot {
-            replay_native_fixture(
-                &crate::digest::canonical_json(screen),
-                |_| {},
-                fixture_alternate(screen),
-                None,
-            )
+            replay_captured_value(&cut)
         }
 
         /// `literal` with the scalar at `offset` replaced by another.
@@ -13602,7 +13543,7 @@ mod tests {
                             panic!("{id}: pre-submit evidence carries its operation prefix")
                         });
                         let chunks = [prefix, body];
-                        let original = replay(screen);
+                        let original = replay_captured_value(screen);
                         let composer = detector
                             .composer_text(&original)
                             .unwrap()
@@ -14316,7 +14257,7 @@ mod tests {
         #[test]
         fn every_bundled_pre_submit_fixture_extracts_to_its_expected_literal() {
             let files = bundled_files();
-            validate_pre_submit_fixtures(&files, ProfileCatalog::bundled())
+            validate_pre_submit_fixtures(files, ProfileCatalog::bundled())
                 .unwrap_or_else(|error| panic!("{}", error.message()));
             for (name, file) in files.as_object().unwrap() {
                 let executable =
@@ -14340,12 +14281,7 @@ mod tests {
         }
 
         fn composer_rows(backend: CodingAgent, screen: &Value) -> usize {
-            let snapshot = replay_native_fixture(
-                &crate::digest::canonical_json(screen),
-                |_| {},
-                crate::coding_agent::detector::test_support::fixture_alternate(screen),
-                None,
-            );
+            let snapshot = replay_captured_value(screen);
             detector_for(backend)
                 .composer_text(&snapshot)
                 .unwrap()
@@ -14585,54 +14521,47 @@ mod tests {
                 .unwrap_or_else(|| panic!("a bundled codex {multiplexer} screen with a cursor"))
         }
 
-        fn guarded(files: &Value) -> std::result::Result<(), String> {
-            ProfileCatalog::from_bundled_files(files)
-                .map(|_| ())
-                .map_err(|error| error.message().into_owned())
-        }
-
-        /// `files` with the `fields` of screen `id` set to null, its screen-level
-        /// `multiplexer` set to `multiplexer` when given, and its `expected_observation`
-        /// recorded again for the changed screen when its cursor stays replayable: both
-        /// coordinates recorded or both null.
-        fn nulled(files: &Value, id: &str, fields: &[&str], multiplexer: Option<&str>) -> Value {
-            let mut files = files.clone();
+        fn guard_nulled(
+            files: &mut Value,
+            id: &str,
+            fields: &[&str],
+            multiplexer: Option<&str>,
+        ) -> std::result::Result<(), String> {
             let screen = &mut files["codex"]["screens"][id];
+            let original = screen.clone();
             for field in fields {
                 screen[*field] = Value::Null;
             }
             if let Some(multiplexer) = multiplexer {
                 screen["multiplexer"] = json!(multiplexer);
             }
-            if screen["cursor_row"].is_null() != screen["cursor_col"].is_null() {
-                return files;
+            if screen["cursor_row"].is_null() == screen["cursor_col"].is_null() {
+                screen["expected_observation"] =
+                    expected_observation(ProfileCatalog::bundled(), CodingAgent::Codex, screen)
+                        .unwrap();
             }
-            let catalog = ProfileCatalog::from_files(&files).unwrap();
-            let observation = crate::coding_agent::catalog::test_support::expected_observation(
-                &catalog,
-                CodingAgent::Codex,
-                &files["codex"]["screens"][id],
-            )
-            .unwrap();
-            files["codex"]["screens"][id]["expected_observation"] = observation;
-            files
+            let result = ProfileCatalog::from_bundled_files(files)
+                .map(|_| ())
+                .map_err(|error| error.message().into_owned());
+            files["codex"]["screens"][id] = original;
+            result
         }
 
         const CURSOR_FREE: [&str; 3] = ["alternate_screen", "cursor_row", "cursor_col"];
 
         #[test]
         fn a_herdr_capture_may_record_a_null_cursor_and_screen_mode() {
-            let files = bundled_files();
+            let mut files = json!({"codex": bundled_files()["codex"]});
             for multiplexer in ["tmux", "herdr"] {
                 let id = cursor_screen(&files, multiplexer);
-                guarded(&nulled(&files, &id, &CURSOR_FREE, Some("herdr")))
+                guard_nulled(&mut files, &id, &CURSOR_FREE, Some("herdr"))
                     .unwrap_or_else(|message| panic!("{id}: {message}"));
             }
         }
 
         #[test]
         fn a_null_cursor_or_screen_mode_is_refused_outside_a_complete_herdr_capture() {
-            let files = bundled_files();
+            let mut files = json!({"codex": bundled_files()["codex"]});
             let herdr = cursor_screen(&files, "herdr");
             for (name, fields, multiplexer, expected) in [
                 (
@@ -14666,7 +14595,7 @@ mod tests {
                     "only a cursor-free fixture names its multiplexer",
                 ),
             ] {
-                let message = guarded(&nulled(&files, &herdr, fields, multiplexer))
+                let message = guard_nulled(&mut files, &herdr, fields, multiplexer)
                     .expect_err(&format!("{name}: the guard refuses the screen"));
                 assert!(message.contains(expected), "{name}: {message}");
             }
@@ -14675,25 +14604,15 @@ mod tests {
         #[test]
         fn a_cursor_free_fixture_replays_without_cursor_or_screen_mode() {
             let files = bundled_files();
-            let herdr = cursor_screen(&files, "herdr");
+            let herdr = cursor_screen(files, "herdr");
             let mut screen = files["codex"]["screens"][&herdr].clone();
-            let recorded = replay_native_fixture(
-                &crate::digest::canonical_json(&screen),
-                |_| {},
-                fixture_alternate(&screen),
-                None,
-            );
+            let recorded = replay_captured_value(&screen);
             assert!(recorded.cursor.is_some());
             assert!(recorded.alternate_screen.is_some());
             for field in CURSOR_FREE {
                 screen[field] = Value::Null;
             }
-            let replayed = replay_native_fixture(
-                &crate::digest::canonical_json(&screen),
-                |_| {},
-                fixture_alternate(&screen),
-                None,
-            );
+            let replayed = replay_captured_value(&screen);
             assert_eq!(replayed.cursor, None);
             assert_eq!(replayed.alternate_screen, None);
             assert_eq!(

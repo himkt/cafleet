@@ -1222,7 +1222,7 @@ mod tests {
     }
 
     mod member_runtime_rows {
-        use crate::broker::runtime::RunRecord;
+        use crate::broker::runtime::RunStatus;
         use crate::broker::runtime::test_support::Fixture;
         use crate::cli::member::ObservationProbe;
         use crate::cli::setup::tests::*;
@@ -1242,16 +1242,10 @@ mod tests {
             crate::time::format_utc(now().checked_sub(Duration::from_secs(seconds)).unwrap())
         }
 
-        fn run(status: &str) -> RunRecord {
-            let fixture = Fixture::new();
-            fixture
-                .conn
-                .execute(
-                    "UPDATE member_runs SET status=?1 WHERE run_id=?2",
-                    rusqlite::params![status, fixture.run.run_id],
-                )
-                .unwrap();
-            crate::broker::runtime::get_run(&fixture.conn, fixture.run.run_id).unwrap()
+        fn running_run() -> RunRecord {
+            let mut run = Fixture::new().run;
+            run.status = RunStatus::Running;
+            run
         }
 
         fn health(
@@ -1338,9 +1332,9 @@ mod tests {
                     |run| format!("run={run} rows=9 columns=80"),
                 ),
             ];
+            let run = running_run();
+            assert_eq!(run.backend, "codex", "the fixture run is a codex run");
             for (name, probe, expected_status, detail) in cases {
-                let run = run("running");
-                assert_eq!(run.backend, "codex", "the fixture run is a codex run");
                 let check = member_geometry_check(MEMBER, &run, &probe);
                 assert_eq!(check.name, format!("member.{MEMBER}.geometry"), "{name}");
                 assert_eq!(check.status, expected_status, "{name}");
@@ -1394,14 +1388,14 @@ mod tests {
         #[test]
         fn doctor_recovery_commands_round_trip_the_explicit_database_as_one_shell_word() {
             let default_url = crate::config::default_database_url().unwrap();
+            let run = running_run();
+            let probe = ObservationProbe::Failed("probe unavailable".into());
             for (name, database) in [
                 ("omitted", None),
                 ("explicit default", Some(default_url.as_str())),
                 ("space", Some("sqlite:////tmp/team A/fleet.db")),
                 ("apostrophe", Some("sqlite:////tmp/O'Brien/fleet.db")),
             ] {
-                let run = run("running");
-                let probe = ObservationProbe::Failed("probe unavailable".into());
                 let check = member_runtime_check(MEMBER, &run, &probe, now(), database);
                 let parts: Vec<_> = check.detail.split('`').collect();
                 assert_eq!(parts.len(), 5, "{name}: {}", check.detail);
@@ -1469,7 +1463,7 @@ mod tests {
                     CheckStatus::Error,
                 ),
             ];
-            let run = run("running");
+            let run = running_run();
             for (name, since, sampled_at, age, status) in cases {
                 let now = sampled_at.parse().unwrap();
                 let health = health(
@@ -1494,31 +1488,31 @@ mod tests {
         fn member_runtime_check_applies_the_first_matching_situation() {
             const GAP: InputEligibility = InputEligibility::Hold(GateReason::Gap);
             type Expect = fn(i64) -> String;
-            let cases: Vec<(&str, &str, ObservationProbe, CheckStatus, Expect)> = vec![
+            let cases: Vec<(&str, RunStatus, ObservationProbe, CheckStatus, Expect)> = vec![
                 (
                     "a starting run is not probed",
-                    "starting",
+                    RunStatus::Starting,
                     ObservationProbe::Skipped,
                     CheckStatus::Info,
                     |run| format!("run={run} status=starting: not probed"),
                 ),
                 (
                     "a prepared run is not probed",
-                    "prepared",
+                    RunStatus::Prepared,
                     ObservationProbe::Skipped,
                     CheckStatus::Info,
                     |run| format!("run={run} status=prepared: not probed"),
                 ),
                 (
                     "a recovering run is not probed",
-                    "recovering",
+                    RunStatus::Recovering,
                     ObservationProbe::Skipped,
                     CheckStatus::Info,
                     |run| format!("run={run} status=recovering: not probed"),
                 ),
                 (
                     "a failed probe",
-                    "running",
+                    RunStatus::Running,
                     ObservationProbe::Failed("cannot connect to the runner".into()),
                     CheckStatus::Error,
                     |run| {
@@ -1530,14 +1524,14 @@ mod tests {
                 ),
                 (
                     "an answer before the child started",
-                    "running",
+                    RunStatus::Running,
                     ObservationProbe::Answered(None),
                     CheckStatus::Info,
                     |run| format!("run={run} observation=pending"),
                 ),
                 (
                     "a gap open for more than 30 s",
-                    "running",
+                    RunStatus::Running,
                     ObservationProbe::Answered(Some(health(GAP, true, Some(ago(31))))),
                     CheckStatus::Error,
                     |run| {
@@ -1550,28 +1544,28 @@ mod tests {
                 ),
                 (
                     "a gap open for exactly 30 s",
-                    "degraded",
+                    RunStatus::Degraded,
                     ObservationProbe::Answered(Some(health(GAP, true, Some(ago(30))))),
                     CheckStatus::Warn,
                     |run| format!("run={run} observation=hold:gap diagnostic=sink_unavailable"),
                 ),
                 (
                     "a younger gap",
-                    "running",
+                    RunStatus::Running,
                     ObservationProbe::Answered(Some(health(GAP, true, Some(ago(5))))),
                     CheckStatus::Warn,
                     |run| format!("run={run} observation=hold:gap diagnostic=sink_unavailable"),
                 ),
                 (
                     "a terminal-fenced gap with no gap start",
-                    "running",
+                    RunStatus::Running,
                     ObservationProbe::Answered(Some(health(GAP, true, None))),
                     CheckStatus::Warn,
                     |run| format!("run={run} observation=hold:gap diagnostic=sink_unavailable"),
                 ),
                 (
                     "an empty composer",
-                    "running",
+                    RunStatus::Running,
                     ObservationProbe::Answered(Some(health(
                         InputEligibility::ComposerEmpty,
                         false,
@@ -1582,7 +1576,7 @@ mod tests {
                 ),
                 (
                     "an undegraded hold",
-                    "running",
+                    RunStatus::Running,
                     ObservationProbe::Answered(Some(health(
                         InputEligibility::Hold(GateReason::Interaction),
                         false,
@@ -1592,8 +1586,9 @@ mod tests {
                     |run| format!("run={run} observation=hold:interaction"),
                 ),
             ];
+            let mut run = Fixture::new().run;
             for (name, status, probe, expected_status, detail) in cases {
-                let run = run(status);
+                run.status = status;
                 let check = member_runtime_check(MEMBER, &run, &probe, now(), None);
                 assert_eq!(check.name, format!("member.{MEMBER}.runtime"), "{name}");
                 assert_eq!(check.status, expected_status, "{name}");
@@ -1604,6 +1599,7 @@ mod tests {
         #[test]
         fn member_runtime_check_names_a_non_default_database_in_every_hint_command() {
             const URL: &str = "sqlite:///tmp/cafleet-doctor/registry.db";
+            let run = running_run();
             for probe in [
                 ObservationProbe::Failed("cannot connect to the runner".into()),
                 ObservationProbe::Answered(Some(health(
@@ -1612,7 +1608,6 @@ mod tests {
                     Some(ago(31)),
                 ))),
             ] {
-                let run = run("running");
                 let check = member_runtime_check(MEMBER, &run, &probe, now(), Some(URL));
                 assert_eq!(check.status, CheckStatus::Error);
                 assert!(
@@ -1624,48 +1619,10 @@ mod tests {
         }
     }
 
-    fn running_cafleet_record() -> String {
-        format!(
-            "{}\n",
-            std::env::current_exe()
-                .unwrap()
-                .canonicalize()
-                .unwrap()
-                .display()
-        )
-    }
-
-    fn install_embedded_extension(prefix: &str, root: &Path, record: &Path) -> Vec<PathBuf> {
-        let installed = crate::assets::embedded_extension(prefix)
-            .into_iter()
-            .map(|(relative, bytes)| {
-                let target = root.join(relative);
-                std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-                std::fs::write(&target, bytes).unwrap();
-                target
-            })
-            .collect();
-        std::fs::write(record, running_cafleet_record()).unwrap();
-        installed
-    }
-
-    /// Returns the plugin file and its executable record.
-    fn install_opencode_extension(base: &Path) -> (PathBuf, PathBuf) {
-        let plugins = base.join("plugins");
-        let record = plugins.join("cafleet.executable");
-        let installed =
-            install_embedded_extension(crate::assets::OPENCODE_EXTENSION_PREFIX, &plugins, &record);
-        let plugin = plugins.join("cafleet.ts");
-        assert!(installed.contains(&plugin));
-        (plugin, record)
-    }
-
-    fn install_skills(skills_dir: &Path) {
-        for (relative, bytes) in crate::assets::SKILLS {
-            let target = skills_dir.join(relative);
-            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-            std::fs::write(target, bytes).unwrap();
-        }
+    fn install_for_probe(probe: &FakeProbe, agent: CodingAgent) {
+        let home = probe.home_dir().unwrap();
+        let paths = agent_paths(&|name| probe.env_var(name), &home, agent).unwrap();
+        install_agent(agent, &paths, &mut std::io::sink()).unwrap();
     }
 
     fn settings(home: &Path) -> Settings {
@@ -1830,14 +1787,9 @@ mod tests {
             let home = tempfile::tempdir().unwrap();
             let settings = settings(home.path());
             prepare_database(&settings).unwrap();
-            let mut conn = crate::db::connect(&settings.database_url).unwrap();
-            crate::broker::fleets::test_support::create_fleet_fixture(&mut conn, "old-fleet");
-            conn.execute_batch("PRAGMA journal_mode=WAL").unwrap();
-            conn.execute_batch(mutation).unwrap();
-            conn.execute_batch("BEGIN; SELECT * FROM cafleet_database")
-                .unwrap();
+            let conn = crate::db::connect(&settings.database_url).unwrap();
+            let reader = crate::db::test_support::HeldWalReader::new(conn, mutation);
             let path = crate::db::database_path(&settings.database_url).unwrap();
-            let before = crate::db::test_support::wal_snapshot(Path::new(path));
             let error = run(
                 &settings,
                 SetupArgs {
@@ -1851,10 +1803,8 @@ mod tests {
                 crate::db::incompatible_format(path).message(),
                 "{mutation}"
             );
-            for (path, bytes) in before {
-                assert_eq!(std::fs::read(&path).unwrap(), bytes, "{}", path.display());
-            }
-            conn.execute_batch("ROLLBACK").unwrap();
+            reader.assert_unchanged(mutation);
+            reader.rollback();
         }
     }
     #[test]
@@ -1964,7 +1914,7 @@ mod tests {
                 )
             )
         );
-        install_skills(&skills);
+        install_for_probe(&probe, CodingAgent::Claude);
         assert_eq!(row(), (CheckStatus::Ok, skills.display().to_string()));
         let (relative, _) = crate::assets::SKILLS[0];
         let modified = skills.join(relative);
@@ -2174,10 +2124,12 @@ mod tests {
         ];
         for (context, mutate, state) in &cases {
             let home = tempfile::tempdir().unwrap();
-            let (plugin, record) =
-                install_opencode_extension(&home.path().join(".config/opencode"));
-            mutate(&plugin, &record);
             let probe = probe(home.path(), true, None);
+            install_for_probe(&probe, CodingAgent::Opencode);
+            let plugins = home.path().join(".config/opencode/plugins");
+            let plugin = plugins.join("cafleet.ts");
+            let record = plugins.join("cafleet.executable");
+            mutate(&plugin, &record);
             let checks = checks_for(&probe, home.path());
             assert_extension_check(
                 find(&checks, "opencode.extension"),
@@ -2193,8 +2145,8 @@ mod tests {
     #[test]
     fn opencode_extension_check_is_unavailable_without_the_executable_or_configuration() {
         let home = tempfile::tempdir().unwrap();
-        install_opencode_extension(&home.path().join(".config/opencode"));
         let absent = probe(home.path(), false, None);
+        install_for_probe(&absent, CodingAgent::Opencode);
         let check = find(&checks_for(&absent, home.path()), "opencode.extension")
             .detail
             .clone();
@@ -2227,7 +2179,6 @@ mod tests {
         use rusqlite::Connection;
         use serde_json::Value;
         use serde_json::json;
-        use std::time::Instant;
 
         const TMUX_SOCKET: &str = "/tmp/tmux-1000/default";
 
@@ -2328,18 +2279,6 @@ mod tests {
 
             fn executable(&mut self, name: &'static str) {
                 self.executables.push(name);
-            }
-
-            fn opencode_presets(&self) {
-                let agents = self.path("opencode").join("agents");
-                std::fs::create_dir_all(&agents).unwrap();
-                for preset in ["cafleet.md", "cafleet-ask.md"] {
-                    std::fs::write(agents.join(preset), "preset").unwrap();
-                }
-            }
-
-            fn seed_opencode_extension(&self) -> (PathBuf, PathBuf) {
-                install_opencode_extension(&self.path("opencode"))
             }
 
             fn probe(&self) -> FakeProbe {
@@ -2521,9 +2460,6 @@ mod tests {
             ancestor: Option<&[&str]>,
             pane: ChildPane,
         ) -> Outcome {
-            use crate::runtime::system::test_support::TestChild;
-            use std::process::Stdio;
-
             let bin = tempfile::tempdir().unwrap();
             // `$PPID` is the doctor child that runs the stub, so the child's own pid is the pane pid.
             let pane_pid = match pane {
@@ -2540,19 +2476,8 @@ mod tests {
             for (name, body) in stubs {
                 crate::coding_agent::test_support::executable_stub(bin.path(), name, body);
             }
-            let capture = tempfile::tempdir().unwrap();
-            let stdout_path = capture.path().join("stdout");
-            let stderr_path = capture.path().join("stderr");
             let mut command = std::process::Command::new(std::env::current_exe().unwrap());
             command
-                .args([
-                    "--exact",
-                    test_path!(doctor_child),
-                    "--ignored",
-                    "--nocapture",
-                    "--test-threads=1",
-                    "--quiet",
-                ])
                 .env(
                     CHILD_CONFIG,
                     serde_json::json!({"database": database, "args": args, "ancestor": ancestor})
@@ -2562,36 +2487,25 @@ mod tests {
                 .env("HOME", home)
                 .env("TMUX", "cafleet-test,1,0")
                 .env_remove("TMUX_PANE")
-                .env_remove("HERDR_ENV")
-                .env("RUST_BACKTRACE", "0");
+                .env_remove("HERDR_ENV");
             if !matches!(pane, ChildPane::Unset) {
                 command.env("TMUX_PANE", "%1");
             }
             for agent in CodingAgent::all() {
                 command.env(agent.config_variable(), home.join(agent.name()));
             }
-            let started = Instant::now();
-            let mut child = TestChild::new(
-                command
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::from(std::fs::File::create(&stdout_path).unwrap()))
-                    .stderr(Stdio::from(std::fs::File::create(&stderr_path).unwrap()))
-                    .spawn()
-                    .unwrap(),
+            let child = crate::cli::test_support::run_test_child_with_timeout(
+                &mut command,
+                test_path!(doctor_child),
+                Duration::from_secs(20),
             );
-            let status = child.poll_until(started + Duration::from_secs(20)).unwrap();
-            if status.is_none() {
-                child.terminate_until(started + Duration::from_secs(22));
-            }
-            let stderr = std::fs::read_to_string(&stderr_path).unwrap();
-            let status = status
-                .unwrap_or_else(|| panic!("{args:?}: doctor exceeded its deadline: {stderr}"));
-            let stdout = std::fs::read_to_string(stdout_path).unwrap();
+            let stderr = String::from_utf8(child.stderr).unwrap();
+            let stdout = String::from_utf8(child.stdout).unwrap();
             let (_, output) = stdout
                 .split_once(&format!("{CHILD_STDOUT_MARKER}\n"))
                 .unwrap_or_else(|| panic!("{args:?}: child reached doctor: {stdout:?} {stderr}"));
             Outcome {
-                code: status.code(),
+                code: child.status.code(),
                 stdout: output.to_owned(),
                 stderr,
             }
@@ -2599,25 +2513,13 @@ mod tests {
 
         /// A home where every backend is ready, with its database and the backend stubs.
         fn healthy_home() -> (tempfile::TempDir, PathBuf, Vec<(&'static str, String)>) {
-            let home = crate::runtime::test_support::short_tempdir();
-            let conn = crate::db::test_support::initialized_file_conn(&home);
-            let database = PathBuf::from(conn.path().unwrap());
-            let opencode = home.path().join("opencode");
-            let agents = opencode.join("agents");
-            std::fs::create_dir_all(&agents).unwrap();
-            for preset in ["cafleet.md", "cafleet-ask.md"] {
-                std::fs::write(agents.join(preset), "preset").unwrap();
-            }
-            install_opencode_extension(&opencode);
-            for agent in CodingAgent::all() {
-                install_skills(&home.path().join(agent.name()).join("skills"));
-            }
-            install_skills(&crate::config::opencode_skills_base(home.path()).join("skills"));
-            let stubs = CodingAgent::all()
-                .iter()
-                .map(|agent| (agent.name(), "exit 0".to_owned()))
+            let (scenario, _conn) = healthy_scenario();
+            let stubs = scenario
+                .executables
+                .into_iter()
+                .map(|name| (name, "exit 0".to_owned()))
                 .collect();
-            (home, database, stubs)
+            (scenario.home, scenario.database, stubs)
         }
 
         fn check_lines(stdout: &str) -> Vec<String> {
@@ -2793,25 +2695,19 @@ mod tests {
         }
 
         fn healthy_backends(scenario: &mut Scenario) {
-            for agent in CodingAgent::all() {
+            let probe = scenario.probe();
+            for &agent in CodingAgent::all() {
                 scenario.executable(agent.name());
+                install_for_probe(&probe, agent);
             }
-            scenario.opencode_presets();
-            scenario.seed_opencode_extension();
-            install_skills(&scenario.path("claude").join("skills"));
-            install_skills(
-                &crate::config::opencode_skills_base(scenario.home.path()).join("skills"),
-            );
         }
 
         mod caller_pane_rows {
             use crate::cli::setup::tests::doctor_summary::*;
 
-            /// The healthy scenario's views with `caller` as the caller reading.
             fn views_with(caller: fn() -> CallerReading) -> Views {
                 let mut scenario = Scenario::new();
                 scenario.connect();
-                healthy_backends(&mut scenario);
                 scenario.caller = caller;
                 scenario.views()
             }
@@ -2956,9 +2852,7 @@ mod tests {
 
         #[test]
         fn doctor_adds_member_runtime_rows_after_the_database_row_and_fails_on_an_error_row() {
-            let mut scenario = Scenario::new();
-            let mut conn = scenario.connect();
-            healthy_backends(&mut scenario);
+            let (scenario, mut conn) = healthy_scenario();
             let (fleet, director) =
                 crate::broker::fleets::test_support::create_fleet_fixture(&mut conn, "doctor");
             let (prepared, prepared_run) =
@@ -3051,9 +2945,8 @@ mod tests {
 
         #[test]
         fn doctor_with_only_warnings_prints_ready_backends_and_exits_zero() {
-            let mut scenario = Scenario::new();
-            scenario.connect();
-            healthy_backends(&mut scenario);
+            let (scenario, _conn) = healthy_scenario();
+            std::fs::remove_dir_all(scenario.path("codex/skills")).unwrap();
             let views = scenario.views();
             views.assert_exit(0);
             assert_eq!(
@@ -3104,7 +2997,8 @@ mod tests {
             scenario
                 .environment
                 .push(("CLAUDE_CONFIG_DIR", "relative".into()));
-            scenario.seed_opencode_extension();
+            install_for_probe(&scenario.probe(), CodingAgent::Opencode);
+            std::fs::remove_dir_all(scenario.path("opencode/agents")).unwrap();
             let views = scenario.views();
             views.assert_exit(1);
             assert_eq!(
@@ -3131,7 +3025,7 @@ mod tests {
             let mut scenario = Scenario::new();
             scenario.executable("claude");
             let skills = Path::new(&scenario.config(CodingAgent::Claude)).join("skills");
-            install_skills(&skills);
+            install_for_probe(&scenario.probe(), CodingAgent::Claude);
             let views = scenario.views();
             views.assert_exit(1);
             assert!(
@@ -3156,7 +3050,7 @@ mod tests {
         #[test]
         fn doctor_reports_a_tampered_opencode_extension_on_its_row() {
             let (scenario, _conn) = healthy_scenario();
-            let (plugin, _) = scenario.seed_opencode_extension();
+            let plugin = scenario.path("opencode/plugins/cafleet.ts");
             std::fs::write(&plugin, "tampered").unwrap();
             let rows = scenario.rows(1);
             assert_eq!(
@@ -3170,9 +3064,7 @@ mod tests {
 
         #[test]
         fn doctor_prints_each_check_as_one_escaped_row_and_one_json_object() {
-            let mut scenario = Scenario::new();
-            scenario.connect();
-            healthy_backends(&mut scenario);
+            let (mut scenario, _conn) = healthy_scenario();
             scenario
                 .environment
                 .push(("CLAUDE_CONFIG_DIR", "rel\nat\rive".into()));

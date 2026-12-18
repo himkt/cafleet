@@ -803,6 +803,35 @@ pub(crate) mod test_support {
     pub(crate) const NOW: &str = "2026-10-26T10:00:00.000000+00:00";
     pub(crate) const SECRET: &str = "fixture-secret-194-unique";
 
+    pub(crate) mod diagnostics {
+        use crate::broker::runtime::RunnerDiagnosticEntry;
+        use crate::broker::runtime::RunnerDiagnosticSource;
+
+        pub(crate) fn at(second: u32) -> String {
+            format!(
+                "2026-11-21T12:{:02}:{:02}.000000+00:00",
+                second / 60,
+                second % 60
+            )
+        }
+
+        pub(crate) fn entry(
+            source: RunnerDiagnosticSource,
+            message: &str,
+            first: u32,
+            last: u32,
+            count: i64,
+        ) -> RunnerDiagnosticEntry {
+            RunnerDiagnosticEntry {
+                source,
+                message: message.into(),
+                first_at: at(first),
+                last_at: at(last),
+                count,
+            }
+        }
+    }
+
     pub(crate) fn create_run(
         conn: &mut Connection,
         new: &NewRun,
@@ -1406,33 +1435,11 @@ mod tests {
     }
 
     mod runner_diagnostics {
+        use crate::broker::runtime::test_support::diagnostics::at;
+        use crate::broker::runtime::test_support::diagnostics::entry;
         use crate::broker::runtime::tests::*;
 
         type Row = (String, String, String, String, i64);
-
-        fn at(second: u32) -> String {
-            format!(
-                "2026-11-21T12:{:02}:{:02}.000000+00:00",
-                second / 60,
-                second % 60
-            )
-        }
-
-        fn entry(
-            source: RunnerDiagnosticSource,
-            message: &str,
-            first: u32,
-            last: u32,
-            count: i64,
-        ) -> RunnerDiagnosticEntry {
-            RunnerDiagnosticEntry {
-                source,
-                message: message.into(),
-                first_at: at(first),
-                last_at: at(last),
-                count,
-            }
-        }
 
         const WRITE_AT: u32 = 30;
 

@@ -46,9 +46,6 @@ pub(crate) enum ObservationOperation {
 #[cfg(test)]
 pub(crate) trait ObservationHooks: Send + Sync {
     fn before(&self, site: ObservationPhase, operation: ObservationOperation) -> Result<()>;
-    fn order_shutdown_parsing_after_native_exit(&self, _deadline: Instant) -> bool {
-        false
-    }
 }
 stored_enum!(ObservationFailure, "observation.diagnostic", {
     Parser => "parser_unavailable",
@@ -2233,6 +2230,161 @@ pub(crate) mod native_capture {
         use crate::runtime::observation::native_capture::*;
         use crate::runtime::service::test_support::*;
 
+        mod projection {
+            use crate::broker::runtime::test_support::Fixture;
+            use crate::coding_agent::CodingAgent;
+            use crate::coding_agent::catalog::test_support::composer_catalog;
+            use crate::runtime::observation::native_capture::*;
+            use crate::runtime::observation::test_support::controller::fixture_clock;
+            use crate::time::Clock;
+            use crate::time::test_support::TestClock;
+            use std::mem::size_of;
+
+            fn mask(left: u16) -> CaptureMask {
+                CaptureMask {
+                    screen: CaptureScreen::Primary,
+                    rows: 2,
+                    cols: 4,
+                    region: CaptureRegion {
+                        top: 0,
+                        bottom: 1,
+                        left,
+                        right: left + 1,
+                    },
+                    reason: CaptureMaskReason::ReviewedPrivacy,
+                }
+            }
+
+            fn recorder(masks: &[CaptureMask]) -> (NativeCapturePort, ScreenSnapshot, TestClock) {
+                let clock = fixture_clock();
+                let catalog = composer_catalog(Some("0d"), None);
+                let policy = NativeCapturePolicy::from_launch(masks, &catalog).unwrap();
+                let run = Fixture::new().run;
+                let (mut port, _) = native_capture_channel(&run, policy, Default::default()).unwrap();
+                port.detector = Some(Detector::new(&catalog, CodingAgent::Codex, None));
+                port.origin = Some(ObservationMoment::sample(&clock));
+                let mut terminal = TerminalState::new(TerminalSize { rows: 2, cols: 4 }).unwrap();
+                terminal.feed("\x1b]2;private\x07A界BC".as_bytes()).unwrap();
+                (port, terminal.snapshot(), clock)
+            }
+
+            fn project(
+                port: &NativeCapturePort,
+                screen: &ScreenSnapshot,
+                clock: &TestClock,
+            ) -> Result<Option<(NativeCaptureSample, usize)>> {
+                port.project(
+                    screen,
+                    CaptureTrigger::Timer,
+                    &ObservationMoment::sample(clock),
+                    clock,
+                    clock.now() + Duration::from_secs(1),
+                )
+            }
+
+            #[test]
+            fn rejects_masks_extending_beyond_the_declared_grid() {
+                assert!(matches!(
+                    NativeCapturePolicy::from_launch(&[mask(4)], ProfileCatalog::bundled()),
+                    Err(CafleetError::App(message)) if message == "invalid capture mask geometry"
+                ));
+            }
+
+            #[test]
+            fn masking_either_half_hides_the_whole_wide_cell() {
+                let cases = [("leading", 1), ("continuation", 2)];
+                for (name, left) in cases {
+                    let (port, screen, clock) = recorder(&[mask(left)]);
+                    let (sample, _) = project(&port, &screen, &clock).unwrap().unwrap();
+                    assert_eq!(sample.title.as_deref(), Some("private"), "{name}");
+                    let grid = sample.grid.unwrap();
+                    assert_eq!(grid[0].row_wrapped, None, "{name}");
+                    assert_eq!(grid[1].row_wrapped, Some(false), "{name}");
+                    let cells = &grid[0].cells;
+                    assert_eq!(cells[0].contents.as_deref(), Some("A"), "{name}");
+                    assert_eq!(cells[3].contents.as_deref(), Some("B"), "{name}");
+                    for cell in &cells[1..3] {
+                        assert_eq!(cell.availability, "masked", "{name}");
+                        assert_eq!(cell.contents, None, "{name}");
+                        assert_eq!(cell.wide, None, "{name}");
+                        assert_eq!(cell.wide_continuation, None, "{name}");
+                    }
+                }
+            }
+
+            #[test]
+            fn layout_mismatch_withholds_grid_and_title_at_the_raw_byte_limit() {
+                let (mut port, screen, clock) = recorder(&[CaptureMask { rows: 3, ..mask(1) }]);
+                port.limits.max_source_bytes = 9;
+                let (sample, _) = project(&port, &screen, &clock).unwrap().unwrap();
+                assert_eq!(sample.projection, "metadata");
+                assert!(sample.grid.is_none());
+                assert!(sample.title.is_none());
+                assert_eq!(
+                    serde_json::to_value(sample.unavailable_regions).unwrap(),
+                    json!([{"top":0,"left":0,"bottom":2,"right":4,"reason":"layout_mismatch"}])
+                );
+                port.limits.max_source_bytes = 8;
+                assert!(project(&port, &screen, &clock).unwrap().is_none());
+            }
+
+            #[test]
+            fn detector_errors_precede_the_grid_newline_limit() {
+                let (mut port, mut screen, clock) = recorder(&[]);
+                port.limits.max_source_bytes = 9;
+                screen.covered_rows.end += 1;
+                assert!(matches!(
+                    project(&port, &screen, &clock),
+                    Err(CafleetError::App(message)) if message == "screen cell geometry mismatch"
+                ));
+            }
+
+            #[test]
+            fn only_unwrapped_rows_add_a_line_feed_to_the_grid_limit() {
+                let (mut port, screen, clock) = recorder(&[]);
+                port.limits.max_source_bytes = "A界BC   \n".len();
+                let (sample, _) = project(&port, &screen, &clock).unwrap().unwrap();
+                let grid = sample.grid.unwrap();
+                assert_eq!(grid[0].row_wrapped, Some(true));
+                assert_eq!(grid[1].row_wrapped, Some(false));
+                port.limits.max_source_bytes -= 1;
+                assert!(project(&port, &screen, &clock).unwrap().is_none());
+            }
+
+            #[test]
+            fn scratch_and_cumulative_heap_limits_accept_exact_capacity() {
+                let (mut port, screen, clock) = recorder(&[]);
+                let scratch = 9 + 2 + 2 * size_of::<(usize, usize, u16, u16)>() + 8;
+                let heap = size_of::<NativeCaptureSample>()
+                    + 9
+                    + screen.title.len()
+                    + clock.wall_stamp().len()
+                    + 8 * size_of::<ProjectedCell>()
+                    + 2 * (size_of::<ProjectedRow>() + size_of::<UnavailableRegion>());
+                port.projected_bytes = heap;
+                port.limits.max_projected_heap_bytes = 2 * heap;
+                port.limits.max_scratch_bytes = scratch;
+                let (_, projected) = project(&port, &screen, &clock).unwrap().unwrap();
+                assert_eq!(projected, 2 * heap);
+                port.limits.max_scratch_bytes -= 1;
+                assert!(project(&port, &screen, &clock).unwrap().is_none());
+                port.limits.max_scratch_bytes = scratch;
+                port.limits.max_projected_heap_bytes -= 1;
+                assert!(project(&port, &screen, &clock).unwrap().is_none());
+            }
+
+            #[test]
+            fn projection_expires_at_the_deadline() {
+                let (port, screen, clock) = recorder(&[]);
+                let start = ObservationMoment::sample(&clock);
+                clock.advance(Duration::from_secs(1));
+                assert!(matches!(
+                    port.project(&screen, CaptureTrigger::Timer, &start, &clock, clock.now()),
+                    Err(CafleetError::DeadlineExceeded)
+                ));
+            }
+        }
+
         mod service_capture {
             use crate::runtime::observation::native_capture::tests::*;
             use crate::runtime::service::test_support::observation_services::capture;
@@ -2261,6 +2413,13 @@ pub(crate) mod native_capture {
                 assert_eq!(manifest["artifact_sha256"], sha256_hex(&artifact));
                 let result: Value = serde_json::from_slice(&artifact).unwrap();
                 assert_eq!(result["status"], "complete");
+                assert_eq!(result["policy"]["mode"], "redacted");
+                let limits = &result["limits"];
+                assert_eq!(limits["max_patterns"], 64);
+                assert_eq!(limits["max_pattern_bytes"], 4096);
+                assert_eq!(limits["max_total_pattern_bytes"], 65536);
+                assert_eq!(limits["max_compiled_regex_bytes"], 262144);
+                assert_eq!(limits["max_pattern_input_bytes"], 67108864);
                 assert_eq!(result["samples"].as_array().unwrap().len(), 2);
                 assert_eq!(result["source"]["producer"]["kind"], "synthetic");
                 assert_eq!(
@@ -6640,20 +6799,21 @@ pub(crate) mod native_capture {
             let mut conn = crate::db::connect(&case.database_url)?;
             with_database_deadline(&mut conn, case_until, |conn| {
                 crate::db::initialize(conn, &case.database_url)?;
-                let fleet = crate::broker::fleets::create_fleet(
+                let director = crate::broker::NewPlacement::director(
+                    "tmux".into(),
+                    context.session.clone(),
+                    case.director_backend.clone(),
+                    server.clone(),
+                    crate::broker::members::PlacementPane {
+                        mux_window_id: context.window_id.clone(),
+                        mux_window_name: window_name.clone(),
+                        mux_pane_id: context.pane_id.clone(),
+                    },
+                );
+                let fleet = crate::broker::fleets::register_fleet(
                     conn,
-                    format!("native-{}", approved.id).as_str(),
-                    &crate::broker::NewPlacement::director(
-                        "tmux".into(),
-                        context.session.clone(),
-                        case.director_backend.clone(),
-                        server.clone(),
-                        crate::broker::members::PlacementPane {
-                            mux_window_id: context.window_id.clone(),
-                            mux_window_name: window_name.clone(),
-                            mux_pane_id: context.pane_id.clone(),
-                        },
-                    ),
+                    &format!("native-{}", approved.id),
+                    |_, _| Ok(director),
                 )?;
                 let policy = approved.backend.resolve_policy(approved.requested_mode())?;
                 let detection = ProfileCatalog::bundled().detection_coverage(approved.backend);
@@ -7693,7 +7853,6 @@ mod tests {
     use crate::coding_agent::CodingAgent;
     use crate::coding_agent::catalog::test_support::synthetic_definitions as definitions;
     use crate::coding_agent::catalog::test_support::*;
-    use crate::coding_agent::catalog::*;
     use crate::coding_agent::detector::test_support::*;
     use crate::runtime::observation::test_support::*;
     use crate::runtime::observation::*;
@@ -8933,18 +9092,24 @@ mod tests {
             command: [&str; 2],
             trailer_col: usize,
         ) -> Vec<u8> {
-            use crate::coding_agent::detector::test_support::bundled_screen;
-            use crate::coding_agent::detector::test_support::native_fixture_bytes;
-            let mut screen: serde_json::Value = serde_json::from_str(&bundled_screen(id)).unwrap();
+            use crate::coding_agent::catalog::test_support::bundled_fixture_value;
+            use crate::coding_agent::detector::test_support::{fixture_alternate, fixture_bytes};
+
+            let screen = bundled_fixture_value(id);
             let cols = usize::try_from(screen["cols"].as_u64().unwrap()).unwrap();
-            for (offset, text) in command.iter().enumerate() {
-                let row = &mut screen["lines"][first_row + offset];
-                *row = serde_json::json!(format!(
-                    "{text:<trailer_col$}█{}",
-                    " ".repeat(cols - trailer_col - 1)
-                ));
-            }
-            native_fixture_bytes(&screen.to_string())
+            fixture_bytes(
+                screen,
+                |lines| {
+                    for (offset, text) in command.iter().enumerate() {
+                        lines[first_row + offset] = format!(
+                            "{text:<trailer_col$}█{}",
+                            " ".repeat(cols - trailer_col - 1)
+                        );
+                    }
+                },
+                fixture_alternate(screen),
+                None,
+            )
         }
 
         #[test]
@@ -9444,6 +9609,16 @@ mod tests {
                 assert_eq!(health.writer_diagnostic, None, "{health:?}");
                 assert_eq!(health.gap_open_since, None, "{health:?}");
                 health.validate().unwrap();
+                assert_eq!(case.drain(deadline()), (0, 0));
+                assert!(!case.controller.has_pending());
+                assert_eq!(case.controller.gap_count(), 1);
+                assert_eq!(case.controller.unsaved_gap_count(), 1);
+                let events = case.events();
+                assert_eq!(events.len(), 3);
+                assert_eq!(
+                    events.last().unwrap().event.kind,
+                    RuntimeEventKind::RunnerExited
+                );
             }
 
             #[test]
@@ -9997,9 +10172,16 @@ mod tests {
         }
     }
 
+    fn observe_claude_fixture(version: &str, id: &str) -> ScreenObservation {
+        observe_bundled(
+            CodingAgent::Claude,
+            version,
+            &replay_as_captured(id, |_| {}, None),
+        )
+    }
+
     mod bundled_claude_auto_tracker {
         use crate::runtime::observation::tests::*;
-        use serde_json::Value;
 
         const CLAUDE_VERSION: &str = "2.1.302";
 
@@ -10007,36 +10189,10 @@ mod tests {
         const TIP_ALLOW_PRE_STAGE: &str = "claude-2.1.302-access-allow-pre-stage-1";
         const TIP_ALLOW_RUNNING: &str = "claude-2.1.302-access-allow-running-1";
 
-        fn replay(id: &str, alternate: bool) -> ScreenSnapshot {
-            replay_native_fixture(&bundled_fixture(id), |_| {}, alternate, None)
-        }
-
-        fn screen(id: &str) -> ScreenSnapshot {
-            let document: Value = serde_json::from_str(&bundled_fixture(id)).unwrap();
-            replay(
-                id,
-                crate::coding_agent::detector::test_support::fixture_alternate(&document),
-            )
-        }
-
-        fn detector(catalog: &ProfileCatalog) -> Detector {
-            Detector::new(catalog, CodingAgent::Claude, Some(CLAUDE_VERSION))
-        }
-
-        fn observe(id: &str) -> ScreenObservation {
-            detector(ProfileCatalog::bundled())
-                .observe(&screen(id))
-                .unwrap()
-        }
-
-        fn replay_run() -> Run {
-            Run::new(observe)
-        }
-
         #[test]
         fn tracker_opens_one_permission_episode_for_the_tip_form_and_closes_it_once_the_command_runs()
          {
-            let mut run = replay_run();
+            let mut run = Run::new(|id| observe_claude_fixture(CLAUDE_VERSION, id));
             let form = run.episode(TIP_FORM, 0, 300);
             assert_eq!(form.len(), 1, "{form:?}");
             assert_eq!(form[0].kind, RuntimeEventKind::InteractionOpened);
@@ -10058,20 +10214,16 @@ mod tests {
 
         #[test]
         fn tracker_keeps_the_claude_request_open_until_the_editor_boundaries_return() {
-            use crate::coding_agent::detector::test_support::replay_as_captured;
-
             const WARM: &str = "claude-2.1.337-composer-259-tmux-member-warm-120";
             const CUT: &str = "missing closing border";
             let mut run = Run::new(|id| {
                 if id == CUT {
                     let screen = replay_as_captured(WARM, |lines| lines[37].clear(), None);
-                    let observed = detector(ProfileCatalog::bundled())
-                        .observe(&screen)
-                        .unwrap();
+                    let observed = observe_bundled(CodingAgent::Claude, CLAUDE_VERSION, &screen);
                     assert!(!observed.verified_noninteraction);
                     observed
                 } else {
-                    observe(id)
+                    observe_claude_fixture(CLAUDE_VERSION, id)
                 }
             });
             let opened = run.episode(TIP_FORM, 0, 300);
@@ -10088,7 +10240,6 @@ mod tests {
 
     mod bundled_claude_2_1_312_tracker {
         use crate::runtime::observation::tests::*;
-        use serde_json::Value;
 
         const DIALOG_A: &str = "claude-auto-default-nudge";
         const NOTICE: &str = "claude-question-pending-notice";
@@ -10098,26 +10249,8 @@ mod tests {
             "claude-2.1.312-read-file-batched-allow-post-stage-1",
         ];
 
-        fn observe(id: &str) -> ScreenObservation {
-            let fixture = bundled_fixture(id);
-            let document: Value = serde_json::from_str(&fixture).unwrap();
-            let screen = replay_native_fixture(
-                &fixture,
-                |_| {},
-                crate::coding_agent::detector::test_support::fixture_alternate(&document),
-                None,
-            );
-            Detector::new(
-                ProfileCatalog::bundled(),
-                CodingAgent::Claude,
-                Some("2.1.312"),
-            )
-            .observe(&screen)
-            .unwrap()
-        }
-
         fn replay_run() -> Run {
-            Run::new(observe)
+            Run::new(|id| observe_claude_fixture("2.1.312", id))
         }
 
         #[test]
@@ -10207,31 +10340,12 @@ mod tests {
 
     mod bundled_claude_ask_user_question_tracker {
         use crate::runtime::observation::tests::*;
-        use serde_json::Value;
 
         const FORM_RULE: &str = "claude-ask-user-question";
         const REVIEW_RULE: &str = "claude-ask-user-question-review";
 
-        fn observe(id: &str) -> ScreenObservation {
-            let fixture = bundled_fixture(id);
-            let document: Value = serde_json::from_str(&fixture).unwrap();
-            let screen = replay_native_fixture(
-                &fixture,
-                |_| {},
-                crate::coding_agent::detector::test_support::fixture_alternate(&document),
-                None,
-            );
-            Detector::new(
-                ProfileCatalog::bundled(),
-                CodingAgent::Claude,
-                Some("2.1.322"),
-            )
-            .observe(&screen)
-            .unwrap()
-        }
-
         fn replay_run() -> Run {
-            Run::new(observe)
+            Run::new(|id| observe_claude_fixture("2.1.322", id))
         }
 
         #[test]

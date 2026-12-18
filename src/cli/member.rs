@@ -1293,8 +1293,6 @@ mod tests {
             let settings = Settings::for_database(std::path::Path::new(conn.path().unwrap()));
             let (fleet, director) = create_fleet_fixture(&mut conn, "member-busy");
             let worker = register(&mut conn, fleet, "worker", Some("%9"));
-            crate::broker::members::test_support::publish_placement_pane(&mut conn, worker, "%9")
-                .unwrap();
             let identity = storage::database_identity(&conn).unwrap();
             let process = ProcessIdentity::current().unwrap();
             let spec = NewRun {
@@ -1399,8 +1397,6 @@ mod tests {
             let settings = Settings::for_database(std::path::Path::new(conn.path().unwrap()));
             let (fleet, director) = create_fleet_fixture(&mut conn, "member-recovery");
             let worker = register(&mut conn, fleet, "worker", Some("%9"));
-            crate::broker::members::test_support::publish_placement_pane(&mut conn, worker, "%9")
-                .unwrap();
             let identity = storage::database_identity(&conn).unwrap();
             let process = ProcessIdentity::current().unwrap();
             let spec = NewRun {
@@ -2378,12 +2374,12 @@ mod tests {
         );
     }
 
-    fn fixture() -> (tempfile::TempDir, Connection, Settings, i64, i64, i64) {
+    fn fixture(pane: Option<&str>) -> (tempfile::TempDir, Connection, Settings, i64, i64, i64) {
         let dir = tempfile::tempdir().unwrap();
         let mut conn = initialized_file_conn(&dir);
         let settings = Settings::for_database(std::path::Path::new(conn.path().unwrap()));
         let (fleet, director) = create_fleet_fixture(&mut conn, "deletion");
-        let worker = register(&mut conn, fleet, "worker", None);
+        let worker = register(&mut conn, fleet, "worker", pane);
         (dir, conn, settings, fleet, director, worker)
     }
 
@@ -2440,7 +2436,7 @@ mod tests {
         use rusqlite::hooks::Authorization;
         use rusqlite::hooks::TransactionOperation;
         for expire_after_close in [false, true] {
-            let (_dir, mut conn, settings, fleet, director, worker) = fixture();
+            let (_dir, mut conn, settings, fleet, director, worker) = fixture(None);
             let path = conn.path().unwrap().to_owned();
             let mut published = false;
             conn.authorizer(Some(move |context: AuthContext<'_>| {
@@ -2512,9 +2508,7 @@ mod tests {
 
     #[test]
     fn irreversible_close_preserves_the_registry_error_and_releases_ownership_on_return() {
-        let (_dir, mut conn, settings, fleet, _, worker) = fixture();
-        crate::broker::members::test_support::publish_placement_pane(&mut conn, worker, "%9")
-            .unwrap();
+        let (_dir, mut conn, settings, fleet, _, worker) = fixture(Some("%9"));
         conn.execute_batch(
             "CREATE TRIGGER reject_deregister BEFORE UPDATE OF status ON members
              BEGIN SELECT RAISE(ABORT, 'deregister blocked'); END;",
@@ -2541,7 +2535,7 @@ mod tests {
 
     #[test]
     fn root_targets_and_invalid_native_input_fail_before_multiplexer_effects() {
-        let (_dir, mut conn, settings, _, director, worker) = fixture();
+        let (_dir, mut conn, settings, _, director, worker) = fixture(None);
         assert!(
             prompt(
                 &mut conn,
@@ -2586,7 +2580,7 @@ mod tests {
 
     #[test]
     fn backend_inheritance_and_explicit_selection_preserve_required_stored_values() {
-        let (_dir, conn, _, fleet, director, _) = fixture();
+        let (_dir, conn, _, fleet, director, _) = fixture(None);
         assert_eq!(
             resolve_coding_agent(&conn, fleet, director, None).unwrap(),
             CodingAgent::Claude

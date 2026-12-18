@@ -125,33 +125,10 @@ impl RunnerDiagnostics {
 
 #[cfg(test)]
 mod tests {
-    use crate::broker::runtime::RunnerDiagnosticEntry;
     use crate::broker::runtime::RunnerDiagnosticSource;
+    use crate::broker::runtime::test_support::diagnostics::at;
+    use crate::broker::runtime::test_support::diagnostics::entry;
     use crate::runtime::diagnostics::*;
-
-    fn at(second: u32) -> String {
-        format!(
-            "2026-11-21T12:{:02}:{:02}.000000+00:00",
-            second / 60,
-            second % 60
-        )
-    }
-
-    fn entry(
-        source: RunnerDiagnosticSource,
-        message: &str,
-        first: u32,
-        last: u32,
-        count: i64,
-    ) -> RunnerDiagnosticEntry {
-        RunnerDiagnosticEntry {
-            source,
-            message: message.into(),
-            first_at: at(first),
-            last_at: at(last),
-            count,
-        }
-    }
 
     #[test]
     fn delivery_diagnostics_reach_redirected_stderr_and_stay_off_the_terminal() {

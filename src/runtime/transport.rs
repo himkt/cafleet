@@ -688,15 +688,6 @@ impl Transport {
     pub(super) fn set_observation_phase(&mut self, phase: ObservationPhase) {
         self.observation_phase = phase;
     }
-    #[cfg(test)]
-    pub(super) fn order_shutdown_parsing_after_native_exit(
-        &self,
-        deadline: std::time::Instant,
-    ) -> bool {
-        self.observation_hooks
-            .as_ref()
-            .is_some_and(|hooks| hooks.order_shutdown_parsing_after_native_exit(deadline))
-    }
     pub(crate) fn pending_input_bytes(&self) -> usize {
         self.input.len()
     }

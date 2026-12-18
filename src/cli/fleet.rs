@@ -1632,7 +1632,7 @@ mod tests {
         use crate::cli::fleet::test_support::Mutation;
         use crate::cli::fleet::test_support::assert_registry_active;
         use crate::cli::fleet::tests::*;
-        use crate::runtime::test_support::SLOW_SUM;
+        use crate::db::test_support::SLOW_SUM;
         use std::sync::atomic::AtomicBool;
         use std::sync::atomic::Ordering;
         use std::sync::mpsc;
