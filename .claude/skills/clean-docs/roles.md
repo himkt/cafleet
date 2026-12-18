@@ -29,7 +29,7 @@ essential unknown prerequisites to the Director before dependent work.
 Communicate through the Director via the broker; user communication and all Git
 writes belong to the Director. Git use is read-only (`diff`, `status`,
 `ls-files`). Use literal IDs from your spawn prompt's `FLEET ID:`,
-`YOUR MEMBER ID:` and `DIRECTOR MEMBER ID:` lines. Follow the [receive rules](../../../assets/skills/cafleet/SKILL.md#poll) and act on Director instructions.
+`YOUR MEMBER ID:` and `DIRECTOR MEMBER ID:` lines. Follow the [receive rules](../../../assets/skills/cafleet/SKILL.md#receive) and act on Director instructions.
 
 Send single-line `<verb> (<pointer>)` messages; substance lives in the run
 artifact or your role's `COMMENT(scanner)` / `COMMENT(reviewer)` markers.

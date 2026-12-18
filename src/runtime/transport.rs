@@ -448,6 +448,10 @@ impl Transport {
         self.replies.submit.generation
     }
 
+    pub(super) fn manual_output_boundary(&self) -> Option<u64> {
+        self.manual_output_boundary
+    }
+
     pub(super) fn manual_input_pending(&self) -> bool {
         // A standalone Escape can close a native menu. Keep matching longer sequences
         // across pauses, but let the editor resume after the child has redrawn.
@@ -6095,6 +6099,7 @@ pub(crate) mod test_support {
         pub(crate) failure: Option<ErrorKind>,
         pub(crate) fault: Option<ErrorKind>,
         pub(crate) max_write: usize,
+        pub(crate) zero_after: Option<usize>,
         pub(crate) sizes: Vec<TerminalSize>,
         pub(crate) closed: bool,
     }
@@ -6110,6 +6115,7 @@ pub(crate) mod test_support {
                 failure: None,
                 fault: None,
                 max_write: usize::MAX,
+                zero_after: None,
                 sizes: Vec::new(),
                 closed: false,
             }
@@ -6132,6 +6138,12 @@ pub(crate) mod test_support {
             self.offers.push(bytes.to_vec());
             if let Some(kind) = self.fault.take().or(self.failure) {
                 return Err(io::Error::new(kind, "fixture PTY write failure"));
+            }
+            if self
+                .zero_after
+                .is_some_and(|offset| self.written.len() >= offset)
+            {
+                return Ok(0);
             }
             let count = bytes.len().min(self.max_write);
             self.written.extend_from_slice(&bytes[..count]);

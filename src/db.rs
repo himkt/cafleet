@@ -100,7 +100,7 @@ pub(crate) fn initialize(conn: &mut Connection, database_url: &str) -> Result<()
     tx.commit().map_err(failed)
 }
 
-pub(crate) const APPLICATION_ID: i64 = 1128351297;
+pub(crate) const APPLICATION_ID: i64 = 1128351298;
 
 #[derive(Debug)]
 pub(crate) enum SchemaState {
@@ -939,7 +939,7 @@ mod tests {
             "SELECT * FROM fleets ORDER BY fleet_id",
             "SELECT * FROM members ORDER BY member_id",
             "SELECT * FROM member_placements ORDER BY member_id",
-            "SELECT message_id, from_member_id, to_member_id, created_at, status_state, status_timestamp, text, notified_at FROM messages ORDER BY message_id",
+            "SELECT message_id, from_member_id, to_member_id, created_at, status_state, status_timestamp, text FROM messages ORDER BY message_id",
             "SELECT * FROM sqlite_sequence ORDER BY name",
         ].map(|sql| rows(conn, sql)).into()
     }
@@ -957,10 +957,11 @@ mod tests {
                     (1, 'main', '@1', 'main', 0, 'left', '%0', 'tmux', '/tmp/tmux-0/default', 'claude', 'placed'),
                     (2, 'main', NULL, NULL, 1, 'right', NULL, 'tmux', '/tmp/tmux-0/default', 'codex', 'placed');
                  UPDATE fleets SET director_member_id=1 WHERE fleet_id=1;
-                 INSERT INTO messages(message_id, from_member_id, to_member_id, created_at, status_state, status_timestamp, text, notified_at) VALUES
-                    (7, 1, 2, 'created-7', 'input_required', 'status-7', 'pending unicode 世界', NULL),
-                    (8, 1, 2, 'created-8', 'input_required', 'status-8', 'notified', 'notified-8'),
-                    (9, 2, 1, 'created-9', 'completed', 'status-9', 'completed', NULL);"
+                 INSERT INTO messages(message_id, from_member_id, to_member_id, created_at, status_state, status_timestamp, text) VALUES
+                    (7, 1, 2, 'created-7', 'queued', 'created-7', 'pending unicode 世界'),
+                    (8, 1, 2, 'created-8', 'sent', 'status-8', 'sent'),
+                    (9, 2, 1, 'created-9', 'completed', 'status-9', 'completed'),
+                    (10, 1, 1, 'created-10', 'manual_only', 'created-10', 'self-send');"
             ).unwrap();
         require_current(&conn).unwrap();
         let before = application_rows(&conn);
@@ -975,7 +976,7 @@ mod tests {
 
     #[test]
     fn initialization_records_the_identity_and_version() {
-        assert_eq!(APPLICATION_ID, 0x4341_4641, "ASCII CAFA");
+        assert_eq!(APPLICATION_ID, 1128351298);
         let conn = initialized_conn();
         assert_eq!(
             conn.query_row("PRAGMA application_id", [], |row| row.get::<_, i64>(0))
@@ -998,7 +999,7 @@ mod tests {
     fn incompatible_files_are_left_byte_identical() {
         for (name, damage) in [
             ("cafleet_v8.db", "PRAGMA application_id=1128351288"),
-            ("same_version.db", "PRAGMA application_id=1128351289"),
+            ("same_version.db", "PRAGMA application_id=1128351297"),
             (
                 "cafleet_0.0.0.db",
                 "UPDATE cafleet_database SET cafleet_version='0.0.0'",
@@ -1157,7 +1158,7 @@ mod tests {
         assert!(conn.execute("INSERT INTO members(fleet_id, name, description, status, registered_at) VALUES(404, 'orphan', '', 'active', '')", []).is_err());
         conn.execute_batch("INSERT INTO fleets(fleet_id, name, created_at) VALUES(1, 'valid', 'created'); INSERT INTO members(member_id, fleet_id, name, description, status, registered_at) VALUES(1, 1, 'valid', '', 'active', 'registered');").unwrap();
         for (from, to) in [(404, 1), (1, 404)] {
-            assert!(conn.execute("INSERT INTO messages(from_member_id, to_member_id, created_at, status_state, status_timestamp, text) VALUES(?1, ?2, '', 'input_required', '', '')", rusqlite::params![from, to]).is_err());
+            assert!(conn.execute("INSERT INTO messages(from_member_id, to_member_id, created_at, status_state, status_timestamp, text) VALUES(?1, ?2, '', 'queued', '', '')", rusqlite::params![from, to]).is_err());
         }
         for url in ["postgresql:///registry", "mysql://localhost/registry"] {
             assert!(connect(url).is_err());
@@ -1796,44 +1797,6 @@ mod tests {
                     .is_err(),
                 "an unknown stop cause is refused"
             );
-        }
-
-        #[test]
-        fn a_message_reserves_one_preview_typing() {
-            let fixture = Fixture::new();
-            let run = fixture.run("running").unwrap();
-            fixture
-                .conn
-                .execute(
-                    "INSERT INTO messages(from_member_id,to_member_id,text,created_at,status_state,status_timestamp) SELECT member_id,member_id,'typed','2026-11-27T00:00:00.000000+00:00','input_required','2026-11-27T00:00:00.000000+00:00' FROM member_runs WHERE run_id=?1",
-                    [run],
-                )
-                .unwrap();
-            let id = fixture.conn.last_insert_rowid();
-            let typings = |conn: &rusqlite::Connection| -> i64 {
-                conn.query_row(
-                    "SELECT preview_typings FROM messages WHERE message_id=?1",
-                    [id],
-                    |row| row.get(0),
-                )
-                .unwrap()
-            };
-            assert_eq!(typings(&fixture.conn), 0, "a new message has no typing");
-            let set = |value: rusqlite::types::Value| {
-                fixture.conn.execute(
-                    "UPDATE messages SET preview_typings=?2 WHERE message_id=?1",
-                    rusqlite::params![id, value],
-                )
-            };
-            set(rusqlite::types::Value::Integer(1)).unwrap();
-            assert_eq!(typings(&fixture.conn), 1);
-            for (name, value) in [
-                ("a duplicate typing", rusqlite::types::Value::Integer(2)),
-                ("a negative count", rusqlite::types::Value::Integer(-1)),
-                ("a null count", rusqlite::types::Value::Null),
-            ] {
-                assert!(set(value).is_err(), "{name} is refused");
-            }
         }
 
         #[test]

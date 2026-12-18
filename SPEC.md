@@ -39,7 +39,7 @@ Each member runner owns its native child PTY, observes it, accepts control reque
 
 ### 5.1 Timestamps
 
-Write UTC timestamps as fixed-width `YYYY-MM-DDTHH:MM:SS.ffffff+00:00` with six fractional digits. Share one reading across a send's creation, status and self-notification times, a poll's consumed rows, a fleet's creation and Director registration and placement, or a member's registration and placement. Use monotonic time for durations and deadlines.
+Write UTC timestamps as fixed-width `YYYY-MM-DDTHH:MM:SS.ffffff+00:00` with six fractional digits. Share one reading across a send's creation and status times, a poll's consumed rows, a fleet's creation and Director registration and placement, or a member's registration and placement. Use monotonic time for durations and deadlines.
 
 Order stored timestamps by their text. For age arithmetic parse the selected value as a valid Gregorian date and time with four-digit year, two-digit components, `-` date separators, `T`, `t` or space before the time, and `:` time separators. Accept seconds 00–60, mapping 60 to 59. An optional decimal point requires one or more ASCII digits. Keep the first nine fractional digits, padding on the right with zeros to nanoseconds. Require `Z`, `z` or a signed `HH:MM` offset (00–23 hours, 00–59 minutes, ASCII sign or U+2212 minus). Subtract the offset to obtain UTC. Reject malformed stored values when parsed.
 
@@ -68,7 +68,7 @@ The integer `to_member_id` identifies one inbox. An active member can receive a 
 
 ### 5.6 Typed records and wire presenters
 
-Read required values before rendering a result. §6.4 defines the public message projection and §6.3 the command wrappers. A completed delivery records consumption independently of work on the message.
+Read required values before rendering a result. §6.4 defines the public message projection and §6.3 the command wrappers. The message state records PTY writing or manual retrieval independently of work on the message.
 
 ## 6. Operations
 
@@ -98,11 +98,11 @@ Read the active roster in ascending member ID order. For each member take the ma
 
 #### Messaging
 
-For each send, begin an immediate transaction. Require an active sender, a live sender fleet, an active destination and then equal fleet IDs, in that order. Insert exact text with `input_required` and the timestamps of §5.1. Self-sends start notified. Commit before reporting the ID. Each send commits independently. SQLite serializes the inserting transactions, so increasing committed `AUTOINCREMENT` message IDs give commit order.
+For each send, begin an immediate transaction. Require an active sender, a live sender fleet, an active destination and then equal fleet IDs, in that order. Insert exact text with `queued` and the timestamps of §5.1. Self-sends start as `manual_only`. Commit before reporting the ID. Each send commits independently. SQLite serializes the inserting transactions, so increasing committed `AUTOINCREMENT` message IDs give commit order.
 
-For poll, begin an immediate transaction and require an active member. Select its `input_required` IDs by descending `status_timestamp`, breaking ties by descending `message_id`. In that order, update each still-pending row to `completed` with one shared consumption time and collect the updated records. Commit before returning. Competing polls consume disjoint sets. Show reads one existing message without changing it.
+For poll, begin an immediate transaction and require an active member. Select its `queued` and `manual_only` IDs by descending `status_timestamp`, breaking ties by descending `message_id`. In that order, update each still-pending row to `completed` with one shared consumption time and collect the updated records. Commit before returning. Competing polls consume disjoint sets. Show reads one existing message without changing it.
 
-The preview head is the recipient's first `input_required` row with null `notified_at` in ascending `(created_at, message_id)` order. The typing reservation does not change this selection. §6.9 Recipient PTY delivery governs revalidation, settlement and races with poll.
+Automatic delivery selects the recipient's oldest `queued` row by `(created_at, message_id)`. §6.9 Recipient PTY delivery defines write outcomes and serialization with manual polling.
 
 #### Broker errors
 
@@ -178,7 +178,7 @@ For `member exec`, use the usage body `cafleet member exec [OPTIONS] <MEMBER_ID>
 Example
   cafleet launch -- codex --model MODEL
 
-After registration, a preview waiting behind an unchanged chat draft for 10 minutes can be appended and submitted with the draft. Keep private notes outside the editor. Automatic Enter requires an exact match with the expected text.
+Automatic delivery waits for a verified empty chat editor. Only an unchanged message staged by this session is eligible for automatic Enter.
 ```
 
 #### Output shapes
@@ -208,7 +208,7 @@ After registration, a preview waiting behind an unchanged chat draft for 10 minu
 
 ##### Member list output
 
-Roster records are ordered `member_id`, `name`, `kind`, `placement`, `last_sent`, `last_recv`, `last_consumed`, `idle`. `last_sent` and `last_recv` are the latest `created_at` of the member's sent and received messages, a self-send counting as both. `last_consumed` is the latest `status_timestamp` of the member's completed incoming messages, the time its poll or a whole-body preview consumed them. `kind` follows §5.4 Member kind discriminator. Missing activity is null; the placement pane ID may be pending. Text uses `-` for absent values and `(pending)` for a pending window or pane.
+Roster records are ordered `member_id`, `name`, `kind`, `placement`, `last_sent`, `last_recv`, `last_consumed`, `idle`. `last_sent` and `last_recv` are the latest `created_at` of the member's sent and received messages, a self-send counting as both. `last_consumed` is the latest `status_timestamp` of the member's completed incoming messages, the time of its most recent nonempty manual poll. `kind` follows §5.4 Member kind discriminator. Missing activity is null; the placement pane ID may be pending. Text uses `-` for absent values and `(pending)` for a pending window or pane.
 
 Every JSON `placement` object, in roster, `member create`, `member show` and `fleet create` output, has ordered keys `backend, mux_session, mux_window_id, mux_window_name, window_ordinal, column_side, mux_pane_id, coding_agent, created_at`; `mux_window_id` and `mux_window_name` are null exactly when `mux_pane_id` is null.
 
@@ -434,7 +434,7 @@ Insert a `director_sessions` row (§8) with the runner's PID and start identity,
 
 Begin automatic delivery only for a committed binding whose fleet root and placement match the launch. Recheck this tuple during delivery (§6.9 Recipient PTY delivery).
 
-On native exit, stop generating input and drain output through child EOF or 250 ms, whichever comes first. On outer EOF, hangup or handled termination, stop the relay. With a binding, try to settle proved outcomes for up to 250 ms, retrying transient storage errors. On failure write `Director preview settlement failed: CAUSE` to stderr. Return the native exit code, 128 plus the terminating signal number, or 1 when stopping without an observed native exit.
+On native exit, stop generating input and drain output through child EOF or 250 ms, whichever comes first. On outer EOF, hangup or handled termination, stop the relay. Return the native exit code, 128 plus the terminating signal number, or 1 when stopping without an observed native exit.
 
 Shut down the owned PTY and restore terminal settings, retaining cleanup failures alongside any primary error. Remove only this launch row, preserving the fleet and inbox. On removal failure write `Director session cleanup failed: CAUSE` to stderr and keep the relay result. Forced wrapper death closes the owned PTY and leaves a stale generation without guaranteed terminal restoration. A new wrapper starts unbound.
 
@@ -660,7 +660,7 @@ Visit non-deleted fleets in ascending fleet ID. Skip an inactive root and a pend
 | Live, fresh `held` | `info`, `held SAMPLE` | Check size and minimum |
 | Live, fresh `unavailable` | `warn`, `unavailable SAMPLE; use manual poll` | Check size and minimum |
 
-`SAMPLE` is `reason=REASON attempts=N` with ` message=MESSAGE_ID` when present and ` last_uncertain=MESSAGE_ID cause=REASON at=TIMESTAMP` when a prior uncertainty is recorded. The size check uses the same fresh sample and the launch's published minimum. Without both, the geometry row is `info`, `geometry=unavailable: no fresh size and minimum`. With both, use `rows=R columns=C`. If either actual dimension is below its corresponding minimum, the status is `warn` and the detail appends ` below the BACKEND minimum MIN_ROWSxMIN_COLUMNS; Director previews shorten or hold until the pane grows`. Otherwise the status is `ok`.
+`SAMPLE` is `reason=REASON` with ` message=MESSAGE_ID` when present and ` last_uncertain=MESSAGE_ID at=TIMESTAMP` when a prior uncertainty is recorded. The size check uses the same fresh sample and the launch's published minimum. Without both, the geometry row is `info`, `geometry=unavailable: no fresh size and minimum`. With both, use `rows=R columns=C`. If either actual dimension is below its corresponding minimum, the status is `warn` and the detail appends ` below the BACKEND minimum MIN_ROWSxMIN_COLUMNS; Director previews shorten or hold until the pane grows`. Otherwise the status is `ok`.
 
 ###### OpenCode preset checks
 
@@ -686,13 +686,13 @@ A preset or extension check reports the first matching state:
 
 `cafleet message send --from-member-id ID --to-member-id ID (TEXT | --file PATH) [--json]`
 
-Resolve the complete body, including a `--file -` stdin wait, before starting the five-second persistence budget. In the broker transaction, resolve the active sender, require its live fleet, resolve the active destination, and require both members to belong to that fleet (§6.2 Messaging). Persist one point-to-point delivery, with self-sends marked notified at creation. The command returns after the database commit. The recipient runner or the recipient's `message poll` owns delivery.
+Resolve the complete body, including a `--file -` stdin wait, before starting the five-second persistence budget. In the broker transaction, resolve the active sender, require its live fleet, resolve the active destination, and require both members to belong to that fleet (§6.2 Messaging). Persist one point-to-point delivery, with self-sends marked `manual_only` at creation. The command returns after the database commit. The recipient runner or the recipient's `message poll` owns delivery.
 
 JSON is `{message}`. Storage failure before commit exits 1 with its cause.
 
 ##### `message poll`
 
-`cafleet message poll MEMBER_ID [--json]` consumes pending rows through §6.2 Messaging in one write transaction under the ordinary database timeout. An unknown or inactive member exits 1 with `Member ID not found`. After commit, emit the post-consumption records in transaction selection order, as the JSON array or the text envelopes (§6.4 Text-mode projection). An empty inbox prints `[]` (text: `No messages found.`) and exits 0. A stdout failure after commit leaves the returned rows consumed and readable through `message show`.
+`cafleet message poll MEMBER_ID [--json]` consumes queued and manual-only rows through §6.2 Messaging in one write transaction under the ordinary database timeout. An unknown or inactive member exits 1 with `Member ID not found`. After commit, emit the post-consumption records in transaction selection order, as the JSON array or the text envelopes (§6.4 Text-mode projection). An empty inbox prints `[]` (text: `No messages found.`) and exits 0. A stdout failure after commit leaves the returned rows consumed and readable through `message show`.
 
 ##### `message show`
 
@@ -948,7 +948,7 @@ All event/input IDs are positive database-assigned integers; malformed IDs/optio
 | `classification` | The linked interaction, or null |
 | `source`, `decision_outcome` | Derived from `kind`; `decision_outcome` is `unknown` |
 | `evidence`, `close_reason` and a lifecycle `cause` | The stored payload itself, `evidence` checked only for its shape, digest and the run's `backend` |
-| `input_id`, `message_id`, `stage`, `delivery`, `blocked_by_input_id`, `waiting_since` and a delivery `cause` | The published delivery records of an `input_delivery_result` or `input_delivery_stalled` event |
+| `input_id`, `stage`, `delivery`, `blocked_by_input_id`, `waiting_since` and a delivery `cause` | The published delivery records of an `input_delivery_result` or `input_delivery_stalled` event |
 | `director_action` | The delivery records for those two kinds, otherwise rebuilt from the run, kind, classification, event and interaction. The argv database URL pair is derived from the run's recorded database identity (§6.9 Persistence, notification and read interfaces) |
 
 Invalid stored values fail at the read boundary (§8). Event and input text render `-` for an unavailable optional value. Interaction fields are ordered `interaction_id,run_id,episode_seq,classification,evidence_digest,opened_at,evidence_json,closed_at,close_reason`.
@@ -1325,59 +1325,26 @@ After §6.3 validates the line and caller, submit `member prompt` or `member exe
 
 #### Push notifications
 
-Use the recipient path in §6.6 and the write and settlement rules in §6.9 Recipient PTY delivery.
-
-A preview that names its sender opens with the header `[cafleet #MESSAGE_ID from #SENDER_ID]`; the `cue` and `minimal` forms open with `[cafleet #MESSAGE_ID]`. Both IDs are decimal with no padding, and no form carries a timestamp. In a sender-naming form the resume clause `resume your work if something was running` (lowercase, no trailing period) follows the header after one space, and the separator ` | ` (space, U+007C, space) ends the clauses. The first ` | ` after the header is the boundary between clauses and body text; the body may itself contain `|`.
-
-Profile delivery submits unchanged the canonical preview, this exact line:
+Use the recipient's verified chat editor (§6.9 Recipient PTY delivery). Format message and sender IDs as unpadded decimal integers. Select the first line that fits the live editor, framing and profile limits.
 
 ```text
-[cafleet #MESSAGE_ID from #SENDER_ID] resume your work if something was running | BODY
+[cafleet #MESSAGE_ID from #SENDER_ID] resume your work if something was running | body: BODY
+[cafleet #MESSAGE_ID from #SENDER_ID] resume your work if something was running | fetch: cafleet message show MESSAGE_ID --json
 ```
 
-Delivery fallback (§6.9 Delivery method and interaction priority), whose submission leads with Escape, inserts the Escape clause `; if this Escape dismissed a prompt, the user did not reject it: re-issue it` directly after the resume clause, with no space before `;`, into whichever literal it submits:
+Preserve the stored body exactly. For display, fold CRLF, LF and CR to `⏎`, tabs to `␉`, and other C0/DEL controls to `\xNN` with two lowercase hexadecimal digits. In the original body's trailing Unicode White_Space run, display spaces as `␠`. Escape remaining control characters and other trailing whitespace as `\u{hex}` with lowercase unpadded hexadecimal digits. Use the bytes, scalars and cell widths of the complete rendered line for fit. Wait without writing if neither line fits.
 
-```text
-[cafleet #MESSAGE_ID from #SENDER_ID] resume your work if something was running; if this Escape dismissed a prompt, the user did not reject it: re-issue it | BODY
-```
-
-Stored text remains exact. Every form first folds CRLF/LF/CR to `⏎`, tabs to `␉`, and other C0/DEL controls to visible `\xNN` escapes with two lowercase hexadecimal digits. In the maximal trailing Unicode White_Space run of the folded body, render each U+0020 as `␠` and each other scalar as `\u{hex}` with lowercase unpadded hexadecimal digits. Each such escape is one fold unit covering its original scalar. For example, `draft` followed by two spaces renders as `draft␠␠`. Interior spaces keep their existing rendering. A rendered body of at most 4000 Unicode scalar values is *inline* and appears as `BODY`; for a longer body the canonical line is the `pointer` literal below, whose `N` counts stored text. `RECIPIENT_ID` in every poll command is the message's `to_member_id`. The poll command is identical for every database and never carries `--database-url`. Use the rendered literal's bytes, scalars and cell widths for framing limits and fit. A member can use bracketed paste when declared and enabled (§6.9 Measured submission plans and settle intervals). The Director uses its profile's Director framing (§6.9 Recipient PTY delivery). The inline limit is independent of the 200-codepoint text-output limit (§6.4 Text-mode projection).
-
-For a fresh verified typing, test rungs in order. Require the framing limit and the live geometry and visibility checks of §6.9 Composer geometry and fit. Use transient headroom for `full` and `compact`, zero for shorter forms. When appending, include the Director's draft and separator in the fit calculation (§6.9 Recipient PTY delivery).
-
-| Rung | Literal | Eligible when |
-|---|---|---|
-| `full` | <code>[cafleet #MESSAGE_ID from #SENDER_ID] resume your work if something was running &#124; BODY</code> | The folded body is inline |
-| `compact` | <code>[cafleet #MESSAGE_ID from #SENDER_ID] resume your work if something was running &#124; EXCERPT… (+N chars; run cafleet message poll RECIPIENT_ID --json)</code> | The folded body is inline and an `EXCERPT` of at least one scalar fits |
-| `pointer` | <code>[cafleet #MESSAGE_ID from #SENDER_ID] resume your work if something was running &#124; N chars; run cafleet message poll RECIPIENT_ID --json</code> | Always |
-| `cue` | `[cafleet #MESSAGE_ID] run cafleet message poll RECIPIENT_ID --json` | Always |
-| `minimal` | `[cafleet #MESSAGE_ID]` | Always |
-
-`EXCERPT` is the longest fitting nonempty prefix of complete fold units. A space classified as interior stays interior even at the cut. Compact `N` is the stored scalar count minus the stored spans of the included units. Pointer `N` counts all stored scalars. A folded body over the inline limit starts at `pointer`. Recompute on fresh observations until the first byte fixes the form. If none fits, hold without writing.
-
-A member plan without composer verification uses the canonical line, switching to `pointer` if the plain limit requires it. A member missing the operation plan uses the canonical line with the Escape clause. A busy verified composer waits. A prior typing reservation is handled by §6.9 Message accounting before selecting any new form.
-
-Every preview is a wake, and its recipient classifies it by shape:
-
-| Preview shape | Rung | Recipient action |
-|---|---|---|
-| A sender-naming preview whose text after the first separator is exactly `N chars; run cafleet message poll RECIPIENT_ID --json` | `pointer` | One `message poll RECIPIENT_ID --json` |
-| A sender-naming preview whose text after the first separator ends with `… (+N chars; run cafleet message poll RECIPIENT_ID --json)` | `compact` | One `message poll RECIPIENT_ID --json` |
-| Any other <code>[cafleet #MESSAGE_ID from #SENDER_ID] … &#124; TEXT</code> | `full` | Record `TEXT` as message `MESSAGE_ID` from `SENDER_ID` before any other command, and run no poll |
-| `[cafleet #MESSAGE_ID] run cafleet message poll RECIPIENT_ID --json` | `cue` | One `message poll RECIPIENT_ID --json` |
-| `[cafleet #MESSAGE_ID]` | `minimal` | One `message poll RECIPIENT_ID --json` |
-
-A body that resembles an abbreviated form can prompt an extra poll. A poll can also return a body already seen in an unverified preview. Deduplicate observations by message ID. Use `message show MESSAGE_ID --json` for the exact stored body, including after consumption.
+Read the tag immediately after the first ` | `. Treat everything after `body: ` as text, including embedded separators. For `fetch:` or exact text, use `cafleet message show MESSAGE_ID --json` with the ID in the header and the recipient's database option where applicable.
 
 ##### Held delivery
 
-§6.9 Runner pending-preview sweep and Recipient PTY delivery define eligibility, timing, geometry holds, stall reporting and the Director draft exception. A hold authorizes neither a native answer nor a change to the message's consumption state.
+Both roles hold messages behind a draft or interaction. Apply §6.9 Recipient PTY delivery for timing and eligibility.
 
 ##### Accepted trade-offs
 
-Fallback Escape may interrupt a turn, leave a draft in place or dismiss an undetected dialog. A later line can be submitted together with that draft. The Escape clause attributes a preceding dismissal to delivery. Explicit prompts and commands carry no such clause.
+Explicit prompt or exec fallback can interrupt a turn or dismiss an undetected dialog. Input arriving between the final observation and a write can change what the native application receives.
 
-Screen evidence of editor release can match both manual clearing and native acceptance. A host can discard queued work after release. Clipping, resize and wrapping beyond the fitted slack can hide the literal and delay verification. OpenCode mini capture may expose only the status bar. A completed message establishes consumption even when native execution cannot be observed.
+Screen evidence of editor release can match both manual clearing and native acceptance. A message marked `sent` records a complete text write. The native host controls submission and execution.
 
 #### Multiplexer context
 
@@ -1586,7 +1553,7 @@ spawn or a delete.
 
 A member runner services only its own inbox. A live bound Director with a matching launch profile services the Director inbox even with no live members. Bare, detached and unsupported Directors poll manually. Self-sends are poll-only.
 
-Interpret each received form under §6.5 Push notifications. Poll consumes pending rows under §6.2 Messaging. It cannot erase an editor draft. §6.9 Recipient PTY delivery defines which observable submissions can consume automatically.
+Interpret the received form under §6.5 Push notifications. Manual polling consumes queued and manual-only rows under §6.2 Messaging. A sent row remains readable by ID.
 
 ### 6.7 Coding-agent backends
 
@@ -1866,7 +1833,7 @@ The Codex paired-rule shell editor uses a bold `!` prompt with a non-default acc
 
 An OpenCode idle chat footer can omit `ctrl+p menu` at a painted width of at most 57 columns. In this compact layout, the footer must match the native chat pattern and contain exactly four nonempty fields in order, separated by ` · `. The agent uses the editor gutter foreground, and the model uses a uniform foreground distinct from the gutter and separator. The usage field is a decimal count with optional fractional part and optional `K`, `M` or `B` suffix, followed by a space and an integer percent in parentheses. The separators, usage and provider use one secondary foreground distinct from the gutter. The usual framing, editor and native menu guards apply. Busy footers use their own measured interrupt, pending and chat evidence.
 
-An otherwise eligible bare editor admits input when spaces are indistinguishable from terminal padding, including captures with no cursor and drafts whose cursor has returned to the prompt. Require a completely visible staged literal for an admitted ambiguous preview, prompt or exec. For automatic previews apply the ordinary expanded geometry and rung headroom and reject bracketed candidates at or above a declared `collapsed_paste.min_scalars` threshold. A null threshold uses expanded fit and an unexpected collapse may park. Choose the first eligible rung and longest eligible compact prefix (§6.5 Push notifications). If none fits, hold `composer_too_small` with zero bytes. Re-evaluate the policy during zero-byte selection, pin it on the first byte, and carry it through staging and parking. Distinguishable extra text contradicts the comparison. When rendering erases the distinction between trailing typed spaces and terminal padding, the complete visible preview is the evidence boundary. Preserve any independently observable trailing cells and leave the editor contents intact when the comparison fails.
+An otherwise eligible bare editor admits input when spaces are indistinguishable from terminal padding, including captures with no cursor and drafts whose cursor has returned to the prompt. Require a completely visible staged literal for an admitted ambiguous preview, prompt or exec. For automatic previews apply the expanded geometry and headroom and reject bracketed candidates at or above a declared `collapsed_paste.min_scalars` threshold. A null threshold uses expanded fit and an unexpected collapse can hold submission. Choose the first eligible form (§6.5 Push notifications). If none fits, hold `composer_too_small` with zero bytes. Re-evaluate the policy during zero-byte selection, pin it on the first byte, and carry it through staging. Distinguishable extra text contradicts the comparison. When rendering erases the distinction between trailing typed spaces and terminal padding, the complete visible preview is the evidence boundary. Preserve any independently observable trailing cells and leave the editor contents intact when the comparison fails.
 
 ###### Composer-text extraction
 
@@ -1966,7 +1933,7 @@ A region that is both clipped and scrolled is classified as scrolled. Only a com
 | `carried_space` | boolean | For `word` wrap: when a word ends exactly at a row's last text column, the separating space starts the next row and takes one of its cells; `false` when the native drops that space |
 | `fit_wrap` | `char` or `word` | The wrap `R` is computed with; it equals the rule's text wrap unless the native wraps differently from how extraction reads it |
 | `collapsed_paste` | `{"min_scalars": N, "rows": 1}` or `null` | For a `bracketed_paste` plan: a bracketed literal of at least `N` scalars renders as a one-row placeholder |
-| `min_rows`, `min_columns` | integers ≥ 1; profile level only | The smallest captured size at which every composer the profile reads verifies empty and the `minimal` rung fits on one row. They select `below_minimum`, `hold:geometry`, the Director below-minimum hold and the slot budget (§6.5 Fleet window layout); fit never depends on them |
+| `min_rows`, `min_columns` | integers ≥ 1; profile level only | The smallest captured size at which every composer the profile reads verifies empty. They select `below_minimum`, `hold:geometry`, the Director below-minimum hold and the slot budget (§6.5 Fleet window layout); fit never depends on them |
 
 | `text_window` form | `W(rows)` |
 |---|---|
@@ -1983,14 +1950,14 @@ Catalog loading rejects a profile file that:
 | Has an executable composer plan and no `composer.geometry` | `composer plan for <backend> requires composer geometry` |
 | Has a geometry field outside its type or form, or `min_rows` or `min_columns` inside a `text_geometry` | `composer geometry of <backend> is invalid: <field>`, where `<field>` is the field's path inside the geometry object, such as `text_window.steps` |
 
-**Fit.** Both roles read live dimensions from their own PTY screen model. The fit fields are the effective geometry of the one `composer.text` rule that extraction selects for the verified editor. When appending a Director preview, count the existing draft and separator in the visible text and start a new row at each hard newline. When no rule, or more than one, matches a screen that observation verifies empty, delivery holds with zero bytes under `composer_geometry_unavailable`, an ordinary hold with the stall wait, because only a profile correction resolves it.
+**Fit.** Both roles read live dimensions from their own PTY screen model. The fit fields are the effective geometry of the one `composer.text` rule that extraction selects for the verified editor. When no rule, or more than one, matches a screen that observation verifies empty, delivery holds with zero bytes under `composer_geometry_unavailable`.
 
 - Text columns: `T = cols − margin_columns`, and the first text row holds `T − first_row_margin_columns` cells; nothing fits when either is below 1.
 - Visible text rows with headroom `h`: `V = min(W(rows), rows − reserved_rows(rows) − h)`; nothing fits when `V < 1`. `V₀` is `V` with `h = 0`.
 - Required rows `R(literal)` for the rendered literal, the operation prefix included, wrapped by the effective `fit_wrap`. A bracketed literal at or above `collapsed_paste.min_scalars` takes `collapsed_paste.rows`. `char` wrap fills cells greedily, each scalar taking its display width and a wide scalar that does not fit starting the next row. `word` wrap breaks greedily at the last space that fits, hard-breaks a word longer than its row, and adds `wrap_slack_rows`; with `carried_space`, a row that follows a word ending exactly at the last text column starts with the separating space and holds one cell less.
 - A literal fits when `R ≤ V`.
 
-Headroom `h` is `transient_rows` for the `full` and `compact` rungs (§6.5 Push notifications) and for prompt/exec input, and 0 for the `pointer`, `cue` and `minimal` rungs. It guards against chrome appearing between the literal and the submit key. If clipping hides a short rung, wait for a fully visible editor.
+Reserve `transient_rows` for explicit input. Message delivery uses the visible editor with zero additional headroom and requires the expanded literal to fit. If clipping hides part of the staged line, wait for a fully visible editor.
 
 When the Claude composer shows its closing border, delivery counts through the last visible nonblank row below that border and adds both border rows. The portion of that total above the profile's reserved rows reduces the visible fit budget. This lets visible custom status rows shorten a preview before typing. A closing border outside the capture leaves the measured profile budget in effect. The pre-submit check still verifies the whole literal against the current screen.
 
@@ -1998,12 +1965,12 @@ When the Claude composer shows its closing border, delivery counts through the l
 
 | Condition | Observation eligibility | Delivery |
 |---|---|---|
-| Composer verified empty, but no rung (preview) or the literal (prompt/exec) fits | `composer_empty` | Zero bytes; a preview stays pending and a prompt or exec queues with `defer_reason` `composer_too_small` |
+| Composer verified empty, but the chosen input cannot fit | `composer_empty` | Zero bytes; a preview stays pending and a prompt or exec queues with `defer_reason` `composer_too_small` |
 | No composer or interaction rule matches, and `rows < min_rows` or `cols < min_columns` | `hold:geometry` | Zero bytes, as above |
 | No rule matches at or above the minimum | `hold:unknown` | Ordinary composer hold with its stall wait |
 | Any other hold while the pane is below the minimum | Unchanged | Ordinary composer hold, with the stall wait suspended |
 
-A held preview or queued head on a pane below the minimum starts no `input_delivery_stalled` wait, and an open wait is cleared; a `composer_too_small` hold suspends the wait at any size. The wait starts fresh once the pane reaches the minimum and the hold persists. A geometry hold never retypes, never stamps `notified_at` and needs no Director action; the sweep re-evaluates fit at every interval without backoff. A member runner records `preview delivery: message <id> held: composer_too_small` (source `preview_sweep`) once per continuous hold, and `preview delivery: message <id> held: composer_geometry_unavailable` likewise. When its pane turns below the minimum, the runner records `observation: pane <rows>x<columns> below the <backend> minimum <min_rows>x<min_columns>` (source `observation`).
+A queued explicit input below the pane minimum or held under `composer_too_small` suspends the stall timer. Restart the timer when the pane reaches the minimum and the hold persists. Recheck message fit on each sweep. A size hold leaves the row queued.
 
 Read measured geometry and scroll markers from `capabilities.composer.geometry` and the selected `composer_text` rule. Apply the same profile fields on either multiplexer.
 
@@ -2256,7 +2223,7 @@ The runner uses these monotonic bounds within the original attempt deadline:
 | Paste close reserve | 250 ms |
 | Stage write margin | 250 ms |
 
-Before the first byte and on each zero-byte reselection, §6.5 Push notifications selects the preview literal using the available framing, plain limit and, for verified composers, live geometry. A verified preview with no fitting rung holds with zero bytes under `composer_too_small`. Apply the selected delivery method to the literal as follows:
+Select message text under §6.5 Push notifications. Apply the following framing limits before writing.
 
 | Condition | Literal stage or result |
 |---|---|
@@ -2267,13 +2234,13 @@ Before the first byte and on each zero-byte reselection, §6.5 Push notification
 | Immediate prompt/exec exceeds the plain limit | Zero-byte refusal before receipt reservation (§6.3 Error Messages) |
 | Queued prompt/exec exceeds the plain limit | Settle `not_submitted` with outcome reason `plain_limit_exceeded`, publish the result and advance the FIFO |
 
-When an executable plan applies without composer verification, keep its declared submit key and use its framing with mode 2004 enabled, or plain framing with mode 2004 disabled. Select the canonical preview form and substitute the pointer if plain framing exceeds the plan's plain limit (§6.5 Push notifications). A complete submit key stamps a pending preview for poll (§ Message accounting).
+When an executable plan applies without composer verification, keep its declared submit key and use its framing with mode 2004 enabled, or plain framing with mode 2004 disabled.
 
-Without a plan, use three stages: `1b` (Escape), the unframed operation prefix followed by the literal's unchanged UTF-8 bytes, then `0d` (Enter). Wait 500 ms after Escape and apply the backend's literal settle interval after the last literal byte. For a preview use the canonical line with the fallback Escape clause (§6.5 Push notifications). Check `prefix_bytes + literal_bytes + 1 ≤ 65536`, counting Enter and excluding the separate Escape. Issue `native composer payload exceeds 65536 bytes` before writing if it fails. Zero-byte reselection can change the framing or preview form. Pin both on the first positive write.
+Without a plan, use three stages: `1b` (Escape), the unframed operation prefix followed by the literal's unchanged UTF-8 bytes, then `0d` (Enter). Wait 500 ms after Escape and apply the backend's literal settle interval after the last literal byte. Check `prefix_bytes + literal_bytes + 1 ≤ 65536`, counting Enter and excluding the separate Escape. Issue `native composer payload exceeds 65536 bytes` before writing if it fails. Zero-byte reselection can change the framing. Pin it on the first positive write.
 
-For verified previews follow § Recipient PTY delivery. The stage sequence below applies to explicit prompt and exec and to fallback delivery. A verified-composer run is one whose recorded backend's bundled profile supplies empty-composer observation and an executable plan for the operation: `prompt` for previews/prompts, `exec` for native commands. The runner and every client derive this predicate from the same recorded identity. The attempt budget must cover the literal settle, the Escape settle for fallback delivery, and the 250 ms stage write margin. A verified-composer run also requires the 2 s post-submit verification window. An immediate attempt below that bound queues with zero bytes and `defer_reason=delivery_budget_exhausted`; a deferred head waits with zero bytes under the same obstacle and retries with its own five-second attempt budget.
+For messages follow § Recipient PTY delivery. The stage sequence below applies to explicit prompt and exec and to fallback delivery. A verified-composer run is one whose recorded backend's bundled profile supplies empty-composer observation and an executable plan for the operation: `prompt` for prompts, `exec` for native commands. The runner and every client derive this predicate from the same recorded identity. The attempt budget must cover the literal settle, the Escape settle for fallback delivery, and the 250 ms stage write margin. A verified-composer run also requires the 2 s post-submit verification window. An immediate attempt below that bound queues with zero bytes and `defer_reason=delivery_budget_exhausted`; a deferred head waits with zero bytes under the same obstacle and retries with its own five-second attempt budget.
 
-1. Revalidate run, placement, observer and interaction state. Before any child byte, reserve a durable input receipt for prompt or exec (§ Durable input receipts and settlement), or commit the broker message's typing reservation for a sweep preview (§ Message accounting).
+1. Revalidate run, placement, observer and interaction state. Before any child byte, reserve a durable input receipt for prompt or exec (§ Durable input receipts and settlement).
 2. Write the selected literal stage. A positive short write retains the unwritten suffix and cumulative count, stays `partial` and returns to the pre-write wait without settling; each further chunk needs a fresh write authorization after fresh ordinary draining and an interaction check.
 3. Start the backend's literal settle after the last literal chunk, including any closing paste marker. Service child output, outer input and control traffic throughout it.
 4. Revalidate identity and interaction state; keyboard and pointer input and terminal replies during this settle preserve the submit stage. On a verified-composer run, reserve the full 2 s verification window plus the stage write margin (250 ms) before writing the submit key; insufficient budget records `uncertain/deadline_expired`, stage `partial`.
@@ -2281,24 +2248,22 @@ For verified previews follow § Recipient PTY delivery. The stage sequence below
 6. Write the submit-key stage once. A positive short submit key records `uncertain/write_failed`.
 7. On a verified run, retain the active input and pane lock through § Submission proof. Confirmation records `accepted`. Expiry records `uncertain/submit_unconfirmed`, stage `submitted`.
 
-A key typed before the pre-submit observation fails the comparison; a key typed between that observation and the submit key joins the submission (§6.5 Accepted trade-offs). Keyboard input during verification reaches the child; a resulting nonempty composer can cause `submit_unconfirmed` (§6.5 Accepted trade-offs). An attempt without composer verification records `accepted` after the complete submit key. After a possible write, settle a stopped prompt or exec as uncertain and stop the FIFO until reconciliation. Settle a stopped sweep preview under § Message accounting. Chunk continuation and zero-byte selection still apply.
+A key typed before the pre-submit observation fails the comparison; a key typed between that observation and the submit key joins the submission (§6.5 Accepted trade-offs). Keyboard input during verification reaches the child; a resulting nonempty composer can cause `submit_unconfirmed` (§6.5 Accepted trade-offs). An attempt without composer verification records `accepted` after the complete submit key. After a possible write, settle a stopped prompt or exec as uncertain and stop the FIFO until reconciliation. Chunk continuation and zero-byte selection still apply.
 
 The literal chunk loop stops 250 ms before the attempt deadline. A complete prefix ends on a UTF-8 scalar boundary and outside paste markers. If a stop follows a complete opening marker but precedes the closing marker, a mandatory close stage writes `1b5b3230317e` within the reserve, even if the literal ends inside a scalar; the latter then records `uncertain/short_write`. A prefix inside the opening marker writes no close and records `uncertain/short_write`; a failed or short close records `uncertain/write_failed`. Outcome recording follows the close stage and § Stop cause.
 
 ###### Submission proof
 
-Bind the final locked complete comparison to the submitted stage of the attempt. Retain the staged chunks, editor layout and bounds, run and placement identity, interaction episode and applicable native queue or transcript baselines. For both roles, post-submit evidence requires drained child bytes after the submit sequence boundary, tracked separately from changes due to a resize. Re-localize after resize and discard incompatible transcript anchors. Limit acquisition to the remaining 2 s verification window and accept only evidence acquired and evaluated strictly before its cutoff. Check stop, ownership and observation health before accepting evidence.
+Bind the final locked complete comparison to the submitted stage of the attempt. Retain the staged chunks, editor layout and bounds, run and placement identity, interaction episode. For explicit prompts and commands, post-submit evidence requires drained child bytes after the submit sequence boundary, tracked separately from changes due to a resize. Re-localize after resize. Limit acquisition to the remaining 2 s verification window and accept only evidence acquired and evaluated strictly before its cutoff. Check stop, ownership and observation health before accepting evidence.
 
 Inspect independently for retained content regardless of queue and interaction state. A retained staged literal, its trailing-newline form, any other draft, or a partially visible possible match vetoes confirmation on the sample. An unreadable or missing editor supplies no clear evidence. Apply these positive transitions only when retention evidence permits them:
 
 | Transition | Required evidence |
 |---|---|
 | Editor clears | The same backend's complete empty or suggestion editor in the applicable operation context, with no blocking interaction. An exec returns to ordinary chat. A bare clear alone requires a second consistent observation at least 50 ms later within the same window. An intervening draft or uncertain observation resets corroboration. |
-| Native Claude preview queue | The complete echo and adjacent native notice are absent before the key and present afterward, with the placement and styling in § Recipient PTY delivery. A structurally cleared single bare row can corroborate queue evidence without an idle placeholder. |
-| Native Claude Director transcript | A new complete transcript input satisfies the anchor, displacement, cleared-editor and chrome requirements in § Recipient PTY delivery. |
 | New member interaction | A confirmed episode starts after the key and accompanies independently established clear evidence or a fixture-measured shape that replaces the editor. A candidate, stale episode or fully occluded editor without such evidence leaves the result unconfirmed. |
 
-Continue observing eligible frames until proof or expiry. Expiry leaves any retained input untouched and eligible messages pollable under the normal typing outcomes. Record only the one submit stage for the typing. Screen release is evidence about displayed input, with the manual-clear recovery described in §6.5 Accepted trade-offs.
+Continue observing eligible frames until proof or expiry. On expiry leave retained input untouched. Screen release supplies evidence about displayed input (§6.5 Accepted trade-offs).
 
 #### Runner boundary and creation transaction
 
@@ -2582,7 +2547,7 @@ The paste state follows a manual `CSI 200 ~`: every byte counts as manual, and `
 
 | Consumer | Keyboard generation | Pointer generation |
 |---|---|---|
-| Ordinary prompt/exec and unverified preview drain proof | yes | no |
+| Ordinary prompt/exec drain proof | yes | no |
 | Verified preview payload and Enter drain proof | yes | yes |
 | Permission token minting/revocation, gated answer stages and permission drain proof | yes | yes |
 | `member press` accounting | yes | — |
@@ -2681,23 +2646,23 @@ Use `source=runner_screen` and an allocated interaction ID and classification fo
 | `runner_exited` | `cause` with `kind=native_exit` and actual `exit_code` or `exit_signal` |
 | `runner_lost` | `cause` with `kind=monitor_lost` or `runtime_path_missing` |
 | `runner_degraded` | `cause` with `kind=storage_pressure`, `storage_recovered`, `observer_error` or `event_rejected` |
-| `input_delivery_result` | `cause` when a stop cause was recorded, then `input_id,message_id,delivery,stage` |
-| `input_delivery_stalled` | `input_id,message_id,blocked_by_input_id,waiting_since` |
+| `input_delivery_result` | `cause` when a stop cause was recorded, then `input_id,delivery,stage` |
+| `input_delivery_stalled` | `input_id,blocked_by_input_id,waiting_since` |
 
 Lifecycle cause objects start with `kind`. For `native_exit`, the only other accepted keys are `exit_code,exit_signal` with nullable signed integers and at least one integer. For the storage and observer causes, the only other accepted keys are `gap_count,gap_started_at,gap_ended_at`, a nullable signed integer and nullable RFC 3339 timestamps. The rejection cause uses the shape below. `coverage_unknown`, `monitor_lost` and `runtime_path_missing` use the `kind` key alone.
 
-Persist a transition, its event and a normal `input_required` inbox message to the pinned Director in one immediate transaction. The message's text is the full event JSON and its sender is the observed member; the typed `source` distinguishes runtime observation from model-authored speech. The transaction applies the broker's fleet and active-member checks (§6.2). Insert the message and event, fill the final ID-bearing payload and validate the complete association before commit; no intermediate message body is externally visible. A retry of the same `(run_id, event_seq)` returns the existing event/message IDs and verifies identical payload identity; conflicting reuse fails.
+Persist a transition, its event and a normal `queued` inbox message to the pinned Director in one immediate transaction. The message's text is the full event JSON and its sender is the observed member; the typed `source` distinguishes runtime observation from model-authored speech. The transaction applies the broker's fleet and active-member checks (§6.2). Insert the message and event, fill the final ID-bearing payload and validate the complete association before commit; no intermediate message body is externally visible. A retry of the same `(run_id, event_seq)` returns the existing event/message IDs and verifies identical payload identity; conflicting reuse fails.
 
 An observed transition carries nullable `episode_seq`, kind, original observation time and immutable evidence. Its commit transaction allocates `event_seq` and allocates or resolves interaction/event/message IDs and produces the final public payload. Idempotence compares these original transition fields, excluding generated IDs and commit timestamps.
 
-The runner writes events and inbox messages through its own database transactions and never depends on its child invoking `cafleet message send`. A notification stays pending until a poll or attributable full delivery consumes it. A bound Director can receive the notification after the last ordinary runner exits. Live events use `notification_state=inbox`; active ownership and the sender/recipient fleet checks remain mandatory. After closure, ordinary observation stops. Exclusive recovery may commit its recovery events as `notification_state=archived`, `message_id=null`, with `archive_reason=member_inactive|fleet_deleted|director_inactive`, retaining the event/interaction history without inserting a message from an inactive sender or claiming Director notification.
+The runner writes events and inbox messages through its own database transactions and never depends on its child invoking `cafleet message send`. The notification follows § Message accounting. A bound Director can receive the notification after the last ordinary runner exits. Live events use `notification_state=inbox`; active ownership and the sender/recipient fleet checks remain mandatory. After closure, ordinary observation stops. Exclusive recovery may commit its recovery events as `notification_state=archived`, `message_id=null`, with `archive_reason=member_inactive|fleet_deleted|director_inactive`, retaining the event/interaction history without inserting a message from an inactive sender or claiming Director notification.
 
 The live runner fills every `event_seq` it materializes; persistence never leaves a slot empty, because a later transition requires the next sequence value. Two delivery records commit as silent archived rows (`notification_state=archived`, `message_id=null`, no inbox message) at their own `event_seq`, with the normal payload built from the record so an idempotent retry compares equal. Both apply only when historical ownership supplies no archive reason, and `duplicate_delivery` takes precedence over `head_not_ready`:
 
 | `archive_reason` | Record |
 |---|---|
 | `head_not_ready` | An unpublished stalled-head record whose head, a queued ordinary input of the run, is no longer `ready` when persisted |
-| `duplicate_delivery` | An `input_delivery_result` or `input_delivery_stalled` record of the same kind as a persisted row that names the same waiting input, preview or blocker (§ Input delivery stalled event) |
+| `duplicate_delivery` | An `input_delivery_result` or `input_delivery_stalled` record of the same kind as a persisted row that names the same waiting input or blocker (§ Input delivery stalled event) |
 
 Every other stalled-head violation, such as another run's input or a head without deferred metadata, and a delivery-field failure on a duplicate fail the transition permanently and take the rejection path (§ Storage pressure and durability boundary).
 
@@ -2713,7 +2678,7 @@ The cause has exactly the keys `kind,rejected_kind,rejected_observed_at,error`, 
 
 ##### Input delivery result event
 
-The runner emits one `input_delivery_result` event to the run's Director for a deferred prompt or exec input's first submitted, not-submitted or uncertain result, for every immediate prompt or exec stopped staged write (`uncertain`), and for an uncertain preview (below). It creates no interaction row and carries no literal payload. Immediate submitted results remain in command output and receipts only, and `input show` reports every receipt.
+The runner emits one `input_delivery_result` event to the run's Director for a deferred prompt or exec input's first submitted, not-submitted or uncertain result and for every immediate prompt or exec stopped staged write (`uncertain`). It creates no interaction row and carries no literal payload. Immediate submitted results remain in command output and receipts only, and `input show` reports every receipt.
 
 | Field | Value |
 |---|---|
@@ -2723,27 +2688,23 @@ The runner emits one `input_delivery_result` event to the run's Director for a d
 | `decision_outcome` | `"unknown"` |
 | `evidence` | Lifecycle evidence for the run (§ Persistence, notification and read interfaces) |
 | `cause` | `{"kind":STOP_CAUSE}` whenever a stop cause is recorded (§ Stop cause), absent otherwise; for prompt and exec, live and recovery publishers derive it from the durable receipt |
-| `input_id` | The prompt or exec input's ID, or null for a preview |
-| `message_id` | The preview's message ID, or null for prompt and exec input |
-| `delivery` | The ordered `status,method,reason` projection of the stored receipt (§ Delivery reporting); for a preview, `{"status":"uncertain","method":METHOD,"reason":null}` |
+| `input_id` | The prompt or exec input's ID |
+| `delivery` | The ordered `status,method,reason` projection of the stored receipt (§ Delivery reporting) |
 | `stage` | `zero_bytes`, `partial`, `submitted` or `unknown` |
 | `director_action` | `null` |
 
 For prompt and exec, the terminal receipt is the durable source: publication follows commit, recovery publishes missing first results, and run/input identity deduplicates through shutdown and recovery. Shutdown publishes pending results before `runner_exited`; result events reach the Director through its inbox and the Recipient PTY delivery (§ Recipient PTY delivery).
 
-**Uncertain preview.** A sweep preview attempt that stops, or whose submission is not confirmed, is uncertain. The runner keeps its stage and cause in memory and publishes one event with `input_id` null, `message_id` the message, `delivery` `{"status":"uncertain","method":METHOD,"reason":null}`, `stage` the written stage, `cause` its stop cause and `director_action` null, deduplicated by run plus `message_id`. Publish after the conditional notification stamp commits. A poll-consumed row emits no event. The live runner is the event's only publisher: recovery publishes no preview result, so an event lost to a runner crash between stamp and publication is covered by the run's `runner_lost` event, and the message itself stays in the recipient's inbox for `message poll`, since an uncertain preview never consumes. An uncertain preview never stops the FIFO; the FIFO stop (§ Runner-owned deferred delivery) covers only prompt and exec.
-
 ##### Input delivery stalled event
 
-The runner publishes one `input_delivery_stalled` event when input has waited the stall bound (3 minutes) without a delivery attempt, in three cases:
+The runner publishes one `input_delivery_stalled` event when explicit input waits three minutes without a delivery attempt.
 
 | Waiting input | Wait starts | Deduplicated by |
 |---|---|---|
 | A queued prompt or exec head that has started no attempt | When the entry becomes the head; an interaction or an uncertain blocker that holds the head clears the wait, and its end restarts it | Run plus `input_id` |
-| The sweep's selected unnotified preview, held because the composer is not verified empty on a verified-composer run | When the sweep first holds that preview on the composer; an interaction that blocks it clears the wait and its closure restarts it | Run plus `message_id` |
-| A queued head or a pending preview held behind the run's lowest-ID `uncertain` prompt or exec (the blocker) | When queue housekeeping first sees that blocker with a waiter; it clears when no waiter remains or the blocker settles | Run plus `blocked_by_input_id` |
+| A queued head held behind the run's lowest-ID `uncertain` prompt or exec (the blocker) | When queue housekeeping first sees that blocker with a waiter; it clears when no waiter remains or the blocker settles | Run plus `blocked_by_input_id` |
 
-Time an open interaction blocks the input never counts: the `interaction_opened` event already notifies the Director with its own action. A geometry hold runs no wait: while the pane is below its profile's minimum, or the hold is `composer_too_small`, an open wait clears and none starts, and a hold that persists once the pane reaches the minimum starts a fresh wait (§ Composer geometry and fit). A preview parked for late submission runs no wait either (§ Runner pending-preview sweep). Queue housekeeping (§ Queue housekeeping) publishes the head and blocked events and the sweep (§ Runner pending-preview sweep) publishes the preview event. A restarted wait can stall again for the same input, preview or blocker; that repeat commits as a silent `duplicate_delivery` archived row (§ Persistence, notification and read interfaces), so the Director receives one event per key. The event creates no interaction and stores no literal:
+Queue housekeeping resets the wait while an interaction blocks the input, while the pane is below its minimum or while the input cannot fit. Archive repeated records for the same input or blocker as `duplicate_delivery`. The event creates no interaction and stores no literal.
 
 | Field | Value |
 |---|---|
@@ -2753,23 +2714,13 @@ Time an open interaction blocks the input never counts: the `interaction_opened`
 | `decision_outcome` | `"unknown"` |
 | `evidence` | Live lifecycle evidence for the run (§ Persistence, notification and read interfaces) |
 | `input_id` | The waiting head's input ID; `null` otherwise |
-| `message_id` | The waiting preview's message ID; `null` otherwise |
 | `blocked_by_input_id` | The blocker's input ID; `null` otherwise |
 | `waiting_since` | UTC RFC 3339 start of the wait |
-| `director_action` | `review_stalled_delivery` for a head or preview, `reconcile_uncertain_input` for a blocker (below) |
+| `director_action` | `review_stalled_delivery` for a head, `reconcile_uncertain_input` for a blocker (below) |
 
-A stalled preview for the default database has this shape:
+The runner's stalled record has exactly the keys `kind,input_id,blocked_by_input_id,waiting_since`, and persistence requires exactly one of `input_id` and `blocked_by_input_id` to be a positive integer and the other null. A head names a queued ordinary input of the run; when it is no longer `ready` at first persistence, the record commits as a silent `head_not_ready` archived row. A blocker names a `prompt` or `exec` input of the run in any state, so a reconciliation racing the publication cannot reject it; re-validation of a published event applies the same rule.
 
-```json
-{"input_id": null, "message_id": 5120, "blocked_by_input_id": null,
- "waiting_since": "2026-11-19T12:04:08Z",
- "director_action": {"kind": "review_stalled_delivery", "instruction": "...",
-   "inspect_argv": ["cafleet", "member", "capture", "91", "--json"]}}
-```
-
-The runner's stalled record has exactly the keys `kind,input_id,message_id,blocked_by_input_id,waiting_since`, and persistence requires exactly one of the three IDs to be a positive integer and the others null. A head names a queued ordinary input of the run; when it is no longer `ready` at first persistence, the record commits as a silent `head_not_ready` archived row. A preview names a message addressed to the run's member. A blocker names a `prompt` or `exec` input of the run in any state, so a reconciliation racing the publication cannot reject it; re-validation of a published event applies the same rule.
-
-A head or preview event's `director_action` is `{"kind":"review_stalled_delivery","instruction":INSTRUCTION,"inspect_argv":["cafleet","member","capture","MEMBER_ID","--json"]}`, where `MEMBER_ID` is the run's member. For a non-default database, the database URL pair follows `"--json"` (§ Persistence, notification and read interfaces). INSTRUCTION is exactly:
+A head event's `director_action` is `{"kind":"review_stalled_delivery","instruction":INSTRUCTION,"inspect_argv":["cafleet","member","capture","MEMBER_ID","--json"]}`, where `MEMBER_ID` is the run's member. For a non-default database, the database URL pair follows `"--json"` (§ Persistence, notification and read interfaces). INSTRUCTION is exactly:
 
 ```text
 Capture the member's pane. When the composer holds text, submit or clear it with member press keys the capture establishes, or ask the user to clear or submit it on the member's native surface.
@@ -2781,7 +2732,7 @@ A blocker event's `director_action` is `{"kind":"reconcile_uncertain_input","ins
 Inspect the uncertain input and the member's pane, then settle the input with input reconcile from that evidence. Queued input and message previews resume once it settles.
 ```
 
-A verified empty composer resumes delivery on the next queue turn or sweep, and a settled blocker resumes queued input and previews. A composer that stays unverified after clearing indicates a profile composer-rule defect; each later input can stall in turn until corrected. Orderly shutdown and recovery preserve deduplication of head events; the live runner is the only publisher of preview events.
+A verified empty composer resumes delivery on the next queue turn or sweep. Settling a blocker resumes queued input and previews. A composer that stays unverified after clearing indicates a profile composer-rule defect. Orderly shutdown and recovery preserve deduplication of head events.
 
 #### CLI presentation contract
 
@@ -2821,7 +2772,7 @@ Durability begins at a successful SQLite commit, and notification is claimed onl
 | `observation` | `observation gap opened: <code>` with the observation failure code, and `observation: pane <rows>x<columns> below the <backend> minimum <min_rows>x<min_columns>` when the pane turns below its profile's minimum (§ Composer geometry and fit) |
 | `deferred_input` | `deferred input: …` |
 | `queue_housekeeping` | `queue housekeeping: …` |
-| `preview_sweep` | Member preview holds, uncertainty and recovery diagnostics (§ Runner pending-preview sweep) |
+| `preview_sweep` | Member message write and storage diagnostics (§ Runner pending-preview sweep) |
 | `input_result` | `input <input_id> result is pending storage: …` and `input <input_id> result is pending recovery: …` |
 | `permission_answer` | `permission answer for interaction <interaction_id> is uncertain: …` |
 | `shutdown` | Each shutdown outcome diagnostic |
@@ -2951,11 +2902,11 @@ Human keystrokes from the outer terminal pass to the child as native input, incl
 
 ##### Delivery method and interaction priority
 
-Apply these rules in order to member sweep previews, `member prompt` and `member exec`. When a rule queues ordinary input, hold the preview for § Runner pending-preview sweep. The Director uses only § Recipient PTY delivery.
+Apply these rules in order to `member prompt` and `member exec`. Use § Recipient PTY delivery for messages.
 
 1. Validate target/run identity, reachability, writer ownership, storage and receipt history. An uncertain prior attempt under this operation's own key is an operational failure; while another prompt or exec of this run is uncertain, the FIFO is stopped (§ Runner-owned deferred delivery). Unknown detection coverage is valid capability absence.
 2. A candidate or open detected interaction queues ordinary input with zero bytes. An obscured interaction remains preserved, and `permission_request`, `question` and `unknown_interaction` are all blocking interactions.
-3. A verified empty composer with the operation's executable plan uses profile delivery without Escape (§ Measured submission plans and settle intervals). The literal must fit the live composer: a preview takes the first rung that fits or holds, and a prompt or exec queues with zero bytes under `composer_too_small`, or `composer_geometry_unavailable` when the screen selects no single `composer.text` rule, until it fits (§ Composer geometry and fit). This includes a working member whose composer row is empty: the native CLI queues the submitted input behind its current turn without interrupting it.
+3. A verified empty composer with the operation's executable plan uses profile delivery without Escape (§ Measured submission plans and settle intervals). The literal must fit the live composer: a prompt or exec queues with zero bytes under `composer_too_small`, or `composer_geometry_unavailable` when the screen selects no single `composer.text` rule, until it fits (§ Composer geometry and fit). This includes a working member whose composer row is empty: the native CLI queues the submitted input behind its current turn without interrupting it.
 4. With an executable plan and a busy composer, queue with zero bytes under `composer_busy` and drain by profile delivery when verified empty. On a verified-composer run every preview and queued input waits for a verified empty composer.
 5. With no executable plan for this operation, including when the profile is absent, use delivery fallback. Send Escape, settle 500 ms, write the literal prefix and text, wait for the fallback literal settle interval, then send Enter (`0d`).
 
@@ -2967,7 +2918,7 @@ Apply these rules in order to member sweep previews, `member prompt` and `member
 
 The Director interrupts a working member explicitly with `cafleet member press MEMBER_ID --from-member-id DIRECTOR_ID Escape`; ordinary delivery sends a member whose profile has an executable plan no Escape.
 
-Send fallback through the member's PTY. Preserve the literal and any exec `! ` prefix. Prompt and exec use ordinary receipts. Previews use § Message accounting. Recheck interactions before Escape and every later stage. A newly detected interaction before the first byte requeues ordinary input and holds a preview. After any positive write, including Escape alone, follow § Stop cause.
+Send fallback through the member's PTY. Preserve the literal and any exec `! ` prefix. Prompt and exec use ordinary receipts. Recheck interactions before Escape and every later stage. A newly detected interaction before the first byte requeues ordinary input. After any positive write, including Escape alone, follow § Stop cause.
 
 Fallback may interrupt work, mix text with a draft, and dismiss an undetected permission request or question on an unknown-coverage run (§6.5 Accepted trade-offs). The guarantee is suppression for detected and candidate interactions, not detection of every native form. Semantic permission answers continue to require their independently tested request-bound plans and never use fallback. Human keystrokes and request-bound permission responses keep their separate paths and can resolve the interaction that blocks ordinary input; closing that interaction grants no permission and supplies no native execution result.
 
@@ -3000,13 +2951,13 @@ Validate the retained source receipt under current ownership in the same immedia
 | Queued prompt/exec exceeds its plain limit with no safe framing | Settle `not_submitted/plain_limit_exceeded` with zero bytes and advance | `input_delivery_result` |
 | A prompt or exec attempt records `uncertain`, or stays `in_progress` after a failed bookkeeping write | Keep the FIFO stopped until `input reconcile` settles it | The uncertain result |
 
-**FIFO stop.** On every run, with or without composer verification, after a prompt or exec records `uncertain` the FIFO stays stopped, and no queued input and no sweep preview is written, until `input reconcile` settles that input. No later head can therefore type into a composer that may still hold the stopped text.
+**FIFO stop.** An `uncertain` prompt or exec pauses the FIFO and message delivery until `input reconcile` settles that input. This protects the composer while it may still hold the stopped text.
 
 A head that has started no attempt within 3 minutes of becoming the head publishes one `input_delivery_stalled` event (§ Input delivery stalled event). Time an interaction blocks the head does not count. Each head is deduplicated by run/input identity through orderly shutdown and recovery.
 
 If storage prevents the terminal transaction, discard the zero-byte payload and retain a metadata-only pending finalization at the FIFO head. Retry that transaction on the 100 ms timer even with no other queued entry or a blocked drain, using a one-second bookkeeping budget. Keep later automatic input held until the receipt commits, then advance and publish the durable result under its input identity. While publication is unavailable, write a runner-stderr diagnostic naming the input ID and persistence failure. Ownership loss transfers finalization to fenced recovery, which also replays unpublished results. Accepted requests become queued, submitted, not submitted or uncertain; `held` describes work the runner did not accept.
 
-Orderly shutdown cancels queued zero-byte requests as `settled/not_submitted` with reason `runner_stopped`. After runner loss, recovery may settle a deferred `ready` receipt as not submitted with `runner_lost` once ownership fencing establishes its payload and writer are gone. Explicit payloads remain memory-only and require a new deliberate request. A pending preview stays unnotified, and a new run's sweep delivers it (§ Runner pending-preview sweep).
+Orderly shutdown cancels queued zero-byte requests as `settled/not_submitted` with reason `runner_stopped`. After runner loss, recovery may settle a deferred `ready` receipt as not submitted with `runner_lost` once ownership fencing establishes its payload and writer are gone. Explicit payloads remain memory-only and require a new deliberate request. An unwritten message stays queued, and a new run's sweep delivers it (§ Runner pending-preview sweep).
 
 ##### Immediate attempt failure bookkeeping
 
@@ -3014,7 +2965,7 @@ An expected stop after a possible write records `uncertain` with its specific ca
 
 On an unexpected error advancing an immediate attempt or draining its input, keep the original error. If an `in_progress` attempt may already have written, attempt one bookkeeping transition to `uncertain/write_failed`, preserving its actual retained stage and known byte count. A positive prefix before a complete submit key is `partial`, a complete key is `submitted`, and possible I/O without any confirmed byte is `unknown`. Use the remaining bounded deadline or a one-second bookkeeping deadline when the original deadline has expired. An error recording an already selected terminal outcome preserves that outcome's cause and adds the storage failure as a diagnostic where applicable. A failed uncertainty transaction may leave the original `in_progress` receipt for reconciliation. Both unresolved states hold the FIFO (§ Runner-owned deferred delivery).
 
-Return a reserved prompt or exec to `ready` only when the current owner and exclusive writer establish `zero_bytes` with cumulative count zero. An error before that proof grants no readiness transition. For a sweep preview use the retained in-memory stage and the message typing reservation, publishing uncertainty only after a pending stamp commits (§ Message accounting).
+Return a reserved prompt or exec to `ready` only when the current owner and exclusive writer establish `zero_bytes` with cumulative count zero. An error before that proof grants no readiness transition.
 
 ##### Queue housekeeping
 
@@ -3033,7 +2984,7 @@ Each sweep:
 3. Applies the head's target result: a removed or changed target settles the head `not_submitted/target_inactive` or `target_changed` and removes it.
 4. Runs the stall watchdog (§ Input delivery stalled event).
 
-**Blocked-input watch.** In its own read transaction, separate from the sweep's, the watch reads the run's blocker, the lowest-ID `prompt` or `exec` input in state `uncertain`, and whether a waiter exists: a non-empty FIFO, or a pending preview the sweep would select (§ Runner pending-preview sweep), independent of the sweep's cadence and backoff. A storage failure skips the watch for that pass and keeps its wait unchanged.
+**Blocked-input watch.** In its own read transaction, separate from the sweep's, the watch reads the run's blocker, the lowest-ID `prompt` or `exec` input in state `uncertain`, and whether a waiter exists: a non-empty FIFO. A storage failure skips the watch for that pass and keeps its wait unchanged.
 
 | Blocker | Waiter | Effect |
 |---|---|---|
@@ -3049,122 +3000,58 @@ Every receipt write for a queued entry is made by the runner itself, so a non-`r
 
 ##### Runner pending-preview sweep
 
-Each ordinary member's runner delivers that member's own unnotified pending messages with no caller command; `message send` only stores the message (§6.3 `message send`).
+Each live runner checks its member's inbox at most once per second while its native child is running. Use the common § Recipient PTY delivery procedure. Stage a new message only when eligible and after earlier explicit input. A stopped FIFO, active attempt or occupied editor defers staging. A later queued prompt or exec waits for the staged message to release the editor. Continue observing staged text independently of the sweep and even with an empty inbox.
 
-| Property | Contract |
-|---|---|
-| Cadence | From the runner event loop, at most once per preview sweep interval (1 s), and not before the run-wide backoff expires |
-| Preconditions | The run is live and its native child is running; no ordinary attempt is active, no sweep attempt awaits its result and the previous draft has been released; the runner FIFO is empty and not stopped |
-| Selection | One short read snapshot confirms that the run's member is an active ordinary member whose recorded run is this run with a concrete placement, then takes the oldest `to_member_id=<member> AND status_state='input_required' AND notified_at IS NULL` row by `(created_at, message_id)` |
-| Order | Oldest pending head first, waiting for settlement and editor release before the next insertion |
-
-Stamped self-sends are excluded by `notified_at`, and a consumed message is never selected. A selected preview held on the composer for the stall bound publishes one `input_delivery_stalled` event (§ Input delivery stalled event). A pending preview held behind an `uncertain` prompt or exec counts as a waiter for queue housekeeping's blocked-input watch, which publishes the blocked event (§ Queue housekeeping). Because the sweep starts a preview only when the FIFO is empty and not stopped and no ordinary attempt is active, a queued prompt or exec always precedes a sweep-selected preview.
-
-For verified previews use § Recipient PTY delivery. For a member preview without composer verification, apply the executable-plan or no-plan path in § Measured submission plans and settle intervals and track the outcome in the runner's event loop.
-
-**Submission.** The sweep acquires no lock beforehand. It hands the canonical preview to the runner-internal input entry point that serves `member prompt`, built with the run's own control identity, which applies § Delivery method and interaction priority; a preview that cannot be written now stays pending for a later tick. For actual stages the runner acquires the pane input lock nonblockingly from its event loop (§6.5 Pane input lock).
-
-**Clientless tracking.** Keep the sweep attempt's stage and deadline in memory, bound to the message's broker typing reservation. Durable input receipts belong to prompt and exec. A sweep request has no control-socket client:
-
-- When the entry point leaves an immediate sweep attempt awaiting its result, the runner records it as the pending sweep attempt. The completion path that drives client-owned attempts drives it to its outcome without replying to any client, feeding that outcome to the backoff.
-- An outcome returned at once is handled the same way, and no pending sweep attempt is recorded.
-- An accepted immediate attempt requires that no client-owned attempt and no sweep attempt is awaiting its result. A control-socket request arriving while a sweep attempt awaits its result is handled exactly as one arriving while a client-owned attempt is in flight.
-- Orderly shutdown ends a pending sweep attempt with no reply; a preview it wrote bytes for is an uncertain preview.
-
-**Run-wide backoff.** A sweep attempt that cannot write because the pane input lock is busy, storage or the observer is unavailable, or its attempt budget is insufficient sets a memory-only run-wide backoff: 1 s, doubling, capped at 30 s. A submitted preview, an `interaction_closed` or a candidate clearing resets it to zero. The message stays at the head, so strict oldest-first order is preserved.
-
-**Lifecycle.** Orderly shutdown and runner loss stop the sweep. A recovered or new run sweeps under its own run key. A member with no live runner keeps its messages pending.
+Keep messages queued while the runner is unavailable. Self-sends use manual polling.
 
 ##### Director delivery samples
 
-On each 250 ms sweep read the launch binding. A change resets the in-memory marker, held draft, pending preview, unwritten reservation tracking and unpublished uncertainty. An unbound launch relays the terminal without sampling. While bound, check the editor every 50 ms when the child is live, observation is healthy and no longer wait applies. After a transient storage error clear the held draft, mark the editor ineligible and wait one sweep interval.
+Read the launch binding on each 250 ms sweep. A binding change cancels automatic Enter and preserves any occupied editor on the same PTY until release. While bound, inspect the live editor every 50 ms when observation is healthy and no longer wait applies. Defer on storage errors. An unbound launch relays the terminal without sampling.
 
-Publish at most once per second, starting at the first eligible turn. Require the same database identity and update only the matching session and fleet. Record the UTC observation time, current rows and columns, the selected profile's minimum pair when available, the current preview ID if any and the monitor's submit-attempt count. Store no editor text. A failed sample update leaves the relay running and retains unpublished uncertainty for the next attempt.
+Publish at most once per second, starting at the first eligible turn. Require the same database identity and update only the matching session and fleet. Record the UTC observation time, current rows and columns, the selected profile's minimum pair when available and the current preview ID if any. Store no editor text. A failed sample update leaves the relay running and retains unpublished uncertainty for the next attempt.
 
 | Check in order | Reason | State |
 |---|---|---|
 | No matching Director plan | `unverified_version` | `unavailable` |
 | Storage unavailable | `storage_unavailable` | `unavailable` |
+| Pane lock held by another writer | `pane_busy` | `held` |
 | Bounded drain did not establish quiescence | `draining` | `held` |
 | Eligible empty chat editor and free marker, but no preview form fits | `composer_too_small` | `held` |
 | Eligible empty chat editor and free marker | `ready` | `ready` |
 | Required bracketed paste disabled | `paste_disabled` | `held` |
-| Two submit attempts used | `attempts_exhausted` | `held` |
 | Marker blocked pending release | `waiting_for_clear` | `held` |
 | Remaining editor holds | `composer_busy` | `held` |
 
-If selection runs and no rung fits, `composer_too_small` also overrides a draft hold. Retain the last uncertainty separately until replacement or detachment. Set its timestamp to the publication time and store the affected message ID and reason. Use `abandoned` for a prior reservation without an active attempt, `short_write` for a partial payload, `literal_mismatch` for intervening editor input, `submit_unconfirmed` for expired proof and `uncertain` for a blocked or lost staged attempt or ambiguous submit. §6.3 Director session checks defines the public projection.
+Record the last uncertain write with the affected message ID and publication time. §6.3 Director session checks defines the public projection.
 
 ##### Recipient PTY delivery
 
-A bound Director checks its inbox every 250 ms. Ordinary members retain their own sweep cadence, FIFO priority and run ownership. Each selects the oldest pending, unnotified message by `(created_at, message_id)`, excluding self-sends. Only the recipient's runner writes to its child PTY. Polling consumes inbox rows. It cannot remove text already in a native editor.
+The bound Director and ordinary member use a shared delivery procedure on their own PTYs. Require a live owner, verified profile, healthy observation and a verified empty chat editor. Open or candidate interactions, ambiguous geometry, stale output, pending human input and earlier explicit input defer staging. Use manual polling for bare or unsupported sessions.
 
-Select the bound Director's plan under § Director PTY capability. Use the owned parser's live geometry, cursor, paste mode and styles. Maintain mode 2004 throughout a bracketed payload and before submit when the selected plan requires it. Use manual polling for a bare, detached or unsupported Director. The bound Director sweep is independent of live member runners. Apply the member fallback only under § Delivery method and interaction priority.
+Select the oldest queued row for this recipient. Apply §6.5 Push notifications using the live geometry and the profile's framing. Require bracketed paste mode through Enter when the selected plan requires it. Never send Escape for messages. Existing drafts stay under manual control.
 
-Stage the first fitting form from §6.5 in a freshly verified empty chat editor. Ordinary members wait for an empty editor. A bound Director can also append to a held draft under the rule below. Under the pane input lock, **commit** the `preview_typings` reservation against the live recipient, placement and pending head before the first byte. An uncertain commit permits no write. Resolve it by reading the pinned database. Release a proven zero-byte reservation for a later sweep. Limit payload writing to five seconds from reservation.
-
-**Director draft wait.** Start a monotonic 10-minute timer when the oldest pending preview first waits behind a fully readable chat draft with the cursor at its end. Keep drafts whose first non-whitespace character is `!` or `/` under manual control. Reset the timer on a different head or binding, a changed draft, keyboard input, pointer actions other than buttonless motion, resize, loss of the verified end position or loss of editor eligibility. An empty editor resumes ordinary staging on the next sweep. At expiry recheck the same head under the lock. Measure fit against the draft, one ASCII space and the preview together. Apply the framing and write limits to the appended space and preview only. Write only that suffix. Keep the complete expected text in memory for comparison and keep private draft text out of message rows and diagnostics.
-
-**Write boundary.** For each payload chunk and each submit attempt, take the pane lock nonblockingly, perform the bounded drain (SPEC §6.9) and recheck the editor and interaction gates below. Begin a short SQLite immediate transaction with zero busy wait. Verify the live binding or run owner, selected database identity, placement and shutdown state. For payload bytes also require the same reservation and pending head. Inside the fence, consume the single-use drain proof, checking keyboard and pointer generations, output, resize and fresh nonblocking readiness of both input sources. New activity or invalid proof cancels the write. Otherwise make one nonblocking write. End the transaction and release the lock before waiting or processing new activity. A failed commit after a write cannot undo PTY bytes. Preserve the actual byte result. Input arriving after the final check can still race the syscall.
-
-A poll before the first byte prevents typing. After a complete payload, the monitor below owns the submit key. If authorization changes mid-payload, human input arrives, or a positive short write occurs, stop the payload. On interruption after any accepted bytes, block automatic submission for this editor until release. Close only a known open bracketed frame using bounded cleanup before forwarding queued input, even after poll. Failed framing recovery stops the relay with an explicit terminal error and restores the outer terminal.
+**Write boundary.** For each payload and Enter attempt, take the pane input lock nonblockingly. Drain input and output and inspect the current screen before starting a short immediate SQLite transaction with zero busy wait. Inside it revalidate the database identity, owner, placement and shutdown state. For text, recheck the queued head. Consume the single-use drain proof, checking keyboard, pointer, child output, resize and current readiness of both input sources. Defer on contention, stale proof or late activity. Make one nonblocking write and commit the result before waiting or cleaning up. No SQLite rollback can retract PTY bytes.
 
 ###### Marker submission
 
-Run one monitor in the existing event loop of each bound Director and ordinary member with a verified composer. Use the input coordinator's PTY writer for all preview submit keys. The monitor runs even when the inbox is empty, the sender has exited or a poll has consumed the message. It sends only the profile's Enter sequence. It never inserts text, clears a draft, sends Escape or answers a dialog.
+Occupy the editor as soon as any payload bytes might have crossed. Only a complete committed write can arm automatic Enter. Hold the exact expected text in memory for this binding. Require fresh output and the same completely visible, verified chat draft with stable text, cursor and geometry for one quiet second. A partial redraw waits. Only the draft CAFleet staged can qualify. Edits, manual submission, confirmed replacement or loss of binding cancel authority.
 
-Strip only profile-defined prompt decorations and join soft wraps. Preserve user whitespace and hard newlines. Require a proven start and fully visible editor, without clipping, scroll ambiguity or collapsed text. Ignore transcript, tool output, suggestions and other controls.
+Reset the quiet interval on activity, resize, dialog, loss of eligibility or observation gaps. Buttonless mouse motion resets the interval without requiring a redraw. Give manual input, active explicit writes, permission handling and unresolved explicit input priority. Send only the profile's submit key under the same write boundary. Retry once after another quiet second and fresh verification only when zero bytes were accepted. A possibly accepted key disarms further automatic submission.
 
-**Director submission.** Require a preview staged by this binding and a complete match of the entire visible chat draft against its expected text. For an empty editor this is the preview alone. For an append this includes the original draft and separating space. A manually typed prefix grants no submit authority. Hold any differing text for manual handling or restoration of the exact match. Preserve the expected text through a poll until editor release.
-
-**Ordinary member reserved prefix.** Match the exact, case-sensitive ASCII prefix `[cafleet #` at offset zero of the active chat editor's logical text.
-
-| Active editor | Result after the quiet interval |
-| --- | --- |
-| `[cafleet #42 from #9] …` or `[cafleet #42]` | Submit, including after poll. |
-| `[cafleet #example` | Submit even when typed or pasted manually. The suffix is opaque. |
-| `> [cafleet #42]`, leading whitespace before the marker or different case | Leave the draft alone. |
-
-The entire marked member draft can be sent, including user edits. To quote a preview, put ordinary text or a quote marker before it. A matching prefix grants no authority to consume a message, act on a purported event or bypass host permissions.
-
-**One draft at a time.** From the first positive payload byte, block all later automatic text insertion into that PTY. Keep the intended literal and write progress in the editor state until release, independently of the inbox record. A poll drops the accounting association and preserves this rendering check. An empty frame persisting from before the write proves nothing. Wait for the draft to render. While an automatic literal is still rendering, suppress Enter on a known strict prefix of that literal, even if visible for a second. In an ordinary member, a deliberate human edit ends this rendering check and the reserved-prefix rule applies to the edited text. Keep interrupted payloads and explicit operation text under manual control.
-
-Release the editor after a verified post-submit transition that clears it (SPEC §6.9 submission proof), or after an observed nonempty draft is followed by two verified empty observations at least 50 ms apart without an intervening unknown or draft. Require fresh output for the transition. A dialog hiding the editor supplies no release evidence. If nothing ever renders, report the hold. The operator can type and clear an unmarked draft to establish the transition. Start each binding disarmed until a verified empty editor is seen. Fleet deletion, owner loss and shutdown revoke authority and discard timers.
-
-**Observation and arbitration.**
-
-Buttonless mouse motion restarts the quiet interval and advances the pointer generation for permission and write checks. It preserves preview attribution and requires no child redraw. Recognize SGR `M` reports and X10 reports whose button code is 35 after removing the X10 offset where applicable and masking out modifier bits 4, 8 and 16. Keyboard input and all other pointer reports require subsequent child output and veto attribution, including when mixed with motion in one read.
-
-1. Inspect on editor or input changes and at least once per second. Start a one-second quiet interval on the first eligible observation using the injected monotonic clock. Require the same logical text, editor, cursor and geometry on a fresh observation at or after that interval. Reset the timer on edits, keyboard or pointer activity, resize, observation gaps or loss of eligibility. Unrelated transcript repaints can continue.
-2. Require a supported chat state, stable geometry, healthy observation, no candidate or open interaction and a quiescent transport. Give manual input priority. Track bracketed paste through the entire closing delimiter, including split delimiters and pauses. Hold during payload writes, framing cleanup, active explicit input, permission answers, submit verification or a stopped member FIFO. Prompt and exec use durable receipts, permission answers use request-bound in-memory state, and previews use message typing reservations. Keep explicit-operation drafts out of the monitor through editor release. A FIFO head waiting for an empty editor yields to submission of a marked draft already present.
-3. Repeat all checks at the write boundary. A busy lock or unavailable storage defers the check. Enter requires a live recipient and its role's submission evidence, independent of the message row or sender. Wait for eligibility without a late-submission timeout.
-4. Allow at most two submit write calls per draft. Retry only after the writer proves zero bytes accepted and a fresh one-second quiet interval passes. Any accepted byte, unknown outcome or exhausted budget suppresses further automatic Enter until editor release. A retained newline, edits, dialogs, resizes, redraws and poll do not replenish the budget.
-5. Apply the same suppression to manual submit keys, even before a staged draft renders. Extend the transport classifier to recognize the profile's submit sequence across actual manual reads, excluding terminal replies and bytes inside a paste. Hold while a sequence is incomplete. A manual submit outside a tracked draft follows ordinary relay behavior.
+Release requires fresh, verified empty output following a visible draft, manual submission in verified chat or an automatic Enter that may have written bytes. Keep an unseen draft occupied across empty repaints, even after cancellation or partial writes. For a draft that never renders, a manual submission followed by verified empty output or a fresh PTY permits further injection.
 
 ###### Message accounting
 
-Keep one in-memory record of the original binding, message ID, typing count, form and literal. Preserve it through delayed rendering and holds, without an age cutoff. Only a live, unedited, exact match immediately before an automatic Enter can establish attribution. Allow the full two seconds after a complete key for the profile's post-submit proof, clipped by shutdown. Manual intervention during verification vetoes confirmation. Apply these outcomes to the original message only.
+| Literal outcome | Durable action |
+|---|---|
+| A manual poll won the transaction | Preserve `completed` and write nothing |
+| Proven zero bytes | Leave `queued` for a later attempt |
+| Complete body or fetch notice | Set `sent` and the write timestamp before Enter |
+| Short or uncertain write | Set `manual_only` and the attempt timestamp, report a diagnostic and keep Enter disarmed |
 
-| Outcome | Settlement |
-| --- | --- |
-| Proven zero-byte payload | Release its reservation (`preview_typings` returns to 0). Preserve status and stamp. |
-| Confirmed and attributable full preview | Keep `preview_typings=1`. Set `notified_at` and `status_timestamp` to the same current time and `status_state` to `completed` in one transaction. |
-| Confirmed shorter preview | Keep `preview_typings=1` and set `notified_at`. The message remains pending for poll. |
-| Poll consumed the message after bytes were written | Keep `preview_typings=1` and preserve the status, completion timestamp and notification stamp. Release accounting only. |
-| Interrupted payload with possible effect, lost attribution, manual clear, exhausted key attempts or missing proof | Keep `preview_typings=1` and stamp `notified_at` while the message is pending. The recipient can poll for the body. |
-| Marked text without a record | Preserve all broker state. |
+After a possible write, storage failure fences automatic messaging on this PTY and reports an error. Finish a known open bracketed paste within 250 ms before forwarding human input. A split opener or failed closing delimiter stops the relay and restores the outer terminal. Preserve the recorded disposition. Enter and editor release leave broker state unchanged. A crash between writing and commit may permit duplicate delivery. A crash after commit may leave a sent draft unsubmitted.
 
-Use the same reservation and zero-byte release for both unverified member paths (profile submission without verification and fallback). On complete submission or possible effects after a stopped attempt, leave `preview_typings=1`, stamp a pending row and preserve its status and status timestamp for poll.
-
-Check the owner, recipient, message ID, typing count, pending status and null stamp in the settlement transaction. A concurrent poll wins over a late stamp. Retry unavailable settlement without replaying input. Hold the next sweep until settlement and editor release. A surviving verified runner discovering a counted preview without a live attempt after recovery treats it as possibly written and stamps it for poll. Lost Directors remain poll-only.
-
-For an uncertain member preview publish `input_delivery_result` once after its pending stamp commits, deduplicated by run and message. Use the observed stage and § Stop cause. Poll-consumed and unassociated drafts emit no delivery event. Keep preview recovery under `runner_lost`, member stall reporting and explicit input receipts unchanged. Director outcomes use diagnostics only. Report holds and exhausted key budgets with a bounded reason and attempt count, without editor text.
-
-###### Native submission evidence
-
-For `claude_frame`, the queue can confirm submission when a matching echo is proven absent before Enter and present afterward. In each frame attribute the entire wrapped echo and adjoining send-now notice to the native queued-input block immediately above the verified opening composer border. Allow the measured intervening blanks and native chrome, including the styled goal badge and update hint on a single row. Require native transcript margin, notice indentation and styling, and a proven start of the echo. If the viewport top interrupts the search within the measured notice gap, treat the baseline as indeterminate.
-
-Claude can also confirm through the newly rendered native user input in the transcript above the uniquely framed editor. Capture the whole visible viewport during complete pre-submit literal verification. When that baseline proves the matching input absent, confirm after Enter if the latest styled transcript input contains the complete staged literal, the text has cleared from the verified editor, and the transcript tail agrees with the baseline and establishes a fresh input. Use the regular-space transcript prompt and the native marker and payload styles to identify the wrapped input. Require any upward displacement of matching history to fit within the painted transcript appended after it. Treat the fully styled, right-aligned update hint and `◐ medium · /effort` indicator as editor chrome when they appear alone or together immediately above the opening border. A positive empty-editor signal remains independent of the queue and transcript paths.
+###### Native editor evidence
 
 Every Claude Director style test compares the colours of native parts with one another, so every theme palette is read the same way:
 
@@ -3191,10 +3078,10 @@ A cursor beyond column 2 distinguishes an idle spaces-only draft from a bare edi
 
 ##### Composer diagnostics
 
-Emit one companion record for an expired pre-submit comparison, unconfirmed verification or persistent zero-byte unsupported or ambiguous editor hold. Preserve existing outcome diagnostics, events and public JSON shapes. Use source `preview_sweep` for member previews and `observation` for explicit input. Report a zero-byte hold only when the existing three-minute member stall report fires for the same head. Reuse that watch's reported flag and reset when the head or wait changes. Geometry, interaction, FIFO, ownership and storage waits produce no companion hold record.
+For explicit input, emit one `observation` companion record for an expired pre-submit comparison, unconfirmed verification or persistent zero-byte unsupported or ambiguous editor hold. Report a zero-byte hold when the three-minute stall report fires for the same head. Reset the watch when the head or wait changes. Geometry, interaction, FIFO, ownership and storage waits produce no companion hold record.
 
 ```text
-composer message=57 role=member backend=opencode mux=herdr phase=verify stage=submitted layout=opencode_mini cursor=known before=literal_complete after=literal_with_trailing_newline framing=plain bytes=72 scalars=72 settle_ms=500 cause=submit_unconfirmed
+composer input=57 role=member backend=opencode mux=herdr phase=verify stage=submitted layout=opencode_mini cursor=known before=literal_complete after=literal_with_trailing_newline framing=plain bytes=72 scalars=72 settle_ms=500 cause=submit_unconfirmed
 ```
 
 Use `input=<id>` for an explicit receipt. Report the role, backend, multiplexer, phase, stage, layout, cursor availability, bounded before and after classifications, framing, unframed UTF-8 byte and scalar counts, configured settle duration and existing cause. Use `unknown` for unavailable evidence and omit counts before selection. A retained newline observed during a failed verification takes precedence over a later unreadable repaint. A zero-byte layout hold uses `phase=admission`, `stage=zero_bytes`, `cause=composer_busy` and `after=unsupported_layout` or `after=ambiguous_layout`, according to its evidence. Include only these classifications and metadata, within 512 UTF-8 bytes. Retrieve records from the responsible runner with `member show MEMBER_ID --json`. Existing run identity, deduplication, aggregate counts, latest-five display and diagnostic retention bounds apply (§ Storage pressure and durability boundary).
@@ -3213,7 +3100,7 @@ Use `input=<id>` for an explicit receipt. Report the role, backend, multiplexer,
 
 Self-sends stay excluded from automatic preview selection (§6.3 `message send`).
 
-Preview forms, body folding, inline limits and long-body pointers follow §6.5 Push notifications.
+Message forms and body folding follow §6.5 Push notifications.
 
 Prompt and exec inputs use the SHA-256 over the canonical JSON (§6.4 JSON encoding) of the object with keys `run_id`, `kind` and `literal`, where `literal` is the submitted prompt or command text. A prompt preimage is:
 
@@ -3311,15 +3198,15 @@ Answer-profile capability belongs to the run's bundled profile, rests on native 
 
 #### Director consumption and continuation
 
-The Director consumes runtime events through a confirmed whole-body preview, the `poll --json` each other Director preview prompts (§ Recipient PTY delivery), or manual `poll --json` when delivery is held or unavailable. Runtime events reach the Director's durable inbox and follow the same empty-editor and held-draft rules as other previews. They provide no Escape-first wake, goal activation or host interrupt guarantee (§ Coverage and latency). Native model consumption latency remains controlled by the Director host and may be unbounded while the host is blocked or paused.
+The Director receives runtime events through the same delivery path as other messages. Read inline bodies directly, retrieve fetch notices with `message show MESSAGE_ID --json` and use manual polling for held or unavailable delivery. The Director host controls model timing and can remain blocked or paused indefinitely.
 
-A whole-body preview or the poll consumes the message. Before running any other command after the Director reads it, from the pane or the poll output, the Director records the unfinished action in host-owned state; it then reads the complete event, verifies its durable event/message link with `event show` and reconciles the current run/interaction. An ordinary member can quote event JSON; a claimed event identity is verified against stored ownership, never trusted from message text alone. Old/closed events remain readable but are not a new request to answer.
+Record the unfinished action in host-owned state, verify the durable event/message association with `event show` and reconcile the current run and interaction. Quoted event JSON supplies no authority. A closed episode remains historical.
 
 | Stage | Observable evidence | What remains outstanding |
 |---|---|---|
 | Detection | Rule/profile and current episode evidence | Durability and Director reception. |
 | Persistence | Event ID plus committed inbox message ID | Director consumption. |
-| Consumption | The consuming poll or confirmed whole-body preview plus Director-owned pending-action record | Risk review, decision and actual operation outcome. |
+| Receipt | Inline text, ID-based fetch or manual poll plus Director-owned pending-action record | Decision and verification of authority. |
 | Decision | Director auto-mode evidence and attributed decision, or the user's request-specific decision | Answer-key submission and native result. |
 | Answer-key submission | The bound response's stage and the runner's in-memory episode state, or attributed manual native input | Native decision evidence and actual operation result. |
 | Native decision observed | Explicit profile-supported native evidence, when available | Actual operation result and dependent continuation. |
@@ -3328,7 +3215,7 @@ A whole-body preview or the poll consumes the message. Before running any other 
 
 For a permission refusal returned to the member, the evidence route is the member's routed request: exact attempted command, absolute cwd, required environment overrides and actual refusal. A screen event can alert the Director earlier or supplement that route; it supplies no missing dispatch evidence. For a blocked request, follow the `review_permission_request` instruction (§ Request-bound permission responses); the native result it inspects is the native output/exit/error and the member's actual continuation. Previews, prompts and native commands the runner queued during the request drain automatically after the interaction closes (§ Runner-owned deferred delivery); a deferred input's eventual result arrives as an `input_delivery_result` event. Messages that were held rather than queued remain pending for the member runner's sweep (§ Runner pending-preview sweep). A different command submitted through native exec is a separate authorized action, never proof that the original request was answered. Reconcile uncertain outcomes before retries, and preserve host/managed permission authority throughout.
 
-The Director handles these events through the same wake, consuming whole-body preview or poll, host-owned pending-action record and `event show` verification:
+Apply the same receipt, recording and verification rules to the following events.
 
 | Event | Director procedure |
 |---|---|
@@ -3349,7 +3236,7 @@ Runner and runtime-client operations fail with the texts below, exit 1 when they
 
 | Situation | Texts |
 |---|---|
-| A concurrent cafleet process changed a row, an identity, a placement or an ownership | `episode is closed or classification changed`, `deferred input state changed`, `input state changed`, `input CAS failed`, `settlement CAS failed`, `preview recipient changed`, `director preview recipient changed`, `stale ownership token`, `database identity changed`, `runtime artifact changed while opening`, `runtime database identity changed`, `runtime directory or owner lock identity changed; explicit recovery required`, `artifact ownership changed during allocation`, `descriptor identity changed before unlink`, `recovery ownership changed before CAS`, `stale runtime owner`, `creator ownership transfer lost CAS`, `descriptor runtime ownership changed`, `descriptor pathname changed`, `descriptor appeared after absence was pinned`, `descriptor content changed before unlink`, `descriptor remains after unlink`, `shutdown ownership changed`, `permission Director is inactive`, `permission fleet/Director changed`, `composer stage selection changed`, `permission stage selection changed`, `permission inspection durable episode changed`, `permission continuation binding changed`, `permission request token or current plan binding changed`, `selected permission plan changed`, `permission stage target changed`, `input or observation changed between answer stages`, `the permission episode changed between answer stages`, `the request changed other than to the next stage's focus`, `the request changed instead of opening its continuation`, `permission response current association changed`, `permission response token identity changed`, `manual accounting failure fenced input`, `input coordinator current run changed`, `input member placement changed`, `receipt current run identity changed`, `receipt cache identity changed`, `settled input disposition changed`, `input database identity changed`, `sweep preview state changed`, `input coordinator no longer owns a running run`, `input manual generation changed`, `input reservation changed before write`, `permission retained selection changed`, `permission stage rule or choice changed`, `zero-byte selection receipt changed`, `ordinary writer selection changed`, `paste cleanup receipt changed`, `input coordinator run identity changed`, `submission run identity changed`, `submission member placement changed`, `submission health ownership changed`, `receipt run identity changed`, `receipt member placement changed`, `receipt immutable input identity changed`, `receipt changed after retirement`, `permission owner epoch changed`, `permission response association changed`, `permission inspection association changed`, `input member is inactive`, `pending member became inactive`, `prepared publication lost run ownership`, `pending placement vanished or changed before start`, `published placement vanished`, `native exit identity changed`, `descendant ownership lost its recorded process generation`, `recovery descendant PID generation changed`, `owned process group lost its pinned generation`, `owned PID was replaced by another generation`, `process generation changed before termination`, `owned PID generation changed during cleanup`, `recorded runtime disappeared during recovery`, `runtime ownership or placement changed during recovery`, `recovery takeover lost CAS`, `launch creator process identity changed`, `prepared member became inactive`, `start placement changed`, `native spawn storage lost ownership`, `selected database was replaced; input fenced`, `input drain pointer binding changed`, `input drain binding changed` |
+| A concurrent cafleet process changed a row, an identity, a placement or an ownership | `episode is closed or classification changed`, `deferred input state changed`, `input state changed`, `input CAS failed`, `settlement CAS failed`, `stale ownership token`, `database identity changed`, `runtime artifact changed while opening`, `runtime database identity changed`, `runtime directory or owner lock identity changed; explicit recovery required`, `artifact ownership changed during allocation`, `descriptor identity changed before unlink`, `recovery ownership changed before CAS`, `stale runtime owner`, `creator ownership transfer lost CAS`, `descriptor runtime ownership changed`, `descriptor pathname changed`, `descriptor appeared after absence was pinned`, `descriptor content changed before unlink`, `descriptor remains after unlink`, `shutdown ownership changed`, `permission Director is inactive`, `permission fleet/Director changed`, `composer stage selection changed`, `permission stage selection changed`, `permission inspection durable episode changed`, `permission continuation binding changed`, `permission request token or current plan binding changed`, `selected permission plan changed`, `permission stage target changed`, `input or observation changed between answer stages`, `the permission episode changed between answer stages`, `the request changed other than to the next stage's focus`, `the request changed instead of opening its continuation`, `permission response current association changed`, `permission response token identity changed`, `manual accounting failure fenced input`, `input coordinator current run changed`, `input member placement changed`, `receipt current run identity changed`, `receipt cache identity changed`, `settled input disposition changed`, `input database identity changed`, `queued message changed during literal write`, `input coordinator no longer owns a running run`, `input manual generation changed`, `input reservation changed before write`, `permission retained selection changed`, `permission stage rule or choice changed`, `zero-byte selection receipt changed`, `ordinary writer selection changed`, `paste cleanup receipt changed`, `input coordinator run identity changed`, `submission run identity changed`, `submission member placement changed`, `submission health ownership changed`, `receipt run identity changed`, `receipt member placement changed`, `receipt immutable input identity changed`, `receipt changed after retirement`, `permission owner epoch changed`, `permission response association changed`, `permission inspection association changed`, `input member is inactive`, `pending member became inactive`, `prepared publication lost run ownership`, `pending placement vanished or changed before start`, `published placement vanished`, `native exit identity changed`, `descendant ownership lost its recorded process generation`, `recovery descendant PID generation changed`, `owned process group lost its pinned generation`, `owned PID was replaced by another generation`, `process generation changed before termination`, `owned PID generation changed during cleanup`, `recorded runtime disappeared during recovery`, `runtime ownership or placement changed during recovery`, `recovery takeover lost CAS`, `launch creator process identity changed`, `prepared member became inactive`, `start placement changed`, `native spawn storage lost ownership`, `selected database was replaced; input fenced`, `input drain pointer binding changed`, `input drain binding changed` |
 | A lock, an input queue or a bound is busy or full | `unresolved input limit reached`, `launch descriptor exceeds private size limit`, `control frame exceeds size limit`, `native composer payload exceeds 65536 bytes`, `another programmatic input is pending`, `input receipt cache is at capacity`, `pane input remained busy before submission`, `pane input lock remained busy after the runner reported <value>; inspect the result with cafleet input show <input-id> --json`, `pane input lock remained busy after the runner reported <value>`, `receipt pane input remained busy`, `permission pane input lock is busy`, `too many control requests per tick`, `control reply buffer is full`, `runtime observation channel is full or unavailable` |
 | Process identity, spawn, termination or cleanup could not be confirmed | `native exit remains unconfirmed`, `absolute CAFleet executable required`, `CAFleet executable requires UTF-8 path`, `runner pane spawn failed: <cause>`, `owned runner termination remains unconfirmed`, `runner pane cleanup failed: <cause>`, `current process identity unavailable`, `missing process birth time`, `cannot establish process start identity: <cause>`, `kern.proc.pgrp kept growing during the read`, `descendant ownership cannot be anchored to the recorded child generation`, `verified descendants remain after the original cleanup deadline`, `native child spawn failed`, `native child start identity unavailable`, `owned descendants remain unconfirmed`, `native start identity unavailable; descendant cleanup remains unverified`, `native child reaping remains unconfirmed`, `PTY is closed`, `human input tail remains undelivered after native termination`, `runner loop unwound`, `creator disconnected before native start`, `native startup failed; owned compensation required: <cause>` |
 | The control endpoint, the event writer or the storage path failed | `new input requires an active running member`, `cannot identify runtime database: <io error>`, `cannot inspect runtime database: <io error>`, `descriptor unlink failed: <cause>`, `control endpoint disconnected during write`, `control endpoint disconnected before reply`, `current inspection observation unavailable`, `current executable permission request unavailable`, `current permission token unavailable`, `current permission request unavailable`, `the next stage's gate did not hold before the response deadline`, `an unexpected continuation screen appeared between answer stages`, `a different continuation screen appeared`, `permission member placement unavailable`, `shutdown exceeded its original storage deadline`, `display truncated: <bytes> undelivered bytes`, `pending events=<count> unsaved observation gap=<count>`, `owned recovery cleanup remains incomplete`, `run ownership lock is held`, `cannot bind private runtime control socket: <cause>`, `creator control disconnected before start`, `event writer is fenced`, `event writer is stopped` |
@@ -3366,7 +3253,7 @@ Return 0 on success, 2 on parsing or usage failures and 1 on application, databa
 
 ### 7.3 Output / JSON / truncation
 
-Apply §6.4 JSON encoding and Text-mode projection to the command-specific field orders and wrappers in §6.3. Preview folding and abbreviation use §6.5 Push notifications.
+Apply §6.4 JSON encoding and Text-mode projection to the command-specific field orders and wrappers in §6.3. Preview folding and fetch notices use §6.5 Push notifications.
 
 ### 7.4 Logging & stdout discipline
 
@@ -3386,12 +3273,12 @@ Agents run each CAFleet process as the only command in its shell-tool invocation
 
 ## 8. Database schema
 
-Classify the selected file before reading application rows. A missing file is absent. On an existing file read `PRAGMA schema_version` to establish readability. SQLite's not-a-database result means incompatible. Propagate other read failures. Check emptiness as defined below. For a nonempty database require `PRAGMA application_id` equal to `1128351297` (`0x43414641`, ASCII `CAFA`), then a table named `cafleet_database`, then its row with `singleton_id=1` and `cafleet_version` exactly equal to the running release version. A missing or mismatched identity, table, row or version makes the file incompatible. Preserve incompatible files unchanged. §6.3 Schema-version guard defines command outcomes and WAL handling.
+Classify the selected file before reading application rows. A missing file is absent. On an existing file read `PRAGMA schema_version` to establish readability. SQLite's not-a-database result means incompatible. Propagate other read failures. Check emptiness as defined below. For a nonempty database require `PRAGMA application_id` equal to `1128351298` (`0x43414642`, ASCII `CAFB`), then a table named `cafleet_database`, then its row with `singleton_id=1` and `cafleet_version` exactly equal to the running release version. A missing or mismatched identity, table, row or version makes the file incompatible. Preserve incompatible files unchanged. §6.3 Schema-version guard defines command outcomes and WAL handling.
 
 Exact schema DDL:
 
 ```sql
-PRAGMA application_id = 1128351297;
+PRAGMA application_id = 1128351298;
 
 CREATE TABLE members (
     member_id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
@@ -3450,23 +3337,17 @@ CREATE TABLE director_sessions (
     min_columns INTEGER CHECK(min_columns > 0),
     delivery_state TEXT CHECK(delivery_state IN ('ready','held','unavailable')),
     reason TEXT CHECK(reason IN (
-        'ready','paste_disabled','attempts_exhausted','waiting_for_clear','composer_busy',
-        'composer_too_small','unverified_version','storage_unavailable','draining',
-        'uncertain','abandoned','submit_unconfirmed','literal_mismatch','short_write'
+        'ready','paste_disabled','waiting_for_clear','composer_busy',
+        'composer_too_small','unverified_version','storage_unavailable','draining','pane_busy'
     )),
     message_id INTEGER REFERENCES messages(message_id),
-    submit_attempts INTEGER NOT NULL DEFAULT 0 CHECK(submit_attempts BETWEEN 0 AND 2),
     last_uncertain_at TEXT,
-    last_uncertain_reason TEXT CHECK(last_uncertain_reason IN (
-        'uncertain','abandoned','submit_unconfirmed','literal_mismatch','short_write','attempts_exhausted'
-    )),
     last_uncertain_message_id INTEGER REFERENCES messages(message_id),
     UNIQUE(runner_pid, runner_started_at),
     CHECK((native_pid IS NULL) = (native_started_at IS NULL)),
     CHECK(fleet_id IS NULL OR native_pid IS NOT NULL),
     CHECK(observed_at IS NULL OR fleet_id IS NOT NULL),
-    CHECK((last_uncertain_at IS NULL) = (last_uncertain_reason IS NULL)
-          AND (last_uncertain_at IS NULL) = (last_uncertain_message_id IS NULL)),
+    CHECK((last_uncertain_at IS NULL) = (last_uncertain_message_id IS NULL)),
     CHECK((rows IS NULL) = (columns IS NULL)),
     CHECK((min_rows IS NULL) = (min_columns IS NULL)),
     CHECK((observed_at IS NULL) = (delivery_state IS NULL)
@@ -3478,14 +3359,13 @@ CREATE TABLE messages (
     from_member_id INTEGER NOT NULL REFERENCES members (member_id) ON DELETE RESTRICT,
     to_member_id INTEGER NOT NULL REFERENCES members (member_id) ON DELETE RESTRICT,
     created_at TEXT NOT NULL,
-    status_state TEXT NOT NULL,
+    status_state TEXT NOT NULL CHECK(status_state IN ('queued', 'sent', 'manual_only', 'completed')),
     status_timestamp TEXT NOT NULL,
-    text TEXT NOT NULL,
-    notified_at TEXT,
-    preview_typings INTEGER NOT NULL DEFAULT 0 CHECK(preview_typings IN (0, 1))
+    text TEXT NOT NULL
 );
 CREATE INDEX idx_messages_to_member_status_ts ON messages (to_member_id, status_timestamp);
 CREATE INDEX idx_messages_from_member_created_at ON messages (from_member_id, created_at);
+CREATE INDEX idx_messages_queued_head ON messages (to_member_id, created_at, message_id) WHERE status_state = 'queued';
 
 CREATE TABLE runtime_database_identity (
     singleton_id INTEGER PRIMARY KEY CHECK(singleton_id = 1),
@@ -3614,7 +3494,7 @@ Column semantics:
 | `members` | Decode `status` as `active` or `deregistered`. Retain deregistered rows for references. |
 | `member_placements` | Require the pending or concrete target of §5.5. Copy the Director's `mux_server` to member placements. Use §6.5 Multiplexer context for server identity. |
 | `director_sessions` | Publish the runner generation before native spawn and the native generation afterward. Bind during registration. Detach and clear samples on fleet deletion. Exit removes only the session. Stale generations grant no write authority. |
-| `messages` | Decode `status_state` as `input_required` or `completed`. The internal `preview_typings` is a reservation bit. A non-null `notified_at` ends preview eligibility. Neither field denotes consumption. See §6.2 Messaging and §6.9 Message accounting. |
+| `messages` | Decode `status_state` as `queued`, `sent`, `manual_only` or `completed`. `status_timestamp` records the last transition. See §6.2 Messaging and §6.9 Message accounting. |
 | `runtime_database_identity` | The singleton's random instance ID distinguishes initialized databases. Combine it with the file identity under §6.9. |
 | `member_runs` | Keep launch and generation data after deregistration. The partial unique index limits each member to one run outside the terminal states. |
 | `member_interactions`, `member_runtime_events` | Preserve episode and sequenced event history. Validate identities and payloads on read (§6.9 Persistence, notification and read interfaces). |
@@ -5311,11 +5191,11 @@ Replay every fixture by the byte feeds in §6.9 Fixture replay and expected obse
 | `post_submit` | None | A verified empty composer after submission |
 | `unsubmitted_literal` | `expected_literal` | A retained literal distinguishable from an empty composer |
 | `geometry` | `text_columns`, `visible_text_rows`, `text_rows` | The composer's text columns `T`, native window `V₀` and text rows at the screen's size (§ Composer geometry and fit) |
-| `geometry_hold` | `expected_eligibility`, `hold:geometry` or `composer_empty` | A screen at a size where no rung fits |
+| `geometry_hold` | `expected_eligibility`, `hold:geometry` or `composer_empty` | A screen at a size where neither form fits |
 
-Provenance validation recomputes a `geometry` record's `T` and `V₀` from the effective geometry of the screen's selected `composer.text` rule and the screen's `rows` and `cols`, and requires equality. On a pre-submit screen, `text_rows` equals the extracted text rows; when the literal fits it lies in `R(expected_literal) − wrap_slack_rows ..= R(expected_literal)`, and when the region is scrolled and not clipped it equals `V₀`; a scrolled screen of a rule with `scroll_marker` shows the marker. A `geometry_hold` screen classifies with its `expected_eligibility`; for `composer_empty`, rung selection yields `composer_too_small` for every message. A `geometry_hold` screen carries no `geometry` or `unsubmitted_literal` record. An unreadable partial screen shows a typed literal whose region the selected rule cannot extract; its `geometry` record also carries `rule_id`, the `composer.text` rule it is fitted against, and `typed_literal`, the typed literal, and the screen carries no `unsubmitted_literal` record. Provenance requires `R(typed_literal) > V₀`, `text_rows` equal to `V₀`, and a comparison of `typed_literal` against the screen that extracts no text. Every fixture that observation verifies empty selects exactly one `composer.text` rule.
+Provenance validation recomputes a `geometry` record's `T` and `V₀` from the effective geometry of the screen's selected `composer.text` rule and the screen's `rows` and `cols`, and requires equality. On a pre-submit screen, `text_rows` equals the extracted text rows; when the literal fits it lies in `R(expected_literal) − wrap_slack_rows ..= R(expected_literal)`, and when the region is scrolled and not clipped it equals `V₀`; a scrolled screen of a rule with `scroll_marker` shows the marker. A `geometry_hold` screen classifies with its `expected_eligibility`; for `composer_empty`, message selection yields `composer_too_small` for every message. A `geometry_hold` screen carries no `geometry` or `unsubmitted_literal` record. An unreadable partial screen shows a typed literal whose region the selected rule cannot extract; its `geometry` record also carries `rule_id`, the `composer.text` rule it is fitted against, and `typed_literal`, the typed literal, and the screen carries no `unsubmitted_literal` record. Provenance requires `R(typed_literal) > V₀`, `text_rows` equal to `V₀`, and a comparison of `typed_literal` against the screen that extracts no text. Every fixture that observation verifies empty selects exactly one `composer.text` rule.
 
-A *typeable* cell is a captured size and state at which the empty composer verifies and at least the `minimal` rung fits, below `min_rows`×`min_columns` included. The prompt plan cites, on each multiplexer, fixtures at that multiplexer's sizes, idle and working; the exec plan types into the same composer and cites no matrix:
+A *typeable* cell is a captured size and state at which the empty composer verifies and the shortest inline body or fetch notice fits, below `min_rows`×`min_columns` included. The prompt plan cites, on each multiplexer, fixtures at that multiplexer's sizes, idle and working; the exec plan types into the same composer and cites no matrix:
 
 | Multiplexer | Sizes |
 |---|---|

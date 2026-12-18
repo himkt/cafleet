@@ -444,20 +444,15 @@ impl DirectorHealth {
         };
         let mut detail = String::new();
         if observed_at.is_some() {
-            detail = format!(
-                "reason={} attempts={}",
-                row.get::<_, String>("reason")?,
-                row.get::<_, u8>("submit_attempts")?
-            );
+            detail = format!("reason={}", row.get::<_, String>("reason")?);
             if let Some(message) = row.get::<_, Option<i64>>("message_id")? {
                 detail.push_str(&format!(" message={message}"));
             }
         }
         if let Some(at) = row.get::<_, Option<String>>("last_uncertain_at")? {
             detail.push_str(&format!(
-                " last_uncertain={} cause={} at={at}",
-                row.get::<_, i64>("last_uncertain_message_id")?,
-                row.get::<_, String>("last_uncertain_reason")?
+                " last_uncertain={} at={at}",
+                row.get::<_, i64>("last_uncertain_message_id")?
             ));
         }
         Ok(Self {
@@ -1022,8 +1017,7 @@ mod tests {
                             state,
                             reason,
                             message_id,
-                            uncertainty: message_id.map(|id| (reason, id)),
-                            submit_attempts: 0,
+                            uncertain_message_id: message_id,
                         },
                     )
                     .unwrap()
@@ -1039,7 +1033,7 @@ mod tests {
             assert_eq!(unavailable[1].status, CheckStatus::Info);
             publish(
                 "held",
-                "uncertain",
+                "waiting_for_clear",
                 Some(TerminalSize { rows: 10, cols: 80 }),
                 Some(message.message_id),
             );
@@ -1050,7 +1044,11 @@ mod tests {
             let now = Timestamp::now();
             let ready = checks(now);
             assert_eq!(ready[0].status, CheckStatus::Ok);
-            assert!(ready[0].detail.contains("cause=uncertain"));
+            assert!(
+                ready[0]
+                    .detail
+                    .contains(&format!("last_uncertain={}", message.message_id))
+            );
             assert!(!ready[0].detail.contains("private"));
             assert_eq!(ready[1].status, CheckStatus::Ok);
             let copy = dir.path().join("selected database.db");
@@ -1826,7 +1824,7 @@ mod tests {
     #[test]
     fn refused_wal_databases_and_sidecars_remain_byte_identical_with_a_held_reader() {
         for mutation in [
-            "PRAGMA application_id=42",
+            "PRAGMA application_id=1128351297",
             "UPDATE cafleet_database SET cafleet_version='0.0.0'",
         ] {
             let home = tempfile::tempdir().unwrap();

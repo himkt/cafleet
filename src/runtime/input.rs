@@ -14,18 +14,18 @@ use crate::coding_agent::ProfileCatalog;
 use crate::coding_agent::StageGate;
 use crate::coding_agent::catalog::AnswerKey;
 use crate::coding_agent::catalog::CompareOutcome;
-use crate::coding_agent::catalog::ComposerMode;
+use crate::coding_agent::catalog::{ComposerMode, LiteralFraming};
 use crate::coding_agent::coding_agent;
 use crate::coding_agent::detector::{
     ComposerContext, ComposerGuard, ComposerInspection, ComposerLayout, ComposerOccupancy,
-    ComposerPhase, ComposerSource, DirectorQueueEvidence, ExpectedComposer, ScreenRegion,
+    ComposerPhase, ComposerSource, ExpectedComposer, ScreenRegion,
 };
 use crate::coding_agent::geometry::Headroom;
 use crate::db::bounded_by_inherited;
 use crate::db::with_database_budget;
 use crate::error::CafleetError;
 use crate::pane_lock::PaneLock;
-use crate::runtime::preview::RungSelection;
+use crate::runtime::preview::{Delivery, MessagePty};
 use crate::runtime::*;
 use crate::time::Deadline;
 use rusqlite::Connection;
@@ -78,7 +78,6 @@ pub(crate) enum InputBoundary {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum AttemptKey {
     Receipt(i64),
-    SweepPreview,
     Answer,
 }
 
@@ -86,7 +85,7 @@ impl AttemptKey {
     fn receipt(self) -> Option<i64> {
         match self {
             Self::Receipt(id) => Some(id),
-            Self::SweepPreview | Self::Answer => None,
+            Self::Answer => None,
         }
     }
     fn receipt_id(self) -> i64 {
@@ -95,51 +94,47 @@ impl AttemptKey {
     }
 }
 
-/// The progress record of a retained attempt: the stored row of a receipt, or the in-memory
-/// state of a receipt-free attempt.
 #[derive(Clone, Debug, PartialEq)]
 enum AttemptRecord {
-    Receipt(storage::InputOperation),
-    ReceiptFree(ReceiptFreeRecord),
+    Receipt(Box<storage::InputOperation>),
+    PermissionAnswer,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-struct ReceiptFreeRecord {
-    state: storage::InputState,
-    delivery_method: Option<storage::DeliveryMethod>,
-    delivery_reason: Option<String>,
-    stop_cause: Option<storage::StopCause>,
+impl From<storage::InputOperation> for AttemptRecord {
+    fn from(operation: storage::InputOperation) -> Self {
+        Self::Receipt(Box::new(operation))
+    }
 }
 
 impl AttemptRecord {
     fn state(&self) -> storage::InputState {
         match self {
             Self::Receipt(operation) => operation.state,
-            Self::ReceiptFree(record) => record.state,
+            Self::PermissionAnswer => storage::InputState::InProgress,
         }
     }
     fn delivery_method(&self) -> Option<storage::DeliveryMethod> {
         match self {
             Self::Receipt(operation) => operation.delivery_method,
-            Self::ReceiptFree(record) => record.delivery_method,
+            Self::PermissionAnswer => None,
         }
     }
     fn delivery_reason(&self) -> Option<&str> {
         match self {
             Self::Receipt(operation) => operation.delivery_reason.as_deref(),
-            Self::ReceiptFree(record) => record.delivery_reason.as_deref(),
+            Self::PermissionAnswer => None,
         }
     }
     fn stop_cause(&self) -> Option<storage::StopCause> {
         match self {
             Self::Receipt(operation) => operation.stop_cause,
-            Self::ReceiptFree(record) => record.stop_cause,
+            Self::PermissionAnswer => None,
         }
     }
     fn receipt(&self) -> &storage::InputOperation {
         match self {
             Self::Receipt(operation) => operation,
-            Self::ReceiptFree(_) => unreachable!("a receipt-free attempt has no stored row"),
+            Self::PermissionAnswer => unreachable!("a permission answer has no ordinary input row"),
         }
     }
 }
@@ -185,13 +180,9 @@ pub(crate) struct InputCoordinator {
     /// Interactions whose episode has had an answer byte written; each accepts no further answer.
     answered_interactions: BTreeSet<i64>,
     pending: Option<PendingInput>,
-    waiting_preview: Option<PendingInput>,
-    unwritten_preview: Option<(i64, u8)>,
+
     marker: super::marker::Marker,
-    staged_activity: Option<u64>,
-    staged_bracketed_paste: bool,
-    marker_gaps: u64,
-    pub(super) preview_framing_failed: bool,
+
     current_request: Option<(CurrentRequest, String)>,
     input_fenced: bool,
     observation_blocker: Option<String>,
@@ -202,24 +193,14 @@ pub(crate) struct InputCoordinator {
     output_seq: u64,
     bracketed_paste: bool,
     stall_bound: Duration,
-    preview_wait: Option<PreviewWait>,
-    /// The sweep preview held for its composer fit at its last selection, with the reason its
-    /// diagnostic named, so a continuous hold records one diagnostic.
-    preview_hold: Option<(i64, &'static str)>,
+
     blocked_wait: Option<BlockedWait>,
     diagnostics: crate::runtime::diagnostics::RunnerDiagnostics,
     /// Reads the composer text back for the pre-submit comparison.
     composer_reader: crate::coding_agent::Detector,
 }
 
-/// The sweep's selected preview while the composer holds it; the stall watchdog runs from `since`.
-struct PreviewWait {
-    message_id: i64,
-    since: Instant,
-    stalled: bool,
-}
-
-/// Queued input or a pending preview waiting behind the run's lowest uncertain ordinary input;
+/// Queued input waiting behind the run's lowest uncertain ordinary input;
 /// the stall watchdog runs from `since`.
 struct BlockedWait {
     blocker_input_id: i64,
@@ -229,6 +210,10 @@ struct BlockedWait {
 
 #[cfg(test)]
 impl InputCoordinator {
+    pub(super) fn message_staged(&self) -> bool {
+        self.marker.busy()
+    }
+
     pub(super) fn set_stall_bound(&mut self, stall_bound: Duration) {
         self.stall_bound = stall_bound;
     }
@@ -245,7 +230,6 @@ pub(crate) struct PendingFinalization {
 /// What a runner attempt delivers; only prompt and exec attempts reserve a durable receipt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AttemptKind {
-    Preview { message_id: i64 },
     Prompt,
     Exec,
     Answer,
@@ -263,7 +247,7 @@ impl AttemptKind {
         match self {
             Self::Prompt => Some(storage::InputKind::Prompt),
             Self::Exec => Some(storage::InputKind::Exec),
-            Self::Preview { .. } | Self::Answer => None,
+            Self::Answer => None,
         }
     }
 }
@@ -320,7 +304,7 @@ struct DeliverySelection {
     method: storage::DeliveryMethod,
     reason: Option<&'static str>,
     stages: Arc<[Arc<[u8]>]>,
-    stamp: storage::PreviewStamp,
+
     require_visible_literal: bool,
 }
 
@@ -334,7 +318,6 @@ enum DeliveryChoice {
 
 struct ComposerInput<'a> {
     operation: ComposerOperation,
-    kind: AttemptKind,
     literal: &'a str,
 }
 
@@ -468,18 +451,6 @@ enum InputPhase {
     Suspended,
     Closing,
     Verifying,
-    Marked,
-    Settling(Option<storage::StopCause>),
-}
-
-/// The outcome of counting a sweep preview's typing before its first literal byte.
-enum TypingCount {
-    /// Counted now or earlier, or not a sweep preview.
-    Counted,
-    /// Another writer holds the pane lock; the count waits for a later pass.
-    LockBusy,
-    /// The typing is refused and the attempt ended with zero bytes.
-    Refused(InputControlReply),
 }
 
 struct PermissionSelection {
@@ -553,9 +524,7 @@ struct ComposerDelivery {
     literal: String,
     operation: ComposerOperation,
     deferred: Option<DeferredAttempt>,
-    /// A sweep preview's typing count once this attempt counted its typing.
-    typing: Option<u8>,
-    stamp: storage::PreviewStamp,
+
     require_visible_literal: bool,
     evidence: Option<ComposerEvidence>,
 }
@@ -570,7 +539,6 @@ struct PostSubmitVerification {
     until: Instant,
     output_seq: u64,
     episode_seq: Option<i64>,
-    baseline: ComposerInspection,
     bare: Option<(BareClear, Instant)>,
     after: Option<ComposerEvidence>,
 }
@@ -658,22 +626,21 @@ fn interaction_cause(status: &ObservationStatus) -> storage::StopCause {
     }
 }
 
-/// An `input_delivery_stalled` record for exactly one waiting head or preview whose wait began at
+/// An `input_delivery_stalled` record for the input queue head whose wait began at
 /// `since`.
 fn stalled_record(
-    input_id: Option<i64>,
-    message_id: Option<i64>,
+    input_id: i64,
     since: Instant,
     now: Instant,
     clock: &dyn crate::time::Clock,
 ) -> serde_json::Value {
     serde_json::json!({
-        "kind":"input_delivery_stalled", "input_id":input_id, "message_id":message_id,
+        "kind":"input_delivery_stalled", "input_id":input_id,
         "blocked_by_input_id":null, "waiting_since":waiting_since(since, now, clock),
     })
 }
 
-/// An `input_delivery_stalled` record for queued input or a pending preview held behind the
+/// An `input_delivery_stalled` record for queued input held behind the
 /// uncertain `blocker` since `since`.
 fn blocked_record(
     blocker: i64,
@@ -682,7 +649,7 @@ fn blocked_record(
     clock: &dyn crate::time::Clock,
 ) -> serde_json::Value {
     serde_json::json!({
-        "kind":"input_delivery_stalled", "input_id":null, "message_id":null,
+        "kind":"input_delivery_stalled", "input_id":null,
         "blocked_by_input_id":blocker, "waiting_since":waiting_since(since, now, clock),
     })
 }
@@ -693,18 +660,6 @@ fn waiting_since(since: Instant, now: Instant, clock: &dyn crate::time::Clock) -
         .checked_sub(now.duration_since(since))
         .expect("the bounded stall wait leaves a representable wall timestamp");
     crate::time::format_utc(waiting_since)
-}
-
-/// The in-progress in-memory record of a receipt-free attempt with its selected delivery.
-fn receipt_free_record(
-    selection: Option<(storage::DeliveryMethod, Option<&str>)>,
-) -> AttemptRecord {
-    AttemptRecord::ReceiptFree(ReceiptFreeRecord {
-        state: storage::InputState::InProgress,
-        delivery_method: selection.map(|(method, _)| method),
-        delivery_reason: selection.and_then(|(_, reason)| reason.map(str::to_owned)),
-        stop_cause: None,
-    })
 }
 
 fn fallback_stages(prefix: &[u8], literal: &str) -> Result<Arc<[Arc<[u8]>]>> {
@@ -1226,7 +1181,7 @@ impl InputCoordinator {
                     .operations
                     .get_mut(&AttemptKey::Receipt(id))
                     .expect("a deferred attempt retains its receipt");
-                retained.operation = AttemptRecord::Receipt(operation);
+                retained.operation = AttemptRecord::from(operation);
                 retained.attempt_available = false;
             }
             settled.push(id);
@@ -1927,7 +1882,7 @@ impl InputCoordinator {
                     Ok(settled)
                 })?;
                 if let Some(retained) = self.operations.get_mut(&AttemptKey::Receipt(*id)) {
-                    retained.operation = AttemptRecord::Receipt(settled.clone());
+                    retained.operation = AttemptRecord::from(settled.clone());
                 }
                 self.queue.retain(|queued| queued.receipt.input_id != *id);
                 check_deadline(self.services.clock.now(), deadline)?;
@@ -2072,48 +2027,6 @@ impl InputCoordinator {
         }
     }
 
-    /// The submission result of an attempt's record. A receipt-free sweep preview reports its
-    /// state with no input identity or delivery projection.
-    fn attempt_result(&self, key: AttemptKey, record: &AttemptRecord) -> SubmissionResult {
-        use storage::InputState;
-        let record = match record {
-            AttemptRecord::Receipt(operation) => return self.result(operation),
-            AttemptRecord::ReceiptFree(record) => record,
-        };
-        let checkpoint = self.operations.contains_key(&key).then(|| {
-            self.retained_checkpoint(key)
-                .expect("present attempt supplies its checkpoint")
-        });
-        let (status, mut stage, reason) = match record.state {
-            InputState::Accepted => (SubmissionStatus::Accepted, SubmissionStage::Submitted, None),
-            InputState::InProgress | InputState::Uncertain => (
-                SubmissionStatus::Uncertain,
-                SubmissionStage::Unknown,
-                record.stop_cause.map(|cause| cause.as_str().to_owned()),
-            ),
-            InputState::Ready => (
-                SubmissionStatus::Held,
-                SubmissionStage::ZeroBytes,
-                Some("input requires live proven-zero revalidation".into()),
-            ),
-            InputState::Settled => unreachable!("a receipt-free attempt is never settled"),
-        };
-        if matches!(record.state, InputState::InProgress | InputState::Uncertain)
-            && let Some(point) = checkpoint.as_ref()
-            && point.stage != SubmissionStage::ZeroBytes
-        {
-            stage = point.stage;
-        }
-        SubmissionResult {
-            status,
-            input_id: None,
-            stage,
-            output_seq: checkpoint.map(|point| point.output_seq),
-            reason,
-            delivery: None,
-        }
-    }
-
     pub(super) fn handle_received(
         &mut self,
         conn: &mut Connection,
@@ -2122,159 +2035,6 @@ impl InputCoordinator {
         deadline: Instant,
     ) -> std::result::Result<Option<InputControlReply>, InputFailure> {
         self.receive(conn, request, observation, deadline)
-    }
-
-    /// The runner's own sweep preview: it holds no durable receipt, so every obstacle leaves the
-    /// message pending for a later sweep instead of queueing it.
-    pub(super) fn handle_preview(
-        &mut self,
-        conn: &mut Connection,
-        message: &crate::broker::MessageRecord,
-        observation: &ObservationController,
-        deadline: Instant,
-    ) -> std::result::Result<Option<InputControlReply>, InputFailure> {
-        let previous_hold = self.preview_hold.take();
-        let result = (|| {
-            check_deadline(self.services.clock.now(), deadline)?;
-            ensure(
-                message.to_member_id == self.run.member_id,
-                "a sweep preview addresses the run's member",
-            )?;
-            let literal = crate::runtime::preview::canonical_preview_line(message);
-            let held = |reason: &'static str| {
-                Ok(Some(InputControlReply::Submission(SubmissionResult::held(
-                    reason,
-                ))))
-            };
-            let status = observation.status();
-            match ordinary_blocker(&status) {
-                Some(OrdinaryBlocker::ObserverUnavailable) => return held("observer_unavailable"),
-                Some(OrdinaryBlocker::Interaction) => {
-                    self.preview_wait = None;
-                    return held(interaction_cause(&status).as_str());
-                }
-                None => {}
-            }
-            if self.marker.busy()
-                || self.pending.is_some()
-                || !self.queue.is_empty()
-                || self.finalization.is_some()
-                || with_database_deadline(conn, deadline, |conn| self.unresolved_ordinary(conn))?
-            {
-                return held("earlier_input");
-            }
-            if PaneLock::try_acquire(&self.database_url, &self.placement)?.is_none() {
-                return held("pane_input_busy");
-            }
-            let typings = with_database_deadline(conn, deadline, |conn| {
-                storage::preview_typings(conn, message.message_id)
-            })?;
-            if typings > 0 {
-                let stamped = with_database_deadline(conn, deadline, |conn| {
-                    storage::stamp_preview(
-                        conn,
-                        &self.run.owner(),
-                        message.message_id,
-                        typings,
-                        storage::PreviewStamp::Notify,
-                    )
-                })?;
-                if stamped {
-                    observation.publish_delivery_result(storage::preview_delivery_result_cause(
-                        message.message_id,
-                        storage::DeliveryMethod::Profile,
-                        "unknown",
-                        storage::StopCause::RunnerStopped,
-                    ));
-                }
-                return held("typings_exhausted");
-            }
-            let input = ComposerInput {
-                operation: ComposerOperation::Prompt,
-                kind: AttemptKind::Preview {
-                    message_id: message.message_id,
-                },
-                literal: &literal,
-            };
-            let DeliverySelection {
-                method,
-                reason,
-                stages,
-                stamp,
-                require_visible_literal,
-            } = match self.select_delivery(conn, observation, input, deadline)? {
-                DeliveryChoice::Waiting => {
-                    self.watch_preview(observation, message.message_id);
-                    return held("composer_busy");
-                }
-                DeliveryChoice::NoFit(reason) => {
-                    if reason == "composer_too_small" {
-                        self.preview_wait = None;
-                    } else {
-                        self.watch_preview(observation, message.message_id);
-                    }
-                    if previous_hold != Some((message.message_id, reason)) {
-                        self.record_diagnostic(
-                            storage::RunnerDiagnosticSource::PreviewSweep,
-                            &format!(
-                                "preview delivery: message {} held: {reason}",
-                                message.message_id
-                            ),
-                        );
-                    }
-                    self.preview_hold = Some((message.message_id, reason));
-                    return held(reason);
-                }
-                DeliveryChoice::PlainLimit(cause) => {
-                    return Err(error(format!(
-                        "a preview renders its pointer form within the plain limit: {cause}"
-                    )));
-                }
-                DeliveryChoice::Ready(selection) => selection,
-            };
-            if self.verified_composer(ComposerOperation::Prompt)
-                && deadline.saturating_duration_since(self.services.clock.now())
-                    < self.attempt_requirement(ComposerOperation::Prompt, stages.len())?
-            {
-                return held("delivery_budget_exhausted");
-            }
-            with_database_deadline(conn, deadline, |conn| self.validate_live(conn))?;
-            self.preview_wait = None;
-            self.pending = Some(PendingInput {
-                reservation: PendingReservation::Unreserved,
-                request: AttemptRequest {
-                    operation_key: format!("preview:{}:{}", self.run.run_id, message.message_id),
-                    kind: AttemptKind::Preview {
-                        message_id: message.message_id,
-                    },
-                    payload_digest: crate::digest::sha256_hex(literal.as_bytes()),
-                },
-                bytes: stages[0].clone(),
-                delivery: PendingDelivery::Composer(Box::new(ComposerDelivery {
-                    method,
-                    reason,
-                    stages,
-                    written_stages: 0,
-                    started: false,
-                    settle_until: None,
-                    stop: None,
-                    stop_failure: None,
-                    verification: None,
-                    pane: None,
-                    literal,
-                    operation: ComposerOperation::Prompt,
-                    deferred: None,
-                    typing: None,
-                    evidence: None,
-                    stamp,
-                    require_visible_literal,
-                })),
-                deadline,
-                phase: InputPhase::AwaitReservation,
-            });
-            Ok(None)
-        })();
-        result.map_err(|source| self.run_failure(source, None, None, None))
     }
 
     fn receive(
@@ -2372,14 +2132,12 @@ impl InputCoordinator {
                 }
                 None => {
                     let selection = self.select_delivery(
-                        conn,
                         observation,
                         ComposerInput {
                             operation: composer_operation,
-                            kind: AttemptKind::receipt(input.input_kind),
+
                             literal: &input.literal,
                         },
-                        deadline,
                     )?;
                     match selection {
                         DeliveryChoice::Waiting => Some("composer_busy"),
@@ -2450,17 +2208,14 @@ impl InputCoordinator {
                 method,
                 reason,
                 stages,
-                stamp,
                 require_visible_literal,
             } = match self.select_delivery(
-                conn,
                 observation,
                 ComposerInput {
                     operation: composer_operation,
-                    kind: AttemptKind::receipt(input.input_kind),
+
                     literal: &input.literal,
                 },
-                deadline,
             )? {
                 DeliveryChoice::Ready(selection) => selection,
                 DeliveryChoice::PlainLimit(cause) => {
@@ -2492,9 +2247,8 @@ impl InputCoordinator {
                     literal: input.literal,
                     operation: composer_operation,
                     deferred: None,
-                    typing: None,
+
                     evidence: None,
-                    stamp,
                     require_visible_literal,
                 })),
                 deadline,
@@ -2507,29 +2261,17 @@ impl InputCoordinator {
 
     fn select_delivery(
         &self,
-        conn: &mut Connection,
         observation: &ObservationController,
         input: ComposerInput<'_>,
-        deadline: Instant,
     ) -> Result<DeliveryChoice> {
-        let ComposerInput {
-            operation,
-            kind,
-            literal,
-        } = input;
+        let ComposerInput { operation, literal } = input;
         let backend =
             coding_agent(&self.run.backend).ok_or_else(|| error("unknown input backend"))?;
         let Some(plan) = self.services.catalog.composer_plan(backend, operation) else {
-            let literal = if matches!(kind, AttemptKind::Preview { .. }) {
-                crate::runtime::preview::fallback_preview_line(literal)
-            } else {
-                literal.to_owned()
-            };
             return Ok(DeliveryChoice::Ready(DeliverySelection {
                 method: storage::DeliveryMethod::Fallback,
                 reason: Some("submission_plan_unavailable"),
-                stages: fallback_stages(operation.prefix(), &literal)?,
-                stamp: storage::PreviewStamp::Notify,
+                stages: fallback_stages(operation.prefix(), literal)?,
                 require_visible_literal: false,
             }));
         };
@@ -2547,47 +2289,12 @@ impl InputCoordinator {
         let bracketed = framing == crate::coding_agent::catalog::LiteralFraming::BracketedPaste;
         let require_visible_literal =
             self.verified_composer(operation) && observation.require_visible_literal();
-        let mut literal = literal.to_owned();
-        let mut stamp = storage::PreviewStamp::Notify;
-        if let AttemptKind::Preview { message_id } = kind
-            && self.verified_composer(operation)
-        {
-            let message = with_database_deadline(conn, deadline, |conn| {
-                crate::broker::get_message(conn, message_id)
-            })?;
-            let allowed = |literal: &str| bracketed || plan.plain_literal_allowed(literal);
-            literal = match crate::runtime::preview::select_rung_with_visibility(
-                &message,
-                observation.live_composer(),
-                framing,
-                require_visible_literal,
-                &allowed,
-            ) {
-                RungSelection::Selected { rung, literal } => {
-                    if rung.consumes_on_delivery() {
-                        stamp = storage::PreviewStamp::Consume;
-                    }
-                    literal
-                }
-                RungSelection::ComposerTooSmall => {
-                    return Ok(DeliveryChoice::NoFit("composer_too_small"));
-                }
-                RungSelection::ComposerGeometryUnavailable => {
-                    return Ok(DeliveryChoice::NoFit("composer_geometry_unavailable"));
-                }
-            };
-        } else if !bracketed && !plan.plain_literal_allowed(&literal) {
-            let AttemptKind::Preview { message_id } = kind else {
-                return Ok(DeliveryChoice::PlainLimit(
-                    plan.plain_limit_refusal(&literal, &self.run.backend),
-                ));
-            };
-            let message = with_database_deadline(conn, deadline, |conn| {
-                crate::broker::get_message(conn, message_id)
-            })?;
-            literal = crate::runtime::preview::pointer_preview_line(&message);
+        if !bracketed && !plan.plain_literal_allowed(literal) {
+            return Ok(DeliveryChoice::PlainLimit(
+                plan.plain_limit_refusal(literal, &self.run.backend),
+            ));
         }
-        if !matches!(kind, AttemptKind::Preview { .. }) && self.verified_composer(operation) {
+        if self.verified_composer(operation) {
             let Some(live) = observation.live_composer() else {
                 return Ok(DeliveryChoice::NoFit("composer_geometry_unavailable"));
             };
@@ -2603,12 +2310,11 @@ impl InputCoordinator {
                 return Ok(DeliveryChoice::NoFit("composer_too_small"));
             }
         }
-        let [literal, submit] = plan.stages(&literal, framing)?;
+        let [literal, submit] = plan.stages(literal, framing)?;
         Ok(DeliveryChoice::Ready(DeliverySelection {
             method: storage::DeliveryMethod::Profile,
             reason: None,
             stages: Arc::from([Arc::from(literal), Arc::from(submit)]),
-            stamp,
             require_visible_literal,
         }))
     }
@@ -2637,194 +2343,111 @@ impl InputCoordinator {
         self.deferred_failed
     }
 
-    pub(super) fn suspend_preview(&mut self) -> bool {
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.phase == InputPhase::Marked)
+    pub(super) fn reset_message_quiet(&mut self) {
+        self.marker.reset_quiet();
+    }
+
+    pub(super) fn message_pane(&mut self, allow_stage: bool) -> Result<Option<PaneLock>> {
+        if self.pending.is_some()
+            || self.finalization.is_some()
+            || self.input_fenced
+            || !self.verified_composer(ComposerOperation::Prompt)
+            || !(self.marker.busy()
+                || allow_stage && !self.marker.fenced() && self.queue.is_empty())
         {
-            assert!(self.waiting_preview.is_none());
-            self.waiting_preview = self.pending.take();
-            return true;
+            self.marker.reset_quiet();
+            return Ok(None);
         }
-        false
+        let pane = PaneLock::try_acquire(&self.database_url, &self.placement)?;
+        if pane.is_none() {
+            self.marker.reset_quiet();
+        }
+        Ok(pane)
     }
 
-    pub(super) fn resume_preview(&mut self, deadline: Instant) -> bool {
-        if self.pending.is_none()
-            && let Some(mut preview) = self.waiting_preview.take()
-        {
-            preview.deadline = deadline;
-            self.pending = Some(preview);
-            return true;
-        }
-        false
-    }
-
-    pub(super) fn observe_marker(
-        &mut self,
-        transport: &Transport,
-        observation: &ObservationController,
-    ) -> bool {
-        if !self.verified_composer(ComposerOperation::Prompt) {
-            return false;
-        }
-        let screen = transport.snapshot();
-        if self.marker_gaps != observation.gap_count() {
-            self.marker_gaps = observation.gap_count();
-            self.marker
-                .observe(self.services.clock.now(), transport, &screen, None);
-        }
-        let text = observation
-            .composer_inspection()
-            .filter(|_| {
-                self.finalization.is_none()
-                    && !self.input_fenced
-                    && self
-                        .pending
-                        .as_ref()
-                        .is_none_or(|p| p.phase == InputPhase::Marked)
-                    && ordinary_blocker(&observation.status()).is_none()
-            })
-            .and_then(ComposerInspection::chat_text)
-            .filter(|text| {
-                text.is_empty() || !self.staged_bracketed_paste || transport.bracketed_paste()
-            });
-        let ready = self.marker.observe(
-            self.services.clock.now(),
-            transport,
-            &screen,
-            text.as_deref(),
-        );
-        if !self.marker.busy() {
-            self.staged_bracketed_paste = false;
-        }
-        ready
-    }
-
-    fn advance_marker(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn advance_message(
         &mut self,
         conn: &mut Connection,
         transport: &mut Transport,
         outer: &mut impl ByteInput,
         pty: &mut impl PtyIo,
         observation: &ObservationController,
+        allow_stage: bool,
         deadline: Instant,
-    ) -> Result<Option<InputControlReply>> {
-        let associated = self.pending.is_some();
-        let ready = self.observe_marker(transport, observation);
-        let activity = transport.editor_input_generation();
-        let stop = |this: &mut Self, conn: &mut Connection, cause| {
-            this.stop_composer_stages(
-                conn,
-                AttemptKey::SweepPreview,
-                observation,
-                deadline,
-                ComposerStop {
-                    cause,
-                    complete_prefix: true,
-                },
-            )
-        };
-        if associated
-            && (self.marker.blocked()
-                || !self.marker.busy()
-                || self.staged_activity != Some(activity))
-        {
-            return stop(self, conn, storage::StopCause::LiteralMismatch);
-        }
-        if !ready {
-            if associated {
-                self.watch_preview(observation, self.sweep_preview_message());
-            }
-            return Ok(None);
-        }
+        halted: impl Fn() -> bool,
+    ) -> Result<()> {
+        let clock = self.services.clock.clone();
         let screen = transport.snapshot();
-        let inspection =
-            if let Some(composer) = self.pending.as_ref().and_then(PendingInput::composer) {
-                let inspection =
-                    self.inspect_staged_composer(composer, &screen, ComposerPhase::PreSubmit)?;
-                let expected = composer_stage_text(composer.operation, &composer.stages[0])?[1];
-                if inspection.chat_text().as_deref() != Some(expected) {
-                    return stop(self, conn, storage::StopCause::LiteralMismatch);
-                }
-                Some(inspection)
-            } else {
-                None
-            };
-        let Some(pane) = PaneLock::try_acquire(&self.database_url, &self.placement)? else {
-            return Ok(None);
-        };
-        let Some(proof) = transport.take_input_drain() else {
-            return Ok(None);
-        };
+        if halted() || ordinary_blocker(&observation.status()).is_some() {
+            self.marker.observe(clock.now(), transport, &screen, None);
+            return Ok(());
+        }
+        let expected = self.marker.expected().map(|text| [text]);
+        let inspection = self.composer_reader.inspect_composer(
+            &screen,
+            ComposerContext {
+                source: ComposerSource::Member,
+                phase: if expected.is_some() {
+                    ComposerPhase::PreSubmit
+                } else {
+                    ComposerPhase::Admission
+                },
+                operation: ComposerOperation::Prompt,
+                fit_cols: screen.cols,
+                expected: expected.as_ref().map(|chunks| ExpectedComposer {
+                    chunks,
+                    require_visible_literal: true,
+                }),
+            },
+        )?;
         let plan = self
             .services
             .catalog
             .composer_plan(self.backend, ComposerOperation::Prompt)
-            .expect("a verified composer has a submit key");
-        let submit = plan.submit();
-        let write = with_database_budget(conn, Deadline::until(deadline), |conn| {
-            conn.busy_handler(Some(|_| false))?;
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            self.validate_live(&tx)?;
-            if self.unresolved_ordinary(&tx)?
-                || !transport.preview_ready(&proof, outer, pty, deadline)?
-            {
-                return Ok(None);
-            }
-            Ok(Some(transport.write_preview(&proof, pty, submit, deadline)))
-        });
-        drop(pane);
-        let write = match write {
-            Ok(Some(write)) => write,
-            Ok(None) | Err(CafleetError::DatabaseBusy(_) | CafleetError::DeadlineExceeded) => {
-                self.marker
-                    .observe(self.services.clock.now(), transport, &screen, None);
-                return Ok(None);
-            }
-            Err(cause) => return Err(cause),
-        };
-        let now = self.services.clock.now();
-        self.marker
-            .attempt(now, matches!(write, Ok(ProgrammaticWrite::Pending)));
-        let Some(baseline) = inspection else {
-            if let Err(cause) = write {
-                self.record_diagnostic(
-                    storage::RunnerDiagnosticSource::PreviewSweep,
-                    &cause.message(),
-                );
-            }
-            return Ok(None);
-        };
-        match write {
-            Ok(ProgrammaticWrite::Pending) if !self.marker.blocked() => Ok(None),
-            Ok(ProgrammaticWrite::Complete { bytes }) => {
-                let retained = self
-                    .operations
-                    .get_mut(&AttemptKey::SweepPreview)
-                    .expect("staged preview retained");
-                retained.stage = SubmissionStage::Submitted;
-                retained.written_bytes += bytes as u64;
-                let pending = self.pending.as_mut().expect("staged preview remains");
-                let until = now + POST_SUBMIT_VERIFICATION;
-                pending
-                    .composer_mut()
-                    .expect("staged composer")
-                    .verification = Some(PostSubmitVerification {
-                    until,
-                    output_seq: screen.screen_seq,
-                    episode_seq: observation.active_episode_seq(),
-                    baseline,
-                    bare: None,
-                    after: None,
-                });
-                pending.phase = InputPhase::Verifying;
-                pending.deadline = until;
-                Ok(None)
-            }
-            _ => stop(self, conn, storage::StopCause::WriteFailed),
+            .expect("verified member prompt plan");
+        let before = transport.human_generation();
+        let before_pointer = transport.pointer_generation();
+        let result = Delivery {
+            recipient: self.run.member_id,
+            marker: &mut self.marker,
+            plan: &plan,
+            framing: if transport.bracketed_paste() {
+                plan.literal_framing()
+            } else {
+                LiteralFraming::Plain
+            },
+            allow_stage: allow_stage
+                && self.queue.is_empty()
+                && Self::composer_eligible(observation),
+            deadline,
         }
+        .drive(
+            conn,
+            MessagePty {
+                transport,
+                outer,
+                pty,
+                clock: clock.as_ref(),
+            },
+            &inspection,
+            |literal| plan.plain_literal_allowed(literal),
+            |tx| {
+                Self::validate_run_binding(tx, &self.run, &self.placement, &self.lock)?;
+                Ok(!self.manual_accounting_failed
+                    && !storage::has_unresolved_ordinary_attempt(tx, self.run.run_id)?)
+            },
+            halted,
+        );
+        let accounting = self.account_manual(transport, before, before_pointer);
+        let report = combine_manual_progress(result, accounting)?;
+        if let Some((id, diagnostic)) = report.diagnostic {
+            self.record_diagnostic(
+                storage::RunnerDiagnosticSource::PreviewSweep,
+                &format!("message {id}: {diagnostic}"),
+            );
+        }
+        Ok(())
     }
 
     pub(super) fn pending_deadline(&self) -> Option<Instant> {
@@ -2840,15 +2463,6 @@ impl InputCoordinator {
         Some(verification.until.min(pending.deadline))
     }
 
-    /// The sweep may start a preview only while no ordinary attempt is active and the FIFO is
-    /// empty; a stopped FIFO is checked against storage when the preview is handled.
-    pub(super) fn sweep_may_start(&self) -> bool {
-        !self.marker.busy()
-            && self.pending.is_none()
-            && self.queue.is_empty()
-            && self.finalization.is_none()
-    }
-
     pub(super) fn has_deferred_work(&self) -> bool {
         !self.queue.is_empty()
             || self.finalization.is_some()
@@ -2859,11 +2473,11 @@ impl InputCoordinator {
     }
 
     /// The attempt's current record: the stored row for prompt and exec, and the in-memory
-    /// record of the sweep preview or the permission answer, which have no durable receipt.
+    /// record of a permission answer.
     fn current_input(&self, conn: &Connection, key: AttemptKey) -> Result<AttemptRecord> {
         match key {
-            AttemptKey::Receipt(id) => storage::get_input(conn, id).map(AttemptRecord::Receipt),
-            AttemptKey::SweepPreview | AttemptKey::Answer => Ok(self
+            AttemptKey::Receipt(id) => storage::get_input(conn, id).map(AttemptRecord::from),
+            AttemptKey::Answer => Ok(self
                 .operations
                 .get(&key)
                 .expect("a receipt-free attempt retains its in-memory record")
@@ -2872,17 +2486,6 @@ impl InputCoordinator {
         }
     }
 
-    fn sweep_preview_message(&self) -> i64 {
-        self.pending
-            .as_ref()
-            .and_then(|pending| match pending.request.kind {
-                AttemptKind::Preview { message_id } => Some(message_id),
-                AttemptKind::Prompt | AttemptKind::Exec | AttemptKind::Answer => None,
-            })
-            .expect("the sweep preview attempt names its message")
-    }
-
-    /// Moves an in-progress attempt to `next`; an accepted sweep preview stamps its message.
     fn record_state(
         &self,
         conn: &mut Connection,
@@ -2890,45 +2493,8 @@ impl InputCoordinator {
         expected: storage::InputState,
         next: storage::InputState,
     ) -> Result<AttemptRecord> {
-        if let AttemptKey::Receipt(id) = key {
-            return storage::record_input_state(conn, &self.run.owner(), id, expected, next)
-                .map(AttemptRecord::Receipt);
-        }
-        ensure(
-            key == AttemptKey::SweepPreview,
-            "only a sweep preview records an in-memory state",
-        )?;
-        let AttemptRecord::ReceiptFree(mut record) = self.current_input(conn, key)? else {
-            unreachable!("a sweep preview keeps an in-memory record");
-        };
-        ensure(record.state == expected, "sweep preview state changed")?;
-        match next {
-            storage::InputState::Accepted => {
-                let composer = self
-                    .pending
-                    .as_ref()
-                    .and_then(PendingInput::composer)
-                    .expect("an accepted sweep preview keeps its composer delivery");
-                storage::stamp_preview(
-                    conn,
-                    &self.run.owner(),
-                    self.sweep_preview_message(),
-                    composer.typing.expect("the accepted preview was typed"),
-                    composer.stamp,
-                )?;
-            }
-            storage::InputState::Ready => {
-                record.delivery_method = None;
-                record.delivery_reason = None;
-            }
-            _ => {
-                return Err(error(
-                    "a sweep preview is accepted or returned to zero bytes",
-                ));
-            }
-        }
-        record.state = next;
-        Ok(AttemptRecord::ReceiptFree(record))
+        storage::record_input_state(conn, &self.run.owner(), key.receipt_id(), expected, next)
+            .map(AttemptRecord::from)
     }
 
     fn record_uncertain(
@@ -2937,41 +2503,10 @@ impl InputCoordinator {
         key: AttemptKey,
         cause: storage::StopCause,
     ) -> Result<AttemptRecord> {
-        if let AttemptKey::Receipt(id) = key {
-            return storage::record_input_uncertain(conn, &self.run.owner(), id, cause)
-                .map(AttemptRecord::Receipt);
-        }
-        ensure(
-            key == AttemptKey::SweepPreview,
-            "only a sweep preview records an in-memory uncertainty",
-        )?;
-        let AttemptRecord::ReceiptFree(mut record) = self.current_input(conn, key)? else {
-            unreachable!("a sweep preview keeps an in-memory record");
-        };
-        ensure(
-            record.state == storage::InputState::InProgress,
-            "sweep preview state changed",
-        )?;
-        let message_id = self.sweep_preview_message();
-        let composer = self
-            .pending
-            .as_ref()
-            .and_then(PendingInput::composer)
-            .expect("uncertain preview keeps its composer delivery");
-        let stamped = storage::stamp_preview(
-            conn,
-            &self.run.owner(),
-            message_id,
-            composer.typing.expect("the uncertain preview was typed"),
-            storage::PreviewStamp::Notify,
-        )?;
-        record.state = storage::InputState::Uncertain;
-        record.stop_cause = stamped.then_some(cause);
-        Ok(AttemptRecord::ReceiptFree(record))
+        storage::record_input_uncertain(conn, &self.run.owner(), key.receipt_id(), cause)
+            .map(AttemptRecord::from)
     }
 
-    /// Publishes a stopped attempt's result; a sweep preview publishes only an uncertain result,
-    /// identified by its message.
     fn publish_outcome(
         &self,
         observation: &ObservationController,
@@ -2979,27 +2514,7 @@ impl InputCoordinator {
         stage: SubmissionStage,
         stop_cause: Option<storage::StopCause>,
     ) {
-        if let AttemptKey::Receipt(id) = key {
-            Self::publish_result(observation, id, stage, stop_cause);
-            return;
-        }
-        assert!(
-            key == AttemptKey::SweepPreview,
-            "a permission answer publishes no delivery result"
-        );
-        if let Some(cause) = stop_cause {
-            let method = self
-                .operations
-                .get(&key)
-                .and_then(|retained| retained.operation.delivery_method())
-                .expect("a stopped sweep preview recorded its method");
-            observation.publish_delivery_result(storage::preview_delivery_result_cause(
-                self.sweep_preview_message(),
-                method,
-                stage.as_str(),
-                cause,
-            ));
-        }
+        Self::publish_result(observation, key.receipt_id(), stage, stop_cause);
     }
 
     fn publish_result(
@@ -3091,7 +2606,7 @@ impl InputCoordinator {
             Ok(operation) => {
                 let id = operation.input_id;
                 if let Some(retained) = self.operations.get_mut(&AttemptKey::Receipt(id)) {
-                    retained.operation = AttemptRecord::Receipt(operation);
+                    retained.operation = AttemptRecord::from(operation);
                     retained.attempt_available = false;
                 }
                 Self::publish_result(observation, id, SubmissionStage::ZeroBytes, None);
@@ -3249,7 +2764,7 @@ impl InputCoordinator {
         Ok(())
     }
 
-    /// Tracks queued input or a pending preview waiting behind the run's lowest uncertain ordinary
+    /// Tracks queued input waiting behind the run's lowest uncertain ordinary
     /// input, and publishes one blocked `input_delivery_stalled` once that wait lasts the stall
     /// bound. A transient storage failure skips the pass and keeps the wait.
     fn watch_blocked(
@@ -3257,26 +2772,27 @@ impl InputCoordinator {
         conn: &mut Connection,
         observation: &ObservationController,
     ) -> Result<()> {
-        let (run_id, member_id) = (self.run.run_id, self.run.member_id);
-        let queued = !self.queue.is_empty();
+        if self.queue.is_empty() {
+            self.blocked_wait = None;
+            return Ok(());
+        }
+        let run_id = self.run.run_id;
         let read = with_database_deadline(
             conn,
             self.services.clock.now() + DEFERRED_FINALIZATION,
             |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
                 let blocker = storage::first_uncertain_ordinary_input(&tx, run_id)?;
-                let waiter = blocker.is_some()
-                    && (queued || crate::broker::oldest_pending_preview(&tx, member_id)?.is_some());
                 tx.commit()?;
-                Ok((blocker, waiter))
+                Ok(blocker)
             },
         );
-        let (blocker, waiter) = match read {
+        let blocker = match read {
             Ok(read) => read,
             Err(cause) if cause.transient_storage() => return Ok(()),
             Err(cause) => return Err(cause),
         };
-        let Some(blocker) = blocker.filter(|_| waiter) else {
+        let Some(blocker) = blocker else {
             self.blocked_wait = None;
             return Ok(());
         };
@@ -3335,59 +2851,16 @@ impl InputCoordinator {
         }
         head.stalled = true;
         observation.publish_delivery_stalled(stalled_record(
-            Some(head.receipt.input_id),
-            None,
+            head.receipt.input_id,
             since,
             now,
             self.services.clock.as_ref(),
         ));
         let input_id = head.receipt.input_id;
-        self.record_composer_hold(observation, "input", input_id);
+        self.record_composer_hold(observation, input_id);
     }
 
-    /// Publishes one `input_delivery_stalled` for the sweep's selected preview once the composer
-    /// has held it for the stall bound.
-    fn watch_preview(&mut self, observation: &ObservationController, message_id: i64) {
-        let now = self.services.clock.now();
-        if observation.below_minimum() {
-            self.preview_wait = None;
-            return;
-        }
-        if self
-            .preview_wait
-            .as_ref()
-            .is_none_or(|wait| wait.message_id != message_id)
-        {
-            self.preview_wait = Some(PreviewWait {
-                message_id,
-                since: now,
-                stalled: false,
-            });
-        }
-        let wait = self
-            .preview_wait
-            .as_mut()
-            .expect("the preview wait is recorded");
-        if wait.stalled || now.duration_since(wait.since) < self.stall_bound {
-            return;
-        }
-        wait.stalled = true;
-        observation.publish_delivery_stalled(stalled_record(
-            None,
-            Some(message_id),
-            wait.since,
-            now,
-            self.services.clock.as_ref(),
-        ));
-        self.record_composer_hold(observation, "message", message_id);
-    }
-
-    fn record_composer_hold(
-        &self,
-        observation: &ObservationController,
-        kind: &'static str,
-        id: i64,
-    ) {
+    fn record_composer_hold(&self, observation: &ObservationController, id: i64) {
         if ordinary_blocker(&observation.status()).is_some() || observation.below_minimum() {
             return;
         }
@@ -3404,9 +2877,9 @@ impl InputCoordinator {
         let cursor = inspection.cursor_name();
         let settle_ms = composer_submit_settle(self.backend).as_millis();
         self.record_diagnostic(
-            Self::composer_diagnostic_source(kind),
+            storage::RunnerDiagnosticSource::Observation,
             &format!(
-                "composer {kind}={id} role=member backend={backend} mux={mux} phase=admission stage=zero_bytes layout={layout} cursor={cursor} before=unknown after={after} framing=unknown settle_ms={settle_ms} cause=composer_busy"
+                "composer input={id} role=member backend={backend} mux={mux} phase=admission stage=zero_bytes layout={layout} cursor={cursor} before=unknown after={after} framing=unknown settle_ms={settle_ms} cause=composer_busy"
             ),
         );
     }
@@ -3416,14 +2889,6 @@ impl InputCoordinator {
             "tmux" => "tmux",
             "herdr" => "herdr",
             _ => "unknown",
-        }
-    }
-
-    fn composer_diagnostic_source(kind: &str) -> storage::RunnerDiagnosticSource {
-        match kind {
-            "input" => storage::RunnerDiagnosticSource::Observation,
-            "message" => storage::RunnerDiagnosticSource::PreviewSweep,
-            _ => unreachable!("composer diagnostics address an input or message"),
         }
     }
 
@@ -3452,10 +2917,7 @@ impl InputCoordinator {
             }
             _ => return Ok(()),
         };
-        let (kind, id) = match key {
-            AttemptKey::SweepPreview => ("message", self.sweep_preview_message()),
-            _ => ("input", key.receipt_id()),
-        };
+        let id = key.receipt_id();
         let backend = self.backend.name();
         let mux = self.diagnostic_mux();
         let layout = after
@@ -3485,16 +2947,16 @@ impl InputCoordinator {
         let settle_ms = composer_submit_settle(self.backend).as_millis();
         let cause = cause.as_str();
         self.record_diagnostic(
-            Self::composer_diagnostic_source(kind),
+            storage::RunnerDiagnosticSource::Observation,
             &format!(
-                "composer {kind}={id} role=member backend={backend} mux={mux} phase={phase} stage={stage} layout={layout} cursor={cursor} before={before} after={after} framing={framing} bytes={bytes} scalars={scalars} settle_ms={settle_ms} cause={cause}"
+                "composer input={id} role=member backend={backend} mux={mux} phase={phase} stage={stage} layout={layout} cursor={cursor} before={before} after={after} framing={framing} bytes={bytes} scalars={scalars} settle_ms={settle_ms} cause={cause}"
             ),
         );
         Ok(())
     }
 
     /// Starts the queued head once no interaction blocks it, or settles it when its attempt
-    /// budget expires or its preview was consumed.
+    /// budget expires.
     fn start_deferred(
         &mut self,
         conn: &mut Connection,
@@ -3507,7 +2969,7 @@ impl InputCoordinator {
         let Some(head) = self.queue.front() else {
             return Ok(());
         };
-        let (kind, operation) = (AttemptKind::receipt(head.receipt.kind), head.operation);
+        let operation = head.operation;
         let now = self.services.clock.now();
         let target = with_database_deadline(conn, now + DEFERRED_FINALIZATION, |conn| {
             self.deferred_target(conn)
@@ -3546,14 +3008,12 @@ impl InputCoordinator {
         if blocker.is_none() {
             let literal = head.literal.clone();
             let choice = self.select_delivery(
-                conn,
                 observation,
                 ComposerInput {
                     operation,
-                    kind,
+
                     literal: &literal,
                 },
-                deadline,
             )?;
             match choice {
                 DeliveryChoice::Ready(selection) => {
@@ -3632,7 +3092,6 @@ impl InputCoordinator {
             method,
             reason,
             stages,
-            stamp,
             require_visible_literal,
         } = selection;
         let head = self.queue.pop_front().expect("queued head remains");
@@ -3640,7 +3099,7 @@ impl InputCoordinator {
         self.operations.insert(
             key,
             RetainedInput {
-                operation: AttemptRecord::Receipt(head.receipt.clone()),
+                operation: AttemptRecord::from(head.receipt.clone()),
                 bytes: stages[0].clone(),
                 selection: RetainedSelection::Composer {
                     method,
@@ -3683,9 +3142,8 @@ impl InputCoordinator {
                     transition: Some(DeferredChange::Begin(method, reason)),
                     comparison_obstacle: Some(storage::StopCause::ComposerUnreadable),
                 }),
-                typing: None,
+
                 evidence: None,
-                stamp,
                 require_visible_literal,
             })),
             deadline: attempt_deadline,
@@ -3769,7 +3227,7 @@ impl InputCoordinator {
         let AttemptRecord::Receipt(prior) = operation else {
             unreachable!("a deferred attempt owns a receipt")
         };
-        self.cancel_deferred(conn, observation, prior, unresolved, reason)
+        self.cancel_deferred(conn, observation, *prior, unresolved, reason)
     }
 
     pub(super) fn deferred_preflight(
@@ -3911,7 +3369,7 @@ impl InputCoordinator {
         self.operations
             .get_mut(&key)
             .expect("active receipt")
-            .operation = AttemptRecord::Receipt(operation.clone());
+            .operation = AttemptRecord::from(operation.clone());
         let deferred = self
             .pending
             .as_mut()
@@ -4001,12 +3459,7 @@ impl InputCoordinator {
         deadline: Instant,
         defer_reason: &'static str,
     ) -> Result<SubmissionResult> {
-        self.release_unwritten_preview(conn, deadline)?;
         let pending = self.pending.take().expect("immediate pending input");
-        if matches!(pending.request.kind, AttemptKind::Preview { .. }) {
-            self.operations.remove(&AttemptKey::SweepPreview);
-            return Ok(SubmissionResult::held(defer_reason));
-        }
         let input_id = pending.receipt_id();
         let composer = pending
             .delivery
@@ -4051,77 +3504,6 @@ impl InputCoordinator {
             too_small: defer_reason == "composer_too_small",
         });
         Ok(self.result(&operation))
-    }
-
-    fn release_unwritten_preview(
-        &mut self,
-        conn: &mut Connection,
-        deadline: Instant,
-    ) -> Result<()> {
-        let Some(pending) = &mut self.pending else {
-            return Ok(());
-        };
-        let AttemptKind::Preview { message_id } = pending.request.kind else {
-            return Ok(());
-        };
-        let composer = pending
-            .composer_mut()
-            .expect("a preview has a composer delivery");
-        let Some(typing) = composer.typing else {
-            return Ok(());
-        };
-        let retained = &self.operations[&AttemptKey::SweepPreview];
-        if retained.stage != SubmissionStage::ZeroBytes {
-            return Ok(());
-        }
-        ensure(
-            !retained.leased && retained.written_bytes == 0 && !composer.started,
-            "a zero-byte typing release requires the idle writer",
-        )?;
-        let pane = composer.pane.take();
-        self.unwritten_preview = Some((message_id, typing));
-        composer.typing = None;
-        self.recover_unwritten_preview(conn, deadline, pane)?;
-        Ok(())
-    }
-
-    pub(super) fn recover_unwritten_preview(
-        &mut self,
-        conn: &mut Connection,
-        deadline: Instant,
-        pane: Option<PaneLock>,
-    ) -> Result<bool> {
-        let Some((id, count)) = self.unwritten_preview else {
-            return Ok(true);
-        };
-        let pane = match pane {
-            Some(held) => held,
-            None => {
-                let Some(held) = PaneLock::try_acquire(&self.database_url, &self.placement)? else {
-                    return Ok(false);
-                };
-                held
-            }
-        };
-        pane.validate_binding(&self.database_url, &self.placement)?;
-        let result = with_database_budget(conn, Deadline::until(deadline), |conn| {
-            conn.busy_handler(Some(|_| false))?;
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            self.validate_live_run(&tx)?;
-            if storage::preview_typings(&tx, id)? != 0 {
-                storage::release_preview_typing(&tx, id, count)?;
-            }
-            tx.commit()?;
-            Ok(())
-        });
-        match result {
-            Ok(()) => {
-                self.unwritten_preview = None;
-                Ok(true)
-            }
-            Err(cause) if cause.transient_storage() => Ok(false),
-            Err(cause) => Err(cause),
-        }
     }
 
     fn finish_deferred(
@@ -4454,7 +3836,7 @@ impl InputCoordinator {
         &mut self,
         conn: &mut Connection,
         transport: &mut Transport,
-        outer: &mut impl ByteInput,
+        _outer: &mut impl ByteInput,
         pty: &mut impl PtyIo,
         observation: &ObservationController,
         deadline: Instant,
@@ -4465,18 +3847,6 @@ impl InputCoordinator {
         let before_pointer = transport.pointer_generation();
         let mut terminal_bookkeeping = false;
         let result = (|| {
-            if let Some(InputPhase::Settling(cause)) = self.pending.as_ref().map(|p| p.phase) {
-                terminal_bookkeeping = true;
-                return self.settle_preview(conn, observation, cause);
-            }
-            if self
-                .pending
-                .as_ref()
-                .is_some_and(|p| p.phase == InputPhase::Marked)
-                || self.pending.is_none() && self.marker.busy()
-            {
-                return self.advance_marker(conn, transport, outer, pty, observation, deadline);
-            }
             let immediate = self
                 .pending
                 .as_ref()
@@ -4564,13 +3934,10 @@ impl InputCoordinator {
                 InputPhase::Armed => self.write_pending_stage(
                     conn,
                     (transport, observation),
-                    (outer, pty),
+                    pty,
                     effective,
                     &mut terminal_bookkeeping,
                 ),
-                InputPhase::Marked | InputPhase::Settling(_) => {
-                    unreachable!("staged drafts have no payload deadline")
-                }
             }
         })();
         let result = combine_manual_progress(
@@ -4589,12 +3956,6 @@ impl InputCoordinator {
         {
             Some(primary) => primary.with_diagnostic(source.message()),
             None => source,
-        };
-        let source = match self
-            .release_unwritten_preview(conn, self.services.clock.now() + DEFERRED_FINALIZATION)
-        {
-            Ok(()) => source,
-            Err(cleanup) => source.with_diagnostic(cleanup.message()),
         };
         if let Some(composer) = self.pending.as_mut().and_then(|p| p.composer_mut()) {
             composer.pane = None;
@@ -4635,23 +3996,20 @@ impl InputCoordinator {
         if composer.started || pending.phase == InputPhase::Blocked {
             return Ok(None);
         }
-        let (operation, literal, request, deadline, id, deferred) = (
+        let (operation, literal, deadline, id, deferred) = (
             composer.operation,
             composer.literal.clone(),
-            pending.request.clone(),
             pending.deadline,
             pending.attempt(),
             composer.deferred.is_some(),
         );
         let choice = self.select_delivery(
-            conn,
             observation,
             ComposerInput {
                 operation,
-                kind: request.kind,
+
                 literal: &literal,
             },
-            deadline,
         )?;
         let selection = match choice {
             DeliveryChoice::Waiting | DeliveryChoice::NoFit(_) => {
@@ -4730,7 +4088,6 @@ impl InputCoordinator {
             method,
             reason,
             stages,
-            stamp,
             require_visible_literal,
         } = selection;
         if let Some(id) = id {
@@ -4741,18 +4098,7 @@ impl InputCoordinator {
                     && !retained.leased,
                 "zero-byte selection requires its recorded writer exclusion",
             )?;
-            if let AttemptRecord::ReceiptFree(_) = &retained.operation {
-                let AttemptRecord::ReceiptFree(record) = &mut self
-                    .operations
-                    .get_mut(&id)
-                    .expect("zero-byte receipt remains")
-                    .operation
-                else {
-                    unreachable!("the matched receipt-free record remains");
-                };
-                record.delivery_method = Some(method);
-                record.delivery_reason = reason.map(str::to_owned);
-            } else if retained.operation.delivery_method() != Some(method)
+            if retained.operation.delivery_method() != Some(method)
                 || retained.operation.delivery_reason() != reason
             {
                 let expected = retained.operation.receipt().clone();
@@ -4776,7 +4122,7 @@ impl InputCoordinator {
                 self.operations
                     .get_mut(&id)
                     .expect("zero-byte receipt remains")
-                    .operation = AttemptRecord::Receipt(operation);
+                    .operation = AttemptRecord::from(operation);
             }
             let retained = self
                 .operations
@@ -4800,7 +4146,6 @@ impl InputCoordinator {
         composer.method = method;
         composer.reason = reason;
         composer.stages = stages;
-        composer.stamp = stamp;
         composer.require_visible_literal = require_visible_literal;
         Ok(None)
     }
@@ -4825,15 +4170,7 @@ impl InputCoordinator {
                     check_deadline(self.services.clock.now(), effective)?;
                     tx.commit().map_err(crate::error::CafleetError::from)
                 })?;
-                (AttemptKey::Answer, receipt_free_record(None))
-            }
-            PendingDelivery::Composer(composer)
-                if matches!(pending.request.kind, AttemptKind::Preview { .. }) =>
-            {
-                (
-                    AttemptKey::SweepPreview,
-                    receipt_free_record(Some((composer.method, composer.reason))),
-                )
+                (AttemptKey::Answer, AttemptRecord::PermissionAnswer)
             }
             PendingDelivery::Composer(composer) => {
                 let reservation = storage::NewReservation {
@@ -4852,7 +4189,7 @@ impl InputCoordinator {
                 match reservation {
                     storage::InputReservation::Inserted(operation) => (
                         AttemptKey::Receipt(operation.input_id),
-                        AttemptRecord::Receipt(operation),
+                        AttemptRecord::from(operation),
                     ),
                     storage::InputReservation::Existing(operation) => {
                         let reply = InputControlReply::Submission(self.result(&operation));
@@ -5098,11 +4435,6 @@ impl InputCoordinator {
         let Some(output_seq) = fresh else {
             return Ok(None);
         };
-        match self.count_preview_typing(conn, effective)? {
-            TypingCount::Counted => {}
-            TypingCount::LockBusy => return Ok(None),
-            TypingCount::Refused(reply) => return Ok(Some(reply)),
-        }
         let retained = self
             .operations
             .get_mut(&id)
@@ -5117,59 +4449,6 @@ impl InputCoordinator {
             effective,
         )?;
         Ok(None)
-    }
-
-    /// Counts a sweep preview's typing once, holding the pane lock, right before its first
-    /// literal byte; a refused typing ends the attempt with zero bytes.
-    fn count_preview_typing(
-        &mut self,
-        conn: &mut Connection,
-        effective: Instant,
-    ) -> Result<TypingCount> {
-        let Some(pending) = self.pending.as_ref() else {
-            return Ok(TypingCount::Counted);
-        };
-        let AttemptKind::Preview { message_id } = pending.request.kind else {
-            return Ok(TypingCount::Counted);
-        };
-        let composer = pending
-            .composer()
-            .expect("a sweep preview is a composer delivery");
-        if composer.typing.is_some() || composer.written_stages > 0 {
-            return Ok(TypingCount::Counted);
-        }
-        if !self.hold_composer_pane()? {
-            return Ok(TypingCount::LockBusy);
-        }
-        let counted = with_database_deadline(conn, effective, |conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            self.validate_live(&tx)?;
-            if crate::broker::oldest_pending_preview(&tx, self.run.member_id)?
-                .is_none_or(|head| head.message_id != message_id)
-            {
-                return Ok(None);
-            }
-            let counted = storage::count_preview_typing(&tx, message_id)?;
-            self.unwritten_preview = counted.map(|count| (message_id, count));
-            tx.commit()?;
-            Ok(counted)
-        })?;
-        self.unwritten_preview = None;
-        let Some(typing) = counted else {
-            self.pending = None;
-            self.operations.remove(&AttemptKey::SweepPreview);
-            return Ok(TypingCount::Refused(InputControlReply::Submission(
-                SubmissionResult::held("preview_typing_refused"),
-            )));
-        };
-        let composer = self
-            .pending
-            .as_mut()
-            .and_then(PendingInput::composer_mut)
-            .expect("the counted preview remains");
-        composer.typing = Some(typing);
-        composer.pane = None;
-        Ok(TypingCount::Counted)
     }
 
     fn interrupt_composer(
@@ -5288,7 +4567,7 @@ impl InputCoordinator {
         &mut self,
         conn: &mut Connection,
         (transport, observation): (&mut Transport, &ObservationController),
-        (outer, pty): (&mut impl ByteInput, &mut impl PtyIo),
+        pty: &mut impl PtyIo,
         effective: Instant,
         terminal_bookkeeping: &mut bool,
     ) -> Result<Option<InputControlReply>> {
@@ -5321,22 +4600,6 @@ impl InputCoordinator {
             .clone();
         let boundary = self.deferred_boundary();
         let write_deadline = boundary.map_or(effective, |(until, _)| effective.min(until));
-        let preview_binding = (id == AttemptKey::SweepPreview
-            && self.verified_composer(ComposerOperation::Prompt))
-        .then(|| {
-            let composer = self
-                .pending
-                .as_ref()
-                .and_then(PendingInput::composer)
-                .expect("the preview has a composer");
-            (
-                self.run.clone(),
-                self.placement.clone(),
-                self.lock.clone(),
-                self.sweep_preview_message(),
-                composer.typing.expect("reserved preview typing"),
-            )
-        });
         let mut guard = match self.acquire_write_guard(conn, transport, observation, write_deadline)
         {
             Ok(Some(guard)) => guard,
@@ -5354,53 +4617,7 @@ impl InputCoordinator {
             .as_ref()
             .expect("write guard retains its input")
             .written_bytes;
-        let write = if let Some((run, placement, lock, message_id, typing)) = &preview_binding {
-            let result = with_database_budget(conn, Deadline::until(write_deadline), |conn| {
-                conn.busy_handler(Some(|_| false))?;
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                Self::validate_run_binding(&tx, run, placement, lock)?;
-                if crate::broker::oldest_pending_preview(&tx, run.member_id)?
-                    .is_none_or(|head| head.message_id != *message_id)
-                    || storage::preview_typings(&tx, *message_id)? != *typing
-                    || bytes.starts_with(PASTE_OPEN) && !transport.bracketed_paste()
-                    || storage::has_unresolved_ordinary_attempt(&tx, run.run_id)?
-                    || !transport.preview_ready(
-                        guard
-                            .proof
-                            .as_ref()
-                            .expect("the guard owns the current drain"),
-                        outer,
-                        pty,
-                        write_deadline,
-                    )?
-                {
-                    return Ok(None);
-                }
-                Ok(Some(transport.write_programmatic(
-                    pty,
-                    &bytes,
-                    &mut guard,
-                    write_deadline,
-                )))
-            });
-            match result {
-                Ok(Some(write)) => write,
-                Ok(None) | Err(CafleetError::DatabaseBusy(_) | CafleetError::DeadlineExceeded) => {
-                    drop(guard);
-                    self.release_unwritten_preview(
-                        conn,
-                        self.services.clock.now() + DEFERRED_FINALIZATION,
-                    )?;
-                    self.finish_pending_attempt();
-                    return Ok(Some(InputControlReply::Submission(SubmissionResult::held(
-                        "preview_deferred",
-                    ))));
-                }
-                Err(cause) => return Err(cause),
-            }
-        } else {
-            transport.write_programmatic(pty, &bytes, &mut guard, write_deadline)
-        };
+        let write = transport.write_programmatic(pty, &bytes, &mut guard, write_deadline);
         if guard.deferred && matches!(write, Err(CafleetError::DeadlineExceeded)) {
             return Ok(None);
         }
@@ -5473,58 +4690,6 @@ impl InputCoordinator {
         {
             composer.started = true;
         }
-        if literal_stage
-            && matches!(id, AttemptKey::Receipt(_))
-            && point.stage != SubmissionStage::ZeroBytes
-            && let Some(composer) = self.pending.as_ref().and_then(PendingInput::composer)
-            && composer.operation == ComposerOperation::Prompt
-            && self.verified_composer(ComposerOperation::Prompt)
-            && composer_stage_text(composer.operation, &composer.stages[0])?[1]
-                .starts_with(super::marker::PREFIX)
-        {
-            self.marker.suppress();
-        }
-        if preview_binding.is_some() && matches!(write, Ok(ProgrammaticWrite::Pending)) {
-            self.release_unwritten_preview(
-                conn,
-                self.services.clock.now() + DEFERRED_FINALIZATION,
-            )?;
-            self.finish_pending_attempt();
-            return Ok(Some(InputControlReply::Submission(SubmissionResult::held(
-                "preview_deferred",
-            ))));
-        }
-        if preview_binding.is_some() && point.stage != SubmissionStage::ZeroBytes {
-            if matches!(write, Ok(ProgrammaticWrite::Complete { .. })) {
-                let literal = composer_stage_text(ComposerOperation::Prompt, &bytes)?[1];
-                self.marker.stage(literal, transport);
-                self.staged_bracketed_paste = bytes.starts_with(PASTE_OPEN);
-                self.staged_activity = Some(transport.editor_input_generation());
-                let pending = self.pending.as_mut().expect("the staged preview remains");
-                let composer = pending
-                    .composer_mut()
-                    .expect("a staged preview has a composer");
-                composer.written_stages += 1;
-                composer.pane = None;
-                pending.bytes = self.operations[&id].bytes.clone();
-                pending.phase = InputPhase::Marked;
-                return Ok(None);
-            }
-            self.marker.suppress();
-            if let Ok(ProgrammaticWrite::Partial { bytes: written }) = write {
-                if let Err(cause) =
-                    super::marker::close_paste(pty, self.services.clock.as_ref(), &bytes, written)
-                {
-                    self.preview_framing_failed = true;
-                    return Err(cause);
-                }
-                return self.settle_preview(
-                    conn,
-                    observation,
-                    Some(storage::StopCause::ShortWrite),
-                );
-            }
-        }
         if matches!(&write, Ok(ProgrammaticWrite::Partial { .. })) && literal_stage {
             let next_bytes = self
                 .operations
@@ -5563,13 +4728,12 @@ impl InputCoordinator {
         }
         if matches!(&write, Ok(ProgrammaticWrite::Complete { .. }))
             && point.stage == SubmissionStage::Submitted
-            && let Some((output_seq, inspection)) = inspection
+            && let Some((output_seq, _)) = inspection
         {
             let verification = PostSubmitVerification {
                 until: wrote_at + POST_SUBMIT_VERIFICATION,
                 output_seq,
                 episode_seq: observation.active_episode_seq(),
-                baseline: inspection,
                 bare: None,
                 after: None,
             };
@@ -5661,7 +4825,7 @@ impl InputCoordinator {
             self.pending = None;
             return Ok(None);
         }
-        let reply = InputControlReply::Submission(self.attempt_result(id, &operation));
+        let reply = InputControlReply::Submission(self.result(operation.receipt()));
         self.pending = None;
         Ok(Some(reply))
     }
@@ -5858,7 +5022,7 @@ impl InputCoordinator {
             .operations
             .get_mut(&AttemptKey::Receipt(id))
             .expect("a deferred attempt retains its receipt");
-        retained.operation = AttemptRecord::Receipt(operation.clone());
+        retained.operation = AttemptRecord::from(operation.clone());
         retained.attempt_available = false;
         Ok(operation)
     }
@@ -5910,54 +5074,6 @@ impl InputCoordinator {
         self.deferred_failed = true;
     }
 
-    fn settle_preview(
-        &mut self,
-        conn: &mut Connection,
-        observation: &ObservationController,
-        cause: Option<storage::StopCause>,
-    ) -> Result<Option<InputControlReply>> {
-        let key = AttemptKey::SweepPreview;
-        let deadline = self.services.clock.now() + DEFERRED_FINALIZATION;
-        let pending = self
-            .pending
-            .as_mut()
-            .expect("staged preview remains during settlement");
-        pending.phase = InputPhase::Settling(cause);
-        pending.deadline = deadline;
-        pending.composer_mut().expect("preview has a composer").pane = None;
-        let result = with_database_budget(conn, Deadline::until(deadline), |conn| {
-            conn.busy_handler(Some(|_| false))?;
-            self.validate_live_run(conn)?;
-            match cause {
-                None => self.record_state(
-                    conn,
-                    key,
-                    storage::InputState::InProgress,
-                    storage::InputState::Accepted,
-                ),
-                Some(cause) => self.record_uncertain(conn, key, cause),
-            }
-        });
-        let operation = match result {
-            Err(error) if error.transient_storage() => return Ok(None),
-            result => result?,
-        };
-        let retained = self
-            .operations
-            .get_mut(&key)
-            .expect("preview reservation retained");
-        retained.operation = operation.clone();
-        retained.attempt_available = false;
-        let stage = retained.stage;
-        if let Some(stop) = operation.stop_cause() {
-            self.publish_outcome(observation, key, stage, Some(stop));
-            self.record_composer_stop(key, stop)?;
-        }
-        let reply = self.attempt_result(key, &operation);
-        self.pending = None;
-        Ok(Some(InputControlReply::Submission(reply)))
-    }
-
     fn stop_composer_stages(
         &mut self,
         conn: &mut Connection,
@@ -5966,9 +5082,6 @@ impl InputCoordinator {
         effective: Instant,
         stop: ComposerStop,
     ) -> Result<Option<InputControlReply>> {
-        if id == AttemptKey::SweepPreview {
-            return self.settle_preview(conn, observation, Some(stop.cause));
-        }
         let pending = self.pending.as_mut().expect("stopped composer remains");
         pending.phase = InputPhase::Blocked;
         let deferred = pending
@@ -6007,7 +5120,7 @@ impl InputCoordinator {
         )?;
         self.publish_outcome(observation, id, stage, operation.stop_cause());
         self.record_composer_stop(id, stop.cause)?;
-        let reply = self.attempt_result(id, &operation);
+        let reply = self.result(operation.receipt());
         self.pending = None;
         Ok((!deferred).then_some(InputControlReply::Submission(reply)))
     }
@@ -6126,20 +5239,6 @@ impl InputCoordinator {
             .as_ref()
             .expect("active verification is required");
         let verify_by = verification.until.min(effective);
-        if id == AttemptKey::SweepPreview
-            && self.staged_activity != Some(transport.editor_input_generation())
-        {
-            return self.stop_composer_stages(
-                conn,
-                id,
-                observation,
-                effective,
-                ComposerStop {
-                    cause: storage::StopCause::SubmitUnconfirmed,
-                    complete_prefix: true,
-                },
-            );
-        }
         let mut confirmed = false;
         let mut bare = verification
             .bare
@@ -6191,9 +5290,6 @@ impl InputCoordinator {
                         })
                     });
                 let bare_clear = inspection.structural_bare_clear();
-                let queued = id == AttemptKey::SweepPreview
-                    && verification.baseline.queue == DirectorQueueEvidence::Absent
-                    && inspection.queue == DirectorQueueEvidence::Present;
                 if !retained
                     && now < verify_by
                     && let Some(editor) = editor
@@ -6201,8 +5297,8 @@ impl InputCoordinator {
                     confirmed = (new_interaction && (empty || suggestion))
                         || (block.is_none()
                             && inspection.guard == ComposerGuard::Clear
-                            && ((queued && (bare_clear || suggestion))
-                                || (suggestion && Self::composer_eligible(observation))));
+                            && suggestion
+                            && Self::composer_eligible(observation));
                     if !confirmed && bare_clear && empty && Self::composer_eligible(observation) {
                         let now_clear = BareClear {
                             resize_seq: proof.resize_seq(),
@@ -6239,10 +5335,6 @@ impl InputCoordinator {
         verification.after = after;
         verification.bare = bare;
         let operation = if confirmed && self.services.clock.now() < verify_by {
-            if id == AttemptKey::SweepPreview {
-                self.marker.released();
-                return self.settle_preview(conn, observation, None);
-            }
             match with_database_budget(conn, Deadline::until(verify_by), |conn| {
                 self.validate_live(conn)?;
                 check_deadline(self.services.clock.now(), verify_by)?;
@@ -6261,9 +5353,6 @@ impl InputCoordinator {
             None
         };
         if let Some(operation) = operation {
-            if self.marker.busy() {
-                self.marker.released();
-            }
             self.operations
                 .get_mut(&id)
                 .expect("verified input remains")
@@ -6277,7 +5366,7 @@ impl InputCoordinator {
                 self.pending = None;
                 return Ok(None);
             }
-            let reply = self.attempt_result(id, &operation);
+            let reply = self.result(operation.receipt());
             self.pending = None;
             return Ok(Some(InputControlReply::Submission(reply)));
         }
@@ -6321,12 +5410,6 @@ impl InputCoordinator {
                 .map(|reply| reply.expect("immediate verification returns its reply"))
                 .map_err(|source| InputFailure { source, context });
         }
-        let source = match self
-            .release_unwritten_preview(conn, self.services.clock.now() + DEFERRED_FINALIZATION)
-        {
-            Ok(()) => source,
-            Err(cleanup) => source.with_diagnostic(cleanup.message()),
-        };
         let source = match self.answer_failure(source) {
             Ok(reply) => return Ok(reply),
             Err(source) => source,
@@ -6413,9 +5496,6 @@ impl InputCoordinator {
             );
             retained.attempt_available = false;
         }
-        if self.waiting_preview.is_none() {
-            self.operations.remove(&AttemptKey::SweepPreview);
-        }
         self.operations.remove(&AttemptKey::Answer);
         self.pending = None;
     }
@@ -6474,13 +5554,9 @@ impl InputCoordinator {
             operations: BTreeMap::new(),
             answered_interactions: BTreeSet::new(),
             pending: None,
-            waiting_preview: None,
-            unwritten_preview: None,
+
             marker: super::marker::Marker::new(),
-            staged_activity: None,
-            staged_bracketed_paste: false,
-            marker_gaps: 0,
-            preview_framing_failed: false,
+
             run,
             backend,
             lock,
@@ -6498,8 +5574,7 @@ impl InputCoordinator {
             output_seq: 0,
             bracketed_paste: false,
             stall_bound: STALL_BOUND,
-            preview_wait: None,
-            preview_hold: None,
+
             blocked_wait: None,
             diagnostics: crate::runtime::diagnostics::RunnerDiagnostics::default(),
         })
@@ -6664,6 +5739,56 @@ pub(super) fn receive_input_expiration(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn staged_bracketed_message_waits_for_paste_mode_and_a_new_quiet_second() {
+        use crate::broker::MessageStatus::Sent;
+        use crate::runtime::TerminalSize;
+        use crate::runtime::service::test_support::scenario::{Paint, Runner, Step};
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use std::time::Duration;
+
+        const BODY: &str = "preserve bracketed framing";
+        let mut runner = Runner::synthetic_with(Rc::new(Cell::new(Paint::Whole)), |composer| {
+            composer["submission"]["prompt"]["literal_framing"] = "bracketed_paste".into();
+        });
+        runner
+            .transport
+            .resize(
+                &mut runner.child,
+                TerminalSize {
+                    rows: 24,
+                    cols: 160,
+                },
+            )
+            .unwrap();
+        runner.clear_synthetic_screen();
+        runner.child.draw(b"\x1b[?2004h".to_vec());
+        runner.settle();
+        runner.step(Step::Message(BODY));
+        for _ in 0..400 {
+            runner.clock.advance(Duration::from_millis(5));
+            runner.turn();
+            if runner.message_status(BODY) == Sent {
+                break;
+            }
+        }
+        let literal = runner.message_line(BODY);
+        let framed = format!("\x1b[200~{literal}\x1b[201~").into_bytes();
+        assert_eq!(runner.child.written, framed);
+        runner.run_for(Duration::from_millis(400));
+        runner.child.draw(b"\x1b[?2004l".to_vec());
+        runner.run_for(Duration::from_secs(2));
+        assert_eq!(runner.child.written, framed);
+
+        runner.child.draw(b"\x1b[?2004h".to_vec());
+        runner.run_for(Duration::from_millis(900));
+        assert_eq!(runner.child.written, framed);
+        runner.run_for(Duration::from_millis(300));
+        assert_eq!(runner.child.written, [framed.as_slice(), b"\r"].concat());
+        assert_eq!(runner.message_status(BODY), Sent);
+    }
+
     mod scalar_screen_sequence {
         use crate::runtime::TerminalSize;
         use crate::runtime::input::tests::ordinary_prompt::support::{Host, with_host};
@@ -7734,10 +6859,6 @@ mod tests {
                     .into_bytes()
             }
 
-            fn opencode_verification_screen(contents: &[&str], cursor_col: usize) -> Vec<u8> {
-                opencode_verification_screen_with_width(120, contents, cursor_col)
-            }
-
             fn staged_native_editor(
                 backend: CodingAgent,
                 size: TerminalSize,
@@ -7764,435 +6885,6 @@ mod tests {
                             size, literal,
                         )
                     }
-                }
-            }
-
-            fn with_opencode_composer(body: impl FnOnce(&mut Host)) {
-                use crate::coding_agent::detector::test_support::{
-                    bundled_screen, native_fixture_bytes,
-                };
-
-                with_profile_host(
-                    ProfileCatalog::bundled().clone(),
-                    Vec::new(),
-                    HostProfile {
-                        backend: CodingAgent::Opencode,
-                        native_version: Some("2.4.5"),
-                        size: TerminalSize {
-                            rows: 40,
-                            cols: 120,
-                        },
-                        screen: native_fixture_bytes(&bundled_screen(
-                            "opencode-2.4.5-composer-259-tmux-member-clear-120",
-                        )),
-                        ..HostProfile::metadata()
-                    },
-                    |host| {
-                        host.confirm_submissions = false;
-                        body(host);
-                    },
-                );
-            }
-
-            #[test]
-            fn opencode_full_preview_consumption_requires_the_editor_to_release_the_literal() {
-                use crate::broker::{MessageStatus, get_message, messaging::poll_messages};
-                use crate::runtime::preview::canonical_preview_line;
-
-                #[derive(Clone, Copy, Debug)]
-                enum AfterSubmit {
-                    Clear,
-                    ClearAfterPoll,
-                    ClearAfterResize,
-                    Retained(usize),
-                    TransientClear,
-                    ClearAtExpiry,
-                }
-                let cases = [
-                    AfterSubmit::Clear,
-                    AfterSubmit::ClearAfterPoll,
-                    AfterSubmit::ClearAfterResize,
-                    AfterSubmit::Retained(0),
-                    AfterSubmit::Retained(1),
-                    AfterSubmit::Retained(2),
-                    AfterSubmit::TransientClear,
-                    AfterSubmit::ClearAtExpiry,
-                ];
-                for case in cases {
-                    let name = format!("{case:?}");
-                    let idle = opencode_verification_screen(&[""], 3);
-                    with_opencode_composer(|host| {
-                        let run = host.fixture.run.clone();
-                        let body = "a full preview for OpenCode";
-                        let message = crate::broker::send_message(
-                            &mut host.fixture.conn,
-                            run.director_member_id,
-                            run.member_id,
-                            body,
-                        )
-                        .unwrap();
-                        let id = message.message_id;
-                        let literal = canonical_preview_line(&message);
-                        let program = [literal.as_bytes(), b"\r"].concat();
-                        host.pty.expect_program(program.clone());
-                        assert!(
-                            host.coordinator
-                                .handle_preview(
-                                    &mut host.fixture.conn,
-                                    &message,
-                                    &host.controller,
-                                    host.until,
-                                )
-                                .unwrap()
-                                .is_none(),
-                            "{name}: stages a verified preview"
-                        );
-                        until_written(host, literal.len());
-                        let end = literal.chars().count() + 3;
-                        host.show(opencode_verification_screen(&[&literal], end));
-                        until_written(host, program.len());
-
-                        let poll_timestamp = if matches!(case, AfterSubmit::ClearAfterPoll) {
-                            let polled = poll_messages(&host.fixture.conn, run.member_id).unwrap();
-                            assert_eq!(polled.len(), 1, "{name}");
-                            assert_eq!(polled[0].message_id, id, "{name}");
-                            assert_eq!(polled[0].text, body, "{name}");
-                            Some(polled[0].status_timestamp.clone())
-                        } else {
-                            None
-                        };
-                        match case {
-                            AfterSubmit::Clear | AfterSubmit::ClearAfterPoll => {
-                                host.show(idle.clone());
-                            }
-                            AfterSubmit::ClearAfterResize => {
-                                for rows in [20, 40, 40] {
-                                    host.transport
-                                        .resize(&mut host.pty, TerminalSize { rows, cols: 120 })
-                                        .unwrap();
-                                    assert!(
-                                        turn(host).is_none(),
-                                        "{name}: resize to {rows} without child bytes is not submit evidence"
-                                    );
-                                    assert_eq!(
-                                        get_message(&host.fixture.conn, id).unwrap().status,
-                                        MessageStatus::InputRequired,
-                                        "{name}: resize to {rows} leaves the message pending"
-                                    );
-                                }
-                                host.show(idle.clone());
-                            }
-                            AfterSubmit::Retained(blank_rows) => {
-                                let mut contents = vec![literal.as_str()];
-                                contents.extend(std::iter::repeat_n("", blank_rows));
-                                let cursor_col = if blank_rows == 0 { end } else { 3 };
-                                host.show(opencode_verification_screen(&contents, cursor_col));
-                            }
-                            AfterSubmit::TransientClear => {
-                                host.show(idle.clone());
-                                assert!(
-                                    turn(host).is_none(),
-                                    "{name}: the first clear is provisional"
-                                );
-                                host.clock.advance(Duration::from_millis(20));
-                                host.show(opencode_verification_screen(&[&literal, ""], 3));
-                            }
-                            AfterSubmit::ClearAtExpiry => {
-                                let until = host.clock.now() + POST_SUBMIT_VERIFICATION;
-                                host.clock
-                                    .advance(POST_SUBMIT_VERIFICATION - Duration::from_millis(100));
-                                host.show(idle.clone());
-                                assert!(
-                                    turn(host).is_none(),
-                                    "{name}: the first clear is provisional"
-                                );
-                                host.clock
-                                    .advance(until.saturating_duration_since(host.clock.now()));
-                                host.show(idle.clone());
-                            }
-                        }
-
-                        let confirmed = matches!(
-                            case,
-                            AfterSubmit::Clear
-                                | AfterSubmit::ClearAfterPoll
-                                | AfterSubmit::ClearAfterResize
-                        );
-                        let redraw_interval = Duration::from_millis(50);
-                        let mut next_redraw = host.clock.now() + redraw_interval;
-                        let reply = (0..150)
-                            .find_map(|_| {
-                                let reply = turn(host);
-                                if reply.is_none() {
-                                    host.clock.advance(WAIT_STEP);
-                                    if confirmed && host.clock.now() >= next_redraw {
-                                        host.child_output(&idle);
-                                        next_redraw = host.clock.now() + redraw_interval;
-                                    }
-                                }
-                                reply
-                            })
-                            .unwrap_or_else(|| panic!("{name}: verification settles"));
-                        assert_eq!(reply.stage, SubmissionStage::Submitted, "{name}");
-                        assert_eq!(reply.input_id, None, "{name}");
-                        assert_eq!(host.pty.written, program, "{name}");
-                        assert_eq!(
-                            host.pty.offers,
-                            [literal.into_bytes(), b"\r".to_vec()],
-                            "{name}: one literal and one Enter"
-                        );
-                        host.drain();
-                        let (typings, notified): (i64, Option<String>) = host
-                                .fixture
-                                .conn
-                                .query_row(
-                                    "SELECT preview_typings, notified_at FROM messages WHERE message_id=?1",
-                                    [id],
-                                    |row| Ok((row.get(0)?, row.get(1)?)),
-                                )
-                                .unwrap();
-                        assert_eq!(typings, 1, "{name}");
-                        let stored = get_message(&host.fixture.conn, id).unwrap();
-                        let events: Vec<String> = host.fixture.conn.prepare(
-                                "SELECT payload_json FROM member_runtime_events WHERE run_id=?1 AND kind='input_delivery_result' AND json_extract(payload_json,'$.message_id')=?2",
-                            ).unwrap().query_map([run.run_id, id], |row| row.get(0))
-                                .unwrap().collect::<rusqlite::Result<_>>().unwrap();
-                        if !confirmed {
-                            assert_eq!(reply.status, SubmissionStatus::Uncertain, "{name}");
-                            assert_eq!(stored.status, MessageStatus::InputRequired, "{name}");
-                            assert!(notified.is_some(), "{name}");
-                            assert_eq!(events.len(), 1, "{name}");
-                            let event: serde_json::Value =
-                                serde_json::from_str(&events[0]).unwrap();
-                            assert_eq!(event["input_id"], serde_json::Value::Null, "{name}");
-                            assert_eq!(event["stage"], "submitted", "{name}");
-                            assert_eq!(event["cause"]["kind"], "submit_unconfirmed", "{name}");
-                            let polled = poll_messages(&host.fixture.conn, run.member_id).unwrap();
-                            assert_eq!(polled.len(), 1, "{name}");
-                            assert_eq!(polled[0].message_id, id, "{name}");
-                            assert_eq!(polled[0].text, body, "{name}");
-                        } else {
-                            assert_eq!(reply.status, SubmissionStatus::Accepted, "{name}");
-                            assert_eq!(stored.status, MessageStatus::Completed, "{name}");
-                            if let Some(polled) = poll_timestamp {
-                                assert_eq!(stored.status_timestamp, polled, "{name}");
-                                assert!(notified.is_none(), "{name}");
-                            } else {
-                                assert_eq!(notified, Some(stored.status_timestamp), "{name}");
-                            }
-                            assert!(events.is_empty(), "{name}");
-                        }
-                        assert!(
-                            poll_messages(&host.fixture.conn, run.member_id)
-                                .unwrap()
-                                .is_empty(),
-                            "{name}: a subsequent poll returns nothing"
-                        );
-                    });
-                }
-            }
-
-            #[test]
-            fn claude_sweep_preview_confirms_only_its_exact_native_queue_echo() {
-                use crate::runtime::preview::cue_preview_line;
-
-                let size = TerminalSize { rows: 9, cols: 89 };
-                with_profile_host(
-                    ProfileCatalog::bundled().clone(),
-                    Vec::new(),
-                    HostProfile {
-                        backend: CodingAgent::Claude,
-                        size,
-                        screen: staged_native_editor(CodingAgent::Claude, size, ""),
-                        ..HostProfile::metadata()
-                    },
-                    |host| {
-                        host.confirm_submissions = false;
-                        let run = &host.fixture.run;
-                        let message = crate::broker::send_message(
-                            &mut host.fixture.conn,
-                            run.director_member_id,
-                            run.member_id,
-                            "a preview for a busy Claude member",
-                        )
-                        .unwrap();
-                        let literal = cue_preview_line(&message);
-                        let program = [literal.as_bytes(), b"\r"].concat();
-                        host.pty.expect_program(program.clone());
-                        assert!(
-                            host.coordinator
-                                .handle_preview(
-                                    &mut host.fixture.conn,
-                                    &message,
-                                    &host.controller,
-                                    host.until
-                                )
-                                .unwrap()
-                                .is_none()
-                        );
-                        until_written(host, literal.len());
-                        host.show(staged_native_editor(CodingAgent::Claude, size, &literal));
-                        until_written(host, program.len());
-                        assert_eq!(host.pty.written, program);
-
-                        let border = "─".repeat(usize::from(size.cols));
-                        let queued = |echo: &str| {
-                            format!("\x1b[2J\x1b[3;1H\x1b[38;5;246m❯ {echo}\r\n  ⎿  Queued · ctrl+enter to send now\x1b[6;1H\x1b[38;5;244m{border}\x1b[0m\r\n\x1b[38;5;246m❯\u{a0}\x1b[0m\r\n\x1b[38;5;244m{border}\x1b[0m\r\n  ⏵⏵ auto mode on\x1b[7;3H").into_bytes()
-                        };
-                        for (name, screen) in [
-                            (
-                                "another queued preview",
-                                queued("[cafleet msg 99] unrelated"),
-                            ),
-                            (
-                                "the same ID with different text",
-                                queued(&format!("{literal} edited")),
-                            ),
-                            (
-                                "the retained draft",
-                                staged_native_editor(CodingAgent::Claude, size, &literal),
-                            ),
-                        ] {
-                            host.show(screen);
-                            assert!(
-                                turn(host).is_none(),
-                                "{name}: the sweep remains unconfirmed"
-                            );
-                        }
-                        let (first, rest) = literal.rsplit_once(' ').unwrap();
-                        host.show(queued(&format!("{first}\r\n  {rest}")));
-                        assert_eq!(
-                            host.controller.status().eligibility,
-                            InputEligibility::Hold(GateReason::Unknown)
-                        );
-                        let reply = native_verification_reply(host);
-                        assert_eq!(reply.status, SubmissionStatus::Accepted);
-                        assert_eq!(reply.stage, SubmissionStage::Submitted);
-                        let notified: bool = host
-                            .fixture
-                            .conn
-                            .query_row(
-                                "SELECT notified_at IS NOT NULL FROM messages WHERE message_id=?1",
-                                [message.message_id],
-                                |row| row.get(0),
-                            )
-                            .unwrap();
-                        assert!(notified, "the accepted queue echo stamps the preview");
-                    },
-                );
-            }
-
-            /// The compact preview with the longest stored excerpt whose literal `fits`.
-            fn longest_compact(
-                message: &crate::broker::MessageRecord,
-                fits: impl Fn(&str) -> bool,
-            ) -> String {
-                (1..=message.text.chars().count())
-                    .rev()
-                    .map(|prefix| crate::runtime::preview::compact_preview_line(message, prefix))
-                    .find(|literal| fits(literal))
-                    .expect("a one-scalar excerpt fits")
-            }
-
-            #[test]
-            fn collapsed_previews_hold_enter_and_the_unverified_fallback_uses_its_own_plan() {
-                use crate::runtime::preview::{canonical_preview_line, fallback_preview_line};
-                type Line = fn(&crate::broker::MessageRecord) -> String;
-                /// The case name, its catalog, the message body, the typed line and the bytes
-                /// framing it before and after.
-                type Case = (
-                    &'static str,
-                    ProfileCatalog,
-                    String,
-                    Line,
-                    &'static [u8],
-                    &'static [u8],
-                );
-                let cases: [Case; 4] = [
-                    (
-                        "a preview that fits the pane types its full form",
-                        catalog(),
-                        "w".repeat(1700),
-                        canonical_preview_line,
-                        b"",
-                        b"~",
-                    ),
-                    (
-                        "a preview over the plain limit types its longest compact form within it",
-                        configured("plain", json!({"unit":"bytes","max":1024})),
-                        "あ".repeat(3000),
-                        |message| longest_compact(message, |literal| literal.len() <= 1024),
-                        b"",
-                        b"~",
-                    ),
-                    (
-                        "a preview taller than the 24x80 pane types its longest compact form",
-                        catalog(),
-                        "w".repeat(2500),
-                        |message| {
-                            longest_compact(message, |literal| literal.chars().count() <= 24 * 80)
-                        },
-                        b"",
-                        b"~",
-                    ),
-                    (
-                        "a run without a submission plan types the fallback line with its dismissal clause",
-                        catalog().without_submission(
-                            crate::coding_agent::CodingAgent::Codex,
-                            crate::coding_agent::ComposerOperation::Prompt,
-                        ),
-                        "fallback preview body".into(),
-                        |message| fallback_preview_line(&canonical_preview_line(message)),
-                        b"\x1b",
-                        b"\r",
-                    ),
-                ];
-                for (name, catalog, body, line, prefix, submit) in cases {
-                    with_catalog_host(catalog, Vec::new(), |host| {
-                        let program = |message: &crate::broker::MessageRecord| {
-                            [prefix, line(message).as_bytes(), submit].concat()
-                        };
-                        let run = host.fixture.run.clone();
-                        let message = crate::broker::send_message(
-                            &mut host.fixture.conn,
-                            run.director_member_id,
-                            run.member_id,
-                            &body,
-                        )
-                        .unwrap();
-                        let mut expected = program(&message);
-                        host.pty.expect_program(expected.clone());
-                        assert!(
-                            host.coordinator
-                                .handle_preview(
-                                    &mut host.fixture.conn,
-                                    &message,
-                                    &host.controller,
-                                    host.until
-                                )
-                                .unwrap()
-                                .is_none()
-                        );
-                        if prefix.is_empty() {
-                            expected.truncate(expected.len() - submit.len());
-                            until_written(host, expected.len());
-                            for _ in 0..3 {
-                                assert!(turn(host).is_none());
-                                host.clock.advance(Duration::from_secs(1));
-                            }
-                        } else {
-                            assert_eq!(
-                                finish(host, true).status,
-                                SubmissionStatus::Accepted,
-                                "{name}"
-                            );
-                        }
-                        assert_eq!(
-                            String::from_utf8_lossy(&host.pty.written),
-                            String::from_utf8_lossy(&expected),
-                            "{name}"
-                        );
-                    });
                 }
             }
 
@@ -8279,14 +6971,6 @@ mod tests {
                         turn(host).is_none(),
                         "the literal reaches its checkpoint before replying"
                     );
-                    if host
-                        .coordinator
-                        .pending
-                        .as_ref()
-                        .is_some_and(|p| p.phase == InputPhase::Marked)
-                    {
-                        host.clock.advance(WAIT_STEP);
-                    }
                 }
                 panic!("the actual writer reaches its checkpoint within bounded turns");
             }
@@ -8495,87 +7179,6 @@ mod tests {
                         },
                     );
                 }
-            }
-
-            #[test]
-            fn a_bundled_codex_preview_above_1024_bytes_is_pasted_whole_at_its_full_rung() {
-                use crate::coding_agent::catalog::LiteralFraming;
-                use crate::coding_agent::detector::test_support::{
-                    bundled_screen, native_fixture_bytes,
-                };
-                use crate::runtime::preview::Rung;
-                use crate::runtime::preview::canonical_preview_line;
-                use crate::runtime::preview::select_rung;
-
-                let size = TerminalSize {
-                    rows: 40,
-                    cols: 120,
-                };
-                with_profile_host(
-                    ProfileCatalog::bundled().clone(),
-                    Vec::new(),
-                    HostProfile {
-                        backend: CodingAgent::Codex,
-                        native_version: Some("0.177.3"),
-                        size,
-                        screen: native_fixture_bytes(&bundled_screen(
-                            "codex-0.177.3-composer-259-tmux-member-clear-120",
-                        )),
-                        ..HostProfile::metadata()
-                    },
-                    |host| {
-                        enable_paste(host);
-                        host.confirm_submissions = false;
-                        let run = host.fixture.run.clone();
-                        let message = crate::broker::send_message(
-                            &mut host.fixture.conn,
-                            run.director_member_id,
-                            run.member_id,
-                            "lorem ipsum ".repeat(87).trim_end(),
-                        )
-                        .unwrap();
-                        let full = canonical_preview_line(&message);
-                        assert!(
-                            full.is_ascii() && full.len() > 1024 && full.len() < 1200,
-                            "the full rung is about 1100 bytes of ASCII: {}",
-                            full.len()
-                        );
-                        assert_eq!(
-                            select_rung(
-                                &message,
-                                host.controller.live_composer(),
-                                LiteralFraming::BracketedPaste,
-                                &|_| true,
-                            ),
-                            RungSelection::Selected {
-                                rung: Rung::Full,
-                                literal: full.clone(),
-                            },
-                            "the live composer fits the full rung"
-                        );
-                        let program = [OPEN, full.as_bytes(), CLOSE, b"\r"].concat();
-                        host.pty.expect_program(program.clone());
-                        let until = host.until;
-                        assert!(
-                            host.coordinator
-                                .handle_preview(
-                                    &mut host.fixture.conn,
-                                    &message,
-                                    &host.controller,
-                                    until
-                                )
-                                .unwrap()
-                                .is_none()
-                        );
-                        until_written(host, program.len() - 1);
-                        host.show(staged_native_editor(CodingAgent::Codex, size, &full));
-                        until_written(host, program.len());
-                        assert_eq!(
-                            String::from_utf8_lossy(&host.pty.written),
-                            String::from_utf8_lossy(&program)
-                        );
-                    },
-                );
             }
 
             #[test]
@@ -9388,88 +7991,6 @@ mod tests {
                                 "exec={exec}: the queued head waits behind the mismatch"
                             );
                             assert_eq!(host.pty.written, written, "exec={exec}");
-                        });
-                    }
-                }
-
-                /// The cause kind of the preview's receipt-free delivery result, once the event
-                /// writer has persisted it.
-                fn result_cause(host: &mut Host, message_id: i64) -> Option<String> {
-                    host.drain();
-                    let payloads: Vec<Value> = host
-                        .fixture
-                        .conn
-                        .prepare(
-                            "SELECT payload_json FROM member_runtime_events WHERE run_id=?1 AND kind='input_delivery_result'",
-                        )
-                        .unwrap()
-                        .query_map([host.fixture.run.run_id], |row| row.get::<_, String>(0))
-                        .unwrap()
-                        .map(|text| serde_json::from_str(&text.unwrap()).unwrap())
-                        .collect();
-                    let result = payloads
-                        .iter()
-                        .find(|payload| payload["message_id"] == message_id)
-                        .unwrap_or_else(|| {
-                            panic!("a delivery result names message {message_id}: {payloads:?}")
-                        });
-                    result["cause"]["kind"].as_str().map(str::to_owned)
-                }
-
-                fn preview(
-                    host: &mut Host,
-                    message: &crate::broker::MessageRecord,
-                ) -> Option<InputControlReply> {
-                    let until = host.until;
-                    host.coordinator
-                        .handle_preview(&mut host.fixture.conn, message, &host.controller, until)
-                        .unwrap()
-                }
-
-                #[test]
-                fn an_edited_preview_remains_available_for_poll_after_a_clear() {
-                    type Clear = fn(&mut Host);
-                    let cases: [(&str, Clear); 2] = [
-                        ("the user clears the composer", |_| {}),
-                        ("a member press clears the composer", |host| {
-                            host.type_human(b"\x15");
-                        }),
-                    ];
-                    for (name, clear) in cases {
-                        with_host(|host| {
-                            host.confirm_submissions = false;
-                            let run = host.fixture.run.clone();
-                            let message = crate::broker::send_message(
-                                &mut host.fixture.conn,
-                                run.director_member_id,
-                                run.member_id,
-                                "retyped after a mismatch",
-                            )
-                            .unwrap();
-                            let line = crate::runtime::preview::canonical_preview_line(&message);
-                            let program = [line.as_bytes(), b"~"].concat();
-                            host.pty.expect_program(program.clone());
-                            assert!(preview(host, &message).is_none(), "{name}");
-                            until_written(host, line.len());
-                            host.type_human(b"x");
-                            let reply = reply_after(host);
-                            assert_eq!(reply.status, SubmissionStatus::Uncertain, "{name}");
-                            assert_eq!(reply.stage, SubmissionStage::Partial, "{name}");
-                            assert!(host.pty.program.is_empty(), "{name}: no submit key");
-                            assert_eq!(
-                                result_cause(host, message.message_id).as_deref(),
-                                Some("literal_mismatch"),
-                                "{name}"
-                            );
-                            clear(host);
-                            host.pty.clear_composer();
-                            host.show(SCREEN.to_vec());
-                            let polled =
-                                crate::broker::poll_messages(&host.fixture.conn, run.member_id)
-                                    .unwrap();
-                            assert_eq!(polled.len(), 1);
-                            assert_eq!(polled[0].message_id, message.message_id);
-                            assert!(host.pty.program.is_empty(), "{name}");
                         });
                     }
                 }
@@ -10767,17 +9288,6 @@ mod tests {
                     .unwrap();
                 }
 
-                fn pending_preview(host: &mut Host, body: &str) -> i64 {
-                    crate::broker::messaging::insert_message_validated(
-                        &host.fixture.conn,
-                        host.fixture.run.director_member_id,
-                        host.fixture.run.member_id,
-                        body,
-                    )
-                    .unwrap()
-                    .message_id
-                }
-
                 fn blocked_rows(host: &Host, blocker: i64) -> Vec<(Value, String, Option<String>)> {
                     host.fixture
                         .conn
@@ -10837,7 +9347,6 @@ mod tests {
                     let rows = blocked_rows(host, blocker);
                     let (payload, _, _) = rows.last().unwrap();
                     assert_eq!(payload["input_id"], Value::Null, "{payload}");
-                    assert_eq!(payload["message_id"], Value::Null, "{payload}");
                     assert_eq!(payload["blocked_by_input_id"], blocker, "{payload}");
                     let waited = host.clock.now().duration_since(since);
                     assert_eq!(
@@ -10906,24 +9415,6 @@ mod tests {
                             stalled_payloads(host, head).is_empty(),
                             "a blocked head publishes no review_stalled_delivery"
                         );
-                    });
-                }
-
-                #[test]
-                fn a_pending_preview_behind_an_uncertain_input_publishes_one_blocked_record() {
-                    with_permission_host(Duration::from_secs(20), |host| {
-                        let blocker = uncertain_blocker(host, "prompt:uncertain-blocker");
-                        pending_preview(host, "preview behind the uncertain prompt");
-                        housekeep(host);
-                        assert_eq!(
-                            host.coordinator
-                                .blocked_wait
-                                .as_ref()
-                                .expect("a pending preview starts the blocked wait")
-                                .blocker_input_id,
-                            blocker
-                        );
-                        assert_blocked_once(host, blocker, 1);
                     });
                 }
 
@@ -11542,10 +10033,8 @@ mod tests {
         }
 
         mod geometry_hold {
-            use crate::broker::runtime::RunnerDiagnosticSource;
             use crate::runtime::TerminalSize;
             use crate::runtime::input::tests::ordinary_prompt::composer_busy::hold_turns;
-            use crate::runtime::input::tests::ordinary_prompt::composer_reliability::finish;
             use crate::runtime::input::tests::ordinary_prompt::deferred_queue::housekeep;
             use crate::runtime::input::tests::ordinary_prompt::deferred_queue::queued;
             use crate::runtime::input::tests::ordinary_prompt::deferred_queue::row;
@@ -11564,8 +10053,7 @@ mod tests {
                 prompt_plan_catalog(&definition)
             }
 
-            /// Ten text columns and, at 24 rows, one visible text row: the literal and every
-            /// preview rung need two, which a 27-row pane gives.
+            /// Ten text columns and, at 24 rows, one visible text row. The prompt needs two rows.
             fn narrow() -> ProfileCatalog {
                 composer_catalog(|composer| {
                     composer["geometry"]["margin_columns"] = json!(70);
@@ -11597,102 +10085,6 @@ mod tests {
                     .resize(&mut host.pty, TerminalSize { rows, cols: 80 })
                     .unwrap();
                 host.show(screen.to_vec());
-            }
-
-            /// A typed draft in the synthetic composer, which holds it as a non-empty composer.
-            fn draft() -> Vec<u8> {
-                format!(
-                    "\x1b[2J\x1b[23;1H{}\r\nState end",
-                    crate::coding_agent::catalog::test_support::synthetic_composer_line("draft")
-                )
-                .into_bytes()
-            }
-
-            fn message(host: &mut Host, body: &str) -> crate::broker::MessageRecord {
-                let run = host.fixture.run.clone();
-                crate::broker::send_message(
-                    &mut host.fixture.conn,
-                    run.director_member_id,
-                    run.member_id,
-                    body,
-                )
-                .unwrap()
-            }
-
-            fn preview(
-                host: &mut Host,
-                message: &crate::broker::MessageRecord,
-            ) -> Option<InputControlReply> {
-                let until = host.until;
-                host.coordinator
-                    .handle_preview(&mut host.fixture.conn, message, &host.controller, until)
-                    .unwrap()
-            }
-
-            /// The reason the sweep holds `message` for, with zero bytes written.
-            fn held(host: &mut Host, message: &crate::broker::MessageRecord) -> String {
-                let reply = submitted(preview(host, message).expect("a held preview replies"));
-                assert_eq!(reply.status, SubmissionStatus::Held, "{:?}", reply.reason);
-                assert!(
-                    host.pty.offers.is_empty(),
-                    "zero bytes: {:?}",
-                    host.pty.offers
-                );
-                reply.reason.expect("a hold names its reason")
-            }
-
-            fn preview_stalls(host: &mut Host, message_id: i64) -> usize {
-                host.drain();
-                let count: i64 = host
-                    .fixture
-                    .conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM member_runtime_events WHERE run_id=?1 AND kind='input_delivery_stalled' AND json_extract(payload_json,'$.message_id')=?2",
-                        rusqlite::params![host.fixture.run.run_id, message_id],
-                        |row| row.get(0),
-                    )
-                    .unwrap();
-                usize::try_from(count).unwrap()
-            }
-
-            /// The total count of preview-sweep diagnostics reading `message`, buffered or
-            /// flushed.
-            fn sweep_diagnostic_count(host: &Host, message: &str) -> i64 {
-                let buffered: i64 = host
-                    .coordinator
-                    .diagnostics
-                    .snapshot()
-                    .0
-                    .into_iter()
-                    .filter(|entry| {
-                        entry.source == RunnerDiagnosticSource::PreviewSweep
-                            && entry.message == message
-                    })
-                    .map(|entry| entry.count)
-                    .sum();
-                let flushed: i64 = host
-                    .fixture
-                    .conn
-                    .query_row(
-                        "SELECT COALESCE(SUM(count),0) FROM member_runner_diagnostics WHERE run_id=?1 AND source='preview_sweep' AND message=?2",
-                        rusqlite::params![host.fixture.run.run_id, message],
-                        |row| row.get(0),
-                    )
-                    .unwrap();
-                buffered + flushed
-            }
-
-            /// Repeats the hold past the stall bound.
-            fn hold_past_the_stall_bound(
-                host: &mut Host,
-                message: &crate::broker::MessageRecord,
-                reason: &str,
-            ) {
-                for _ in 0..3 {
-                    assert_eq!(held(host, message), reason);
-                    host.clock.advance(STALL_BOUND);
-                }
-                assert_eq!(held(host, message), reason);
             }
 
             #[test]
@@ -11735,103 +10127,6 @@ mod tests {
                         assert_eq!(host.controller.status().eligibility, eligibility, "{name}");
                     });
                 }
-            }
-
-            #[test]
-            fn a_preview_that_fits_no_rung_holds_without_stalling_and_a_grow_delivers_it() {
-                with_geometry_host(narrow(), |host| {
-                    let message = message(host, "held until the pane grows");
-                    hold_past_the_stall_bound(host, &message, "composer_too_small");
-                    assert_eq!(preview_stalls(host, message.message_id), 0, "no stall wait");
-                    assert_eq!(
-                        sweep_diagnostic_count(
-                            host,
-                            &format!(
-                                "preview delivery: message {} held: composer_too_small",
-                                message.message_id
-                            ),
-                        ),
-                        1,
-                        "one diagnostic per continuous hold"
-                    );
-                    resize(host, 27, SCREEN);
-                    let program = [
-                        crate::runtime::preview::minimal_preview_line(&message).as_bytes(),
-                        b"~",
-                    ]
-                    .concat();
-                    host.pty.expect_program(program.clone());
-                    let reply = match preview(host, &message) {
-                        Some(reply) => submitted(reply),
-                        None => finish(host, true),
-                    };
-                    assert_eq!(reply.status, SubmissionStatus::Accepted);
-                    assert_eq!(
-                        host.pty.written, program,
-                        "the grow delivers the minimal rung"
-                    );
-                });
-            }
-
-            #[test]
-            fn an_unmatched_screen_below_the_minimum_holds_a_preview_without_stalling() {
-                with_geometry_host(tall_minimum(), |host| {
-                    host.show(UNRELATED.to_vec());
-                    let message = message(host, "held behind a short unmatched pane");
-                    for _ in 0..3 {
-                        let _ = held(host, &message);
-                        host.clock.advance(STALL_BOUND);
-                    }
-                    assert_eq!(preview_stalls(host, message.message_id), 0);
-                });
-            }
-
-            #[test]
-            fn a_draft_below_the_minimum_starts_its_stall_wait_only_after_a_grow() {
-                with_geometry_host(tall_minimum(), |host| {
-                    host.show(draft());
-                    let message = message(host, "held behind a draft");
-                    hold_past_the_stall_bound(host, &message, "composer_busy");
-                    assert_eq!(
-                        preview_stalls(host, message.message_id),
-                        0,
-                        "a below-minimum pane suspends the wait"
-                    );
-                    resize(host, 30, &draft());
-                    assert_eq!(held(host, &message), "composer_busy");
-                    host.clock.advance(STALL_BOUND / 2);
-                    assert_eq!(held(host, &message), "composer_busy");
-                    assert_eq!(
-                        preview_stalls(host, message.message_id),
-                        0,
-                        "the wait starts fresh at the grow"
-                    );
-                    host.clock.advance(STALL_BOUND);
-                    assert_eq!(held(host, &message), "composer_busy");
-                    assert_eq!(preview_stalls(host, message.message_id), 1);
-                });
-            }
-
-            #[test]
-            fn an_unsupported_layout_keeps_a_preview_pending_and_records_one_stall() {
-                with_geometry_host(catalog(), |host| {
-                    host.show(UNRELATED.to_vec());
-                    let message = message(host, "held by an undescribed screen");
-                    let mux = host.placement().backend;
-                    let diagnostic = format!(
-                        "composer message={} role=member backend=codex mux={mux} phase=admission stage=zero_bytes layout=unknown cursor=known before=unknown after=unsupported_layout framing=unknown settle_ms=1000 cause=composer_busy",
-                        message.message_id
-                    );
-                    assert_eq!(held(host, &message), "composer_busy");
-                    assert_eq!(sweep_diagnostic_count(host, &diagnostic), 0);
-                    hold_past_the_stall_bound(host, &message, "composer_busy");
-                    assert_eq!(
-                        preview_stalls(host, message.message_id),
-                        1,
-                        "an unsupported layout at normal size uses the stall timer"
-                    );
-                    assert_eq!(sweep_diagnostic_count(host, &diagnostic), 1);
-                });
             }
 
             #[test]
@@ -13880,12 +12175,21 @@ mod tests {
                 assert_eq!(input_rows(h), before);
                 assert_eq!(h.hooks.points.lock().unwrap().len(), hooks);
                 assert!(h.pty.offers.is_empty());
-                let (evidence,body,notified):(String,String,Option<String>) = h.fixture.conn.query_row("SELECT i.evidence_json,m.text,m.notified_at FROM member_interactions i JOIN messages m ON m.message_id=?1 WHERE i.interaction_id=?2",rusqlite::params![ids.2,ids.1],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
-                for stored in [evidence, body] {
+                let evidence: String = h
+                    .fixture
+                    .conn
+                    .query_row(
+                        "SELECT evidence_json FROM member_interactions WHERE interaction_id=?1",
+                        [ids.1],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                let message = crate::broker::get_message(&h.fixture.conn, ids.2).unwrap();
+                assert_eq!(message.status, crate::broker::MessageStatus::Queued);
+                for stored in [evidence, message.text] {
                     assert!(!stored.contains(&first));
                     assert!(!stored.contains("PRIVATE_INSPECTION_OPERATION"));
                 }
-                assert!(notified.is_none());
             });
         }
 
@@ -15808,7 +14112,7 @@ mod tests {
                     (
                         AttemptKey::Receipt(input_id),
                         RetainedInput {
-                            operation: AttemptRecord::Receipt(operation),
+                            operation: AttemptRecord::from(operation),
                             bytes: real.bytes.clone(),
                             selection: RetainedSelection::Composer {
                                 method: *method,

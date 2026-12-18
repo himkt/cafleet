@@ -23,7 +23,7 @@ pub(crate) struct BodyArgs {
 
 #[derive(Subcommand)]
 pub(crate) enum MessageCommand {
-    /// Send a unicast message.
+    /// Queue a message for automatic delivery to one recipient.
     Send {
         /// Sender's member ID.
         #[arg(long = "from-member-id")]
@@ -37,7 +37,7 @@ pub(crate) enum MessageCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Fetch and consume incoming messages.
+    /// Manually consume queued and manual-only messages.
     Poll {
         /// Recipient whose inbox is fetched.
         #[arg(value_name = "MEMBER_ID")]
@@ -46,7 +46,7 @@ pub(crate) enum MessageCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Show one message.
+    /// Read the original message body and status without consuming it.
     Show {
         /// Message to fetch.
         #[arg(value_name = "MESSAGE_ID")]
@@ -202,48 +202,56 @@ mod tests {
         }
     }
 
-    mod runner_pull {
-        use crate::runtime::service::test_support::input_service::*;
+    #[test]
+    fn message_send_reports_the_persisted_id_and_show_reads_the_full_body_without_consuming() {
+        use crate::broker::fleets::test_support::create_fleet_fixture;
+        use crate::broker::members::test_support::register;
+        use crate::cli::test_support::CAPTURED_OUTPUT;
+        use crate::db::test_support::initialized_file_conn;
 
-        #[test]
-        fn message_send_stores_the_message_and_writes_no_byte_to_the_recipients_child() {
-            with_input_service(|fixture, _| {
-                let run = fixture.fixture.run.clone();
-                let url = format!("sqlite:///{}", fixture.fixture.conn.path().unwrap());
-                let (from, to) = (
-                    run.director_member_id.to_string(),
-                    run.member_id.to_string(),
-                );
-                crate::cli::run_args(
-                    [
-                        "cafleet",
-                        "--database-url",
-                        &url,
-                        "message",
-                        "send",
-                        "--from-member-id",
-                        &from,
-                        "--to-member-id",
-                        &to,
-                        "stored for the runner",
-                    ]
-                    .map(std::ffi::OsString::from),
-                )
-                .unwrap();
-                assert!(input_service_records(fixture).is_empty());
-                let (status, notified_at): (String, Option<String>) = fixture
-                    .fixture
-                    .conn
-                    .query_row(
-                        "SELECT status_state,notified_at FROM messages WHERE to_member_id=?1 AND text='stored for the runner'",
-                        [run.member_id],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .unwrap();
-                assert_eq!(status, "input_required");
-                assert_eq!(notified_at, None);
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = initialized_file_conn(&dir);
+        let (fleet, director) = create_fleet_fixture(&mut conn, "send-show");
+        let recipient = register(&mut conn, fleet, "recipient", None);
+        let body = format!("{}\nquoted \"and exact\" \u{1b}", "世界".repeat(2048));
+        let capture = |conn: &mut Connection, command| {
+            CAPTURED_OUTPUT.with(|output| {
+                assert!(output.replace(Some(String::new())).is_none());
             });
-        }
+            let result = run(conn, command);
+            let output = CAPTURED_OUTPUT.with(|output| output.take().unwrap());
+            result.unwrap();
+            serde_json::from_str::<serde_json::Value>(&output).unwrap()
+        };
+        let send = capture(
+            &mut conn,
+            MessageCommand::Send {
+                from_member_id: director,
+                to_member_id: recipient,
+                body: BodyArgs {
+                    text: Some(body.clone()),
+                    file: None,
+                },
+                json: true,
+            },
+        );
+        let id = send["message"]["message_id"].as_i64().unwrap();
+        let url = format!("sqlite:///{}", conn.path().unwrap());
+        let mut reader = crate::db::connect(&url).unwrap();
+        let persisted = broker::get_message(&reader, id).unwrap();
+        assert_eq!(persisted.status, broker::MessageStatus::Queued);
+        assert_eq!(persisted.text, body);
+        reader.pragma_update(None, "query_only", true).unwrap();
+        let show = capture(
+            &mut reader,
+            MessageCommand::Show {
+                message_id: id,
+                json: true,
+            },
+        );
+        assert_eq!(show, send);
+        assert_eq!(show["message"]["text"], body);
+        assert_eq!(broker::get_message(&reader, id).unwrap(), persisted);
     }
 
     #[test]

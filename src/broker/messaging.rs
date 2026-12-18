@@ -1,5 +1,6 @@
 use crate::broker::MemberStatus;
 use crate::broker::MessageRecord;
+use crate::broker::MessageStatus;
 use crate::error::CafleetError;
 use crate::time::now_stamp;
 use rusqlite::Connection;
@@ -9,7 +10,8 @@ use rusqlite::params;
 pub(crate) const MESSAGE_COLUMNS: &str =
     "message_id, from_member_id, to_member_id, created_at, status_state, status_timestamp, text";
 
-pub(crate) const PENDING_PREVIEW: &str = "status_state='input_required' AND notified_at IS NULL";
+const POLLABLE: &str = "status_state IN ('queued', 'manual_only')";
+const QUEUED_HEAD: &str = "SELECT message_id FROM messages WHERE to_member_id=?1 AND status_state='queued' ORDER BY created_at, message_id LIMIT 1";
 
 pub(crate) fn map_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRecord> {
     Ok(MessageRecord {
@@ -78,32 +80,61 @@ pub(crate) fn insert_message_validated(
     }
 
     let now = now_stamp();
-    // A self-send owes no keystroke, so it is settled at insert.
-    let notified_at = (to_member_id == from_member_id).then_some(&now);
-    let message = conn.query_row(
-        &format!("INSERT INTO messages (from_member_id, to_member_id, created_at, status_state, status_timestamp, text, notified_at)
-         VALUES (?1, ?2, ?3, 'input_required', ?3, ?4, ?5) RETURNING {MESSAGE_COLUMNS}"),
-        params![from_member_id, to_member_id, now, text, notified_at],
+    let status = if to_member_id == from_member_id {
+        MessageStatus::ManualOnly
+    } else {
+        MessageStatus::Queued
+    };
+    Ok(conn.query_row(
+        &format!("INSERT INTO messages (from_member_id, to_member_id, created_at, status_state, status_timestamp, text)
+         VALUES (?1, ?2, ?3, ?4, ?3, ?5) RETURNING {MESSAGE_COLUMNS}"),
+        params![from_member_id, to_member_id, now, status.as_str(), text],
         map_message_row,
-    )?;
-    Ok(message)
+    )?)
 }
 
-pub(crate) fn oldest_pending_preview(
+pub(crate) fn oldest_queued_message(
     conn: &Connection,
     member_id: i64,
 ) -> Result<Option<MessageRecord>, CafleetError> {
     conn.query_row(
-        &format!(
-            "SELECT {MESSAGE_COLUMNS} FROM messages \
-             WHERE to_member_id=?1 AND {PENDING_PREVIEW} \
-             ORDER BY created_at, message_id LIMIT 1"
-        ),
+        &format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE message_id=({QUEUED_HEAD})"),
         [member_id],
         map_message_row,
     )
     .optional()
     .map_err(CafleetError::from)
+}
+
+pub(crate) fn queued_head_id(
+    conn: &Connection,
+    member_id: i64,
+) -> Result<Option<i64>, CafleetError> {
+    Ok(conn
+        .query_row(QUEUED_HEAD, [member_id], |row| row.get(0))
+        .optional()?)
+}
+
+pub(crate) fn record_message_write(
+    tx: &rusqlite::Transaction<'_>,
+    message_id: i64,
+    status: MessageStatus,
+    stamp: &str,
+) -> Result<(), CafleetError> {
+    assert!(matches!(
+        status,
+        MessageStatus::Sent | MessageStatus::ManualOnly
+    ));
+    let changed = tx.execute(
+        "UPDATE messages SET status_state=?2, status_timestamp=?3 WHERE message_id=?1 AND status_state='queued'",
+        params![message_id, status.as_str(), stamp],
+    )?;
+    if changed != 1 {
+        return Err(CafleetError::App(
+            "queued message changed during literal write".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn poll_messages(
@@ -115,18 +146,18 @@ pub(crate) fn poll_messages(
         return Err(CafleetError::App(format!("Member {member_id} not found")));
     }
     let pending_ids = tx
-        .prepare(
+        .prepare(&format!(
             "SELECT message_id FROM messages \
-             WHERE to_member_id=?1 AND status_state='input_required' \
+             WHERE to_member_id=?1 AND {POLLABLE} \
              ORDER BY status_timestamp DESC, message_id DESC",
-        )?
+        ))?
         .query_map([member_id], |row| row.get::<_, i64>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     let consumed_at = now_stamp();
     let consumed = {
         let mut consume = tx.prepare(&format!(
             "UPDATE messages SET status_state='completed', status_timestamp=?1 \
-             WHERE message_id=?2 AND status_state='input_required' RETURNING {MESSAGE_COLUMNS}"
+             WHERE message_id=?2 AND {POLLABLE} RETURNING {MESSAGE_COLUMNS}"
         ))?;
         pending_ids
             .into_iter()
@@ -140,6 +171,7 @@ pub(crate) fn poll_messages(
 #[cfg(test)]
 mod tests {
     use crate::broker;
+    use crate::broker::MessageStatus;
     use crate::broker::fleets::test_support::create_fleet_fixture;
     use crate::broker::members::test_support::register;
     use crate::broker::messaging::*;
@@ -182,7 +214,7 @@ mod tests {
             (first.from_member_id, first.to_member_id),
             (director, worker)
         );
-        assert_eq!(first.status, crate::broker::MessageStatus::InputRequired);
+        assert_eq!(first.status, MessageStatus::Queued);
         assert_eq!(first.created_at, first.status_timestamp);
         assert_eq!(get_message(&conn, first.message_id).unwrap(), first);
 
@@ -199,7 +231,6 @@ mod tests {
             "poll returns the post-consumption records newest first with one consumption time"
         );
         assert_eq!(polled[1].text, text);
-        assert_eq!(notified_at(&conn, first.message_id), None);
         for record in &polled {
             assert_eq!(get_message(&conn, record.message_id).unwrap(), *record);
         }
@@ -222,7 +253,7 @@ mod tests {
         let message = send_message(&mut conn, director, worker, "held").unwrap();
         let error = poll_messages(&conn, 999).unwrap_err();
         assert_eq!(error.message(), "Member 999 not found");
-        assert_eq!(status_state(&conn, message.message_id), "input_required");
+        assert_eq!(status_state(&conn, message.message_id), "queued");
         conn.execute(
             "UPDATE members SET status='deregistered' WHERE member_id=?1",
             [worker],
@@ -230,7 +261,7 @@ mod tests {
         .unwrap();
         let error = poll_messages(&conn, worker).unwrap_err();
         assert_eq!(error.message(), format!("Member {worker} not found"));
-        assert_eq!(status_state(&conn, message.message_id), "input_required");
+        assert_eq!(status_state(&conn, message.message_id), "queued");
         assert!(conn.is_autocommit());
     }
 
@@ -259,7 +290,7 @@ mod tests {
             "the failed poll releases its transaction"
         );
         for message in [&first, &second] {
-            assert_eq!(status_state(&conn, message.message_id), "input_required");
+            assert_eq!(status_state(&conn, message.message_id), "queued");
         }
         conn.execute_batch("DROP TRIGGER reject_second_consumption")
             .unwrap();
@@ -267,7 +298,7 @@ mod tests {
     }
 
     #[test]
-    fn a_poll_holds_the_write_lock_from_selection_through_consumption() {
+    fn a_poll_holds_the_write_lock_and_removes_the_queued_head() {
         use rusqlite::hooks::AuthAction;
         use rusqlite::hooks::AuthContext;
         use rusqlite::hooks::Authorization;
@@ -279,8 +310,12 @@ mod tests {
         let (fleet, director) = create_fleet_fixture(&mut conn, "poll-race");
         let worker = register(&mut conn, fleet, "worker", Some("%2"));
         let message = send_message(&mut conn, director, worker, "only once").unwrap();
-        let other = second_connection(&conn);
+        let mut other = second_connection(&conn);
         other.busy_timeout(std::time::Duration::ZERO).unwrap();
+        assert_eq!(
+            oldest_queued_message(&other, worker).unwrap(),
+            Some(message.clone())
+        );
         let rival = Arc::new(Mutex::new(None));
         let observed = Arc::clone(&rival);
         let mut intercepted = false;
@@ -295,7 +330,11 @@ mod tests {
                 )
             {
                 intercepted = true;
-                *observed.lock().unwrap() = Some(poll_messages(&other, worker));
+                *observed.lock().unwrap() = Some(
+                    other
+                        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                        .map(|_| ()),
+                );
             }
             Authorization::Allow
         }))
@@ -303,16 +342,73 @@ mod tests {
         let polled = poll_messages(&conn, worker).unwrap();
         conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
             .unwrap();
-        let rival = rival.lock().unwrap().take().expect("the rival poll ran");
-        assert!(
-            rival.is_err(),
-            "a rival poll during the selection cannot take the write lock: {rival:?}"
+        let rival = rival.lock().unwrap().take().expect("the rival writer ran");
+        assert_eq!(
+            rival.unwrap_err().sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
         );
         assert_eq!(
             polled.iter().map(|m| m.message_id).collect::<Vec<_>>(),
             [message.message_id]
         );
         assert_eq!(status_state(&conn, message.message_id), "completed");
+        let mut writer = second_connection(&conn);
+        let tx = writer
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        assert!(oldest_queued_message(&tx, worker).unwrap().is_none());
+    }
+
+    #[test]
+    fn poll_rechecks_recovery_eligibility_after_a_write_transaction_commits() {
+        let dir = TempDir::new().unwrap();
+        let mut conn = initialized_file_conn(&dir);
+        let (fleet, director) = create_fleet_fixture(&mut conn, "write-race");
+        let worker = register(&mut conn, fleet, "worker", Some("%2"));
+        let poller = second_connection(&conn);
+        poller.busy_timeout(std::time::Duration::ZERO).unwrap();
+
+        for (disposition, recoverable) in [
+            (MessageStatus::Sent, false),
+            (MessageStatus::ManualOnly, true),
+        ] {
+            let message = send_message(&mut conn, director, worker, disposition.as_str()).unwrap();
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            assert_eq!(
+                oldest_queued_message(&tx, worker).unwrap(),
+                Some(message.clone()),
+                "{disposition:?}"
+            );
+            record_message_write(
+                &tx,
+                message.message_id,
+                disposition,
+                "2026-01-01T00:00:02+00:00",
+            )
+            .unwrap();
+            assert!(poll_messages(&poller, worker).is_err(), "{disposition:?}");
+            tx.commit().unwrap();
+            let records = poll_messages(&poller, worker).unwrap();
+            if recoverable {
+                assert_eq!(records.len(), 1, "{disposition:?}");
+                assert_eq!(
+                    records[0],
+                    consumed(&message, &records[0].status_timestamp),
+                    "{disposition:?}"
+                );
+            } else {
+                assert!(records.is_empty(), "{disposition:?}");
+                let record = get_message(&poller, message.message_id).unwrap();
+                assert_eq!(record.status, MessageStatus::Sent, "{disposition:?}");
+                assert_eq!(
+                    record.status_timestamp, "2026-01-01T00:00:02+00:00",
+                    "{disposition:?}"
+                );
+                assert_eq!(record.text, message.text, "{disposition:?}");
+            }
+        }
     }
 
     #[test]
@@ -418,20 +514,21 @@ mod tests {
     }
 
     #[test]
-    fn self_and_pending_placement_messages_have_distinct_preview_states() {
+    fn self_sends_are_manual_only_and_pending_placement_messages_are_queued() {
         let dir = tempfile::tempdir().unwrap();
         let mut conn = initialized_file_conn(&dir);
-        let (fleet, director) = create_fleet_fixture(&mut conn, "preview");
+        let (fleet, director) = create_fleet_fixture(&mut conn, "placement");
         let pending = register(&mut conn, fleet, "pending", None);
         let own = send_message(&mut conn, director, director, "self").unwrap();
         let assignment = send_message(&mut conn, director, pending, "pending").unwrap();
         assert_eq!(own.created_at, own.status_timestamp);
-        assert_eq!(
-            notified_at(&conn, own.message_id),
-            Some(own.created_at.clone())
-        );
-        assert_eq!(notified_at(&conn, assignment.message_id), None);
+        assert_eq!(own.status, MessageStatus::ManualOnly);
+        assert_eq!(assignment.status, MessageStatus::Queued);
+        assert_eq!(assignment.created_at, assignment.status_timestamp);
         assert_eq!(get_message(&conn, own.message_id).unwrap(), own);
+        assert!(oldest_queued_message(&conn, director).unwrap().is_none());
+        let own_poll = poll_messages(&conn, director).unwrap();
+        assert_eq!(own_poll, [consumed(&own, &own_poll[0].status_timestamp)]);
         assert_eq!(
             poll_messages(&conn, pending)
                 .unwrap()
@@ -478,33 +575,31 @@ mod tests {
         let mut conn = initialized_file_conn(&dir);
         let (_, director) = create_fleet_fixture(&mut conn, "corrupt");
         let message = send_message(&mut conn, director, director, "body").unwrap();
-        conn.execute(
-            "UPDATE messages SET status_state='corrupt' WHERE message_id=?1",
-            [message.message_id],
-        )
-        .unwrap();
+        let corrupt_status = |conn: &Connection| {
+            conn.execute(
+                "UPDATE messages SET status_state='corrupt' WHERE message_id=?1",
+                [message.message_id],
+            )
+        };
+        assert!(corrupt_status(&conn).is_err());
+        conn.pragma_update(None, "ignore_check_constraints", true)
+            .unwrap();
+        corrupt_status(&conn).unwrap();
         assert!(
             matches!(get_message(&conn, message.message_id), Err(CafleetError::InvalidStoredValue { field, value }) if field == "messages.status_state" && value == "corrupt")
         );
         assert!(poll_messages(&conn, director).unwrap().is_empty());
         conn.execute(
-            "UPDATE messages SET status_state='input_required', text=X'00' WHERE message_id=?1",
+            "UPDATE messages SET status_state='manual_only', text=X'00' WHERE message_id=?1",
             [message.message_id],
         )
         .unwrap();
+        conn.pragma_update(None, "ignore_check_constraints", false)
+            .unwrap();
         assert!(get_message(&conn, message.message_id).is_err());
         assert!(poll_messages(&conn, director).is_err());
-        assert_eq!(status_state(&conn, message.message_id), "input_required");
+        assert_eq!(status_state(&conn, message.message_id), "manual_only");
         assert!(conn.is_autocommit());
-    }
-
-    fn notified_at(conn: &rusqlite::Connection, message_id: i64) -> Option<String> {
-        conn.query_row(
-            "SELECT notified_at FROM messages WHERE message_id=?1",
-            [message_id],
-            |row| row.get(0),
-        )
-        .unwrap()
     }
 
     #[test]
@@ -527,6 +622,11 @@ mod tests {
         conn.execute("UPDATE messages SET status_timestamp='2026-02-01T00:00:00+00:00',created_at='2020-01-01T00:00:00+00:00' WHERE message_id IN (?1,?2)",
             rusqlite::params![ids[0], ids[1]]).unwrap();
         conn.execute("UPDATE messages SET status_timestamp='2026-01-01T00:00:00+00:00',created_at='2099-01-01T00:00:00+00:00' WHERE message_id=?1", [ids[2]]).unwrap();
+        conn.execute(
+            "UPDATE messages SET status_state='manual_only' WHERE message_id=?1",
+            [ids[1]],
+        )
+        .unwrap();
         let rows = broker::poll_messages(&conn, worker).unwrap();
         assert_eq!(
             rows.iter().map(|row| row.message_id).collect::<Vec<_>>(),
@@ -575,10 +675,10 @@ mod tests {
     }
 
     #[test]
-    fn oldest_pending_preview_uses_creation_order_and_skips_consumed_and_notified_rows() {
+    fn queued_head_uses_creation_order_then_ascending_id_and_skips_other_states() {
         let dir = TempDir::new().unwrap();
         let mut conn = initialized_file_conn(&dir);
-        let (fleet, director) = create_fleet_fixture(&mut conn, "preview");
+        let (fleet, director) = create_fleet_fixture(&mut conn, "queue");
         let worker = register(&mut conn, fleet, "worker", None);
         let mut ids = vec![
             broker::send_message(&mut conn, director, worker, "consumed")
@@ -586,7 +686,7 @@ mod tests {
                 .message_id,
         ];
         assert_eq!(broker::poll_messages(&conn, worker).unwrap().len(), 1);
-        for text in ["notified", "oldest", "newest"] {
+        for text in ["sent", "manual only", "newest", "oldest", "tied"] {
             ids.push(
                 broker::send_message(&mut conn, director, worker, text)
                     .unwrap()
@@ -594,18 +694,24 @@ mod tests {
             );
         }
         conn.execute(
-            "UPDATE messages SET notified_at='2026-10-23T00:00:00+00:00' WHERE message_id=?1",
-            [ids[1]],
+            "UPDATE messages SET status_state=CASE message_id WHEN ?1 THEN 'sent' ELSE 'manual_only' END
+             WHERE message_id IN (?1,?2)",
+            params![ids[1], ids[2]],
         )
         .unwrap();
-        conn.execute_batch("UPDATE messages SET created_at='2026-01-01T00:00:00+00:00', status_timestamp='2099-01-01T00:00:00+00:00' WHERE message_id=3;
-            UPDATE messages SET created_at='2026-02-01T00:00:00+00:00', status_timestamp='2020-01-01T00:00:00+00:00' WHERE message_id=4;").unwrap();
+        conn.execute(
+            "UPDATE messages SET created_at=CASE WHEN message_id IN (?1,?2,?3) THEN '2020-01-01T00:00:00+00:00'
+                WHEN message_id=?4 THEN '2026-02-01T00:00:00+00:00' ELSE '2026-01-01T00:00:00+00:00' END,
+             status_timestamp=CASE WHEN message_id=?5 THEN '2099-01-01T00:00:00+00:00' ELSE '2020-01-01T00:00:00+00:00' END",
+            params![ids[0], ids[1], ids[2], ids[3], ids[4]],
+        )
+        .unwrap();
         assert_eq!(
-            broker::oldest_pending_preview(&conn, worker)
+            oldest_queued_message(&conn, worker)
                 .unwrap()
                 .unwrap()
                 .message_id,
-            ids[2]
+            ids[4]
         );
     }
 }

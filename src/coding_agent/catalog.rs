@@ -796,7 +796,6 @@ pub(super) struct EditorTextEvidence {
 #[derive(Debug, Clone)]
 struct MeasuredEditor {
     mode: ComposerMode,
-    cursor_at_end: bool,
     visible: Vec<Segment>,
     collapsed: Option<Vec<Segment>>,
     trailing_blank_rows: usize,
@@ -809,7 +808,6 @@ struct MeasuredEditor {
 
 struct EditorRow {
     payload: String,
-    cursor_at_end: bool,
     remaining: usize,
     painted_remaining: usize,
     first_cell_width: usize,
@@ -876,6 +874,7 @@ enum Segment {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TextItem {
     Char(char),
+    #[cfg(test)]
     /// A word-wrap row break, which can hide consecutive literal spaces.
     Break,
     RowJoin {
@@ -913,6 +912,7 @@ fn match_text_item(
             .filter(|&at| literal.get(at) == Some(&character))
             .map(|at| at + 1)
             .collect(),
+        #[cfg(test)]
         TextItem::Break => {
             let mut joined = BTreeSet::new();
             for at in positions {
@@ -961,21 +961,6 @@ fn match_text_item(
             joined
         }
     }
-}
-
-pub(super) fn matches_word_wrapped_rows(literal: &str, rows: &[&str]) -> bool {
-    let literal = literal.chars().collect::<Vec<_>>();
-    let items = rows.iter().enumerate().flat_map(|(index, row)| {
-        (index > 0)
-            .then_some(TextItem::Break)
-            .into_iter()
-            .chain(row.chars().map(TextItem::Char))
-    });
-    items
-        .fold(BTreeSet::from([0]), |positions, item| {
-            match_text_item(&literal, positions, item, false)
-        })
-        .contains(&literal.len())
 }
 
 /// The offset where `regex` matches `text` when the match starts at offset 0.
@@ -1102,7 +1087,6 @@ impl ComposerTextSpec {
             explicit_scroll: evidence.scrolled,
             measured: Some(MeasuredEditor {
                 mode: evidence.mode,
-                cursor_at_end: final_row.cursor_at_end,
                 visible,
                 collapsed,
                 trailing_blank_rows,
@@ -1244,9 +1228,6 @@ impl ComposerTextSpec {
         payload.extend(std::iter::repeat_n(' ', proven_end - rendered_end));
         Some(EditorRow {
             payload,
-            cursor_at_end: screen
-                .cursor
-                .is_some_and(|(y, x)| y == row && usize::from(x) == proven_end),
             remaining: text_end.saturating_sub(proven_end),
             painted_remaining: (payload_start + painted_width).saturating_sub(proven_end),
             first_cell_width,
@@ -1448,12 +1429,6 @@ impl ComposerText {
 }
 
 impl ComposerText {
-    pub(super) fn cursor_at_end(&self) -> bool {
-        self.measured
-            .as_ref()
-            .is_some_and(|editor| editor.cursor_at_end)
-    }
-
     pub(super) fn chat_text(&self) -> Option<String> {
         let measured = self.measured.as_ref()?;
         if measured.mode != ComposerMode::Chat
@@ -1487,6 +1462,7 @@ impl ComposerText {
                     ..
                 } if word_width >= remaining => text.push(' '),
                 TextItem::RowJoin { .. } => text.push('\n'),
+                #[cfg(test)]
                 TextItem::Break => return None,
             }
         }
@@ -2860,6 +2836,16 @@ pub(crate) struct ComposerPlan {
 }
 
 impl ComposerPlan {
+    pub(crate) const MAX_PAYLOAD_BYTES: usize = 65536;
+
+    pub(crate) fn max_literal_bytes(&self, framing: LiteralFraming) -> usize {
+        let markers = match framing {
+            LiteralFraming::Plain => 0,
+            LiteralFraming::BracketedPaste => 12,
+        };
+        Self::MAX_PAYLOAD_BYTES - self.operation.prefix().len() - self.submit.len() - markers
+    }
+
     pub(crate) fn submit(&self) -> &[u8] {
         &self.submit
     }
@@ -2909,14 +2895,12 @@ impl ComposerPlan {
 
     fn encode(&self, literal: &str) -> std::result::Result<Vec<u8>, CafleetError> {
         let prefix = self.operation.prefix();
-        let size = prefix
-            .len()
-            .checked_add(literal.len())
-            .and_then(|size| size.checked_add(self.submit.len()))
-            .filter(|size| *size <= 65536)
-            .ok_or_else(|| {
-                CafleetError::App("native composer payload exceeds 65536 bytes".into())
-            })?;
+        if literal.len() > self.max_literal_bytes(LiteralFraming::Plain) {
+            return Err(CafleetError::App(
+                "native composer payload exceeds 65536 bytes".into(),
+            ));
+        }
+        let size = prefix.len() + literal.len() + self.submit.len();
         let mut bytes = Vec::with_capacity(size);
         bytes.extend_from_slice(prefix);
         bytes.extend_from_slice(literal.as_bytes());
@@ -2936,11 +2920,7 @@ impl ComposerPlan {
                     "native composer plan requires plain literal framing".into(),
                 ));
             }
-            if encoded
-                .len()
-                .checked_add(12)
-                .is_none_or(|size| size > 65536)
-            {
+            if literal.len() > self.max_literal_bytes(framing) {
                 return Err(CafleetError::App(
                     "native composer payload exceeds 65536 bytes".into(),
                 ));
@@ -4307,8 +4287,11 @@ pub(crate) mod test_support {
         .map_err(|cause| invalid(cause.to_string()))
     }
 
-    /// A `composer_empty` geometry hold classifies as `composer_empty`, and the rung selector
-    /// fits no rung of the shortest message, so it fits none of any message.
+    pub(super) const SHORTEST_MESSAGE_FORMS: [&str; 2] = [
+        "[cafleet #1 from #1] resume your work if something was running | body: x",
+        "[cafleet #1 from #1] resume your work if something was running | fetch: cafleet message show 1 --json",
+    ];
+
     fn validate_composer_empty_hold(
         id: &str,
         file: &Value,
@@ -4326,11 +4309,13 @@ pub(crate) mod test_support {
             &file["profile"]["capabilities"]["composer"]["submission"]["prompt"]["literal_framing"],
         )
         .map_err(|cause| invalid(cause.to_string()))?;
-        let shortest = crate::broker::MessageRecord::fixture(1, 1, 1, "x");
         require(
-            crate::runtime::preview::select_rung(&shortest, live, framing, &|_| true)
-                == crate::runtime::preview::RungSelection::ComposerTooSmall,
-            &format!("geometry_hold fixture {id} fits a preview rung"),
+            !live.is_some_and(|live| {
+                SHORTEST_MESSAGE_FORMS
+                    .iter()
+                    .any(|literal| live.fits_visible(literal, framing, Headroom::Zero))
+            }),
+            &format!("geometry_hold fixture {id} fits a message literal"),
         )
     }
 
@@ -12732,7 +12717,6 @@ mod tests {
     mod geometry_matrix {
         use crate::coding_agent::catalog::tests::composer_text::*;
         use crate::coding_agent::catalog::tests::*;
-        use crate::runtime::preview::minimal_preview_line;
 
         /// The box composer fitted with a 2-cell margin, a fixed 7-row window and one reserved
         /// row, with a 5x40 minimum and room for a full window above its footer.
@@ -12791,15 +12775,10 @@ mod tests {
                 .collect()
         }
 
-        /// Whether the minimal rung of a one-digit message fits `visible` rows of `width` cells,
-        /// which makes the size typeable.
         fn typeable(width: usize, visible: usize) -> bool {
-            let message = crate::broker::MessageRecord::fixture(1, 1, 1, "x");
-            minimal_preview_line(&message)
-                .chars()
-                .count()
-                .div_ceil(width)
-                <= visible
+            crate::coding_agent::catalog::test_support::SHORTEST_MESSAGE_FORMS
+                .iter()
+                .any(|literal| literal.len().div_ceil(width) <= visible)
         }
 
         /// The cited screens of one matrix cell, keyed by kind.
@@ -13410,21 +13389,21 @@ mod tests {
         }
 
         #[test]
-        fn a_composer_empty_hold_classifies_empty_and_fits_no_rung() {
+        fn a_composer_empty_hold_classifies_empty_and_fits_neither_message_form() {
             accepted(
                 &with_screen(painted_box(2, 10, "> ", json!([hold("composer_empty")]))),
-                "a 2x10 box whose one text row holds no minimal rung",
+                "a 2x10 box whose one text row is too narrow for a message",
             );
             for (name, screen, expected) in [
                 (
-                    "a 24x80 box fits the minimal rung",
+                    "a 24x80 box fits a body form in one row",
                     painted_box(24, 80, "> ", json!([hold("composer_empty")])),
-                    format!("geometry_hold fixture {SCREEN} fits a preview rung"),
+                    format!("geometry_hold fixture {SCREEN} fits a message literal"),
                 ),
                 (
-                    "a 3x10 box fits the minimal rung on two rows",
-                    painted_box(3, 10, "> ", json!([hold("composer_empty")])),
-                    format!("geometry_hold fixture {SCREEN} fits a preview rung"),
+                    "a 3x64 box fits a body form on two rows",
+                    painted_box(3, 64, "> ", json!([hold("composer_empty")])),
+                    format!("geometry_hold fixture {SCREEN} fits a message literal"),
                 ),
                 (
                     "a typed composer is no empty-composer hold",
@@ -13825,15 +13804,15 @@ mod tests {
         }
 
         #[test]
-        fn a_plain_byte_limit_counts_the_utf8_bytes_of_a_compact_preview() {
+        fn a_plain_byte_limit_counts_utf8_bytes() {
             let catalog = delivery(&director_definition(
                 json!({"unit":"bytes","max":1024}),
                 json!({"repeat":"a","count":1024,"prefix":""}),
             ));
             let delivery = catalog.director_profile(CodingAgent::Codex).unwrap();
-            let compact = format!("{}…", "x".repeat(1021));
-            assert!(delivery.plain_literal_allowed(&compact));
-            assert!(!delivery.plain_literal_allowed(&format!("{compact}.")));
+            let literal = format!("{}…", "x".repeat(1021));
+            assert!(delivery.plain_literal_allowed(&literal));
+            assert!(!delivery.plain_literal_allowed(&format!("{literal}.")));
         }
 
         #[test]

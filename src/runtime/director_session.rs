@@ -25,8 +25,7 @@ pub(crate) struct Sample {
     pub(crate) state: &'static str,
     pub(crate) reason: &'static str,
     pub(crate) message_id: Option<i64>,
-    pub(crate) submit_attempts: u8,
-    pub(crate) uncertainty: Option<(&'static str, i64)>,
+    pub(crate) uncertain_message_id: Option<i64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -170,10 +169,6 @@ impl Session {
                 .is_alive()?,
             "native Director exited",
         )?;
-        self.settlement_binding(conn)
-    }
-
-    pub(super) fn settlement_binding(&self, conn: &Connection) -> Result<Option<Binding>> {
         let (session, fleet) = Self::read(conn, &self.runner)?;
         ensure(self == &session, "Director session identity changed")?;
         let Some(fleet_id) = fleet else {
@@ -206,14 +201,13 @@ impl Session {
         ensure_same_database(conn, &self.database)?;
         let changed = conn.execute(
             "UPDATE director_sessions SET observed_at=?3,rows=?4,columns=?5,min_rows=?6,min_columns=?7,
-             delivery_state=?8,reason=?9,message_id=?10,submit_attempts=?11,
-             last_uncertain_at=CASE WHEN ?12 IS NOT NULL THEN ?3 ELSE last_uncertain_at END,
-             last_uncertain_reason=CASE WHEN ?12 IS NOT NULL THEN ?12 ELSE last_uncertain_reason END,
-             last_uncertain_message_id=CASE WHEN ?12 IS NOT NULL THEN ?13 ELSE last_uncertain_message_id END
+             delivery_state=?8,reason=?9,message_id=?10,
+             last_uncertain_at=CASE WHEN ?11 IS NOT NULL THEN ?3 ELSE last_uncertain_at END,
+             last_uncertain_message_id=COALESCE(?11,last_uncertain_message_id)
              WHERE session_id=?1 AND fleet_id=?2",
             params![self.id,binding.fleet_id,crate::time::now_stamp(),sample.size.rows,sample.size.cols,
                 sample.minimum.map(|s| s.rows),sample.minimum.map(|s| s.cols),sample.state,sample.reason,
-                sample.message_id,sample.submit_attempts,sample.uncertainty.map(|x| x.0),sample.uncertainty.map(|x| x.1)],
+                sample.message_id,sample.uncertain_message_id],
         )?;
         ensure(
             changed == 1,

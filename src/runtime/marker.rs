@@ -1,12 +1,12 @@
 use super::{PtyIo, Result, ScreenSnapshot, Transport, ensure, error, io_error, nap_until};
+use crate::coding_agent::catalog::LiteralFraming;
 use std::time::{Duration, Instant};
 
-pub(super) const PREFIX: &str = "[cafleet #";
 const QUIET: Duration = Duration::from_secs(1);
-const CLEAR: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Activity {
+    editor: u64,
     keyboard: u64,
     pointer: u64,
     submit: u64,
@@ -16,6 +16,7 @@ struct Activity {
 impl Activity {
     fn read(io: &Transport) -> Self {
         Self {
+            editor: io.editor_input_generation(),
             keyboard: io.human_generation(),
             pointer: io.pointer_generation(),
             submit: io.manual_submit_generation(),
@@ -25,112 +26,114 @@ impl Activity {
 }
 
 #[derive(PartialEq, Eq)]
-struct Draft {
-    text: String,
+struct Cursor {
     rows: u16,
     cols: u16,
-    cursor: Option<(u16, u16)>,
+    position: (u16, u16),
     alternate: Option<bool>,
 }
 
 pub(super) struct Marker {
-    exact_only: bool,
+    staged: Option<Staged>,
+    fenced: bool,
+}
+
+struct Staged {
+    message_id: i64,
+    literal: String,
+    framing: LiteralFraming,
     armed: bool,
-    occupied: bool,
-    rendered: bool,
-    suppressed: bool,
-    expected: Option<String>,
-    activity: Option<Activity>,
-    quiet: Option<(Draft, Instant)>,
-    empty: Option<Instant>,
+    can_release: bool,
+    verified_chat_seq: Option<u64>,
+    after_output: u64,
+    activity: Activity,
+    quiet: Option<(Cursor, Instant)>,
     attempts: u8,
-    last_attempt: Option<Instant>,
 }
 
 impl Marker {
     pub(super) fn new() -> Self {
         Self {
-            exact_only: false,
-            armed: false,
-            occupied: false,
-            rendered: false,
-            suppressed: false,
-            expected: None,
-            activity: None,
-            quiet: None,
-            empty: None,
-            attempts: 0,
-            last_attempt: None,
-        }
-    }
-
-    pub(super) fn director() -> Self {
-        Self {
-            exact_only: true,
-            ..Self::new()
+            staged: None,
+            fenced: false,
         }
     }
 
     pub(super) fn expected(&self) -> Option<&str> {
-        self.expected.as_deref()
+        self.staged.as_ref().map(|draft| draft.literal.as_str())
+    }
+
+    pub(super) fn message_id(&self) -> Option<i64> {
+        self.staged.as_ref().map(|draft| draft.message_id)
     }
 
     pub(super) fn busy(&self) -> bool {
-        self.occupied
-    }
-    pub(super) fn blocked(&self) -> bool {
-        self.suppressed
-    }
-    pub(super) fn attempts(&self) -> u8 {
-        self.attempts
+        self.staged.is_some()
     }
 
-    pub(super) fn stage(&mut self, literal: &str, transport: &Transport) {
-        self.stage_after("", literal, transport);
+    pub(super) fn requires_paste(&self) -> bool {
+        self.staged
+            .as_ref()
+            .is_some_and(|draft| draft.framing == LiteralFraming::BracketedPaste)
     }
 
-    pub(super) fn stage_after(&mut self, prefix: &str, literal: &str, transport: &Transport) {
-        assert!(!self.busy(), "preview would overlap an occupied editor");
-        assert!(
-            prefix.is_empty() || self.exact_only,
-            "appending requires exact verification"
-        );
-        assert!(
-            literal.starts_with(PREFIX),
-            "preview must start with the reserved marker"
-        );
-        *self = Self {
-            exact_only: self.exact_only,
+    pub(super) fn stage(
+        &mut self,
+        message_id: i64,
+        literal: &str,
+        transport: &Transport,
+        framing: LiteralFraming,
+    ) {
+        assert!(!self.busy(), "message would overlap an occupied editor");
+        self.staged = Some(Staged {
+            message_id,
+            literal: literal.into(),
+            framing,
             armed: true,
-            occupied: true,
-            expected: Some(format!("{prefix}{literal}")),
-            activity: Some(Activity::read(transport)),
-            ..Self::new()
-        };
+            can_release: false,
+            verified_chat_seq: Some(transport.screen_seq()),
+            after_output: transport.screen_seq(),
+            activity: Activity::read(transport),
+            quiet: None,
+            attempts: 0,
+        });
     }
 
-    pub(super) fn suppress(&mut self) {
-        self.occupied = true;
-        self.suppressed = true;
-        self.quiet = None;
+    pub(super) fn cancel(&mut self) {
+        if let Some(draft) = self.staged.as_mut() {
+            draft.armed = false;
+            draft.quiet = None;
+        }
     }
 
-    pub(super) fn released(&mut self) {
-        *self = Self {
-            exact_only: self.exact_only,
-            armed: true,
-            activity: self.activity,
-            ..Self::new()
-        };
+    pub(super) fn reset_quiet(&mut self) {
+        if let Some(draft) = self.staged.as_mut() {
+            draft.verified_chat_seq = None;
+            draft.quiet = None;
+        }
     }
 
-    pub(super) fn attempt(&mut self, now: Instant, proven_unwritten: bool) {
-        assert!(self.attempts < 2 && !self.suppressed);
-        self.attempts += 1;
-        self.last_attempt = Some(now);
-        self.quiet = None;
-        if !proven_unwritten || self.attempts == 2 {
-            self.suppress();
+    pub(super) fn fence(&mut self) {
+        self.cancel();
+        self.fenced = true;
+    }
+
+    pub(super) fn fenced(&self) -> bool {
+        self.fenced
+    }
+
+    pub(super) fn attempt(&mut self, transport: &Transport, proven_unwritten: bool) {
+        let draft = self
+            .staged
+            .as_mut()
+            .expect("Enter requires a staged message");
+        assert!(draft.armed && draft.attempts < 2);
+        draft.attempts += 1;
+        draft.quiet = None;
+        draft.armed = proven_unwritten && draft.attempts < 2;
+        if !proven_unwritten {
+            draft.can_release = true;
+            draft.after_output = transport.screen_seq();
         }
     }
 
@@ -141,70 +144,67 @@ impl Marker {
         screen: &ScreenSnapshot,
         text: Option<&str>,
     ) -> bool {
+        let Some(draft) = self.staged.as_mut() else {
+            return false;
+        };
         let activity = Activity::read(transport);
-        if let Some(previous) = self.activity.replace(activity)
-            && previous != activity
-        {
-            self.quiet = None;
-            self.empty = None;
-            if previous.submit != activity.submit && self.occupied {
-                self.suppress();
+        if draft.activity != activity {
+            draft.quiet = None;
+            if draft.activity.editor != activity.editor || draft.activity.submit != activity.submit
+            {
+                draft.armed = false;
             }
+            if draft.activity.submit != activity.submit
+                && text.is_some()
+                && draft.verified_chat_seq.is_some()
+                && draft.verified_chat_seq == transport.manual_output_boundary()
+            {
+                draft.can_release = true;
+            }
+            draft.activity = activity;
         }
         let Some(text) = text
             .filter(|_| !transport.manual_input_pending() && transport.preview_screen_current())
         else {
-            self.quiet = None;
-            self.empty = None;
+            draft.verified_chat_seq = None;
+            draft.quiet = None;
             return false;
         };
+        draft.verified_chat_seq = Some(screen.screen_seq);
+        if screen.screen_seq <= draft.after_output {
+            return false;
+        }
         if text.is_empty() {
-            self.quiet = None;
-            if !self.occupied {
-                self.armed = true;
-                self.rendered = false;
-            } else if self.rendered && now.duration_since(*self.empty.get_or_insert(now)) >= CLEAR {
-                self.released();
+            draft.quiet = None;
+            if draft.can_release {
+                self.staged = None;
             }
             return false;
         }
-        self.empty = None;
-        self.rendered = true;
-        let matches = if self.exact_only {
-            self.expected() == Some(text)
-        } else {
-            text.starts_with(PREFIX)
+        draft.can_release = true;
+        if draft.literal != text {
+            if !draft.literal.starts_with(text) {
+                draft.armed = false;
+            }
+            draft.quiet = None;
+            return false;
+        }
+        let Some(position) = screen.cursor.filter(|_| draft.armed) else {
+            draft.quiet = None;
+            return false;
         };
-        if !self.armed || self.suppressed || !matches {
-            self.quiet = None;
-            return false;
-        }
-        self.occupied = true;
-        if !self.exact_only
-            && let Some(expected) = &self.expected
-        {
-            if expected.len() > text.len() && expected.starts_with(text) {
-                self.quiet = None;
-                return false;
-            }
-            self.expected = None;
-        }
-        let draft = Draft {
-            text: text.into(),
+        let cursor = Cursor {
             rows: screen.rows,
             cols: screen.cols,
-            cursor: screen.cursor,
+            position,
             alternate: screen.alternate_screen,
         };
-        if let Some((previous, since)) = &self.quiet
-            && *previous == draft
+        if let Some((previous, since)) = &draft.quiet
+            && *previous == cursor
         {
-            return now.duration_since(*since) >= QUIET
-                && self
-                    .last_attempt
-                    .is_none_or(|last| now.duration_since(last) >= QUIET);
+            return now.duration_since(*since) >= QUIET;
         }
-        self.quiet = Some((draft, now));
+        draft.quiet = Some((cursor, now));
         false
     }
 }
@@ -244,61 +244,151 @@ pub(super) fn close_paste(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::transport::test_support::{FakeDisplay, FakeInput, FakePty, Observer};
     use crate::runtime::{TerminalSize, TransportLimits, test_support::virtual_clock};
     use crate::time::Clock;
+    use std::sync::Arc;
+
+    const LITERAL: &str =
+        "[cafleet #42 from #2] resume your work if something was running | body: hello";
+
+    struct Editor {
+        clock: Arc<crate::time::test_support::TestClock>,
+        io: Transport,
+        marker: Marker,
+    }
+
+    impl Editor {
+        fn new() -> Self {
+            let clock = virtual_clock();
+            let io = Transport::new(
+                TerminalSize { rows: 20, cols: 80 },
+                TransportLimits {
+                    input_bytes: 1024,
+                    display_bytes: 1024,
+                    bytes_per_tick: 128,
+                },
+                clock.clone(),
+            )
+            .unwrap();
+            Self {
+                clock,
+                io,
+                marker: Marker::new(),
+            }
+        }
+
+        fn paint(&mut self) {
+            self.io
+                .tick(
+                    &mut FakeInput::default(),
+                    &mut FakePty::new(b"\x1b[2J\x1b[H", 128),
+                    &mut FakeDisplay::default(),
+                    &mut Observer::default(),
+                )
+                .unwrap();
+        }
+
+        fn manual_enter(&mut self) {
+            self.io
+                .tick(
+                    &mut FakeInput::new(b"\r", 128),
+                    &mut FakePty::new(b"", 128),
+                    &mut FakeDisplay::default(),
+                    &mut Observer::default(),
+                )
+                .unwrap();
+            assert_eq!(self.io.manual_submit_generation(), 1);
+        }
+
+        fn observe(&mut self, text: Option<&str>, millis: u64) -> bool {
+            self.clock.advance(Duration::from_millis(millis));
+            self.marker
+                .observe(self.clock.now(), &self.io, &self.io.snapshot(), text)
+        }
+    }
 
     #[test]
-    fn marked_drafts_wait_for_quiet_and_rearm_only_after_release() {
-        let clock = virtual_clock();
-        let io = Transport::new(
-            TerminalSize { rows: 20, cols: 80 },
-            TransportLimits {
-                input_bytes: 1024,
-                display_bytes: 1024,
-                bytes_per_tick: 128,
-            },
-            clock.clone(),
-        )
-        .unwrap();
-        let screen = io.snapshot();
-        let literal = "[cafleet #1 from #2] hello";
-        for (text, eligible) in [
-            (literal, true),
-            ("[cafleet #1]", true),
-            ("[cafleet #example", true),
-            (" [cafleet #1]", false),
-            ("> [cafleet #1]", false),
-            ("[CAFLEET #1]", false),
+    fn marker_requires_a_staged_draft_fresh_output_and_a_quiet_chat_editor() {
+        let mut editor = Editor::new();
+        editor.paint();
+        assert!(!editor.observe(Some(LITERAL), 2000));
+        assert!(!editor.marker.busy());
+        editor
+            .marker
+            .stage(42, LITERAL, &editor.io, LiteralFraming::Plain);
+        assert!(!editor.observe(Some(LITERAL), 2000));
+        editor.paint();
+        assert!(!editor.observe(Some(LITERAL), 0));
+        assert!(!editor.observe(None, 900));
+        assert!(!editor.observe(Some(LITERAL), 5000));
+        assert!(!editor.observe(Some(LITERAL), 999));
+        assert!(editor.observe(Some(LITERAL), 1));
+    }
+
+    #[test]
+    fn marker_keeps_an_unseen_draft_occupied_and_disarms_on_edit() {
+        let mut editor = Editor::new();
+        editor
+            .marker
+            .stage(42, LITERAL, &editor.io, LiteralFraming::Plain);
+        for _ in 0..2 {
+            editor.paint();
+            assert!(!editor.observe(Some(""), 2000));
+            assert!(editor.marker.busy());
+        }
+        editor.paint();
+        assert!(!editor.observe(Some(&format!("{LITERAL} edited")), 0));
+        assert!(!editor.observe(Some(LITERAL), 5000));
+        assert!(editor.marker.busy());
+        editor.paint();
+        assert!(!editor.observe(Some(""), 0));
+        assert!(!editor.marker.busy());
+    }
+
+    #[test]
+    fn marker_allows_one_zero_byte_enter_retry_after_another_quiet_second() {
+        let mut editor = Editor::new();
+        editor
+            .marker
+            .stage(42, LITERAL, &editor.io, LiteralFraming::Plain);
+        editor.paint();
+        assert!(!editor.observe(Some(LITERAL), 0));
+        assert!(editor.observe(Some(LITERAL), 1000));
+        editor.marker.attempt(&editor.io, true);
+        assert!(!editor.observe(Some(LITERAL), 0));
+        assert!(!editor.observe(Some(LITERAL), 999));
+        assert!(editor.observe(Some(LITERAL), 1));
+        editor.marker.attempt(&editor.io, true);
+        editor.paint();
+        assert!(!editor.observe(Some(LITERAL), 2000));
+        assert!(!editor.observe(Some(LITERAL), 2000));
+        assert!(editor.marker.busy());
+    }
+
+    #[test]
+    fn manual_enter_releases_an_unseen_message_only_from_verified_chat() {
+        for (name, verify_chat) in [
+            ("verified chat", true),
+            ("dialog after skipped proof", false),
         ] {
-            let mut marker = Marker::new();
-            let tick = |m: &mut Marker, text| m.observe(clock.now(), &io, &screen, Some(text));
-            assert!(!tick(&mut marker, text));
-            assert!(!tick(&mut marker, ""));
-            assert!(!tick(&mut marker, text));
-            clock.advance(QUIET);
-            assert_eq!(tick(&mut marker, text), eligible, "{text}");
+            let mut editor = Editor::new();
+            editor.io.set_preview_submit(b"\r");
+            editor
+                .marker
+                .stage(42, LITERAL, &editor.io, LiteralFraming::Plain);
+            editor.paint();
+            assert!(!editor.observe(Some(""), 0), "{name}");
+            if !verify_chat {
+                editor.marker.reset_quiet();
+            }
+            editor.manual_enter();
+            if !verify_chat {
+                assert!(!editor.observe(None, 0), "{name}");
+            }
+            editor.paint();
+            assert!(!editor.observe(Some(""), 0), "{name}");
+            assert_eq!(editor.marker.busy(), !verify_chat, "{name}");
         }
-        let mut m = Marker::new();
-        m.stage(literal, &io);
-        let see = |m: &mut Marker, text| m.observe(clock.now(), &io, &screen, Some(text));
-        for text in ["", "", "[cafleet #1", "[cafleet #1", literal] {
-            clock.advance(Duration::from_secs(121));
-            assert!(!see(&mut m, text));
-            assert!(m.busy());
-        }
-        clock.advance(QUIET);
-        assert!(see(&mut m, literal));
-        m.attempt(clock.now(), true);
-        assert!(!see(&mut m, literal));
-        clock.advance(QUIET);
-        assert!(see(&mut m, literal));
-        m.attempt(clock.now(), false);
-        clock.advance(QUIET);
-        assert!(!see(&mut m, "[cafleet #1 from #2] hello\n"));
-        assert!(m.blocked());
-        assert!(!see(&mut m, ""));
-        clock.advance(CLEAR);
-        assert!(!see(&mut m, ""));
-        assert!(!m.busy());
     }
 }

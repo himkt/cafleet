@@ -72,7 +72,12 @@ impl MemberKind {
         }
     }
 }
-stored_enum!(MessageStatus, "messages.status_state", {InputRequired => "input_required", Completed => "completed"});
+stored_enum!(MessageStatus, "messages.status_state", {
+    Queued => "queued",
+    Sent => "sent",
+    ManualOnly => "manual_only",
+    Completed => "completed",
+});
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Placement {
@@ -165,7 +170,7 @@ impl MessageRecord {
             from_member_id: from,
             to_member_id: to,
             created_at: Self::FIXTURE_STAMP.into(),
-            status: MessageStatus::InputRequired,
+            status: MessageStatus::Queued,
             status_timestamp: Self::FIXTURE_STAMP.into(),
             text: text.into(),
         }

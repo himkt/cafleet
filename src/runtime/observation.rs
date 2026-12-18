@@ -280,7 +280,6 @@ impl ObservationController {
             .expect("delivery result queue is never poisoned");
         if queue.iter().all(|queued| {
             queued["input_id"] != record["input_id"]
-                || queued["message_id"] != record["message_id"]
                 || queued["blocked_by_input_id"] != record["blocked_by_input_id"]
                 || queued["kind"] != record["kind"]
         }) {
@@ -9700,6 +9699,35 @@ mod tests {
             writer.finish(deadline());
         }
 
+        fn publish_short_input_result(
+            fixture: &mut WriterFixture,
+            controller: &ObservationController,
+        ) {
+            let owner = fixture.fixture.run.owner();
+            let input = storage::test_support::reserve_input(
+                &mut fixture.fixture.conn,
+                &owner,
+                &storage::NewInput {
+                    operation_key: "prompt:stopped-by-short-write".into(),
+                    kind: storage::InputKind::Prompt,
+                    payload_digest: "d".repeat(64),
+                },
+            )
+            .unwrap();
+            storage::record_input_uncertain(
+                &mut fixture.fixture.conn,
+                &owner,
+                input.input_id,
+                storage::StopCause::ShortWrite,
+            )
+            .unwrap();
+            controller.publish_delivery_result(storage::input_delivery_result_cause(
+                input.input_id,
+                "unknown",
+                Some(storage::StopCause::ShortWrite),
+            ));
+        }
+
         #[test]
         fn controller_retains_both_superseded_originals_when_the_first_submit_hits_pressure() {
             let mut fixture = WriterFixture::new();
@@ -9713,19 +9741,7 @@ mod tests {
             let clock = fixture_clock();
             let (mut controller, _child, mut terminal) =
                 started_controller(&mut fixture, &writer, &clock, &catalog);
-            let preview = crate::broker::messaging::insert_message_validated(
-                &fixture.fixture.conn,
-                fixture.fixture.run.director_member_id,
-                fixture.fixture.run.member_id,
-                "preview",
-            )
-            .unwrap();
-            controller.publish_delivery_result(storage::preview_delivery_result_cause(
-                preview.message_id,
-                storage::DeliveryMethod::Profile,
-                "partial",
-                storage::StopCause::ShortWrite,
-            ));
+            publish_short_input_result(&mut fixture, &controller);
             controller
                 .poll(&terminal.snapshot(), &writer, &clock)
                 .unwrap();
@@ -9879,19 +9895,7 @@ mod tests {
                     status.eligibility
                 );
                 if case.queues_delivery {
-                    let preview = crate::broker::messaging::insert_message_validated(
-                        &fixture.fixture.conn,
-                        fixture.fixture.run.director_member_id,
-                        fixture.fixture.run.member_id,
-                        "preview",
-                    )
-                    .unwrap();
-                    controller.publish_delivery_result(storage::preview_delivery_result_cause(
-                        preview.message_id,
-                        storage::DeliveryMethod::Profile,
-                        "partial",
-                        storage::StopCause::ShortWrite,
-                    ));
+                    publish_short_input_result(&mut fixture, &controller);
                 }
                 drop(release);
                 wait_until_within(Duration::from_secs(20), || {
@@ -9919,7 +9923,7 @@ mod tests {
             let mut fixture = WriterFixture::new();
             configure(&mut fixture);
             let controller = ObservationController::new(&fixture.fixture.run, &catalog()).unwrap();
-            let blocked = |blocker: i64| serde_json::json!({"kind":"input_delivery_stalled","input_id":null,"message_id":null,"blocked_by_input_id":blocker,"waiting_since":NOW});
+            let blocked = |blocker: i64| serde_json::json!({"kind":"input_delivery_stalled","input_id":null,"blocked_by_input_id":blocker,"waiting_since":NOW});
             controller.publish_delivery_stalled(blocked(11));
             controller.publish_delivery_stalled(blocked(12));
             controller.publish_delivery_stalled(blocked(11));

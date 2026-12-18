@@ -44,38 +44,35 @@ YOUR MEMBER ID: {member_id}
 BASE: /home/cafleet-demo/work/demo
 CODING AGENT: {coding_agent}
 DATABASE URL: {database_url}
-Send ready as your first operational broker command, then poll. Use separate shell invocations and append --database-url with the rendered value to each command when the database is non-default.
+Send ready as your first operational broker command. Use separate shell invocations and append --database-url with the rendered value to each command when the database is non-default.
 cafleet message send --from-member-id {member_id} --to-member-id {director_member_id} "ready"
-cafleet message poll {member_id} --json
-If the role file or heading is unavailable, complete that handshake, send role-unavailable path=<absolute-path> heading=Member, and hold work until the Director resolves it.
-Record full previews directly and poll once per shorter preview. Deduplicate by message ID, poll before reporting completion, and handle queued work before becoming idle.
+
+Read the body after the first " | body: " or use cafleet message show MESSAGE_ID --json for a fetch notice. Use the same database throughout.
 ```
 
 ```bash
 cafleet member create --fleet-id 1 --name alice --description "Independent review" --file /home/cafleet-demo/work/demo/.prompts/member.md
 ```
 
-Suppose the returned ID is `3`. Record its ready from the full preview or poll on a shorter preview, then dispatch the assignment:
+Suppose the returned ID is `3`. Record its ready message, then dispatch the assignment:
 
 ```bash
 cafleet message send --from-member-id 2 --to-member-id 3 "Review the change and report findings."
 ```
 
-A successful send returns the stored message ID in the text message header or in `message.message_id` with `--json`. The recipient's runner delivers the preview asynchronously. For example, if a send to member `17` returns message `93`, `cafleet message poll 17 --json` consumes every pending message for that member. Find `message_id` `93` in the result, or use `cafleet message show 93 --json` to read the stored message again.
+A successful send returns the stored message ID in the text message header or in `message.message_id` with `--json`. The recipient's runner delivers the preview asynchronously. To recover message `93`, run `cafleet message show 93 --json`.
 
 ### Receive results
 
-A bound Director with a supported native version receives previews oldest first, even after the last member exits. Each starts with `[cafleet #ID …]` and uses the [form that fits the pane](concepts/members.md#pane-size). Record a confirmed full preview directly. For shorter previews, direct sessions or unavailable delivery, run the following command with the returned Director ID.
+A bound Director receives messages oldest first, even after the last member exits. Read the [inline body or fetch notice](concepts/members.md#pane-size). In a direct session or when automatic delivery is unavailable, retrieve pending messages with the Director ID.
 
 ```bash
 cafleet message poll 2 --json
 ```
 
-The Director records each message's sender, required action and artifact pointers before running another command. A confirmed full preview or a poll consumes the message. Polling after an earlier poll consumed the preview's message can return `[]`. Keep deferred questions and approvals in host-owned task state. For a missing wake or text left in the editor, follow [generated input recovery](concepts/members.md#deliver-generated-input). The [Director consumption](https://github.com/himkt/cafleet/blob/main/SPEC.md#director-consumption-and-continuation) contract owns the full procedure.
+Record each message's ID, sender, required action and artifact pointers. Keep deferred questions and approvals in host-owned task state. For a missing message or text left in the editor, follow [generated input recovery](concepts/members.md#deliver-generated-input).
 
-Keep the Director's composer clear between turns. The oldest held message blocks newer ones. After 10 minutes CAFleet can [append a preview to an unchanged draft and submit both](concepts/director.md#automatic-submission). [Director requirements](concepts/coding-agents.md#director-requirements) explains how each backend takes a preview during a running turn.
-
-Poll before deleting the fleet, when a reply is overdue and after context loss. If the Director session ends, use its original ID and database for [manual polling](concepts/director.md#manual-polling). Members and the inbox survive the session. A poll leaves any visible draft in place.
+Keep the editor clear between turns. The oldest queued message precedes newer ones. If the Director session ends, use its original ID and database for [manual polling](concepts/director.md#manual-polling).
 
 ### Handle an observed permission request
 
@@ -105,7 +102,7 @@ Inspect failed or uncertain input before authorizing any retry. [Command routing
 
 ### Close the fleet
 
-Run a final `message poll`, complete approval gates, then delete the fleet; [teardown](concepts/members.md#teardown) describes how it ends each remaining member:
+Complete approval gates and delete the fleet. See [teardown](concepts/members.md#teardown) for the effect on remaining members.
 
 ```bash
 cafleet fleet delete 1

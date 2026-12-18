@@ -1029,16 +1029,24 @@ mod tests {
         }
 
         #[test]
-        fn preview_result_replay_recovers_one_receipt_and_its_inbox_message() {
-            use storage::test_support::{assert_one_inbox_result, persist_preview_result};
+        fn result_replay_recovers_one_receipt_and_its_inbox_message() {
+            use storage::test_support::{assert_one_inbox_result, persist_result};
 
             let mut case = Case::new();
             let input_id = deferred_receipt(&case, "prompt:stopped", Some("runner_stopped"));
-            persist_preview_result(&mut case.fixture.conn, &case.fixture.run, 1);
+            let already_published =
+                deferred_receipt(&case, "prompt:already-published", Some("runner_stopped"));
+            persist_result(
+                &mut case.fixture.conn,
+                &case.fixture.run,
+                1,
+                storage::input_delivery_result_cause(already_published, "zero_bytes", None),
+            );
             case.release();
             for _ in 0..2 {
                 case.recover(&mut new_host()).unwrap();
                 assert_one_inbox_result(&case.fixture.conn, &case.fixture.run, input_id);
+                assert_one_inbox_result(&case.fixture.conn, &case.fixture.run, already_published);
             }
         }
 

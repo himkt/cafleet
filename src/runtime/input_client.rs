@@ -1398,15 +1398,6 @@ mod tests {
         .unwrap()
     }
 
-    fn notified_at(conn: &Connection, message_id: i64) -> Option<String> {
-        conn.query_row(
-            "SELECT notified_at FROM messages WHERE message_id=?1",
-            [message_id],
-            |row| row.get(0),
-        )
-        .unwrap()
-    }
-
     fn inspection_barrier(fixture: &mut ServiceFixture, start: usize, barrier: &str) {
         native_answers_through_barrier(fixture, start, barrier, &[]);
     }
@@ -1523,7 +1514,8 @@ mod tests {
             ]
         );
         assert_eq!(input_rows(&fixture.fixture.conn), before);
-        assert!(notified_at(&fixture.fixture.conn, message_id).is_none());
+        let message = crate::broker::get_message(&fixture.fixture.conn, message_id).unwrap();
+        assert_eq!(message.status, crate::broker::MessageStatus::Queued);
         inspection_barrier(&mut fixture, output_start, "inspection-barrier");
         fixture.finish();
     }
@@ -1836,7 +1828,8 @@ mod tests {
             .unwrap();
         assert_eq!(actual_sender, replacement_sender);
         assert_eq!(input_rows(&fixture.fixture.conn), 0);
-        assert!(notified_at(&fixture.fixture.conn, message_id).is_none());
+        let message = crate::broker::get_message(&fixture.fixture.conn, message_id).unwrap();
+        assert_eq!(message.status, crate::broker::MessageStatus::Queued);
         inspection_barrier(&mut fixture, output_start, "inspection-client-barrier");
         fixture.finish();
     }

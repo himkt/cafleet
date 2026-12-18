@@ -143,11 +143,11 @@ Each failure exits 1; only a member that cannot be ended leaves earlier members 
 
 ### `message send`
 
-`cafleet message send --from-member-id ID --to-member-id ID (TEXT | --file PATH) [--json]` persists one delivery and returns the ID in the text header or `message.message_id`. A pre-commit storage failure exits 1. The recipient's runner previews asynchronously, oldest first. Without a live runner, delivery stays pending. Self-sends are stamped notified and stay pollable without a preview. See [Director previews](#director-previews) for root Director recipients.
+`cafleet message send --from-member-id ID --to-member-id ID (TEXT | --file PATH) [--json]` persists one delivery and returns the ID in the text header or `message.message_id`. A pre-commit storage failure exits 1. The recipient's PTY loop processes `queued` messages oldest first. Self-sends start as `manual_only`. A complete write of the body or fetch notice changes the row to `sent` before Enter. A partial or uncertain write moves it to `manual_only`. See [Director previews](#director-previews).
 
 ### `message poll`
 
-`cafleet message poll MEMBER_ID [--json]` consumes all incoming `input_required` records in one transaction, newest first. Each returned row shows `status_state=completed` and is absent from subsequent polls, including concurrent polls. An empty inbox prints `[]` or `No messages found.`, exit 0. Unknown or inactive member gives `Member ID not found`, exit 1. A pre-commit failure consumes nothing. Recover lost output after commit by known ID with `message show`.
+`cafleet message poll MEMBER_ID [--json]` consumes all incoming `queued` and `manual_only` records in one transaction, newest first. Each returned row shows `status_state=completed` and is absent from subsequent polls, including concurrent polls. An empty inbox prints `[]` or `No messages found.`, exit 0. Unknown or inactive member gives `Member ID not found`, exit 1. A pre-commit failure consumes nothing. Recover lost output after commit by known ID with `message show`.
 
 ### `message show`
 
@@ -155,49 +155,38 @@ Each failure exits 1; only a member that cannot be ended leaves earlier members 
 
 ## Push notifications
 
-Sender-naming previews start with `[cafleet #MESSAGE_ID from #SENDER_ID] resume your work if something was running`, then ` | ` and a tail. Fallback delivery sends Escape and inserts `; if this Escape dismissed a prompt, the user did not reject it: re-issue it` before the separator. The first separator ends the clauses. The body can contain additional pipes.
+Read the tag after the first ` | ` following the sender header. Apply [Receive](SKILL.md#receive) to that tag.
 
-| Form | Identifying shape | Inbox action |
-|---|---|---|
-| `pointer` | Sender-naming tail exactly `N chars; run cafleet message poll RECIPIENT_ID --json` | Poll once |
-| `compact` | Sender-naming tail ending `… (+N chars; run cafleet message poll RECIPIENT_ID --json)` | Poll once |
-| `full` | Any other sender-naming tail, containing the full rendered body | Record directly per [Poll](SKILL.md#poll) |
-| `cue` | `[cafleet #MESSAGE_ID] run cafleet message poll RECIPIENT_ID --json` | Poll once |
-| `minimal` | `[cafleet #MESSAGE_ID]` | Poll once |
+```text
+[cafleet #ID from #SENDER] resume your work if something was running | body: BODY
+[cafleet #ID from #SENDER] resume your work if something was running | fetch: cafleet message show ID --json
+```
 
-Previews fold newlines to `⏎`, tabs to `␉`, other C0/DEL controls to `\xNN`, trailing ASCII spaces to `␠` and other trailing Unicode whitespace to `\u{hex}`. Rendered bodies up to 4,000 Unicode scalars are inline. A longer body starts at `pointer`. Excerpts use whole rendering units and counts refer to stored scalars. Use [message show](#message-show) for exact text. Poll hints omit the database option. Supply it per [IDs](SKILL.md#ids).
-
-Verified-composer members and Directors get the first form that fits live geometry and framing limits, in order `full`, `compact`, `pointer`, `cue`, `minimal`. Only an inline body can use `full` or `compact`, and a compact excerpt must be nonempty. When no form fits, the message waits with zero bytes. Without composer verification, the canonical `full` or long-body `pointer` applies, with `pointer` also used when `full` exceeds the plain limit.
-
-A confirmed, unedited `full` preview in a verified composer consumes the message as `completed`. Short, edited, interrupted and unconfirmed previews leave it `input_required` for poll. A poll may return `[]` for a previously completed message. Use `message show` to recover a known body.
+The first form carries the complete rendered body. Newlines display as `⏎`, tabs as `␉`, other C0/DEL controls as `\xNN` and trailing whitespace as visible escapes. If the body exceeds the framing or visible editor limits, CAFleet tries the fetch notice. If neither fits, delivery waits. Add your [database option](SKILL.md#ids) to `show` when applicable.
 
 ### Director previews
 
 The [launched](#launch) Director checks for pending messages oldest first every 250 ms while bound, even with no active members. Supported versions use the profile selected at launch. Direct sessions and unverified versions use manual polling. Check `cafleet doctor` for delivery state, then follow [Director wake](director.md#director-wake).
 
-CAFleet writes a preview in a verified empty chat editor. If the same message waits behind a fully visible, unchanged Director draft for 10 minutes with the cursor at the end, CAFleet can append a space and the preview, then submit both together. Keep private notes outside the editor. Shell input and slash commands stay under manual control. Automatic Enter requires one quiet second and an exact match with the preview CAFleet wrote or the original draft plus the appended text. An edit holds submission while the text differs.
+### Automatic submission
 
-### Reserved preview prefix
-
-On an ordinary member with a verified composer, CAFleet stages one preview at a time in a verified empty chat editor. Once the editor has been seen empty, any draft starting with the exact ASCII prefix `[cafleet #` can trigger Enter after one second of stable text, cursor and geometry. The whole draft can be submitted, including pasted text and edits. Put `> ` before the marker to quote it. Verify message IDs and event authority separately. In either role, polling leaves visible drafts in place and an eligible preview can still submit after poll.
-
-Keyboard or pointer activity, resizing, an open dialog or an unreadable editor interrupt the quiet interval. Buttonless mouse movement restarts the interval even when the screen stays unchanged. A slow partial rendering waits for completion. A manual submit or a possibly accepted automatic key suppresses further automatic Enter for that draft. CAFleet retries Enter once after another quiet interval only when zero bytes were accepted. It leaves uncertain payloads for manual polling. Clear or submit a held draft to release the editor.
+Both roles require a verified empty chat editor. Drafts, dialogs, unverified editors and pending human input hold delivery. CAFleet presses Enter only for its own unchanged text after a quiet second with stable cursor and geometry. Resizing and pointer activity restart the interval. Edits or manual submission cancel automatic submission. Only a proven zero-byte Enter allows one retry. Clear or submit retained drafts manually. The next message waits for the editor to clear. Use `show` to recover sent text even if submission failed.
 
 ### Wrapped delivery methods
 
 A measured profile plan types prompt, exec and previews without Escape. A verified-composer run requires an empty composer. Open or candidate interactions (`permission_request`, `question`, `unknown_interaction`), earlier queued input and drafts defer generated input with zero bytes. A draft queues prompt and exec under `composer_busy` and holds previews. Non-fitting input waits under `composer_too_small`, or `composer_geometry_unavailable` without measured geometry. A working member with an empty composer receives input queued natively behind its turn. Interrupt through [Member Press](director.md#member-press).
 
-Without a plan or profile, fallback `submission_plan_unavailable` sends Escape, the literal (`! ` prefix for exec), then Enter. Escape can interrupt work or dismiss undetected prompts, and input can merge with drafts. Inspect before dispatch. Bracketed paste requires a declared plan and an enabled child. Plain framing applies the profile limit. Oversized prompt or exec is refused before writing, or settles `not_submitted/plain_limit_exceeded` when queued.
+For explicit prompt and exec requests without a plan or profile, fallback `submission_plan_unavailable` sends Escape, the literal (`! ` prefix for exec), then Enter. Escape can interrupt work or dismiss undetected prompts, and input can merge with drafts. Inspect before dispatch. Bracketed paste requires a declared plan and an enabled child. Plain framing applies the profile limit. Oversized prompt or exec is refused before writing, or settles `not_submitted/plain_limit_exceeded` when queued.
 
 ### Runner queue
 
 A successful immediate prompt or exec reports `delivery.status=submitted` in the command output and durable receipt. Its `deferred_at` and `defer_reason` are null. Read the outcome from the command output or [input show](#input-show-and-input-reconcile). An immediate success emits no `input_delivery_result` event. A stopped immediate staged write reports `uncertain` and emits that event.
 
-A queued prompt or exec reports `delivery.status=queued` and returns the ID of a durable `ready` receipt with `deferred_at` and `defer_reason` set. The queue drains automatically ahead of previews. The Director receives one `input_delivery_result` event for the queued input's first `submitted`, `not_submitted` or `uncertain` outcome.
+A queued prompt or exec reports `delivery.status=queued` and returns the ID of a durable `ready` receipt with `deferred_at` and `defer_reason` set. The queue drains before new previews. A staged preview finishes first. The Director receives one `input_delivery_result` event for the queued input's first `submitted`, `not_submitted` or `uncertain` outcome.
 
-Zero-byte reasons are `pane_input_busy,storage_unavailable,observer_unavailable,delivery_budget_exhausted,composer_too_small,composer_geometry_unavailable,plain_limit_exceeded,target_inactive,target_changed,runner_stopped,runner_lost`. A native suggestion can count as empty. For explicit input, `literal_mismatch` proves a difference. `composer_clipped` or `composer_unreadable` indicates incomplete evidence. See [Reserved preview prefix](#reserved-preview-prefix) for preview timing. `submit_unconfirmed` records a written key without release evidence.
+Zero-byte reasons are `pane_input_busy,storage_unavailable,observer_unavailable,delivery_budget_exhausted,composer_too_small,composer_geometry_unavailable,plain_limit_exceeded,target_inactive,target_changed,runner_stopped,runner_lost`. A native suggestion can count as empty. For explicit input, `literal_mismatch` proves a difference. `composer_clipped` or `composer_unreadable` indicates incomplete evidence. See [Automatic submission](#automatic-submission) for preview timing. `submit_unconfirmed` records a written key without release evidence.
 
-An uncertain preview reports `input_delivery_result` with its `message_id` and null `input_id`. An uncertain prompt or exec blocks the queue and previews until [reconciled](#input-show-and-input-reconcile). Input waiting 3 minutes raises [`input_delivery_stalled`](#runtime-events), excluding time too small for the input or below the backend's pane minimum.
+An uncertain prompt or exec blocks the queue and previews until [reconciled](#input-show-and-input-reconcile). Queued explicit input waiting 3 minutes raises [`input_delivery_stalled`](#runtime-events), excluding time too small for the input or below the backend's pane minimum.
 
 ### Held delivery
 
@@ -348,9 +337,9 @@ Identity fields are `event_id,run_id,event_seq,member_id,fleet_id,director_membe
 
 Evidence contains `backend,native_version,rule_id,screen_seq,evidence_digest` and no screen text; read the operation and choices from `member capture`. Payloads are bounded at 16 KiB.
 
-Delivery results contain `input_id,message_id,delivery,stage`, source `runner_lifecycle`, null `director_action` and `cause={"kind":STOP_CAUSE}` when a stop cause is recorded. A prompt or exec result has its input ID and null `message_id`; an uncertain preview has null `input_id`, its `message_id` and delivery `{"status":"uncertain","method":METHOD,"reason":null}`. Stages are `zero_bytes,partial,submitted,unknown`; a prefix short of the submit key is `partial`.
+Delivery results contain `input_id,delivery,stage`, source `runner_lifecycle`, null `director_action` and `cause={"kind":STOP_CAUSE}` when a stop cause is recorded. Stages are `zero_bytes,partial,submitted,unknown`; a prefix short of the submit key is `partial`.
 
-`input_delivery_stalled` reports a queued head or preview that waited 3 minutes without an attempt, or input held behind an `uncertain` input. It carries ordered `input_id,message_id,blocked_by_input_id,waiting_since`, exactly one ID set. For the default database, its action is `review_stalled_delivery` with `inspect_argv` `["cafleet","member","capture","MEMBER_ID","--json"]` (clear or submit a composer draft), or, when blocked, `reconcile_uncertain_input` with `["cafleet","input","show","BLOCKER_ID","--json"]`.
+`input_delivery_stalled` reports a queued prompt or exec that waited 3 minutes without an attempt, or input held behind an `uncertain` input. It carries ordered `input_id,blocked_by_input_id,waiting_since`, exactly one ID set. For the default database, its action is `review_stalled_delivery` with `inspect_argv` `["cafleet","member","capture","MEMBER_ID","--json"]` (clear or submit a composer draft), or, when blocked, `reconcile_uncertain_input` with `["cafleet","input","show","BLOCKER_ID","--json"]`.
 
 A `runner_degraded` event with cause `{"kind":"event_rejected","rejected_kind":KIND,"rejected_observed_at":TIMESTAMP,"error":MESSAGE}` replaces an event the runner could not store; a rejected `interaction_opened` leaves the request visible only on the member's pane. Repeated delivery records and stalled heads no longer `ready` are archived (`archive_reason` `duplicate_delivery` or `head_not_ready`) without an inbox message. [Director recovery](director.md#reconcile-generated-input) owns the procedure.
 

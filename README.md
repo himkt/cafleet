@@ -44,7 +44,7 @@ For automatic previews, start your agent inside tmux or herdr. For example, to u
 cafleet launch -- codex
 ```
 
-Keep private notes outside the Director's chat editor. After registration, a preview waiting behind an unchanged draft for 10 minutes can be appended and submitted **together with your draft**. See [Director sessions](https://www.himkt.dev/cafleet/concepts/director) for submission checks, supported launch options and manual polling.
+Keep the chat editor clear for automatic delivery. CAFleet waits while you have a draft or an open dialog. See [Director sessions](https://www.himkt.dev/cafleet/concepts/director) for submission checks, supported launch options and manual polling.
 
 ## Documentation
 

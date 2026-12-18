@@ -692,6 +692,48 @@ mod tests {
         assert_eq!(list_members(&conn, fleet).unwrap().len(), 2);
     }
 
+    #[test]
+    fn roster_counts_self_sends_in_both_directions_and_only_polls_as_consumption() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = initialized_file_conn(&dir);
+        let (fleet, director) = create_fleet_fixture(&mut conn, "delivery-activity");
+        let worker = register(&mut conn, fleet, "worker", Some("%2"));
+        let own = broker::send_message(&mut conn, worker, worker, "self").unwrap();
+        let sent = broker::send_message(&mut conn, director, worker, "delivered").unwrap();
+        let self_created = "2020-01-01T00:00:02+00:00";
+        conn.execute(
+            "UPDATE messages SET created_at=?2, status_timestamp=?2 WHERE message_id=?1",
+            params![own.message_id, self_created],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE messages SET status_state='sent', created_at='2020-01-01T00:00:01+00:00',
+                 status_timestamp='9999-01-01T00:00:00+00:00' WHERE message_id=?1",
+            [sent.message_id],
+        )
+        .unwrap();
+        let rows = list_members(&conn, fleet).unwrap();
+        let activity = &rows[1];
+        assert_eq!(activity.member.member_id, worker);
+        assert_eq!(activity.last_sent.as_deref(), Some(self_created));
+        assert_eq!(activity.last_recv.as_deref(), Some(self_created));
+        assert_eq!(activity.last_consumed, None);
+        assert!(activity.idle.unwrap() > 0);
+
+        let polled = broker::poll_messages(&conn, worker).unwrap();
+        assert_eq!(polled.len(), 1);
+        assert_eq!(polled[0].message_id, own.message_id);
+        let rows = list_members(&conn, fleet).unwrap();
+        let activity = &rows[1];
+        assert_eq!(activity.last_sent.as_deref(), Some(self_created));
+        assert_eq!(activity.last_recv.as_deref(), Some(self_created));
+        assert_eq!(
+            activity.last_consumed,
+            Some(polled[0].status_timestamp.clone())
+        );
+        assert!((0..=5).contains(&activity.idle.unwrap()));
+    }
+
     fn activity(
         sent: Option<&str>,
         received: Option<&str>,
