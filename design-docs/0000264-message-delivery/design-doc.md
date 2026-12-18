@@ -75,8 +75,8 @@ Remove the preview ladder, typing reservations, preview-specific post-Enter veri
 
 ## Verification
 
-- `mise //:test` with four test threads passed 1,526 tests with 11 ignored. The full suite requires access to local sockets and process information. Both PTY harnesses exercise delivery and dialogs. The retry scenario advances the test clock explicitly between inspections.
+- `mise //:test` with four test threads passed 1,527 tests with 11 ignored. The full suite requires access to local sockets and process information. Both PTY harnesses exercise delivery and dialogs. The Director fixture confirms that visibly quoted paste placeholders retain the exact-match path. The retry scenario advances the test clock explicitly between inspections.
 - `mise //:lint`, `mise //:build` and `mise //docs:build` passed.
 - The release CLI used a temporary database with a space in its path and an isolated agent home. Fresh setup, untouched rejection of the prior application ID at the same release, exact 16,018-byte retrieval by ID, concurrent manual recovery and roster timestamps passed.
-- Against `c426f60a`, production changes added 760 lines and removed 2,610, a net reduction of 1,850. Compare each changed Rust file after removing test-only code, blank lines and comment lines. Include the executable SQL block from SPEC §8 and bundled configuration, including preset front matter. Exclude prose and fixtures. Count unmatched lines per file with Python's `difflib.SequenceMatcher` with `autojunk=False`.
+- Against `c426f60a`, production changes added 762 lines and removed 2,612, a net reduction of 1,850. Compare each changed Rust file after removing test-only code, blank lines and comment lines. Include the executable SQL block from SPEC §8 and bundled configuration, including preset front matter. Exclude prose and fixtures. Count unmatched lines per file with Python's `difflib.SequenceMatcher` with `autojunk=False`.
 - PTY tests use controlled native screen and write fixtures. The live fleet remained on its installed version throughout the change.
