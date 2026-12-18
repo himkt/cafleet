@@ -1577,334 +1577,159 @@ Interpret each received form under §6.5 Push notifications. Poll consumes pendi
 
 ### 6.7 Coding-agent backends
 
-Every member pane runs a coding-agent binary selected from the backend registry and recorded per member in `member_placements.coding_agent`. This section specifies the backend interface, each backend's spawn argv, model and effort validation, permission posture, bundled presets and host evidence.
+#### Registry resolution
+
+Resolve the backend by exact token in registry order: `claude`, `codex`, `opencode`. These tokens are executable names, CLI values and stored `member_placements.coding_agent` values. Default setup, doctor and runtime profile selection use the same registry order. An unrecognized stored token fails with `invalid stored value for member_placements.coding_agent: VALUE`, exit 1.
 
 #### Role requirements
 
-| Role | Tier | Required backend capability |
-|---|---|---|
-| Director | Eligible | A goal requirement (§ Goal requirement) and a PTY delivery requirement (§ PTY delivery requirement), evaluated independently. Both are required. |
-| Member | Eligible | A runner-compatible PTY lifecycle, an explicit detection-coverage declaration and a classified default launch mode, `auto` or `manual`, with approval-prompt coverage: the backend's bundled profile detects every approval form the default mode renders and declares request-bound allow and deny answers for it, at every pane geometry outside its recorded layout limits. A default mode that renders no approval form meets this without request rules. |
-| Member | Bundled support | The backend's bundled profile, which declares detection, composer plans and request-bound answers independently from native evidence. Capabilities beyond approval-prompt coverage are optional, and an undeclared one is `unknown` coverage or unsupported. |
+A Director backend qualifies when it supplies both goal lifecycle controls and verified PTY delivery. Determine each capability independently.
 
-An *approval form* is a native permission request that blocks the member until answered. Question and startup dialogs are separate interactions outside approval-prompt coverage, with or without answer plans. A *recorded layout limit* is a profile-documented rendering that no request rule matches, such as a pane narrower than the profile's `W_min`, a pane below the profile's composer-geometry minimum (§6.9 Composer geometry and fit), a wrapped or clipped operation, or an uncaptured geometry; a form rendered inside one produces no `interaction_opened` event and is answered manually on the native surface.
+A Member backend qualifies when it has a runner-compatible PTY lifecycle, a declaration of detection coverage and a default launch mode classified as `auto` or `manual`. The bundled profile must detect every approval form that the default mode can render outside the profile's documented layout limits and provide a request-bound allow and deny answer for each. A default mode with no approval form satisfies the approval requirement without request rules. An approval form blocks the member on a native permission decision. Questions and startup dialogs are separate interaction classes. A form outside the matching layouts, such as a clipped operation or a pane below the rule's minimum size, can be answered on the original native surface.
 
-Evaluate each role independently; a backend ships for the roles it meets. A verdict is `yes` only when recorded evidence establishes every Eligible-tier requirement of that role; otherwise it is `no` with "not established" or the observed failure as evidence, and a Director `no` names each unmet requirement. Default-mode approval-prompt coverage counts toward the Member verdict; other bundled-support capabilities never change a verdict. Each requirement group's evidence holds for its own recorded native version; a newer installed version carries the verdict forward until the next re-check, which follows any change to the backend's bundled profile or recorded evidence. A Member-eligible backend with no bundled profile still launches: it records `coverage=unknown`, and any approval form it shows is answered manually on the native surface. A backend with unknown detector/composer coverage, including such a run, permits manual terminal work and delivers ordinary generated input through delivery fallback. § Role eligibility records each backend's verdicts.
-
-Every non-default launch mode is an explicit `--permission-mode` choice under §6.9 Launch policy and capability registry, which records each mode's `auto`/`manual` class. Preserve native guards, managed policy, explicit denies, sandbox boundaries and the host's activation, pause, completion and budget authority. The decision surface is evaluated independently of Director eligibility. Manual `poll` is the reception path of an eligible Director whose delivery is held or unavailable at runtime (§6.9 Recipient PTY delivery), not a substitute for eligibility.
-
-The bundled backend policy catalog owns launch-mode choices and defaults, exact argv mapping, version eligibility and detection/composer profiles. The omitted native argv is specified below; an explicit native mode changes only its permission argument and preserves the remaining argv and literal assignment.
+A backend's eligibility describes supported roles. Per-run coverage and delivery depend on the loaded profile, host state and geometry. If a Member backend launches without its profile, record `coverage=unknown`. Optional detection, composer and answer capabilities are declared independently. Use §6.9 Delivery method and interaction priority for ordinary input when a capability is absent. Use §6.9 Request-bound permission responses for a detected request with an applicable answer plan.
 
 ##### PTY delivery requirement
 
-Match the native version and frontend declared by the backend's `director_pty` capability. Other configurations use manual poll. Verify each supported configuration in tmux and herdr. Start with an empty database initialized by `setup`, run `launch`, and ask the native agent to create a fleet through its installed host policy. Confirm that the wrapper binds once. Exercise idle and busy input, interactive resume, dialog holds, manual edits, long messages and a burst in FIFO order. Verify the recorded PTY bytes and message state before and after poll, including poll during delayed rendering. Hold a draft, send the last ordinary member's report, delete the member and clear the draft. Confirm delivery of its message ID without a live ordinary runner. Check a self-send and a bare Director through poll. Exit the wrapper and check terminal restoration and retained inbox access.
+Use `cafleet launch` with the frontend and exact native version declared in the backend's `director_pty` capability in `assets/profiles/<backend>.json`. Apply §6.9 Director PTY capability to select the capability and §6.9 Recipient PTY delivery to decide when the bound wrapper can type. Direct or detached sessions and sessions outside the declared frontend/version use `message poll`. A bound Director can receive outstanding messages after the last ordinary member exits.
 
 ##### Goal requirement
 
-| Tier | Name | Definition |
-|---|---|---|
-| 1 | Native | Built-in goal lifecycle controls, such as a goal command |
-| 2 | Extension | A CAFleet-vendored extension that meets the minimum bar below |
-| — | No | Neither |
-
-Native outranks extension. **Extension-goal minimum bar**, each item verified live on the installed native version:
-
-- **Operations:** set, status, pause, resume, clear and complete.
-- **Persistence:** the goal survives context compaction and a process restart on the same session.
-- **Continuation:** turns continue automatically until the goal completes, is paused or is cleared.
+Use native goal lifecycle controls when available. An extension qualifies when it provides set, status, pause, resume, clear and complete. Preserve the goal across context compaction and a restart of the same session. Continue active work automatically within the host's execution and budget limits. The host retains lifecycle and permission authority.
 
 #### Role eligibility
 
-| Backend | Role | Requirement | Source | Eligible | Evidence |
-|---|---|---|---|---|---|
-| `claude` | Director | `goal` | `native` | `yes` | [Claude Code goal](https://code.claude.com/docs/en/goal), 2.1.296, checked 2026-10-22. |
-| `claude` | Director | `PTY delivery` | — | `yes` | `director_pty` selects `2.1.337` on the launch frontend. Other versions use manual poll. |
-| `claude` | Director | `verdict` | — | `yes` | `goal and PTY delivery rows` |
-| `claude` | Member | — | — | `yes` | PTY lifecycle, coverage declaration and omitted `auto` automatic review: live runner acceptance on tmux and herdr (omitted-default launch, auto-approved and auto-refused cases), 2.1.302, checked 2026-10-29. Bundled support: the bundled Claude profile. |
-| `codex` | Director | `goal` | `native` | `yes` | [Codex goals](https://developers.openai.com/cookbook/examples/codex/using_goals_in_codex), 0.162.1, checked 2026-10-22. Native `/goal` stayed active through a 200-message burst, idle and forced-failure steps, 0.165.0, checked 2026-11-06. |
-| `codex` | Director | `PTY delivery` | — | `yes` | `director_pty` selects `0.177.3` on the launch frontend. Other versions use manual poll. |
-| `codex` | Director | `verdict` | — | `yes` | `goal and PTY delivery rows` |
-| `codex` | Member | — | — | `yes` | PTY lifecycle, coverage declaration and omitted `--approve-for-me` automatic review: live runner acceptance on tmux and herdr (omitted-default launch and auto-refused cases, host-limited cases recorded as limits), 0.163.0, checked 2026-10-29. Bundled support: the bundled Codex profile. |
-| `opencode` | Director | `goal` | `extension` | `yes` | `cafleet` plugin goal extension under `opencode mini --standalone`: set, status, pause, resume, clear, complete, compaction, restart on the same session and the no-progress stop, 2.2.0 (minimum), checked 2026-11-06. A continuation in flight at pause was not separately observed. |
-| `opencode` | Director | `PTY delivery` | — | `yes` | `director_pty` selects `2.4.5` on the launch frontend. Other versions use manual poll. |
-| `opencode` | Director | `verdict` | — | `yes` | `goal and PTY delivery rows` |
-| `opencode` | Member | — | — | `yes` | PTY lifecycle and coverage declaration: live runner acceptance on herdr only (`coverage=tested`), 2.1.4, checked 2026-10-29. Default-mode approval-prompt coverage: the omitted `cafleet-ask` preset's shell permission form, whose detection and allow and deny answers the bundled OpenCode profile declares `tested` (§6.9 Bundled profiles and native screen fixtures). Bundled support: the bundled OpenCode profile. |
+| Backend | Director | Goal mechanism | Member |
+|---|---|---|---|
+| `claude` | yes | Native goal and transcript evaluation | yes |
+| `codex` | yes | Native thread goal and lifecycle tools | yes |
+| `opencode` | yes | CAFleet goal extension in `opencode mini --standalone`, requiring OpenCode 2.2.0 or later | yes |
 
-| Column | Values |
-|---|---|
-| Requirement | `goal`, `PTY delivery` or `verdict` for Director rows; — for the Member row |
-| Source | `native` or `extension` for `goal` rows; — otherwise |
-| Eligible | `yes` or `no` per § Role requirements |
-| Evidence | Requirement rows: mechanism, native version and `checked YYYY-MM-DD`, in at most two sentences. A `verdict` row: `goal and PTY delivery rows` for `yes`, or the unmet requirement names for `no`. |
-
-#### Interface
-
-Each backend has a registry token (its `--coding-agent` value, stored `placement.coding_agent` value and executable name) and zero or more shared-server signatures (§ Shared-server signatures). `member create` follows §6.3 Validation order before building argv. A model, effort or prompt failure is a usage error (exit 2) with the backend's message and precedes every side effect; an availability failure exits 1. An omitted `--model` or `--effort` is always valid.
-
-The availability check resolves the config directory per §6.3 Config-dir resolution, resolves the executable per §6.9 Native executable resolution, and reads the selected OpenCode preset for an OpenCode member. An invalid config-location variable fails before executable lookup. A missing executable fails with `binary <name> not found on PATH`. A backend without a reasoning-effort control rejects every given `--effort`. Argv construction takes the rendered prompt, the member pane name `<display_name>` (§6.5 Window and pane naming), the model and the effort. Its leading token is the executable name. The launched `argv[0]` follows §6.9 Native executable resolution. Broker value-errors (§7.2) exit 1.
-
-An omitted `--model` emits no `--model` tokens (never an empty `--model ""`) and an omitted `--effort` emits no effort tokens, so each argv is byte-identical to its omitted form. An invalid effort never reaches argv construction.
-
-#### Registry resolution
-
-The `CodingAgent` registry (`src/coding_agent/mod.rs`) supplies backend tokens in order to the CLI value-enum parser, default setup, doctor and runtime profile selection. Resolution exactly matches the persisted `placement.coding_agent` token, with no fuzzy matching or default; a token with no entry fails with `invalid stored value for member_placements.coding_agent: VALUE`, exit 1.
+Select the available Director preview frontend and exact version from `director_pty` as defined above. Claude background work can defer native goal evaluation. Codex goal accounting can be subject to a native token budget.
 
 #### Shared-server signatures
 
-A shared-server signature identifies a long-lived backend server whose tool commands carry the environment of the pane that started it, not of the session they serve. It has `programs`, the final path components that name the server's program token, and `subcommand`, the tokens that follow that program token:
+For caller ancestry verification (§6.3 Caller pane verification), examine each ancestor against the signatures in backend registry order regardless of the selected backend. The Codex signature is a token whose final `/` separated path component is `codex`, followed somewhere later by the token `app-server`. A signature with multiple subcommand tokens matches a contiguous run of those tokens after the program token. Form the label from the backend token and the subcommand tokens joined by spaces. The current label is `codex app-server`.
 
-| Backend | `programs` | `subcommand` | Label |
-|---|---|---|---|
-| `codex` | `codex` | `app-server` | `codex app-server` |
-| `claude`, `opencode` | — | — | — |
-
-An argv matches when some token `argv[i]`, whose final `/`-separated component equals one of `programs`, is followed somewhere after `i` by the `subcommand` tokens as a contiguous run; options may sit between the program token and the run. The label is the backend name followed by the `subcommand` tokens joined by spaces. §6.3 Caller pane verification row 1 tests every ancestor against the signatures of every backend in registry order, whatever `--coding-agent` declares. OpenCode has no signature; the ancestry check refuses a second client of `opencode serve --service`.
-
-#### Per-backend spawn argv (exact, token-by-token)
-
-The blocks below are the child argv with omitted permission selection. The leading token names the backend binary (launched `argv[0]`: §6.9 *Native executable resolution*). The multiplexer starts the CAFleet PTY runner, which preserves the literal child argv, cwd and required environment. Every backend honors the leading-`!` shell shortcut that `member exec` dispatches through, and every member can run its broker commands from the moment it is spawned (§ Backend capabilities). Every backend's model and effort validation follows § Model selection and § Reasoning effort.
-
-**claude** — Availability resolves the claude config directory and checks `claude` on `PATH`. The member pane name becomes `--name` (§ Backend capabilities).
-
-```
-["claude", "--permission-mode", "auto", "--prompt-suggestions", "false", "--allowedTools", <rule>...,
- "--name", <display_name>]                           # explicit selection replaces "auto" with <mode>
-  (+ ["--model", <model>]  when --model is given)
-  (+ ["--effort", <effort>]  when --effort is given)
-  (+ <prompt>)                                       # bare trailing positional
-```
-
-The `--allowedTools` values are the claude member's **spawn-time allow rules**, one argv token per rule, so the member depends on no `Bash(cafleet ...)` rule in the user's `settings.json`. Every claude member receives exactly `Bash(cafleet message *)`, covering its broker commands `message send`, `message poll` and `message show`. `--allowedTools` takes several values, so it precedes `--name`, which ends the list and keeps the prompt positional. The rules are fixed at spawn: a later loss of allow rules in the user's settings does not affect a running member. These cases stay with the host:
-
-- A `deny` or `ask` rule at any settings level, including managed policy, still blocks the command.
-- The managed setting `allowManagedPermissionRulesOnly` makes Claude Code ignore `--allowedTools`.
-- A blocking `PreToolUse` hook stops a tool call before permission rules are evaluated.
-- Settings can change after spawn, so overdue member readiness or replies are inspected directly.
-- Work commands (test runners, `git commit`, package managers) stay under the user's own read/edit/command rules; a denied one is routed through `member exec`.
-
-**codex** — Availability resolves the codex home and checks `codex` on `PATH`. The member pane name is ignored.
-
-```
-["codex", "--no-daemon", "--approve-for-me"]
-  (+ ["--model", <model>]  when --model is given)
-  (+ ["--config=model_reasoning_effort=<effort>"]  when --effort is given)  # ONE token
-  (+ <prompt>)                                       # bare trailing positional
-```
-
-An explicit `on-request` or `never` replaces `"--approve-for-me"` with `"--ask-for-approval", <mode>, "--sandbox", "workspace-write"`; `"--approve-for-me"` selects the workspace-write sandbox itself, and Codex 0.163.0 rejects it together with `--sandbox`.
-
-Every launch policy keeps `"--no-daemon"`, so the member runs its own Codex session instead of starting or reusing the shared background app-server. The member's tool commands are then children of the pane's own `codex` process and inherit that pane's multiplexer variables; a shared app-server keeps the environment of the pane that started it. Codex 0.163.0 accepts `--no-daemon`.
-
-**opencode** — Model validation examples: `"openai/gpt-4"` accepted; `"a/b/c"` accepted as provider `a` / model `b/c`; `"a/"`, `"/b"`, `"abc"` rejected. Effort validation rejects every given `--effort`, so the opencode argv never carries effort tokens. `member create` resolves the launch policy before the availability check, whose opencode step (§ Interface) reads only the selected preset `<preset base>/agents/<mode>.md` for the resolved mode (§ opencode preset); only opencode has a required preset. The member pane name is ignored; the prompt is a two-token `--prompt <prompt>` pair, unlike claude/codex's bare positional.
-
-```
-["opencode", "mini", "--standalone", "--agent", <mode>]   # <mode> is cafleet or cafleet-ask
-  (+ ["--model", <model>]  when --model is given)
-  (+ ["--prompt", <prompt>])                         # prompt via flag — TWO tokens
-```
-
-The pane runs `opencode mini --standalone`, the long-lived minimal interactive interface with a private server per pane; `mini` takes no positional message. The `--agent` value is the only argv difference between the two launch policies. Spawn, preset loading, broker input and native shell input are validated against opencode 2.1.4.
-
-#### Model selection
-
-`member create --model <m>` inserts `--model <m>` immediately before the prompt tokens; omitted, no model tokens are emitted and the binary uses its configured default.
-
-| Backend | Accepted value format | Create-time validation |
-|---|---|---|
-| `claude` | Passes through verbatim | None; the binary rejects unknown models, so newly released models need no CAFleet release |
-| `codex` | Passes through verbatim | None; the binary rejects unknown models |
-| `opencode` | `<provider-id>/<model-id>`, split on the **first** `/` into two non-empty segments; model ids may contain further slashes | Exit 2 with `Error: --model for the opencode backend must be '<provider-id>/<model-id>' (got '<value>').` |
-
-#### Reasoning effort
-
-`member create --effort <level>` is validated against the backend's accepted set before registration or multiplexer effects and emitted right after the model tokens, before the prompt; omitted, no effort tokens are emitted.
-
-| Backend | Accepted levels | Forwarded as | Rejected with (exit 2) |
-|---|---|---|---|
-| `claude` | `low`, `medium`, `high`, `xhigh`, `max` | `--effort <level>` | `Error: --effort for the claude backend must be one of low, medium, high, xhigh, max (got '<value>').` |
-| `codex` | `minimal`, `low`, `medium`, `high`, `xhigh` | The single token `--config=model_reasoning_effort=<level>` | `Error: --effort for the codex backend must be one of minimal, low, medium, high, xhigh (got '<value>').` |
-| `opencode` | None; the backend exposes no reasoning-effort control | — | `Error: opencode does not support reasoning effort.` |
-
-#### Backend capabilities
-
-| Backend | OS-level sandbox | Sets the pane title | Shell-command posture | Preset or config prerequisite |
-|---|---|---|---|---|
-| `claude` | None | Yes, via `--name <member pane name>` | Runs its spawn-time allow rules and every command matching `permissions.allow`; auto mode's classifier reviews the rest, and a refused command routes to the Director | A Claude Code permission profile and native directory consent when requested; a permission posture, not a spawn dependency |
-| `codex` | Kernel-enforced workspace-write sandbox; matching allow rules and approved escalations authorize commands outside it | No; `member list` `window` and `pane_id` locate the pane | Runs commands its workspace/host rules permit; automatic review decides escalations, and a refused required command routes to the Director | `<codex home>/rules/cafleet.rules`, applicable sandbox access below and native directory consent when requested; a permission posture, not a spawn dependency |
-| `opencode` | None | No; `member list` `window` and `pane_id` locate the pane | `cafleet-ask` (default): the member broker commands run and every other shell command opens a native permission form; `cafleet`: the same broker commands, every other command denied | The selected policy's preset `<preset base>/agents/<mode>.md`; a spawn precondition |
-
-"Sets the pane title" is the backend's own title mechanism. Independently of it, CAFleet names every member pane with the member pane name on the multiplexer, as a tmux pane title or a herdr pane label (§6.5 Window and pane naming); a backend that sets its own title can retitle the tmux pane, while the herdr label stays independent of the agent's terminal title.
-
-The omitted claude and codex policies are native automatic approval modes (§6.9 Launch policy and capability registry). The omitted OpenCode policy `cafleet-ask` is a manual mode whose form the Director answers. Explicit `cafleet` is an auto mode with a fixed allow/deny policy (§ opencode preset).
-
-#### Claude permission posture
-
-Native directory consent, when requested, precedes broker readiness and is independent of command permissions and auto-mode availability.
-
-Under the omitted `--permission-mode auto`, a member runs its spawn-time allow rules and every tool call matching `permissions.allow` without review; Claude Code's auto mode classifier reviews each other call, and a refused call returns to the member, which routes it to the Director like any denial. Native rules, hooks and managed policy remain authoritative (a `deny` or `ask` rule still applies), and auto mode must be available for the account and model; where it is not, the member can show native permission forms. The runner holds the auto-mode dialogs `Make auto mode your default permission mode?` (shown when the user settings pin a non-`auto` default) and `Teach auto mode about your environment?` (shown in auto mode) as `question` interactions, which the Director dismisses through `permission respond --choice` (§6.9 *Bundled profiles and native screen fixtures* states the choices and when each dialog stops reappearing).
-
-Explicit native modes keep their own permission behavior. Under explicit `dontAsk`, a member runs without a prompt its spawn-time allow rules, Claude Code's built-in read-only commands, file reads inside its working directory and every tool call matching `permissions.allow`; every other call, a shell command or a file edit including one matching `permissions.ask`, is denied without a prompt. A write to one of Claude Code's protected paths, such as a project's `.git` or `.claude` directory, is denied whatever the allow list holds.
-
-Members need no settings entry for their broker commands, which they receive as the spawn-time allow rule `Bash(cafleet message *)`. Under `auto`, the classifier reviews each Director command that no rule matches, and auto mode approves the Director's file edits inside the working directory. An ask rule outranks every allow rule, so `ask` entries for the `Bash(cafleet member prompt *)`, `Bash(cafleet member exec *)` and `Bash(cafleet member press *)` prefixes beside `Bash(cafleet *)` still make the operator confirm each explicit native pane-input dispatch of the Director. Inside a member, the Director-only commands refuse through the runner guard (§6.3 Director-only command guard). An `Edit` or `Write` allow entry applies to every session that reads the settings file. When `CLAUDE_CONFIG_DIR` relocates the config directory, a `Read` entry for the installed skills names that directory's `skills/**`.
-
-#### Codex sandbox and configuration
-
-Every Codex member launch policy selects the kernel-enforced workspace-write sandbox. Commands execute within its boundary unless a matching allow rule or approved escalation authorizes execution outside it (§ codex rules file). §6.9 Launch policy and capability registry maps each choice to its argv, approval behavior and inherited Codex configuration.
-
-The inherited `config.toml` controls sandbox access and directory trust:
-
-| Setting | Effect | Applicable condition |
-|---|---|---|
-| `sandbox_workspace_write.network_access` | `true` permits network access for sandboxed commands | A command remains sandboxed and its multiplexer socket access is blocked by that boundary |
-| `sandbox_workspace_write.writable_roots` | Adds writable locations for sandboxed commands | A command remains sandboxed and the selected database directory is outside every effective writable location, including automatic temporary-directory grants |
-| `trust_level` | Records project trust under `[projects."<absolute path>"]` | Native directory consent blocks readiness until the requested scope is trusted |
-
-Directory consent follows the native repository or directory scope, including worktrees.
-
-The approval policy determines whether an operation can request escalation; `approvals_reviewer` selects who decides an eligible request. Under `on-request`, the `user` reviewer receives a native approval prompt and `auto_review` receives automatic review. The native `--approve-for-me` launch supplies automatic review. Under `never`, a matching authorized command can run, while an operation requiring a new approval fails. Managed restrictions and stricter rules remain authoritative. [OpenAI's approval documentation](https://learn.chatgpt.com/docs/sandboxing/auto-review) defines the policy/reviewer distinction.
-
-#### codex rules file
-
-The codex auto-approval rules for `cafleet` commands are a static file embedded in the binary (source `assets/presets/codex/cafleet.rules`) and installed by `setup`'s asset installation (§6.3) to `<codex home>/rules/cafleet.rules`, with `<codex home>` resolved per §6.3 *Config-dir resolution* (`CODEX_HOME`, default `~/.codex`), overwriting any existing target. Codex loads every `*.rules` file under its rules directory (decision precedence below), so operator customizations live in a separate rules file there. The checked-in `assets/presets/codex/cafleet.rules` is the content contract: exactly the one line `prefix_rule(pattern = ["cafleet"], decision = "allow")` followed by one trailing newline.
-
-The broad allow matches every `cafleet` command for every fleet. Matching commands run outside the sandbox, subject to stricter rules and managed restrictions; shell wrappers and variable expansion can affect matching. Codex loads installed rules at startup.
-
-Codex members have no spawn-time allow rules, so their broker commands use installed rules; the runner guard refuses Director-only commands inside a member (§6.3 Director-only command guard). Codex applies the strictest decision when several rules match (`forbidden` > `prompt` > `allow`), so operator `prompt` rules in a separate file request confirmation of matching Director commands.
-
-A rules directory maintained without the installed file needs an `allow` rule for the `["cafleet", "message"]` prefix to cover the broker commands members run themselves (those a claude member receives as spawn-time allow rules). The installed file also covers the Director's other `cafleet` subcommands. Operations without a matching allow follow the session's approval policy, reviewer and sandbox configuration (§ Codex sandbox and configuration).
-
-#### opencode preset
-
-Each opencode launch policy names an agent definition of the same name, a
-static file installed by §6.3 Asset installation:
-
-| Launch policy | Spawn argument |
-|---|---|
-| `cafleet` | `--agent cafleet` |
-| `cafleet-ask` (default) | `--agent cafleet-ask` |
-
-The preset base is opencode's `--agent <mode>` discovery path: opencode 2.1.4 loads agent definitions from `~/.config/opencode` and from `OPENCODE_CONFIG_DIR`, so a relocated preset remains discoverable, and definitions with the same name can merge across those sources. `member create` forwards a set `OPENCODE_CONFIG_DIR` into the member environment (§6.3 *Member environment*), so the member's opencode loads the preset the precondition read.
-
-The selected policy's preset is a spawn precondition (§ Interface) whose error (§ Contract error strings) names the selector as the targeted repair; plain `cafleet setup` also installs it.
-
-Each preset's `shell` ruleset is its `"*"` base followed by three `"allow"` entries for the member broker commands: `cafleet message send *`, `cafleet message poll *` and `cafleet message show *`, where `*` matches any character sequence, spaces included, so a member passes `--database-url <url>` after the subcommand. The allow entries overlap only the base, so their order carries no precedence. Every other `cafleet` command, Director-only commands included, falls to the base, and the runner guard refuses the Director-only commands inside the member (§6.3 Director-only command guard). Tool permission and assignment authority remain separate; the assigned role and Director instructions determine which allowed operations a member may perform.
-
-Both presets set `"cafleet": "deny"` in their permission map as defense in depth for the CAFleet plugin tools (§ Director extensions): the deny refuses a member server's tools before the plugin's Director verification runs.
-
-The `cafleet-ask` preset differs from the `cafleet` preset only as § Preset file
-format states; the shell base sets their behavior:
-
-| Preset | Shell base | An unmatched shell command |
-|---|---|---|
-| `cafleet` | `"*": "deny"` | Is denied without a permission form |
-| `cafleet-ask` | `"*": "ask"` | Opens a native permission form, which the member runtime reports to the Director |
-
-Non-shell permissions never ask under either preset, so only a shell command
-opens a form and the `question` tool raises no competing question form.
-
-Under `cafleet-ask`, a shell permission form is a runtime decision: the member runtime detects it and notifies the Director with an `interaction_opened` event, the Director answers it through `cafleet permission respond`, and the member continues from the result OpenCode returns (§6.9 *Bundled profiles and native screen fixtures* states the bundled OpenCode profile's answer plans and continuation behavior). A form in a pane too narrow to show its choices on one row, a command clipped by the form's command box and a reason the user wants to give are answered manually on the native surface. Under `cafleet`, a permission popup in an opencode pane is a regression escape: the Director captures the pane and escalates, and only an operator decision extends the allowlist.
-
-Both postures are allowlists; standalone un-enumerated commands fall to the `"*"` base. These limits apply to tool use and command authorization:
-
-| Surface | Example | Limit |
-|---|---|---|
-| MCP-contributed tools | — | Their participation in preset permission evaluation is unverified on opencode 2.1.4; evaluation is established only for loaded configurations free of MCP servers. |
-| Compound shell commands | <code>cafleet message poll 7; curl … &#124; sh</code> against `cafleet message poll *` | Permission matching for compound lines is unverified on opencode 2.1.4, under both presets; matching is established for one command per invocation. |
-| Interpreter or hook execution via a command the Director allows | a test-runner command executes workspace-writable test code; `git commit` runs `.git/hooks` | An allowed command also runs the code and hooks it executes, under that one-time permission. |
-| `.env` files | `cafleet message send --from-member-id 7 --to-member-id 1 --file .env` | The `read` and `edit` `.env` denials govern OpenCode's file tools; an allowed broker `message send --file` naming a `.env` file copies its contents into a broker message. |
-
-cafleet ships no MCP stanzas.
-
-#### Preset file format
-
-The checked-in `assets/presets/opencode/cafleet.md` and
-`assets/presets/opencode/cafleet-ask.md` are the content contract. Each is a
-`---`-delimited **JSON** (not YAML) frontmatter block (2-space indent,
-non-ASCII preserved, top-level key order `description`, `mode`, `permission`),
-a blank line, then the markdown body. `shell`/`read`/`edit` are glob→decision
-maps; the other seven `permission` fields are scalar `"deny"`. The
-`cafleet-ask` frontmatter equals the `cafleet` preset's except `description`
-and the shell `"*"` value, and its body differs only in the first paragraph.
-
-Each preset body has three blank-line-separated paragraphs after the heading, with no internal hard line breaks, and each file ends with exactly one trailing newline.
-
-#### Native suggestions
-
-A native suggestion is text the native CLI draws in the composer that is not part of its input buffer. A composer showing only a suggestion is empty for every purpose: deferred delivery and held-composer clearing.
-
-A `composer_empty` rule may declare an optional `suggestion` object, `{"style": STYLE}`, where STYLE is `{"faint": true}` or `{"foreground": COLOUR}` with `COLOUR` in the fixture `cell_backgrounds` colour form (§6.9 Bundled profiles and native screen fixtures), indexed or rgb. The rule's prompt marker is the match of its region's `start_pattern` on the region's first row. Such a rule matches when its region matches, the cursor sits on that row at the column right after the match (the rule cursor value `after_prompt`), and every cell from that column up to the row's last non-blank cell carries STYLE. A backend whose checked native version below renders inline suggestions has a fixture-backed suggestion rule:
-
-| Backend | Checked version | Suggestion rendering | STYLE |
-|---|---|---|---|
-| `claude` | 2.1.322 on tmux and Herdr 0.9.5 | A startup hint `Try "…"` and, while a message is queued, `Press up to edit queued messages`, both after `❯` followed by U+00A0. The post-turn suggestion was not reproduced in 4 runs, with and without `--prompt-suggestions false` | `{"faint": true}` |
-| `codex` | 0.166.0 and 0.167.0 | `Ask Codex to do anything` at startup and after every turn | `{"faint": true}` |
-| `opencode` | 2.2.7 | `Ask anything, / for commands, @ for context…` at startup only | `{"foreground": {"kind": "rgb", "r": 128, "g": 128, "b": 128}}` |
-
-The bundled claude, codex and opencode profiles pair their suggestion rule with a strict idle rule: the backend's idle `composer_empty` rule requires a blank remainder after the prompt marker (its prompt matcher ends in ` *$`), so a hint is empty only through the style-checked suggestion rule, and a typed draft with the cursor moved back to the marker is not empty. These rules rest on the cell-styled captures of the checked versions in the table above.
-
-The OpenCode `composer_empty` rule's region spans the composer row through the footer row and ends on the normal-mode footer, which names the member's agent (`cafleet` or `cafleet-ask`). Shell mode keeps the `┃` marker and replaces that footer with an `esc normal` footer, so a shell-mode composer never counts as empty.
+Shared-server tools inherit the server's environment. The Codex Director launch and member argv use `--no-daemon` to keep the tool ancestry local to the pane. Apply §6.3 Caller pane verification for a bare caller with an explicit pane and for wrapped callers. OpenCode has no shared-server signature and uses a private server via `mini --standalone`. With `opencode serve --service`, the ancestry check refuses a second client whose pane process is outside the tool's ancestry.
 
 #### Contract error strings
 
-Model and effort rejections are in § Model selection and § Reasoning effort. The availability errors are:
+Resolve policy and apply §6.3 Validation order. For backend availability, read `HOME` first, including when an override is present, then resolve the selected backend's config directory (§6.3 Config-dir resolution), resolve its executable (§6.9 Native executable resolution), and for OpenCode read `<config dir>/agents/<resolved mode>.md`. Only OpenCode requires a launch preset. Availability fails with exit 1.
 
-| Condition | Error |
+| Failed check | Error body |
 |---|---|
-| PATH miss | `binary <name> not found on PATH` |
-| Selected opencode preset missing or unreadable | `cannot read opencode agent preset at <preset>: <cause>; run 'cafleet setup --coding-agent opencode' first` |
-| Invalid config-path variable (§6.3 *Config-dir resolution*) | `<VAR> must be an absolute path (got '<value>')` |
-| Non-UTF-8 config-path variable or `HOME` (§6.3 *Config-dir resolution*) | `<VAR> is not valid UTF-8` |
-| `HOME` is unset; the availability check reads it even when the backend's config variable is set | `HOME is not set` |
+| `HOME` is unset | `HOME is not set` |
+| `HOME` or the selected config variable is invalid UTF-8 | `<VAR> is not valid UTF-8` |
+| The selected config variable is relative or empty | `<VAR> must be an absolute path (got '<value>')` |
+| PATH lookup misses | `binary <name> not found on PATH` |
+| The selected OpenCode preset is missing or unreadable | `cannot read opencode agent preset at <preset>: <cause>; run 'cafleet setup --coding-agent opencode' first` |
 
-#### Host evidence and native-input authorization
+The selected config variable, when set, is forwarded to the launched member with its original value (§6.3 Member environment). Setup installs the shipped rules and presets under the selected directory (§6.3 Asset installation). Database selection follows its own resolution in §6.3.
 
-**claude**: A separate evaluator checks the session condition against the transcript; native background work defers evaluation and returns a host result. A Claude Director receives `[cafleet #…]` previews typed into its pane (§6.9 Recipient PTY delivery); a preview typed during a running turn is queued behind that turn without interrupting it.
+#### Per-backend spawn argv (exact, token-by-token)
 
-Native shell probes displayed command/stdout/stderr followed by a model turn; the trigger and any second permission check were not established. The Director authorizes each routed command under its host rules.
+The PTY runner starts the resolved native executable as `argv[0]` (§6.9 Native executable resolution), in the selected working directory and environment. Append the following tokens, substituting the resolved policy from §6.9 Launch policy and capability registry and the member's display name where indicated.
 
-CAFleet input cancels no Claude tool approval or `AskUserQuestion` in the root Director's pane, where Director delivery holds while either is open (§6.9 Recipient PTY delivery), or a detected one in a runner-managed member's pane, where input queues while the interaction is open (§6.9 Delivery method and interaction priority). A runner-managed member's Escape-first input (delivery fallback for previews, `member prompt` and `member exec`) can cancel an open prompt the runner did not detect, and Claude Code then reports a user rejection before the input arrives. A rejection followed by a `[cafleet #…]` preview whose header carries the Escape clause is delivery-caused: the member re-asks the question or re-issues the call. A profile-delivered preview's header carries the resume clause only and its delivery sends no Escape, so a rejection before it stands. A rejection followed by Director prompt or native-command input follows that input, and the Director checks the pane for an open prompt before such dispatch.
+| Backend | Tokens after `argv[0]` |
+|---|---|
+| `claude` | `--permission-mode`, `MODE`, `--prompt-suggestions`, `false`, `--allowedTools`, `Bash(cafleet message *)`, `--name`, `DISPLAY_NAME`. Omitted mode is `auto`. |
+| `codex` | `--no-daemon`, then `--approve-for-me` for omitted mode or explicit `approve-for-me`. For explicit `on-request` or `never`, append `--ask-for-approval`, `MODE`, `--sandbox`, `workspace-write` instead of the single approval flag. |
+| `opencode` | `mini`, `--standalone`, `--agent`, `MODE`. Omitted mode is `cafleet-ask`. |
 
-**codex**: The objective belongs to the thread, with model-callable lifecycle tools and optional token-budget accounting. A Codex Director receives `[cafleet #…]` previews typed into its pane (§6.9 Recipient PTY delivery): a preview starts a turn on an idle session, and Codex inserts a preview typed during a running turn into that turn without interrupting it.
+Next append the model pair if supplied, then the effort tokens if supplied, then the rendered prompt. For Claude and Codex the prompt occupies one positional token. For OpenCode append `--prompt` followed by the prompt token. Omit all tokens for an absent model or effort. Preserve each token literally, including the Claude allow rule and any whitespace in the prompt. Claude's `--name` ends its variadic `--allowedTools` argument before the prompt.
 
-Codex 0.167.0 and later start or reuse the shared `codex app-server` daemon (openai/codex#58940 retired `daemon_auto_start`). A bare Codex Director's tool commands then run under the daemon, and its `fleet create` without `--pane` usually refuses at the shared-server check (§6.3 Caller pane verification).
+#### Model selection
 
-A native shell probe displayed the actual command, exit code, duration and output. Installed protocol metadata describes unsandboxed dispatch while public CLI guidance describes current approval/sandbox settings; the TUI's effective boundary and protocol path were not established. Native input is a Director-authorized action, with no second member-tool permission check assumed.
+With a supplied model append `--model`, `MODEL`. Claude and Codex forward its value verbatim for native validation. OpenCode splits at the first `/` and requires nonempty provider and model segments. The model segment may contain more slashes. Failure exits 2 with `Error: --model for the opencode backend must be '<provider-id>/<model-id>' (got '<value>').` When absent, the native binary selects its configured model.
 
-**opencode**: OpenCode members perform supplied assignments with their selected provider/model, workspace reads/edits, permitted tools and broker communication; the Director coordinates next steps and routed native shell commands and owns explicit pane input dispatch. Leading-`!` input runs a native shell command in `mini`; its effective permission boundary and any second member-tool permission check remain unestablished, so the preset's member-tool permissions and the Director's command authorization stay in force. An OpenCode Director runs OpenCode 2.2.0 or later as `opencode mini --standalone` from the project directory with the default agent, so plugins load in its private server with the launcher's environment; the shared background service passes no client environment to plugins and is not a supported Director launch. The `cafleet` plugin supplies the goal extension (§ Director extensions). OpenCode 2.2.0 gives every agent a base policy whose first rule allows every action, so the plugin's `cafleet` action resolves to allow on a default Director; a configuration whose broad `ask` or `deny` rule overrides that base allow restores it with `{ "action": "cafleet", "resource": "*", "effect": "allow" }`.
+#### Reasoning effort
+
+Validate a supplied effort before spawn or registration. On rejection, exit 2 with the corresponding message.
+
+| Backend | Accepted levels | Tokens | Rejection |
+|---|---|---|---|
+| `claude` | `low`, `medium`, `high`, `xhigh`, `max` | `--effort`, `EFFORT` | `Error: --effort for the claude backend must be one of low, medium, high, xhigh, max (got '<value>').` |
+| `codex` | `minimal`, `low`, `medium`, `high`, `xhigh` | One token, `--config=model_reasoning_effort=EFFORT` | `Error: --effort for the codex backend must be one of minimal, low, medium, high, xhigh (got '<value>').` |
+| `opencode` | None | — | `Error: opencode does not support reasoning effort.` |
+
+#### Backend capabilities
+
+| Backend | Native command boundary | Native pane title |
+|---|---|---|
+| `claude` | Native permission rules, hooks and managed policy, with classifier review under `auto` | `--name DISPLAY_NAME` can retitle a tmux pane |
+| `codex` | Kernel-enforced workspace-write sandbox and native permission rules | Use the recorded multiplexer placement |
+| `opencode` | Native preset permission map. `cafleet-ask` prompts for unmatched shell commands and `cafleet` denies them. | Use the recorded multiplexer placement |
+
+CAFleet names panes independently of the native application (§6.5 Window and pane naming). A herdr label remains independent of the terminal title. Each backend accepts the leading-`!` native shell input used by `member exec`. Apply §6.9 Delivery method and interaction priority before dispatch. The Director authorizes explicit pane input under the Director's host rules. Member tool authorization covers tool calls and supplies no assurance of a second permission check on native input. Supported member broker invocations run as separate commands. A native preview submitted during a Claude turn queues behind that turn. Codex can insert the submitted preview into the running turn. In both cases CAFleet leaves the turn running.
+
+#### Claude permission posture
+
+Native directory consent, when requested, precedes readiness. In `auto`, an allowed call can run directly and other calls are reviewed by the native classifier, subject to applicable asks, denies, managed restrictions and blocking `PreToolUse` hooks. `allowManagedPermissionRulesOnly` makes the host disregard the spawn-time allow rule. If automatic review is unavailable, the host can show native forms. Apply the bundled profile's question and permission handling in §6.9. Explicit `dontAsk` permits built-in read-only commands, in-scope reads and allowed calls and denies other calls, including asks. Protected native paths remain protected by the host.
+
+Claude's spawn rule covers member broker commands. The runner command guard applies independently (§6.3). Directors can set native ask rules for `Bash(cafleet member prompt *)`, `Bash(cafleet member exec *)` and `Bash(cafleet member press *)` alongside an allow for `Bash(cafleet *)`. Ask takes precedence over allow. An `Edit` or `Write` setting applies to sessions loading that settings file. A read rule for relocated skills scopes its path to `<CLAUDE_CONFIG_DIR>/skills/**`.
+
+#### Codex sandbox and configuration
+
+All listed member policies select workspace-write. Apply the inherited `config.toml` and the native approval policy. `sandbox_workspace_write.writable_roots` extends writable locations, including for a selected database outside the effective writable roots. `sandbox_workspace_write.network_access = true` grants network access to sandboxed commands, including multiplexer socket access blocked by the network restriction. Directory consent, including for worktrees, follows the native project trust scope (`trust_level` under `[projects."<absolute path>"]`).
+
+A matching allow rule or approved escalation authorizes execution outside the sandbox. `on-request` uses the selected reviewer (`user` for a native prompt or `auto_review` for automatic review). `approve-for-me` selects automatic review and its workspace-write sandbox together. `never` allows commands already authorized under native rules and refuses operations that require a new approval. Managed rules continue to apply.
+
+#### codex rules file
+
+Setup installs the exact bytes of `assets/presets/codex/cafleet.rules` under `<codex home>/rules/cafleet.rules`. Codex loads the directory's `*.rules` files at startup. The shipped rule allows the `["cafleet"]` prefix. Keep operator rules in separate files and select the strictest matching decision in order `forbidden`, `prompt`, `allow`. Wrappers and variable expansion can change whether a command matches. If supplying a rules directory without the shipped file, an allow for `["cafleet", "message"]` covers the member's broker commands. The runner still applies the Director-only command guard.
+
+#### opencode preset
+
+Setup installs the exact bytes of the selected `assets/presets/opencode/<mode>.md` in the effective config directory's `agents/`. OpenCode finds agents in the default config and the directory selected by `OPENCODE_CONFIG_DIR`. Definitions with the same name can merge. The selected preset allows the broker shell globs with their arguments. Pass an explicit database URL after the subcommand. The matching contract covers individual shell commands in configurations without MCP servers. Permission to run a command also permits the code and hooks it executes, and file-tool denials apply to those tools only. For example, `message send --file` reads the specified file as the message body.
+
+Under `cafleet-ask`, unmatched shell commands open a request on the original native surface. Apply §6.9 to detect and answer supported requests. A layout-limited request or a free-form reason uses the original native surface. Under `cafleet`, unmatched commands fail without a permission request. Non-shell permissions in the shipped presets produce no question form. Both presets deny the plugin's `cafleet` tool action. CAFleet ships no MCP stanzas.
+
+#### Native suggestions
+
+A native suggestion is painted guidance outside the editable buffer. Read the suggestion style from the selected profile. For whole-editor admission and text extraction, apply §6.9 Whole-editor inspection and §6.9 Composer-text extraction, including the editable region, painted width, styles, cursor, wrapped rows and mode. A fully native-styled suggestion can be omitted from the editor payload. Preserve user text and mixed-style suffixes even when the cursor has returned to the prompt. The OpenCode empty-composer rules require the normal agent footer; shell mode displays `esc normal`. The local rule matcher and its style predicate are defined by §6.9 Detection algorithm.
 
 #### Director extensions
 
-The OpenCode plugin runs the executable named in its record, adding `--database-url <url>` when the tool received a `database_url` (§6.3 Database selection).
+The OpenCode Director starts its own server with `opencode mini --standalone` and the default agent, allowing installed plugins to use the launcher's environment. The `cafleet` V2 plugin registers the goal command, context hook, event handlers and tools. The default Director agent permits action `cafleet`. A host policy that overrides that allow needs an effective `{ "action": "cafleet", "resource": "*", "effect": "allow" }` for the tools to run.
 
-**Director verification.** Each Director-only tool verifies its `director_id` itself: it runs `<recorded cafleet> member show <director_id> --json`, adding `--database-url <url>` when given, and requires exit 0 with `"kind": "director"`; any other outcome returns the tool's member-refusal error with the CLI's stderr appended. Like the Director-only command guard (§6.3 Director-only command guard), the check is cooperative: it stops a member that passes its own ID.
+**Tool authorization.** Each tool asserts native action `cafleet` with the current session ID and agent, source `{type: "tool", messageID, id}` and its tool name as the sole resource. Then read the trimmed UTF-8 path from `cafleet.executable` beside the plugin and require an executable file. A record failure returns `{ok: false, error}` naming the record, the cause and `run 'cafleet setup --coding-agent opencode'`. Run the recorded executable with the server's environment and a ten-second timeout. Prepend `--database-url URL` when the given URL is nonempty, then pass `member show DIRECTOR_ID --json`. Accept exit 0 with JSON `kind` of `director`. Return `{ok: false, error}` otherwise, with `cafleet tools run only in a Director session: ` followed by trimmed stderr, the process error message if stderr is empty, or an empty suffix if neither exists. The verification uses the supplied identity, so it stops a member using its own ID.
 
-| Surface | OpenCode plugin |
+**Storage.** For each native session ID, store `{objective, status, generation, continuations, idle_streak}` under `goal/<sessionID>`. A goal write stores the record first, then puts the native instruction entry `cafleet-goal`:
+
+```text
+CAFleet goal (STATUS): OBJECTIVE
+While the goal is active, keep working toward it; call cafleet_goal_progress after each step and cafleet_goal_complete when it is achieved.
+```
+
+Every generation bump increments the persistent `goal-generation/<sessionID>` counter before writing the new goal. Start from zero when the counter is absent. Clear increments the counter, removes the goal and removes the instruction entry, in that order. On the first command, verified tool call or subscribed event on each server for a session, load the goal and restore the entry if active. Mark the restoration check complete after successful access. Servers sharing the OpenCode data directory share stored goals. Serialize commands, tool goal operations and events per session, reading state inside that serialization. A failed operation leaves successful writes in place and subsequent operations can run.
+
+**Operations.** Trim the text passed to `/cafleet-goal`. Match `status`, `pause`, `resume`, `clear` and the empty string exactly. Treat other text as a new objective. The three tools take a required integer `director_id` and optional string `database_url`. Progress also requires string `note`, and complete requires string `summary`. Reject extra input keys. Return the JSON text in the tool's `content` field.
+
+| Operation | Effect after authorization where applicable |
 |---|---|
-| Verified tools | `cafleet_goal_status`, `cafleet_goal_progress` and `cafleet_goal_complete`, each with a required `director_id` and an optional `database_url` |
-| Member refusal | A failed Director verification refuses the tool with `cafleet tools run only in a Director session: <stderr>` |
-| Executable record error | `ok: false` with the record path and `run 'cafleet setup --coding-agent opencode'` |
-| Verification child environment | The server's environment |
+| Empty command or `status` | Queue `[cafleet goal] status: JSON` with `resume: true`, using the stored record or JSON `null`. |
+| Set | Create an `active` goal in a new generation with zero continuations and idle streak, then queue its first continuation. |
+| `pause` | Write `paused` in a new generation. |
+| `resume` | Write `active` in a new generation with both counters reset, then queue its first continuation. |
+| `clear` | Remove the goal and entry as defined above. |
+| `cafleet_goal_status` | Return the stored goal or JSON `null`. |
+| `cafleet_goal_progress` | Write the goal with `idle_streak: 0`, mark the current turn as having made progress and return `{ok: true}`. |
+| `cafleet_goal_complete` | Write `complete` in a new generation, mark the current turn as having made progress and return `{ok: true}`. |
 
-**OpenCode plugin.** One V2 plugin file defines `Plugin.define({ id: "cafleet", setup })`. Each tool calls `ctx.permission.assert({ sessionID, agent, source, action: "cafleet", resources: [<tool name>] })` before any work, then verifies its `director_id` (Director verification above). The `context` hook registers in every session; it and the event loop act only on a session holding a goal stored by the operator-typed `/cafleet-goal` command or by a goal tool whose `director_id` verified. Its goal extension stores `{objective, status, generation, continuations, idle_streak}` under storage key `goal/<sessionID>` and mirrors it in the session instruction entry `cafleet-goal`, which first appears in 2.2.0:
+With no goal, pause, resume and clear fail with `no CAFleet goal is set for this session`. Progress and complete return `{ok: false, error}` with that same text. Pause, resume, progress and complete accept any existing goal state.
 
-| Operation | Surface | Effect |
-|---|---|---|
-| set | `/cafleet-goal <objective>` | Store status `active`, the next `generation`, `continuations: 0` and `idle_streak: 0`, put the instruction entry, queue the first continuation |
-| status | `/cafleet-goal status`; tool `cafleet_goal_status` | The command queues a synthetic `[cafleet goal] status: <json>` turn; the tool returns the stored JSON |
-| pause | `/cafleet-goal pause` | Status `paused`, bump `generation`, update the entry |
-| resume | `/cafleet-goal resume` | Status `active`, bump `generation`, reset `idle_streak` and `continuations`, queue a continuation |
-| clear | `/cafleet-goal clear` | Bump `generation`, remove the `goal/<sessionID>` key and the entry |
-| complete | tool `cafleet_goal_complete(summary)` | Status `complete`, bump `generation`, update the entry |
-| progress | tool `cafleet_goal_progress(note)` | Reset `idle_streak` |
+**Continuation.** Before enqueueing, increment and persist `continuations`. Queue a synthetic item with `delivery: "queue"`, metadata `{cafleetGoalGeneration: GENERATION}` and this text:
 
-- **Generations.** Generations increase monotonically per session. Every bump, and the generation set assigns, stores the new value under storage key `goal-generation/<sessionID>`, which clear keeps; the next generation is that value plus one, so a continuation queued before a clear never matches a later goal.
-- **Continuation.** On `session.execution.succeeded` for a session with an `active` goal, the plugin queues a synthetic item with `delivery: "queue"`, metadata `{ cafleetGoalGeneration: <generation> }` and text `[cafleet goal] Continue working toward the active goal: <objective>. Call cafleet_goal_progress after each step and cafleet_goal_complete when it is achieved.` A `session.execution.interrupted` with `reason: "user"` pauses the goal.
-- **Serialization.** Every goal operation for a session (event handler, command and tools) runs through one per-session promise chain and re-reads the stored goal inside it before writing, so a concurrent pause or clear is never overwritten.
-- **Stale continuations.** The `context` session hook removes each `[cafleet goal]` continuation after the last assistant message, the undelivered tail, whose generation differs from the stored one or whose goal is not `active`, so a continuation queued just before `pause`, `clear` or `complete` never reaches the model; earlier history stays intact.
-- **Event failures.** A failure while handling one event is logged and leaves the event loop running. Any such failure while the session's goal is `active`, a transient storage or `synthetic` error included, pauses the goal and queues `[cafleet goal] paused: the goal cannot continue (<cause>); the operator resumes it with /cafleet-goal resume` with `resume: false`.
-- **Explicit enqueue failures.** When the first `synthetic` call for set or resume rejects, serialized command handling pauses the attempted goal in a new generation, preserving the continuation count recorded at failure, and returns the original enqueue error. The next explicit set or resume can queue work in its own generation. If the pause operation itself fails, log that secondary error and return the original failure. Inspection reports the state actually persisted.
-- **No-progress stop.** A continuation turn that ends without a `cafleet_goal_progress` or `cafleet_goal_complete` call increments `idle_streak`. At 3 the goal pauses and the plugin queues `[cafleet goal] paused: no progress in 3 consecutive continuation turns; the operator resumes it with /cafleet-goal resume` with `resume: false`. The 50-continuation cap also pauses the goal and queues `[cafleet goal] paused: reached 50 continuations; the operator resumes it with /cafleet-goal resume` with `resume: false`; resume starts a fresh budget of 50.
-- **Persistence.** The instruction entry carries the goal across compaction. On each server a session's first event, tool call or command checks its stored goal and restores the instruction for an active goal. Record the check as complete after the read and any required write succeed, so the next access retries a failed check. The next `session.execution.succeeded` can queue a continuation for an active goal. Servers on the same OpenCode data directory share storage. Each server restores only the sessions it serves.
+```text
+[cafleet goal] Continue working toward the active goal: OBJECTIVE. Call cafleet_goal_progress after each step and cafleet_goal_complete when it is achieved.
+```
+
+After successful enqueue, remember the inbox item ID and generation on that server. On delivery of a remembered ID, mark the session turn as a continuation with no progress yet. On the native context hook, examine the user-message tail after the last assistant message. For a message with a text part beginning `[cafleet goal] Continue working toward the active goal: `, keep it only if the goal is active and its generation matches or is absent. Resolve generation first from the in-memory ID map, then message metadata. Preserve earlier history.
+
+On execution succeeded or interrupted, clear the in-memory turn marker. For an active goal, a user interruption pauses it in a new generation. Other interruptions leave the stored goal active. On success increment the idle streak if the marked continuation made no progress. At idle streak 3, pause and queue `[cafleet goal] paused: no progress in 3 consecutive continuation turns; the operator resumes it with /cafleet-goal resume`. Otherwise, at 50 issued continuations pause and queue `[cafleet goal] paused: reached 50 continuations; the operator resumes it with /cafleet-goal resume`. Use `resume: false` for both notices. Below both limits, queue another continuation.
+
+If a set or resume enqueue fails after the updated goal is written, attempt to pause it in a new generation preserving the written continuation count. Log a pause failure and return the original enqueue error. On event-handler failure, log the failure and try to pause any active goal and queue `[cafleet goal] paused: the goal cannot continue (CAUSE); the operator resumes it with /cafleet-goal resume` with `resume: false`. Log any failure of that recovery and continue processing events. Inspect persisted state for the result of a partially completed operation.
 
 ### 6.8 Configuration
 
@@ -1933,7 +1758,7 @@ Claude `dontAsk` denies tools that are not pre-approved without prompting, Claud
 
 The omitted Claude and Codex selections are each backend's native automatic approval mode: an automatic reviewer decides the operations that no native rule settles, and a refused operation returns to the member, which routes it to the Director like any denial. A native version that rejects `auto` or `--approve-for-me` exits immediately with `runner_exited` (below).
 
-The bundled backend policy catalog is the single source of truth for each backend's launch-policy catalog, default, exact argv mapping and detector/composer/answer profiles; help and usage errors report its choices, and each backend accepts them for every native version. Claude accepts the native `--permission-mode` values, documented aliases included, verified from installed help and parser evidence: the verified Claude Code 2.1.302 and 2.1.312 accept canonical `default` and its `manual` alias, help displays `manual`, and the [official permission-mode reference](https://code.claude.com/docs/en/permission-modes) documents both. Preserve the explicitly requested spelling in argv and launch intent. The Codex choices are verified from the installed `codex --help` of Codex 0.163.0; `approve-for-me` names the native `--approve-for-me` flag, which routes approval requests through automatic review, and explicit `on-request` and `never` inherit the user's Codex configuration, including an `approvals_reviewer` setting that can answer escalations without a native form. The OpenCode choices select agent presets rather than a native permission flag: `cafleet` resolves every shell check to `allow` or `deny`, and `cafleet-ask` asks for every shell command outside the member broker commands, so OpenCode opens a native permission form.
+Report the launch-policy choices and default from this registry in help and usage errors. Apply the registry to every native version. Preserve the requested spelling of a Claude mode, including `manual` and `default`, in argv and launch intent. Codex `on-request` and `never` inherit the user's configuration, including `approvals_reviewer`. OpenCode presets apply the permission rules described in §6.7.
 
 Creation success establishes that the child was spawned, not that its native policy was accepted. A fast native exit after spawning, including policy rejection, produces `runner_exited` with the actual code/signal and a Director inbox event; the runner preserves the chosen mode rather than retrying with another one. An error from the spawn operation itself still fails creation and follows compensation. There is no post-spawn liveness window.
 
@@ -1989,412 +1814,22 @@ A probe that fails a rule above, cannot start, times out or prints non-UTF-8 out
 
 ##### Bundled profiles and native screen fixtures
 
-The binary embeds the bundled catalog: one profile file per backend, `assets/profiles/<backend>.json` (§6.3 Asset installation), holding that backend's profile and the native screen fixtures that are its provenance records. A shipped bundled catalog satisfies every provenance rule below. One file per backend means the catalog holds at most one profile per backend. A profile object has required `rules` and `capabilities`, and no other key; its backend is its file's backend, and documentation and messages name a profile by its backend, as in "the bundled OpenCode profile". Multiplexer, platform, permission mode and native version select nothing: every run of a backend uses that backend's profile. Each profile's capabilities rest on accepted native captures. Each screen records its own `native_version` as the actual capture version, a fact about the capture that bounds nothing. A native change that requires different rules or plans extends the backend's profile in place. A backend with no profile file launches with `coverage=unknown`, and its ordinary input uses delivery fallback.
-
-The rules match screen patterns, so a changed native UI fails safe for detection: an older or newer native version that renders a form differently yields the `unknown` or `unknown_interaction` observation and offers no answer plan, and an unverified composer selects delivery fallback for ordinary input. An answer plan writes only after its request rule, choices and gates match the fresh observation.
-
-The runner pins its backend's bundled profile for its lifetime. Fresh creation and observer initialization verify that the recorded backend's bundled profile yields the recorded coverage, whatever the recorded native version, so a `tested` coverage requires a bundled profile that declares detection. Historical run and event reads preserve their recorded identities; recovery reports a recorded `tested` coverage whose backend's profile declares no detection now explicitly rather than attaching another profile. A catalog update affects newly launched runners only.
-
-Every catalog pattern this section quotes uses § Pattern syntax. Each screen key of a profile file is a fixture id that `fixture_ids` values cite. Provenance validation covers every screen, including screens that no profile capability cites. Run-time catalog loading ignores the `screens` contents and every `fixture_ids` value; only provenance validation reads them. Its rules are fixture ids unique across profile files, no repeated object key at any level of a profile file, non-empty citations and citations naming a screen of the same profile file.
-
-`composer_evidence` is an optional screen field: a nonempty array of explicit native measurement records. Each record requires `operation` (`prompt` or `exec`), `multiplexer` (`tmux` or `herdr`) and one `kind` from the table below. Provenance validation rejects unknown fields or values and duplicate `(operation,multiplexer,kind)` records on one screen. The native trial and its captured state establish each record's meaning; fixture naming alone supplies no claim.
-
-| Kind | Additional required fields | Evidence |
-|---|---|---|
-| `framing` | `literal_framing` | The operation's selected measured framing |
-| `plain_limit` | `plain_literal_limit`, including explicit `null` | The measured plain boundary, conservative tested cap or maximum plain success |
-| `post_submit` | None | A verified empty composer after submission |
-| `unsubmitted_literal` | `expected_literal` | A retained literal distinguishable from an empty composer |
-| `geometry` | `text_columns`, `visible_text_rows`, `text_rows` | The composer's text columns `T`, native window `V₀` and text rows at the screen's size (§ Composer geometry and fit) |
-| `geometry_hold` | `expected_eligibility`, `hold:geometry` or `composer_empty` | A screen at a size where no rung fits |
-
-Provenance validation recomputes a `geometry` record's `T` and `V₀` from the effective geometry of the screen's selected `composer.text` rule and the screen's `rows` and `cols`, and requires equality. On a pre-submit screen, `text_rows` equals the extracted text rows; when the literal fits it lies in `R(expected_literal) − wrap_slack_rows ..= R(expected_literal)`, and when the region is scrolled and not clipped it equals `V₀`; a scrolled screen of a rule with `scroll_marker` shows the marker. A `geometry_hold` screen classifies with its `expected_eligibility`; for `composer_empty`, rung selection yields `composer_too_small` for every message. A `geometry_hold` screen carries no `geometry` or `unsubmitted_literal` record. An unreadable partial screen shows a typed literal whose region the selected rule cannot extract; its `geometry` record also carries `rule_id`, the `composer.text` rule it is fitted against, and `typed_literal`, the typed literal, and the screen carries no `unsubmitted_literal` record. Provenance requires `R(typed_literal) > V₀`, `text_rows` equal to `V₀`, and a comparison of `typed_literal` against the screen that extracts no text. Every fixture that observation verifies empty selects exactly one `composer.text` rule.
-
-A *typeable* cell is a captured size and state at which the empty composer verifies and at least the `minimal` rung fits, below `min_rows`×`min_columns` included. The prompt plan cites, on each multiplexer, fixtures at that multiplexer's sizes, idle and working; the exec plan types into the same composer and cites no matrix:
-
-| Multiplexer | Sizes |
-|---|---|
-| tmux | 9×80, 9×120, 12×80, 12×120, `min_rows`×`min_columns`, 5×40 and 2×10 |
-| herdr | 9×80, 9×120, 12×80, 12×120 and the smallest size a rendered client split reaches |
-
-At a typeable cell the fixtures are an `empty` screen with `geometry`, and pre-submit screens with `geometry` and `unsubmitted_literal`: `one`, a one-row literal; `v0`, a wrapped literal of exactly `V₀` rows, required only when `V₀` exceeds 1; and `partial`, a literal of `V₀ + 1` or more rows, or an unreadable partial screen. Every other cell has one empty `hold` screen with `geometry_hold`. A missing citation fails with `composer geometry for <backend> requires measured fixtures on <multiplexer>`. A herdr fixture records the pane's PTY size, so a herdr cell of a backend that draws on the primary screen (OpenCode) is one column narrower than its axis size, such as 9×79 for 9×80, and that narrowing satisfies the axis. Geometry fixtures use `<backend>-<version>-composer-geometry-<state>-<kind>-<mux>-<rows>x<cols>-<n>`, where `<state>` is `idle` or `working` and `<kind>` names the screen.
-
-A *pre-submit fixture* is a screen with an `unsubmitted_literal` record: the literal is typed and the submit key is not. `expected_literal` is the exact literal written before the screen was captured, including the operation prefix such as `! `, as a JSON string; fixture literals are synthetic measurement text. The object `{"repeat": "<unit>", "count": N, "prefix": "<text>"}` stands for a long literal: `prefix` followed by `unit` repeated `count` times. Provenance validation rejects an `unsubmitted_literal` record without `expected_literal`, an `expected_literal` on a `framing`, `plain_limit` or `post_submit` record, a malformed repeat object, and a pre-submit fixture whose composer region (the rows its `composer.text` rule bounds, § Composer-text extraction) overlaps a masked row. Every pre-submit fixture's extracted composer text matches its `expected_literal` under § Composer-text extraction.
-
-Per operation plan, each profile with composer verification cites a one-row, a wrapped and a maximum-length pre-submit fixture, the last at the plan's plain limit or at the 4000-scalar inline limit when the limit is null; a `bracketed_paste` plan also cites one paste fixture.
-
-Each executable operation's cited fixtures must cover every kind on both multiplexers. Framing and limit records must equal that operation's declared `literal_framing` and `plain_literal_limit`. Generic valid citations supplement this evidence; they supply no missing category. A fixture can carry several records when its original native measurement establishes each claim.
-
-Every bundled executable composer plan declares measured `literal_framing` and `plain_literal_limit` (§ Executable native plans) and empty-composer observation. Its fixture citations establish framing, plain boundaries, post-submit verification and retained unsubmitted literals for each operation independently. New composer fixtures use `<backend>-<version>-composer-<op>-<case>-<mux>-<cols>-<n>`; existing fixture IDs retain their patterns.
-
-Each bundled profile's measured plans use these declarations. The native evidence version identifies the capture series that the composer and submission citations rest on:
-
-| Profile | Native evidence version | Prompt framing | Exec framing | Prompt plain limit | Exec plain limit |
-|---|---|---|---|---|---|
-| `claude` | `2.1.322` | `plain` | `plain` | `{"unit":"scalars","max":456}` | `{"unit":"scalars","max":456}` |
-| `codex` | `0.167.0` | `bracketed_paste` | `bracketed_paste` | `{"unit":"bytes","max":1024}` | `{"unit":"bytes","max":1000}` |
-| `opencode` | `2.2.7` | `plain` | `plain` | `{"unit":"scalars","max":380}` | `{"unit":"scalars","max":380}` |
-
-Each composer's window, text width and wrap are its measured geometry (§ Composer geometry and fit), and a plain limit bounds a literal only on a pane tall and wide enough to show it. Claude's 456-scalar limit is six rows at 80 columns; above 800 characters Claude Code 2.1.322 also collapses a single burst, prompt or exec on tmux and herdr, into a count-less `[Pasted text #N]` placeholder that pre-submit verification cannot match, so plain framing stays within the measured limit and preview selection follows §6.5 Push notifications; the exec limit counts the `! ` prefix. OpenCode consumes the leading `!` of an exec literal as a mode switch; its 380-scalar limit is five of its six window rows at 80 columns. Codex keeps 1024: near that length a single burst sometimes renders as `[Pasted Content N chars]`, which its scalars placeholder matches as well as the literal rendering. Codex's plain prompt boundary is 1024 submitting bytes and 1025 retained bytes on both multiplexers. Its faithful plain native-exec boundary is 1000 bytes: 1001 bytes enters chat instead of executing the command, while the selected bracketed exec remains faithful through the maximum preview. Native command output or independently checked output artifacts establish original-literal execution separately from an empty composer.
-
-| Composer evidence | Required observation on each multiplexer and operation |
-|---|---|
-| Mode 2004 | Child state at an empty composer, idle and working |
-| Plain limit | A size-gated backend's adjacent submitting/retained boundary; a timing-gated backend's selected tested cap with processing-guard and actual failure evidence; maximum-preview success for a null limit |
-| Bracketed submission | Below and above the plain limit and at 4000 Japanese scalars, with literal/pre-submit and post-submit screens after the measured settle/key; failed or placeholder-substituting exec framing remains explicit evidence for selecting plain input |
-| Post-submit | Verified empty composer within 2 s, idle and working |
-| Unsubmitted literal | Ineffective-key or over-limit plain input remains distinguishable from a verified empty composer |
-| Long literal | Chunked 4000-scalar Japanese body (4085 rendered scalars, 12085 bytes in the maximum measured preview), with literal-to-submit and submit-to-empty timings within 5 s; native exec output independently proves literal fidelity |
-
-Before each pinned native process's capture series, verify its evidence version from actual `--version` output in a pane of the capturing multiplexer server or from that process's original native startup output recorded before the first frame. Record the absolute executable path, process/series identity and raw-output offsets that bind every frame to this version evidence. An echoed command supplies launch intent; the program's output establishes its version. Evidence supplies each operation's measured framing/limit values and fixture citations.
-
-Every decision answer plan selects a single-request choice, and every choice answer plan selects a declared dismissal choice of a question; other broadened, persistent or session-wide choices have no answer plan, and a focus on a choice without a choice entry satisfies no gate. Native lines a capture shows after an answer or a timeout are decision evidence for the Director's continuation check, not bundled rules. Codex 0.163.0 shows no startup notice or opt-in dialog for `approve-for-me`, so its profile declares no startup rule.
-
-The bundled Claude profile applies to Claude Code under every Claude launch policy:
-
-| Capability | Status | Declaration |
-|---|---|---|
-| Detection | `tested` | Rule `claude-bash-permission`: the native `default` Bash permission form (`Bash command` heading, approval text, proceed question, focused choice and the `Yes`/`No` single-request choices) on the primary or alternate screen, with a plain or boxed operation, unwrapped or wrapped, within 24 rows from its heading to its `Esc to cancel · Tab to amend` line. Request rules `claude-bash-permission-auto-tip`, `claude-bash-permission-no-tip`, `claude-auto-ask-permission`, `claude-read-outside-permission`, `claude-read-file-permission`, `claude-edit-file-permission` and `claude-create-file-permission`, and question rules `claude-auto-default-nudge`, `claude-question-pending-notice`, `claude-auto-startup`, `claude-auto-env-setup-wizard`, `claude-ask-user-question` and `claude-ask-user-question-review`: described below |
-| Allow answer | `tested` | One stage per request rule selecting its single-request allow choice as `allow-once` (answer table below) |
-| Deny answer | `tested` | One stage per request rule selecting its single-request deny choice as `deny-once` (answer table below) |
-| Question answers | `tested` | Choice `decline` of `claude-auto-default-nudge`: stage `0e` (Ctrl+N) while `accept` is focused, then `0d` (Enter) while `decline` is focused. Choices `not-now` (byte `32`) and `dont-show-again` (byte `33`) of `claude-auto-startup`, one ungated stage each |
-| Empty-composer observation | `tested` | The idle prompt line with the terminal cursor immediately after the prompt prefix; a verified non-interaction boundary |
-| Prompt submission | `tested` | Composer plan `prompt` (§ Executable native plans) |
-| Native-exec submission | `tested` | Composer plan `exec` (§ Executable native plans) |
-
-Every permission answer and both Teach-auto-mode choices select their choice by its number, independent of focus; the Make-auto-mode-default dialog has no numbered choices, so its `decline` plan gates each stage on the marked focus. The empty-composer observation reads the composer as empty when the cursor sits at the end of the prompt prefix, including a native ghost hint displayed after that cursor: typing replaces the hint and moves the cursor after the typed text. Typed text with its native cursor after the literal is nonempty; a draft whose cursor was moved back to the prefix reads as empty.
-
-| Request rule | Allow byte (digit, label) | Deny byte (digit, label) | Native outcome in the captures |
-|---|---|---|---|
-| `claude-bash-permission` | `31` (`1`, `Yes`) | `34` (`4`, `No`) | — |
-| `claude-bash-permission-auto-tip` | `31` (`1`, `Yes`) | `34` (`4`, `No`) | Allow ran the command; deny printed `Interrupted · What should Claude do instead?` |
-| `claude-auto-ask-permission` | `31` (`1`, `Yes`) | `32` (`2`, `No`) | Allow ran the command; deny printed `Interrupted · What should Claude do instead?` |
-| `claude-bash-permission-no-tip` | `31` (`1`, `Yes`) | `33` (`3`, `No`) | Allow ran the command and deny refused it, with no persistent change |
-| `claude-read-outside-permission` | `34` (`4`, `Yes, but ask again next time`) | `33` (`3`, `No, and ask again next time`) | Allow performed the read; deny made the Read tool return `The user did not allow this read outside the working directories`. Neither changed a persistent setting |
-| `claude-read-file-permission` | `31` (`1`, `Yes`) | `33` (`3`, `No`) | Allow read the file; deny refused with `Interrupted · What should Claude do instead?` |
-| `claude-edit-file-permission` | `31` (`1`, `Yes`) | `33` (`3`, `No`) | Allow applied the edit; deny refused with `User rejected update to <path>` |
-| `claude-create-file-permission` | `31` (`1`, `Yes`) | `33` (`3`, `No`) | Allow created the file; deny created no file |
-
-On the three file forms the digit alone closed a fresh form and no answer changed a persistent setting. Their plans are `claude-read-file-allow-digit`, `claude-read-file-deny-digit` and the matching `claude-edit-file-*` and `claude-create-file-*` plans; the no-tip plans are `claude-bash-no-tip-allow-digit` and `claude-bash-no-tip-deny-digit`.
-
-Detection rests on native captures of the form unwrapped at 120 columns, wrapped plain at 52 columns, boxed at 89 and 120 columns, on the primary screen at 120 columns and beside the diff sidebar at 166 and 144 columns; both answers rest on the 120-column and the 52-column plain captures, and allow also on the 166-column sidebar capture. A narrow pane or a long command makes Claude wrap the form: the tip, the description and the choice labels continue on further rows, and the operation between the dashed rules spans several rows. The operation rows take one of two native shapes:
-
-| Shape | Row layout | Where Claude breaks the operation | Native evidence |
-|---|---|---|---|
-| Plain | One-space margin, then the operation text | At the row's last usable column, one column before the pane's right edge, even inside a token | Captures at 52 columns |
-| Boxed | One-space margin, then the `│ ` gutter and the operation text | At a space | Captures at 89 columns (two rows) and 120 columns (one row) |
-
-The shape follows the operation's length rather than the pane width. In the captures, operations of 57 and 61 characters render plain, and an 86-character operation renders boxed, on one row at 120 columns and over two rows at 89 columns.
-
-Claude positions every row explicitly, so the terminal records no soft wrap, and a displayed row break cannot be told from a line break in the command itself. The rule therefore reports the operation as its displayed rows: it removes exactly the one-space margin from each operation row, keeps the boxed `│ ` gutter (also on a single boxed row), and joins the rows with line breaks. Every Claude request and question rule has priority 100 and matches on the primary or alternate screen; every request rule also requires the cursor inside, spans at most 24 rows and, except the Edit file and Create file rules, extracts its operation through this shared operation matcher with its one-space `row_margin`.
-
-The request identity follows the displayed rows. A resize that rewraps a multi-row operation, or moves it between one row and several, replaces its episode; a resize that leaves every operation row unchanged keeps it.
-
-Claude Code 2.1.302 in `auto` shows a native permission form only through an explicit `permissions.ask` rule. That form differs from the `default` form: it carries a `│ Ask rule … overrides auto mode for this command.` row and a `/permissions to let auto mode decide` row, has no `This command requires approval` line, and offers `2. No` as its deny choice. Rule `claude-auto-ask-permission` spans from `^ Bash command$` to `^ Esc to cancel · Tab to amend$` and requires these line matchers:
-
-- `^ │ Ask rule [^\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]`
-- `^ /permissions to let auto mode decide$`
-- `^ Do you want to proceed\?[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`
-- `^ ❯ [1-9]\. ` for the focus, `^ [❯ ] 1\. (?P<label>Yes)$` and `^ [❯ ] 2\. (?P<label>No)$` for the choices
-
-Under a non-automatic mode such as an explicit `default`, Claude Code 2.1.302 can show another Bash form for a workspace file write. It replaces the `This command requires approval` line with a `Tip: auto mode handles these prompts for you — choose "switch to auto mode" below` row and a description row, and offers four choices. Rule `claude-bash-permission-auto-tip` spans from `^ Bash command$` to `^ Esc to cancel · Tab to amend$` and requires these line matchers:
-
-- `^ Do you want to proceed\?$` and `^ ❯ [1-9]\. ` for the focus
-- `^ [❯ ] 1\. (?P<label>Yes)$` and `^ [❯ ] 4\. (?P<label>No)$` for the single-request choices
-- `^ [❯ ] 2\. Yes, and always allow access to [^\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}].* from this project$` and `^ [❯ ] 3\. Yes, and switch to auto mode · auto mode handles these prompts for you$` for the broadened choices
-
-The form was captured at 120 columns only, so a wrapped or boxed rendering of it is not detected.
-
-In `auto`, Claude Code can show `Teach auto mode about your environment?` after a turn. It appears when the native configuration's `.claude.json` records `numStartups` of at least 5 and `autoModeEnvSetup.denials` of at least 5, no auto-mode environment is configured, `autoModeEnvSetup.dismissed` is unset, `autoModeEnvSetup.dismissedAt` is unset or older than 7 days, and the auto-mode entry warning has been seen (`hasSeenAutoModeEntryWarning` `true`, or a settings source sets `skipAutoPermissionPrompt`). The offer shows three choices above the footer `Enter to confirm · Esc to cancel`; a single digit selects its choice without Enter, and a choice key within 500 ms of the offer appearing is ignored:
-
-| Choice | Effect |
-|---|---|
-| `1. Yes` | Opens a wizard with `How you use Claude here`, `Also scan shell history`, `Also scan your other repos` and `Continue` that scans repositories and shell history and writes settings |
-| `2. Not now` | Sets `autoModeEnvSetup.dismissedAt` (a 7-day snooze); Escape resolves as `Not now` |
-| `3. Don't show again` | Sets `autoModeEnvSetup.dismissed` `true` |
-
-Two question rules (cursor inside, at most 14 rows) claim the two stages as separate episodes:
-
-| Rule | Start | End | Matchers and choices |
-|---|---|---|---|
-| `claude-auto-startup` (offer) | `^  Teach auto mode about your environment\?[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` | `^  Enter to confirm · Esc to cancel[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` | heading, footer, focus `^  ❯ [1-9]\. `, `^  [❯ ] 1\. Yes[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`, and the choices `not-now` (`^  [❯ ] 2\. (?P<label>Not now)[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`) and `dont-show-again` (`^  [❯ ] 3\. (?P<label>Don't show again)[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`), both `persistent` |
-| `claude-auto-env-setup-wizard` | `^   Teach auto mode about your environment\?[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` | `^   ←/→ to change · Enter to continue · Esc to cancel[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` | heading, footer, focus `^   ❯ [^\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]`; no choices |
-
-Neither rule declares an operation. The offer and the wizard differ in their two- and three-space margins, so the wizard, which opens only after a manual `1. Yes`, starts its own episode. The offer's answer plans `claude-auto-env-setup-not-now-digit` (byte `32`) and `claude-auto-env-setup-dont-show-again-digit` (byte `33`) are one ungated stage each; no plan selects `1. Yes`, and the wizard has no answer plan. In the 2.1.312 captures each digit closed the offer and changed only its documented `autoModeEnvSetup` key.
-
-Claude Code 2.1.312 can show `Make auto mode your default permission mode?` when onboarding is complete, `.claude.json` lacks `hasSeenAutoDefaultNudge`, the server-side gate `tengu_maple_pier` is on, the user settings pin a non-`auto` `permissions.defaultMode` and no project, local, flag or policy settings set `defaultMode`; a `--permission-mode` launch flag does not suppress it. Under a CAFleet launch it appears after the first turn and replaces the composer, its borders and the footer:
-
-```text
-────────────────────────────── (full-width rule)
- Make auto mode your default permission mode?
-
-   Auto mode lets Claude handle permission prompts automatically. Claude checks each tool call for risky actions and
-   prompt injection before executing, runs the ones it assesses as lower-risk, and blocks the rest.
-
-   ❯ Yes, set auto mode as my default permission mode
-     No, keep manual mode
-```
-
-The second label names the user-settings default (`No, keep manual mode` for `default`, `No, keep accept edits` for `acceptEdits`). Focus starts on `Yes` and is marked only by the `❯` glyph and a foreground colour; Ctrl+N and Ctrl+P (also the arrow keys) move and wrap it, Enter confirms the focused choice, typed text is discarded and Escape declines. `Yes` writes `permissions.defaultMode` `auto` into the user settings and switches the session; `No` and Escape set `hasSeenAutoDefaultNudge` `true`. The hidden terminal cursor sits at column 3 of the focused choice row. Question rule `claude-auto-default-nudge` (cursor inside, at most 10 rows) spans from `^ Make auto mode your default permission mode\?[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` to `^   (?:❯ |  )No, keep [^\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}].*$` and declares the interaction frame guard rejecting `^❯\x{a0}`, so a quoted dialog above a live composer never matches:
-
-- `heading` `^ Make auto mode your default permission mode\?[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`
-- `focus` `^   ❯ [^\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]` with `focus_style` `marker` (§ Focused-choice resolution)
-- choice `accept` (`^   (?:❯ |  )(?P<label>Yes, set auto mode as my default permission mode)[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`) and choice `decline` (`^   (?:❯ |  )(?P<label>No, keep [^\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}].*?)[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`), both `persistent`
-
-The `decline` label carries the kept default's name and is part of the fingerprint; the explanatory paragraph has no matcher, and the rule declares no operation. Answer plan `claude-auto-default-decline` for choice `decline` has two focus-gated stages: `0e` (Ctrl+N) while `accept` is focused moves the focus to `No, keep …`, then `0d` (Enter) while `decline` is focused closes the dialog as declined. Ctrl+N wraps, so a focus already on `decline` fails the first gate before any byte. `accept` is declared only so a gate can name it and has no plan. In the captures the plan closed the dialog and changed only `hasSeenAutoDefaultNudge`.
-
-When a draft reaches the composer before the dialog mounts, Claude hides the dialog and shows the notice row `Claude has a question for you — it shows once you send or clear what you're typing.` at column 0 above the composer. Question rule `claude-question-pending-notice` (cursor any, one row) matches that row, `^Claude has a question for you — it shows once you send or clear what you're typing\.[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`, and declares the frame guard (§ Interaction frame guard) that requires `^❯\x{a0}` (the live composer prefix) and rejects `^  Showing detailed transcript · ctrl\+o to toggle` (the transcript viewer's footer); model text quoting the words renders with the `● ` or two-space transcript margin and does not match. It declares no choices, operation or answer plan. As a candidate interaction the notice stops a profile submission after its literal stage and before its submit key (§ Measured submission plans and settle intervals) and queues later input. Two native outcomes remove it and close its episode as `not_visible`:
-
-| User action on the native surface | Native outcome in the 2.1.312 captures |
-|---|---|
-| Clear the draft | The notice disappears and the dialog is drawn in its place at once, opening its own `question` episode |
-| Send the draft | For a draft typed during a turn, the first Enter submits it and the notice disappears; a draft typed at startup before any turn needs a second Enter. The dialog does not reappear in that process and `hasSeenAutoDefaultNudge` stays unset, so it returns at the next launch |
-
-Claude Code 2.1.322 renders a member's AskUserQuestion tool call as a form in place of the composer: a heading row, the question, the numbered options the model wrote followed by `Type something.`, a rule, `Chat about this` and a footer:
-
-```text
- ☐ Color
-
-Which color do you prefer?
-
-❯ 1. Red
-  2. Blue
-  3. Type something.
-──────────────
-  4. Chat about this
-
-Enter to select · ↑/↓ to navigate · Esc to cancel
-```
-
-A single-select one-question form starts its heading with one space (` ☐ Color`). A multi-question form and every `multiSelect` form start a tab bar at column 0 (`←  ☐ Color  ☐ Size  ✔ Submit  →`), and an answered or toggled question renders `☒`. The footer gains a segment for the multi-question `Tab/Arrow keys to navigate` and, while `Type something.` is focused, for `ctrl+g to edit in VS Code`. After the last question of a multi-question form, the `Review your answers` screen shows neither the footer nor a `Chat about this` row; it ends with `Ready to submit your answers?`, `❯ 1. Submit answers` and `  2. Cancel`.
-
-Two question rules claim the form and its review screen. Both match on either screen with the separator `│` (§ Diff sidebar clipping), accept any cursor position, span at most 60 rows, declare no operation, no choices and no answer plan, and declare the frame guard (§ Interaction frame guard) with no require pattern that rejects `^❯\x{a0}` (the live composer prefix) and `^  Showing detailed transcript · ctrl\+o to toggle` (the transcript viewer's footer):
-
-- `claude-ask-user-question` spans from `heading` `^(?: |←[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]+)[☐☒✔][\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}][^\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]` to `footer` `^Enter to select · (?:[^·]+ · )+Esc to cancel[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` and requires `heading`, `chat` `^(?:❯ |  )[1-9]\. Chat about this[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` and `footer`.
-- `claude-ask-user-question-review` spans from the same `heading` to `cancel` `^(?:❯ |  )[1-9]\. Cancel[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` and requires `heading`, `review` `^Review your answers[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`, `submit` `^(?:❯ |  )[1-9]\. Submit answers[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` and `cancel`.
-
-The heading anchor admits both heading shapes, and the repeated footer segment admits every captured navigation hint; multi-select options render inside the same anchors. The model writes each call's option labels and count, so the rules list no choice: the form opens a `question` with no listed choice, `permission inspect` reports `question has no tested answer`, and the user answers on the native surface. Both rules yield the same semantic fingerprint, so moving focus, switching tabs, toggling a multi-select option, typing into `Type something.` and reaching the review screen stay one episode, and answering or cancelling the form closes it as `not_visible` once the idle composer is stable. A draft typed into the composer when the form mounts raises no pending-question notice on 2.1.322: the form mounts over the draft and opens its episode directly. Model text quoting a form renders in the transcript margin and fails the heading anchor. A native question dialog drawn with the same component, such as Claude Code's `Model switch` question (2.1.302 capture), matches `claude-ask-user-question` and opens the same no-choice question.
-
-The form rule's `W_min` is 60 columns: both captured footers fit one row at 60 columns and wrap at 40. The review rule's `W_min` is 40 columns. The rules rest on 2.1.322 captures on tmux and herdr.
-
-| Limit | Behavior |
-|---|---|
-| A pane narrower than the rule's `W_min`, or one in which the heading, footer or `Chat about this` row wraps | Unmatched; the user answers on the native surface |
-| A form taller than the pane, clipping its heading or its last anchored row | Unmatched |
-| A Claude Code version that renders different anchors | Unmatched (`unknown`) |
-
-Claude Code 2.1.309 asks before a file tool reads outside the working directories, also in `auto`. The dialog shows the read operation between dashed rules, an explanatory paragraph, the question and four choices, and opens focused on choice 1. Once the native configuration's `.claude.json` holds `hasSeenAutoModeOutsideReadPrompt` `true`, later reads outside the working directories in `auto` proceed without asking; when Claude writes the flag is not established. Rule `claude-read-outside-permission` spans from `^ Read outside the working directories[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` to `^ Esc to cancel · Tab to amend[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` and requires `^ Read outside the working directories[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` for the heading, `^ Allow this read outside the working directories\?[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` for the question, `^ ❯ [1-9]\. ` for the focus and one line matcher per choice:
-
-| Choice matcher | Scope |
-|---|---|
-| `^ [❯ ] 1\. Yes, and keep allowing any reads outside the working directories[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` | Changes a persistent setting |
-| `^ [❯ ] 2\. No, and block reads outside the working directories from now on[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` | Changes a persistent setting |
-| `^ [❯ ] 3\. (?P<label>No, and ask again next time)[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` | This read only, as `deny-once` |
-| `^ [❯ ] 4\. (?P<label>Yes, but ask again next time)[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` | This read only, as `allow-once` |
-
-The operation is the displayed `Read(<path>)` rows. A long path continues on a further row with the one-space margin. The explanatory paragraph has no matcher. The rule rests on 2.1.309 captures at 120 columns; an earlier version that never renders the dialog never matches it.
-
-| Limit | Behavior |
-|---|---|
-| Panes narrower than 120 columns | Only 120-column renderings were captured; a narrower rendering whose rows differ from the matchers is an `unknown` frame, and the dialog is answered on the native surface |
-| `Tab to amend` | CAFleet offers no amend action |
-| Panes too short to show the heading row | The region has no start row, so the frame is `unknown` until a resize redraws the dialog in full |
-| Other file tools | In the 2.1.309 captures, Edit first read its target and showed this same dialog, Write ran without a dialog under the auto mode classifier, and the session offered no Glob or Grep tool. An outside-working-directory dialog with other literals is an `unknown` frame with no event |
-
-In `default` mode, Claude Code 2.1.312 asks before a file tool touches a path outside the working directories. Each form has a heading, dashed `╌` rules around the operation, a question, three numbered choices and the footer ` Esc to cancel · Tab to amend`; the cursor sits on the focused choice row. Three request rules, ending at `^ Esc to cancel · Tab to amend[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`, claim them. They share the focus matcher `^ ❯ [1-9]\. `, the single-request choices `allow-once` (`^ [❯ ] 1\. (?P<label>Yes)[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`) and `deny-once` (`^ [❯ ] 3\. (?P<label>No)[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`), and a choice-2 matcher anchored on the label's start, because choice 2 can wrap onto a six-space continuation row:
-
-| Rule | Heading | Operation | Question | Choice 2 (no plan) |
-|---|---|---|---|---|
-| `claude-read-file-permission` | ` Read file` | The `Read(<absolute path>)` rows, through the shared operation matcher | ` Do you want to proceed?` | `Yes, allow reading from <dir> during this session` |
-| `claude-edit-file-permission` | ` Edit file` | The path row below the heading, relative to the working directory | ` Do you want to make this edit to <file>?` | `Yes, and switch to accept edits …` (session) |
-| `claude-create-file-permission` | ` Create file` | The path row below the heading, relative to the working directory | ` Do you want to create <file>?` | `Yes, and switch to accept edits …` (session) |
-
-The Edit form shows the diff and the Create form the new content between the dashed rules; neither is extracted, and the Director reviews it from the capture excerpt. Edit first shows the Read form for its target unless reads of that path are allowed.
-
-When auto mode cannot be offered (`permissions.disableAutoMode` `disable`, an unavailable plan or model, fast mode, an ask rule or hook, or `plan` mode), Claude Code 2.1.312 drops the Tip row and the `switch to auto mode` choice from its Bash form and shows three choices. Rule `claude-bash-permission-no-tip` (from `^ Bash command[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` to `^ Esc to cancel · Tab to amend[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`) claims both of its variants:
-
-| Variant | Shown for | Rows after the description row |
-|---|---|---|
-| Approval | A command inside the working directories | The operation with the one-space margin, ` This command requires approval`, a blank row, the question and choice 2 ` Yes, and don’t ask again for: <command prefix> *` (U+2019 apostrophe) |
-| Access | A command touching a path outside the working directories | The operation in the boxed `│ ` gutter, then the question with no blank row, and choice 2 ` Yes, and always allow access to <dir> from this project` |
-
-Besides the shared operation matcher (which keeps the boxed gutter, as for `claude-bash-permission`), the rule requires `^ Do you want to proceed\?[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`, the focus `^ ❯ [1-9]\. `, `allow-once` `^ [❯ ] 1\. (?P<label>Yes)[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`, the choice-2 matcher `remember` (either label, no choice entry) and `deny-once` `^ [❯ ] 3\. (?P<label>No)[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`. The approval line has no matcher, and the model-authored description row has none either. `claude-bash-permission` and `claude-bash-permission-auto-tip` require `4. No`, and `claude-auto-ask-permission` requires its `│ Ask rule` row and `2. No`, so the four Bash rules match disjoint forms.
-
-When Claude Code 2.1.312 issues several tool calls in one turn, it asks for them one form at a time and right-aligns a request counter `N of M` at the end of each form's heading row (` Read file` … `1 of 2`). The `claude-read-file-permission`, `claude-edit-file-permission` and `claude-create-file-permission` rules and every rule anchored on the ` Bash command` heading accept an optional `(?:[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]+[0-9]+ of [0-9]+)?` before the end of their region start pattern and their heading matcher; the Edit and Create rules also accept it on the heading line of their operation matcher. The counter is not evidence, not part of the operation and not part of the request identity, so a batched form classifies with the same rule and evidence as its single form. The answer plans stay the single-stage digits:
-
-| Answer on a batched Read file form | Native outcome in the 2.1.312 captures |
-|---|---|
-| Allow `31` on `1 of 2` | The answer settles only the current form: it redraws as `2 of 2` with the second call's `Read(<path>)` operation, a new request |
-| Deny `33` on `1 of 2`, or on `2 of 2` after that allow | The turn is interrupted: the transcript shows `Read 2 files` and `Interrupted · What should Claude do instead?`, no form remains and no file content is reported |
-
-A deny answer on any batched form therefore interrupts the turn and refuses every call that has not completed. A read leaves no artifact, so whether an allowed call runs before the later forms are answered is not established. No answer changed a persistent setting.
-
-The Claude process that performs first-launch onboarding (theme, security notes and folder trust on the native surface) renders on the primary screen for its whole lifetime, with the composer, forms and dialogs in the same rows as on the alternate screen; in that process `Make auto mode your default permission mode?` appears after the first turn. Every Claude rule therefore matches on either screen. Earlier transcript rows stay visible above the live region on the primary screen; the cursor rules, the frame guards and the transcript prompt prefix `❯` + U+0020 (the live composer uses U+00A0) keep them from matching, and in the captures neither a closed form nor a resize left a matching remnant.
-
-Claude Code opens a diff sidebar beside the transcript at 144 columns or more (110 or more with `.claude.json` `diffSidebarOpen` `true`) in a git repository after the working-tree change set changes, and `diffSidebarOpen` `false` disables it. The sidebar draws a dim `│` separator and panel text on every row above the composer border, so a form's rows continue past the separator; the composer border, composer row and footer stay full width. Every Claude rule except `claude-idle-composer` and `claude-auto-mode-indicator` declares the separator glyph and matches against the clipped rows (§ Diff sidebar clipping). In the captures the separator sat at column 92 of a 166-column pane and column 80 of a 144-column pane; in that left area, narrower than 120 columns, the `claude-bash-permission` form wraps its Tip row (at 80 columns) and its choice 2 (at 80 and 92 columns), which its matchers leave unmatched. Allow `1` beside the sidebar ran the command.
-
-| Limit | Behavior |
-|---|---|
-| `Yes, set auto mode as my default permission mode`, `1. Yes` and the wizard | Answered by the user on the native surface |
-| A user default other than `default` or `acceptEdits` | Claimed through the `No, keep …` pattern; only those two labels were captured |
-| `tengu_maple_pier` off | `Make auto mode your default permission mode?` never appears |
-| Bash title variants `Run command`, `Bash command (unsandboxed)`, `Bash command (runs on <host>)` | Not rendered in the captures; an `unknown` frame |
-| File forms in `acceptEdits` or `plan`, a wrapped path or question, panes narrower than 120 columns | Uncaptured; a differing rendering is an `unknown` frame |
-| A Bash form with a request counter | Unobserved: two parallel Bash calls in one turn rendered the form without a counter. The Bash rules accept the counter as the Read file rule does; batched Edit file and Create file forms were not captured either |
-| Sidebar widths other than 144, 166 and 180 columns | The separator is found per frame, so other widths clip the same way. Live acceptance observed 166 and 180 columns (separator at column 92 and 99 on tmux), and 144 columns rests on its fixture only |
-| The pending-question notice, the `1. Yes` wizard, `Make auto mode your default permission mode?` on an onboarding process's primary screen, and its `No, keep accept edits` label | Not produced in live acceptance; their rules rest on the native fixtures |
-
-The bundled Codex profile applies to Codex CLI under every Codex launch policy; the request and answer rules come from captures under `--ask-for-approval on-request --sandbox workspace-write`:
-
-| Capability | Status | Declaration |
-|---|---|---|
-| Detection | `tested` | The native command-approval form in the alternate screen, from its `Would you like to run the following command?` heading to its `Press enter to confirm or esc to cancel` line within 24 rows: the `Environment:` and `Reason:` lines, the single-line `$ ` command, the focused `›` choice and the `1. Yes, proceed (y)` / `3. No, and tell Codex what to do differently (esc)` single-request choices, with the cursor inside the form |
-| Allow answer | `tested` | One stage, byte `79` (`y`), selecting `Yes, proceed` as `allow-once` |
-| Deny answer | `tested` | One stage, byte `33` (digit `3`), selecting `No, and tell Codex what to do differently` as `deny-once` |
-| Empty-composer observation | `tested` | The idle `› ` composer line with the terminal cursor immediately after the prefix, its placeholder text shown; a verified non-interaction boundary |
-| Prompt submission | `tested` | Composer plan `prompt` (§ Executable native plans) |
-| Native-exec submission | `tested` | Composer plan `exec` (§ Executable native plans) |
-
-The rules anchor on the live form's heading and closing lines rather than on absolute rows, and the reason line is model-authored text that the rule requires but excludes from the request identity. The deny answer uses the choice's digit because that choice displays only `esc` as its shortcut, and CAFleet never sends a lone Escape to a held form. Choice 2 approves a command prefix persistently. The native captures showed the decision on the native surface: after allow, Codex printed `✔ You approved codex to run <command> this time` and ran the command; after deny, it printed `✗ You canceled the request to run <command>` and `■ Conversation interrupted`, and ran nothing. Under an `approvals_reviewer` setting (§ Launch policy and capability registry), detection observes no request. The detection covers a single-line command; a command that wraps in a narrow pane is a recorded layout limit (§6.7 Role requirements), and ordinary programmatic input is not suppressed and may reach the form through delivery fallback.
-
-Codex 0.163.0 in `approve-for-me` routes every escalation to its automatic reviewer and shows no native permission form, so the profile adds no request rule.
-
-The captures showed an allowed escalation only as an ordinary `• Ran …` transcript line, and the reviewer at work as `• Reviewing approval request (Ns • esc to interrupt)`; both are verified non-interaction frames with the composer visible, so neither needs a rule.
-
-The bundled OpenCode profile applies to OpenCode `mini` under either OpenCode launch policy; only `cafleet-ask` shows permission forms:
-
-| Capability | Status | Declaration |
-|---|---|---|
-| Detection | `tested` | Rules `opencode-shell-permission` (wide and split layouts, ending at the `⇆ select  enter confirm  esc reject` control line) and `opencode-shell-permission-compact` (compact layout, ending at `pgup/pgdn scroll`): the shell permission form on the primary screen from its `△ Permission required` heading, with the `$ ` operation over one or more displayed rows shown in full, the focused choice and the `Allow once` and `Reject` choices |
-| Allow answer | `tested` | One gated stage: byte `0d` (Enter) while `Allow once` is focused, as `allow-once` |
-| Deny answer | `tested` | Three gated stages (stage table below), as `deny-once` |
-| Empty-composer observation | `tested` | The idle `┃` composer line with the terminal cursor immediately after the prefix; a verified non-interaction boundary |
-| Prompt submission | `tested` | Composer plan `prompt` (§ Executable native plans) |
-| Native-exec submission | `tested` | Composer plan `exec` (§ Executable native plans) |
-
-The empty-composer rules `opencode-idle-composer` and `opencode-suggestion-composer` end at the composer's status line, which names the session's agent; their end patterns accept any agent name, so a Director running its own default agent matches like a member running a CAFleet preset. The agent-name position excludes the `Shell` and `esc normal` mode labels that opencode draws in the same position, so a composer in shell or normal mode never classifies empty.
-
-The form offers no focus-independent key: `h`/`l` cycle the focus, Enter selects the focused option and Escape rejects. Focus starts on `Allow once`, and `h` from there wraps to the last option, `Reject`, in both the three-option (`Allow once` / `Always allow` / `Reject`) and the two-option layout. The form marks the focused option by cell background only, so the `focus` matcher uses `focus_style: "background"` (§ Focused-choice resolution). In the captures the focused label sits on rgb(250,178,131) and the other labels on the row background rgb(30,30,30), but the rule compares backgrounds rather than these colours. `Always allow` approves persistently and has no choice entry.
-
-`mini` lays out the form itself, so its row breaks are hard rows rather than terminal soft wraps, and the layout depends on the pane width:
-
-| Layout | Widths (36 rows) | Choice row | Control text | Request rule |
-|---|---|---|---|---|
-| Wide | 77 and above | `   Allow once   Always allow   Reject`, followed on the same row by the control line | `⇆ select  enter confirm  esc reject`, sharing the choice row | `opencode-shell-permission` |
-| Split | 56–76 | The three choices on one row, with the wide margins | `  ⇆ select  enter confirm  esc reject` on its own row below the choice row | `opencode-shell-permission` |
-| Compact | 36–55 | ` Allow once   Always allow   Reject` with a one-space margin; the heading, `# Shell command` and `$ ` rows start at column 0 | `pgup/pgdn scroll`, sharing the choice row at 53–55 columns and on its own row at 36–52 | `opencode-shell-permission-compact` |
-| Broken | 35 and below | The choices wrap (`Reject` moves to its own row) | Any | None: no request matches and the form is answered manually |
-
-Three breakpoints separate the layouts: `W_split` = 76, the widest split width; `W_compact` = 55, the widest compact width; and `W_min` = 36, the narrowest width that still renders the three choices on one row. The supported range is every width at or above `W_min`. The two-option layout (`Allow once` / `Reject`) follows the same rules. At every width at or above `W_min`, a form whose command is unclipped and that fits within `max_rows` matches exactly one of the two request rules, and at any width at most one matches, because their heading margins differ. Both have the same choices, answers and focus resolution.
-
-Each request rule's `focus` matcher matches the choice row with or without its trailing control text, and its `deny` matcher accepts a choice row that ends at `Reject`. Its region matcher `controls` requires either a choice-and-control row to end the region, or a control-only row to end it with the choice row as the last non-blank row above it. A control-only row carries no label and takes no part in focus resolution.
-
-The focus matcher's full capture is part of the request identity, and the layouts capture different text. A resize across `W_split` or `W_compact` therefore starts a new request generation, as a focus change does: an earlier request token stops validating, and a response in flight fails before its next byte, or ends `uncertain` once a byte was written.
-
-Each operation matcher is region-scoped. It captures from after the `$ ` prefix on the first command row through each following row that continues the command, and its extraction removes the scrollbar glyph `█` beside the command box from every row (§ Operation extraction). A wide or split continuation row starts with the two-space continuation margin and then a non-space character, and the extraction removes that margin from every row after the first. A compact continuation row starts with a non-space character at column 0 and has no margin to remove. The capture is anchored at both ends: after the last captured row, only rows that are blank or hold only `█` may precede the choice row, and any other row fails the match. The operation is the displayed rows joined with `\n`; a one-row command extracts the same text. The semantic fingerprint keeps the row breaks, so a resize that moves a row break closes the episode and opens a new one.
-
-A command taller than the form's command box scrolls inside the box: in the 57-column capture the box keeps its height, clips the command and shows a partial thumb `▀` on the first track row with the rest of the track blank. Each request rule therefore requires its region matcher `unclipped`, which holds only when the full-track thumb `█` ends every row from `# Shell command` through the last command row. A clipped command matches no request, so the Director never approves a command it cannot read in full.
-
-| Rule | Element | Pattern |
-|---|---|---|
-| `opencode-shell-permission` | Region | Start `^  △ Permission required[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`, end `  ⇆ select  enter confirm  esc reject[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`, 24 rows |
-| `opencode-shell-permission` | `heading`, `shell` (line) | `^  △ Permission required[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`, <code>^   # Shell command(?:[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]&#124;$)</code> |
-| `opencode-shell-permission` | `operation` (region) | `(?m)^  \$ (?P<operation>[^\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}][^\n]*(?:\n  [^\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}][^\n]*)*)(?:\n *(?:█ *)?)*\n   Allow once   `, with `row_margin` two spaces, `margin_rows` `continuation` and `row_trailer` `█` |
-| `opencode-shell-permission` | `unclipped` (region) | `(?m)^   # Shell command +█ *\n(?: *█ *\n)*  \$ [^\n]*█ *(?:\n  [^\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}][^\n]*█ *)*(?:\n *(?:█ *)?)*\n   Allow once   ` |
-| `opencode-shell-permission` | `controls` (region) | <code>(?m)^   Allow once   (?:Always allow   )?Reject(?: +⇆ select  enter confirm  esc reject *&#124; *(?:\n *)*\n  ⇆ select  enter confirm  esc reject *)\z</code> |
-| `opencode-shell-permission` | `focus`, `allow`, `deny` (line) | `^   Allow once   (?:Always allow   )?Reject(?: +⇆ select  enter confirm  esc reject)?[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` with `focus_style` `background`, `^   (?P<label>Allow once)   `, <code>(?:Allow once&#124;Always allow)   (?P&lt;label&gt;Reject)(?: &#124;$)</code> |
-| `opencode-shell-permission-compact` | Region | Start `^△ Permission required[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`, end `pgup/pgdn scroll[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`, 24 rows |
-| `opencode-shell-permission-compact` | `heading`, `shell` (line) | `^△ Permission required[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`, <code>^# Shell command(?:[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]&#124;$)</code> |
-| `opencode-shell-permission-compact` | `operation` (region) | `(?m)^\$ (?P<operation>[^\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}][^\n]*(?:\n[^\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}][^\n]*)*)(?:\n *(?:█ *)?)*\n Allow once   `, with `row_trailer` `█` and no `row_margin` |
-| `opencode-shell-permission-compact` | `unclipped` (region) | `(?m)^# Shell command +█ *\n(?: *█ *\n)*\$ [^\n]*█ *(?:\n[^\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}][^\n]*█ *)*(?:\n *(?:█ *)?)*\n Allow once   ` |
-| `opencode-shell-permission-compact` | `controls` (region) | <code>(?m)^ Allow once   (?:Always allow   )?Reject(?: +pgup/pgdn scroll *&#124; *(?:\n *)*\npgup/pgdn scroll *)\z</code> |
-| `opencode-shell-permission-compact` | `focus`, `allow`, `deny` (line) | `^ Allow once   (?:Always allow   )?Reject(?: +pgup/pgdn scroll)?[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` with `focus_style` `background`, `^ (?P<label>Allow once)   `, <code>(?:Allow once&#124;Always allow)   (?P&lt;label&gt;Reject)(?: &#124;$)</code> |
-
-`mini` hides the cursor while a form or dialog shows, and its recorded position varies, including the pending-wrap position on the row below the form. Every OpenCode permission rule therefore matches with cursor `any` and relies on its heading and control-text anchors.
-
-| Stage | Bytes | Gate | Native effect |
-|---|---|---|---|
-| Allow 1 | `0d` | Focus `allow-once` | Selects `Allow once`; OpenCode runs the command once |
-| Deny 1 | `68` | Focus `allow-once` | Moves the focus to `Reject` |
-| Deny 2 | `0d` | Focus `deny-once` | Selects `Reject`; OpenCode opens the rejection-reason dialog and keeps the request pending |
-| Deny 3 | `0d` | Screen `opencode-reject-reason` (wide, split) or `opencode-reject-reason-compact` (compact) | Submits an empty reason; OpenCode rejects the request without running it |
-
-The stages are the same for both request rules, and each rule has its own allow and deny answer entries. The captures at 120, 57, 55 and 36 columns showed the same native effects in every layout.
-
-The continuation rules `opencode-reject-reason` and `opencode-reject-reason-compact` (§ Continuation screens) continue `opencode-shell-permission` and `opencode-shell-permission-compact` after `deny-once`, and each region matcher `empty_reason` recognises an empty reason. In the wide layout the placeholder textarea shares the control line's row; in the split layout the control line moves to its own row and the textarea row reads the same text as the prompt row above it. The compact dialog has no prompt row; its heading, placeholder and control text sit at column 0, the control text on the row after the placeholder. In either dialog, typed text replaces the placeholder and fails the gate. CAFleet never types a reason and never sends Escape to the dialog.
-
-| Rule | Element | Pattern |
-|---|---|---|
-| `opencode-reject-reason` | Region | Start `^  △ Reject permission[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`, end `  enter confirm  esc cancel[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`, 24 rows |
-| `opencode-reject-reason` | `heading` (line), `empty_reason` (region) | `^  △ Reject permission[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`; <code>(?m)^  △ Reject permission *(?:\n *)*\n  Tell OpenCode what to do differently *(?:\n *)*\n  Tell OpenCode what to do differently(?: {2,}enter confirm  esc cancel *&#124; *(?:\n *)*\n  enter confirm  esc cancel *)\z</code> |
-| `opencode-reject-reason-compact` | Region | Start `^△ Reject permission[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`, end `^enter reject esc back[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`, 24 rows |
-| `opencode-reject-reason-compact` | `heading` (line), `empty_reason` (region) | `^△ Reject permission[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`; `(?m)^△ Reject permission *(?:\n *)*\nTell OpenCode what to do differently *(?:\n *)*\nenter reject esc back *\z` |
-
-The native captures showed this decision evidence:
-
-| Answer | Native surface | Continuation |
-|---|---|---|
-| Allow | The hint area briefly shows `Waiting for permission event…`, then the form disappears without transcript text, the command runs and the member prints its report, a `<agent> · <model> · <duration>` line and the idle composer | The member continues on its own |
-| Deny | After the final Enter the hint area briefly shows `Waiting for permission event…`, then the dialog disappears and the transcript shows `Step interrupted`, a `<agent> · <model> · <duration>` line and the idle composer; nothing runs | OpenCode does not continue after a rejection; the Director's next message reaches the idle composer through the prompt submission plan and continues the member |
-
-Because an answered form or dialog leaves no transcript text, the false-positive guard rests on the live-region anchors. The fixtures are native 36-row captures, each with one reviewed masked row; the visible public model name and context-usage counter are neither account, plan nor path text. The composer observation and both submission plans rest on the 2.2.7 captures named in the measured-plan table above:
-
-| Fixtures | Geometry | Masked row | Supports |
-|---|---|---|---|
-| `opencode-2.1.4-ask-permission-1`, `-allow-pre-stage-1`, `-deny-pre-stage-1`, `-deny-pre-stage-2`, `-deny-pre-stage-3`, `-focus-always-1` | 36x120 | 35 | The wide layout, its dialog and their answers |
-| `opencode-2.1.4-narrow-permission-057-1`, `-narrow-deny-pre-stage-2-057-1`, `-narrow-deny-pre-stage-3-057-1`, `-narrow-long-command-057-1` | 36x57 | 35 | The split layout with a wrapped command, its dialog and the clipped long command |
-| `opencode-2.1.4-compact-permission-055-1`, `-compact-deny-pre-stage-2-055-1`, `-compact-deny-pre-stage-3-055-1` | 36x55 | 35, or 0 for the dialog | The compact layout with its control text sharing the choice row, and the compact dialog |
-| `opencode-2.1.4-narrow-permission-min-1`, `-narrow-deny-pre-stage-2-min-1`, `-narrow-deny-pre-stage-3-min-1` | 36x36 | 0 for the form and the dialog, 35 for the stage-2 form | The compact layout at `W_min` with a control-only row, and the compact dialog |
-
-A capture whose compact control text sits on row 35 masks row 0, a transcript row, so its rule region lies in unmasked rows. The OpenCode limits apply as follows:
-
-| Limit | Behavior |
-|---|---|
-| A pane narrower than `W_min`; a command clipped by the command box; a form taller than `max_rows` or the pane; a command row that begins with whitespace after its layout's continuation margin, such as an indented line of a multi-line command | No request matches and the form is answered manually; below `W_min` the choices break and input stays held, and an indented row fails the anchored capture |
-| A resize while the form is open | A new request generation, and a new episode when the command's row breaks move; an earlier token stops validating |
-| Resizing a running OpenCode member pane on herdr | OpenCode can receive a fragment of a terminal colour reply as keys (`Invalid key name`), after which no request matches; size the herdr pane before creating the member |
-| A non-shell permission | Never asks under the `cafleet-ask` preset |
-| A typed reason identical to the placeholder | Cannot be told from an empty textarea; such typing is human input, which fails the deny stage-3 gate inside a response |
-
-A profile file has exactly these required fields:
+Discover the profile for each registered backend at `assets/profiles/<backend>.json`. Interpret one file per backend, with exactly these required top-level fields:
 
 | Field | Requirement |
 |---|---|
-| `schema_version` | `1` |
-| `backend` | The backend named by the file name (`claude.json` → `claude`) |
-| `profile` | Exactly `rules` and `capabilities`; the profile's backend is the file's `backend` |
-| `screens` | An object mapping each fixture id to its captured screen object; every screen is a native capture |
+| `schema_version` | Integer `1` |
+| `backend` | The backend named by the file |
+| `profile` | Object with exactly `rules` and `capabilities` |
+| `screens` | Required value whose contents only bundled conformance reads (§9.3 Detection conformance) |
 
-Profile files use 2-space pretty JSON with one array element per line.
+Read priorities, patterns, captures, literal bytes, stages, geometry and limits from the matching file. Execute them according to the rules below. Catalog objects use their listed keys and types. Optional keys use the stated absence defaults. Accept explicit null only where the field permits it. At run time, leave the contents of `screens` and every `fixture_ids` value unread. Bundled conformance validates their schemas, citations and replay, including screens with no citations.
 
-Each screen object has exactly these fields, of which only `composer_evidence`, `cell_backgrounds`, `cell_styles` and `multiplexer` are optional:
+Select the member profile by backend alone. The runner pins it for its lifetime. The member's native version is recorded metadata. Apply the exact version selector only to Director delivery (§ Director PTY capability). Establish `coverage=tested` when the member backend's profile declares detection and `coverage=unknown` otherwise. Check this relationship during creation and observer initialization. Historical reads preserve the recorded coverage. Recovery reports a recorded `tested` coverage whose backend currently lacks bundled detection.
 
-| Field | Requirement |
-|---|---|
-| `native_version` | The capture's native version, parsed with the native version probe's SemVer rule (§ Native version probe); it bounds nothing |
-| `composer_evidence` | Optional nonempty array of composer measurement records (above), with no duplicate `(operation,multiplexer,kind)` on one screen |
-| `rows`, `cols` | Positive measured geometry |
-| `alternate_screen`, `screen_seq`, `cursor_row`, `cursor_col` | Measured screen state; `cursor_row` is below `rows`, and `cursor_col` is at most `cols`, where `cursor_col` equal to `cols` records the terminal's pending-wrap position after the last column. A screen captured through herdr records `null` cursor and alternate-screen fields and replays cursor-free (§ Cursor-free classification); its `cols` is the herdr layout width |
-| `multiplexer` | Present exactly on a screen with `null` cursor and alternate-screen fields, as `herdr` |
-| `lines` | Exactly `rows` captured row texts, in viewport order |
-| `masked_rows` | Unique zero-based row indices, each `{"row":N,"reason":"reviewed_privacy"}`; the corresponding `lines` entry is the empty string |
-| `cell_backgrounds` | Optional runs `{"row":N,"start_col":C,"end_col":E,"bg":COLOUR}`, one per maximal run of cells in an unmasked row that share one non-default background, `end_col` exclusive; `COLOUR` is `{"kind":"indexed","index":I}` or `{"kind":"rgb","r":R,"g":G,"b":B}`. An absent key means every cell has the default background. |
-| `painted_cols` | Native painted width in cells, at least 1 and at most `cols`. A legacy fixture that omits it uses `cols`. |
-| `cell_styles` | Optional runs `{"row":N,"start_col":C,"end_col":E,"bold":BOOL,"faint":BOOL,"inverse":BOOL,"foreground":COLOUR_OR_NULL}`, one per maximal run with the same non-default style tuple in an unmasked row. `end_col` is exclusive and `COLOUR` uses the `cell_backgrounds` form. Omitted legacy `bold` and `inverse` values are false. An absent `cell_styles` key means every cell has default style. |
+Resolve detection, composer inspection, submission plans and answer plans independently. An unfamiliar screen can yield `unknown` or `unknown_interaction`; an answer requires a fresh matching request and the chosen answer plan's gates. An unknown backend profile still permits manual terminal operation and ordinary delivery fallback (§ Delivery method and interaction priority).
 
-A fixture's `cell_backgrounds` and `cell_styles` runs preserve the native per-cell styling used for prompts, footers, editor padding and the focus, separator and suggestion matchers. Capture and replay retain these attributes through the painted width, including styled blank cells after the last nonblank cell. Native fixture styles come from the capture. Reclassify an unsupported legacy fixture as a hold and replace any positive citation with measured evidence.
-
-A run spans the continuation cell of a wide character together with its leading cell. Writing a wide scalar resets its continuation cell to the default background and style (§ Screen model facts), so a run spanning both cells reproduces the runtime cells exactly.
-
-Masking applies only to rows removed by the reviewed capture privacy policy, such as home paths and account, model or plan text. Every other row keeps its captured text exactly, including trailing spaces. The detection region of every rule citing the fixture lies entirely in unmasked rows.
-
-Each profile file has `schema_version` `1` and a `backend` equal to its file name, and each of its fixture ids is unique across profile files.
-
-Each file and screen parses with exactly its fields above. Every row declared in `masked_rows` is in range and empty. Every `cell_backgrounds` run lies inside the geometry and outside masked rows, has `start_col` below `end_col`, overlaps no other run and carries a valid non-default colour. Every `cell_styles` run satisfies the same placement rules against the other `cell_styles` runs and carries at least one non-default attribute with a valid colour.
-
-Every bundled catalog pattern spells its classes explicitly: it contains no escape outside § Pattern syntax, including the Perl classes and boundaries `\s \S \d \D \w \W \b \B`.
-
-A rule's cursor condition treats a pending-wrap cursor (§6.9 Screen model facts) as standing on the last cell of its row, both in fixtures and on live screens. A region spanning the full width therefore counts a cursor at column `cols` on one of its rows as inside the region.
+Retain native row breaks and spacing through operation extraction. For Claude, keep a boxed operation's `│ ` gutter after removing the declared row margin. For OpenCode, require the selected rule's fully visible command box, choice row and control anchors. A clipped box, broken choice layout, or continuation row outside the operation pattern supplies no executable request. A resize that changes the operation's displayed rows changes its semantic fingerprint. A focus or rule change can invalidate a token within the same episode. An OpenCode rejection continuation authorizes its next stage only when the named continuation rule verifies the empty reason field. Human typing revokes the in-flight authority even if its text equals the displayed placeholder.
 
 ###### Whole-editor inspection
 
@@ -2557,36 +1992,21 @@ When the Claude composer shows its closing border, delivery counts through the l
 
 A held preview or queued head on a pane below the minimum starts no `input_delivery_stalled` wait, and an open wait is cleared; a `composer_too_small` hold suspends the wait at any size. The wait starts fresh once the pane reaches the minimum and the hold persists. A geometry hold never retypes, never stamps `notified_at` and needs no Director action; the sweep re-evaluates fit at every interval without backoff. A member runner records `preview delivery: message <id> held: composer_too_small` (source `preview_sweep`) once per continuous hold, and `preview delivery: message <id> held: composer_geometry_unavailable` likewise. When its pane turns below the minimum, the runner records `observation: pane <rows>x<columns> below the <backend> minimum <min_rows>x<min_columns>` (source `observation`).
 
-Each bundled profile declares these measured values, multiplexer-independent because every backend's herdr capture shows the same visible rows, scroll marker and closing row as its tmux capture at a matching PTY size:
-
-| Rule | `margin_columns` | `text_window` | `reserved_rows` | `transient_rows` | `scroll_marker` |
-|---|---|---|---|---|---|
-| `claude-composer-text` | 4 | `{"fraction": 0.5, "offset": 5, "min": 3}` | `{"steps": [[9, 8], [12, 4]]}` | 4 | The `─── ↑ N more ───` top border |
-| `codex-composer-text` | 3 | `{"steps": [[5, 3], [6, 4], [7, 5], [8, 6], [14, 7], [15, 8], [18, 10]], "uncapped_from": 21}` | 2 | 2 | The `↑` at the end of the first visible row |
-| `opencode-composer-text` | 4 | `{"fraction": 0, "offset": 0, "min": 6}` | 3 | 0 | — |
-
-| Profile | `min_rows` | `min_columns` |
-|---|---|---|
-| `claude` | 9 | 80 |
-| `codex` | 5 | 40 |
-| `opencode` | 4 | 40 |
-
-Every bundled composer uses zero for `wrap_slack_rows` and false for `carried_space`. Its `fit_wrap` equals its text wrap and its `collapsed_paste` is null.
+Read measured geometry and scroll markers from `capabilities.composer.geometry` and the selected `composer_text` rule. Apply the same profile fields on either multiplexer.
 
 ###### Director PTY capability
 
-`capabilities.director_pty` selects tested native versions (`native_versions`), the launch `frontend`, `composer_locator`, `rule_ids`, `literal_framing`, `plain_limit` and `fixture_ids`. Use the backend's prompt plan for the submit key and its composer rules for supported states, geometry and confirmation. Require a measured plain limit for plain framing and a null limit for bracketed paste. Inspect the selected composer rules and all interaction and permission continuation rules. Use manual poll when no version matches.
+`capabilities.director_pty` is an optional closed object. When present it requires `coverage` equal to `tested`, a compatible `frontend`, a `composer_locator` for the backend, a nonempty `native_versions` array of canonical versions, `rule_ids`, `literal_framing`, `plain_limit` and an unread `fixture_ids` value. Require a prompt plan and composer rule IDs that include an empty rule and a composer-text rule also selected by `composer.text`. Choose versions by exact equality. Use the Director framing and limit, the prompt plan's submit key and the selected composer rules for inspection and confirmation. A `plain_limit` object has exactly `unit` (`bytes` or `scalars`) and `max` (positive integer). A null limit uses the inline preview limit, and bracketed framing requires null. Use manual polling when launch selects no matching frontend and version.
 
-
-| Locator | Bundled profile | Native editor evidence |
+| Locator | Frontend | Native editor evidence |
 |---|---|---|
-| `claude_frame` | Claude Code | Native composer borders and the chat editor between them. An independently styled native placeholder verifies emptiness, as does a bare editor that the prompt glyph's style and the native footer row certify; every style is read relative to the other native parts, independent of the theme palette (§ Recipient PTY delivery). The fit reserves both borders and the physical tail after the closing border, including blank status rows. |
-| `codex_editor` | Codex | Styled prompt or measured chat draft prefix, native insets and shortcut, selected status item or warning chrome. A styled queue instruction can share its row with a verified right-aligned native goal or context indicator, including a combined goal and context slot. A frame with known mode must match the editor rule's alternate-screen selector. A footer-free draft needs a fixture-proven boundary at the physical viewport edge. |
-| `opencode_mini` | OpenCode mini | Contiguous native edit rows, their adjoining boundaries and positive chat input mode evidence from a footer whose styling is read relative to the gutter, independent of the theme palette (§ Recipient PTY delivery, OpenCode bare editor). The busy footer can establish chat mode through its complete styled interrupt, optional pending and chat mode fields when the menu hint is absent. Both startup and conversation layouts use whole-visible reads. |
+| `claude_frame` | `claude` | Native composer borders and the chat editor between them. An independently styled native placeholder verifies emptiness, as does a bare editor that the prompt glyph's style and the native footer row certify. Compare styles relative to the other native parts (§ Recipient PTY delivery). The fit reserves both borders and the physical tail after the closing border, including blank status rows. |
+| `codex_editor` | `codex_no_daemon` | Styled prompt or measured chat draft prefix, native insets and shortcut, selected status item or warning chrome. A styled queue instruction can share its row with a verified right-aligned native goal or context indicator, including a combined goal and context slot. A frame with known mode must match the editor rule's alternate-screen selector. A footer-free draft requires the readable editor boundary at the physical viewport edge. |
+| `opencode_mini` | `opencode_mini_standalone` | Contiguous native edit rows, their adjoining boundaries and positive chat input mode evidence from a footer styled relative to the gutter (§ Recipient PTY delivery, OpenCode bare editor). The busy footer can establish chat mode through its complete styled interrupt, optional pending and chat mode fields when the menu hint is absent. Both startup and conversation layouts require the whole editor to be visible. |
 
 ###### Cursor-free classification
 
-A screen observation carries the cursor position and the alternate-screen state, each of which a capture source can leave absent. Runner PTY observations and tmux Director captures carry both; a herdr Director capture carries neither (§6.5 Backend operations). When either is absent, the detector applies:
+A screen observation carries cursor and alternate-screen metadata when supplied by its source. A live member or Director PTY observation carries both. A cursor-free herdr fixture represents both as null (§9.3 Detection conformance). When either is absent, the detector applies:
 
 | Rule element | Cursor-free behavior |
 |---|---|
@@ -2606,12 +2026,12 @@ Profile patterns, frame guards and region matchers of the bundled catalog and th
 
 ##### Profile rule object
 
-Each element of a profile's `rules` is one object. Every key not listed is refused, as is an explicit `null` for an optional key; an absent optional key takes the stated meaning.
+Validate each `rules` element as a closed object. Optional runtime fields take the stated default when absent and require their listed type when present. Accept explicit null for the required nullable `extract.operation`. Skip the `fixture_ids` value regardless of its shape during runtime decoding.
 
 ```text
 {
   "id": NONBLANK,                     required, unique within the profile
-  "priority": INTEGER,                required
+  "priority": INTEGER,                required, signed 64-bit
   "observation": KIND,                required: permission_request | question | unknown_interaction |
                                       permission_continuation | composer_empty | composer_text | unknown
   "region": {                         required
@@ -2642,11 +2062,13 @@ Each element of a profile's `rules` is one object. Every key not listed is refus
                                       optional, composer_text only
   "text_wrap": WRAP,                  optional, composer_text only
   "text_framed": BOOLEAN,             optional, composer_text only
-  "fixture_ids": [NONBLANK, ...]      optional provenance, unread at run time
+  "text_geometry": GEOMETRY_OVERRIDE, optional, composer_text only
+  "scroll_marker": PATTERN,          optional, composer_text only
+  "fixture_ids": VALUE              optional provenance, unread at run time (§9.3)
 }
 ```
 
-`PATTERN` is a non-blank pattern of § Pattern syntax, `GLYPH` one non-whitespace scalar and `NONBLANK` a string with at least one scalar outside `White_Space`. `text_prefixes`, `text_wrap` and `text_framed` replace the profile's `composer.text` values for that rule's regions. The observations that accept each key and the cross-key requirements are the provenance rules of § Bundled profiles and native screen fixtures; a shipped catalog satisfies them, and how a binary reports a catalog that breaks one at run time is implementation-defined.
+`PATTERN` is a nonblank pattern of § Pattern syntax, `GLYPH` one non-whitespace scalar and `NONBLANK` a string with at least one scalar outside `White_Space`. `text_prefixes`, `text_wrap` and `text_framed` replace the profile's `composer.text` values for the rule's regions. `GEOMETRY_OVERRIDE` is the partial geometry object in § Composer geometry and fit. `scroll_marker` supplies the rule's scrolled-region evidence (§ Composer-text extraction). Apply the observation and cross-key restrictions when compiling runtime rules. How the binary reports an invalid bundled catalog at startup is implementation-defined.
 
 ##### Detection algorithm
 
@@ -2753,7 +2175,7 @@ A rule that declares `panel_separator` matches against the clipped set, and its 
 
 ##### Executable native plans
 
-Each operation's eligibility for the run's bundled profile is independent (§ Bundled profiles and native screen fixtures): empty-composer observation, executable prompt submission and executable native-shell submission each have their own coverage, `tested` exactly when the backend's bundled profile has a validated executable definition for that operation and otherwise `unknown`, with ordinary input for that operation using delivery fallback. Observing an empty composer supplies input-state evidence; executable submission additionally requires its measured literal/submit plan, so an observation definition without a submission plan keeps its observation coverage and yields no executable composer capability. Synthetic plans run only in explicitly selected test services, and a catalog selected explicitly by test services describes its fixture coverage.
+`capabilities` is a closed object with required `detection`, `composer` and `answers`, and optional `director_pty`. Each of `detection` and `composer` is null or an object with a nonempty unique `rule_ids` array and a required `fixture_ids` value. Detection IDs reference non-composer rules. Composer IDs reference `composer_empty` or `composer_text` rules. The composer object additionally requires `text`, `geometry` and `submission`. Resolve each capability from its declaration independently. Use ordinary delivery fallback when the requested operation has no executable plan.
 
 `capabilities.answers` holds two entry forms, distinguished by the `decision` key:
 
@@ -2771,7 +2193,7 @@ An answer definition retains its validated `choice_id`, `focus_matcher_id` and o
 | `required_focus_choice_id` | The plan's focus matcher resolves this choice id as focused on the request form |
 | `required_screen_rule_id` | This `permission_continuation` rule matches as the continuation of the bound request (§ Continuation screens) |
 
-A stage without a gate is focus-independent; every bundled stage is ungated except the two `claude-auto-default-decline` stages and the OpenCode stages. The catalog fails to load unless:
+A stage without a gate is focus-independent. Validate the ordered gate declarations in the shipped plan:
 
 - every focus gate names a choice of the request rule;
 - every screen gate names a `permission_continuation` rule whose `continues_rule_id` is the answer's request rule, and the stage immediately before it is gated on that rule's `continues_choice_id`;
@@ -2795,7 +2217,7 @@ The majority rule holds in every layout: the OpenCode compact layout has no left
 
 A focus on an option without a choice entry, on several options or on none resolves to no choice, and a gate that does not hold is never written. The focus value compared in the observed request, the answer match and the write-time binding is the resolved focused choice id (or none) together with a capture that depends on the focus style. Under `background` the capture is the focus matcher's capture; the focus text alone does not change when a styling-only focus moves, so the resolved choice id makes a styling-only focus change start a new request generation. Under `marker` the capture is the choice-label row layout, the row each choice label matched, which stays constant while only the marker moves (the focus matcher's own text changes), so a between-stage focus gate compares an unchanged capture and only a change in the choice rows' layout changes it.
 
-The composer object at `capabilities.composer` has required `rule_ids,fixture_ids` and `submission`. `submission` has exactly the required operation definitions `prompt,exec`, each an object with exactly `prefix_hex,submit_hex,literal_framing,plain_literal_limit,fixture_ids`. Prompt has an empty prefix; exec has prefix `2120`, the UTF-8 bytes of `! `; `submit_hex` is the measured native submit key. Prompt and exec carry independent provenance. Every plan's fixture references establish the complete composer/work boundary for that operation, and provenance validation checks them against the profile's provenance rules (§ Bundled profiles and native screen fixtures). Unknown fields fail catalog loading, and incomplete or incompatible provenance fails provenance validation.
+The required `capabilities.composer.submission` object has exactly `prompt` and `exec`. Each holds exactly `prefix_hex,submit_hex,literal_framing,plain_literal_limit,fixture_ids`. Prompt has an empty prefix and exec has `2120`, encoding `! `. Use the operation's own submit bytes and framing. Validate each plan's citations independently under §9.3 Detection conformance.
 
 | Composer field | Required value |
 |---|---|
@@ -2818,7 +2240,7 @@ Validate the complete shape, reference set, hex form and byte/stage bounds befor
 
 ##### Measured submission plans and settle intervals
 
-Measurement establishes each operation plan. For each bundled profile, capture native empty-composer, typed-literal/pre-submit and post-submit behavior for prompt and native shell input on an installed native version. Record the native version, multiplexer, screen geometry, policy, exact stage bytes and times, the observed native result and privacy-reviewed fixtures. An idle screen capture alone is insufficient evidence that either operation executes.
+Use the measured operation plans in the shipped catalog, validated by §9.3 Detection conformance.
 
 The runner uses these monotonic bounds within the original attempt deadline:
 
@@ -2979,7 +2401,7 @@ The screen model is the snapshot-visible state below, changed only by the contro
 
 | Snapshot-visible state | Contents |
 |---|---|
-| Cells | Each cell's contents (one base scalar plus appended zero-width scalars, or none), its wide-leading and continuation flags, its foreground and background colours (default, indexed 0–255 or RGB) and its faint attribute |
+| Cells | Each cell's contents (one base scalar plus appended zero-width scalars, or none), its wide-leading and continuation flags, its foreground and background colours (default, indexed 0–255 or RGB), and its bold, faint, italic, underline and inverse attributes |
 | Rows | Each row's wrap flag |
 | Cursor | Row and column of each screen; the column equals `cols` while a wrap is pending |
 | Screen | Primary or alternate; each screen has its own cells, cursor, saved cursor, scroll region and origin mode |
@@ -3045,6 +2467,8 @@ Current attributes, one saved-attributes slot, the last printed scalar and the c
 |---|---|---|
 | `0` or empty | Default attributes | `sgr-faint-bold-interplay` |
 | `1`, `2`, `22` | Bold on and faint off; faint on and bold off; both off | `sgr-faint-bold-interplay` |
+| `3`, `23`, `4`, `24` | Italic on, italic off, underline on, underline off | — |
+| `7`, `27` | Inverse on, inverse off. Store inverse as an independent attribute and retain the stored foreground and background colours. Editor inspection reads the attribute, including on a painted space (§ Composer-text extraction). Parameter `0` also clears it. | §9.3 Detection conformance |
 | `30`–`37`, `90`–`97`, `39` | Foreground indexed 0–7, indexed 8–15, default | `sgr-indexed-and-default` |
 | `40`–`47`, `100`–`107`, `49` | Background indexed 0–7, indexed 8–15, default | `sgr-indexed-and-default` |
 | `38;5;i`, `38;2;r;g;b`, `48;5;i`, `48;2;r;g;b` and their colon forms `38:5:i`, `38:2:r:g:b`, `48:5:i`, `48:2:r:g:b` | Indexed or RGB foreground or background | `sgr-extended-colours` |
@@ -3153,11 +2577,12 @@ The paste state follows a manual `CSI 200 ~`: every byte counts as manual, and `
 
 | Consumer | Keyboard generation | Pointer generation |
 |---|---|---|
-| Ordinary preview/prompt/exec drain proof | yes | no |
+| Ordinary prompt/exec and unverified preview drain proof | yes | no |
+| Verified preview payload and Enter drain proof | yes | yes |
 | Permission token minting/revocation, gated answer stages and permission drain proof | yes | yes |
 | `member press` accounting | yes | — |
 
-An ordinary staged write reads neither generation after its first byte: keyboard and pointer input during it leave the write running (§ Stop cause).
+After a positive write, ordinary prompt and exec continue without a generation veto (§ Stop cause). Verified previews and request-bound answers apply their respective write-boundary generation checks.
 
 A pending prefix resolves as manual input once 100 milliseconds pass since its last byte:
 
@@ -3231,44 +2656,28 @@ Readers return existing records and their associated message bytes unchanged on 
 
 `coverage` is `tested` when the run's backend's bundled profile declares detection, and `unknown` otherwise (§6.9 Bundled profiles and native screen fixtures); it describes the bundled profile's declared detection, not universal prompt detection. `launch_nonce` is a random 32-byte value encoded as hex and stored with the run so later same-user control clients can present it; it prevents accidental reuse of stale endpoints and is not a privileged authorization credential. Validate member/fleet/Director ownership against broker records within each mutation transaction; inbox inserts additionally require their active/live status, while archived recovery validates historical ownership.
 
-Runtime event kinds are the §8 `member_runtime_events.kind` values. A permission-opening event for the default database has this shape:
+Use the event kind domain from §8 `member_runtime_events.kind`. Write the common keys in order `event_id,run_id,event_seq,member_id,fleet_id,director_member_id,kind,interaction_id,classification,observed_at,source,decision_outcome,evidence`. Append the kind-specific keys below, then a required `director_action`.
 
-```json
-{
-  "event_id": 481,
-  "run_id": 37,
-  "event_seq": 4,
-  "member_id": 92,
-  "fleet_id": 23,
-  "director_member_id": 91,
-  "kind": "interaction_opened",
-  "interaction_id": 108,
-  "classification": "permission_request",
-  "observed_at": "2026-10-26T02:30:00Z",
-  "source": "runner_screen",
-  "decision_outcome": "unknown",
-  "evidence": {
-    "backend": "codex",
-    "native_version": "recorded-at-launch",
-    "rule_id": "native-tool-permission",
-    "screen_seq": 120,
-    "evidence_digest": "sha256-of-evidence"
-  },
-  "director_action": {
-    "kind": "review_permission_request",
-    "instruction": "INSTRUCTION",
-    "inspect_argv": ["cafleet", "permission", "inspect", "108", "--event-id", "481", "--from-member-id", "91", "--json"]
-  }
-}
-```
-
-`INSTRUCTION` is the permission-request instruction (§ Request-bound permission responses). Event keys are ordered `event_id,run_id,event_seq,member_id,fleet_id,director_member_id,kind,interaction_id,classification,observed_at,source,decision_outcome,evidence`, followed by `close_reason` for closures or `cause` for applicable lifecycle/result events. Delivery results append `input_id,message_id,delivery,stage`; stalled delivery appends `input_id,message_id,blocked_by_input_id,waiting_since`; all events finish with required `director_action`. Permission/question actions order `kind,instruction,inspect_argv`; delivery actions follow § Input delivery result event and § Input delivery stalled event. Other events carry null action.
+For a permission or question opening, use the corresponding instruction in § Request-bound permission responses. The action keys are `kind,instruction,inspect_argv` with kind `review_permission_request` or `review_question` and argv `["cafleet","permission","inspect","INTERACTION_ID","--event-id","EVENT_ID","--from-member-id","DIRECTOR_ID","--json"]`, substituting the allocated IDs as decimal strings. Delivery actions follow § Input delivery result event and § Input delivery stalled event. Other events carry null action.
 
 Every non-null action ends its `inspect_argv` with `"--database-url","sqlite:///<canonical path>"` after `"--json"` when the run's recorded `database_identity_json.canonical_path` (§ Runner boundary and creation transaction) identifies a non-default database under the `{database_url}` rule (§6.3 Spawn-prompt substitution). For the default database, the argv ends with `"--json"`. `event show` re-derives this argv from the stored run identity, so a copied or moved non-default database retains the original canonical URL and passes payload validation. Request-bound inspection still checks that the selected database matches the run's identity. A reader whose `HOME` changes the default-path decision, or who reads a copied or moved default database while the default path no longer resolves to the recorded path, receives `invalid stored value for payload_json: stored payload does not match its event`, exit 1. A missing or invalid `HOME` produces the errors in §6.3 Database selection when building or re-validating an action. A runner that encounters such an error publishes `runner_degraded` with cause `event_rejected`.
 
 The evidence object, in events and in stored interaction evidence, has ordered keys `backend,native_version,rule_id,screen_seq,evidence_digest`; it carries no screen text. `evidence_digest` is the SHA-256 of the canonical evidence object without that key. Semantic fingerprints for live episode comparison stay in memory, never in logs or database.
 
-Run-level events use null interaction/classification, `source=runner_lifecycle` and a typed health/exit cause in the payload. Missing command, cwd or environment stays null, never filled with invented execution data from screen parsing. Limit the complete payload to 16 KiB. Treat screen text as untrusted evidence, never as a command or instruction to approve.
+Use `source=runner_screen` and an allocated interaction ID and classification for `interaction_opened` and `interaction_closed`. All other kinds have `source=runner_lifecycle` and explicit null for `interaction_id` and `classification`. `decision_outcome` is always `unknown`. The event keys above are the full envelope. The control protocol's `protocol_version` applies only to control frames. Limit the complete serialized event to 16384 bytes.
+
+| Kind | Ordered keys between `evidence` and `director_action` |
+|---|---|
+| `interaction_opened` | None |
+| `interaction_closed` | `close_reason` |
+| `coverage_unknown` | `cause` with `kind=coverage_unknown` |
+| `runner_exited` | `cause` with `kind=native_exit` and actual `exit_code` or `exit_signal` |
+| `runner_lost` | `cause` with `kind=monitor_lost` or `runtime_path_missing` |
+| `runner_degraded` | `cause` with `kind=storage_pressure`, `storage_recovered`, `observer_error` or `event_rejected` |
+| `input_delivery_result` | `cause` when a stop cause was recorded, then `input_id,message_id,delivery,stage` |
+| `input_delivery_stalled` | `input_id,message_id,blocked_by_input_id,waiting_since` |
+
+Lifecycle cause objects start with `kind`. For `native_exit`, the only other accepted keys are `exit_code,exit_signal` with nullable signed integers and at least one integer. For the storage and observer causes, the only other accepted keys are `gap_count,gap_started_at,gap_ended_at`, a nullable signed integer and nullable RFC 3339 timestamps. The rejection cause uses the shape below. `coverage_unknown`, `monitor_lost` and `runtime_path_missing` use the `kind` key alone.
 
 Persist a transition, its event and a normal `input_required` inbox message to the pinned Director in one immediate transaction. The message's text is the full event JSON and its sender is the observed member; the typed `source` distinguishes runtime observation from model-authored speech. The transaction applies the broker's fleet and active-member checks (§6.2). Insert the message and event, fill the final ID-bearing payload and validate the complete association before commit; no intermediate message body is externally visible. A retry of the same `(run_id, event_seq)` returns the existing event/message IDs and verifies identical payload identity; conflicting reuse fails.
 
@@ -3476,12 +2885,13 @@ Lifecycle requests have exactly `protocol_version`, `kind`, `identity` and, for 
 | `prepare` | `identity` (the control identity with the runner's new `owner_epoch`), `runner` |
 | `start` | `identity`, `runner`, `child` |
 | `health` | `identity`, `runner`, `child` (null before the native child starts), `output_seq`, and `observation` (§6.3 Runtime presentation) only once the observer reports |
+| `shutdown` | `native_exit`, `cleanup_state`, `diagnostics`, in that order. `native_exit` is `null`, `{"Code":N}` or `{"Signal":N}` with a signed 32-bit integer. `cleanup_state` is `complete` or `incomplete`. `diagnostics` is an array of strings, empty for complete cleanup. |
 
 `runner` and `child` are `{"pid": <pid>, "start_identity": <token>}` (§8 `member_runs` start identities).
 
 ##### Bounded input draining
 
-Before a programmatic input attempt, drain actual human and child input through the runner's manual queue, terminal parser, ordered observer and outer display. A drain ends *pending* or *quiescent* and reports cumulative `human_generation`, `pointer_generation` (§ Terminal reply classification) and terminal `output_seq`. The drain proof records both counters: ordinary input validation compares the keyboard generation, and permission validation compares both. Quiescence describes transport and observation health; the input coordinator separately validates composer/request eligibility, ownership, reservation and the original deadline before a write.
+Before a programmatic input attempt, drain actual human and child input through the runner's manual queue, terminal parser, ordered observer and outer display. A drain ends *pending* or *quiescent* and reports cumulative `human_generation`, `pointer_generation` (§ Terminal reply classification) and terminal `output_seq`. The drain proof records both counters: prompt, exec and unverified preview validation compare the keyboard generation. Verified preview and permission writes compare both. Quiescence describes transport and observation health; the input coordinator separately validates composer/request eligibility, ownership, reservation and the original deadline before a write.
 
 Each call executes at most eight rounds under the original deadline. A round attempts at most one human read, one manual-queue PTY write, one child read, one display-queue write and one display flush, in that order. Skip an operation only for unavailable capacity or remaining quota, an empty queue or a previously observed end of file on the stream. Let B be 16384 bytes, the per-drain transfer quota; each actual read buffer is bounded by the minimum of B, the remaining stream quota and available queue capacity.
 
@@ -3514,7 +2924,7 @@ Retire only the in-memory receipt after validating durable settlement, the curre
 
 Bound unretired side-effect receipts, including queued deferred inputs, to 4096: while that unresolved set is full, new side-effect attempts fail with an explicit zero-byte capacity error; settled receipts leave the set. Keep uncertain receipts until the Director records an evidence-based disposition through `input reconcile` (§6.3 Runtime event and input commands), which settles the key and permits cache retirement. For prompt/exec, a consumed not-submitted key requires a new deliberate operation key.
 
-Reconciliation runs under the original deadline clipped to any inherited SQL bound, and every transaction it commits is a supplied-connection immediate transaction. It pins the original input row in its supplied-connection snapshot: `input_id`, `run_id`, `operation_key`, `kind`, `payload_digest`, `created_at` and expected state remain fixed through live reconciliation and settlement. For a recorded concrete placement, acquire its genuine pane/input lock and hold that same lock through current-owner synchronization. Synchronize with the pinned runner's receipt handler so an active byte-writing operation cannot be settled concurrently. An unreachable writer leaves the receipt uncertain, and the Director records `abandoned-uncertain` through `input reconcile`. Compare-and-swap the original expected operation state in the settlement transaction; a changed row requires a separate invocation. Settlement records the observed input disposition, not the native command's execution outcome.
+Reconciliation runs under the original deadline clipped to any inherited SQL bound, and every transaction it commits is a supplied-connection immediate transaction. It pins the original input row in its supplied-connection snapshot: `input_id`, `run_id`, `operation_key`, `kind`, `payload_digest`, `created_at` and expected state remain fixed through live reconciliation and settlement. For a recorded concrete placement, acquire its genuine pane/input lock and hold that same lock through current-owner synchronization. Synchronize with the pinned runner's receipt handler so an active byte-writing operation cannot be settled concurrently. An unreachable writer leaves the unsettled receipt uncertain for every requested disposition, including `abandoned-uncertain`. Compare-and-swap the original expected operation state in the settlement transaction; a changed row requires a separate invocation. Settlement records the observed input disposition, not the native command's execution outcome.
 
 For a receipt already settled with the requested disposition, reconciliation returns the unchanged validated durable row and its original `evidence_ref` before live locks, health probes or exchange. A conflicting disposition fails with the row unchanged. This historical return grants no new input authority. For a live nonsettled receipt, validate the full fixed identity and original ownership lock inside the transaction of the expected-state settlement CAS, after the SQL wait. After a new reconciliation, require the matching `settled` acknowledgment and a validated durable reread, then exactly one `retire` exchange with a matching input ID under the same held pane lock and original expiration. A post-commit failure retains the known input context and original cause while the durable settlement remains authoritative. A changed expected state requires a separately reconciled attempt.
 
@@ -3534,13 +2944,13 @@ Human keystrokes from the outer terminal pass to the child as native input, incl
 
 ##### Delivery method and interaction priority
 
-These ordered rules select the delivery of every sweep preview, `member prompt` and `member exec`; where a rule queues input, a preview stays pending instead and the sweep retries it (§ Runner pending-preview sweep):
+Apply these rules in order to member sweep previews, `member prompt` and `member exec`. When a rule queues ordinary input, hold the preview for § Runner pending-preview sweep. The Director uses only § Recipient PTY delivery.
 
 1. Validate target/run identity, reachability, writer ownership, storage and receipt history. An uncertain prior attempt under this operation's own key is an operational failure; while another prompt or exec of this run is uncertain, the FIFO is stopped (§ Runner-owned deferred delivery). Unknown detection coverage is valid capability absence.
 2. A candidate or open detected interaction queues ordinary input with zero bytes. An obscured interaction remains preserved, and `permission_request`, `question` and `unknown_interaction` are all blocking interactions.
 3. A verified empty composer with the operation's executable plan uses profile delivery without Escape (§ Measured submission plans and settle intervals). The literal must fit the live composer: a preview takes the first rung that fits or holds, and a prompt or exec queues with zero bytes under `composer_too_small`, or `composer_geometry_unavailable` when the screen selects no single `composer.text` rule, until it fits (§ Composer geometry and fit). This includes a working member whose composer row is empty: the native CLI queues the submitted input behind its current turn without interrupting it.
 4. With an executable plan and a busy composer, queue with zero bytes under `composer_busy` and drain by profile delivery when verified empty. On a verified-composer run every preview and queued input waits for a verified empty composer.
-5. Otherwise use delivery fallback: Escape, settle 500 ms, literal prefix and text, wait for the backend's literal settle, and send Enter (`0d`). This covers missing operation plans and missing profile coverage.
+5. With no executable plan for this operation, including when the profile is absent, use delivery fallback. Send Escape, settle 500 ms, write the literal prefix and text, wait for the literal settle interval, then send Enter (`0d`).
 
 | Selection | Bytes | `delivery.method` | Selection reason |
 |---|---|---|---|
@@ -3550,7 +2960,7 @@ These ordered rules select the delivery of every sweep preview, `member prompt` 
 
 The Director interrupts a working member explicitly with `cafleet member press MEMBER_ID --from-member-id DIRECTOR_ID Escape`; ordinary delivery sends a member whose profile has an executable plan no Escape.
 
-Fallback runs through the owned child PTY and the same input coordinator and receipts and preserves the literal and exec `! ` prefix. Revalidate the higher-priority interaction rule before Escape and every later stage: a newly detected interaction before the first byte requeues input; one after a positive write follows § Stop cause, including a stop during the first fallback settle after Escape.
+Send fallback through the member's PTY. Preserve the literal and any exec `! ` prefix. Prompt and exec use ordinary receipts. Previews use § Message accounting. Recheck interactions before Escape and every later stage. A newly detected interaction before the first byte requeues ordinary input and holds a preview. After any positive write, including Escape alone, follow § Stop cause.
 
 Fallback may interrupt work, mix text with a draft, and dismiss an undetected permission request or question on an unknown-coverage run (§6.5 Accepted trade-offs). The guarantee is suppression for detected and candidate interactions, not detection of every native form. Semantic permission answers continue to require their independently tested request-bound plans and never use fallback. Human keystrokes and request-bound permission responses keep their separate paths and can resolve the interaction that blocks ordinary input; closing that interaction grants no permission and supplies no native execution result.
 
@@ -3654,11 +3064,31 @@ For verified previews use the shared recipient protocol below. The following cli
 
 **Lifecycle.** Orderly shutdown and runner loss stop the sweep. A recovered or new run sweeps under its own run key. A member with no live runner keeps its messages pending.
 
+##### Director delivery samples
+
+On each 250 ms sweep read the launch binding. A change resets the in-memory marker, held draft, pending preview, unwritten reservation tracking and unpublished uncertainty. An unbound launch relays the terminal without sampling. While bound, check the editor every 50 ms when the child is live, observation is healthy and no longer wait applies. After a transient storage error clear the held draft, mark the editor ineligible and wait one sweep interval.
+
+Publish at most once per second, starting at the first eligible turn. Require the same database identity and update only the matching session and fleet. Record the UTC observation time, current rows and columns, the selected profile's minimum pair when available, the current preview ID if any and the monitor's submit-attempt count. Store no editor text. A failed sample update leaves the relay running and retains unpublished uncertainty for the next attempt.
+
+| Check in order | Reason | State |
+|---|---|---|
+| No matching Director plan | `unverified_version` | `unavailable` |
+| Storage unavailable | `storage_unavailable` | `unavailable` |
+| Bounded drain did not establish quiescence | `draining` | `held` |
+| Eligible empty chat editor and free marker, but no preview form fits | `composer_too_small` | `held` |
+| Eligible empty chat editor and free marker | `ready` | `ready` |
+| Required bracketed paste disabled | `paste_disabled` | `held` |
+| Two submit attempts used | `attempts_exhausted` | `held` |
+| Marker blocked pending release | `waiting_for_clear` | `held` |
+| Remaining editor holds | `composer_busy` | `held` |
+
+If selection runs and no rung fits, `composer_too_small` also overrides a draft hold. Retain the last uncertainty separately until replacement or detachment. Set its timestamp to the publication time and store the affected message ID and reason. Use `abandoned` for a prior reservation without an active attempt, `short_write` for a partial payload, `literal_mismatch` for intervening editor input, `submit_unconfirmed` for expired proof and `uncertain` for a blocked or lost staged attempt or ambiguous submit. §6.3 Director session checks defines the public projection.
+
 ##### Recipient PTY delivery
 
 A bound Director checks its inbox every 250 ms. Ordinary members retain their own sweep cadence, FIFO priority and run ownership. Each selects the oldest pending, unnotified message by `(created_at, message_id)`, excluding self-sends. Only the recipient's runner writes to its child PTY. Polling consumes inbox rows. It cannot remove text already in a native editor.
 
-Use `director_pty`. Each entry names the exact verified native versions, frontend, composer locator, supported turn states, minimum geometry, framing, literal limit, submit bytes and confirmation rules backed by direct PTY fixtures. Probe the resolved executable's version once under a bounded deadline before spawn. Select the matching version and frontend. Ordinary members use their verified composer profile. Use the owned terminal parser for geometry, cursor, paste mode and styles. Preserve the measured Director framing (bracketed paste for Codex, plain for Claude and OpenCode). Require mode 2004 throughout an automatic bracketed write and before submit on a profile that requires it. Unvalidated Director configurations use manual poll. Ordinary member fallback without a verified composer keeps its existing protocol and runs no marker monitor.
+Select the bound Director's plan under § Director PTY capability. Use the owned parser's live geometry, cursor, paste mode and styles. Maintain mode 2004 throughout a bracketed payload and before submit when the selected plan requires it. Use manual polling for a bare, detached or unsupported Director. The bound Director sweep is independent of live member runners. Apply the member fallback only under § Delivery method and interaction priority.
 
 Stage the first fitting form from §6.5 in a freshly verified empty chat editor. Ordinary members wait for an empty editor. A bound Director can also append to a held draft under the rule below. Under the pane input lock, **commit** the `preview_typings` reservation against the live recipient, placement and pending head before the first byte. An uncertain commit permits no write. Resolve it by reading the pinned database. Release a proven zero-byte reservation for a later sweep. Limit payload writing to five seconds from reservation.
 
@@ -3702,19 +3132,22 @@ Buttonless mouse motion restarts the quiet interval and advances the pointer gen
 
 ###### Message accounting
 
-Keep one in-memory record of the original binding, message ID, typing count, form and literal. Preserve it through delayed rendering and holds, even beyond 120 seconds. Only a live, unedited, exact match immediately before an automatic Enter can establish attribution. Allow the full two seconds after a complete key for the profile's post-submit proof, clipped by shutdown. Manual intervention during verification vetoes confirmation. Apply these outcomes to the original message only.
+Keep one in-memory record of the original binding, message ID, typing count, form and literal. Preserve it through delayed rendering and holds, without an age cutoff. Only a live, unedited, exact match immediately before an automatic Enter can establish attribution. Allow the full two seconds after a complete key for the profile's post-submit proof, clipped by shutdown. Manual intervention during verification vetoes confirmation. Apply these outcomes to the original message only.
 
 | Outcome | Settlement |
 | --- | --- |
-| Confirmed full preview | Set `notified_at` and complete the message atomically. |
-| Confirmed shorter preview | Set only `notified_at`. The recipient polls for the body. |
-| Poll already consumed the message | Preserve status, completion timestamp and notification stamp. Release accounting only. |
-| Interrupted payload with possible effect, lost attribution, manual clear, exhausted key attempts or missing proof | Set only `notified_at` to end automatic typing. Leave the message pending for poll. |
-| Marked text without a record | Leave every message and receipt untouched. |
+| Proven zero-byte payload | Release its reservation (`preview_typings` returns to 0). Preserve status and stamp. |
+| Confirmed and attributable full preview | Keep `preview_typings=1`. Set `notified_at` and `status_timestamp` to the same current time and `status_state` to `completed` in one transaction. |
+| Confirmed shorter preview | Keep `preview_typings=1` and set `notified_at`. The message remains pending for poll. |
+| Poll consumed the message after bytes were written | Keep `preview_typings=1` and preserve the status, completion timestamp and notification stamp. Release accounting only. |
+| Interrupted payload with possible effect, lost attribution, manual clear, exhausted key attempts or missing proof | Keep `preview_typings=1` and stamp `notified_at` while the message is pending. The recipient can poll for the body. |
+| Marked text without a record | Preserve all broker state. |
+
+Use the same reservation and zero-byte release for both unverified member paths (profile submission without verification and fallback). On complete submission or possible effects after a stopped attempt, leave `preview_typings=1`, stamp a pending row and preserve its status and status timestamp for poll.
 
 Check the owner, recipient, message ID, typing count, pending status and null stamp in the settlement transaction. A concurrent poll wins over a late stamp. Retry unavailable settlement without replaying input. Hold the next sweep until settlement and editor release. A surviving verified runner discovering a counted preview without a live attempt after recovery treats it as possibly written and stamps it for poll. Lost Directors remain poll-only.
 
-For an uncertain member preview publish the existing `input_delivery_result` once after its pending stamp commits, deduplicated by run and message. Use the observed stage and SPEC §6.9 stop cause. Poll-consumed and unassociated drafts emit no delivery event. Keep preview recovery under `runner_lost`, member stall reporting and explicit input receipts unchanged. Director outcomes use diagnostics only. Report holds and exhausted key budgets with a bounded reason and attempt count, without editor text.
+For an uncertain member preview publish `input_delivery_result` once after its pending stamp commits, deduplicated by run and message. Use the observed stage and § Stop cause. Poll-consumed and unassociated drafts emit no delivery event. Keep preview recovery under `runner_lost`, member stall reporting and explicit input receipts unchanged. Director outcomes use diagnostics only. Report holds and exhausted key budgets with a bounded reason and attempt count, without editor text.
 
 ###### Native submission evidence
 
@@ -3792,7 +3225,7 @@ Every result consumer projects these durable fields rather than recomputing a re
 | `settled/not_submitted` | `rejected` | `unknown` | `not_submitted` | Null method and recorded outcome reason for a zero-byte cancellation; recorded selection for a reconciled attempt that may have written bytes |
 | `settled/abandoned_uncertain` | `rejected` | `unknown` | `uncertain` | Recorded selection; abandonment ends retries without establishing zero bytes |
 
-`submission.status` is the runner's outcome vocabulary for the attempt (§ Durable input receipts and settlement); `delivery.status` is the separate delivery projection. Every attempted ordinary receipt records its delivery method, and a stored attempted receipt without one fails as an invalid stored value. A not-submitted receipt whose method and reason were never recorded reports a null method and reason `method_unrecorded`; no method or cancellation reason is invented. Permission-response receipts expose `delivery:null` and null deferred metadata; their semantic decision/submission/settlement projection remains authoritative. Unknown stored combinations fail validation.
+`submission.status` is the runner's outcome vocabulary for the attempt (§ Durable input receipts and settlement); `delivery.status` is the separate delivery projection. Every attempted ordinary receipt records its delivery method, and a stored attempted receipt without one fails as an invalid stored value. A not-submitted receipt whose method and reason were never recorded reports a null method and reason `method_unrecorded`; no method or cancellation reason is invented. Permission responses have `delivery:null` and no durable input receipt. Unknown stored combinations fail validation.
 
 The stage vocabulary is `zero_bytes,partial,submitted,unknown`. A stopped or in-progress attempt reports `partial` for every written prefix short of the submit key, a complete literal and a lone fallback Escape included, and `submitted` once the submit key is written. Asynchronous completion leaves originating CLI output unchanged; `input show` and § Input delivery result event expose the outcome. Queue reasons include `delivery_budget_exhausted`, `composer_too_small` and `composer_geometry_unavailable`, and terminal zero-byte reasons include `plain_limit_exceeded`.
 
@@ -3849,7 +3282,9 @@ The next stage waits for its gate within the responding invocation's deadline, a
 
 Inspection exposes the current metadata evidence only through its §6.3 projection, independently of private request/match/plan state: neither operation text nor private plan eligibility substitutes for a disclosed structured fact, and a proved `single_request` choice establishes answer eligibility whether or not public evidence states the choice scope. Keep transient raw semantics, focus and plan bytes in memory; persist no token or screen-text digest.
 
-Use versioned control operations `permission_inspect` and `permission_respond`. A five-second command deadline covers locking, database reads and socket exchange. Before the first byte, the serialized runner resolves pending manual input and unread output, revalidates the current visible stable permission request/token and tested answer capability, and records in memory that the episode has an answer under the current ownership epoch. The capability binds to the response without a profile identifier: its backend equals the run's, its request rule equals the event evidence `rule_id`, and its plan key equals the requested decision or choice with a non-empty fixture list. The request token, expected owner epoch and event/message association bind the response to the inspection that minted the token. A decision on a question, a choice on another class, a choice without a tested plan of the current question, other interaction classes, a second answer for the episode, stale identity or unavailable storage receive zero-byte rejection. Write only the profile's answer plan for that key, rechecking relevant state and each stage's gate before that stage; partial writes or ambiguous state return `uncertain`. The CLI accepts semantic allow/deny decisions and declared question choice ids, not arbitrary key sequences.
+A tested inspection lists the supported keys from the current plan set. Set `answer_rule_id` to the common plan ID when every listed key resolves to the same ID, or null when they differ. A client accepts null and validates a supplied ID as nonblank and at most 256 UTF-8 bytes. Resolve the chosen decision or choice against the token's bound live plan set on response.
+
+Use versioned control operations `permission_inspect` and `permission_respond`. A five-second command deadline covers locking, database reads and socket exchange. Before the first byte, the serialized runner resolves pending manual input and unread output, revalidates the current visible stable permission request/token and tested answer capability, and reserves the active response under the current ownership epoch. The capability binds to the response without a profile identifier: its backend equals the run's, its request rule equals the event evidence `rule_id`, and its plan key equals the requested decision or choice with a non-empty fixture list. The request token, expected owner epoch and event/message association bind the response to the inspection that minted the token. A decision on a question, a choice on another class, a choice without a tested plan of the current question, other interaction classes, a second answer for the episode, stale identity or unavailable storage receive zero-byte rejection. Write only the profile's answer plan for that key, rechecking relevant state and each stage's gate before that stage; partial writes or ambiguous state return `uncertain`. The CLI accepts semantic allow/deny decisions and declared question choice ids, not arbitrary key sequences.
 
 Track answer progress as cumulative actual positive byte counts across ordered stages. A complete nonfinal stage retains `partial` progress; only complete final-stage submission establishes `submitted` and returns acceptance. A stage write returning `EAGAIN`/`EWOULDBLOCK` or `EINTR` with zero bytes may yield within the same attempt and original expiration. Retain the untouched next-stage index and any cumulative `partial` progress, then retry only that stage after fresh actual drain, current token/request/choice/focus/plan, `human_generation`, `pointer_generation` and owner validation under a fresh write authorization. Completed stages stay completed, and this continuation is not a new invocation.
 
@@ -3857,7 +3292,7 @@ Record a syscall result before yielding. A recorded zero-byte `EAGAIN`/`EWOULDBL
 
 ##### One answer per episode
 
-The runner keeps, in memory, which observed episodes already have an answer written; nothing about a response is stored. Once the first byte of an answer is written, the episode accepts no further answer: a later `permission respond` for it returns `rejected/zero_bytes` with reason `an answer was already sent for this episode`. An answer refused with zero bytes leaves the episode answerable. The record ends with the episode or the runner; a new episode or a restarted runner issues a new token. Recovery sends no answer keys. Key submission and decision `allow` establish neither native approval nor command success.
+Record the episode's first positive answer byte in memory. From that point the active gated plan can finish and a different response for that episode returns `rejected/zero_bytes` with reason `an answer was already sent for this episode`. A proven zero-byte refusal leaves the episode answerable. The record ends with the episode or runner. A new episode or runner issues a fresh token and recovery sends zero answer bytes. Persist only applicable sanitized diagnostics under § Storage pressure and durability boundary. Native decision and execution evidence come from the continuation checks below.
 
 §6.3 Permission commands fixes the inspection and response output, exit codes and failure output. When asking the user to execute a response, present the concrete command with actual snapshot values; stale values fail before bytes.
 
@@ -3875,7 +3310,7 @@ A whole-body preview or the poll consumes the message. Before running any other 
 | Persistence | Event ID plus committed inbox message ID | Director consumption. |
 | Consumption | The consuming poll or confirmed whole-body preview plus Director-owned pending-action record | Risk review, decision and actual operation outcome. |
 | Decision | Director auto-mode evidence and attributed decision, or the user's request-specific decision | Answer-key submission and native result. |
-| Answer-key submission | Bound durable receipt/stage, or attributed manual native input | Native decision evidence and actual operation result. |
+| Answer-key submission | The bound response's stage and the runner's in-memory episode state, or attributed manual native input | Native decision evidence and actual operation result. |
 | Native decision observed | Explicit profile-supported native evidence, when available | Actual operation result and dependent continuation. |
 | Episode disappears | Closure reason and current screen | Decision and execution outcome may remain unknown. |
 | Continuation verified | Actual operation result/output and member's resumed dependent work | Any remaining task-specific work. |
@@ -4211,13 +3646,13 @@ A conforming implementation is verified at four levels:
 
 ### 9.2 Terminal conformance vectors
 
-Each fenced block with the info string `vt-vector` is one JSON object, a normative test of the screen model (§6.9 Terminal emulation). A fresh model of `rows × cols` takes the steps in order; afterwards each `expect` key present must equal the model's state:
+Read the `vt-vector` fenced blocks in document order. Each is a single JSON object with the fields below. For each vector create a fresh model (§6.9 Terminal emulation), run its steps in order, compare any intermediate observations and assert each present final `expect` field. Reject unknown keys at the vector, step, expectation and cell-assertion levels.
 
 | Key | Required | Value |
 |---|---|---|
 | `id` | yes | A string unique among the vectors |
-| `rows`, `cols` | yes | Positive integers: the initial terminal size |
-| `steps` | yes | A non-empty array, each element exactly one of `{"feed_hex": H}` (the bytes of the lowercase hex string `H`, delivered as one PTY read) or `{"resize": [ROWS, COLS]}` (rows first) |
+| `rows`, `cols` | yes | Initial size as positive unsigned 16-bit integers |
+| `steps` | yes | A nonempty array, each element exactly `{"feed_hex": H}` for an even-length lowercase hexadecimal byte string delivered as one PTY read, or `{"resize": [ROWS, COLS]}` with two positive unsigned 16-bit dimensions, rows first |
 | `observations` | no | When present, the exact sequence of `screen_seq` values the observer sees across all steps (§6.9 Screen model facts); a resize step produces no observation |
 | `expect` | yes | The final state; each key below is asserted only when present |
 
@@ -5827,4 +5262,63 @@ Each fenced block with the info string `vt-vector` is one JSON object, a normati
 
 ### 9.3 Detection conformance
 
-The bundled screens' `expected_observation` values are the detection vectors (§6.9 Fixture replay and expected observation). Replay every screen through its applicable production entry points, including the Director locator used by the sweep and the member locator used by PTY observation. Pre-submit citations drive the actual source and operation with the measured unframed prefix and body chunks. Preserve their boundary when validating line-count placeholders. Replay the same native evidence on both sources where it contains the required metadata. Test artificial mutations separately. A bottom-cut editor may supply a provable partial match, and missing boundaries withhold complete authorization.
+Load the shipped files selected in §6.9 Bundled profiles and native screen fixtures. Validate every file and screen, including screens no capability or rule cites. Reject repeated object keys at any depth and duplicate fixture IDs across files. Each file's `screens` is an object from nonblank fixture IDs to native captured screens. A declared `fixture_ids` value is a nonempty array of nonblank IDs from the same file. Validate each cited fixture against the rule, capability, operation or answer stage that declares it. Check pattern-bearing values against §6.9 Pattern syntax.
+
+#### Fixture shape
+
+A fixture is a closed object with these fields. Optional fields accept their declared types when present.
+
+| Field | Requirement |
+|---|---|
+| `native_version` | Required capture-version string in canonical SemVer (§6.9 Native version probe). Replay uses the file's profile regardless of the capture version. |
+| `rows`, `cols` | Required positive 16-bit dimensions. |
+| `screen_seq` | Required unsigned 64-bit capture sequence. |
+| `alternate_screen`, `cursor_row`, `cursor_col` | Required. Accept a boolean and in-range coordinates (`0 ≤ cursor_row < rows`, `0 ≤ cursor_col ≤ cols`) or three explicit nulls for a cursor-free fixture. Column `cols` represents pending wrap. |
+| `multiplexer` | Required as `herdr` for a cursor-free fixture and absent otherwise. |
+| `painted_cols` | Optional positive 16-bit width at most `cols`. Use `cols` when absent. |
+| `lines` | Required array of exactly `rows` strings in viewport order. Preserve trailing spaces. |
+| `masked_rows` | Required array of `{"row":N,"reason":"reviewed_privacy"}` objects. Each row index is unique, zero-based, in bounds and has an empty line. Cited regions must use unmasked rows. |
+| `cell_backgrounds` | Optional array of runs `{"row":N,"start_col":C,"end_col":E,"bg":COLOUR}`. Each run applies a non-default colour, either `{"kind":"indexed","index":I}` or `{"kind":"rgb","r":R,"g":G,"b":B}`, with integer components in 0–255. An absent array leaves default backgrounds. |
+| `cell_styles` | Optional array of runs with required `row,start_col,end_col,faint,foreground` and optional `bold,inverse`. The three flags are booleans and omitted flags default to false. `foreground` is `COLOUR` or null for default. Each run supplies at least one non-default attribute. An absent array leaves default styles. |
+| `composer_evidence` | Optional nonempty array of measurement records (below). |
+| `expected_observation` | Required oracle object of §6.9 Fixture replay and expected observation. |
+
+Each style or background run covers one unmasked row and columns `start_col ≤ col < end_col`, with `0 ≤ start_col < end_col ≤ painted_cols`. Runs within each array are disjoint. Background and style runs can overlap across arrays. Keep painted padding, including styled blank cells after the last nonblank cell. Replaying a wide scalar sets its continuation to default attributes (§6.9 Screen model facts).
+
+#### Replay oracle
+
+Replay every fixture by the byte feeds in §6.9 Fixture replay and expected observation. Compare each applicable detector result to `expected_observation`, including the Director and member locator paths, composer text and answer focus. A pre-submit case drives the operation and source with the measured prefix and body chunks, preserving their boundary when checking line-count placeholders. Apply evidence on each source whose metadata requirements it satisfies. Check each answer's cited request and continuation stages against its declared rule, action and focus or screen gate. Report the first differing key as specified in §6.9 Fixture replay and expected observation.
+
+#### Composer measurements
+
+`composer_evidence` is an optional screen field: a nonempty array of explicit native measurement records. Each record requires `operation` (`prompt` or `exec`), `multiplexer` (`tmux` or `herdr`) and one `kind` from the table below. Provenance validation rejects unknown fields or values and duplicate `(operation,multiplexer,kind)` records on one screen. Use the captured screen and the record fields to validate the measurement.
+
+| Kind | Additional required fields | Evidence |
+|---|---|---|
+| `framing` | `literal_framing` | The operation's selected measured framing |
+| `plain_limit` | `plain_literal_limit`, including explicit `null` | The measured plain boundary, conservative tested cap or maximum plain success |
+| `post_submit` | None | A verified empty composer after submission |
+| `unsubmitted_literal` | `expected_literal` | A retained literal distinguishable from an empty composer |
+| `geometry` | `text_columns`, `visible_text_rows`, `text_rows` | The composer's text columns `T`, native window `V₀` and text rows at the screen's size (§ Composer geometry and fit) |
+| `geometry_hold` | `expected_eligibility`, `hold:geometry` or `composer_empty` | A screen at a size where no rung fits |
+
+Provenance validation recomputes a `geometry` record's `T` and `V₀` from the effective geometry of the screen's selected `composer.text` rule and the screen's `rows` and `cols`, and requires equality. On a pre-submit screen, `text_rows` equals the extracted text rows; when the literal fits it lies in `R(expected_literal) − wrap_slack_rows ..= R(expected_literal)`, and when the region is scrolled and not clipped it equals `V₀`; a scrolled screen of a rule with `scroll_marker` shows the marker. A `geometry_hold` screen classifies with its `expected_eligibility`; for `composer_empty`, rung selection yields `composer_too_small` for every message. A `geometry_hold` screen carries no `geometry` or `unsubmitted_literal` record. An unreadable partial screen shows a typed literal whose region the selected rule cannot extract; its `geometry` record also carries `rule_id`, the `composer.text` rule it is fitted against, and `typed_literal`, the typed literal, and the screen carries no `unsubmitted_literal` record. Provenance requires `R(typed_literal) > V₀`, `text_rows` equal to `V₀`, and a comparison of `typed_literal` against the screen that extracts no text. Every fixture that observation verifies empty selects exactly one `composer.text` rule.
+
+A *typeable* cell is a captured size and state at which the empty composer verifies and at least the `minimal` rung fits, below `min_rows`×`min_columns` included. The prompt plan cites, on each multiplexer, fixtures at that multiplexer's sizes, idle and working; the exec plan types into the same composer and cites no matrix:
+
+| Multiplexer | Sizes |
+|---|---|
+| tmux | 9×80, 9×120, 12×80, 12×120, `min_rows`×`min_columns`, 5×40 and 2×10 |
+| herdr | 9×80, 9×120, 12×80, 12×120 and the smallest size a rendered client split reaches |
+
+At a typeable cell the fixtures are an `empty` screen with `geometry`, and pre-submit screens with `geometry` and `unsubmitted_literal`: `one`, a one-row literal; `v0`, a wrapped literal of exactly `V₀` rows, required only when `V₀` exceeds 1; and `partial`, a literal of `V₀ + 1` or more rows, or an unreadable partial screen. Every other cell has one empty `hold` screen with `geometry_hold`. A missing citation fails with `composer geometry for <backend> requires measured fixtures on <multiplexer>`. Accept a herdr primary-screen fixture one column narrower than its axis size. Geometry fixtures use `<backend>-<version>-composer-geometry-<state>-<kind>-<mux>-<rows>x<cols>-<n>`, where `<state>` is `idle` or `working` and `<kind>` names the screen.
+
+A *pre-submit fixture* is a screen with an `unsubmitted_literal` record: the literal is typed and the submit key is not. `expected_literal` is the exact literal written before the screen was captured, including the operation prefix such as `! `, as a JSON string; fixture literals are synthetic measurement text. The object `{"repeat": "<unit>", "count": N, "prefix": "<text>"}` stands for a long literal: `prefix` followed by `unit` repeated `count` times. Provenance validation rejects an `unsubmitted_literal` record without `expected_literal`, an `expected_literal` on a `framing`, `plain_limit` or `post_submit` record, a malformed repeat object, and a pre-submit fixture whose composer region (the rows its `composer.text` rule bounds, § Composer-text extraction) overlaps a masked row. Every pre-submit fixture's extracted composer text matches its `expected_literal` under § Composer-text extraction.
+
+Per operation plan, each profile with composer verification cites a one-row, a wrapped and a maximum-length pre-submit fixture, the last at the plan's plain limit or at the 4000-scalar inline limit when the limit is null; a `bracketed_paste` plan also cites one paste fixture.
+
+Each executable operation's cited fixtures cover `framing`, `plain_limit`, `post_submit` and `unsubmitted_literal` on both multiplexers. Framing and limit records must equal that operation's declared `literal_framing` and `plain_literal_limit`. The geometry matrix applies to the prompt plan. A fixture can carry several records when its capture establishes each claim.
+
+The Director capability cites a prompt pre-submit fixture at its `plain_limit` on each multiplexer. For a null limit require a 4000-scalar literal. Each cited prompt framing record agrees with the Director framing. A bracketed Director plan also cites bracketed prompt framing and post-submit evidence on each multiplexer.
+
+Every bundled executable composer plan declares measured `literal_framing` and `plain_literal_limit` (§ Executable native plans) and empty-composer observation. Its fixture citations establish framing, plain boundaries, post-submit verification and retained unsubmitted literals for each operation independently.
