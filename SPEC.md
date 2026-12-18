@@ -39,7 +39,7 @@ Each member runner owns its native child PTY, observes it, accepts control reque
 
 ### 5.1 Timestamps
 
-Write UTC timestamps as fixed-width `YYYY-MM-DDTHH:MM:SS.ffffff+00:00` with six fractional digits. Share one reading across a send's creation, status and self-notification times, a poll's consumed rows, a fleet's creation and Director registration and placement, or a member's registration and placement. Use monotonic time for durations and deadlines.
+Write UTC timestamps as fixed-width `YYYY-MM-DDTHH:MM:SS.ffffff+00:00` with six fractional digits. Share one reading across a send's creation and status times, a poll's consumed rows, a fleet's creation and Director registration and placement, or a member's registration and placement. Use monotonic time for durations and deadlines.
 
 Order stored timestamps by their text. For age arithmetic parse the selected value as a valid Gregorian date and time with four-digit year, two-digit components, `-` date separators, `T`, `t` or space before the time, and `:` time separators. Accept seconds 00–60, mapping 60 to 59. An optional decimal point requires one or more ASCII digits. Keep the first nine fractional digits, padding on the right with zeros to nanoseconds. Require `Z`, `z` or a signed `HH:MM` offset (00–23 hours, 00–59 minutes, ASCII sign or U+2212 minus). Subtract the offset to obtain UTC. Reject malformed stored values when parsed.
 
@@ -68,7 +68,7 @@ The integer `to_member_id` identifies one inbox. An active member can receive a 
 
 ### 5.6 Typed records and wire presenters
 
-Read required values before rendering a result. §6.4 defines the public message projection and §6.3 the command wrappers. A completed delivery records consumption independently of work on the message.
+Read required values before rendering a result. §6.4 defines the public message projection and §6.3 the command wrappers. The message state records PTY writing or manual retrieval independently of work on the message.
 
 ## 6. Operations
 
@@ -98,11 +98,11 @@ Read the active roster in ascending member ID order. For each member take the ma
 
 #### Messaging
 
-For each send, begin an immediate transaction. Require an active sender, a live sender fleet, an active destination and then equal fleet IDs, in that order. Insert exact text with `input_required` and the timestamps of §5.1. Self-sends start notified. Commit before reporting the ID. Each send commits independently. SQLite serializes the inserting transactions, so increasing committed `AUTOINCREMENT` message IDs give commit order.
+For each send, begin an immediate transaction. Require an active sender, a live sender fleet, an active destination and then equal fleet IDs, in that order. Insert exact text with `queued` and the timestamps of §5.1. Self-sends start as `manual_only`. Commit before reporting the ID. Each send commits independently. SQLite serializes the inserting transactions, so increasing committed `AUTOINCREMENT` message IDs give commit order.
 
-For poll, begin an immediate transaction and require an active member. Select its `input_required` IDs by descending `status_timestamp`, breaking ties by descending `message_id`. In that order, update each still-pending row to `completed` with one shared consumption time and collect the updated records. Commit before returning. Competing polls consume disjoint sets. Show reads one existing message without changing it.
+For poll, begin an immediate transaction and require an active member. Select its `queued` and `manual_only` IDs by descending `status_timestamp`, breaking ties by descending `message_id`. In that order, update each still-pending row to `completed` with one shared consumption time and collect the updated records. Commit before returning. Competing polls consume disjoint sets. Show reads one existing message without changing it.
 
-The preview head is the recipient's first `input_required` row with null `notified_at` in ascending `(created_at, message_id)` order. The typing reservation does not change this selection. §6.9 Recipient PTY delivery governs revalidation, settlement and races with poll.
+Automatic delivery selects the recipient's oldest `queued` row by `(created_at, message_id)`. §6.9 Recipient PTY delivery defines write outcomes and serialization with manual polling.
 
 #### Broker errors
 
@@ -178,7 +178,7 @@ For `member exec`, use the usage body `cafleet member exec [OPTIONS] <MEMBER_ID>
 Example
   cafleet launch -- codex --model MODEL
 
-After registration, a preview waiting behind an unchanged chat draft for 10 minutes can be appended and submitted with the draft. Keep private notes outside the editor. Automatic Enter requires an exact match with the expected text.
+Automatic delivery waits for a verified empty chat editor. Only an unchanged message staged by this session is eligible for automatic Enter.
 ```
 
 #### Output shapes
@@ -208,7 +208,7 @@ After registration, a preview waiting behind an unchanged chat draft for 10 minu
 
 ##### Member list output
 
-Roster records are ordered `member_id`, `name`, `kind`, `placement`, `last_sent`, `last_recv`, `last_consumed`, `idle`. `last_sent` and `last_recv` are the latest `created_at` of the member's sent and received messages, a self-send counting as both. `last_consumed` is the latest `status_timestamp` of the member's completed incoming messages, the time its poll or a whole-body preview consumed them. `kind` follows §5.4 Member kind discriminator. Missing activity is null; the placement pane ID may be pending. Text uses `-` for absent values and `(pending)` for a pending window or pane.
+Roster records are ordered `member_id`, `name`, `kind`, `placement`, `last_sent`, `last_recv`, `last_consumed`, `idle`. `last_sent` and `last_recv` are the latest `created_at` of the member's sent and received messages, a self-send counting as both. `last_consumed` is the latest `status_timestamp` of the member's completed incoming messages, the time of its most recent nonempty manual poll. `kind` follows §5.4 Member kind discriminator. Missing activity is null; the placement pane ID may be pending. Text uses `-` for absent values and `(pending)` for a pending window or pane.
 
 Every JSON `placement` object, in roster, `member create`, `member show` and `fleet create` output, has ordered keys `backend, mux_session, mux_window_id, mux_window_name, window_ordinal, column_side, mux_pane_id, coding_agent, created_at`; `mux_window_id` and `mux_window_name` are null exactly when `mux_pane_id` is null.
 
@@ -434,7 +434,7 @@ Insert a `director_sessions` row (§8) with the runner's PID and start identity,
 
 Begin automatic delivery only for a committed binding whose fleet root and placement match the launch. Recheck this tuple during delivery (§6.9 Recipient PTY delivery).
 
-On native exit, stop generating input and drain output through child EOF or 250 ms, whichever comes first. On outer EOF, hangup or handled termination, stop the relay. With a binding, try to settle proved outcomes for up to 250 ms, retrying transient storage errors. On failure write `Director preview settlement failed: CAUSE` to stderr. Return the native exit code, 128 plus the terminating signal number, or 1 when stopping without an observed native exit.
+On native exit, stop generating input and drain output through child EOF or 250 ms, whichever comes first. On outer EOF, hangup or handled termination, stop the relay. Return the native exit code, 128 plus the terminating signal number, or 1 when stopping without an observed native exit.
 
 Shut down the owned PTY and restore terminal settings, retaining cleanup failures alongside any primary error. Remove only this launch row, preserving the fleet and inbox. On removal failure write `Director session cleanup failed: CAUSE` to stderr and keep the relay result. Forced wrapper death closes the owned PTY and leaves a stale generation without guaranteed terminal restoration. A new wrapper starts unbound.
 
@@ -686,13 +686,13 @@ A preset or extension check reports the first matching state:
 
 `cafleet message send --from-member-id ID --to-member-id ID (TEXT | --file PATH) [--json]`
 
-Resolve the complete body, including a `--file -` stdin wait, before starting the five-second persistence budget. In the broker transaction, resolve the active sender, require its live fleet, resolve the active destination, and require both members to belong to that fleet (§6.2 Messaging). Persist one point-to-point delivery, with self-sends marked notified at creation. The command returns after the database commit. The recipient runner or the recipient's `message poll` owns delivery.
+Resolve the complete body, including a `--file -` stdin wait, before starting the five-second persistence budget. In the broker transaction, resolve the active sender, require its live fleet, resolve the active destination, and require both members to belong to that fleet (§6.2 Messaging). Persist one point-to-point delivery, with self-sends marked `manual_only` at creation. The command returns after the database commit. The recipient runner or the recipient's `message poll` owns delivery.
 
 JSON is `{message}`. Storage failure before commit exits 1 with its cause.
 
 ##### `message poll`
 
-`cafleet message poll MEMBER_ID [--json]` consumes pending rows through §6.2 Messaging in one write transaction under the ordinary database timeout. An unknown or inactive member exits 1 with `Member ID not found`. After commit, emit the post-consumption records in transaction selection order, as the JSON array or the text envelopes (§6.4 Text-mode projection). An empty inbox prints `[]` (text: `No messages found.`) and exits 0. A stdout failure after commit leaves the returned rows consumed and readable through `message show`.
+`cafleet message poll MEMBER_ID [--json]` consumes queued and manual-only rows through §6.2 Messaging in one write transaction under the ordinary database timeout. An unknown or inactive member exits 1 with `Member ID not found`. After commit, emit the post-consumption records in transaction selection order, as the JSON array or the text envelopes (§6.4 Text-mode projection). An empty inbox prints `[]` (text: `No messages found.`) and exits 0. A stdout failure after commit leaves the returned rows consumed and readable through `message show`.
 
 ##### `message show`
 
@@ -3386,12 +3386,12 @@ Agents run each CAFleet process as the only command in its shell-tool invocation
 
 ## 8. Database schema
 
-Classify the selected file before reading application rows. A missing file is absent. On an existing file read `PRAGMA schema_version` to establish readability. SQLite's not-a-database result means incompatible. Propagate other read failures. Check emptiness as defined below. For a nonempty database require `PRAGMA application_id` equal to `1128351297` (`0x43414641`, ASCII `CAFA`), then a table named `cafleet_database`, then its row with `singleton_id=1` and `cafleet_version` exactly equal to the running release version. A missing or mismatched identity, table, row or version makes the file incompatible. Preserve incompatible files unchanged. §6.3 Schema-version guard defines command outcomes and WAL handling.
+Classify the selected file before reading application rows. A missing file is absent. On an existing file read `PRAGMA schema_version` to establish readability. SQLite's not-a-database result means incompatible. Propagate other read failures. Check emptiness as defined below. For a nonempty database require `PRAGMA application_id` equal to `1128351298` (`0x43414642`, ASCII `CAFB`), then a table named `cafleet_database`, then its row with `singleton_id=1` and `cafleet_version` exactly equal to the running release version. A missing or mismatched identity, table, row or version makes the file incompatible. Preserve incompatible files unchanged. §6.3 Schema-version guard defines command outcomes and WAL handling.
 
 Exact schema DDL:
 
 ```sql
-PRAGMA application_id = 1128351297;
+PRAGMA application_id = 1128351298;
 
 CREATE TABLE members (
     member_id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
@@ -3478,14 +3478,13 @@ CREATE TABLE messages (
     from_member_id INTEGER NOT NULL REFERENCES members (member_id) ON DELETE RESTRICT,
     to_member_id INTEGER NOT NULL REFERENCES members (member_id) ON DELETE RESTRICT,
     created_at TEXT NOT NULL,
-    status_state TEXT NOT NULL,
+    status_state TEXT NOT NULL CHECK(status_state IN ('queued', 'sent', 'manual_only', 'completed')),
     status_timestamp TEXT NOT NULL,
-    text TEXT NOT NULL,
-    notified_at TEXT,
-    preview_typings INTEGER NOT NULL DEFAULT 0 CHECK(preview_typings IN (0, 1))
+    text TEXT NOT NULL
 );
 CREATE INDEX idx_messages_to_member_status_ts ON messages (to_member_id, status_timestamp);
 CREATE INDEX idx_messages_from_member_created_at ON messages (from_member_id, created_at);
+CREATE INDEX idx_messages_queued_head ON messages (to_member_id, created_at, message_id) WHERE status_state = 'queued';
 
 CREATE TABLE runtime_database_identity (
     singleton_id INTEGER PRIMARY KEY CHECK(singleton_id = 1),
@@ -3614,7 +3613,7 @@ Column semantics:
 | `members` | Decode `status` as `active` or `deregistered`. Retain deregistered rows for references. |
 | `member_placements` | Require the pending or concrete target of §5.5. Copy the Director's `mux_server` to member placements. Use §6.5 Multiplexer context for server identity. |
 | `director_sessions` | Publish the runner generation before native spawn and the native generation afterward. Bind during registration. Detach and clear samples on fleet deletion. Exit removes only the session. Stale generations grant no write authority. |
-| `messages` | Decode `status_state` as `input_required` or `completed`. The internal `preview_typings` is a reservation bit. A non-null `notified_at` ends preview eligibility. Neither field denotes consumption. See §6.2 Messaging and §6.9 Message accounting. |
+| `messages` | Decode `status_state` as `queued`, `sent`, `manual_only` or `completed`. `status_timestamp` records the last transition. See §6.2 Messaging and §6.9 Message accounting. |
 | `runtime_database_identity` | The singleton's random instance ID distinguishes initialized databases. Combine it with the file identity under §6.9. |
 | `member_runs` | Keep launch and generation data after deregistration. The partial unique index limits each member to one run outside the terminal states. |
 | `member_interactions`, `member_runtime_events` | Preserve episode and sequenced event history. Validate identities and payloads on read (§6.9 Persistence, notification and read interfaces). |

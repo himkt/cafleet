@@ -72,7 +72,12 @@ impl MemberKind {
         }
     }
 }
-stored_enum!(MessageStatus, "messages.status_state", {InputRequired => "input_required", Completed => "completed"});
+stored_enum!(MessageStatus, "messages.status_state", {
+    Queued => "queued",
+    Sent => "sent",
+    ManualOnly => "manual_only",
+    Completed => "completed",
+});
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Placement {

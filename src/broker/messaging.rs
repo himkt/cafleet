@@ -1,5 +1,6 @@
 use crate::broker::MemberStatus;
 use crate::broker::MessageRecord;
+use crate::broker::MessageStatus;
 use crate::error::CafleetError;
 use crate::time::now_stamp;
 use rusqlite::Connection;
@@ -9,7 +10,7 @@ use rusqlite::params;
 pub(crate) const MESSAGE_COLUMNS: &str =
     "message_id, from_member_id, to_member_id, created_at, status_state, status_timestamp, text";
 
-pub(crate) const PENDING_PREVIEW: &str = "status_state='input_required' AND notified_at IS NULL";
+const POLLABLE: &str = "status_state IN ('queued', 'manual_only')";
 
 pub(crate) fn map_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRecord> {
     Ok(MessageRecord {
@@ -78,25 +79,27 @@ pub(crate) fn insert_message_validated(
     }
 
     let now = now_stamp();
-    // A self-send owes no keystroke, so it is settled at insert.
-    let notified_at = (to_member_id == from_member_id).then_some(&now);
-    let message = conn.query_row(
-        &format!("INSERT INTO messages (from_member_id, to_member_id, created_at, status_state, status_timestamp, text, notified_at)
-         VALUES (?1, ?2, ?3, 'input_required', ?3, ?4, ?5) RETURNING {MESSAGE_COLUMNS}"),
-        params![from_member_id, to_member_id, now, text, notified_at],
+    let status = if to_member_id == from_member_id {
+        MessageStatus::ManualOnly
+    } else {
+        MessageStatus::Queued
+    };
+    Ok(conn.query_row(
+        &format!("INSERT INTO messages (from_member_id, to_member_id, created_at, status_state, status_timestamp, text)
+         VALUES (?1, ?2, ?3, ?4, ?3, ?5) RETURNING {MESSAGE_COLUMNS}"),
+        params![from_member_id, to_member_id, now, status.as_str(), text],
         map_message_row,
-    )?;
-    Ok(message)
+    )?)
 }
 
-pub(crate) fn oldest_pending_preview(
+pub(crate) fn oldest_queued_message(
     conn: &Connection,
     member_id: i64,
 ) -> Result<Option<MessageRecord>, CafleetError> {
     conn.query_row(
         &format!(
             "SELECT {MESSAGE_COLUMNS} FROM messages \
-             WHERE to_member_id=?1 AND {PENDING_PREVIEW} \
+             WHERE to_member_id=?1 AND status_state='queued' \
              ORDER BY created_at, message_id LIMIT 1"
         ),
         [member_id],
@@ -115,18 +118,18 @@ pub(crate) fn poll_messages(
         return Err(CafleetError::App(format!("Member {member_id} not found")));
     }
     let pending_ids = tx
-        .prepare(
+        .prepare(&format!(
             "SELECT message_id FROM messages \
-             WHERE to_member_id=?1 AND status_state='input_required' \
+             WHERE to_member_id=?1 AND {POLLABLE} \
              ORDER BY status_timestamp DESC, message_id DESC",
-        )?
+        ))?
         .query_map([member_id], |row| row.get::<_, i64>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     let consumed_at = now_stamp();
     let consumed = {
         let mut consume = tx.prepare(&format!(
             "UPDATE messages SET status_state='completed', status_timestamp=?1 \
-             WHERE message_id=?2 AND status_state='input_required' RETURNING {MESSAGE_COLUMNS}"
+             WHERE message_id=?2 AND {POLLABLE} RETURNING {MESSAGE_COLUMNS}"
         ))?;
         pending_ids
             .into_iter()

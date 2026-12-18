@@ -100,7 +100,7 @@ pub(crate) fn initialize(conn: &mut Connection, database_url: &str) -> Result<()
     tx.commit().map_err(failed)
 }
 
-pub(crate) const APPLICATION_ID: i64 = 1128351297;
+pub(crate) const APPLICATION_ID: i64 = 1128351298;
 
 #[derive(Debug)]
 pub(crate) enum SchemaState {
