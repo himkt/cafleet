@@ -425,6 +425,7 @@ mod tests {
         let pending = register(&mut conn, fleet, "pending", None);
         let own = send_message(&mut conn, director, director, "self").unwrap();
         let assignment = send_message(&mut conn, director, pending, "pending").unwrap();
+        assert_eq!(own.created_at, own.status_timestamp);
         assert_eq!(
             notified_at(&conn, own.message_id),
             Some(own.created_at.clone())
