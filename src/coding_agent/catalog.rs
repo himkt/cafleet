@@ -5633,20 +5633,13 @@ pub(crate) mod test_support {
         label: &str,
     ) -> CafleetError {
         let catalog = crate::coding_agent::catalog::test_support::load(good).unwrap();
-        let _ = plan(&catalog, operation)
-            .encode("same-operation positive control")
+        plan(&catalog, operation)
+            .stages("same-operation positive control", LiteralFraming::Plain)
             .unwrap();
         match crate::coding_agent::catalog::test_support::load(bad) {
             Err(error) => error,
             Ok(_) => panic!("invalid executable definition rejected: {label}"),
         }
-    }
-
-    pub(crate) fn expected(operation: ComposerOperation, literal: &str, submit: &[u8]) -> Vec<u8> {
-        let mut bytes = operation.prefix().to_vec();
-        bytes.extend_from_slice(literal.as_bytes());
-        bytes.extend_from_slice(submit);
-        bytes
     }
 }
 
@@ -5922,17 +5915,49 @@ mod tests {
         #[test]
         fn bracketed_payload_limit_counts_both_markers_prefix_and_submit_bytes() {
             let catalog = load(&framed_definition("bracketed_paste", Value::Null)).unwrap();
-            for operation in [ComposerOperation::Prompt, ComposerOperation::Exec] {
+            let cases = [
+                (ComposerOperation::Prompt, 65523),
+                (ComposerOperation::Exec, 65521),
+            ];
+            for (operation, maximum) in cases {
                 let plan = plan(&catalog, operation);
-                let maximum = 65536 - operation.prefix().len() - 12 - 1;
-                let stages = plan
-                    .stages(&"a".repeat(maximum), LiteralFraming::BracketedPaste)
-                    .unwrap();
-                assert_eq!(stages.iter().map(Vec::len).sum::<usize>(), 65536);
-                assert!(
-                    plan.stages(&"a".repeat(maximum + 1), LiteralFraming::BracketedPaste)
-                        .is_err()
+                let framing = LiteralFraming::BracketedPaste;
+                let literal = "a".repeat(maximum);
+                let [bytes, submit] = plan.stages(&literal, framing).unwrap();
+                assert_eq!(bytes.len(), 65535, "{operation:?}");
+                assert_eq!(submit, b"\r", "{operation:?}");
+                assert_eq!(
+                    plan.literal_stage(&literal, framing).unwrap(),
+                    bytes,
+                    "{operation:?}"
                 );
+                let oversized = format!("{literal}x");
+                for error in [
+                    plan.literal_stage(&oversized, framing).unwrap_err(),
+                    plan.stages(&oversized, framing).unwrap_err(),
+                ] {
+                    assert_eq!(
+                        error.message(),
+                        "native composer payload exceeds 65536 bytes",
+                        "{operation:?}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn unsupported_paste_is_checked_between_plain_and_framed_size_limits() {
+            let catalog = composer_catalog(None, Some("6b6c"));
+            let plan = plan(&catalog, ComposerOperation::Exec);
+            let cases = [
+                (65532, "native composer plan requires plain literal framing"),
+                (65533, "native composer payload exceeds 65536 bytes"),
+            ];
+            for (size, reason) in cases {
+                let error = plan
+                    .stages(&"x".repeat(size), LiteralFraming::BracketedPaste)
+                    .unwrap_err();
+                assert_eq!(error.message(), reason, "{size} literal bytes");
             }
         }
 
@@ -8368,6 +8393,18 @@ mod tests {
         }
     }
 
+    fn expected_plain_stages(
+        operation: ComposerOperation,
+        literal: &str,
+        submit: &[u8],
+    ) -> [Vec<u8>; 2] {
+        let bytes = match operation {
+            ComposerOperation::Prompt => literal.as_bytes().to_vec(),
+            ComposerOperation::Exec => format!("! {literal}").into_bytes(),
+        };
+        [bytes, submit.to_vec()]
+    }
+
     mod composer_submission {
         use crate::coding_agent::catalog::tests::*;
         #[test]
@@ -8381,8 +8418,11 @@ mod tests {
                     };
                     let catalog = crate::coding_agent::catalog::test_support::load(&good).unwrap();
                     assert_eq!(
-                        plan(&catalog, operation).encode("literal").unwrap(),
-                        expected(operation, "literal", &vec![b'z'; length])
+                        plan(&catalog, operation)
+                            .stages("literal", LiteralFraming::Plain)
+                            .unwrap(),
+                        expected_plain_stages(operation, "literal", &vec![b'z'; length]),
+                        "{operation:?} with {length} submit bytes"
                     );
                     for invalid in [0, 33] {
                         let mut bad = good.clone();
@@ -10533,8 +10573,14 @@ mod tests {
         let catalog = crate::coding_agent::catalog::test_support::load(&value).unwrap();
         let prompt = plan(&catalog, ComposerOperation::Prompt);
         let exec = plan(&catalog, ComposerOperation::Exec);
-        assert_eq!(prompt.encode("literal").unwrap(), b"literal~");
-        assert_eq!(exec.encode("literal").unwrap(), b"! literalkl");
+        assert_eq!(
+            prompt.stages("literal", LiteralFraming::Plain).unwrap(),
+            [b"literal".to_vec(), b"~".to_vec()]
+        );
+        assert_eq!(
+            exec.stages("literal", LiteralFraming::Plain).unwrap(),
+            [b"! literal".to_vec(), b"kl".to_vec()]
+        );
         capabilities(
             &catalog,
             CodingAgent::Codex,
@@ -10567,24 +10613,25 @@ mod tests {
     fn composer_prompt_preserves_literal_utf8_between_empty_prefix_and_tested_submit_bytes() {
         let catalog = composer_catalog(Some("7e"), None);
         let literal = "  literal 世界 '$x' `backticks` \\\"quotes\\\" ␠⏎\t\r\ne\u{301} \u{a0} ";
-        let bytes = plan(&catalog, ComposerOperation::Prompt)
-            .encode(literal)
+        let [bytes, submit] = plan(&catalog, ComposerOperation::Prompt)
+            .stages(literal, LiteralFraming::Plain)
             .unwrap();
-        assert_eq!(bytes, expected(ComposerOperation::Prompt, literal, b"~"));
-        assert_eq!(&bytes[..literal.len()], literal.as_bytes());
+        assert_eq!(bytes, literal.as_bytes());
+        assert_eq!(submit, b"~");
     }
 
     #[test]
     fn composer_exec_owns_exact_bang_space_prefix_without_changing_the_caller_literal() {
         let catalog = composer_catalog(None, Some("6b6c"));
         let literal = "printf '%s' 世界 '$x' `literal` ␠⏎\t\r\ne\u{301} \u{3000} ";
-        let bytes = plan(&catalog, ComposerOperation::Exec)
-            .encode(literal)
+        let [bytes, submit] = plan(&catalog, ComposerOperation::Exec)
+            .stages(literal, LiteralFraming::Plain)
             .unwrap();
-        assert_eq!(bytes, expected(ComposerOperation::Exec, literal, b"kl"));
         assert_eq!(&bytes[..2], b"! ");
-        assert_eq!(&bytes[2..2 + literal.len()], literal.as_bytes());
+        assert_eq!(&bytes[2..], literal.as_bytes());
+        assert_eq!(submit, b"kl");
     }
+
     #[test]
     fn composer_native_payload_limit_counts_prefix_utf8_literal_and_submit_bytes() {
         for operation in [ComposerOperation::Prompt, ComposerOperation::Exec] {
@@ -10602,18 +10649,32 @@ mod tests {
                     "界".repeat(literal_size / 3),
                     "x".repeat(literal_size % 3)
                 );
-                assert_eq!(literal.len(), literal_size);
-                let actual = selected.encode(&literal).unwrap();
-                assert_eq!(actual.len(), 65536);
+                let case = format!("{operation:?} with {submit_length} submit bytes");
+                assert_eq!(literal.len(), literal_size, "{case}");
+                let framing = LiteralFraming::Plain;
+                let actual = selected.stages(&literal, framing).unwrap();
+                assert_eq!(actual.iter().map(Vec::len).sum::<usize>(), 65536, "{case}");
                 assert_eq!(
                     actual,
-                    expected(operation, &literal, &vec![b'k'; submit_length])
+                    expected_plain_stages(operation, &literal, &vec![b'k'; submit_length]),
+                    "{case}"
+                );
+                assert_eq!(
+                    selected.literal_stage(&literal, framing).unwrap(),
+                    actual[0],
+                    "{case}"
                 );
                 let oversized = format!("{literal}x");
-                assert!(
-                    selected.encode(&oversized).is_err(),
-                    "65537 native payload bytes reject"
-                );
+                for error in [
+                    selected.literal_stage(&oversized, framing).unwrap_err(),
+                    selected.stages(&oversized, framing).unwrap_err(),
+                ] {
+                    assert_eq!(
+                        error.message(),
+                        "native composer payload exceeds 65536 bytes",
+                        "{case}"
+                    );
+                }
             }
         }
     }
@@ -10632,8 +10693,9 @@ mod tests {
             let catalog = crate::coding_agent::catalog::test_support::load(&good).unwrap();
             let selected = plan(&catalog, operation);
             assert_eq!(
-                selected.encode("positive").unwrap(),
-                expected(operation, "positive", SUBMIT.as_bytes())
+                selected.stages("positive", LiteralFraming::Plain).unwrap(),
+                expected_plain_stages(operation, "positive", SUBMIT.as_bytes()),
+                "{operation:?}"
             );
             let mut bad = good.clone();
             bad["codex"]["profile"]["capabilities"]["composer"]["submission"]
@@ -10644,11 +10706,10 @@ mod tests {
             let definition_error =
                 reject(&good, &bad, operation, "private submit with invalid prefix");
             let literal = format!("{LITERAL}{}", "x".repeat(65537));
-            let encode_error = match selected.encode(&literal) {
-                Err(error) => error,
-                Ok(_) => panic!("oversized private literal rejects"),
-            };
-            for error in [definition_error, encode_error] {
+            let stage_error = selected
+                .stages(&literal, LiteralFraming::Plain)
+                .unwrap_err();
+            for error in [definition_error, stage_error] {
                 let diagnostic = format!("{error:?}\n{error}\n{}", error.message());
                 for private in [SUBMIT, LITERAL, &hex] {
                     assert!(

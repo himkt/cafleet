@@ -6944,6 +6944,61 @@ mod tests {
             }
 
             #[test]
+            fn short_literal_guard_checks_the_suffix_and_result_length() {
+                let bytes = LITERAL.as_bytes();
+                let suffix = &bytes[1..];
+                let cases = [
+                    ("stale literal", bytes, bytes.len(), 1),
+                    ("stale offer length", suffix, bytes.len(), 1),
+                    ("excess count", suffix, suffix.len(), bytes.len()),
+                ];
+                for (name, offer, reported, count) in cases {
+                    with_host(|h| {
+                        let id = h.arm("prompt:suffix-guard");
+                        h.pty.short = Some(1);
+                        h.drain();
+                        assert!(h.advance().is_none(), "{name}");
+                        h.drain();
+                        assert!(h.advance().is_none(), "{name}");
+                        h.drain();
+                        let mut guard = h
+                            .coordinator
+                            .acquire_write_guard(
+                                &mut h.fixture.conn,
+                                &mut h.transport,
+                                &h.controller,
+                                h.until,
+                            )
+                            .unwrap()
+                            .expect("the next chunk has a fresh permit");
+                        let validated = guard.begin_write(&h.transport, offer, h.until);
+                        if offer == bytes {
+                            assert!(validated.is_err(), "{name}");
+                            assert!(
+                                guard.begin_write(&h.transport, suffix, h.until).is_err(),
+                                "{name}"
+                            );
+                        } else {
+                            validated.unwrap();
+                            guard.mark_io_possible();
+                            assert!(
+                                guard.record_write_result(&Ok(count), reported).is_err(),
+                                "{name}"
+                            );
+                        }
+                        drop(guard);
+                        let point = h
+                            .coordinator
+                            .retained_checkpoint(AttemptKey::Receipt(id))
+                            .unwrap();
+                        assert_eq!(point.stage, SubmissionStage::Partial, "{name}");
+                        assert_eq!(point.written_bytes, 1, "{name}");
+                        assert_eq!(h.pty.written, &bytes[..1], "{name}");
+                    });
+                }
+            }
+
+            #[test]
             fn prompt_guard_drop_distinguishes_consumed_pre_io_from_unrecorded_possible_io() {
                 for possible in [false, true] {
                     with_host(|h| {
@@ -7434,6 +7489,46 @@ mod tests {
             }
 
             #[test]
+            fn one_byte_literal_writes_offer_exact_suffixes_across_retries() {
+                let literal = "aあz";
+                let expected = program(literal, false);
+                with_catalog_host(catalog(), expected.clone(), |host| {
+                    host.pty.short = Some(1);
+                    start(host, "prompt:one-byte", literal);
+                    until_written(host, 1);
+                    let pending = host.coordinator.pending.as_ref().unwrap();
+                    let stage = pending.composer().unwrap().stages[0].clone();
+                    assert_eq!(stage.as_ref(), literal.as_bytes());
+                    host.pty.fail_next = Some(io::ErrorKind::Interrupted);
+                    until_written(host, 2);
+                    host.pty.fail_next = Some(io::ErrorKind::WouldBlock);
+                    until_written(host, 3);
+                    let reply = finish(host, true);
+                    assert_eq!(reply.status, SubmissionStatus::Accepted);
+                    assert_eq!(host.pty.written, expected);
+                    let offsets = [0, 1, 1, 2, 2, 3, 4];
+                    assert_eq!(host.pty.offers.len(), offsets.len() + 1);
+                    assert_eq!(host.pty.offers[offsets.len()], b"~");
+                    let mut copied_offers = 0;
+                    for (index, offset) in offsets.into_iter().enumerate() {
+                        let suffix = &stage[offset..];
+                        assert_eq!(host.pty.offers[index], suffix, "offer {index}");
+                        if host.pty.offer_addresses[index] != suffix.as_ptr().addr() {
+                            copied_offers += 1;
+                        }
+                    }
+                    let points = host.hooks.points.lock().unwrap();
+                    let counts: Vec<_> = points
+                        .iter()
+                        .filter(|point| point.boundary == "after")
+                        .map(|point| point.count)
+                        .collect();
+                    assert_eq!(counts, [1, 1, 2, 2, 3, 4, 5, 6]);
+                    assert_eq!(copied_offers, 0);
+                });
+            }
+
+            #[test]
             fn positive_short_literal_writes_continue_without_settling_between_chunks() {
                 let literal = "あ".repeat(4000);
                 crate::runtime::input::tests::ordinary_prompt::support::with_profile_host(
@@ -7557,6 +7652,54 @@ mod tests {
                             let reply = finish(host, true);
                             assert_eq!(reply.status, SubmissionStatus::Accepted);
                             assert_eq!(host.pty.written, program(LITERAL, enabled));
+                        },
+                    );
+                }
+            }
+
+            #[test]
+            fn a_zero_byte_mode_switch_reframes_the_literal_on_the_same_profile_receipt() {
+                let cases = [("enable paste", true), ("disable paste", false)];
+                for (name, enabled) in cases {
+                    let expected = program(LITERAL, enabled);
+                    with_catalog_host(
+                        configured("bracketed_paste", Value::Null),
+                        expected.clone(),
+                        |host| {
+                            if !enabled {
+                                enable_paste(host);
+                            }
+                            start(host, "prompt:mode-switch", LITERAL);
+                            assert!(turn(host).is_none(), "{name}");
+                            assert!(host.pty.offers.is_empty(), "{name}");
+                            let id = host
+                                .coordinator
+                                .pending
+                                .as_ref()
+                                .unwrap()
+                                .receipt_id()
+                                .unwrap();
+                            let before = row(host, id);
+                            assert_eq!(before.state, storage::InputState::InProgress, "{name}");
+                            assert_eq!(
+                                before.delivery_method,
+                                Some(storage::DeliveryMethod::Profile),
+                                "{name}"
+                            );
+                            if enabled {
+                                enable_paste(host);
+                            } else {
+                                host.show([b"\x1b[?2004l".as_slice(), SCREEN].concat());
+                            }
+                            assert_eq!(host.transport.bracketed_paste(), enabled, "{name}");
+                            let reply = finish(host, true);
+                            assert_eq!(reply.status, SubmissionStatus::Accepted, "{name}");
+                            assert_eq!(reply.input_id, Some(id), "{name}");
+                            let after = row(host, id);
+                            assert_eq!(after.delivery_method, before.delivery_method, "{name}");
+                            assert_eq!(after.delivery_reason, before.delivery_reason, "{name}");
+                            assert_eq!(reply.delivery, Some(after.delivery()), "{name}");
+                            assert_eq!(host.pty.written, expected, "{name}");
                         },
                     );
                 }
@@ -7878,6 +8021,9 @@ mod tests {
                     until_written(host, LITERAL.len());
                     host.pty.short = Some(1);
                     let reply = finish(host, false);
+                    assert_eq!(reply.stage, SubmissionStage::Partial);
+                    assert_eq!(host.pty.offers, offers(&[LITERAL.as_bytes(), b"kl"]));
+                    assert_eq!(host.pty.written, [LITERAL.as_bytes(), b"k"].concat());
                     assert_eq!(reply.status, SubmissionStatus::Uncertain);
                     assert_eq!(
                         stored(host, &reply).stop_cause,
@@ -9150,29 +9296,45 @@ mod tests {
 
             #[test]
             fn queue_repeated_key_returns_its_queued_result_and_a_conflicting_digest_fails() {
-                with_permission_host(Duration::from_secs(5), |host| {
-                    form(host);
-                    let id = queued(host, host.request("prompt:repeat"), "interaction_open");
-                    assert_eq!(
-                        queued(host, host.request("prompt:repeat"), "interaction_open"),
-                        id
-                    );
-                    let mut conflicting = host.request("prompt:repeat");
-                    let InputControlOperation::SubmitPrompt(input) = &mut conflicting.operation
-                    else {
-                        panic!("prompt request")
-                    };
-                    input.literal = "different literal".into();
-                    assert!(host.handle(conflicting).is_err());
-                    let count: i64 = host
-                        .fixture
-                        .conn
-                        .query_row("SELECT COUNT(*) FROM member_input_operations", [], |row| {
-                            row.get(0)
-                        })
-                        .unwrap();
-                    assert_eq!(count, 1);
-                });
+                use crate::runtime::input::tests::permission_inspection_contracts::input_rows;
+
+                let cases = [
+                    ("prompt:repeat", Host::request as fn(&Host, &str) -> _),
+                    ("exec:repeat", exec_request),
+                ];
+                for (key, request) in cases {
+                    with_permission_host(Duration::from_secs(5), |host| {
+                        form(host);
+                        let id = queued(host, request(host, key), "interaction_open");
+                        let original = row(host, id);
+                        assert_eq!(
+                            queued(host, request(host, key), "interaction_open"),
+                            id,
+                            "{key}"
+                        );
+                        let mut conflicting = request(host, key);
+                        match &mut conflicting.operation {
+                            InputControlOperation::SubmitPrompt(input)
+                            | InputControlOperation::SubmitExec(input) => {
+                                input.literal = "different literal".into();
+                            }
+                            _ => panic!("{key} requires a composer request"),
+                        }
+                        let Err(failure) = host.handle(conflicting) else {
+                            panic!("{key} must reject a conflicting digest");
+                        };
+                        assert_eq!(
+                            failure.source.message(),
+                            "conflicting input operation key reuse",
+                            "{key}"
+                        );
+                        assert_eq!(failure.context.input_id, Some(id), "{key}");
+                        assert_eq!(failure.context.operation_key.as_deref(), Some(key), "{key}");
+                        assert_eq!(input_rows(host), 1, "{key}");
+                        assert_eq!(row(host, id), original, "{key}");
+                        assert!(host.pty.offers.is_empty(), "{key}");
+                    });
+                }
             }
 
             #[test]
@@ -9868,20 +10030,9 @@ mod tests {
                 with_permission_host(Duration::from_secs(5), |host| {
                     form(host);
                     let id = queued(host, host.request("prompt:shutdown"), "interaction_open");
-                    host.coordinator.finish_pending_attempt();
-                    let settled = host.coordinator.fence(host.until).unwrap();
-                    assert_eq!(settled, vec![id]);
+                    assert_eq!(shut_down(host), vec![id]);
                     assert_not_submitted(host, id, "runner_stopped");
-                    for input_id in settled {
-                        host.controller.publish_delivery_result(
-                            storage::input_delivery_result_cause(
-                                input_id,
-                                SubmissionStage::ZeroBytes.as_str(),
-                                None,
-                            ),
-                        );
-                    }
-                    host.drain();
+                    assert_eq!(result_cause(host, id), None);
                     assert_eq!(
                         result_events(host, id),
                         1,
@@ -10128,22 +10279,22 @@ mod tests {
                 });
             }
 
-            /// Applies the runner's orderly shutdown order: settle and publish the fenced results.
             fn shut_down(host: &mut Host) -> Vec<i64> {
-                host.coordinator.finish_pending_attempt();
                 let settled = host.coordinator.fence(host.until).unwrap();
-                for (input_id, stage, cause) in storage::unpublished_delivery_results(
-                    &host.fixture.conn,
-                    host.fixture.run.run_id,
-                )
-                .unwrap()
-                {
+                host.coordinator.finish_pending_attempt();
+                let unpublished =
+                    with_database_deadline(&mut host.fixture.conn, host.until, |conn| {
+                        storage::unpublished_delivery_results(conn, host.fixture.run.run_id)
+                    })
+                    .unwrap();
+                for (input_id, stage, cause) in unpublished {
                     host.controller
                         .publish_delivery_result(storage::input_delivery_result_cause(
                             input_id, stage, cause,
                         ));
                 }
                 host.drain();
+                await_writer(&host.writer);
                 settled
             }
 
@@ -10166,6 +10317,7 @@ mod tests {
                             assert!(host.pty.offers.is_empty());
                         }
                         assert_eq!(row(host, id).state, storage::InputState::InProgress);
+                        let offers = host.pty.offers.len();
                         assert_eq!(shut_down(host), vec![id], "written={written}");
                         let input = row(host, id);
                         if written {
@@ -10183,6 +10335,9 @@ mod tests {
                             assert_not_submitted(host, id, "runner_stopped");
                             assert_eq!(result_cause(host, id), None);
                         }
+                        assert_eq!(result_events(host, id), 1, "written={written}");
+                        assert!(shut_down(host).is_empty(), "written={written}");
+                        assert_eq!(host.pty.offers.len(), offers, "written={written}");
                         assert_eq!(result_events(host, id), 1, "written={written}");
                     });
                 }
@@ -11334,6 +11489,7 @@ mod tests {
             pub(in crate::runtime::input) struct Pty {
                 pub(crate) child: FakeInput,
                 pub(crate) offers: Vec<Vec<u8>>,
+                pub(super) offer_addresses: Vec<usize>,
                 pub(crate) written: Vec<u8>,
                 pub(crate) program: Vec<Vec<u8>>,
                 pub(crate) stages: Vec<(Instant, Vec<u8>)>,
@@ -11432,6 +11588,7 @@ mod tests {
                 fn try_write(&mut self, bytes: &[u8]) -> io::Result<usize> {
                     assert!(!bytes.is_empty());
                     self.offers.push(bytes.to_vec());
+                    self.offer_addresses.push(bytes.as_ptr().addr());
                     if let Some(kind) = self.fail_next.take() {
                         return Err(io::Error::new(kind, "injected one-shot PTY write failure"));
                     }
@@ -11641,9 +11798,10 @@ mod tests {
                         .pending
                         .as_ref()
                         .expect("actual pending writer");
+                    let request = &pending.composer().expect("ordinary pending input").request;
                     (
-                        pending.request.operation_key.clone(),
-                        pending.request.payload_digest.clone(),
+                        request.operation_key.clone(),
+                        request.payload_digest.clone(),
                         pending.bytes.to_vec(),
                         pending.deadline,
                         pending.phase,
@@ -11749,6 +11907,7 @@ mod tests {
                     let pty = Pty {
                         child: FakeInput::new(&screen, screen.len().max(1)),
                         offers: Vec::new(),
+                        offer_addresses: Vec::new(),
                         written: Vec::new(),
                         program: Vec::new(),
                         stages: Vec::new(),
@@ -13305,6 +13464,34 @@ mod tests {
         }
 
         #[test]
+        fn answer_uses_only_the_interaction_identity_through_submission() {
+            with_inspection(|h, _, _| {
+                let (_, input, id) = admitted(h);
+                assert_eq!(id, AttemptKey::Answer);
+                let check_identity = |h: &Host| {
+                    let context = h.coordinator.input_context();
+                    assert_eq!(context.run_id, Some(input.expected_run_id));
+                    assert_eq!(context.interaction_id, Some(input.interaction_id));
+                    assert_eq!(context.input_id, None);
+                    assert_eq!(context.operation_key, None);
+                    assert_eq!(input_rows(h), 0);
+                };
+                check_identity(h);
+                first_stage(h, id);
+                arm_stage(h, 2);
+                check_identity(h);
+                h.drain();
+                let reply = response(h.advance().expect("the answer completes"));
+                assert_eq!(reply.interaction_id, input.interaction_id);
+                assert_eq!(reply.submission.status, SubmissionStatus::Accepted);
+                assert_eq!(reply.submission.input_id, None);
+                assert_eq!(reply.submission.delivery, None);
+                assert_eq!(input_rows(h), 0);
+                assert!(!h.coordinator.operations.contains_key(&id));
+            });
+        }
+
+        #[test]
         fn permission_response_later_pending_preserves_partial_and_retries_only_untouched_stage() {
             with_inspection(|h, _, _| {
                 let (_, _, id) = admitted(h);
@@ -13418,6 +13605,9 @@ mod tests {
                     (SubmissionStatus::Uncertain, SubmissionStage::Partial, None)
                 );
                 assert_eq!(h.pty.offers, vec![b"y".to_vec(), b"ok".to_vec()]);
+                assert_eq!(h.pty.written, b"yo");
+                assert_eq!(result.submission.reason.as_deref(), Some("short_write"));
+                assert_eq!(input_rows(h), 0);
                 assert!(h.try_advance().unwrap().is_none());
                 assert_eq!(h.pty.offers.len(), 2);
             });
