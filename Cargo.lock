@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "cafleet"
-version = "0.37.5"
+version = "0.38.0"
 dependencies = [
  "clap",
  "filedescriptor",
