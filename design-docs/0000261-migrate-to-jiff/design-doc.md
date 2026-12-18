@@ -1,6 +1,6 @@
 # Migrate CAFleet wall-clock time to Jiff
 
-**Status**: In Progress
+**Status**: Complete
 **Progress**: 11/11 tasks complete
 **Last Updated**: 2026-12-18
 
