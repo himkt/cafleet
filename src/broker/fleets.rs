@@ -295,6 +295,11 @@ mod tests {
             let member = broker::get_member(&conn, director, fleet).unwrap().unwrap();
             assert_eq!(member.kind, crate::broker::MemberKind::Director);
             assert_eq!(member.placement.mux_pane_id.as_deref(), Some("%0"));
+            assert_eq!(stored.created_at, member.registered_at, "{trigger}");
+            assert_eq!(
+                member.registered_at, member.placement.created_at,
+                "{trigger}"
+            );
         }
     }
 

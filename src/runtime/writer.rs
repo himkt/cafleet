@@ -1473,7 +1473,7 @@ pub(crate) mod test_support {
         fn now(&self) -> Instant {
             self.0.now()
         }
-        fn wall_now(&self) -> chrono::DateTime<chrono::Utc> {
+        fn wall_now(&self) -> jiff::Timestamp {
             self.0.wall_now()
         }
         fn monotonic_sample(&self) -> Result<MonotonicSample> {

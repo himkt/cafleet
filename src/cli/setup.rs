@@ -22,9 +22,8 @@ use crate::runtime::SystemProcessTable;
 use crate::runtime::control::CheckStatus;
 use crate::runtime::system::SystemProbe;
 use crate::runtime::system::SystemRunner;
-use chrono::DateTime;
-use chrono::Utc;
 use clap::Args;
+use jiff::Timestamp;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::Path;
@@ -292,7 +291,7 @@ pub(crate) fn gather(inputs: &DoctorInputs<'_>) -> Report {
             })
             .collect();
         let agents = agent_checks(&backends);
-        let now = Utc::now();
+        let now = Timestamp::now();
         let database_url = inputs
             .settings
             .database_url_explicit
@@ -542,7 +541,7 @@ pub(crate) fn member_runtime_check(
     member_id: i64,
     run: &RunRecord,
     probe: &ObservationProbe,
-    now: DateTime<Utc>,
+    now: Timestamp,
     database_url: Option<&str>,
 ) -> Check {
     let run_id = run.run_id;
@@ -667,10 +666,17 @@ pub(crate) fn director_geometry_check(
     )
 }
 
-fn gap_age(since: &str, now: DateTime<Utc>) -> Duration {
+fn gap_age(since: &str, now: Timestamp) -> Duration {
     let since =
-        crate::time::parse_lenient(since).expect("validated health carries an RFC 3339 gap start");
-    (now - since).to_std().unwrap_or(Duration::ZERO)
+        crate::time::parse_rfc3339(since).expect("validated health carries an RFC 3339 gap start");
+    let age = now
+        .as_duration()
+        .checked_sub(since.utc_since_epoch)
+        .expect("observation gap age fits in a signed duration");
+    if age.is_negative() {
+        return Duration::ZERO;
+    }
+    Duration::try_from(age).expect("a nonnegative observation gap age fits in Duration")
 }
 
 fn recovery_hint(member_id: i64, database_url: Option<&str>) -> String {
@@ -1031,12 +1037,12 @@ mod tests {
         const MEMBER: i64 = 7;
         const NOW: &str = "2026-11-21T12:05:00.000000+00:00";
 
-        fn now() -> chrono::DateTime<chrono::Utc> {
-            crate::time::parse_lenient(NOW).unwrap()
+        fn now() -> jiff::Timestamp {
+            NOW.parse().unwrap()
         }
 
-        fn ago(seconds: i64) -> String {
-            crate::time::format_utc(now() - chrono::Duration::seconds(seconds))
+        fn ago(seconds: u64) -> String {
+            crate::time::format_utc(now().checked_sub(Duration::from_secs(seconds)).unwrap())
         }
 
         fn run(status: &str) -> RunRecord {
@@ -1238,6 +1244,59 @@ mod tests {
         #[test]
         fn doctor_gap_error_age_is_30_seconds() {
             assert_eq!(DOCTOR_GAP_ERROR_AGE, Duration::from_secs(30));
+        }
+
+        #[test]
+        fn doctor_gap_age_preserves_nanoseconds_and_floors_future_starts() {
+            let cases = [
+                (
+                    "exact threshold",
+                    "2017-01-01T00:00:00Z",
+                    "2017-01-01T00:00:30Z",
+                    Duration::from_secs(30),
+                    CheckStatus::Warn,
+                ),
+                (
+                    "one nanosecond over",
+                    "2017-01-01T00:00:00Z",
+                    "2017-01-01T00:00:30.000000001Z",
+                    Duration::new(30, 1),
+                    CheckStatus::Error,
+                ),
+                (
+                    "future start",
+                    "2017-01-01T00:00:31Z",
+                    "2017-01-01T00:00:30Z",
+                    Duration::ZERO,
+                    CheckStatus::Warn,
+                ),
+                (
+                    "normalized leap second",
+                    "2016-12-31T23:59:60Z",
+                    "2017-01-01T00:00:30Z",
+                    Duration::from_secs(31),
+                    CheckStatus::Error,
+                ),
+            ];
+            let run = run("running");
+            for (name, since, sampled_at, age, status) in cases {
+                let now = sampled_at.parse().unwrap();
+                let health = health(
+                    InputEligibility::Hold(GateReason::Gap),
+                    true,
+                    Some(since.into()),
+                );
+                health.validate().unwrap();
+                assert_eq!(gap_age(since, now), age, "{name}");
+                let probe = ObservationProbe::Answered(Some(health));
+                let check = member_runtime_check(MEMBER, &run, &probe, now, None);
+                assert_eq!(check.status, status, "{name}");
+                assert_eq!(
+                    check.detail.contains(&format!("gap_open_since={since}")),
+                    status == CheckStatus::Error,
+                    "{name}"
+                );
+            }
         }
 
         #[test]

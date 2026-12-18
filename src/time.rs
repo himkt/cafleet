@@ -1,6 +1,8 @@
 use crate::error::CafleetError;
-use chrono::DateTime;
-use chrono::Utc;
+use jiff::SignedDuration;
+use jiff::Timestamp;
+use jiff::civil::DateTime;
+use jiff::tz::TimeZone;
 use nix::sys::signal::SigSet;
 use nix::sys::signal::SigmaskHow;
 use nix::sys::signal::Signal;
@@ -9,20 +11,107 @@ use std::time::Duration;
 use std::time::Instant;
 
 pub(crate) fn now_stamp() -> String {
-    format_utc(Utc::now())
+    format_utc(Timestamp::now())
 }
 
 /// Emit the canonical storage form: fixed-width 6-digit microseconds and the
 /// literal `+00:00` offset, so rows sort lexicographically.
-pub(crate) fn format_utc(dt: DateTime<Utc>) -> String {
-    dt.format("%Y-%m-%dT%H:%M:%S%.6f+00:00").to_string()
+pub(crate) fn format_utc(timestamp: Timestamp) -> String {
+    assert!(
+        (0..=9999).contains(&TimeZone::UTC.to_datetime(timestamp).year()),
+        "canonical timestamps require a four-digit UTC year"
+    );
+    timestamp
+        .strftime("%Y-%m-%dT%H:%M:%S%.6f+00:00")
+        .to_string()
 }
 
-/// Parses a stored canonical timestamp.
-pub(crate) fn parse_lenient(value: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(value)
-        .ok()
-        .map(|dt| dt.with_timezone(&Utc))
+#[derive(Debug)]
+pub(crate) struct TimestampParseError;
+
+#[derive(Debug)]
+pub(crate) struct ParsedTimestamp {
+    pub(crate) offset_seconds: i32,
+    pub(crate) utc_since_epoch: SignedDuration,
+}
+
+pub(crate) fn parse_rfc3339(value: &str) -> Result<ParsedTimestamp, TimestampParseError> {
+    let (civil, suffix) = value
+        .as_bytes()
+        .split_at_checked(19)
+        .ok_or(TimestampParseError)?;
+    let separators = (civil[4], civil[7], civil[10], civil[13], civil[16]);
+    if !matches!(separators, (b'-', b'-', b'T' | b't' | b' ', b':', b':')) {
+        return Err(TimestampParseError);
+    };
+    let (nanoseconds, offset) = match suffix.strip_prefix(b".") {
+        Some(fraction) => {
+            let width = fraction
+                .iter()
+                .take_while(|byte| byte.is_ascii_digit())
+                .count();
+            let kept = width.min(9);
+            let nanoseconds = decimal(&fraction[..kept])? * 10_i32.pow((9 - kept) as u32);
+            (nanoseconds, &fraction[width..])
+        }
+        None => (0, suffix),
+    };
+    let offset_seconds = rfc3339_offset(offset)?;
+    let second = decimal(&civil[17..19])?;
+    if second > 60 {
+        return Err(TimestampParseError);
+    }
+    let local = DateTime::new(
+        decimal(&civil[..4])? as i16,
+        decimal(&civil[5..7])? as i8,
+        decimal(&civil[8..10])? as i8,
+        decimal(&civil[11..13])? as i8,
+        decimal(&civil[14..16])? as i8,
+        second.min(59) as i8,
+        nanoseconds,
+    )
+    .map_err(|_| TimestampParseError)?;
+    const EPOCH: DateTime = jiff::civil::date(1970, 1, 1).at(0, 0, 0, 0);
+    let utc_since_epoch = local
+        .duration_since(EPOCH)
+        .checked_sub(SignedDuration::from_secs(i64::from(offset_seconds)))
+        .expect("the four-digit civil range and a sub-day offset fit in a signed duration");
+    Ok(ParsedTimestamp {
+        offset_seconds,
+        utc_since_epoch,
+    })
+}
+
+fn decimal(digits: &[u8]) -> Result<i32, TimestampParseError> {
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return Err(TimestampParseError);
+    }
+    Ok(digits
+        .iter()
+        .fold(0, |value, digit| value * 10 + i32::from(digit - b'0')))
+}
+
+fn rfc3339_offset(offset: &[u8]) -> Result<i32, TimestampParseError> {
+    let (sign, time) = match offset {
+        [b'Z' | b'z'] => return Ok(0),
+        [b'+', time @ ..] => (1, time),
+        [b'-', time @ ..] => (-1, time),
+        _ => (
+            -1,
+            offset
+                .strip_prefix("−".as_bytes())
+                .ok_or(TimestampParseError)?,
+        ),
+    };
+    let [_, _, b':', _, _] = time else {
+        return Err(TimestampParseError);
+    };
+    let hours = decimal(&time[..2])?;
+    let minutes = decimal(&time[3..])?;
+    if hours > 23 || minutes > 59 {
+        return Err(TimestampParseError);
+    }
+    Ok(sign * (hours * 3600 + minutes * 60))
 }
 
 /// Blocks SIGINT, SIGTERM and SIGHUP for the calling thread until dropped;
@@ -120,7 +209,7 @@ pub(crate) enum ClockKind {
 
 pub(crate) trait Clock: Send + Sync {
     fn now(&self) -> Instant;
-    fn wall_now(&self) -> DateTime<Utc>;
+    fn wall_now(&self) -> Timestamp;
     /// The canonical storage form of [`Clock::wall_now`] (see [`format_utc`]).
     fn wall_stamp(&self) -> String {
         format_utc(self.wall_now())
@@ -139,8 +228,8 @@ impl Clock for SystemClock {
         Instant::now()
     }
 
-    fn wall_now(&self) -> DateTime<Utc> {
-        Utc::now()
+    fn wall_now(&self) -> Timestamp {
+        Timestamp::now()
     }
 
     fn monotonic_sample(&self) -> Result<MonotonicSample, CafleetError> {
@@ -190,7 +279,7 @@ pub(crate) mod test_support {
     use crate::time::ClockKind;
     use crate::time::MonotonicSample;
     use crate::time::SHUTDOWN_UNIT;
-    use chrono::TimeZone;
+    use jiff::Timestamp;
     use std::sync::Mutex;
     use std::time::Duration;
     use std::time::Instant;
@@ -207,7 +296,7 @@ pub(crate) mod test_support {
         elapsed: Duration,
         sleeps: Vec<Duration>,
         shutdown_unit: Duration,
-        wall_origin: chrono::DateTime<chrono::Utc>,
+        wall_origin: Timestamp,
     }
 
     /// The `CLOCK_MONOTONIC` reading at the clock's origin.
@@ -221,7 +310,7 @@ pub(crate) mod test_support {
                     elapsed: Duration::ZERO,
                     sleeps: Vec::new(),
                     shutdown_unit: SHUTDOWN_UNIT,
-                    wall_origin: chrono::Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
+                    wall_origin: "2026-01-01T00:00:00Z".parse().expect("fixed wall origin"),
                 }),
             }
         }
@@ -232,7 +321,7 @@ pub(crate) mod test_support {
         }
 
         /// The wall time this clock reads at its origin.
-        pub(crate) fn with_wall_origin(self, origin: chrono::DateTime<chrono::Utc>) -> Self {
+        pub(crate) fn with_wall_origin(self, origin: Timestamp) -> Self {
             self.state().wall_origin = origin;
             self
         }
@@ -264,10 +353,12 @@ pub(crate) mod test_support {
             self.origin + self.elapsed()
         }
 
-        fn wall_now(&self) -> chrono::DateTime<chrono::Utc> {
+        fn wall_now(&self) -> Timestamp {
             let state = self.state();
-            state.wall_origin
-                + chrono::Duration::from_std(state.elapsed).expect("test elapsed fits")
+            state
+                .wall_origin
+                .checked_add(state.elapsed)
+                .expect("test wall time fits")
         }
 
         fn monotonic_sample(&self) -> Result<MonotonicSample, CafleetError> {
@@ -301,62 +392,145 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use crate::time::*;
-    use chrono::Duration;
-    use chrono::TimeZone;
+    use jiff::SignedDuration;
+    use jiff::Timestamp;
 
     #[test]
-    fn format_emits_six_digit_microseconds_and_offset() {
-        let second = Utc.with_ymd_and_hms(2026, 7, 30, 9, 53, 43).unwrap();
-        for (micros, expected) in [
-            (198_561, "2026-07-30T09:53:43.198561+00:00"),
-            (0, "2026-07-30T09:53:43.000000+00:00"),
-            (7, "2026-07-30T09:53:43.000007+00:00"),
-        ] {
+    fn canonical_timestamps_truncate_to_microseconds_and_sort_as_text() {
+        let cases = [
+            (
+                "1969-12-31T23:59:59.999999999Z",
+                "1969-12-31T23:59:59.999999+00:00",
+            ),
+            ("1970-01-01T00:00:00Z", "1970-01-01T00:00:00.000000+00:00"),
+            (
+                "1970-01-01T00:00:00.000007Z",
+                "1970-01-01T00:00:00.000007+00:00",
+            ),
+            (
+                "1970-01-01T00:00:00.198561999Z",
+                "1970-01-01T00:00:00.198561+00:00",
+            ),
+            ("1970-01-01T00:00:01Z", "1970-01-01T00:00:01.000000+00:00"),
+            (
+                "1970-01-01T23:59:59.999999Z",
+                "1970-01-01T23:59:59.999999+00:00",
+            ),
+            ("1970-01-02T00:00:00Z", "1970-01-02T00:00:00.000000+00:00"),
+        ];
+        let mut previous = String::new();
+        for (input, expected) in cases {
+            let timestamp: Timestamp = input.parse().unwrap();
+            let formatted = format_utc(timestamp);
+            assert_eq!(formatted, expected, "{input}");
+            assert_eq!(formatted.len(), 32, "{input}");
+            assert!(formatted.is_ascii(), "{input}");
+            assert!(previous < formatted, "{input}: {previous} >= {formatted}");
+            let parsed = parse_rfc3339(&formatted).unwrap();
+            assert_eq!(parsed.offset_seconds, 0, "{input}");
+            let aligned: Timestamp = expected.parse().unwrap();
             assert_eq!(
-                format_utc(second + Duration::microseconds(micros)),
-                expected
+                parsed.utc_since_epoch,
+                aligned.duration_since(Timestamp::UNIX_EPOCH),
+                "{input}"
+            );
+            assert_eq!(format_utc(aligned), formatted, "{input}");
+            previous = formatted;
+        }
+    }
+
+    #[test]
+    fn rfc3339_normalizes_offsets_and_fractional_widths() {
+        let cases = [
+            ("1970-01-01T00:00:00Z", 0, 0),
+            ("1970-01-01t00:00:00z", 0, 0),
+            ("1970-01-01 00:00:00+00:00", 0, 0),
+            ("1970-01-01T00:00:00-00:00", 0, 0),
+            ("1970-01-01T00:00:00−00:00", 0, 0),
+            ("1970-01-01T00:00:00.1Z", 0, 100_000_000),
+            ("1970-01-01T00:00:00.000007Z", 0, 7_000),
+            ("1970-01-01T00:00:00.123456789Z", 0, 123_456_789),
+            ("1970-01-01T00:00:00.123456789987654321Z", 0, 123_456_789),
+            ("1969-12-31T23:59:59.999999999987Z", 0, -1),
+            ("1970-01-01T05:30:00+05:30", 19_800, 0),
+            ("1969-12-31T18:30:00-05:30", -19_800, 0),
+            ("1969-12-31T18:30:00−05:30", -19_800, 0),
+            ("1970-01-01T23:59:00+23:59", 86_340, 0),
+            ("1969-12-31T00:01:00-23:59", -86_340, 0),
+        ];
+        for (input, offset, nanos) in cases {
+            let parsed = parse_rfc3339(input).unwrap();
+            assert_eq!(parsed.offset_seconds, offset, "{input}");
+            assert_eq!(
+                parsed.utc_since_epoch,
+                SignedDuration::from_nanos(nanos),
+                "{input}"
             );
         }
     }
 
     #[test]
-    fn format_round_trips_through_parse() {
-        let dt =
-            Utc.with_ymd_and_hms(2026, 7, 30, 9, 53, 43).unwrap() + Duration::microseconds(198_561);
-        assert_eq!(parse_lenient(&format_utc(dt)).unwrap(), dt);
+    fn rfc3339_accepts_civil_bounds_even_when_the_utc_year_is_outside_them() {
+        let cases = [
+            ("0000-01-01T00:00:00+23:59", 86_340, -62_167_305_540),
+            ("9999-12-31T23:59:59Z", 0, 253_402_300_799),
+            ("9999-12-31T23:59:59-23:59", -86_340, 253_402_387_139),
+        ];
+        for (input, offset, seconds) in cases {
+            let parsed = parse_rfc3339(input).unwrap();
+            assert_eq!(parsed.offset_seconds, offset, "{input}");
+            assert_eq!(
+                parsed.utc_since_epoch,
+                SignedDuration::from_secs(seconds),
+                "{input}"
+            );
+        }
     }
 
     #[test]
-    fn parse_accepts_missing_fractional_part() {
-        let expected = Utc.with_ymd_and_hms(2026, 7, 30, 9, 53, 43).unwrap();
+    fn rfc3339_normalizes_a_fractional_leap_second_before_subtracting_the_offset() {
+        let leap = parse_rfc3339("2016-12-31T23:59:60.125Z").unwrap();
+        let local = parse_rfc3339("2017-01-01T05:29:60.125+05:30").unwrap();
+        let after = parse_rfc3339("2017-01-01T00:00:00.125Z").unwrap();
+        assert_eq!(local.offset_seconds, 19_800);
+        assert_eq!(local.utc_since_epoch, leap.utc_since_epoch);
         assert_eq!(
-            parse_lenient("2026-07-30T09:53:43+00:00").unwrap(),
-            expected
+            after
+                .utc_since_epoch
+                .checked_sub(leap.utc_since_epoch)
+                .unwrap(),
+            SignedDuration::from_millis(1_000)
         );
     }
 
     #[test]
-    fn parse_accepts_z_offset_spelling() {
-        let expected = Utc.with_ymd_and_hms(2026, 7, 30, 9, 53, 43).unwrap();
-        assert_eq!(parse_lenient("2026-07-30T09:53:43Z").unwrap(), expected);
+    fn rfc3339_requires_valid_fields_and_consumes_the_entire_input() {
+        let cases = [
+            "",
+            "yesterday at noon",
+            "10000-01-01T00:00:00Z",
+            "2026-04-31T00:00:00Z",
+            "2025-02-29T00:00:00Z",
+            "2026-01-01T24:00:00Z",
+            "2026-01-01T00:00:61Z",
+            "2026-01-01T00:00Z",
+            "2026-01-01T00:00:00",
+            "2026-01-01T00:00:00.Z",
+            "2026-01-01T00:00:00.123456789xZ",
+            "2026-01-01T00:00:00Z ",
+            "2026-01-01T00:00:00+24:00",
+            "2026-01-01T00:00:00-23:60",
+            "2026-01-01T00:00:00+0530",
+            "2026-01-01T00:00:00+05:30:00",
+            "2026-01-01T00:00:00Z[UTC]",
+            "2026−01-01T00:00:00Z",
+            "2026-01-01T00:00:00.１Z",
+        ];
+        for input in cases {
+            assert!(parse_rfc3339(input).is_err(), "{input:?}");
+        }
     }
 
-    #[test]
-    fn parse_rejects_garbage() {
-        assert!(parse_lenient("yesterday at noon").is_none());
-        assert!(parse_lenient("").is_none());
-    }
-
-    #[test]
-    fn formatted_timestamps_order_lexicographically() {
-        let base = Utc.with_ymd_and_hms(2026, 7, 30, 9, 53, 43).unwrap();
-        let earlier = format_utc(base + Duration::microseconds(99_999));
-        let later = format_utc(base + Duration::microseconds(100_000));
-        assert!(earlier < later);
-        let end_of_second = format_utc(base + Duration::microseconds(999_999));
-        let next_second = format_utc(base + Duration::seconds(1));
-        assert!(end_of_second < next_second);
-    }
     use crate::time::DeferTermination;
     use nix::sys::signal::SigSet;
     use nix::sys::signal::SigmaskHow;

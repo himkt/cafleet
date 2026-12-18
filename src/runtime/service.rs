@@ -2285,11 +2285,14 @@ impl DirectorSweep {
                 ready_at,
                 stamp,
             } => {
-                let until = crate::time::format_utc(
-                    self.clock.wall_now()
-                        + chrono::Duration::from_std(crate::runtime::input::LATE_SUBMISSION_WINDOW)
-                            .expect("the late-submission window is representable"),
-                );
+                let wall_until = self
+                    .clock
+                    .wall_now()
+                    .checked_add(crate::runtime::input::LATE_SUBMISSION_WINDOW)
+                    .map_err(|error| {
+                        CafleetError::App(format!("Director preview expiry: {error}"))
+                    })?;
+                let until = crate::time::format_utc(wall_until);
                 let storage_deadline = storage_until(deadline);
                 let mut written = None;
                 let result = self.with_storage_deadline(conn, storage_deadline, |conn| {
@@ -2540,7 +2543,10 @@ impl DirectorSweep {
                 return Ok(());
             }
         }
-        let wall_until = crate::time::parse_lenient(&park.reservation.parked_until)
+        let wall_until = park
+            .reservation
+            .parked_until
+            .parse::<jiff::Timestamp>()
             .expect("the parked expiry was stored as a UTC timestamp");
         if clock.now() >= park.until || clock.wall_now() >= wall_until {
             self.end_park(
@@ -2666,7 +2672,7 @@ impl DirectorSweep {
         pane: &DirectorPane<'_>,
         park: &DirectorPark,
         deadline: Instant,
-        wall_until: chrono::DateTime<chrono::Utc>,
+        wall_until: jiff::Timestamp,
         stopped: &dyn Fn() -> bool,
     ) -> Result<DirectorParkWrite> {
         let previous_timeout: u32 = conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
@@ -2690,9 +2696,13 @@ impl DirectorSweep {
             }
             let real_now = Instant::now();
             let now = self.clock.now();
-            let wall_remaining = (wall_until - self.clock.wall_now())
-                .to_std()
-                .unwrap_or(Duration::ZERO);
+            let wall_remaining = wall_until.duration_since(self.clock.wall_now());
+            let wall_remaining = if wall_remaining.is_negative() {
+                Duration::ZERO
+            } else {
+                Duration::try_from(wall_remaining)
+                    .expect("a nonnegative Director park remainder fits in Duration")
+            };
             let park_remaining = wall_remaining.min(park.until.saturating_duration_since(now));
             if park_remaining.is_zero() {
                 return Ok(DirectorParkWrite::Expired);
@@ -6521,14 +6531,16 @@ pub(crate) mod test_support {
 
             /// Sets the message's `preview_parked_until` `offset` from the wall clock, as
             /// another runner's park leaves it.
-            pub(crate) fn park_elsewhere(&self, body: &str, offset: chrono::Duration) {
+            pub(crate) fn park_elsewhere(&self, body: &str, offset: jiff::SignedDuration) {
                 self.fixture
                     .conn
                     .execute(
                         "UPDATE messages SET preview_parked_until=?2 WHERE text=?1",
                         rusqlite::params![
                             body,
-                            crate::time::format_utc(self.clock.wall_now() + offset)
+                            crate::time::format_utc(
+                                self.clock.wall_now().checked_add(offset).unwrap()
+                            )
                         ],
                     )
                     .unwrap();
@@ -8125,7 +8137,7 @@ mod tests {
             let mut runner = Runner::synthetic(Rc::new(Cell::new(Paint::Whole)));
             runner.settle();
             runner.step(Step::Message(BODY));
-            runner.park_elsewhere(BODY, chrono::Duration::seconds(60));
+            runner.park_elsewhere(BODY, jiff::SignedDuration::from_secs(60));
             runner.step(Step::Message(NEWER));
             runner.run_for(Duration::from_secs(10));
             assert_eq!(
@@ -8149,7 +8161,7 @@ mod tests {
             runner.settle();
             runner.step(Step::Message(BODY));
             runner.set_typings(BODY, 2);
-            runner.park_elsewhere(BODY, chrono::Duration::seconds(-1));
+            runner.park_elsewhere(BODY, jiff::SignedDuration::from_secs(-1));
             let expired = runner.parked_until(BODY).expect("expired second park");
             let head = runner.message(BODY).message_id;
             runner.step(Step::Message(NEWER));
@@ -8199,7 +8211,7 @@ mod tests {
             runner.settle();
             runner.step(Step::Message(BODY));
             runner.set_typings(BODY, 1);
-            runner.park_elsewhere(BODY, chrono::Duration::seconds(-1));
+            runner.park_elsewhere(BODY, jiff::SignedDuration::from_secs(-1));
             runner.run_for(Duration::from_secs(5));
             assert_eq!(runner.parked_until(BODY), None, "the lapsed park clears");
             assert!(
@@ -10922,7 +10934,7 @@ mod tests {
                     self.clock.now()
                 }
 
-                fn wall_now(&self) -> chrono::DateTime<chrono::Utc> {
+                fn wall_now(&self) -> jiff::Timestamp {
                     self.clock.wall_now()
                 }
 
@@ -13904,7 +13916,10 @@ mod tests {
                                 rusqlite::params![
                                     message.message_id,
                                     crate::time::format_utc(
-                                        run.clock.wall_now() + chrono::Duration::seconds(60)
+                                        run.clock
+                                            .wall_now()
+                                            .checked_add(Duration::from_secs(60))
+                                            .unwrap()
                                     )
                                 ],
                             )
@@ -14153,24 +14168,29 @@ mod tests {
 
                 let remaining = Duration::from_millis(600);
                 let response_delay = Duration::from_millis(900);
-                for (name, utc_first) in [("monotonic time", false), ("stored UTC", true)] {
+                let cases = [
+                    ("monotonic time after a backward wall shift", false),
+                    ("stored UTC after a forward wall shift", true),
+                ];
+                for (name, utc_first) in cases {
                     let (mut run, mut sweep, message) = parked("a delayed late Director key", clip);
                     let id = message.message_id;
                     reveal(&mut run.pane.state());
                     run.tick_for(&mut sweep, 1);
                     assert_eq!(run.pane.submits(), 0, "{name}");
                     let park = sweep.parked.as_ref().expect("a live park");
-                    let utc_expiry =
-                        chrono::DateTime::parse_from_rfc3339(&park.reservation.parked_until)
-                            .unwrap()
-                            .with_timezone(&chrono::Utc);
+                    let utc_expiry: jiff::Timestamp =
+                        park.reservation.parked_until.parse().unwrap();
                     let (now, utc) = if utc_first {
-                        (
-                            run.clock.now(),
-                            utc_expiry - chrono::Duration::from_std(remaining).unwrap(),
-                        )
+                        (run.clock.now(), utc_expiry.checked_sub(remaining).unwrap())
                     } else {
-                        (park.until - remaining, run.clock.wall_now())
+                        (
+                            park.until - remaining,
+                            run.clock
+                                .wall_now()
+                                .checked_sub(Duration::from_secs(1))
+                                .unwrap(),
+                        )
                     };
                     run.clock = Arc::new(TestClock::starting_at(now).with_wall_origin(utc));
                     sweep.clock = run.clock.clone();
@@ -14625,7 +14645,7 @@ mod tests {
             fn park_elsewhere(
                 run: &DirectorRun,
                 message: &crate::broker::MessageRecord,
-                offset: chrono::Duration,
+                offset: jiff::SignedDuration,
             ) {
                 run.fixture
                     .conn
@@ -14633,7 +14653,9 @@ mod tests {
                         "UPDATE messages SET preview_parked_until=?2 WHERE message_id=?1",
                         rusqlite::params![
                             message.message_id,
-                            crate::time::format_utc(run.clock.wall_now() + offset)
+                            crate::time::format_utc(
+                                run.clock.wall_now().checked_add(offset).unwrap()
+                            )
                         ],
                     )
                     .unwrap();
@@ -14644,7 +14666,7 @@ mod tests {
                 let mut run = DirectorRun::new();
                 let head = run.report("parked by another runner");
                 let newer = run.report("queued behind the parked head");
-                park_elsewhere(&run, &head, chrono::Duration::seconds(60));
+                park_elsewhere(&run, &head, jiff::SignedDuration::from_secs(60));
                 let mut sweep = run.sweep(delivering());
                 run.tick_for(&mut sweep, 10);
                 assert!(
@@ -14663,7 +14685,7 @@ mod tests {
             fn a_lapsed_park_of_a_lost_runner_is_cleared_before_the_head_is_typed() {
                 let mut run = DirectorRun::new();
                 let head = run.report("parked by a lost runner");
-                park_elsewhere(&run, &head, chrono::Duration::seconds(-1));
+                park_elsewhere(&run, &head, jiff::SignedDuration::from_secs(-1));
                 let mut sweep = run.sweep(delivering());
                 run.tick(&mut sweep);
                 assert_eq!(
@@ -14694,7 +14716,7 @@ mod tests {
                     let mut sweep = run.sweep(delivering());
                     if lost_runner {
                         run.set_typings(message.message_id, 2);
-                        park_elsewhere(&run, &message, chrono::Duration::seconds(-1));
+                        park_elsewhere(&run, &message, jiff::SignedDuration::from_secs(-1));
                     } else {
                         run.set_typings(message.message_id, 1);
                         clip(&mut run.pane.state());

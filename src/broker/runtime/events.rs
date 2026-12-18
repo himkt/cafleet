@@ -1615,6 +1615,45 @@ mod tests {
     }
 
     #[test]
+    fn event_persistence_keeps_rfc3339_bytes_and_reports_malformed_observed_at() {
+        let cases = [
+            ("0000-01-01T00:00:00+23:59", true),
+            ("2017-01-01 05:29:60.125987654321+05:30", true),
+            ("9999-12-31t23:59:59−23:59", true),
+            ("2026-01-01T00:00Z", false),
+            ("2026-01-01T00:00:00+24:00", false),
+        ];
+        for (stamp, valid) in cases {
+            let mut fixture = Fixture::new();
+            let owner = fixture.activate();
+            let mut transition = opening(owner.run_id, 1, 1, metadata());
+            transition.observed_at = stamp.into();
+            let result = storage::persist_transition(
+                &mut fixture.conn,
+                &owner,
+                &transition,
+                PersistenceMode::Live,
+            );
+            if valid {
+                let (event, inserted) = result.unwrap_or_else(|error| panic!("{stamp}: {error}"));
+                assert!(inserted, "{stamp}");
+                let stored = storage::get_event(&fixture.reopen(), event.event_id).unwrap();
+                assert_eq!(stored.event.observed_at, stamp, "{stamp}");
+                assert_eq!(stored.event.payload_json["observed_at"], stamp, "{stamp}");
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(crate::error::CafleetError::InvalidStoredValue { field, value })
+                            if field == "observed_at" && value == "RFC 3339 timestamp required"
+                    ),
+                    "{stamp}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn identical_observed_transition_is_idempotent_without_generated_ids_or_commit_time() {
         let mut fixture = Fixture::new();
         let owner = fixture.activate();

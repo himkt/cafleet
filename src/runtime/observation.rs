@@ -1685,7 +1685,7 @@ pub(crate) mod native_capture {
                 state.clock_kind = clock.kind();
             }
             self.source = Some(
-                json!({"database_identity_json":run.database_identity_json,"run_id":run.run_id,"owner_epoch":run.owner_epoch,"launch_nonce":run.launch_nonce,"member_id":run.member_id,"fleet_id":run.fleet_id,"director_member_id":run.director_member_id,"runner":{"pid":run.owner_pid,"start_identity":run.owner_start_identity},"child":null,"backend":run.backend,"native_version":run.native_version,"requested_mode":run.requested_mode,"resolved_mode":run.resolved_mode,"mode_source":run.mode_source,"permission_argv":run.permission_argv_json,"executable":native,"cwd":spawn.cwd,"environment_evidence_ref":producer.value["environment_evidence_ref"],"placement":crate::output::json::placement(placement),"producer":producer.value,"clock":{"kind":if clock.kind()==crate::time::ClockKind::Real{"real"}else{"deterministic"},"monotonic_api":"std::time::Instant","utc_api":"chrono::Utc::now","origin":{"phase":"prepared","observed_at":origin.observed_at}}}),
+                json!({"database_identity_json":run.database_identity_json,"run_id":run.run_id,"owner_epoch":run.owner_epoch,"launch_nonce":run.launch_nonce,"member_id":run.member_id,"fleet_id":run.fleet_id,"director_member_id":run.director_member_id,"runner":{"pid":run.owner_pid,"start_identity":run.owner_start_identity},"child":null,"backend":run.backend,"native_version":run.native_version,"requested_mode":run.requested_mode,"resolved_mode":run.resolved_mode,"mode_source":run.mode_source,"permission_argv":run.permission_argv_json,"executable":native,"cwd":spawn.cwd,"environment_evidence_ref":producer.value["environment_evidence_ref"],"placement":crate::output::json::placement(placement),"producer":producer.value,"clock":{"kind":if clock.kind()==crate::time::ClockKind::Real{"real"}else{"deterministic"},"monotonic_api":"std::time::Instant","utc_api":"jiff::Timestamp::now","origin":{"phase":"prepared","observed_at":origin.observed_at}}}),
             );
             self.producer_ref = Some(producer.reference.to_string_lossy().into_owned());
             self.origin = Some(origin);
@@ -2245,7 +2245,7 @@ pub(crate) mod native_capture {
                 let started = fixture.start_running();
                 let request =
                     NativeCaptureArm::for_identity("service-pair", &started.identity, 2000);
-                let arm_at = chrono::Utc::now();
+                let arm_at = jiff::Timestamp::now();
                 private_write(
                     &fixture.path("capture-arm.json"),
                     &serde_json::to_vec(&request).unwrap(),
@@ -2276,31 +2276,24 @@ pub(crate) mod native_capture {
                     result["source"]["launch_nonce"],
                     started.identity.launch_nonce
                 );
-                let clock = serde_json::to_string(&result["source"]["clock"])
-                    .unwrap()
-                    .to_lowercase();
-                assert!(result["source"]["clock"].is_object());
-                for attribution in ["real", "instant", "utc", "origin"] {
-                    assert!(
-                        clock.contains(attribution),
-                        "real service clock requires {attribution}: {clock}"
-                    );
-                }
-                assert!(!clock.contains("deterministic"));
+                let clock = &result["source"]["clock"];
+                assert_eq!(clock["kind"], "real");
+                assert_eq!(clock["monotonic_api"], "std::time::Instant");
+                assert_eq!(clock["utc_api"], "jiff::Timestamp::now");
+                assert_eq!(clock["origin"]["phase"], "prepared");
+                assert!(clock["origin"]["observed_at"].is_string());
                 let samples = result["samples"].as_array().unwrap();
                 let first_end = samples[0]["monotonic_end_ns"].as_u64().unwrap();
                 let second_start = samples[1]["monotonic_start_ns"].as_u64().unwrap();
                 assert!(second_start.checked_sub(first_end).unwrap() >= 100_000_000);
-                let collected_at = chrono::Utc::now();
+                let collected_at = jiff::Timestamp::now();
                 for sample in samples {
                     assert!(
                         sample["monotonic_end_ns"].as_u64().unwrap()
                             >= sample["monotonic_start_ns"].as_u64().unwrap()
                     );
-                    let observed = chrono::DateTime::parse_from_rfc3339(
-                        sample["observed_at"].as_str().unwrap(),
-                    )
-                    .unwrap();
+                    let observed: jiff::Timestamp =
+                        sample["observed_at"].as_str().unwrap().parse().unwrap();
                     assert!(observed >= arm_at && observed <= collected_at);
                 }
                 assert_eq!(result["source"]["child"]["pid"], started.child.pid);
@@ -3868,7 +3861,7 @@ pub(crate) mod native_capture {
             fn now(&self) -> Instant {
                 crate::time::SystemClock.now()
             }
-            fn wall_now(&self) -> chrono::DateTime<chrono::Utc> {
+            fn wall_now(&self) -> jiff::Timestamp {
                 crate::time::SystemClock.wall_now()
             }
             fn monotonic_sample(&self) -> Result<crate::time::MonotonicSample> {
@@ -7227,12 +7220,9 @@ fn settled(
     false
 }
 fn wall_time(value: &str) -> Result<()> {
-    let parsed = chrono::DateTime::parse_from_rfc3339(value)
+    let parsed = crate::time::parse_rfc3339(value)
         .map_err(|_| error("observation requires RFC3339 UTC time"))?;
-    ensure(
-        parsed.offset().local_minus_utc() == 0,
-        "observation requires UTC time",
-    )
+    ensure(parsed.offset_seconds == 0, "observation requires UTC time")
 }
 impl EpisodeTracker {
     pub(crate) fn new(run_id: i64) -> Result<Self> {
@@ -7684,9 +7674,8 @@ pub(crate) mod test_support {
         }
         /// A virtual clock whose wall time starts at the fixture stamp [`NOW`].
         pub(crate) fn fixture_clock() -> TestClock {
-            TestClock::starting_at(Instant::now()).with_wall_origin(
-                crate::time::parse_lenient(NOW).expect("the fixture stamp is canonical"),
-            )
+            TestClock::starting_at(Instant::now())
+                .with_wall_origin(NOW.parse().expect("the fixture stamp is canonical"))
         }
         pub(crate) fn running(fixture: &mut WriterFixture, child: &ProcessIdentity) {
             fixture.fixture.conn.execute("UPDATE member_runs SET status='running',child_pid=?1,child_start_identity=?2,started_at=?3 WHERE run_id=?4",rusqlite::params![child.pid,child.start_identity,NOW,fixture.fixture.run.run_id]).unwrap();
@@ -8529,6 +8518,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn health_keeps_valid_zero_offset_timestamp_bytes_and_distinguishes_rejections() {
+        let cases = [
+            ("2026-01-01T00:00:00Z", None),
+            ("9999-12-31t23:59:59z", None),
+            ("2026-01-01 00:00:00.123456789012+00:00", None),
+            ("2016-12-31T23:59:60.125-00:00", None),
+            ("2026-01-01T00:00:00−00:00", None),
+            (
+                "2026-01-01T00:00:00−05:30",
+                Some("observation requires UTC time"),
+            ),
+            (
+                "2026-01-01T00:00Z",
+                Some("observation requires RFC3339 UTC time"),
+            ),
+        ];
+        for (stamp, expected_error) in cases {
+            let health = ObservationHealth {
+                eligibility: InputEligibility::Hold(GateReason::Gap),
+                degraded: true,
+                diagnostic: Some("sink_unavailable".into()),
+                gap_open_since: Some(stamp.into()),
+                ..healthy_with(None)
+            };
+            let wire = serde_json::to_vec(&health).unwrap();
+            let decoded: ObservationHealth = serde_json::from_slice(&wire).unwrap();
+            match expected_error {
+                Some(expected) => {
+                    assert_eq!(
+                        decoded.validate().unwrap_err().to_string(),
+                        expected,
+                        "{stamp}"
+                    );
+                }
+                None => {
+                    assert!(decoded.validate().is_ok(), "{stamp}");
+                    assert_eq!(decoded.gap_open_since.as_deref(), Some(stamp), "{stamp}");
+                    assert_eq!(serde_json::to_vec(&decoded).unwrap(), wire, "{stamp}");
+                }
+            }
+        }
+    }
+
     mod observation_contract {
         use crate::runtime::observation::tests::*;
         use crate::runtime::service::test_support::observation_services::count;
@@ -9187,11 +9220,11 @@ mod tests {
             }
 
             fn timestamp(millis: u64) -> String {
-                let origin = chrono::DateTime::parse_from_rfc3339(NOW)
-                    .unwrap()
-                    .with_timezone(&chrono::Utc);
+                let origin: jiff::Timestamp = NOW.parse().unwrap();
                 crate::time::format_utc(
-                    origin + chrono::Duration::milliseconds(i64::try_from(millis).unwrap()),
+                    origin
+                        .checked_add(Duration::from_millis(millis))
+                        .expect("the fixture offset fits"),
                 )
             }
 

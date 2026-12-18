@@ -491,8 +491,10 @@ struct LateSubmission {
 }
 
 impl LateSubmission {
-    fn wall_until(&self) -> chrono::DateTime<chrono::Utc> {
-        crate::time::parse_lenient(&self.reservation.parked_until)
+    fn wall_until(&self) -> jiff::Timestamp {
+        self.reservation
+            .parked_until
+            .parse()
             .expect("the park records a canonical UTC expiry")
     }
 
@@ -708,8 +710,10 @@ fn blocked_record(
 }
 
 fn waiting_since(since: Instant, now: Instant, clock: &dyn crate::time::Clock) -> String {
-    let waiting_since = clock.wall_now()
-        - chrono::Duration::from_std(now.duration_since(since)).expect("bounded stall wait");
+    let waiting_since = clock
+        .wall_now()
+        .checked_sub(now.duration_since(since))
+        .expect("the bounded stall wait leaves a representable wall timestamp");
     crate::time::format_utc(waiting_since)
 }
 
@@ -810,7 +814,7 @@ pub(crate) struct InputGuard<'a> {
     retained: Option<&'a mut RetainedInput>,
     proof: Option<DrainedInput>,
     deadline: Instant,
-    parked_until: Option<chrono::DateTime<chrono::Utc>>,
+    parked_until: Option<jiff::Timestamp>,
     permit: GuardPermit,
     pub(super) deferred: bool,
     clock: Arc<dyn crate::time::Clock>,
@@ -5080,15 +5084,18 @@ impl InputCoordinator {
                 ..late.clone()
             },
             None => {
-                let until = crate::time::format_utc(
-                    self.services.clock.wall_now()
-                        + chrono::Duration::from_std(LATE_SUBMISSION_WINDOW)
-                            .expect("the late-submission window is representable"),
-                );
+                let wall_until = self
+                    .services
+                    .clock
+                    .wall_now()
+                    .checked_add(LATE_SUBMISSION_WINDOW)
+                    .map_err(|error| {
+                        CafleetError::App(format!("member preview expiry: {error}"))
+                    })?;
                 let reservation = storage::PreviewReservation {
                     message_id,
                     typings: composer.typing.expect("a parked preview was typed"),
-                    parked_until: until,
+                    parked_until: crate::time::format_utc(wall_until),
                 };
                 if !storage::park_member_preview(conn, &reservation)? {
                     let message = crate::broker::get_message(conn, message_id)?;
@@ -5423,9 +5430,12 @@ impl InputCoordinator {
                 }
                 let wall_until = late.wall_until();
                 let now = guard.clock.now();
-                let wall_remaining = (wall_until - guard.clock.wall_now())
-                    .to_std()
-                    .map_err(|_| CafleetError::DeadlineExceeded)?;
+                let wall_remaining = wall_until.duration_since(guard.clock.wall_now());
+                if wall_remaining.is_negative() {
+                    return Err(CafleetError::DeadlineExceeded);
+                }
+                let wall_remaining = Duration::try_from(wall_remaining)
+                    .expect("a nonnegative member park remainder fits in Duration");
                 let submit_by = now + wall_remaining.min(submit_by.saturating_duration_since(now));
                 check_deadline(now, submit_by)?;
                 guard.parked_until = Some(wall_until);
@@ -7921,18 +7931,35 @@ mod tests {
 
             #[test]
             fn a_parked_member_withholds_the_key_when_utc_expires_before_monotonic_time() {
-                for during_final_check in [false, true] {
-                    assert_parked_member_utc_expiry(during_final_check);
+                let cases = [
+                    ("already at expiry", false, Duration::ZERO),
+                    (
+                        "at expiry during the final reservation check",
+                        true,
+                        Duration::ZERO,
+                    ),
+                    (
+                        "past expiry during the final reservation check",
+                        true,
+                        Duration::from_nanos(1),
+                    ),
+                ];
+                for (name, during_final_check, past_expiry) in cases {
+                    assert_parked_member_utc_expiry(name, during_final_check, past_expiry);
                 }
             }
 
-            fn assert_parked_member_utc_expiry(during_final_check: bool) {
+            fn assert_parked_member_utc_expiry(
+                name: &str,
+                during_final_check: bool,
+                past_expiry: Duration,
+            ) {
                 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
                 use std::sync::atomic::{AtomicBool, Ordering};
 
                 struct RolloverClock {
                     monotonic: Arc<TestClock>,
-                    wall_shift: chrono::TimeDelta,
+                    wall_shift: jiff::SignedDuration,
                     rolled_over: Arc<AtomicBool>,
                 }
 
@@ -7941,10 +7968,11 @@ mod tests {
                         self.monotonic.now()
                     }
 
-                    fn wall_now(&self) -> chrono::DateTime<chrono::Utc> {
+                    fn wall_now(&self) -> jiff::Timestamp {
                         let wall = self.monotonic.wall_now();
                         if self.rolled_over.load(Ordering::SeqCst) {
-                            wall + self.wall_shift
+                            wall.checked_add(self.wall_shift)
+                                .expect("test wall shift fits")
                         } else {
                             wall
                         }
@@ -8000,10 +8028,48 @@ mod tests {
                             storage::preview_parked_until(&host.fixture.conn, id).unwrap()
                         })
                         .expect("the unreadable preview parks");
-                    host.show(opencode_verification_screen(
-                        &[&literal],
-                        literal.chars().count() + 3,
-                    ));
+                    let original_until = host
+                        .coordinator
+                        .pending
+                        .as_ref()
+                        .unwrap()
+                        .composer()
+                        .unwrap()
+                        .late
+                        .as_ref()
+                        .unwrap()
+                        .until;
+                    let revealed =
+                        opencode_verification_screen(&[&literal], literal.chars().count() + 3);
+                    host.show(revealed.clone());
+                    for _ in 0..100 {
+                        if host.pending_snapshot().4 == InputPhase::AwaitBeforeWrite {
+                            break;
+                        }
+                        assert!(turn(host).is_none(), "{name}");
+                        host.clock.advance(WAIT_STEP);
+                    }
+                    assert!(
+                        host.pending_snapshot().4 == InputPhase::AwaitBeforeWrite,
+                        "{name}"
+                    );
+                    host.show(b"\x1b[2J\x1b[1;1Htemporarily unreadable again".to_vec());
+                    for _ in 0..100 {
+                        if host.pending_snapshot().4 == InputPhase::Parked {
+                            break;
+                        }
+                        assert!(turn(host).is_none(), "{name}");
+                        host.clock.advance(WAIT_STEP);
+                    }
+                    assert!(host.pending_snapshot().4 == InputPhase::Parked, "{name}");
+                    assert_eq!(
+                        storage::preview_parked_until(&host.fixture.conn, id)
+                            .unwrap()
+                            .as_deref(),
+                        Some(expiry.as_str()),
+                        "{name}: renewing keeps the original wall expiry"
+                    );
+                    host.show(revealed);
                     for _ in 0..100 {
                         if host.pending_snapshot().4 == InputPhase::Armed {
                             break;
@@ -8022,15 +8088,18 @@ mod tests {
                         .late
                         .as_ref()
                         .expect("the armed key retains the park");
-                    assert!(host.clock.now() < late.until);
-                    assert!(host.clock.wall_stamp() < expiry);
-                    let shifted_wall = chrono::DateTime::parse_from_rfc3339(&expiry)
-                        .unwrap()
-                        .with_timezone(&chrono::Utc);
+                    assert_eq!(
+                        late.until, original_until,
+                        "{name}: renewing keeps the monotonic deadline"
+                    );
+                    assert!(host.clock.now() < late.until, "{name}");
+                    assert!(host.clock.wall_stamp() < expiry, "{name}");
+                    let wall_until: jiff::Timestamp = expiry.parse().unwrap();
+                    let shifted_wall = wall_until.checked_add(past_expiry).unwrap();
                     let rolled_over = Arc::new(AtomicBool::new(!during_final_check));
                     host.coordinator.services.clock = Arc::new(RolloverClock {
                         monotonic: host.clock.clone(),
-                        wall_shift: shifted_wall - host.clock.wall_now(),
+                        wall_shift: shifted_wall.duration_since(host.clock.wall_now()),
                         rolled_over: rolled_over.clone(),
                     });
                     if during_final_check {
@@ -8059,23 +8128,27 @@ mod tests {
                             .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
                             .unwrap();
                     }
-                    let _reply = reply.unwrap();
+                    let _reply = reply.unwrap_or_else(|error| panic!("{name}: {error:?}"));
                     assert!(
                         rolled_over.load(Ordering::SeqCst),
-                        "the final reservation read triggered the UTC rollover"
+                        "{name}: the UTC rollover occurred"
                     );
                     assert_eq!(
                         host.pty.offers,
                         [literal.as_bytes()],
-                        "no Enter at UTC expiry (rollover inside final check: {during_final_check})"
+                        "{name}: no Enter at or after UTC expiry"
                     );
-                    assert_eq!(storage::preview_typings(&host.fixture.conn, id).unwrap(), 1);
+                    assert_eq!(
+                        storage::preview_typings(&host.fixture.conn, id).unwrap(),
+                        1,
+                        "{name}"
+                    );
                     let polled =
                         crate::broker::messaging::poll_messages(&host.fixture.conn, run.member_id)
                             .unwrap();
-                    assert_eq!(polled.len(), 1);
-                    assert_eq!(polled[0].message_id, id);
-                    assert_eq!(polled[0].text, message.text);
+                    assert_eq!(polled.len(), 1, "{name}");
+                    assert_eq!(polled[0].message_id, id, "{name}");
+                    assert_eq!(polled[0].text, message.text, "{name}");
                 });
             }
 
@@ -10804,11 +10877,10 @@ mod tests {
                             .is_some_and(|instruction| !instruction.trim().is_empty()),
                         "one instruction: {payload}"
                     );
-                    let waited = chrono::Duration::from_std(host.clock.now().duration_since(since))
-                        .expect("bounded stall wait");
+                    let waited = host.clock.now().duration_since(since);
                     assert_eq!(
                         payload["waiting_since"],
-                        crate::time::format_utc(host.clock.wall_now() - waited),
+                        crate::time::format_utc(host.clock.wall_now().checked_sub(waited).unwrap()),
                         "waiting_since is the head's wait start: {payload}"
                     );
                     housekeep(host);
@@ -11006,11 +11078,10 @@ mod tests {
                     assert_eq!(payload["input_id"], Value::Null, "{payload}");
                     assert_eq!(payload["message_id"], Value::Null, "{payload}");
                     assert_eq!(payload["blocked_by_input_id"], blocker, "{payload}");
-                    let waited = chrono::Duration::from_std(host.clock.now().duration_since(since))
-                        .expect("bounded stall wait");
+                    let waited = host.clock.now().duration_since(since);
                     assert_eq!(
                         payload["waiting_since"],
-                        crate::time::format_utc(host.clock.wall_now() - waited),
+                        crate::time::format_utc(host.clock.wall_now().checked_sub(waited).unwrap()),
                         "{payload}"
                     );
                     assert_eq!(
@@ -16700,7 +16771,7 @@ pub(crate) mod test_support {
         fn now(&self) -> Instant {
             panic!("input expiration reads only paired monotonic samples")
         }
-        fn wall_now(&self) -> chrono::DateTime<chrono::Utc> {
+        fn wall_now(&self) -> jiff::Timestamp {
             panic!("input expiration reads only paired monotonic samples")
         }
         fn monotonic_sample(&self) -> Result<crate::time::MonotonicSample> {

@@ -32,10 +32,9 @@ use crate::output::format_member_prompt;
 use crate::runtime::observation::ObservationHealth;
 use crate::runtime::system::SystemProbe;
 use crate::time;
-use chrono::DateTime;
-use chrono::Utc;
 use clap::Args;
 use clap::Subcommand;
+use jiff::Timestamp;
 use rusqlite::Connection;
 use serde_json::Value;
 use serde_json::json;
@@ -1122,7 +1121,7 @@ fn capture(
         member_id,
         pane_id,
         lines,
-        snapshot: CaptureSnapshot::from_raw(&raw, ansi, chrono::Utc::now()),
+        snapshot: CaptureSnapshot::from_raw(&raw, ansi, Timestamp::now()),
     };
     write_member_capture(&mut std::io::stdout(), &capture, json)
 }
@@ -1235,7 +1234,7 @@ pub(crate) struct CaptureSnapshot {
     pub(crate) content_sha256: String,
 }
 impl CaptureSnapshot {
-    pub(crate) fn from_raw(raw: &str, ansi: bool, now: DateTime<Utc>) -> Self {
+    pub(crate) fn from_raw(raw: &str, ansi: bool, now: Timestamp) -> Self {
         let content = if ansi {
             raw.to_owned()
         } else {
@@ -3252,10 +3251,8 @@ mod tests {
     use std::io;
     const WHEN: &str = "2026-09-06T01:02:03.000007+00:00";
     const PLAIN_HASH: &str = "526a35d455e79594452b17d2378d09d811ce0fb0ece884ac1198c3fc619c10f4";
-    fn now() -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(WHEN)
-            .unwrap()
-            .with_timezone(&Utc)
+    fn now() -> jiff::Timestamp {
+        "2026-09-06T01:02:03.000007999Z".parse().unwrap()
     }
     fn capture() -> MemberCapture {
         MemberCapture {
