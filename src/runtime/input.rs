@@ -210,6 +210,10 @@ struct BlockedWait {
 
 #[cfg(test)]
 impl InputCoordinator {
+    pub(super) fn message_staged(&self) -> bool {
+        self.marker.busy()
+    }
+
     pub(super) fn set_stall_bound(&mut self, stall_bound: Duration) {
         self.stall_bound = stall_bound;
     }
@@ -5735,6 +5739,56 @@ pub(super) fn receive_input_expiration(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn staged_bracketed_message_waits_for_paste_mode_and_a_new_quiet_second() {
+        use crate::broker::MessageStatus::Sent;
+        use crate::runtime::TerminalSize;
+        use crate::runtime::service::test_support::scenario::{Paint, Runner, Step};
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use std::time::Duration;
+
+        const BODY: &str = "preserve bracketed framing";
+        let mut runner = Runner::synthetic_with(Rc::new(Cell::new(Paint::Whole)), |composer| {
+            composer["submission"]["prompt"]["literal_framing"] = "bracketed_paste".into();
+        });
+        runner
+            .transport
+            .resize(
+                &mut runner.child,
+                TerminalSize {
+                    rows: 24,
+                    cols: 160,
+                },
+            )
+            .unwrap();
+        runner.clear_synthetic_screen();
+        runner.child.draw(b"\x1b[?2004h".to_vec());
+        runner.settle();
+        runner.step(Step::Message(BODY));
+        for _ in 0..400 {
+            runner.clock.advance(Duration::from_millis(5));
+            runner.turn();
+            if runner.message_status(BODY) == Sent {
+                break;
+            }
+        }
+        let literal = runner.message_line(BODY);
+        let framed = format!("\x1b[200~{literal}\x1b[201~").into_bytes();
+        assert_eq!(runner.child.written, framed);
+        runner.run_for(Duration::from_millis(400));
+        runner.child.draw(b"\x1b[?2004l".to_vec());
+        runner.run_for(Duration::from_secs(2));
+        assert_eq!(runner.child.written, framed);
+
+        runner.child.draw(b"\x1b[?2004h".to_vec());
+        runner.run_for(Duration::from_millis(900));
+        assert_eq!(runner.child.written, framed);
+        runner.run_for(Duration::from_millis(300));
+        assert_eq!(runner.child.written, [framed.as_slice(), b"\r"].concat());
+        assert_eq!(runner.message_status(BODY), Sent);
+    }
+
     mod scalar_screen_sequence {
         use crate::runtime::TerminalSize;
         use crate::runtime::input::tests::ordinary_prompt::support::{Host, with_host};

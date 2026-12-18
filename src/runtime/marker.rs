@@ -269,6 +269,18 @@ mod tests {
                 .unwrap();
         }
 
+        fn manual_enter(&mut self) {
+            self.io
+                .tick(
+                    &mut FakeInput::new(b"\r", 128),
+                    &mut FakePty::new(b"", 128),
+                    &mut FakeDisplay::default(),
+                    &mut Observer::default(),
+                )
+                .unwrap();
+            assert_eq!(self.io.manual_submit_generation(), 1);
+        }
+
         fn observe(&mut self, text: Option<&str>, millis: u64) -> bool {
             self.clock.advance(Duration::from_millis(millis));
             self.marker
@@ -282,7 +294,9 @@ mod tests {
         editor.paint();
         assert!(!editor.observe(Some(LITERAL), 2000));
         assert!(!editor.marker.busy());
-        editor.marker.stage(42, LITERAL, &editor.io);
+        editor
+            .marker
+            .stage(42, LITERAL, &editor.io, LiteralFraming::Plain);
         assert!(!editor.observe(Some(LITERAL), 2000));
         editor.paint();
         assert!(!editor.observe(Some(LITERAL), 0));
@@ -295,7 +309,9 @@ mod tests {
     #[test]
     fn marker_keeps_an_unseen_draft_occupied_and_disarms_on_edit() {
         let mut editor = Editor::new();
-        editor.marker.stage(42, LITERAL, &editor.io);
+        editor
+            .marker
+            .stage(42, LITERAL, &editor.io, LiteralFraming::Plain);
         for _ in 0..2 {
             editor.paint();
             assert!(!editor.observe(Some(""), 2000));
@@ -313,7 +329,9 @@ mod tests {
     #[test]
     fn marker_allows_one_zero_byte_enter_retry_after_another_quiet_second() {
         let mut editor = Editor::new();
-        editor.marker.stage(42, LITERAL, &editor.io);
+        editor
+            .marker
+            .stage(42, LITERAL, &editor.io, LiteralFraming::Plain);
         editor.paint();
         assert!(!editor.observe(Some(LITERAL), 0));
         assert!(editor.observe(Some(LITERAL), 1000));
@@ -326,5 +344,31 @@ mod tests {
         assert!(!editor.observe(Some(LITERAL), 2000));
         assert!(!editor.observe(Some(LITERAL), 2000));
         assert!(editor.marker.busy());
+    }
+
+    #[test]
+    fn manual_enter_releases_an_unseen_message_only_from_verified_chat() {
+        for (name, verify_chat) in [
+            ("verified chat", true),
+            ("dialog after skipped proof", false),
+        ] {
+            let mut editor = Editor::new();
+            editor.io.set_preview_submit(b"\r");
+            editor
+                .marker
+                .stage(42, LITERAL, &editor.io, LiteralFraming::Plain);
+            editor.paint();
+            assert!(!editor.observe(Some(""), 0), "{name}");
+            if !verify_chat {
+                editor.marker.reset_quiet();
+            }
+            editor.manual_enter();
+            if !verify_chat {
+                assert!(!editor.observe(None, 0), "{name}");
+            }
+            editor.paint();
+            assert!(!editor.observe(Some(""), 0), "{name}");
+            assert_eq!(editor.marker.busy(), !verify_chat, "{name}");
+        }
     }
 }

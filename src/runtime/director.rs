@@ -736,6 +736,7 @@ mod tests {
         let settings = Settings::new(Some(format!("sqlite:///{}", conn.path().unwrap()))).unwrap();
         let launch = Launch::new(&conn);
         let binding = launch.bind(&mut conn);
+        conn.busy_timeout(Duration::ZERO).unwrap();
         let from = register_member(
             &mut conn,
             binding.fleet_id,
@@ -904,6 +905,30 @@ mod tests {
             assert_eq!(fixture.io.pty.written, [before.as_slice(), b"x"].concat());
             assert_eq!(fixture.read(&first).status, Sent);
             assert_eq!(fixture.read(&next).status, Queued);
+        });
+    }
+
+    #[test]
+    fn director_reports_storage_unavailable_while_a_writer_holds_the_inbox() {
+        use crate::broker::MessageStatus::{Queued, Sent};
+
+        with_delivery(|fixture, director| {
+            let message = fixture.send("wait for database writer");
+            let writer = Connection::open(fixture.conn.path().unwrap()).unwrap();
+            writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+            fixture.step(director, Some(""), 0).unwrap();
+            assert_eq!(fixture.read(&message).status, Queued);
+            assert!(fixture.io.pty.written.is_empty());
+            assert_eq!(director.reason, "storage_unavailable");
+
+            writer.execute_batch("COMMIT").unwrap();
+            fixture.step(director, None, 300).unwrap();
+            assert_eq!(fixture.read(&message).status, Sent);
+            let literal = fixture.literal(&message, "body: wait for database writer");
+            assert_eq!(
+                fixture.io.pty.written,
+                format!("\x1b[200~{literal}\x1b[201~").as_bytes()
+            );
         });
     }
 

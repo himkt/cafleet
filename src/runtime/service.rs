@@ -4416,6 +4416,7 @@ pub(crate) mod test_support {
             fn skip_idle_turns(&mut self, limit: Instant) {
                 let idle = self.turns.idle()
                     && !self.coordinator.has_deferred_work()
+                    && !self.coordinator.message_staged()
                     && self.child.screens.chunks.is_empty()
                     && self.human.chunks.is_empty()
                     && self.transport.pending_input_bytes() == 0
@@ -5764,6 +5765,7 @@ mod tests {
             let mut runner = Runner::message_runner(paint);
             runner.step(Step::Message(BODY));
             for _ in 0..1000 {
+                runner.clock.advance(Duration::from_millis(5));
                 runner.turn();
                 if runner.message_status(BODY) == Sent {
                     break;
@@ -5772,6 +5774,29 @@ mod tests {
             assert_eq!(runner.child.written, runner.message_line(BODY).as_bytes());
             assert_eq!(runner.message_status(BODY), Sent);
             runner
+        }
+
+        #[test]
+        fn the_inbox_sweep_is_due_once_per_second() {
+            let clock = crate::runtime::test_support::virtual_clock();
+            let now = crate::time::Clock::now(clock.as_ref());
+            let mut sweep = crate::runtime::service::PreviewSweep::default();
+            assert!(sweep.due(now));
+            assert!(!sweep.due(now + Duration::from_millis(999)));
+            assert!(sweep.due(now + Duration::from_secs(1)));
+            assert!(!sweep.due(now + Duration::from_millis(1999)));
+        }
+
+        #[test]
+        fn a_staged_enter_runs_between_inbox_sweeps() {
+            let mut runner = staged(Paint::Empty);
+            let literal = runner.message_line(BODY);
+            runner.run_for(Duration::from_millis(300));
+            runner.repaint(Paint::Whole);
+            runner.run_for(Duration::from_millis(900));
+            assert_eq!(runner.child.written, literal.as_bytes());
+            runner.run_for(Duration::from_millis(200));
+            assert_eq!(runner.child.written, format!("{literal}\r").as_bytes());
         }
 
         #[test]
@@ -5941,7 +5966,7 @@ mod tests {
             assert_eq!(runner.message_status(BODY), Sent);
             assert_eq!(runner.message_status(NEXT), Queued);
             runner.repaint(Paint::Empty);
-            runner.run_for(Duration::from_millis(400));
+            runner.run_for(Duration::from_millis(1200));
             assert_eq!(runner.message_status(NEXT), Sent);
             assert_eq!(runner.typed(&runner.message_line(NEXT)), 1);
         }
@@ -5961,6 +5986,24 @@ mod tests {
                 runner.child.written,
                 format!("{literal}\r{}\r", runner.message_line(NEXT)).as_bytes()
             );
+        }
+
+        #[test]
+        fn a_dialog_enter_after_a_skipped_inspection_keeps_the_next_message_queued() {
+            let mut runner = staged(Paint::Empty);
+            let literal = runner.message_line(BODY);
+            runner.step(Step::HoldPane);
+            runner.step(Step::Screen("codex-0.167.0-allow-pre-stage-tmux-120-1"));
+            runner.run_for(Duration::from_millis(200));
+            runner.step(Step::Type(b"\r"));
+            runner.run_for(Duration::from_millis(200));
+            runner.clear_synthetic_screen();
+            runner.step(Step::Message(NEXT));
+            runner.step(Step::ReleasePane);
+            runner.run_for(Duration::from_secs(2));
+            assert_eq!(runner.child.written, format!("{literal}\r").as_bytes());
+            assert_eq!(runner.message_status(BODY), Sent);
+            assert_eq!(runner.message_status(NEXT), Queued);
         }
 
         #[test]
@@ -7061,7 +7104,13 @@ mod tests {
             assert_eq!(runner.message_status(BODY), Queued);
 
             runner.step(Step::Screen(IDLE));
-            runner.run_for(Duration::from_millis(500));
+            for _ in 0..400 {
+                runner.clock.advance(Duration::from_millis(5));
+                runner.turn();
+                if runner.message_status(BODY) == Sent {
+                    break;
+                }
+            }
             let literal = runner.message_line(BODY);
             let staged = runner.child.written.clone();
             assert!(staged.ends_with(literal.as_bytes()) || staged.ends_with(b"\x1b[201~"));

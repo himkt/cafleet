@@ -3108,7 +3108,7 @@ mod tests {
         }
 
         #[test]
-        fn claude_physical_blank_tail_reduces_the_fitting_rung() {
+        fn claude_physical_blank_tail_reduces_the_visible_editor_capacity() {
             let literal = ["preview"; 210].join(" ");
             for tmux in [true, false] {
                 for (editor, expected_fit) in [(CLAUDE_EDIT, false), (CLAUDE_EDIT + 12, true)] {
