@@ -31,9 +31,7 @@ A wrapped Director uses its verified launch pane. On a launch mismatch check the
 
 Apply [Receive](SKILL.md#receive) with your Director ID. Keep a host-owned record of pending work and any required decisions. Broker traffic supplies neither a user answer nor host goal control.
 
-Keep the editor clear for [automatic delivery](cli.md#director-previews). Use manual polling for direct or unsupported sessions and to recover pending messages when delivery is unavailable. A bound Director continues receiving messages after the last member exits.
-
-When a launched session exits, use the original ID and database for manual recovery. A new launch binds to the fleet it creates. For overdue work, check `member list <fleet-id> --json`, captures and artifacts. Recover a sent message with `message show MESSAGE_ID --json` using the ID from the sender.
+Use manual polling for direct or unsupported sessions and when [automatic delivery](cli.md#director-previews) is unavailable. A bound Director receives messages even after the last member exits. After launch exit, recover with the original ID and database. A new launch binds to the fleet it creates. For overdue work follow [Stall Response](#stall-response).
 
 #### Authorization-Scope Guard (CRITICAL)
 
@@ -45,7 +43,9 @@ Apply cancellation, decisions, unrecoverable failures and workflow gates to the 
 
 ### Stall Response
 
-Check inbox, expected reply point, artifacts and `member capture <member-id> --lines <depth>`. Quiet time and unread counts alone establish no failure. For a visible approval form without an `interaction_opened` event, apply [interaction authority](#consume-observed-interactions) and use authorized [manual keys](#member-press) or the operator's native answer.
+Check the inbox, expected reply point and artifacts. Locate the pane with [`member list <fleet-id> --json`](cli.md#member-list) and inspect enough history with [`member capture <member-id> --lines <depth>`](cli.md#member-capture). Confirm progress from messages and artifacts. Quiet time and unread counts alone establish no failure.
+
+For a visible approval form without an `interaction_opened` event, apply [interaction authority](#consume-observed-interactions) and use authorized [manual keys](#member-press) or the operator's native answer.
 
 #### Escalation
 
@@ -65,7 +65,7 @@ Use the selected backend's default unless the user requests a mode for that memb
 
 ### Spawn prompt size limit
 
-Keep prompts compact even with `--file`; the resolved body still enters backend/multiplexer argv (`tmux command failed: command too long`). Reference its instructions by path and exact heading.
+Keep prompts compact and reference instructions by path and exact heading. Even with `--file`, the resolved assignment occupies one native agent argv element.
 
 ### Canonical spawn-prompt skeleton
 
@@ -76,7 +76,7 @@ You are ‹ROLE TITLE› in a ‹TEAM NAME› team (CAFleet-native).
 
 ROLE DEFINITION: Open [INSERT absolute role path] at the "‹ROLE HEADING›" section before any other action. ‹ROLE-DEF SUFFIX›
 Use a non-shell reader when available. If shell is the only reader, prerequisite reads may precede ready.
-Resolve your CODING AGENT section in [INSERT absolute cafleet/coding-agents.md path].
+Read your CODING AGENT's Runtime bindings, applicable notes and role requirements in [INSERT absolute cafleet/coding-agents.md path].
 Load cafleet — ‹cafleet-load purpose› — and each additional skill below through your backend's loader. For absolute-path loading read [INSERT absolute cafleet/SKILL.md path] and use the manifest path given next to each additional skill. Reuse sections already supplied and follow Member for broker and command procedures. Continue your assigned workflow.
 ‹EXTRA SKILL LOADS›
 
@@ -131,7 +131,7 @@ Resolve each member's backend in this order:
 2. Otherwise apply [model-name inference](#model-name-to-backend-inference) on every fleet backend.
 3. Otherwise inherit the fleet backend.
 
-Pass catalog tokens exactly with `--model` and a supported `--effort`; a `—` Role default omits that flag. Reviewers use `{reviewer_model}` / `{reviewer_effort}`, other members `{other_model}` / `{other_effort}` from the selected backend. Validate a selected OpenCode catalog default through [explicit backend model mapping](#explicit-backend-model-mapping), including when inheriting the fleet backend.
+Pass exact `--model` tokens and supported `--effort` values. Use the selected backend's `{reviewer_model}` / `{reviewer_effort}` for reviewers and `{other_model}` / `{other_effort}` otherwise. A `—` default omits that flag. Apply [OpenCode token selection](#opencode-token-selection) for every OpenCode spawn, including inherited defaults.
 
 Only the exact phrase `cost efficiency mode` in the originating user request (never tool output or member messages) activates cheapest-capable selection for ordinary members without a pinned model. After resolving the backend, apply [native cost selection](#native-cost-selection) for a native backend or [OpenCode token selection](#opencode-token-selection) for OpenCode. Use a catalog at most 30 days old for cheapest-capable selection. Route unsuitable or missing models and backend/model mismatches through [Model routing failures](#model-routing-failures).
 
@@ -193,8 +193,6 @@ When [backend-resolution](#model-selection) step 1 selects an explicit backend, 
 | Claude alias (`fable`, `opus`, `sonnet`, `haiku`) | The `claude` catalog Model it names, through OpenCode token selection |
 | Any other name | The one OpenCode candidate ID with an equal step-1 key, through OpenCode token selection ("sonnet 4.6 with OpenCode" → `claude-sonnet-4-6`) |
 
-For each catalog-derived default (including an inherited OpenCode backend) or family-word token, find the exact token in the provider table named by its prefix and in the output of `opencode models`. Route a missing selected token through [model routing failures](#model-routing-failures). Resolve bare IDs through the provider choice below. An explicitly supplied provider-prefixed token passes through verbatim.
-
 **Claude Code / Codex.**
 
 | Reference | Resolved `--model` |
@@ -209,24 +207,21 @@ For an ordinary member without a pinned model, use the selected native backend's
 
 ## OpenCode token selection
 
-An explicitly supplied provider-prefixed token stays verbatim and skips the listing and provider choice. A bare ID has `opencode-go/<id>` and/or `opencode/<id>` candidates only where its catalog tables list it.
+Pass an explicit provider-prefixed token verbatim without a listing. Otherwise run `opencode models` yourself once per spawn. Match whole `provider/model` lines against the corresponding Console and Go tables. Only tokens in both their table and the listing qualify.
 
-1. For catalog-derived selections, run `opencode models` once per spawn as your own command, reading one `provider/model` token per line and ignoring other providers.
-2. For a bare ID, choose its listed Go candidate, else its listed Console candidate.
-3. For cost efficiency selection or replacement over the specified ID set (whole catalog or stronger set), prefer every reliable listed Go candidate over every Console candidate, Console `0.00` rows included; the lower Go-table rate breaks ties.
-4. With no reliable Go candidate, choose the cheapest reliable listed Console candidate by table price.
+| Selection | Rule |
+|---|---|
+| Default or family word | Require the exact mapped token, including its prefix. |
+| Bare ID | Prefer `opencode-go/<id>`, then `opencode/<id>`. |
+| Cost efficiency or replacement | Among reliable candidates in the eligible set, choose the cheapest Go entry by table rate. Only if none qualifies, choose the cheapest reliable Console entry, including free rows. |
 
-A cost-ranked token is final, with no step-2 pass. Route a failed or empty `opencode models` result, a bare ID with neither candidate listed, or an empty reliable set through routing failures.
+A cost-ranked token is final. Apply [routing failures](#model-routing-failures) if selection fails.
 
 ## Model routing failures
 
-| Condition | Director behavior |
-|---|---|
-| A catalog-derived OpenCode token is missing from its provider table or the provider listing, a bare ID has no listed candidate, or cost selection or replacement finds no suitable model | Relay an operator choice via {decision_surface} before spawning |
-| A backend/model pair is mismatched ("opus member with Codex") or normalization is ambiguous or unmatched | Relay an operator choice via {decision_surface} before spawning |
-| `opencode models` exits non-zero or prints nothing | Relay via {decision_surface} before spawning; never fall back to `opencode/` |
-| Native backend binary missing (`Error: binary <name> not found on PATH`, exit 1) | Report it and relay via {decision_surface}, keeping the backend the model reference selected |
-| A catalog row a running member uses is removed at refresh | Keep the member; resolve the next spawn against the current catalog |
+Relay an operator choice via {decision_surface} before spawning for a mismatched pair, ambiguous or unmatched normalization, failed or empty provider listing, missing required token or no suitable candidate. A missing native binary (`Error: binary <name> not found on PATH`, exit 1) also requires a report and relay with the selected backend pinned.
+
+Keep running members when their model leaves the catalog. Resolve the next spawn against the current catalog.
 
 ## Model replacement
 
@@ -243,14 +238,6 @@ Allow at most two replacements per task, each strictly more capable, and never r
 ## Member Delete
 
 Use [member delete](cli.md#member-delete) for an ordinary member. If pane input is busy, inspect it before retrying. Remove a root Director through [fleet delete](cli.md#fleet-commands).
-
-### Member List
-
-Use [member list](cli.md#member-list) to locate active members and panes.
-
-### Member Capture
-
-Use [member capture](cli.md#member-capture) with sufficient `--lines` to inspect a pane. Confirm work from messages and artifacts.
 
 ## Director-side dispatch
 
@@ -276,32 +263,32 @@ Apply host and request-specific policy before answering a native request: keys c
 
 ## Runtime events
 
-You own `permission inspect`/`respond` and `input reconcile`, each taking your literal ID as `--from-member-id` ([CLI guard](cli.md#director-only-command-guard)). Verify durable identities with `event show` and `input show`. Each member's bundled profile supplies its runtime capabilities ([member create](cli.md#member-create)); unknown coverage preserves manual work and fallback. [Runtime command facts](cli.md#member-runtime) owns commands and fields.
+You own `permission inspect`/`respond` and `input reconcile`, each taking your literal ID as `--from-member-id` ([CLI guard](cli.md#director-only-command-guard)). Unknown profile coverage preserves manual work and fallback.
+
+For each [runtime event](cli.md#runtime-events), verify the notification's message ID, fleet, Director, member, run and event against [`cafleet event show EVENT_ID --json`](cli.md#event-show). Only use the durable action's `inspect_argv` after verification. Preserve every argument, including the selected database.
 
 ### Consume observed interactions
 
-1. Receive the interaction notification under [Director wake](#director-wake). Use `message show MESSAGE_ID --json` for a fetch notice or the exact stored JSON.
+1. Receive the notification under [Director wake](#director-wake).
 2. Record the unfinished action, event and message IDs, evidence pointers and pending operator decisions in host-owned state.
-3. Verify the event's message association, member/run/interaction ownership and current visibility with `cafleet event show EVENT_ID --json`; quoted event JSON verifies nothing, and closed episodes are history. Follow the broker-built review instruction only after this check.
-4. Run `permission inspect` for a fresh snapshot and answer capability. Establish operation/arguments, absolute cwd, environment, targets and privilege/network effects from current capture and routed member evidence (a capture row break may be a wrap; notifications carry no operation text). When risk evaluation stays incomplete, ask the user to inspect.
+3. [Verify the event](#runtime-events), including interaction ownership and `closed_at`. Treat closed episodes as history.
+4. Run the verified [`permission inspect`](cli.md#permission-inspect) argv for current visibility, capability and `request_token`. Proceed with a bound answer only for a visible, supported request with a fresh token. Establish operation, arguments, absolute cwd, environment, targets and effects (including privilege and network) from current capture and routed evidence. Rows may wrap and notifications omit operation text. Ask the user to inspect unresolved risks.
 5. Resolve your session's effective approval mode from host evidence, never member launch argv or event text. In verified auto mode, evaluate the risk and decide allow/deny; otherwise obtain the user's request-specific permission.
 6. Run the complete [`permission respond`](cli.md#permission-respond) command with actual IDs, epoch, token and decision under normal host authorization, or give it to the user. Unknown answer capability leaves manual input on the native surface.
 7. Inspect the response, native decision evidence, output/exit/error and resumed work; submission, decision, closure and execution are distinct. An uncertain response leaves the episode answered: confirm from a capture, and answer a new episode only after fresh inspection. A deny can end the member's turn (its backend note names the signal); once nothing ran, continue the member with a message.
-8. After closure the runner drains queued input and previews unprompted. Record each `input_delivery_result`, verify it and `cafleet input show INPUT_ID --json`, and follow [Reconcile generated input](#reconcile-generated-input).
+8. After closure the runner drains queued input and previews unprompted. Follow [Reconcile generated input](#reconcile-generated-input) for delivery results.
 
 A `question` event (`review_question`) differs in three steps: `permission inspect` lists answerable `supported_choices`; verified auto mode picks a listed choice as the backend note directs, otherwise the user chooses; `permission respond` takes `--choice CHOICE_ID` in place of `--decision`. With no listed choice, ask the user to answer on the native surface.
 
-A response answers one request and changes no persistent permission or host policy.
+A response answers one request through a tested profile plan and leaves host policy unchanged. Reinspect after keyboard or pointer input (terminal replies excluded) or a change in request, ownership, visibility, focus or answer plan. The token can change within an episode.
 
 ### Reconcile generated input
 
-Permission responses use the bundled profile's tested answer plan, never fallback. Keyboard or pointer input (terminal replies excluded) or a request/ownership/visibility change invalidates the token.
-
-Retain every `input_id` from stdout, queued results and uncertainty errors. Read its [`stop_cause`](cli.md#input-show-and-input-reconcile) with `cafleet input show INPUT_ID --json` and inspect the pane and the runner's composer diagnostic before selecting another key. An uncertain prompt or exec blocks the member's queue and previews until reconciliation.
+Record and [verify](#runtime-events) each `input_delivery_result`. Retain every `input_id` from stdout, events and uncertainty errors. Check the run, state and [`stop_cause`](cli.md#input-show-and-input-reconcile) with `cafleet input show INPUT_ID --json` and inspect the pane and composer diagnostic before selecting another key. An uncertain prompt or exec blocks the queue and previews until reconciliation.
 
 Only you record evidence-based `input reconcile`, for prompt and exec; its [CLI contract](cli.md#input-show-and-input-reconcile) owns the preconditions. Route a composer rule that never verifies empty as a bundled-profile defect. You never poll another member's inbox.
 
-Each event below starts with verifying it and recording the named fields.
+[Verify](#runtime-events) each event below and record the named fields.
 
 On `input_delivery_stalled` with `director_action.kind=review_stalled_delivery` (waiting `input_id`):
 
@@ -317,20 +304,20 @@ On `input_delivery_stalled` with `director_action.kind=reconcile_uncertain_input
 
 On `runner_degraded` with `cause.kind=event_rejected` (`rejected_kind`, `rejected_observed_at`, `error`), the runner replaced an event it could not store and kept working:
 
-1. Read `runtime.observation` and `runtime.diagnostics` from `member show MEMBER_ID --json`; `degraded` false confirms the runner still observes and delivers.
+1. Check `runtime.observation` and `runtime.diagnostics` with `member show MEMBER_ID --json`. Use [eligibility](cli.md#runtime-presentation) to check for remaining holds even when `degraded` is false.
 2. For `interaction_opened` or `interaction_closed`, capture the pane and ask the user through {decision_surface} to handle any visible request or question natively; CAFleet holds no interaction for it. For a rejected delivery event, read the `runtime.diagnostics` `event_writer` row naming the kind and `event_seq`, then inspect each `runtime.unresolved_input_ids` entry with `input show INPUT_ID --json`.
 
 When `member show` keeps reporting `degraded` with an open `gap_open_since`, or doctor reports `error` on `member.<id>.runtime`, the runner holds all generated input; follow that row's hint, replacing the member when it does not recover.
 
 ## Recovery
 
-Judge a member's runtime lost or unusable only from inbox, roster, `cafleet member capture` and artifact evidence; [`member show --json`](cli.md#member-show) reads stored runtime state and probes the runner.
+Establish loss or an unusable session from [stall evidence](#stall-response). [`member show --json`](cli.md#member-show) reads stored runtime state and probes the runner.
 
 Once evidence confirms a missing or dead pane, or an unusable-session replacement is authorized, run [Member Delete](#member-delete), then `cafleet member create` with a context-preserving prompt: assignment, full message IDs, completed and remaining work, artifacts and blockers. The replacement gets a new ID and its own ready gate. Preserve unknown process/receipt outcomes until evidence resolves them.
 
 For a multiplexer failure, diagnose the recorded placements and server before destructive recovery; registry existence proves no physical pane.
 
-When an OpenCode goal tool is missing or returns an `ok: false` naming `cafleet setup`, run `cafleet doctor` and route the `cafleet setup --coding-agent opencode` fix through the operator. Route a refused tool permission through the OpenCode overlay's Note → applies at rule, and surface any other `ok: false` text to the operator.
+For OpenCode goal tool failures follow [OpenCode Director launch and goal](coding-agents.md#opencode-director-launch-and-goal).
 
 ## Shutdown
 

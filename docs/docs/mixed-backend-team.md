@@ -37,17 +37,19 @@ Save this prompt as `/home/cafleet-demo/work/demo/.prompts/member.md` with a fre
 ```text
 You are an ordinary CAFleet member.
 ROLE DEFINITION: Open /home/cafleet-demo/.claude/skills/cafleet/SKILL.md at the "Member" section before any other action. Use a non-shell text reader when available.
-Resolve your CODING AGENT heading in /home/cafleet-demo/.claude/skills/cafleet/coding-agents.md, then load cafleet from /home/cafleet-demo/.claude/skills through your backend's loader. Reuse sections the loader supplied. Follow the Member section for BASE and command execution, and honor host prerequisites before dependent actions.
+Resolve your CODING AGENT heading in /home/cafleet-demo/.claude/skills/cafleet/coding-agents.md, then load cafleet through your backend's loader. For absolute-path loading read /home/cafleet-demo/.claude/skills/cafleet/SKILL.md. Reuse supplied sections and follow Member for BASE, broker and command procedures.
 FLEET ID: {fleet_id}
 DIRECTOR MEMBER ID: {director_member_id}
 YOUR MEMBER ID: {member_id}
 BASE: /home/cafleet-demo/work/demo
 CODING AGENT: {coding_agent}
 DATABASE URL: {database_url}
-Send ready as your first operational broker command. Use separate shell invocations and append --database-url with the rendered value to each command when the database is non-default.
+Honor the session's host rules and route missing prerequisites before dependent work.
+Send ready as your first operational broker command. Run each command separately. If DATABASE URL is other than default, append --database-url with its rendered value to every cafleet command.
 cafleet message send --from-member-id {member_id} --to-member-id {director_member_id} "ready"
 
-Read the body after the first " | body: " or use cafleet message show MESSAGE_ID --json for a fetch notice. Use the same database throughout.
+If the role file or heading is unavailable, complete the handshake, send role-unavailable path=<absolute-path> heading=<title> and hold work until the Director resolves it.
+Keep the editor clear for automatic delivery of your assignment.
 ```
 
 ```bash
@@ -64,7 +66,7 @@ A successful send returns the stored message ID in the text message header or in
 
 ### Receive results
 
-A bound Director receives messages oldest first, even after the last member exits. Read the [inline body or fetch notice](concepts/members.md#pane-size). In a direct session or when automatic delivery is unavailable, retrieve pending messages with the Director ID.
+Read the [inline body or fetch notice](concepts/members.md#pane-size). When delivery is held or unavailable, use the original Director ID and database for [manual polling](concepts/director.md#manual-polling).
 
 ```bash
 cafleet message poll 2 --json
@@ -72,11 +74,9 @@ cafleet message poll 2 --json
 
 Record each message's ID, sender, required action and artifact pointers. Keep deferred questions and approvals in host-owned task state. For a missing message or text left in the editor, follow [generated input recovery](concepts/members.md#deliver-generated-input).
 
-Keep the editor clear between turns. The oldest queued message precedes newer ones. If the Director session ends, use its original ID and database for [manual polling](concepts/director.md#manual-polling).
-
 ### Handle an observed permission request
 
-Handle the request as [Consume a runtime event](concepts/members.md#consume-a-runtime-event) describes. The Director decides allow or deny itself only when its own session runs in verified auto mode, otherwise it obtains your permission; without answer coverage the request is answered manually on the member's native surface.
+Follow [Consume a runtime event](concepts/members.md#consume-a-runtime-event) to verify and answer the request and check the result.
 
 ### Run a command for a member
 
@@ -86,7 +86,11 @@ A member can ask `Need to run: mise //:test. My harness denied it.` Authorize an
 cafleet member exec 3 --from-member-id 2 "mise //:test"
 ```
 
-The CLI returns submission metadata. Inspect the native command and result:
+Keep the input ID from the submission report. For example, if the ID is `17`, inspect the receipt and the actual command output separately.
+
+```bash
+cafleet input show 17 --json
+```
 
 ```bash
 cafleet member capture 3 --lines 80
@@ -98,11 +102,11 @@ Once the command has finished, explicitly continue a member that has not resumed
 cafleet member prompt 3 --from-member-id 2 "Use the native command output and continue your assignment."
 ```
 
-Inspect failed or uncertain input before authorizing any retry. [Command routing](concepts/members.md#command-routing) explains the evidence boundary.
+For a failed or uncertain attempt, inspect the pane and [resolve the receipt](concepts/members.md#explicit-prompts-and-commands) before authorizing a retry.
 
 ### Close the fleet
 
-Complete approval gates and delete the fleet. See [teardown](concepts/members.md#teardown) for the effect on remaining members.
+While the Director is active, poll for outstanding replies, recover missing messages by ID and resolve pending work and approvals. Then [close the fleet](concepts/members.md#teardown).
 
 ```bash
 cafleet fleet delete 1
@@ -112,7 +116,7 @@ cafleet fleet delete 1
 cafleet fleet list
 ```
 
-Fleet deletion retains history, and pending messages stay available for later reads. When `cafleet fleet delete` exits 1, resolve the reported cause and rerun it. Limit cleanup to the team you own.
+After deletion, read retained history by known ID with `cafleet message show 93 --json`. If deletion exits 1, resolve the reported cause and rerun it. Limit cleanup to the team you own.
 
 ## Backend variations
 

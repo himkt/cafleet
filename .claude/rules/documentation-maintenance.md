@@ -106,35 +106,23 @@ Use the raw `<code>` entity form above for literal pipes, as established by rend
 
 Write CAFleet base instructions so they read the same on every backend: family `SKILL.md` files, workflow bodies, roles, and shared reference pages prescribe neutral behavior and point to the relevant runtime overlay.
 
-### Where backend specifics live
+Use the [Template](#template) for each backend in [coding-agents.md](../../assets/skills/cafleet/coding-agents.md). Link shared supervision and [model selection](../../assets/skills/cafleet/director.md#model-selection) to their owners.
 
-`assets/skills/cafleet/coding-agents.md` is the canonical backend reference. Each self-contained backend section contains these five subsections in order:
+Only [cafleet-model-list-refresh](../skills/cafleet-model-list-refresh/SKILL.md) updates catalogs, provenance and context notes, canonical Role defaults and the shared freshness date. Refresh model data from official sources at least every 30 days. Preserve that date during structural edits.
 
-1. **Runtime bindings**: the five runtime placeholders for decision surface, permission flags, pane title, skill loader, and effort levels.
-2. **Role defaults**: the concrete model and effort assignments for reviewers and other members; models come from the backend catalog (or are `—` when the backend has no maintained catalog) and effort matches its runtime capability.
-3. **Model catalog**: exact spawn tokens, aliases, reviewed capability classes/order, prices, context notes, and official provenance.
-4. **Note → applies at**: constraints bound to their tokens and consuming instructions.
-5. **Role eligibility**: a `Role | Eligible | Basis` table with a Director row and a Member row. Basis carries each requirement's source and checked native version plus the runtime caveats an agent acts on, while the evidence prose lives in `SPEC.md` § Role eligibility.
-
-Backend-specific `####` subsections, such as a Director launch and goal recipe, may follow Note → applies at and precede Role eligibility. Add a backend by copying the Template in this rule and supplying all five subsections. Keep each section complete for its own backend, with shared policy and supervision linked to their authoritative homes. Keep model selection policy and the procedures it triggers in `assets/skills/cafleet/director.md` under Model selection. The `cafleet-model-list-refresh` skill exclusively maintains model catalogs, provenance/context notes, canonical Role defaults and shared freshness metadata from official sources, refreshing model data at least every 30 days. Runtime documentation maintenance owns Runtime bindings, bound runtime notes, Role eligibility and worked resolutions, and re-checks eligibility whenever a bundled profile or `Evidence:` line changes; structural reorganization preserves the model freshness date.
+Runtime documentation owns bindings, bound notes, worked resolutions and role eligibility. Whenever a bundled profile or supporting evidence changes, recheck both roles through the [contributor procedure](../../docs/docs/contributing.md#extend-a-coding-agent-backend), including Director delivery probes on both multiplexers. Verify extension goals live against the [goal requirement](../../SPEC.md#goal-requirement). Keep dated evidence in the candidate design, publish verdicts and goal mechanisms in [SPEC §6.7](../../SPEC.md#role-eligibility), declare the frontend and exact version in `director_pty` and give installed agents actionable caveats in the Template’s Role eligibility Basis cells.
 
 ### How the base and overlay connect
 
 Members open their assigned role section first. Each reader resolves the executing backend before applying its bindings. Reuse sections loaded earlier in the same workflow. Link `coding-agents.md#<name>`, substituting the reader's concrete backend anchor when used. The reader resolves the overlay with the procedure in `assets/skills/cafleet/SKILL.md` § Resolve your overlay, which owns the subject selection, materialization, note application, emission self-check and documented neutral defaults. Report a missing required supported-backend section, malformed table, or broken reference as a documentation defect.
 
-State shared operational facts in each home for its audience.
-
-### Director verdict changes
-
-To change a backend's Director verdict, a maintainer re-runs the Director requirements in `SPEC.md` §6.7 Role requirements for an installed native version. The goal requirement needs native goal lifecycle controls from official documentation or installed help, or a CAFleet extension verified live against the extension-goal minimum bar. The PTY delivery requirement needs the bundled profile's `director_pty` capability, matching frontend and native version, and a Director PTY probe under both multiplexers. Record each requirement row's source, version and date in `SPEC.md` § Role eligibility and derive its `verdict` row, then update the backend's skill Role eligibility Eligible and Basis cells.
-
 ### Template
 
-Add a `## <name>` backend with every subsection below. Fill every value, keep runtime bindings as short noun phrases, and bind each caveat to its token and consuming instruction. Shared selection and supervision policy stays at its linked owner.
+Add a self-contained `## <name>` section with the following subsections in order. Put optional backend-specific `####` recipes between Note → applies at and Role eligibility.
 
 #### Runtime bindings
 
-Supply all five tokens: `{decision_surface}` (recorded user-reaction surface; members relay), `{permission_flags}` (omitted launch-policy flags, the default mode and its `auto`/`manual` class, and explicit-selection behavior), `{pane_title}` (title mechanism or no analog), `{skill_loader}` (supported loader or complete absolute-path reads), and `{effort_levels}` (accepted values/flag or unsupported).
+Use short noun phrases for `{decision_surface}` (recorded user-reaction surface; members relay), `{permission_flags}` (omitted launch-policy flags, the default mode and its `auto`/`manual` class, and explicit-selection behavior), `{pane_title}` (title mechanism or no analog), `{skill_loader}` (supported loader or complete absolute-path reads), and `{effort_levels}` (accepted values/flag or unsupported).
 
 #### Role defaults
 
@@ -142,7 +130,7 @@ Set `{reviewer_model}` and `{other_model}` to catalog tokens or aliases. A backe
 
 #### Model catalog
 
-List exact spawn tokens, valid aliases, reviewed most-to-least capability ordering, classes, and standard provider USD/MTok input/output prices. Include relevant context windows and availability constraints, required prefixes and official pricing/availability/configuration sources. Follow the freshness contract and [Director policy](../../assets/skills/cafleet/director.md#model-selection). A backend without a maintained catalog states "No maintained catalog", its `--model` pass-through rule and the source of the operator's configured default instead.
+List exact spawn tokens, valid aliases, reviewed most-to-least capability ordering, classes, and standard provider USD/MTok input/output prices. Include relevant context windows and availability constraints, required prefixes and official pricing/availability/configuration sources. Follow the [refresh policy](#coding-agent-overlay) and [Director policy](../../assets/skills/cafleet/director.md#model-selection). A backend without a maintained catalog states "No maintained catalog", its `--model` pass-through rule and the source of the operator's configured default instead.
 
 #### Note → applies at
 
@@ -150,4 +138,4 @@ Use a `Note | Applies at` table, one caveat per row. Every Applies-at cell names
 
 #### Role eligibility
 
-Use a `Role | Eligible | Basis` table with one Director row and one Member row. The Director row is `yes` only when [Role requirements](../../SPEC.md#role-requirements) establishes both `goal` and `PTY delivery`. Its Basis names the `goal` source (`native` or `extension`), each checked native version and every runtime caveat an agent acts on; a `no` names each unmet requirement with "not established" or the observed failure. The Member row's Basis names its bundled profile and runtime caveats instead of listing its capabilities. `SPEC.md` § Role eligibility carries the per-requirement rows with their mechanism, native version and check date.
+Use a `Role | Eligible | Basis` table with one Director row and one Member row. Set Eligible to `yes` only when all [role requirements](../../SPEC.md#role-requirements) hold. For `no`, name each unmet requirement and its observed failure or mark it "not established". Give the Director’s goal source (`native` or `extension`) and checked native versions, and the Member’s bundled profile. Include runtime caveats that affect agent actions for each role.

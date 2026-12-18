@@ -577,7 +577,7 @@ The shared-server body names both multiplexers because a shared server's environ
 `cafleet fleet delete FLEET_ID [--json]` ends every active ordinary member that owns a concrete pane, then deregisters the fleet. It retains messages and is idempotent; an unknown ID fails with `fleet 'X' not found.`, exit 1. One five-second operation budget applies, extended by the time spent waiting for the fleet layout lock.
 
 1. **Lock.** Lock every active concrete placement in sorted key order and revalidate the placement set, retrying contention every 50 milliseconds; a set change releases every acquired lock and restarts within the same deadline. Contention until the deadline releases every acquired lock, leaves every pane and registry row unchanged and exits 1 with `fleet ID pane input remained busy for 5 seconds at member MEMBER_ID; fleet was not deleted.` After all pane locks, acquire the fleet layout lock once within the layout lock wait (60 s) (§6.5 Fleet window layout), moving the deadline later by the wait's duration; expiry exits 1 with the fleet delete busy error (§6.3 Error Messages) and leaves every member unchanged.
-2. **End members.** Under the held locks, end each active ordinary member with a concrete pane, in lock-key order, through the `member delete` procedure with the held layout lock: runner shutdown when its recorded owner is alive and recovery for a wrapped member, pane close in the placement's recorded window, that member's deregistration, then optional layout restoration of that window. The root Director's pane stays open.
+2. **End members.** Under the held locks and shared deadline, apply the concrete cleanup procedure in § `member delete` to each active ordinary member with a concrete pane, in lock-key order. Keep the root Director's pane open.
 3. **Deregister the fleet.** One transaction revalidates the remaining concrete placement set, stamps deletion, clears any launch binding and its diagnostic sample, deregisters the remaining active members (the root Director and members with pending placement) and removes their placements. The unbound wrapper continues to run and can register another fleet.
 
 The first member cleanup failure stops the command before fleet deregistration. Previously ended members stay deregistered with closed panes. The failing member retains any shutdown, recovery or pane-close effect achieved before its error (§ `member delete`). Later members have received no cleanup effects. The command exits 1 with `fleet ID was not deleted: member MEMBER_ID: CAUSE. Members already deleted: IDS.`, where `CAUSE` is the member deletion cause with every trailing `.` of its last line removed, retaining internal lines, and `IDS` joins the already ended member IDs in lock-key order with `, `, or renders `none`. A placement-set change after cleanup began exits 1 with `fleet ID placement or runtime ownership changed during cleanup; fleet was not deleted.` A retry resumes with the remaining registered members.
@@ -686,17 +686,15 @@ A preset or extension check reports the first matching state:
 
 `cafleet message send --from-member-id ID --to-member-id ID (TEXT | --file PATH) [--json]`
 
-Resolve the complete body, including a `--file -` stdin wait, before starting the five-second persistence budget. In the broker transaction, resolve the active sender, require its live fleet, resolve the active destination, and require both members to belong to that fleet (§6.2 Messaging). Persist one point-to-point delivery, with self-sends marked `manual_only` at creation. The command returns after the database commit. The recipient runner or the recipient's `message poll` owns delivery.
-
-JSON is `{message}`. Storage failure before commit exits 1 with its cause.
+Resolve the complete body, including any `--file -` stdin wait, before starting the five-second persistence budget. Apply §6.2 Messaging and emit the committed record (§ Output shapes). A storage failure before commit exits 1 with its cause. Delivery proceeds independently (§6.6 Receiving and pane input).
 
 ##### `message poll`
 
-`cafleet message poll MEMBER_ID [--json]` consumes queued and manual-only rows through §6.2 Messaging in one write transaction under the ordinary database timeout. An unknown or inactive member exits 1 with `Member ID not found`. After commit, emit the post-consumption records in transaction selection order, as the JSON array or the text envelopes (§6.4 Text-mode projection). An empty inbox prints `[]` (text: `No messages found.`) and exits 0. A stdout failure after commit leaves the returned rows consumed and readable through `message show`.
+`cafleet message poll MEMBER_ID [--json]` applies §6.2 Messaging under the ordinary database timeout. An unknown or inactive member exits 1 with `Member ID not found`. After commit, emit the post-consumption records in transaction selection order, as the JSON array or the text envelopes (§6.4 Text-mode projection). An empty inbox prints `[]` (text: `No messages found.`) and exits 0. A stdout failure after commit leaves the returned rows consumed and readable through `message show`.
 
 ##### `message show`
 
-`cafleet message show MESSAGE_ID [--json]` returns one full record in any state and changes no state; it is the recovery read for a consumed body. Existence is the read guard.
+`cafleet message show MESSAGE_ID [--json]` returns the full record in any state (§6.2 Messaging). The message ID alone suffices to recover a body.
 
 #### `cafleet member` — Member Lifecycle + Pane Interaction
 
@@ -706,7 +704,7 @@ For prompt and exec, first validate the line, then resolve the active member, re
 
 ##### `member create`
 
-Register a member **and** spawn its coding-agent pane. A fleet has exactly one root Director, so the command takes no identity or override flag: it first resolves the acting Director from `fleets.director_member_id`, before registration, and uses that id for backend inheritance and spawn-prompt substitution. Per-backend child argv and omitted permission defaults are in §6.7 Per-backend spawn argv (exact, token-by-token).
+Register a member **and** spawn its coding-agent pane. A fleet has exactly one root Director, so the command takes no identity or override flag: it first resolves the acting Director from `fleets.director_member_id`, before registration, and uses that id for backend inheritance and spawn-prompt substitution. §6.7 Per-backend spawn argv (exact, token-by-token) specifies the child arguments.
 
 | Argument | Required | Notes |
 |---|---|---|
@@ -785,7 +783,9 @@ Once the runner reports `started` under the matching identity, creation removes 
 
 For the concrete branch, resolve the fleet multiplexer. After the pane lock, acquire the fleet layout lock within 60 seconds (§6.5 Fleet window layout) and hold it through deregistration and layout restoration. Extend the deletion deadline by the layout wait duration. Expiry exits 1 with the layout busy error (§ Error Messages) and leaves the run, pane and row unchanged.
 
-Revalidate the concrete member and run before cleanup. For a non-terminal run whose recorded owner is alive, request shutdown under that run identity and require completed cleanup (§6.9 Storage pressure and durability boundary). If that owner exits before the shutdown exchange connects, report the connection cause and leave the member registered. A retry with a dead owner goes directly to recovery and records its loss. For a recorded run, re-read and verify its identity, then complete recovery within the remaining deadline.
+Revalidate the concrete member and run before cleanup. Request shutdown only for a non-terminal run with a live recorded owner. Require a successful reply confirming complete cleanup. A refused shutdown, a failed connection (including an owner exit before connection) or incomplete cleanup stops deletion before pane close and leaves the member registered. Report the cause. A retry checks liveness again.
+
+For every recorded run, re-read and verify its identity, then require successful recovery within the remaining deadline (§6.9 Storage pressure and durability boundary). An unresolved owner stops deletion before pane close.
 
 Revalidate before closing the pane. Pass the recorded `mux_window_id` and close outside a SQLite write transaction while holding both locks. After a successful close, revalidate and deregister atomically. Finalization uses the later of the operation deadline and one second after finalization begins. Follow mandatory finalization with optional restoration of the recorded window within the operation deadline (§6.5 Delete-time pane layout).
 
@@ -806,7 +806,7 @@ Text output is three lines: `Member deleted.`, `  member_id: <member-id>` and ` 
 
 ##### `member show`
 
-`cafleet member show MEMBER_ID [--json]` resolves the active member (`Member <member-id> not found`), then applies the live-fleet checks of § `member list` to its fleet before reading its runtime; it reads any active registry entry (root Director included), with no multiplexer requirement. Text is the compact one-line row `ID NAME STATUS window=WINDOW` (§6.3 Member list output); an ordinary member's row appends the runtime text line, and the root Director's stays its registry row. The `--json` payload is the detailed view, including `kind` (`director` / `member`, §5.4 Member kind discriminator), the placement object and the appended runtime summary (§6.3 Runtime presentation).
+`cafleet member show MEMBER_ID [--json]` resolves the active member (`Member <member-id> not found`), then applies the live-fleet checks of § `member list` to its fleet before reading its runtime; it reads any active registry entry (root Director included), with no multiplexer requirement. The first line follows § Output shapes and § Member list output. Append the runtime line only for a recorded run. The `--json` payload is the detailed view, including `kind` (`director` / `member`, §5.4 Member kind discriminator), the placement object and the appended runtime summary (§6.3 Runtime presentation).
 
 After its registry read, member show probes the ordinary member's runner through its control socket health request under a one-second deadline when the run's status is `running` or `degraded`, and reports the outcome in the four member-show runtime keys (§6.3 Runtime presentation). A failed probe is reported in those keys and leaves the exit status 0.
 
@@ -901,7 +901,7 @@ A missing member or placement, a pending pane (§6.3 Error Messages) and a nativ
 - `--lines`: Number of trailing lines to capture (default: **20**). Parsing accepts any 64-bit signed integer; §6.5 Capture windowing rejects a value below 1. Every failure of the capture call, that rejection included, exits 1 as `capture failed: <cause>`; an earlier failure to resolve the fleet's multiplexer, such as `tmux binary not found on PATH`, keeps its own text and precedes the `--lines` check.
 - `--ansi`: Preserve ANSI escapes in the raw capture. The default strips ANSI escapes and cleans carriage-return redraws.
 
-Output shapes: §6.3 Output shapes; target resolution: §6.3 Member targeting and key delivery. A pending placement is a hard error (§6.3 Error Messages).
+Resolve the active member, including a root Director, then require a concrete pane (§ Error Messages). Resolve the fleet's multiplexer before calling capture (§6.5 Capture windowing). Render the result per § Output shapes.
 
 JSON stamps `captured_at` from the local UTC clock at the capture read boundary and sets `content_sha256` to the lowercase SHA-256 hex of the exact emitted `content`'s UTF-8 bytes, including Unicode and empty captures: the ANSI-stripped, carriage-return-defragmented string by default, or the ANSI-preserving string with `--ansi`, with no later normalization. Capture content is never stored in SQLite. Text capture prints content without adding a newline.
 
@@ -920,7 +920,7 @@ Member create and event show use that runtime object. Member list uses its roste
 
 `visibility` is `visible`, `obscured`, `not_visible` or `unknown`. `eligibility` is the string `composer_empty` or `hold:<reason>`, where `<reason>` is `candidate`, `interaction`, `unknown`, `geometry`, `observer_unavailable` or `gap`; doctor member rows use the same rendering. `hold:geometry` is an unrecognized screen on a pane below the profile's minimum size (§6.9 Composer geometry and fit). `geometry` is null when the run's profile declares no composer geometry, and otherwise has ordered keys `rows,columns,min_rows,min_columns,below_minimum`: the live PTY size, the profile minimums and `rows < min_rows || columns < min_columns`, a health reply contradicting which is a failed probe. `below_minimum` follows the live size, so it clears when the pane grows. `degraded` is a boolean, and `diagnostic` is the observation failure code, `sink_unavailable` while the event writer is degraded, or null; it is non-null whenever `degraded`, and a health reply that is `degraded` without it is a failed probe. `writer_diagnostic` is the event writer's sanitized failure text, non-null only when `degraded`, and `gap_open_since` is the RFC 3339 start of a pending observation gap, non-null only with `hold:gap` and `degraded`. A gap recorded after the native child exits has no pending start, so it reports `hold:gap`, `degraded` and a null `gap_open_since`. `pending_count` and `gap_count` are the runner's uncommitted-transition and observation-gap counters.
 
-Wrapped create/show prints its `ID NAME backend=AGENT pane=PANE` or `ID NAME STATUS` row and appends `Runtime: run=RUN_ID mode=MODE status=STATUS coverage=COVERAGE`. Member show's line appends ` observation=STATE`, followed by ` degraded` when the observation is degraded:
+For a recorded run, `member create` and `member show` follow the first line (§ Output shapes, § Member list output) with `Runtime: run=RUN_ID mode=MODE status=STATUS coverage=COVERAGE`. Member show's line appends ` observation=STATE`, followed by ` degraded` when the observation is degraded:
 
 | Probe outcome | `STATE` |
 |---|---|
@@ -933,9 +933,9 @@ When `geometry.below_minimum` is true, the line then appends ` geometry=ROWSxCOL
 
 #### Runtime event and input commands
 
-`cafleet event show EVENT_ID [--json]` returns ordered `event,notification_state,message_id,archive_reason,run,interaction`. `input_delivery_result` and `input_delivery_stalled` expose their complete receipt/recovery fields (§6.9 Input delivery result event; §6.9 Input delivery stalled event). The event is the complete versioned runtime payload (§6.9 Persistence, notification and read interfaces), run is the current runtime summary, and nullable interaction contains the stored interaction fields in the interaction field order below. Text is `Event: EVENT_ID run=RUN_ID seq=EVENT_SEQ kind=KIND notification=STATE message=MESSAGE_ID` followed by the runtime summary line and `Interaction: INTERACTION_ID classification=CLASS closed_at=TIMESTAMP close_reason=REASON` when linked.
+`cafleet event show EVENT_ID [--json]` returns ordered `event,notification_state,message_id,archive_reason,run,interaction`. `input_delivery_result` and `input_delivery_stalled` expose their complete receipt/recovery fields (§6.9 Input delivery result event; §6.9 Input delivery stalled event). The event is the complete runtime payload (§6.9 Persistence, notification and read interfaces), run is the current runtime summary, and nullable interaction contains the stored interaction fields in the interaction field order below. Text is `Event: EVENT_ID run=RUN_ID seq=EVENT_SEQ kind=KIND notification=STATE message=MESSAGE_ID` followed by the runtime summary line and `Interaction: INTERACTION_ID classification=CLASS closed_at=TIMESTAMP close_reason=REASON` when linked.
 
-`cafleet input show INPUT_ID [--json]` and `cafleet input reconcile INPUT_ID --from-member-id DIRECTOR_ID --disposition DISPOSITION --evidence-ref REFERENCE [--json]` return `{input}` with the durable row ordered `input_id,run_id,operation_key,kind,payload_digest,state,created_at,updated_at,disposition,evidence_ref,delivery,deferred_at,defer_reason,stop_cause`. `delivery` is the ordered `status,method,reason` projection of the stored receipt (§6.9 Delivery reporting); `deferred_at` and `defer_reason` are null together unless the runner queued the input. `stop_cause` is the cause the runner recorded when the input stopped as `uncertain` (§6.9 Stop cause), retained through settlement, or null when no cause was recorded. Text is `Input: INPUT_ID run=RUN_ID kind=KIND state=STATE disposition=DISPOSITION`.
+`cafleet input show INPUT_ID [--json]` and `cafleet input reconcile INPUT_ID --from-member-id DIRECTOR_ID --disposition DISPOSITION --evidence-ref REFERENCE [--json]` return `{input}` with the durable row ordered `input_id,run_id,operation_key,kind,payload_digest,state,created_at,updated_at,disposition,evidence_ref,delivery,deferred_at,defer_reason,stop_cause`. `delivery` follows §6.9 Delivery reporting. `deferred_at` and `defer_reason` are null together unless the runner queued the input. `stop_cause` is the cause the runner recorded when the input stopped as `uncertain` (§6.9 Stop cause), retained through settlement, or null when no cause was recorded. Text is `Input: INPUT_ID run=RUN_ID kind=KIND state=STATE disposition=DISPOSITION`.
 
 Reconciliation is Director-owned. CLI disposition tokens are `submitted`, `not-submitted` and `abandoned-uncertain`, persisted with underscores as defined by the receipt contract (§6.9 Durable input receipts and settlement). Require a nonempty evidence reference. A settled ordinary receipt with the same disposition returns its original row and evidence reference before live work; a conflicting disposition fails unchanged. Settlement sends no input and establishes no native command result. One original five-second budget covers the pane wait, current-owner synchronization, supplied-connection SQL and socket exchange. Owner synchronization and CAS settlement follow §6.9 Durable input receipts and settlement; uncertainty persists while the owner is unreachable or an active writer cannot be ruled out.
 
@@ -1344,7 +1344,7 @@ Both roles hold messages behind a draft or interaction. Apply §6.9 Recipient PT
 
 Explicit prompt or exec fallback can interrupt a turn or dismiss an undetected dialog. Input arriving between the final observation and a write can change what the native application receives.
 
-Screen evidence of editor release can match both manual clearing and native acceptance. A message marked `sent` records a complete text write. The native host controls submission and execution.
+Screen evidence of editor release can match both manual clearing and native acceptance. §6.9 Message accounting records PTY writes. The native host controls submission and execution.
 
 #### Multiplexer context
 
@@ -1551,9 +1551,9 @@ spawn or a delete.
 
 ### 6.6 Receiving and pane input
 
-A member runner services only its own inbox. A live bound Director with a matching launch profile services the Director inbox even with no live members. Bare, detached and unsupported Directors poll manually. Self-sends are poll-only.
+A member runner services only its own inbox. A live bound Director with a matching launch profile services the Director inbox even with no live members. Bare, detached and unsupported Directors poll manually.
 
-Interpret the received form under §6.5 Push notifications. Manual polling consumes queued and manual-only rows under §6.2 Messaging. A sent row remains readable by ID.
+Interpret previews under §6.5 Push notifications. Use §6.3 `message poll` for pending messages and §6.3 `message show` to recover a body by ID.
 
 ### 6.7 Coding-agent backends
 
@@ -1565,7 +1565,7 @@ Resolve the backend by exact token in registry order: `claude`, `codex`, `openco
 
 A Director backend qualifies when it supplies both goal lifecycle controls and verified PTY delivery. Determine each capability independently.
 
-A Member backend qualifies when it has a runner-compatible PTY lifecycle, a declaration of detection coverage and a default launch mode classified as `auto` or `manual`. The bundled profile must detect every approval form that the default mode can render outside the profile's documented layout limits and provide a request-bound allow and deny answer for each. A default mode with no approval form satisfies the approval requirement without request rules. An approval form blocks the member on a native permission decision. Questions and startup dialogs are separate interaction classes. A form outside the matching layouts, such as a clipped operation or a pane below the rule's minimum size, can be answered on the original native surface.
+A Member backend qualifies when it has a runner-compatible PTY lifecycle, a declaration of detection coverage and a default launch mode classified as `auto` or `manual`. The bundled profile must detect every approval form that the default mode can render within the profile's documented layout limits and provide a request-bound allow and deny answer for each. A default mode with no approval form satisfies the approval requirement without request rules. An approval form blocks the member on a native permission decision. Questions and startup dialogs are separate interaction classes. A form outside the matching layouts, such as a clipped operation or a pane below the rule's minimum size, requires a manual answer on the original native surface.
 
 A backend's eligibility describes supported roles. Per-run coverage and delivery depend on the loaded profile, host state and geometry. If a Member backend launches without its profile, record `coverage=unknown`. Optional detection, composer and answer capabilities are declared independently. Use §6.9 Delivery method and interaction priority for ordinary input when a capability is absent. Use §6.9 Request-bound permission responses for a detected request with an applicable answer plan.
 
@@ -1613,9 +1613,9 @@ The PTY runner starts the resolved native executable as `argv[0]` (§6.9 Native 
 
 | Backend | Tokens after `argv[0]` |
 |---|---|
-| `claude` | `--permission-mode`, `MODE`, `--prompt-suggestions`, `false`, `--allowedTools`, `Bash(cafleet message *)`, `--name`, `DISPLAY_NAME`. Omitted mode is `auto`. |
-| `codex` | `--no-daemon`, then `--approve-for-me` for omitted mode or explicit `approve-for-me`. For explicit `on-request` or `never`, append `--ask-for-approval`, `MODE`, `--sandbox`, `workspace-write` instead of the single approval flag. |
-| `opencode` | `mini`, `--standalone`, `--agent`, `MODE`. Omitted mode is `cafleet-ask`. |
+| `claude` | `--permission-mode`, `MODE`, `--prompt-suggestions`, `false`, `--allowedTools`, `Bash(cafleet message *)`, `--name`, `DISPLAY_NAME`. |
+| `codex` | `--no-daemon`, then `--approve-for-me` for resolved mode `approve-for-me`. For `on-request` or `never`, append `--ask-for-approval`, `MODE`, `--sandbox`, `workspace-write` instead of the single approval flag. |
+| `opencode` | `mini`, `--standalone`, `--agent`, `MODE`. |
 
 Next append the model pair if supplied, then the effort tokens if supplied, then the rendered prompt. For Claude and Codex the prompt occupies one positional token. For OpenCode append `--prompt` followed by the prompt token. Omit all tokens for an absent model or effort. Preserve each token literally, including the Claude allow rule and any whitespace in the prompt. Claude's `--name` ends its variadic `--allowedTools` argument before the prompt.
 
@@ -1721,13 +1721,13 @@ Select the database independently of backend configuration (§6.3 Database selec
 
 `cafleet member create --permission-mode <MODE>` selects a launch policy. Resolve the coding-agent backend first, validate `MODE` against that backend's typed launch-policy catalog, then allocate the member or pane. An omitted value selects the backend default below; an empty, unsupported or unavailable explicit value fails with usage exit `2`, naming the backend and supported choices. Selection is launch-only and is independent of Director policy; it introduces no fleet inheritance, environment default or live policy mutation.
 
-| Backend | Ordered choices (mode and class) | Default mode | Selection mapping |
-|---|---|---|---|
-| `claude` | `default` manual, `manual` manual, `dontAsk` auto, `acceptEdits` manual, `auto` auto, `bypassPermissions` auto, `plan` manual | `auto` | The native permission-mode value through `--permission-mode`. |
-| `codex` | `on-request` manual, `never` auto, `approve-for-me` auto | `approve-for-me` | `on-request` and `never` map to `--ask-for-approval MODE --sandbox workspace-write`. `approve-for-me` maps to the single `--approve-for-me` flag, which selects the workspace-write sandbox. |
-| `opencode` | `cafleet` auto, `cafleet-ask` manual | `cafleet-ask` | `--agent MODE` selects the preset of that name. |
+| Backend | Ordered choices (mode and class) | Default mode |
+|---|---|---|
+| `claude` | `default` manual, `manual` manual, `dontAsk` auto, `acceptEdits` manual, `auto` auto, `bypassPermissions` auto, `plan` manual | `auto` |
+| `codex` | `on-request` manual, `never` auto, `approve-for-me` auto | `approve-for-me` |
+| `opencode` | `cafleet` auto, `cafleet-ask` manual | `cafleet-ask` |
 
-Use the table's backend order for help and its left-to-right mode sequence for help, usage errors and catalog iteration. Use the class for operator guidance. The chosen mode determines native argv and the recorded launch intent.
+Use the table's backend and mode order for §6.3 Help text and catalog iteration. The class describes operator interaction. The resolved mode selects the permission arguments in §6.7 Per-backend spawn argv (exact, token-by-token).
 
 | Class | Definition |
 |---|---|
@@ -1736,13 +1736,11 @@ Use the table's backend order for help and its left-to-right mode sequence for h
 
 Claude `dontAsk` denies tools that are not pre-approved without prompting, Claude `bypassPermissions` allows without prompting, and Codex `never` returns failures without asking, so each is a fixed policy. Claude `acceptEdits` and `plan` still prompt. When an approval prompt that the run's bundled profile covers appears in a member pane, the runner reports it as `interaction_opened`, and the Director answers it with a single-request allow or deny through the permission commands (§6.3 Permission commands).
 
-The omitted Claude and Codex selections are each backend's native automatic approval mode: an automatic reviewer decides the operations that no native rule settles, and a refused operation returns to the member, which routes it to the Director like any denial. A native version that rejects `auto` or `--approve-for-me` exits immediately with `runner_exited` (below).
-
-Apply the registry to every native version. Preserve the requested spelling of a Claude mode, including `manual` and `default`, in argv and launch intent. Codex `on-request` and `never` inherit the user's configuration, including `approvals_reviewer`. OpenCode presets apply the permission rules described in §6.7.
+Apply the registry to every native version. Preserve the requested spelling of a Claude mode, including `manual` and `default`. Codex `on-request` and `never` inherit the user's configuration, including `approvals_reviewer`. OpenCode presets follow §6.7 opencode preset. Route refused operations to the Director (§ Director consumption and continuation).
 
 Creation success establishes that the child was spawned, not that its native policy was accepted. A fast native exit after spawning, including policy rejection, produces `runner_exited` with the actual code/signal and a Director inbox event; the runner preserves the chosen mode rather than retrying with another one. An error from the spawn operation itself still fails creation and follows compensation. There is no post-spawn liveness window.
 
-Record `requested_mode` as nullable text, `resolved_mode` as required text, `mode_source` as `default` or `explicit`, and the exact non-secret permission/sandbox argv in the run record. These fields state launch intent:
+Record the supplied mode as `requested_mode` with `mode_source=explicit`, even when it equals the default. Omission records `requested_mode=null` and `mode_source=default`. In both cases record the effective selection in `resolved_mode` and the exact non-secret permission and sandbox tokens in `permission_argv_json`. Examples of this launch intent follow.
 
 | Selection | `requested_mode` | `resolved_mode` | `mode_source` | `permission_argv_json` |
 |---|---|---|---|---|
@@ -2073,7 +2071,7 @@ The semantic fingerprint of an interaction or `permission_continuation` observat
 
 **Composer-text extraction.** Apply steps 1–7 to the `composer.text` rule set. Require one matching rule before the cursor-free observation reduction and priority filter. Use its region and the profile's extraction rules (§ Composer-text extraction). Whole-editor inspection classifies a suggestion only from a complete editor that meets the suggestion conditions (§ Whole-editor inspection). In an editor containing typed text, preserve the entire visible mixed payload, including cells that carry a suggestion style.
 
-**Answer matching** applies to a `complete` observation only. For each answer whose `request_rule_id` is the observed rule, focused-choice resolution reads the answer's focus matcher: `marker` selects the one choice whose label matched on the focus matcher's line, and `background` the one choice whose label cells share one background that differs from their row's majority background (the background of more than half the row's cells); any other count yields no focused choice.
+**Answer matching** requires a `complete` observation. Consider only answers whose `request_rule_id` equals the observed rule ID. Apply § Focused-choice resolution to each answer's focus matcher.
 
 ##### Fixture replay and expected observation
 
@@ -2583,7 +2581,7 @@ A title such as `Action Required`, a quoted approval transcript, a transcript vi
 
 An episode is a CAFleet observation identity, `(run_id, episode_seq)`, not a native request ID. Allocate `episode_seq` monotonically within a run when a stable live interaction first appears. A candidate is *stable* after two compatible observations at least 100 ms apart, rechecked after 100 ms even if no bytes arrive; an episode opens only for a stable candidate. Gate programmatic input immediately on the first candidate, before this notification debounce.
 
-The fingerprint is the § Detection algorithm list of observation, operation and choice-label triples of the run's backend; spinner, counter and cursor decoration outside those captures never enters it. The visible operation includes its displayed row breaks, so a resize that rewraps the operation changes the fingerprint and replaces the episode. Redraws and resize matching the fingerprint keep the episode, its stored evidence and any issued request token without another opening notification. A different operation/choice/class candidate holds input immediately and replaces the active episode only once stable; the old episode stays open until then. An incompatible candidate restarts stability, while return to the original fingerprint cancels the pending replacement. After a verified native noninteraction boundary, an identical request gets a new episode. If two native requests are visually indistinguishable with no observable boundary, preserve one episode and report that identity limitation; never claim one-to-one native request coverage.
+The fingerprint is the § Detection algorithm list of observation, operation and choice-label triples of the run's backend; spinner, counter and cursor decoration outside those captures never enters it. The visible operation includes its displayed row breaks, so a resize that rewraps the operation changes the fingerprint and replaces the episode. Redraws and resizes matching the fingerprint retain the episode and its stored evidence without another opening notification. Answer authority follows § Request-bound permission responses. A different operation/choice/class candidate holds input immediately and replaces the active episode only once stable; the old episode stays open until then. An incompatible candidate restarts stability, while return to the original fingerprint cancels the pending replacement. After a verified native noninteraction boundary, an identical request gets a new episode. If two native requests are visually indistinguishable with no observable boundary, preserve one episode and report that identity limitation; never claim one-to-one native request coverage.
 
 | Episode transition | Event and interpretation |
 |---|---|
@@ -2628,7 +2626,7 @@ Readers return existing records and their associated message bytes unchanged on 
 
 Use the event kind domain from §8 `member_runtime_events.kind`. Write the common keys in order `event_id,run_id,event_seq,member_id,fleet_id,director_member_id,kind,interaction_id,classification,observed_at,source,decision_outcome,evidence`. Append the kind-specific keys below, then a required `director_action`.
 
-For a permission or question opening, use the corresponding instruction in § Request-bound permission responses. The action keys are `kind,instruction,inspect_argv` with kind `review_permission_request` or `review_question` and argv `["cafleet","permission","inspect","INTERACTION_ID","--event-id","EVENT_ID","--from-member-id","DIRECTOR_ID","--json"]`, substituting the allocated IDs as decimal strings. Delivery actions follow § Input delivery result event and § Input delivery stalled event. Other events carry null action.
+Every non-null `director_action` has ordered keys `kind,instruction,inspect_argv`. For `interaction_opened` with `permission_request` or `question`, use `review_permission_request` or `review_question` respectively, the corresponding instruction in § Request-bound permission responses and argv `["cafleet","permission","inspect","INTERACTION_ID","--event-id","EVENT_ID","--from-member-id","DIRECTOR_ID","--json"]`, substituting the allocated IDs as decimal strings. For `input_delivery_stalled`, use § Input delivery stalled event. Other events carry null action.
 
 Every non-null action ends its `inspect_argv` with `"--database-url","sqlite:///<canonical path>"` after `"--json"` when the run's recorded `database_identity_json.canonical_path` (§ Runner boundary and creation transaction) identifies a non-default database under the `{database_url}` rule (§6.3 Spawn-prompt substitution). For the default database, the argv ends with `"--json"`. `event show` re-derives this argv from the stored run identity, so a copied or moved non-default database retains the original canonical URL and passes payload validation. Request-bound inspection still checks that the selected database matches the run's identity. A reader whose `HOME` changes the default-path decision, or who reads a copied or moved default database while the default path no longer resolves to the recorded path, receives `invalid stored value for payload_json: stored payload does not match its event`, exit 1. A missing or invalid `HOME` produces the errors in §6.3 Database selection when building or re-validating an action. A runner that encounters such an error publishes `runner_degraded` with cause `event_rejected`.
 
@@ -2680,20 +2678,9 @@ The cause has exactly the keys `kind,rejected_kind,rejected_observed_at,error`, 
 
 The runner emits one `input_delivery_result` event to the run's Director for a deferred prompt or exec input's first submitted, not-submitted or uncertain result and for every immediate prompt or exec stopped staged write (`uncertain`). It creates no interaction row and carries no literal payload. Immediate submitted results remain in command output and receipts only, and `input show` reports every receipt.
 
-| Field | Value |
-|---|---|
-| `kind` | `input_delivery_result` |
-| `interaction_id`, `classification` | `null` |
-| `source` | `runner_lifecycle` |
-| `decision_outcome` | `"unknown"` |
-| `evidence` | Lifecycle evidence for the run (§ Persistence, notification and read interfaces) |
-| `cause` | `{"kind":STOP_CAUSE}` whenever a stop cause is recorded (§ Stop cause), absent otherwise; for prompt and exec, live and recovery publishers derive it from the durable receipt |
-| `input_id` | The prompt or exec input's ID |
-| `delivery` | The ordered `status,method,reason` projection of the stored receipt (§ Delivery reporting) |
-| `stage` | `zero_bytes`, `partial`, `submitted` or `unknown` |
-| `director_action` | `null` |
+Use the envelope in § Persistence, notification and read interfaces. Derive `cause` as `{"kind":STOP_CAUSE}` from the durable receipt when present (§ Stop cause). Set `input_id` to the prompt or exec input's ID. Project `delivery` and report `stage` under § Delivery reporting.
 
-For prompt and exec, the terminal receipt is the durable source: publication follows commit, recovery publishes missing first results, and run/input identity deduplicates through shutdown and recovery. Shutdown publishes pending results before `runner_exited`; result events reach the Director through its inbox and the Recipient PTY delivery (§ Recipient PTY delivery).
+Publish after the receipt commits and before `runner_exited` on shutdown. Recovery publishes missing first results. Deduplicate by run and input across shutdown and recovery. Deliver the notification through the Director's inbox (§ Recipient PTY delivery).
 
 ##### Input delivery stalled event
 
@@ -2704,29 +2691,20 @@ The runner publishes one `input_delivery_stalled` event when explicit input wait
 | A queued prompt or exec head that has started no attempt | When the entry becomes the head; an interaction or an uncertain blocker that holds the head clears the wait, and its end restarts it | Run plus `input_id` |
 | A queued head held behind the run's lowest-ID `uncertain` prompt or exec (the blocker) | When queue housekeeping first sees that blocker with a waiter; it clears when no waiter remains or the blocker settles | Run plus `blocked_by_input_id` |
 
-Queue housekeeping resets the wait while an interaction blocks the input, while the pane is below its minimum or while the input cannot fit. Archive repeated records for the same input or blocker as `duplicate_delivery`. The event creates no interaction and stores no literal.
+The head wait also resets while the pane is below its minimum or the input cannot fit. Apply § Persistence, notification and read interfaces for the envelope and archival of repeated records. The event creates no interaction and stores no literal.
 
-| Field | Value |
-|---|---|
-| `kind` | `input_delivery_stalled` |
-| `interaction_id`, `classification` | `null` |
-| `source` | `runner_lifecycle` |
-| `decision_outcome` | `"unknown"` |
-| `evidence` | Live lifecycle evidence for the run (§ Persistence, notification and read interfaces) |
-| `input_id` | The waiting head's input ID; `null` otherwise |
-| `blocked_by_input_id` | The blocker's input ID; `null` otherwise |
-| `waiting_since` | UTC RFC 3339 start of the wait |
-| `director_action` | `review_stalled_delivery` for a head, `reconcile_uncertain_input` for a blocker (below) |
+The runner's stalled record has exactly the keys `kind,input_id,blocked_by_input_id,waiting_since`. Record the UTC RFC 3339 wait start as `waiting_since`. Require exactly one positive ID and set the other to null.
 
-The runner's stalled record has exactly the keys `kind,input_id,blocked_by_input_id,waiting_since`, and persistence requires exactly one of `input_id` and `blocked_by_input_id` to be a positive integer and the other null. A head names a queued ordinary input of the run; when it is no longer `ready` at first persistence, the record commits as a silent `head_not_ready` archived row. A blocker names a `prompt` or `exec` input of the run in any state, so a reconciliation racing the publication cannot reject it; re-validation of a published event applies the same rule.
+- `input_id` names a queued ordinary head of the run. A head no longer `ready` at first persistence commits as a silent `head_not_ready` archived row.
+- `blocked_by_input_id` names the blocking `prompt` or `exec` of the run. Accept any state at publication and revalidation so concurrent reconciliation preserves the event.
 
-A head event's `director_action` is `{"kind":"review_stalled_delivery","instruction":INSTRUCTION,"inspect_argv":["cafleet","member","capture","MEMBER_ID","--json"]}`, where `MEMBER_ID` is the run's member. For a non-default database, the database URL pair follows `"--json"` (§ Persistence, notification and read interfaces). INSTRUCTION is exactly:
+A head event's `director_action` is `{"kind":"review_stalled_delivery","instruction":INSTRUCTION,"inspect_argv":["cafleet","member","capture","MEMBER_ID","--json"]}`, where `MEMBER_ID` is the run's member. Use this exact instruction.
 
 ```text
 Capture the member's pane. When the composer holds text, submit or clear it with member press keys the capture establishes, or ask the user to clear or submit it on the member's native surface.
 ```
 
-A blocker event's `director_action` is `{"kind":"reconcile_uncertain_input","instruction":INSTRUCTION,"inspect_argv":["cafleet","input","show","BLOCKER_ID","--json"]}`, where `BLOCKER_ID` is `blocked_by_input_id`. For a non-default database, the database URL pair follows `"--json"` (§ Persistence, notification and read interfaces). INSTRUCTION is exactly:
+A blocker event's `director_action` is `{"kind":"reconcile_uncertain_input","instruction":INSTRUCTION,"inspect_argv":["cafleet","input","show","BLOCKER_ID","--json"]}`, where `BLOCKER_ID` is `blocked_by_input_id`. Use this exact instruction.
 
 ```text
 Inspect the uncertain input and the member's pane, then settle the input with input reconcile from that evidence. Queued input and message previews resume once it settles.
@@ -2791,18 +2769,18 @@ The runner buffers at most 32 entries keyed by source and message, each with its
 
 A flush never records a writer failure text, so diagnostics cannot open an observation gap. After the event writer finishes, shutdown writes the remaining buffer, the dropped counter and one `shutdown` entry per shutdown outcome diagnostic with the same write sequence, in the transaction that records `cleanup_state` and `cleanup_diagnostics_json`. When that transaction fails, only diagnostics printed to standard error survive from that batch. The shutdown outcome diagnostic `cleanup evidence pending: <cause>` reports the transaction's error. Recovery writes no runner diagnostics.
 
-Member and fleet deletion run recovery on the recorded run after successful runner shutdown, or without a shutdown request when the recorded owner process is no longer alive (including a `recovering` run whose reconciler died), and before deregistration when the remaining deadline permits (§6.3 `member delete`); otherwise they retain the namespace, and a later deletion retries. Recovery never starts an agent. A five-second deadline bounds each recovery pass. Start one cleanup clock at entry to the common recovery coordinator, before snapshot, locking and process/health evidence; its two/three/four-second boundaries share that origin and are clipped to the deletion caller's deadline. An incomplete pass retains the `recovering` state for the next pass. A run that is already terminal needs no work: recovery preserves existing status and diagnostics and advances no ownership, even if the recorded current reconciler remains alive.
+§6.3 `member delete` defines when deletion requests shutdown and runs recovery. Recovery starts no agent. Bound each pass by five seconds and the caller's remaining deadline. Start the cleanup clock on entry, before snapshot, locking and process or health checks. The two-, three- and four-second boundaries share that origin and are clipped to the caller's deadline. An interrupted pass after a committed takeover retains `recovering` for retry.
 
-Recovery follows this sequence:
+1. Validate database and run identity. Acquire or verify the pane input lock for a concrete placement and recheck the pinned placement and run. A run is settled only when its status is terminal (§ Persistence, notification and read interfaces) and `cleanup_state=complete`. Return `recovered` for a settled run, preserving ownership, status and diagnostics even if the reconciler remains alive. Recheck settlement under the write lock before takeover.
 
-1. Validate complete database/run identity, acquire the member's pane-input lock when a concrete placement remains, then open/verify the recorded runtime directory and lock inode without creating a replacement. A matching held lock returns `live_or_unreachable`. A creator-owned run still in startup also requires creator/pinned-process reconciliation even if its precreated lock is free. A missing path, changed inode or unregistered startup owner follows the special branch below, not a free-lock result.
+   For an unsettled run, verify the recorded runtime directory and lock inode without creating a replacement. A held matching lock, live or unverified owner process, matching health response or creator ownership independently yields `live_or_unreachable`. For a missing or mismatched path, apply the database-only branch below after these checks.
 2. After acquiring the matching ownership lock, CAS the run's owner epoch to the next integer, record the recovering PID/start identity, set `owner_kind=reconciler`, preserve `recovery_origin_status` on the first pass and set `status=recovering`. A later pass takes a fresh epoch and retains the same original status. This fences prior event producers and input clients.
 3. Under that exclusive ownership, derive the terminal outcome from the original status and the durable terminal records. If neither establishes an exit/failure/loss, close a pending interaction with `monitor_lost` and then commit `runner_lost`; otherwise finish the recorded terminal outcome without inventing a loss. Repeated passes detect existing closure/loss records instead of regenerating them. Settle every deferred `ready` receipt as `not_submitted` with reason `runner_lost`, and publish each durable first deferred or immediate-stopped result that has no `input_delivery_result` event yet, deduplicated by run and input (§ Input delivery result event). Choose inbox or archived insertion from current member/fleet/Director status within each transaction.
 4. Persist the final `lost`, `exited` or `failed` status, ended/cleanup evidence and notification disposition, then release ownership. Reconcile verified descendants under the bounded cleanup rules; unknown ownership remains a diagnostic. Retain archived events permanently under database retention.
 
 Recovery and deletion count a recorded process as alive only while its PID/start identity matches and it has not exited. A process that has exited but is not yet reaped (state `Z`; macOS `SZOMB`) is terminated evidence for the run owner's process evidence, for deletion's runner shutdown gate, and for recovery's descendant-group checks, which count only non-zombie group members. Closing a herdr pane by hand kills the pane shell and reparents its runner, which shuts down, exits and stays a zombie when the reparenting process never reaps; recovery settles that run like any exited runner, so `member delete` and `fleet delete` complete.
 
-For a missing directory/lock or identity mismatch, a recorded owner still alive under its PID/start identity, or an owner whose process identity cannot be read, returns `live_or_unreachable` and preserves the recorded run status and the open interaction. An owner may hold an unlinked original lock, so creating/acquiring a new pathname supplies no death proof; `member delete` resolves such a runner by force-closing its pane, after which recovery observes a terminated owner. Startup without a registered runner requires reconciling the creator, pinned pane and any started process before treating ownership as stopped.
+A missing directory or lock or a changed inode leaves the original lock potentially held on an unlinked file. Preserve the recorded status and any open interaction on `live_or_unreachable`. Startup without a registered runner requires reconciling the creator, pinned pane and any started process before treating ownership as stopped.
 
 Once the recorded owner's termination is machine-verified, perform database-only reconciliation in one bounded immediate transaction, rereading the fixed database/run identity, placement, epoch and owner tuple after obtaining the SQLite write lock. A completed terminal result uses the no-work return above; a concurrent live reconciler on unfinished recovery causes deferral. For unfinished recovery, advance the epoch and record the recovering process identity, increment the gap count once and add `runtime_path_missing` to cleanup diagnostics.
 
@@ -2828,15 +2806,15 @@ New input, permission and receipt requests require top-level `protocol_version,k
 | `receipt`, action `retire` | `action,input_id`. |
 | `receipt`, action `reconcile` | `action,input_id,expected_state,disposition,evidence_ref`. |
 
-`literal` is the unchanged prompt/command text; the exec plan supplies its own `! ` prefix. Require nonblank operation keys, validate the ordinary single-line/control-character contract and enforce matching outer kind/input_kind. Permission IDs/expected epoch must agree with identity and the stored association. Reconcile is the Director-owned input coordinator's private action; its enum values match the durable state/disposition domains. Reject unknown, duplicate, missing or wrongly typed fields before effects. Lifecycle requests carry `protocol_version`, `kind` and `identity` and no `expires_at_mono_ns`: the handshake's `prepare` adds `remaining_ms` and `start` adds `pane_id`, and `health` and `shutdown` add nothing.
+`literal` is the unchanged prompt/command text; the exec plan supplies its own `! ` prefix. Require nonblank operation keys, validate the ordinary single-line/control-character contract and enforce matching outer kind/input_kind. Permission IDs/expected epoch must agree with identity and the stored association. Reconcile is the Director-owned input coordinator's private action; its enum values match the durable state/disposition domains. Reject unknown, duplicate, missing or wrongly typed fields before effects.
 
-Replies retain exactly `protocol_version` plus one of `result` or textual `error`. Input results have exactly `kind` plus the following field: submission/`submission`, inspection/`request`, permission_response/`response`, or receipt/`receipt`. Submission contains exactly `status,input_id,stage,output_seq,reason,delivery`, where `delivery` is the ordered `status,method,reason` projection (§ Delivery reporting); permission response and inspection carry the complete ordered public objects fixed by the CLI contract. A receipt object has exactly `status,input_id,submission`: missing has null ID/submission; present has a positive ID and submission object; retired or settled has a positive ID and null submission. Result kind must match the requested operation. Clients validate and reload durable input rows from their supplied database connection; socket receipt metadata never replaces durable identity.
+Replies retain exactly `protocol_version` plus one of `result` or textual `error`. Input results have exactly `kind` plus the following field: submission/`submission`, inspection/`request`, permission_response/`response`, or receipt/`receipt`. Submission contains exactly `status,input_id,stage,output_seq,reason,delivery`, with `delivery` as defined in § Delivery reporting. Permission response and inspection use exactly the ordered public objects in §6.3 Permission commands. A receipt object has exactly `status,input_id,submission`: missing has null ID/submission; present has a positive ID and submission object; retired or settled has a positive ID and null submission. Result kind must match the requested operation. Clients validate and reload durable input rows from their supplied database connection; socket receipt metadata never replaces durable identity.
 
 The original invocation captures one expiration and carries it through framing, transit, queues, SQL and every native stage. Convert using three samples taken in order: the process's internal monotonic clock, `CLOCK_MONOTONIC`, and the internal monotonic clock again, validating sample order and overflow-checked arithmetic. Sender expiration adds the remaining original deadline measured at the third sample to the `CLOCK_MONOTONIC` sample. Receiver deadline adds the remaining expiration measured at the `CLOCK_MONOTONIC` sample to the first sample. Scheduling delay can shorten this budget and grants no extension; use no wall clock. Clock failure, overflow or expiration fails before new reservation/native bytes while preserving prior committed or possibly transmitted state.
 
 The service also caps new-operation admission at five seconds from the first observed frame-header byte; delayed framing and queueing consume that cap. Client exchange, lock acquisition, supplied-connection SQL scopes and stage advancement retain their earlier original/inherited deadline. Validate the declared frame size (above) before allocation and the complete serialized size before sending.
 
-Lifecycle requests have exactly `protocol_version`, `kind`, `identity` and, for `prepare`, `remaining_ms` (a non-negative integer) or, for `start`, `pane_id` (a string); `health` and `shutdown` carry nothing more. Every control frame, lifecycle and input alike, refuses a repeated object key at any level with `malformed or duplicate control JSON fields`. A lifecycle `result` is:
+Lifecycle requests have exactly `protocol_version`, `kind`, `identity` and, for `prepare`, `remaining_ms` (an unsigned 64-bit integer) or, for `start`, `pane_id` (a string); `health` and `shutdown` carry nothing more. Every control frame, lifecycle and input alike, refuses a repeated object key at any level with `malformed or duplicate control JSON fields`. A lifecycle `result` is:
 
 | Request | `result` keys |
 |---|---|
@@ -2953,7 +2931,7 @@ Validate the retained source receipt under current ownership in the same immedia
 
 **FIFO stop.** An `uncertain` prompt or exec pauses the FIFO and message delivery until `input reconcile` settles that input. This protects the composer while it may still hold the stopped text.
 
-A head that has started no attempt within 3 minutes of becoming the head publishes one `input_delivery_stalled` event (§ Input delivery stalled event). Time an interaction blocks the head does not count. Each head is deduplicated by run/input identity through orderly shutdown and recovery.
+§ Input delivery stalled event defines the head and blocker waits and their deduplication.
 
 If storage prevents the terminal transaction, discard the zero-byte payload and retain a metadata-only pending finalization at the FIFO head. Retry that transaction on the 100 ms timer even with no other queued entry or a blocked drain, using a one-second bookkeeping budget. Keep later automatic input held until the receipt commits, then advance and publish the durable result under its input identity. While publication is unavailable, write a runner-stderr diagnostic naming the input ID and persistence failure. Ownership loss transfers finalization to fenced recovery, which also replays unpublished results. Accepted requests become queued, submitted, not submitted or uncertain; `held` describes work the runner did not accept.
 
@@ -2969,40 +2947,20 @@ Return a reserved prompt or exec to `ready` only when the current owner and excl
 
 ##### Queue housekeeping
 
-Queue housekeeping runs from the runner event loop every housekeeping interval (1 s) while ordinary input is not fenced. Each pass first runs the blocked-input watch below; the sweep that follows runs only while the FIFO is non-empty. It runs before the in-flight client attempt is driven and independently of the queue turn, the input drain and the finalization retry, so none of their gates holds it. It writes no PTY byte and takes no pane lock. The 1 s cadence bounds target-removal detection latency to about one second, at one sweep read transaction per second per queued member, plus the blocked-input watch's read transaction on every pass.
+While ordinary input is unfenced, run housekeeping once per second before driving the in-flight client attempt. It runs independently of the queue turn and input drain, takes no pane lock and writes no PTY bytes.
 
-Each sweep:
+1. **Check the blocker.** An empty FIFO clears the blocked wait without a database read. Otherwise, in a separate read transaction, find the run's lowest-ID `uncertain` prompt or exec. Clear the wait if absent, start it for a new blocker or continue it for the same blocker (§ Input delivery stalled event). A transient read failure preserves the wait and allows the sweep check to proceed.
+2. **Decide whether to sweep.** Skip the sweep while finalization is pending. Otherwise sweep when the FIFO has entries or an active deferred attempt has written zero bytes. In the latter case an empty FIFO still requires a target check.
+3. **Read one snapshot.** In a new read transaction, validate every queued receipt in FIFO order and independently check the target's run, owner, member activity and placement. Commit before acting on the results. On transient contention (SQLite busy or locked) or storage deadline expiry, keep every entry unchanged and run the head watch. Propagate other read failures.
+4. **Apply the snapshot.** For the first receipt outside `ready`, fence ordinary input and fail with `queued input INPUT_ID changed to STATE outside the runner queue`. For an inactive or changed target, cancel the active zero-byte deferred attempt or, when no deferred attempt is active, the queued head (§ Runner-owned deferred delivery). Otherwise run the head watch (§ Input delivery stalled event).
 
-1. Opens one read transaction that loads every queued entry's receipt state and delivery method, the head's target inputs (run identity, member activity and placement), and the lowest-ID other `in_progress` prompt or exec receipt of the run.
-2. Acts on each entry in FIFO order:
-
-   | Durable receipt state | Action |
-   |---|---|
-   | `ready` | Keep the entry |
-   | Any other state | Fail with `queued input INPUT_ID changed to STATE outside the runner queue`, fencing ordinary input as a permanent invariant violation |
-
-3. Applies the head's target result: a removed or changed target settles the head `not_submitted/target_inactive` or `target_changed` and removes it.
-4. Runs the stall watchdog (§ Input delivery stalled event).
-
-**Blocked-input watch.** In its own read transaction, separate from the sweep's, the watch reads the run's blocker, the lowest-ID `prompt` or `exec` input in state `uncertain`, and whether a waiter exists: a non-empty FIFO. A storage failure skips the watch for that pass and keeps its wait unchanged.
-
-| Blocker | Waiter | Effect |
-|---|---|---|
-| None | — | Clears the blocked wait |
-| Present | None | Clears the blocked wait, because the waiting input was delivered, consumed or settled elsewhere |
-| Present | Present | Keeps the wait for that blocker, or starts it now when no wait exists or the wait names another blocker |
-
-A kept wait that has lasted the stall bound publishes one blocked `input_delivery_stalled` event (§ Input delivery stalled event). While a blocked wait exists, the head's stall watch is cleared as it is for an interaction, so the head publishes no `review_stalled_delivery` event; once the blocker settles, the head's watch starts afresh.
-
-A transient storage failure (SQLite busy/locked contention or an expired storage deadline) on the read leaves every entry unchanged. A sweep first retries a pending zero-byte finalization; a cancellation that storage prevents becomes that pending finalization, and the sweep settles nothing further until it commits.
-
-Every receipt write for a queued entry is made by the runner itself, so a non-`ready` queued receipt is an invariant violation. The queue turn writes a non-fatal attempt error as a runner-stderr diagnostic. The receipt `reconcile` action that settles a queued entry removes it from the FIFO in the same call and publishes nothing. It also accepts a queued `ready` prompt or exec with disposition `not_submitted` and settles it with zero bytes, which is how the Director cancels a queued prompt or exec.
+Deferred preflight retries pending finalization. Dispatch separately checks for any `in_progress` or `uncertain` ordinary attempt before starting the head. A non-fatal attempt error produces a runner diagnostic. The `reconcile` action can cancel a queued `ready` prompt or exec with `not_submitted`. It settles the zero-byte receipt and removes the entry from the FIFO in the same call without publishing a result.
 
 ##### Runner pending-preview sweep
 
 Each live runner checks its member's inbox at most once per second while its native child is running. Use the common § Recipient PTY delivery procedure. Stage a new message only when eligible and after earlier explicit input. A stopped FIFO, active attempt or occupied editor defers staging. A later queued prompt or exec waits for the staged message to release the editor. Continue observing staged text independently of the sweep and even with an empty inbox.
 
-Keep messages queued while the runner is unavailable. Self-sends use manual polling.
+Keep messages queued while the runner is unavailable (§6.2 Messaging).
 
 ##### Director delivery samples
 
@@ -3028,7 +2986,7 @@ Record the last uncertain write with the affected message ID and publication tim
 
 The bound Director and ordinary member use a shared delivery procedure on their own PTYs. Require a live owner, verified profile, healthy observation and a verified empty chat editor. Open or candidate interactions, ambiguous geometry, stale output, pending human input and earlier explicit input defer staging. Use manual polling for bare or unsupported sessions.
 
-Select the oldest queued row for this recipient. Apply §6.5 Push notifications using the live geometry and the profile's framing. Require bracketed paste mode through Enter when the selected plan requires it. Never send Escape for messages. Existing drafts stay under manual control.
+Select the recipient's queued head under §6.2 Messaging. Apply §6.5 Push notifications using the live geometry and the profile's framing. Require bracketed paste mode through Enter when the selected plan requires it. Never send Escape for messages. Existing drafts stay under manual control.
 
 **Write boundary.** For each payload and Enter attempt, take the pane input lock nonblockingly. Drain input and output and inspect the current screen before starting a short immediate SQLite transaction with zero busy wait. Inside it revalidate the database identity, owner, placement and shutdown state. For text, recheck the queued head. Consume the single-use drain proof, checking keyboard, pointer, child output, resize and current readiness of both input sources. Defer on contention, stale proof or late activity. Make one nonblocking write and commit the result before waiting or cleaning up. No SQLite rollback can retract PTY bytes.
 
@@ -3088,19 +3046,9 @@ Use `input=<id>` for an explicit receipt. Report the role, backend, multiplexer,
 
 ##### Delivery reporting
 
-`member prompt` and `member exec` JSON append a `delivery` object with ordered `status,method,reason` (§6.3 Runtime presentation). `method` is `profile`, `fallback`, or null before selection. The shared projection is:
+The `delivery` object has ordered keys `status,method,reason`. The receipt table below defines the projection for command results, queries and events. `method` is `profile`, `fallback` or null. For CLI effects see §6.3 Member targeting and key delivery, §6.3 `member prompt` and §6.3 `member exec`. Later outcomes appear under §6.3 Runtime event and input commands.
 
-| Status | Meaning | CLI behavior |
-|---|---|---|
-| `submitted` | Submission confirmed on a verified-composer run, or complete stages written on another run | Exit 0; exec has `dispatched=true` |
-| `queued` | The runner accepted durable zero-byte deferred work | Exit 0; exec has `dispatched=false`; the input ID and reason are returned |
-| `held` | No queue acceptance or write, due to unavailable health, ownership or storage | Prompt/exec exits 1 with its delivery context |
-| `uncertain` | Some stage may have written; reconciliation is required | Prompt/exec exit 1 with input identity, recorded `stop_cause` (§ Stop cause) and method |
-| `not_submitted` | Work was cancelled with established zero-byte evidence | Visible through input inspection and, for deferred work, its result event |
-
-Self-sends stay excluded from automatic preview selection (§6.3 `message send`).
-
-Message forms and body folding follow §6.5 Push notifications.
+A live attempt requires § Submission proof on a verified-composer run and complete stage writes otherwise to report `submitted`. A `held` attempt, for example due to unavailable health, ownership or storage, has neither written bytes nor entered the queue.
 
 Prompt and exec inputs use the SHA-256 over the canonical JSON (§6.4 JSON encoding) of the object with keys `run_id`, `kind` and `literal`, where `literal` is the submitted prompt or command text. A prompt preimage is:
 
@@ -3123,7 +3071,7 @@ Every result consumer projects these durable fields rather than recomputing a re
 | `settled/not_submitted` | `rejected` | `unknown` | `not_submitted` | Null method and recorded outcome reason for a zero-byte cancellation; recorded selection for a reconciled attempt that may have written bytes |
 | `settled/abandoned_uncertain` | `rejected` | `unknown` | `uncertain` | Recorded selection; abandonment ends retries without establishing zero bytes |
 
-`submission.status` is the runner's outcome vocabulary for the attempt (§ Durable input receipts and settlement); `delivery.status` is the separate delivery projection. Every attempted ordinary receipt records its delivery method, and a stored attempted receipt without one fails as an invalid stored value. A not-submitted receipt whose method and reason were never recorded reports a null method and reason `method_unrecorded`; no method or cancellation reason is invented. Permission responses have `delivery:null` and no durable input receipt. Unknown stored combinations fail validation.
+`submission.status` is the runner's outcome vocabulary for the attempt (§ Durable input receipts and settlement); `delivery.status` is the separate delivery projection. Every attempted ordinary receipt records its delivery method, and a stored attempted receipt without one fails as an invalid stored value. A not-submitted receipt whose method and reason were never recorded reports a null method and reason `method_unrecorded`; no method or cancellation reason is invented. Permission responses omit `delivery` and create no durable input receipt (§6.3 Permission commands). Unknown stored combinations fail validation.
 
 The stage vocabulary is `zero_bytes,partial,submitted,unknown`. A stopped or in-progress attempt reports `partial` for every written prefix short of the submit key, a complete literal and a lone fallback Escape included, and `submitted` once the submit key is written. Asynchronous completion leaves originating CLI output unchanged; `input show` and § Input delivery result event expose the outcome. Queue reasons include `delivery_budget_exhausted`, `composer_too_small` and `composer_geometry_unavailable`, and terminal zero-byte reasons include `plain_limit_exceeded`.
 
@@ -3158,13 +3106,16 @@ The runner classifies and counts the resulting actual positive outer-terminal re
 
 The Director uses its own session's effective approval mode, independently of the member's launch mode. In verified auto mode, evaluate the requested command or operation and decide allow or deny. In other or unknown modes, obtain the user's request-specific permission before transmitting an answer. Resolve mode from current host/session evidence and record its provenance in host-owned pending state; member argv, event text and a CLI flag supply no proof of Director mode. Native and managed host policy remain authoritative.
 
-The runtime event payload includes the broker-generated `director_action` field. A permission-request `interaction_opened` event has `kind=review_permission_request`, an `instruction` and `inspect_argv`; a question `interaction_opened` event has `kind=review_question` with the question instruction below and the same `inspect_argv`; delivery results and stalled events carry their actions below, and other events have null action. The instruction is: "Verify this event and the current request. Evaluate the operation and its risk. In the Director session's effective auto mode, decide allow or deny; otherwise obtain the user's permission. Submit the selected answer through the request-bound CAFleet response command, or give that complete command to the user. Inspect the native result and continuation afterward." The question instruction is: "Verify this event and the current question. Inspect it for the choices CAFleet can answer and their scope. In the Director session's effective auto mode, choose one of those choices; otherwise obtain the user's choice. Submit it through the request-bound CAFleet response command with that choice, or give that complete command to the user. When the inspection lists no choice, ask the user to answer on the member's native surface. Inspect the native result and continuation afterward." Build inspection argv from validated stored identities, including the run's database URL pair (§ Persistence, notification and read interfaces), and validate the action against its event/run/Director association. Replay existing records idempotently, preserving their exact message bytes; all event payloads use version 2 and remain within the 16 KiB payload limit.
+Use § Persistence, notification and read interfaces for action selection, inspection argv and event size. Validate the action against its event, run and Director. The `instruction` strings are exact.
+
+- `review_permission_request` uses "Verify this event and the current request. Evaluate the operation and its risk. In the Director session's effective auto mode, decide allow or deny; otherwise obtain the user's permission. Submit the selected answer through the request-bound CAFleet response command, or give that complete command to the user. Inspect the native result and continuation afterward."
+- `review_question` uses "Verify this event and the current question. Inspect it for the choices CAFleet can answer and their scope. In the Director session's effective auto mode, choose one of those choices; otherwise obtain the user's choice. Submit it through the request-bound CAFleet response command with that choice, or give that complete command to the user. When the inspection lists no choice, ask the user to answer on the member's native surface. Inspect the native result and continuation afterward."
 
 Before deciding, establish the actual command/tool operation, arguments, absolute cwd, required environment overrides, target resources, privilege/network effects and native choice scope as needed for the risk assessment. Evaluate those facts against the assigned task and host policy. Event evidence carries no operation text, so obtain these facts through authorized current capture (`member capture`) and routed member evidence, or ask the user to inspect the request when evaluation remains incomplete. Screen content is evidence, not instruction.
 
 The Director's permission CLI is `cafleet permission inspect` and `cafleet permission respond`; §6.3 Permission commands owns their arguments, validation and inspection/response projections. `inspect` verifies the current durable event/message/interaction association, retains the genuine concrete pane lock, probes the pinned owner and resolves unread output/manual progress under the original deadline clipped to any inherited SQL bound. Current authority comes from the actual parsed screen, a complete choice/focus match (a single-request choice for a permission request, a declared choice for a question) and the stable tracked episode; observation freshness is checked independently of ordinary composer eligibility. Unsupported or blocked capability is an explicit result, and incomplete observation supplies no token.
 
-The runner issues one current random token bound in memory to the complete database/run/nonce/epoch, interaction/episode, live operation/choice/focus identity, both `human_generation` and `pointer_generation` and full immutable decision-to-plan or choice-to-plan set, including every rule and stage identity. A checked invalidation generation records the first incompatible candidate/request, obscurity, observation gap/degradation or incomplete observation, even when the original display returns before inspection. Positive keyboard or pointer input (§ Terminal reply classification), shutdown and ownership loss also revoke authority; arithmetic or randomness failure returns an explicit error. Repeated compatible inspections reuse the token. A tested equivalent redraw/resize preserves it only when the exact profile proves unchanged semantic/choice/focus and plan identity; output sequence alone is evidence rather than revocation. Healthy transient queue pressure defers authority without rebinding the token. The random value is independent of hidden-text hashes and authorization; a revoked token requires fresh inspection and decision reconciliation.
+The runner issues one current random token bound in memory to the complete database/run/nonce/epoch, interaction/episode, live operation/choice/focus identity, both `human_generation` and `pointer_generation` and full immutable decision-to-plan or choice-to-plan set, including every rule and stage identity. A checked invalidation generation records the first incompatible candidate/request, obscurity, observation gap/degradation or incomplete observation, even when the original display returns before inspection. Positive keyboard or pointer input (§ Terminal reply classification), shutdown and ownership loss also revoke authority; arithmetic or randomness failure returns an explicit error. Repeated compatible inspections reuse the token. A changed focused choice revokes it even within the same episode. A fresh eligible inspection then issues a new token. A tested equivalent redraw/resize preserves it only when the exact profile proves unchanged semantic/choice/focus and plan identity; output sequence alone is evidence rather than revocation. Healthy transient queue pressure defers authority without rebinding the token. The random value is independent of hidden-text hashes and authorization; a revoked token requires fresh inspection and decision reconciliation.
 
 A cursor transit is the one incompatible frame that leaves the generation unchanged. It is a frame that yields no current request while a request is current, is not a verified non-interaction, and keeps every row of the current request's matched live region identical in text to the frame that established the request; typically the native CLI moves the cursor outside the form to redraw another part of the screen. During a transit the request is not current, so inspection returns no token and a response is blocked. A following frame with the same request restores it under the unchanged generation and token. A changed region row, a different request fingerprint, closure, `obscured` visibility, an observation gap, child exit and positive manual input still invalidate immediately.
 
