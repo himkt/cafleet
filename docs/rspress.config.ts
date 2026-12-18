@@ -8,9 +8,6 @@ export default defineConfig({
   title: 'CAFleet',
   description: 'Message broker and member registry for coding agents.',
   llms: true,
-  markdown: {
-    checkDeadLinks: true,
-  },
   themeConfig: {
     footer: {
       message: 'Released under the MIT License. © 2026 himkt.',

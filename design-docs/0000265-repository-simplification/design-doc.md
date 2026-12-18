@@ -1,7 +1,7 @@
 # Repository simplification
 
 **Status**: In Progress
-**Progress**: 11/44 tasks complete
+**Progress**: 13/44 tasks complete
 **Last Updated**: 2026-12-18
 
 ## Overview
@@ -99,8 +99,8 @@ Repeat with bundled SQLite, the complete §8 schema, foreign keys and file-backe
 
 ### Step 5: Simplify site rendering
 
-- [ ] Replace the copied home layout and Markdown renderer in `docs/theme/index.tsx` with the original theme's `HomeHero` wrapped to supply the existing iframe. Keep upstream exports. Remove ineffective link configuration in `docs/rspress.config.ts` after proving a broken local link fails a disposable production build. <!-- completed: -->
-- [ ] Compare the home Markdown and `llms-full.txt` section, HTML actions, video attributes, footer, piped table cells and layouts on each side of 1000 px. Check repository and installed relative links separately from the site build. <!-- completed: -->
+- [x] Replace the copied home layout and Markdown renderer in `docs/theme/index.tsx` with the original theme's `HomeHero` wrapped to supply the existing iframe. Keep upstream exports. Remove ineffective link configuration in `docs/rspress.config.ts` after proving a broken local link fails a disposable production build. <!-- completed: 2026-12-18T21:48 -->
+- [x] Compare the home Markdown and `llms-full.txt` section, HTML actions, video attributes, footer, piped table cells and layouts on each side of 1000 px. Check repository and installed relative links separately from the site build. <!-- completed: 2026-12-18T21:48 -->
 
 ### Step 6: Repair weak regression tests
 
