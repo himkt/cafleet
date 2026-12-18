@@ -23,11 +23,6 @@ interface Goal {
   idle_streak: number
 }
 
-interface TurnState {
-  continuationTurn: boolean
-  progressed: boolean
-}
-
 interface EventData {
   sessionID: string
   inboxID?: string
@@ -46,23 +41,20 @@ interface ToolContext {
   readonly id: string
 }
 
-const result = (fields: Record<string, unknown>) => ({ content: JSON.stringify(fields) })
+const result = (value: Goal | null | { ok: true } | { ok: false; error: string }) => ({
+  content: JSON.stringify(value),
+})
 
 function recordedExecutable(): string {
   const record = fileURLToPath(new URL("./cafleet.executable", import.meta.url))
-  let target: string
   try {
-    target = readFileSync(record, "utf8").trim()
-  } catch (error) {
-    throw new Error(`executable record ${record}: ${(error as Error).message}; ${SETUP_FIX}`)
-  }
-  try {
+    const target = readFileSync(record, "utf8").trim()
     if (!statSync(target).isFile()) throw new Error(`${target} is not a file`)
     accessSync(target, constants.X_OK)
+    return target
   } catch (error) {
     throw new Error(`executable record ${record}: ${(error as Error).message}; ${SETUP_FIX}`)
   }
-  return target
 }
 
 const databaseArgs = (databaseURL?: string) => (databaseURL ? ["--database-url", databaseURL] : [])
@@ -100,13 +92,17 @@ export default Plugin.define({
   id: "cafleet",
   async setup(ctx) {
     const continuationGenerations = new Map<string, number>()
-    const turns = new Map<string, TurnState>()
+    const awaitingProgress = new Set<string>()
     const touched = new Set<string>()
-    const goalChains = new Map<string, Promise<unknown>>()
+    const goalChains = new Map<string, Promise<void>>()
 
     function serializeGoal<T>(sessionID: string, operation: () => Promise<T>): Promise<T> {
       const run = (goalChains.get(sessionID) ?? Promise.resolve()).then(operation)
-      goalChains.set(sessionID, run.catch(() => undefined))
+      function release() {
+        if (goalChains.get(sessionID) === tail) goalChains.delete(sessionID)
+      }
+      const tail = run.then(release, release)
+      goalChains.set(sessionID, tail)
       return run
     }
 
@@ -191,71 +187,54 @@ export default Plugin.define({
     }
 
     await ctx.tool.transform((editor) => {
-      editor.add({
-        name: "cafleet_goal_status",
-        description: "Report the CAFleet goal of this session.",
-        input: {
-          type: "object",
-          properties: directorProperties,
-          required: ["director_id"],
-          additionalProperties: false,
+      function addGoalTool(
+        name: string,
+        description: string,
+        mutation?: {
+          field: "note" | "summary"
+          update: (goal: Goal, sessionID: string) => Goal | Promise<Goal>
         },
-        execute: async (input, context) => {
-          const refusal = await authorize("cafleet_goal_status", input as DirectorInput, context)
-          if (refusal !== undefined) return result({ ok: false, error: refusal })
-          return serializeGoal(context.sessionID, async () => {
-            await touch(context.sessionID)
-            return { content: JSON.stringify((await readGoal(context.sessionID)) ?? null) }
-          })
-        },
-      })
-      editor.add({
-        name: "cafleet_goal_progress",
-        description: "Report a completed step toward the active CAFleet goal of this session.",
-        input: {
-          type: "object",
-          properties: { ...directorProperties, note: { type: "string" } },
-          required: ["director_id", "note"],
-          additionalProperties: false,
-        },
-        execute: async (input, context) => {
-          const refusal = await authorize("cafleet_goal_progress", input as DirectorInput, context)
-          if (refusal !== undefined) return result({ ok: false, error: refusal })
-          return serializeGoal(context.sessionID, async () => {
-            await touch(context.sessionID)
-            const goal = await readGoal(context.sessionID)
-            if (!goal) return result({ ok: false, error: "no CAFleet goal is set for this session" })
-            await writeGoal(context.sessionID, { ...goal, idle_streak: 0 })
-            turns.set(context.sessionID, { ...(turns.get(context.sessionID) ?? { continuationTurn: false }), progressed: true })
-            return result({ ok: true })
-          })
-        },
-      })
-      editor.add({
-        name: "cafleet_goal_complete",
-        description: "Mark the active CAFleet goal of this session as achieved.",
-        input: {
-          type: "object",
-          properties: { ...directorProperties, summary: { type: "string" } },
-          required: ["director_id", "summary"],
-          additionalProperties: false,
-        },
-        execute: async (input, context) => {
-          const refusal = await authorize("cafleet_goal_complete", input as DirectorInput, context)
-          if (refusal !== undefined) return result({ ok: false, error: refusal })
-          return serializeGoal(context.sessionID, async () => {
-            await touch(context.sessionID)
-            const goal = await readGoal(context.sessionID)
-            if (!goal) return result({ ok: false, error: "no CAFleet goal is set for this session" })
-            await writeGoal(context.sessionID, {
-              ...goal,
-              status: "complete",
-              generation: await nextGeneration(context.sessionID),
+      ) {
+        editor.add({
+          name,
+          description,
+          input: {
+            type: "object",
+            properties: mutation
+              ? { ...directorProperties, [mutation.field]: { type: "string" } }
+              : directorProperties,
+            required: mutation ? ["director_id", mutation.field] : ["director_id"],
+            additionalProperties: false,
+          },
+          execute: async (input, context) => {
+            const refusal = await authorize(name, input as DirectorInput, context)
+            if (refusal !== undefined) return result({ ok: false, error: refusal })
+            const { sessionID } = context
+            return serializeGoal(sessionID, async () => {
+              await touch(sessionID)
+              const goal = await readGoal(sessionID)
+              if (!mutation) return result(goal ?? null)
+              if (!goal) return result({ ok: false, error: "no CAFleet goal is set for this session" })
+              await writeGoal(sessionID, await mutation.update(goal, sessionID))
+              awaitingProgress.delete(sessionID)
+              return result({ ok: true })
             })
-            turns.set(context.sessionID, { ...(turns.get(context.sessionID) ?? { continuationTurn: false }), progressed: true })
-            return result({ ok: true })
-          })
-        },
+          },
+        })
+      }
+
+      addGoalTool("cafleet_goal_status", "Report the CAFleet goal of this session.")
+      addGoalTool("cafleet_goal_progress", "Report a completed step toward the active CAFleet goal of this session.", {
+        field: "note",
+        update: (goal) => ({ ...goal, idle_streak: 0 }),
+      })
+      addGoalTool("cafleet_goal_complete", "Mark the active CAFleet goal of this session as achieved.", {
+        field: "summary",
+        update: async (goal, sessionID) => ({
+          ...goal,
+          status: "complete",
+          generation: await nextGeneration(sessionID),
+        }),
       })
     })
 
@@ -277,24 +256,14 @@ export default Plugin.define({
             }
             if (argument === "pause") return pause(sessionID, goal!)
             if (argument === "clear") return clearGoal(sessionID)
-            if (argument === "resume") {
-              const resumed: Goal = {
-                ...goal!,
-                status: "active",
-                generation: await nextGeneration(sessionID),
-                continuations: 0,
-                idle_streak: 0,
-              }
-              return queueContinuation(sessionID, resumed, "command")
-            }
-            const created: Goal = {
-              objective: argument,
+            const active: Goal = {
+              ...(argument === "resume" ? goal! : { objective: argument }),
               status: "active",
               generation: await nextGeneration(sessionID),
               continuations: 0,
               idle_streak: 0,
             }
-            return queueContinuation(sessionID, created, "command")
+            return queueContinuation(sessionID, active, "command")
           })
         },
       })
@@ -324,19 +293,18 @@ export default Plugin.define({
       await touch(data.sessionID)
       if (type === "session.inbox.delivered") {
         if (data.inboxID !== undefined && continuationGenerations.has(data.inboxID)) {
-          turns.set(data.sessionID, { continuationTurn: true, progressed: false })
+          awaitingProgress.add(data.sessionID)
         }
         return
       }
-      const turn = turns.get(data.sessionID)
-      turns.delete(data.sessionID)
+      const withoutProgress = awaitingProgress.delete(data.sessionID)
       const goal = await readGoal(data.sessionID)
       if (goal?.status !== "active") return
       if (type === "session.execution.interrupted") {
         if (data.reason === "user") await pause(data.sessionID, goal)
         return
       }
-      const idle = turn?.continuationTurn && !turn.progressed ? goal.idle_streak + 1 : goal.idle_streak
+      const idle = withoutProgress ? goal.idle_streak + 1 : goal.idle_streak
       if (idle >= IDLE_LIMIT) {
         await pause(data.sessionID, { ...goal, idle_streak: idle })
         await notice(
