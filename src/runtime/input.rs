@@ -8118,7 +8118,7 @@ mod tests {
                             .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
                             .unwrap();
                     }
-                    let _reply = reply.unwrap_or_else(|error| panic!("{name}: {error}"));
+                    let _reply = reply.unwrap_or_else(|error| panic!("{name}: {error:?}"));
                     assert!(
                         rolled_over.load(Ordering::SeqCst),
                         "{name}: the UTC rollover occurred"

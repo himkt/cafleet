@@ -1638,8 +1638,8 @@ mod tests {
                 let (event, inserted) = result.unwrap_or_else(|error| panic!("{stamp}: {error}"));
                 assert!(inserted, "{stamp}");
                 let stored = storage::get_event(&fixture.reopen(), event.event_id).unwrap();
-                assert_eq!(stored.observed_at, stamp, "{stamp}");
-                assert_eq!(stored.payload_json["observed_at"], stamp, "{stamp}");
+                assert_eq!(stored.event.observed_at, stamp, "{stamp}");
+                assert_eq!(stored.event.payload_json["observed_at"], stamp, "{stamp}");
             } else {
                 assert!(
                     matches!(
