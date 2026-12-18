@@ -170,23 +170,19 @@ pub(crate) enum RungSelection {
     ComposerGeometryUnavailable,
 }
 
-/// The first rung of the ladder whose literal fits `live` and that `allowed` admits. A message
-/// typed before (`typings` above 0), or whose folded body exceeds the inline limit, takes only
-/// the pointer, cue and minimal rungs.
+/// The first fitting rung. Bodies above the inline limit begin at the pointer.
 #[cfg(test)]
 pub(crate) fn select_rung(
     message: &MessageRecord,
-    typings: u8,
     live: Option<&LiveComposer>,
     framing: LiteralFraming,
     allowed: &dyn Fn(&str) -> bool,
 ) -> RungSelection {
-    select_rung_with_visibility(message, typings, live, framing, false, allowed)
+    select_rung_with_visibility(message, live, framing, false, allowed)
 }
 
 pub(crate) fn select_rung_with_visibility(
     message: &MessageRecord,
-    typings: u8,
     live: Option<&LiveComposer>,
     framing: LiteralFraming,
     require_visible_literal: bool,
@@ -204,9 +200,7 @@ pub(crate) fn select_rung_with_visibility(
         allowed(literal) && fits_geometry(live, literal, framing, headroom)
     };
     let selected = |rung, literal| RungSelection::Selected { rung, literal };
-    if typings == 0
-        && let Some(body) = inline_body(message)
-    {
+    if let Some(body) = inline_body(message) {
         let full = format!("{}{SEPARATOR}{}", header(message), body.text);
         if fits(&full, Headroom::Transient) {
             return selected(Rung::Full, full);
@@ -329,7 +323,7 @@ mod tests {
         let RungSelection::Selected {
             rung: Rung::Compact,
             literal,
-        } = select_rung(&message, 0, Some(&live), framing, &|_| true)
+        } = select_rung(&message, Some(&live), framing, &|_| true)
         else {
             panic!("the 12-row Claude pane selects the compact rung");
         };
@@ -386,7 +380,6 @@ mod tests {
         ] {
             let selected = select_rung(
                 &message,
-                0,
                 Some(&live_at(rows)),
                 LiteralFraming::Plain,
                 &|_| true,
@@ -604,22 +597,20 @@ mod tests {
 
         fn select_limited(
             message: &MessageRecord,
-            typings: u8,
             rows: u16,
             cols: u16,
             allowed: &dyn Fn(&str) -> bool,
         ) -> RungSelection {
             select_rung(
                 message,
-                typings,
                 Some(&composer(rows, cols)),
                 LiteralFraming::Plain,
                 allowed,
             )
         }
 
-        fn select(message: &MessageRecord, typings: u8, rows: u16, cols: u16) -> RungSelection {
-            select_limited(message, typings, rows, cols, &|_| true)
+        fn select(message: &MessageRecord, rows: u16, cols: u16) -> RungSelection {
+            select_limited(message, rows, cols, &|_| true)
         }
 
         fn selected(selection: RungSelection, name: &str) -> (Rung, String) {
@@ -654,11 +645,11 @@ mod tests {
             for cols in [80, 120] {
                 let rows = rows_for(&full, cols, TRANSIENT);
                 assert_eq!(
-                    selected(select(&message, 0, rows, cols), "the boundary"),
+                    selected(select(&message, rows, cols), "the boundary"),
                     (Rung::Full, full.clone()),
                     "{cols} columns at the full boundary"
                 );
-                let (rung, _) = selected(select(&message, 0, rows - 1, cols), "one row less");
+                let (rung, _) = selected(select(&message, rows - 1, cols), "one row less");
                 assert_eq!(
                     rung,
                     Rung::Compact,
@@ -722,7 +713,6 @@ mod tests {
                 });
                 let result = select_rung_with_visibility(
                     &message,
-                    0,
                     Some(&live),
                     framing,
                     visible_only,
@@ -749,20 +739,20 @@ mod tests {
             );
             let capacity = (usize::from(rows) - RESERVED - TRANSIENT) * usize::from(cols);
             assert_eq!(
-                selected(select(&message, 0, rows, cols), "a 7-row pane"),
+                selected(select(&message, rows, cols), "a 7-row pane"),
                 (Rung::Compact, longest_compact(&body, capacity)),
                 "the excerpt fills four 80-column rows"
             );
             let shortest = compact(&body[..1], body.len() - 1);
             let boundary = rows_for(&shortest, cols, TRANSIENT);
-            let (rung, _) = selected(select(&message, 0, boundary, cols), "the compact boundary");
+            let (rung, _) = selected(select(&message, boundary, cols), "the compact boundary");
             assert_eq!(rung, Rung::Compact, "a one-scalar excerpt at its boundary");
             assert!(
                 boundary > rows_for(&pointer_preview_line(&message), cols, 0),
                 "the pointer fits one row below the compact boundary"
             );
             assert_eq!(
-                selected(select(&message, 0, boundary - 1, cols), "below compact"),
+                selected(select(&message, boundary - 1, cols), "below compact"),
                 (Rung::Pointer, pointer_preview_line(&message)),
                 "one row below the compact boundary"
             );
@@ -779,7 +769,7 @@ mod tests {
                 "no compact excerpt fits at the pointer boundary"
             );
             assert_eq!(
-                selected(select(&message, 0, rows, 80), "the pointer boundary"),
+                selected(select(&message, rows, 80), "the pointer boundary"),
                 (Rung::Pointer, pointer),
                 "the pointer at its boundary"
             );
@@ -816,33 +806,15 @@ mod tests {
                 ),
             ] {
                 assert_eq!(
-                    selected(select(&message, 0, rows, cols), name),
+                    selected(select(&message, rows, cols), name),
                     (rung, literal),
                     "{name}"
                 );
             }
             assert_eq!(
-                select(&message, 0, rows_for(&minimal, 10, 0) - 1, 10),
+                select(&message, rows_for(&minimal, 10, 0) - 1, 10),
                 RungSelection::ComposerTooSmall,
                 "no rung fits one row below the minimal boundary"
-            );
-        }
-
-        #[test]
-        fn a_second_typing_skips_the_full_and_compact_rungs() {
-            let message = record(&words(40));
-            let rows = rows_for(&canonical_preview_line(&message), 80, TRANSIENT) + 4;
-            let (rung, _) = selected(select(&message, 0, rows, 80), "the first typing");
-            assert_eq!(rung, Rung::Full, "the first typing");
-            assert_eq!(
-                selected(select(&message, 1, rows, 80), "the second typing"),
-                (Rung::Pointer, pointer_preview_line(&message)),
-                "the second typing"
-            );
-            assert_eq!(
-                selected(select(&message, 1, 2, 80), "a one-row pane"),
-                (Rung::Cue, cue_preview_line(&message)),
-                "the second typing in a one-text-row pane"
             );
         }
 
@@ -868,7 +840,7 @@ mod tests {
                     60,
                 ] {
                     assert_eq!(
-                        selected(select(&message, 0, rows, 80), name),
+                        selected(select(&message, rows, 80), name),
                         (Rung::Pointer, pointer.clone()),
                         "{name}: {rows} rows"
                     );
@@ -883,7 +855,7 @@ mod tests {
             let limit = |max: usize| move |literal: &str| literal.chars().count() <= max;
             assert_eq!(
                 selected(
-                    select_limited(&message, 0, 60, 120, &limit(300)),
+                    select_limited(&message, 60, 120, &limit(300)),
                     "a 300-scalar limit"
                 ),
                 (Rung::Compact, longest_compact(&body, 300)),
@@ -891,7 +863,7 @@ mod tests {
             );
             assert_eq!(
                 selected(
-                    select_limited(&message, 0, 60, 120, &limit(60)),
+                    select_limited(&message, 60, 120, &limit(60)),
                     "a 60-scalar limit"
                 ),
                 (Rung::Cue, cue_preview_line(&message)),
@@ -899,7 +871,7 @@ mod tests {
             );
             assert_eq!(
                 selected(
-                    select_limited(&message, 0, 60, 120, &limit(20)),
+                    select_limited(&message, 60, 120, &limit(20)),
                     "a 20-scalar limit"
                 ),
                 (Rung::Minimal, minimal_preview_line(&message)),
@@ -922,7 +894,7 @@ mod tests {
                     before_escape,
                 ),
             ] {
-                let result = select_limited(&message, 0, 60, 120, &|literal| literal.len() <= max);
+                let result = select_limited(&message, 60, 120, &|literal| literal.len() <= max);
                 assert_eq!(selected(result, name), (Rung::Compact, expected), "{name}");
             }
         }
@@ -947,7 +919,7 @@ mod tests {
                     let allowed = move |literal: &str| literal.chars().count() <= max;
                     assert_eq!(
                         selected(
-                            select_limited(&message, 0, 60, 200, &allowed),
+                            select_limited(&message, 60, 200, &allowed),
                             &format!("{name} {side}")
                         ),
                         (Rung::Compact, expected),
@@ -960,7 +932,7 @@ mod tests {
         #[test]
         fn selection_without_live_geometry_is_unavailable() {
             assert_eq!(
-                select_rung(&record("body"), 0, None, LiteralFraming::Plain, &|_| true),
+                select_rung(&record("body"), None, LiteralFraming::Plain, &|_| true),
                 RungSelection::ComposerGeometryUnavailable
             );
         }

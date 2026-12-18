@@ -10,9 +10,7 @@ const RUNNER_DIAGNOSTIC_BUFFER: usize = 32;
 
 fn echo_to_stderr(source: RunnerDiagnosticSource, terminal: bool) -> bool {
     match source {
-        RunnerDiagnosticSource::DirectorDelivery | RunnerDiagnosticSource::PreviewSweep => {
-            !terminal
-        }
+        RunnerDiagnosticSource::PreviewSweep => !terminal,
         _ => true,
     }
 }
@@ -158,7 +156,6 @@ mod tests {
     #[test]
     fn delivery_diagnostics_reach_redirected_stderr_and_stay_off_the_terminal() {
         let cases = [
-            (RunnerDiagnosticSource::DirectorDelivery, false),
             (RunnerDiagnosticSource::PreviewSweep, false),
             (RunnerDiagnosticSource::EventWriter, true),
         ];

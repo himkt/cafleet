@@ -8,6 +8,8 @@ The default path is `~/.local/share/cafleet/cafleet_<VERSION>.db`, where `<VERSI
 
 Connections enforce foreign keys and normally use `PRAGMA busy_timeout=5000`; bounded receiving caps database waits to its remaining operation budget. Fleet creation writes its registry and current Director placement in one transaction, and [Members](members.md#registration-and-readiness) covers failed member creation.
 
+A [Director launch](director.md#launch-and-register) stores its process identity, database identity and pane in that database. Fleet registration binds the session in the same transaction. Keep this file at its original path. A copy or replacement cannot take over the live binding.
+
 ## Relational model
 
 Typed columns store every routing field and required enum. The [database schema](https://github.com/himkt/cafleet/blob/main/SPEC.md#8-database-schema) owns the table definitions. A missing required Director, placement, column or valid enum fails at the read boundary.
@@ -26,7 +28,7 @@ Run `cafleet setup` after installation. The same classifier guards normal comman
 
 ### Upgrading cafleet
 
-Each cafleet version starts from a fresh database, so no fleets, messages or runtime history carry across an upgrade:
+Use a fresh database for each CAFleet version. If setup reports an incompatible format even at the same package version, keep the existing file with its compatible binary and use a fresh path for the new build.
 
 1. Finish and delete your active fleets before upgrading.
 2. After upgrading, run `cafleet setup` once. It creates the version's `~/.local/share/cafleet/cafleet_<VERSION>.db` and installs the embedded assets; until then `cafleet doctor` reports the database as absent.

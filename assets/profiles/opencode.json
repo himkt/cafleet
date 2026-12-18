@@ -690,13 +690,11 @@
           ]
         }
       ],
-      "director_delivery": {
+      "director_pty": {
         "coverage": "tested",
+        "frontend": "opencode_mini_standalone",
+        "native_versions": ["2.4.5"],
         "composer_locator": "opencode_mini",
-        "multiplexers": [
-          "tmux",
-          "herdr"
-        ],
         "rule_ids": [
           "opencode-idle-composer",
           "opencode-suggestion-composer",

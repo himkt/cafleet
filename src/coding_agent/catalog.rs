@@ -263,16 +263,16 @@ struct RawCapabilities {
     composer: Option<RawCapability>,
     answers: Vec<RawAnswer>,
     #[serde(default, deserialize_with = "present")]
-    director_delivery: Option<RawDirectorDelivery>,
+    director_pty: Option<RawDirectorPty>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawDirectorDelivery {
+struct RawDirectorPty {
     coverage: DirectorCoverage,
-    #[serde(default, deserialize_with = "present")]
-    composer_locator: Option<DirectorComposerLocator>,
-    multiplexers: Vec<DeliveryMultiplexer>,
+    composer_locator: DirectorComposerLocator,
+    frontend: DirectorFrontend,
+    native_versions: Vec<crate::coding_agent::NativeVersion>,
     rule_ids: Ids,
     #[serde(default, deserialize_with = "present")]
     literal_framing: Option<LiteralFraming>,
@@ -291,16 +291,18 @@ enum DirectorCoverage {
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum DeliveryMultiplexer {
-    Tmux,
-    Herdr,
+enum DirectorFrontend {
+    Claude,
+    CodexNoDaemon,
+    OpencodeMiniStandalone,
 }
 
-impl DeliveryMultiplexer {
-    fn backend(self) -> crate::multiplexer::MuxBackend {
+impl DirectorFrontend {
+    fn backend(self) -> CodingAgent {
         match self {
-            Self::Tmux => crate::multiplexer::MuxBackend::Tmux,
-            Self::Herdr => crate::multiplexer::MuxBackend::Herdr,
+            Self::Claude => CodingAgent::Claude,
+            Self::CodexNoDaemon => CodingAgent::Codex,
+            Self::OpencodeMiniStandalone => CodingAgent::Opencode,
         }
     }
 }
@@ -655,7 +657,7 @@ pub(super) struct Profile {
     pub(crate) composer_geometry: Option<ComposerGeometry>,
     pub(crate) submissions: [Option<ComposerSubmission>; 2],
     pub(crate) answers: Vec<Answer>,
-    pub(crate) director_delivery: Option<DirectorDelivery>,
+    pub(crate) director_pty: Option<DirectorPty>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -826,6 +828,26 @@ fn paint_style(cell: &vt100::Cell) -> (vt100::Color, vt100::Color, bool, bool, b
         cell.italic(),
         cell.underline(),
     )
+}
+
+pub(super) fn claude_block_cursor(screen: &ScreenSnapshot, row: u16) -> Option<u16> {
+    let (cursor_row, col) = screen.cursor?;
+    if cursor_row != row || !screen.screen.hide_cursor() {
+        return None;
+    }
+    let cell = screen.screen.cell(row, col)?;
+    (cell.contents() == " "
+        && paint_style(cell)
+            == (
+                vt100::Color::Default,
+                vt100::Color::Default,
+                false,
+                false,
+                true,
+                false,
+                false,
+            ))
+        .then_some(col)
 }
 
 /// How pre-submit composer text compares with the written literal.
@@ -1010,10 +1032,14 @@ impl ComposerTextSpec {
                     rule,
                     screen,
                     row,
-                    prefix,
-                    alternate_prefix,
+                    (prefix, alternate_prefix),
                     (width - inset, painted_width - inset),
                     inset_padding,
+                    if evidence.layout == ComposerLayout::ClaudeFrame {
+                        claude_block_cursor(screen, row).map(usize::from)
+                    } else {
+                        None
+                    },
                 )
             })
             .collect::<Option<Vec<_>>>()?;
@@ -1025,6 +1051,13 @@ impl ComposerTextSpec {
                 if previous.payload.is_empty() || row.payload.is_empty() {
                     joined.push('\n');
                 } else {
+                    let codex_wrap = matches!(
+                        evidence.layout,
+                        ComposerLayout::CodexBlankInsets | ComposerLayout::CodexHorizontalRules
+                    ) && self.wrap_of(rule) == TextWrap::Word
+                        && row.first_word_width > previous.remaining
+                        && (previous.payload.ends_with('-')
+                            || (previous.payload.ends_with(':') && row.payload.starts_with('{')));
                     breaks.insert(
                         joined.len(),
                         TextItem::RowJoin {
@@ -1032,7 +1065,7 @@ impl ComposerTextSpec {
                             painted_remaining: previous.painted_remaining,
                             word_width: row.first_word_width,
                             next_cell_width: row.first_cell_width,
-                            terminal_wrap: previous.terminal_wrap,
+                            terminal_wrap: previous.terminal_wrap || codex_wrap,
                             word_wrap: self.wrap_of(rule) == TextWrap::Word,
                         },
                     );
@@ -1103,10 +1136,10 @@ impl ComposerTextSpec {
         rule: &Rule,
         screen: &ScreenSnapshot,
         row: u16,
-        prefix: &Regex,
-        alternate_prefix: Option<&Regex>,
+        (prefix, alternate_prefix): (&Regex, Option<&Regex>),
         (width, painted_width): (usize, usize),
         inset_padding: Option<&vt100::Cell>,
+        block_cursor: Option<usize>,
     ) -> Option<EditorRow> {
         let last_col = screen.painted_cols.checked_sub(1)?;
         let cell = |col| {
@@ -1176,6 +1209,7 @@ impl ComposerTextSpec {
             .find(|&col| {
                 let space = suffix_cell(col);
                 space.contents() == " "
+                    && Some(col) != block_cursor
                     && (space.inverse()
                         || padding_style.is_some_and(|padding| paint_style(space) != padding))
             })
@@ -1199,7 +1233,9 @@ impl ComposerTextSpec {
         let uncertain_suffix = padding_style.is_none()
             && (proven_end..editable_end).any(|col| {
                 let space = suffix_cell(col);
-                space.contents() == " " && paint_style(space) != default_style
+                Some(col) != block_cursor
+                    && space.contents() == " "
+                    && paint_style(space) != default_style
             });
         let mut payload = content.to_owned();
         payload.extend(std::iter::repeat_n(' ', proven_end - rendered_end));
@@ -1406,6 +1442,45 @@ impl ComposerText {
 }
 
 impl ComposerText {
+    pub(super) fn chat_text(&self) -> Option<String> {
+        let measured = self.measured.as_ref()?;
+        if measured.mode != ComposerMode::Chat
+            || self.clipped
+            || self.scrolled
+            || measured.uncertain_suffix
+            || measured.has_unproven_wrap
+        {
+            return None;
+        }
+        let [Segment::Text(items)] = measured.collapsed.as_deref()? else {
+            return None;
+        };
+        let mut text = String::new();
+        for item in items {
+            match *item {
+                TextItem::Char(ch) => text.push(ch),
+                TextItem::RowJoin {
+                    terminal_wrap: true,
+                    ..
+                } => {}
+                TextItem::RowJoin {
+                    remaining,
+                    next_cell_width,
+                    ..
+                } if remaining < next_cell_width => {}
+                TextItem::RowJoin {
+                    remaining,
+                    word_width,
+                    word_wrap: true,
+                    ..
+                } if word_width >= remaining => text.push(' '),
+                TextItem::RowJoin { .. } => text.push('\n'),
+                TextItem::Break => return None,
+            }
+        }
+        (!text.is_empty()).then_some(text)
+    }
+
     #[cfg(test)]
     pub(crate) fn region(&self) -> crate::coding_agent::detector::ScreenRegion {
         self.region
@@ -1662,11 +1737,10 @@ impl ComposerText {
     }
 }
 
-/// Where the Director delivery sweep may type into a backend's Director pane.
 #[derive(Clone)]
-pub(crate) struct DirectorDelivery {
-    composer_locator: Option<DirectorComposerLocator>,
-    multiplexers: Vec<crate::multiplexer::MuxBackend>,
+pub(crate) struct DirectorPty {
+    composer_locator: DirectorComposerLocator,
+    native_versions: Vec<crate::coding_agent::NativeVersion>,
     rule_ids: Vec<String>,
     literal_framing: LiteralFraming,
     plain_limit: Option<PlainLiteralLimit>,
@@ -1690,13 +1764,9 @@ impl DirectorComposerLocator {
     }
 }
 
-impl DirectorDelivery {
-    pub(crate) fn composer_locator(&self) -> Option<DirectorComposerLocator> {
+impl DirectorPty {
+    pub(crate) fn composer_locator(&self) -> DirectorComposerLocator {
         self.composer_locator
-    }
-
-    pub(crate) fn covers(&self, multiplexer: crate::multiplexer::MuxBackend) -> bool {
-        self.multiplexers.contains(&multiplexer)
     }
 
     pub(crate) fn rule_ids(&self) -> &[String] {
@@ -2236,13 +2306,12 @@ fn compile_profile(backend: CodingAgent, raw: RawProfile) -> Result<Profile> {
         .into_iter()
         .map(|answer| compile_answer(answer, &rules, &mut identities, &mut keys))
         .collect::<Result<Vec<_>>>()?;
-    let director_delivery = capabilities
-        .director_delivery
-        .map(|raw| director_delivery(backend, raw, &rules, submissions[0].as_ref()))
+    let director_pty = capabilities
+        .director_pty
+        .map(|raw| director_pty(backend, raw, &rules, submissions[0].as_ref()))
         .transpose()?;
-    if let Some(delivery) = &director_delivery
-        && let Some(locator) = delivery.composer_locator()
-    {
+    if let Some(delivery) = &director_pty {
+        let locator = delivery.composer_locator();
         require(
             locator.backend() == backend,
             &format!(
@@ -2276,7 +2345,7 @@ fn compile_profile(backend: CodingAgent, raw: RawProfile) -> Result<Profile> {
         composer_geometry,
         submissions,
         answers,
-        director_delivery,
+        director_pty,
     })
 }
 
@@ -2541,17 +2610,17 @@ fn profile_geometry(value: &Value) -> Field<ComposerGeometry, String> {
     })
 }
 
-fn director_delivery(
+fn director_pty(
     backend: CodingAgent,
-    raw: RawDirectorDelivery,
+    raw: RawDirectorPty,
     rules: &[Rule],
     prompt: Option<&ComposerSubmission>,
-) -> Result<DirectorDelivery> {
+) -> Result<DirectorPty> {
     let DirectorCoverage::Tested = raw.coverage;
     let name = backend.name();
     require(
-        !raw.multiplexers.is_empty(),
-        "director delivery lists a multiplexer",
+        raw.frontend.backend() == backend && !raw.native_versions.is_empty(),
+        "Director PTY requires a compatible frontend and verified native version",
     )?;
     for id in &raw.rule_ids.0 {
         if !rules
@@ -2579,28 +2648,13 @@ fn director_delivery(
             "director delivery for {name} with bracketed_paste framing requires a null plain_limit"
         ),
     )?;
-    let mut multiplexers = Vec::new();
-    for multiplexer in raw.multiplexers {
-        let multiplexer = multiplexer.backend();
-        let mapped = prompt.is_some_and(|prompt| match multiplexer {
-            crate::multiplexer::MuxBackend::Tmux => true,
-            crate::multiplexer::MuxBackend::Herdr => {
-                crate::multiplexer::PressKeys::from_bytes(&prompt.submit).is_some()
-            }
-        });
-        if !mapped {
-            return Err(invalid(format!(
-                "director delivery for {name} on {} has no submit key mapping",
-                multiplexer.name()
-            )));
-        }
-        if !multiplexers.contains(&multiplexer) {
-            multiplexers.push(multiplexer);
-        }
-    }
-    Ok(DirectorDelivery {
+    require(
+        prompt.is_some(),
+        "Director PTY requires a prompt submission plan",
+    )?;
+    Ok(DirectorPty {
         composer_locator: raw.composer_locator,
-        multiplexers,
+        native_versions: raw.native_versions,
         rule_ids: raw.rule_ids.0,
         literal_framing,
         plain_limit,
@@ -2668,9 +2722,22 @@ impl ProfileCatalog {
             .map(|profile| profile.answer_plans(request))
             .unwrap_or_default()
     }
-    /// The backend's Director delivery, or `None` when its profile declares none.
-    pub(crate) fn director_delivery(&self, backend: CodingAgent) -> Option<&DirectorDelivery> {
-        self.profile(backend)?.director_delivery.as_ref()
+    pub(crate) fn director_pty(
+        &self,
+        backend: CodingAgent,
+        native_version: &str,
+    ) -> Option<&DirectorPty> {
+        let version = crate::coding_agent::NativeVersion::parse(native_version)?;
+        let capability = self.profile(backend)?.director_pty.as_ref()?;
+        capability
+            .native_versions
+            .contains(&version)
+            .then_some(capability)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn director_profile(&self, backend: CodingAgent) -> Option<&DirectorPty> {
+        self.profile(backend)?.director_pty.as_ref()
     }
     /// The backend's profile-level `(min_rows, min_columns)`, or `None` when its profile
     /// declares no composer geometry.
@@ -2781,6 +2848,10 @@ pub(crate) struct ComposerPlan {
 }
 
 impl ComposerPlan {
+    pub(crate) fn submit(&self) -> &[u8] {
+        &self.submit
+    }
+
     pub(crate) fn literal_framing(&self) -> LiteralFraming {
         self.literal_framing
     }
@@ -3442,7 +3513,7 @@ pub(crate) mod test_support {
         );
         let detector = Detector::new(catalog, backend, None);
         let observed = detector.observe(&snapshot)?;
-        let director = match catalog.director_delivery(backend) {
+        let director = match catalog.director_profile(backend) {
             Some(delivery) => observation_value(
                 &detector
                     .inspect_composer(
@@ -3821,13 +3892,12 @@ pub(crate) mod test_support {
         composer: Option<ProvenanceCapability>,
         answers: Vec<Cited>,
         #[serde(default, deserialize_with = "present")]
-        director_delivery: Option<ProvenanceDirectorDelivery>,
+        director_pty: Option<ProvenanceDirectorPty>,
     }
 
     #[derive(Deserialize)]
-    struct ProvenanceDirectorDelivery {
+    struct ProvenanceDirectorPty {
         fixture_ids: Ids,
-        multiplexers: Vec<EvidenceMultiplexer>,
         literal_framing: LiteralFraming,
         #[serde(deserialize_with = "Option::deserialize")]
         plain_limit: Option<PlainLiteralLimit>,
@@ -3836,7 +3906,7 @@ pub(crate) mod test_support {
     /// The 4000-scalar inline preview limit, which a null Director `plain_limit` names.
     const INLINE_PREVIEW_SCALARS: u64 = 4000;
 
-    impl ProvenanceDirectorDelivery {
+    impl ProvenanceDirectorPty {
         fn limit_length(&self, literal: &str) -> u64 {
             let length = match self.plain_limit.map(|limit| limit.unit) {
                 Some(LiteralUnit::Bytes) => literal.len(),
@@ -3857,7 +3927,7 @@ pub(crate) mod test_support {
             backend: &str,
             screens: &BTreeMap<String, ProvenanceScreen>,
         ) -> Result<()> {
-            for multiplexer in &self.multiplexers {
+            for multiplexer in &[EvidenceMultiplexer::Tmux, EvidenceMultiplexer::Herdr] {
                 let measured = self.fixture_ids.0.iter().any(|id| {
                     screens[id]
                         .composer_evidence
@@ -3913,7 +3983,7 @@ pub(crate) mod test_support {
                 }
             }
             if self.literal_framing == LiteralFraming::BracketedPaste {
-                for multiplexer in &self.multiplexers {
+                for multiplexer in &[EvidenceMultiplexer::Tmux, EvidenceMultiplexer::Herdr] {
                     require(
                         framed.contains(multiplexer) && submitted.contains(multiplexer),
                         &message,
@@ -4080,7 +4150,7 @@ pub(crate) mod test_support {
             for answer in &capabilities.answers {
                 cite(&answer.fixture_ids)?;
             }
-            if let Some(director) = &capabilities.director_delivery {
+            if let Some(director) = &capabilities.director_pty {
                 cite(&director.fixture_ids)?;
                 director.validate_limit_fixtures(backend, &file.screens)?;
                 director.validate_framing_fixtures(backend, &file.screens)?;
@@ -4142,9 +4212,9 @@ pub(crate) mod test_support {
             let backend = crate::coding_agent::coding_agent(name)
                 .ok_or_else(|| invalid(format!("unknown backend {name}")))?;
             let detector = Detector::new(catalog, backend, None);
-            let delivery = catalog.director_delivery(backend);
+            let delivery = catalog.director_profile(backend);
             let director_citations =
-                file["profile"]["capabilities"]["director_delivery"]["fixture_ids"].as_array();
+                file["profile"]["capabilities"]["director_pty"]["fixture_ids"].as_array();
             for (id, screen) in file["screens"]
                 .as_object()
                 .ok_or_else(|| invalid("object required"))?
@@ -4162,7 +4232,6 @@ pub(crate) mod test_support {
                         );
                     let member = snapshot.cursor.is_some().then_some(ComposerSource::Member);
                     let director = delivery
-                        .filter(|delivery| delivery.covers(record.multiplexer))
                         .filter(|_| {
                             member.is_none()
                                 || (record.operation == ComposerOperation::Prompt
@@ -4247,7 +4316,7 @@ pub(crate) mod test_support {
         .map_err(|cause| invalid(cause.to_string()))?;
         let shortest = crate::broker::MessageRecord::fixture(1, 1, 1, "x");
         require(
-            crate::runtime::preview::select_rung(&shortest, 0, live, framing, &|_| true)
+            crate::runtime::preview::select_rung(&shortest, live, framing, &|_| true)
                 == crate::runtime::preview::RungSelection::ComposerTooSmall,
             &format!("geometry_hold fixture {id} fits a preview rung"),
         )
@@ -4386,7 +4455,7 @@ pub(crate) mod test_support {
                 continue;
             }
             let detector = crate::coding_agent::Detector::new(catalog, backend, None);
-            let delivery = catalog.director_delivery(backend);
+            let delivery = catalog.director_profile(backend);
             for (id, screen) in file["screens"]
                 .as_object()
                 .ok_or_else(|| invalid("object required"))?
@@ -13567,7 +13636,7 @@ mod tests {
                                 );
                             }
                         }
-                        let director = catalog.director_delivery(backend);
+                        let director = catalog.director_profile(backend);
                         let sources = std::iter::once(ComposerSource::Member)
                             .chain(director.map(ComposerSource::Director));
                         for source in sources {
@@ -13615,10 +13684,8 @@ mod tests {
         }
     }
 
-    mod director_delivery {
+    mod director_pty {
         use crate::coding_agent::catalog::tests::*;
-        use crate::multiplexer::MuxBackend;
-
         const TMUX_LIMIT: &str = "director-tmux-limit";
         const HERDR_LIMIT: &str = "director-herdr-limit";
         const TMUX_SUBMIT: &str = "director-tmux-post-submit";
@@ -13651,7 +13718,7 @@ mod tests {
         }
 
         fn director_mut(value: &mut Value) -> &mut Value {
-            &mut value["codex"]["profile"]["capabilities"]["director_delivery"]
+            &mut value["codex"]["profile"]["capabilities"]["director_pty"]
         }
 
         /// `value` with the screen `id` added and cited by its Director delivery.
@@ -13670,10 +13737,12 @@ mod tests {
             let mut value = definition(Some("0d"), Some("0d"));
             value["codex"]["screens"][TMUX_LIMIT] = limit_screen("tmux", literal.clone());
             value["codex"]["screens"][HERDR_LIMIT] = limit_screen("herdr", literal);
-            value["codex"]["profile"]["capabilities"]["director_delivery"] = json!({
+            value["codex"]["profile"]["capabilities"]["director_pty"] = json!({
                 "coverage":"tested",
-                "multiplexers":["tmux","herdr"],
-                "rule_ids":[EMPTY],
+                "frontend":"codex_no_daemon",
+                "native_versions":[VERSION],
+                "composer_locator":"codex_editor",
+                "rule_ids":[EMPTY, SYNTHETIC_TEXT_RULE],
                 "literal_framing":"plain",
                 "plain_limit":plain_limit,
                 "fixture_ids":[TMUX_LIMIT, HERDR_LIMIT]
@@ -13707,19 +13776,17 @@ mod tests {
         }
 
         #[test]
-        fn a_declared_director_delivery_names_its_multiplexers_rules_and_limit() {
+        fn a_declared_director_pty_names_its_rules_and_limit() {
             let catalog = delivery(&scalars_1024());
             let director = catalog
-                .director_delivery(CodingAgent::Codex)
+                .director_profile(CodingAgent::Codex)
                 .expect("the codex profile declares Director delivery");
-            assert!(director.covers(MuxBackend::Tmux));
-            assert!(director.covers(MuxBackend::Herdr));
-            assert_eq!(director.rule_ids(), [EMPTY]);
+            assert_eq!(director.rule_ids(), [EMPTY, SYNTHETIC_TEXT_RULE]);
             assert!(director.plain_literal_allowed(&"あ".repeat(1024)));
             assert!(!director.plain_literal_allowed(&"あ".repeat(1025)));
             for &backend in CodingAgent::all() {
                 if backend != CodingAgent::Codex {
-                    assert!(catalog.director_delivery(backend).is_none(), "{backend:?}");
+                    assert!(catalog.director_profile(backend).is_none(), "{backend:?}");
                 }
             }
         }
@@ -13730,7 +13797,7 @@ mod tests {
                 json!({"unit":"bytes","max":6}),
                 json!("ああ"),
             ));
-            let bytes = bytes.director_delivery(CodingAgent::Codex).unwrap();
+            let bytes = bytes.director_profile(CodingAgent::Codex).unwrap();
             assert!(bytes.plain_literal_allowed("ああ"));
             assert!(!bytes.plain_literal_allowed("ああa"));
             let inline = delivery(&director_definition(
@@ -13739,7 +13806,7 @@ mod tests {
             ));
             assert!(
                 inline
-                    .director_delivery(CodingAgent::Codex)
+                    .director_profile(CodingAgent::Codex)
                     .unwrap()
                     .plain_literal_allowed(&"あ".repeat(4000))
             );
@@ -13751,16 +13818,16 @@ mod tests {
                 json!({"unit":"bytes","max":1024}),
                 json!({"repeat":"a","count":1024,"prefix":""}),
             ));
-            let delivery = catalog.director_delivery(CodingAgent::Codex).unwrap();
+            let delivery = catalog.director_profile(CodingAgent::Codex).unwrap();
             let compact = format!("{}…", "x".repeat(1021));
             assert!(delivery.plain_literal_allowed(&compact));
             assert!(!delivery.plain_literal_allowed(&format!("{compact}.")));
         }
 
         #[test]
-        fn a_profile_without_director_delivery_offers_none() {
+        fn a_profile_without_director_pty_offers_none() {
             let catalog = delivery(&definition(Some("0d"), Some("0d")));
-            assert!(catalog.director_delivery(CodingAgent::Codex).is_none());
+            assert!(catalog.director_profile(CodingAgent::Codex).is_none());
         }
 
         #[test]
@@ -13771,67 +13838,49 @@ mod tests {
                     CodingAgent::Codex => Some(DirectorComposerLocator::CodexEditor),
                     CodingAgent::Opencode => Some(DirectorComposerLocator::OpencodeMini),
                 };
-                let delivery = ProfileCatalog::bundled().director_delivery(backend);
+                let delivery = ProfileCatalog::bundled().director_profile(backend);
                 assert_eq!(
-                    delivery.and_then(DirectorDelivery::composer_locator),
+                    delivery.map(DirectorPty::composer_locator),
                     expected,
                     "{backend:?}"
                 );
-                if expected.is_some() {
-                    let delivery = delivery.expect("a scoped backend offers Director delivery");
-                    for mux in [MuxBackend::Tmux, MuxBackend::Herdr] {
-                        assert!(delivery.covers(mux), "{backend:?} on {mux:?}");
-                    }
-                }
             }
         }
 
         #[test]
-        fn director_delivery_without_a_locator_keeps_legacy_coverage() {
-            let catalog = delivery(&scalars_1024());
-            let capability = catalog.director_delivery(CodingAgent::Codex).unwrap();
-            assert!(capability.composer_locator().is_none());
-            assert!(capability.covers(MuxBackend::Tmux));
-            assert!(capability.covers(MuxBackend::Herdr));
-        }
-
-        #[test]
         fn director_locator_requires_its_backend_and_complete_composer_contract() {
-            let mut valid = scalars_1024();
-            let capability = &mut valid["codex"]["profile"]["capabilities"]["director_delivery"];
-            capability["composer_locator"] = json!("codex_editor");
-            capability["rule_ids"] = json!([EMPTY, SYNTHETIC_TEXT_RULE]);
+            let valid = scalars_1024();
             let catalog = delivery(&valid);
             assert_eq!(
                 catalog
-                    .director_delivery(CodingAgent::Codex)
+                    .director_profile(CodingAgent::Codex)
                     .unwrap()
                     .composer_locator(),
-                Some(DirectorComposerLocator::CodexEditor)
+                DirectorComposerLocator::CodexEditor
             );
 
             for (name, section, field, replacement) in [
                 (
                     "another backend's locator",
-                    "director_delivery",
+                    "director_pty",
                     "composer_locator",
                     json!("claude_frame"),
                 ),
                 (
                     "unknown locator",
-                    "director_delivery",
+                    "director_pty",
                     "composer_locator",
                     json!("generic"),
                 ),
                 (
                     "empty rule missing",
-                    "director_delivery",
+                    "director_pty",
                     "rule_ids",
                     json!([SYNTHETIC_TEXT_RULE]),
                 ),
                 (
                     "text rule missing",
-                    "director_delivery",
+                    "director_pty",
                     "rule_ids",
                     json!([EMPTY]),
                 ),
@@ -13840,13 +13889,13 @@ mod tests {
                 ("prompt plan missing", "composer", "submission", Value::Null),
                 (
                     "herdr fixture missing",
-                    "director_delivery",
+                    "director_pty",
                     "fixture_ids",
                     json!([TMUX_LIMIT]),
                 ),
                 (
                     "tmux fixture missing",
-                    "director_delivery",
+                    "director_pty",
                     "fixture_ids",
                     json!([HERDR_LIMIT]),
                 ),
@@ -13858,20 +13907,30 @@ mod tests {
         }
 
         #[test]
-        fn director_delivery_on_tmux_only_covers_no_herdr_pane() {
-            let mut value = scalars_1024();
-            value["codex"]["profile"]["capabilities"]["director_delivery"]["multiplexers"] =
-                json!(["tmux"]);
-            value["codex"]["profile"]["capabilities"]["director_delivery"]["fixture_ids"] =
-                json!([TMUX_LIMIT]);
+        fn director_pty_selects_only_the_verified_native_version_and_frontend() {
+            let value = scalars_1024();
             let catalog = delivery(&value);
-            let director = catalog.director_delivery(CodingAgent::Codex).unwrap();
-            assert!(director.covers(MuxBackend::Tmux));
-            assert!(!director.covers(MuxBackend::Herdr));
+            let backend = CodingAgent::Codex;
+            assert!(catalog.director_pty(backend, VERSION).is_some());
+            for version in ["0.0.1", "0.0.1-synthetic+local", "invalid"] {
+                assert!(
+                    catalog.director_pty(backend, version).is_none(),
+                    "{version}"
+                );
+            }
+            for (field, replacement) in [
+                ("frontend", json!("opencode_mini_standalone")),
+                ("native_versions", json!([])),
+                ("native_versions", json!(["invalid"])),
+            ] {
+                let mut invalid = value.clone();
+                director_mut(&mut invalid)[field] = replacement;
+                assert!(load(&invalid).is_err(), "{field}");
+            }
         }
 
         #[test]
-        fn director_delivery_rules_must_be_composer_rules() {
+        fn director_pty_rules_must_be_composer_rules() {
             for (name, rule) in [
                 ("a missing rule", "no-such-rule"),
                 ("an interaction rule", RULE),
@@ -13882,7 +13941,7 @@ mod tests {
                     .as_array_mut()
                     .unwrap()
                     .push(permission);
-                value["codex"]["profile"]["capabilities"]["director_delivery"]["rule_ids"] =
+                value["codex"]["profile"]["capabilities"]["director_pty"]["rule_ids"] =
                     json!([rule]);
                 assert_rejected(
                     &value,
@@ -13893,27 +13952,10 @@ mod tests {
         }
 
         #[test]
-        fn a_listed_multiplexer_needs_a_key_mapping_for_the_prompt_submit_bytes() {
-            let mut value = scalars_1024();
-            value["codex"]["profile"]["capabilities"]["composer"]["submission"]["prompt"]["submit_hex"] =
-                json!("1c");
-            assert_rejected(
-                &value,
-                "director delivery for codex on herdr has no submit key mapping",
-                "an unmapped herdr submit byte",
-            );
-            value["codex"]["profile"]["capabilities"]["director_delivery"]["multiplexers"] =
-                json!(["tmux"]);
-            value["codex"]["profile"]["capabilities"]["director_delivery"]["fixture_ids"] =
-                json!([TMUX_LIMIT]);
-            delivery(&value);
-        }
-
-        #[test]
-        fn director_delivery_requires_a_plain_limit_measured_on_every_listed_multiplexer() {
+        fn director_pty_requires_a_plain_limit_measured_on_every_listed_multiplexer() {
             let expected = "director delivery for codex requires a measured plain_limit";
             let mut absent = scalars_1024();
-            absent["codex"]["profile"]["capabilities"]["director_delivery"]
+            absent["codex"]["profile"]["capabilities"]["director_pty"]
                 .as_object_mut()
                 .unwrap()
                 .remove("plain_limit");
@@ -13949,21 +13991,20 @@ mod tests {
                 assert_rejected(&value, expected, name);
             }
             let mut uncited = scalars_1024();
-            uncited["codex"]["profile"]["capabilities"]["director_delivery"]["fixture_ids"] =
+            uncited["codex"]["profile"]["capabilities"]["director_pty"]["fixture_ids"] =
                 json!([TMUX_LIMIT]);
             assert_rejected(&uncited, expected, "an uncited herdr limit fixture");
         }
 
         #[test]
-        fn director_delivery_cites_known_fixtures_and_declares_tested_coverage() {
+        fn director_pty_cites_known_fixtures_and_declares_tested_coverage() {
             for (field, value) in [
                 ("fixture_ids", json!([])),
                 ("fixture_ids", json!(["no-such-fixture"])),
                 ("coverage", json!("unknown")),
-                ("multiplexers", json!(["screen"])),
             ] {
                 let mut bad = scalars_1024();
-                bad["codex"]["profile"]["capabilities"]["director_delivery"][field] = value.clone();
+                bad["codex"]["profile"]["capabilities"]["director_pty"][field] = value.clone();
                 assert!(load(&bad).is_err(), "{field}: {value}");
             }
         }
@@ -13991,7 +14032,7 @@ mod tests {
         }
 
         #[test]
-        fn director_delivery_requires_a_literal_framing_of_plain_or_bracketed_paste() {
+        fn director_pty_requires_a_literal_framing_of_plain_or_bracketed_paste() {
             assert_framing_rejections(vec![
                 FramingCase {
                     name: "an absent literal_framing",
@@ -14106,7 +14147,7 @@ mod tests {
                 let catalog = load(&case.value)
                     .unwrap_or_else(|error| panic!("{}: {}", case.name, error.message()));
                 let director = catalog
-                    .director_delivery(CodingAgent::Codex)
+                    .director_profile(CodingAgent::Codex)
                     .unwrap_or_else(|| panic!("{}: Director delivery is declared", case.name));
                 assert_eq!(director.literal_framing(), case.framing, "{}", case.name);
             }
@@ -14402,23 +14443,20 @@ mod tests {
         }
 
         #[test]
-        fn every_director_delivery_cites_one_row_wrapped_and_limit_prompt_fixtures_per_multiplexer()
-        {
+        fn every_director_pty_cites_one_row_wrapped_and_limit_prompt_fixtures_per_multiplexer() {
             let files = bundled_files();
             for (name, file) in files.as_object().unwrap() {
                 let backend = crate::coding_agent::coding_agent(name).unwrap();
-                let director = &file["profile"]["capabilities"]["director_delivery"];
+                let director = &file["profile"]["capabilities"]["director_pty"];
                 if director.is_null() {
                     continue;
                 }
                 let catalog = ProfileCatalog::bundled();
                 let delivery = catalog
-                    .director_delivery(backend)
+                    .director_profile(backend)
                     .unwrap_or_else(|| panic!("{name}: the declared Director delivery loads"));
-                for multiplexer in director["multiplexers"].as_array().unwrap() {
-                    let mux = crate::multiplexer::MuxBackend::parse(multiplexer.as_str().unwrap())
-                        .unwrap();
-                    assert!(delivery.covers(mux), "{name} {multiplexer}");
+                for multiplexer in ["tmux", "herdr"] {
+                    let mux = crate::multiplexer::MuxBackend::parse(multiplexer).unwrap();
                     let fixtures = cited_pre_submit(
                         backend,
                         file,
@@ -14496,7 +14534,7 @@ mod tests {
             let catalog = ProfileCatalog::bundled();
             let backend = CodingAgent::Opencode;
             let detector = Detector::new(catalog, backend, None);
-            let director = catalog.director_delivery(backend).unwrap();
+            let director = catalog.director_profile(backend).unwrap();
             for agent in ["Build agent", "Review mode", "Custom mode"] {
                 let screen = replay_as_captured(
                     "opencode-2.4.5-composer-259-tmux-member-clear-120",

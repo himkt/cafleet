@@ -38,6 +38,14 @@ mv cafleet ~/.local/bin/
 cafleet setup
 ```
 
+For automatic previews, start your agent inside tmux or herdr. For example, to use Codex, run the following command and ask it to create a fleet.
+
+```bash
+cafleet launch -- codex
+```
+
+See [Director sessions](https://www.himkt.dev/cafleet/concepts/director) for other agents, supported launch options and manual polling.
+
 ## Documentation
 
 Follow the [Quickstart](https://himkt.github.io/cafleet/quickstart) to configure your backend and run your first fleet. Browse the [documentation site](https://www.himkt.dev/cafleet/) for guides and concepts, and read the [specification](SPEC.md) for the runtime, broker and CLI contracts.

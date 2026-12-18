@@ -100,7 +100,7 @@ pub(crate) fn initialize(conn: &mut Connection, database_url: &str) -> Result<()
     tx.commit().map_err(failed)
 }
 
-pub(crate) const APPLICATION_ID: i64 = 1128351289;
+pub(crate) const APPLICATION_ID: i64 = 1128351297;
 
 #[derive(Debug)]
 pub(crate) enum SchemaState {
@@ -975,7 +975,7 @@ mod tests {
 
     #[test]
     fn initialization_records_the_identity_and_version() {
-        assert_eq!(APPLICATION_ID, 0x4341_4639, "ASCII CAF9");
+        assert_eq!(APPLICATION_ID, 0x4341_4641, "ASCII CAFA");
         let conn = initialized_conn();
         assert_eq!(
             conn.query_row("PRAGMA application_id", [], |row| row.get::<_, i64>(0))
@@ -995,9 +995,10 @@ mod tests {
     }
 
     #[test]
-    fn a_v8_family_file_is_incompatible_and_left_byte_identical() {
+    fn incompatible_files_are_left_byte_identical() {
         for (name, damage) in [
             ("cafleet_v8.db", "PRAGMA application_id=1128351288"),
+            ("same_version.db", "PRAGMA application_id=1128351289"),
             (
                 "cafleet_0.0.0.db",
                 "UPDATE cafleet_database SET cafleet_version='0.0.0'",
@@ -1798,41 +1799,7 @@ mod tests {
         }
 
         #[test]
-        fn a_message_starts_unparked_and_records_its_late_submission_deadline() {
-            let fixture = Fixture::new();
-            let run = fixture.run("running").unwrap();
-            fixture
-                .conn
-                .execute(
-                    "INSERT INTO messages(from_member_id,to_member_id,text,created_at,status_state,status_timestamp) SELECT member_id,member_id,'parked','2026-11-27T00:00:00.000000+00:00','input_required','2026-11-27T00:00:00.000000+00:00' FROM member_runs WHERE run_id=?1",
-                    [run],
-                )
-                .unwrap();
-            let id = fixture.conn.last_insert_rowid();
-            let parked = |conn: &rusqlite::Connection| -> Option<String> {
-                conn.query_row(
-                    "SELECT preview_parked_until FROM messages WHERE message_id=?1",
-                    [id],
-                    |row| row.get(0),
-                )
-                .unwrap()
-            };
-            assert_eq!(parked(&fixture.conn), None, "a new message is unparked");
-            fixture
-                .conn
-                .execute(
-                    "UPDATE messages SET preview_parked_until='2026-11-27T00:02:00.000000+00:00' WHERE message_id=?1",
-                    [id],
-                )
-                .unwrap();
-            assert_eq!(
-                parked(&fixture.conn).as_deref(),
-                Some("2026-11-27T00:02:00.000000+00:00")
-            );
-        }
-
-        #[test]
-        fn a_message_counts_at_most_two_preview_typings() {
+        fn a_message_reserves_one_preview_typing() {
             let fixture = Fixture::new();
             let run = fixture.run("running").unwrap();
             fixture
@@ -1858,13 +1825,10 @@ mod tests {
                     rusqlite::params![id, value],
                 )
             };
-            for count in [1, 2] {
-                set(rusqlite::types::Value::Integer(count))
-                    .unwrap_or_else(|error| panic!("{count} typings: {error}"));
-                assert_eq!(typings(&fixture.conn), count);
-            }
+            set(rusqlite::types::Value::Integer(1)).unwrap();
+            assert_eq!(typings(&fixture.conn), 1);
             for (name, value) in [
-                ("three typings", rusqlite::types::Value::Integer(3)),
+                ("a duplicate typing", rusqlite::types::Value::Integer(2)),
                 ("a negative count", rusqlite::types::Value::Integer(-1)),
                 ("a null count", rusqlite::types::Value::Null),
             ] {
@@ -1873,18 +1837,18 @@ mod tests {
         }
 
         #[test]
-        fn runner_diagnostics_accept_the_director_delivery_source() {
+        fn runner_diagnostics_require_a_known_source() {
             let fixture = Fixture::new();
             let run = fixture.run("running").unwrap();
             let insert = |source: &str| {
                 fixture.conn.execute(
                     "INSERT INTO member_runner_diagnostics(run_id,source,message,first_at,last_at,count)
-                     VALUES(?1,?2,'director delivery: message 7 held: composer_busy',?3,?3,1)",
+                     VALUES(?1,?2,'preview held',?3,?3,1)",
                     params![run, source, NOW],
                 )
             };
-            insert("director_delivery").unwrap();
-            assert!(insert("director_receiver").is_err());
+            insert("preview_sweep").unwrap();
+            assert!(insert("unknown").is_err());
         }
 
         #[test]

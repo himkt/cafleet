@@ -8,6 +8,8 @@ Resolve your executing [backend](coding-agents.md) and [CAFleet core](SKILL.md),
 
 ## Supervision
 
+For automatic previews, start the native session through [`cafleet launch`](cli.md#launch) in a verified tmux or herdr pane. Use the same database for setup, launch, fleet creation and subsequent commands. Register one fleet at a time from the launched agent. A directly started agent can coordinate a fleet by polling.
+
 ### Spawn Protocol
 
 1. Resolve BASE, each member's eligibility and model, and the host prerequisites before rendering its prompt. Run `cafleet doctor --json`; resolve actual issues and handle an unverified `multiplexer.caller_pane` during registration.
@@ -17,7 +19,7 @@ Resolve your executing [backend](coding-agents.md) and [CAFleet core](SKILL.md),
 
 ### Director pane identification
 
-`fleet create` without `--pane` uses the caller's pane variables only after verifying them. Codex 0.167.0 and later usually require an explicit pane because of the shared server. Follow these steps:
+A wrapped Director uses its verified launch pane. On a launch mismatch check the executable, database, backend and placement before retrying. A directly started Director uses verified pane variables by default. Direct Codex sessions using a shared server usually require an explicit pane. For these direct sessions, follow the steps below.
 
 1. When `cafleet fleet create --name <name> --coding-agent <backend> --json` fails with `cannot verify this session's pane`, `cannot verify that … is this session's pane` or `cannot identify its … pane`, ask the user through {decision_surface} to run the command the error names (tmux or herdr, verbatim) in the Director pane and reply with the pane ID and server it shows. Run nothing in the Director pane yourself.
 2. Rerun `cafleet fleet create --name <name> --coding-agent <backend> --pane <pane-id> --mux-server <server> --json` with the tmux socket path or herdr session name.
@@ -29,7 +31,9 @@ Resolve your executing [backend](coding-agents.md) and [CAFleet core](SKILL.md),
 
 Apply the core [Poll](SKILL.md#poll) rules with your Director ID and keep the receipt record in host-owned state. Poll mid-turn as needed and before completion reports. Broker traffic supplies neither a user answer nor host goal control.
 
-Keep your composer clear. The oldest held preview blocks newer ones until the composer is verified empty with no blocking interaction. [Director previews](cli.md#director-previews) owns delivery details. Use manual JSON polling when delivery is held or unavailable, after the last active member exits or is deleted, before fleet deletion and after a restart or context loss.
+Keep your composer clear to receive previews. A draft or dialog can hold newer messages behind the oldest one. Prefix any quote of `[cafleet #` with `> ` to keep CAFleet from submitting the draft, even after a poll. See [Director previews](cli.md#director-previews). A bound Director receives previews even after the last member exits. Use manual JSON polling on direct launches, when delivery is held or unavailable, before fleet deletion and after a restart or context loss.
+
+When the launched session exits, the members and inbox remain. Recover with the original IDs and database. A new launch creates its own binding on `fleet create`. For a previous fleet use `cafleet message poll <director-member-id> --json` and explicit member and fleet commands.
 
 Record an expected reply point per assignment when dispatching. On a wake, run one manual poll for overdue work, then check `member list <fleet-id> --json`, captures and artifacts. After losing an unrecorded poll, treat in-flight assignments as overdue. To recover a consumed full preview with no visible wake, get its ID from the sender's receipt and use `message show MESSAGE_ID --json`.
 

@@ -30,6 +30,7 @@ use crate::pane_lock::lock_deletion;
 use crate::pane_lock::lock_path;
 use crate::runtime::ProcessTable;
 use crate::runtime::SystemProcessTable;
+use crate::runtime::director_session::{Registration, require_complete};
 use crate::runtime::system::SystemRunner;
 use crate::time::Deadline;
 use clap::Subcommand;
@@ -186,13 +187,32 @@ pub(crate) fn create_with(
     runner: Rc<dyn CommandRunner>,
     table: &dyn ProcessTable,
 ) -> Result<CreatedFleet, CafleetError> {
-    let (target, pane) = match request.pane {
-        Some(pane) => (
+    let ancestry = caller::walk(table);
+    let registration = Registration::discover(conn, &ancestry, table, request.agent)?;
+    let (target, pane) = match (&registration, request.pane) {
+        (Some(registration), pane) => {
+            let session = &registration.session;
+            if pane.as_ref().is_some_and(|p| p != &session.context.pane_id)
+                || request
+                    .mux_server
+                    .as_ref()
+                    .is_some_and(|s| s != &session.server)
+            {
+                return Err(refusal("placement does not match cafleet launch".into()));
+            }
+            let pane = session.context.pane_id.clone();
+            (
+                caller::resolve_pane_mux(&pane, Some(session.server.clone()), env, runner)?,
+                pane,
+            )
+        }
+        (None, Some(pane)) => (
             caller::resolve_pane_mux(&pane, request.mux_server, env, runner)?,
             pane,
         ),
-        None => verified_env_pane(env, runner, table)?,
+        (None, None) => verified_env_pane(env, runner, table, &ancestry)?,
     };
+    require_complete(&ancestry)?;
     let context = target.mux.pane_context(&pane)?.ok_or_else(|| {
         CafleetError::App(format!(
             "pane {pane} was not found on the {} server {}; pass --pane and --mux-server for the Director's pane",
@@ -200,8 +220,22 @@ pub(crate) fn create_with(
             target.server
         ))
     })?;
+    if let Some(launch) = &registration {
+        if target.backend.name() != launch.session.backend || context != launch.session.context {
+            return Err(refusal("pane context does not match cafleet launch".into()));
+        }
+        if !matches!(
+            caller::verify_pane(target.mux.as_ref(), table, &ancestry, &pane)?,
+            Verification::Verified
+        ) {
+            return Err(refusal("cannot verify cafleet launch pane".into()));
+        }
+    }
     let mut attempted_fleet_id = None;
-    broker::create_fleet_with(conn, request.name, |fleet_id| {
+    let result = broker::register_fleet(conn, request.name, |tx, fleet_id| {
+        if let Some(launch) = &registration {
+            launch.require_unbound(tx)?;
+        }
         let window_name = fleet_window_name(fleet_id, 0);
         attempted_fleet_id = Some(fleet_id);
         let mux = target.mux.bounded(Deadline::new());
@@ -220,6 +254,9 @@ pub(crate) fn create_with(
                 pane_context_text(actual_context.as_ref())
             )));
         }
+        if let Some(launch) = &registration {
+            launch.bind(tx, fleet_id)?;
+        }
         Ok(NewPlacement::director(
             target.backend.name().into(),
             context.session.clone(),
@@ -231,8 +268,8 @@ pub(crate) fn create_with(
                 mux_pane_id: context.pane_id.clone(),
             },
         ))
-    })
-    .map_err(|error| {
+    });
+    result.map_err(|error| {
         let Some(fleet_id) = attempted_fleet_id else {
             return error;
         };
@@ -246,6 +283,18 @@ pub(crate) fn create_with(
                 target.server, context.window_id
             ),
         };
+        let error = if let Some(launch) = &registration {
+            match launch.session.binding(conn) {
+                Ok(Some(binding)) => error.with_diagnostic(format!(
+                    "cafleet launch is bound to fleet {} director={}; inspect 'cafleet fleet list' before retrying",
+                    binding.fleet_id,binding.director_id
+                )),
+                Ok(None) => error,
+                Err(cause) => error.with_diagnostic(format!("cannot confirm registration: {cause}; check 'cafleet fleet list' with the selected database")),
+            }
+        } else {
+            error
+        };
         error.with_diagnostic(format!(
             "fleet create naming attempt: fleet_id={fleet_id} backend={} server={:?} window_id={:?} pane_id={:?} requested_name={:?}; the terminal name may have changed. Inspect 'cafleet fleet list' and `{inspection}`. The attempted fleet ID can be reused after rollback.",
             target.backend.name(),
@@ -258,13 +307,13 @@ pub(crate) fn create_with(
 }
 
 /// Steps 2–6 of `fleet create` without `--pane`: the caller's multiplexer and its verified pane.
-fn verified_env_pane(
+pub(crate) fn verified_env_pane(
     env: &HashMap<String, String>,
     runner: Rc<dyn CommandRunner>,
     table: &dyn ProcessTable,
+    ancestry: &caller::Ancestry,
 ) -> Result<(CallerMux, String), CafleetError> {
-    let ancestry = caller::walk(table);
-    if let Some(shared) = caller::shared_server(&ancestry) {
+    if let Some(shared) = caller::shared_server(ancestry) {
         return Err(refusal(caller::shared_server_message(&shared)));
     }
     let lookup = |name: &str| env.get(name).filter(|value| !value.is_empty()).cloned();
@@ -274,7 +323,7 @@ fn verified_env_pane(
     let pane =
         caller::env_pane(backend, env).ok_or_else(|| refusal(caller::unset_message(backend)))?;
     let mux = caller::resolve_env_mux(env, runner)?;
-    match caller::verify_pane(mux.mux.as_ref(), table, &ancestry, &pane.pane)? {
+    match caller::verify_pane(mux.mux.as_ref(), table, ancestry, &pane.pane)? {
         Verification::Verified => Ok((mux, pane.pane)),
         Verification::Refused(refused) => {
             Err(refusal(caller::unverified_message(&pane, &refused, &mux)))
@@ -2284,7 +2333,6 @@ mod tests {
         use crate::multiplexer::test_support::argv;
         use crate::multiplexer::test_support::env;
         use crate::multiplexer::test_support::herdr_envelope;
-        use crate::runtime::ProcessEntry;
         use crate::runtime::ProcessTable;
         use crate::runtime::test_support::FixtureProcessTable;
 
@@ -2440,23 +2488,6 @@ mod tests {
             }
         }
 
-        /// A process table that fails the test on any read, for paths that must not walk.
-        struct UnreadTable;
-
-        impl ProcessTable for UnreadTable {
-            fn own_pid(&self) -> i64 {
-                panic!("this path reads no process table")
-            }
-
-            fn entry(&self, _: i64) -> Result<Option<ProcessEntry>, CafleetError> {
-                panic!("this path reads no process table")
-            }
-
-            fn nested_pid_namespace(&self) -> Result<bool, CafleetError> {
-                panic!("this path reads no process table")
-            }
-        }
-
         fn database() -> (TempDir, Connection) {
             let dir = tempfile::tempdir().unwrap();
             let conn = initialized_file_conn(&dir);
@@ -2568,8 +2599,111 @@ mod tests {
             }
         }
 
+        fn launch_mux(window_name: &str) -> Rc<FakeRunner> {
+            let runner = FakeRunner::with_binary("tmux");
+            runner.respond(Ok("main|@1|%5\n".into()));
+            runner.respond(Ok(format!("%5|{}\n", std::process::id())));
+            runner.succeed(1);
+            runner.respond(Ok(format!("@1|{window_name}\n")));
+            runner.respond(Ok("main|@1|%5\n".into()));
+            runner
+        }
+
         #[test]
-        fn an_explicit_tmux_pane_reads_no_process_table_and_ignores_a_herdr_environment() {
+        fn launch_uses_its_recorded_placement_and_binds_only_on_commit() {
+            let (_dir, mut conn) = database();
+            let launch = crate::runtime::director_session::test_support::Launch::new(&conn);
+            let error = refused(
+                &mut conn,
+                request(None, None),
+                &[],
+                &launch_mux("unexpected"),
+                &launch.table,
+            );
+            assert!(
+                error.message().contains("window name verification failed"),
+                "{error}"
+            );
+            assert!(launch.session.binding(&conn).unwrap().is_none());
+
+            let fleet = create_with(
+                &mut conn,
+                request(None, None),
+                &env(&[]),
+                launch_mux("cafleet-1-0"),
+                &launch.table,
+            )
+            .unwrap();
+            let bound = launch.session.binding(&conn).unwrap().unwrap();
+            assert_eq!(bound.placement, fleet.director.placement);
+            let error = create_with(
+                &mut conn,
+                request(Some("%5"), Some("/tmp/test.sock")),
+                &env(&[]),
+                FakeRunner::without_binaries(),
+                &launch.table,
+            )
+            .unwrap_err();
+            assert!(
+                error.message().contains(&format!(
+                    "fleet {} director={}",
+                    bound.fleet_id, bound.director_id
+                )),
+                "{error}"
+            );
+            assert_eq!(fleet_rows(&conn), (1, 1));
+        }
+
+        #[test]
+        fn launch_rollback_after_unconfirmed_commit_allows_a_verified_retry() {
+            let (_dir, mut conn) = database();
+            let launch = crate::runtime::director_session::test_support::Launch::new(&conn);
+            conn.commit_hook(Some(|| true)).unwrap();
+            let request = request(Some("%5"), Some("/tmp/test.sock"));
+            let error = refused(
+                &mut conn,
+                request,
+                &[],
+                &launch_mux("cafleet-1-0"),
+                &launch.table,
+            );
+            conn.commit_hook(None::<fn() -> bool>).unwrap();
+            assert!(error.message().contains("unconfirmed"), "{error}");
+            assert!(error.message().contains("fleet list"), "{error}");
+            assert!(launch.session.binding(&conn).unwrap().is_none());
+            let bound = launch.bind(&mut conn);
+            assert_eq!(bound.fleet_id, 1);
+        }
+
+        #[test]
+        fn launch_rejects_mismatched_placement_or_backend_before_naming() {
+            let (_dir, mut conn) = database();
+            let launch = crate::runtime::director_session::test_support::Launch::new(&conn);
+            for req in [
+                request(Some("%6"), None),
+                request(Some("%5"), Some("/tmp/other.sock")),
+                CreateRequest {
+                    agent: CodingAgent::Claude,
+                    ..request(None, None)
+                },
+            ] {
+                let error = refused(
+                    &mut conn,
+                    req,
+                    &[],
+                    &FakeRunner::without_binaries(),
+                    &launch.table,
+                );
+                assert!(
+                    error.message().contains("does not match cafleet launch"),
+                    "{error}"
+                );
+            }
+            assert!(launch.session.binding(&conn).unwrap().is_none());
+        }
+
+        #[test]
+        fn an_explicit_tmux_pane_ignores_a_herdr_environment() {
             let (_dir, mut conn) = database();
             let runner = FakeRunner::with_binary("tmux");
             tmux_creation(&runner, "main|@1|%5\n", "@1", "cafleet-1-0");
@@ -2582,7 +2716,7 @@ mod tests {
                     ("HERDR_PANE_ID", "w5:p1"),
                 ]),
                 runner.clone(),
-                &UnreadTable,
+                &plain_chain(),
             )
             .unwrap();
             let placement = director_placement(&fleet);
@@ -2672,7 +2806,7 @@ mod tests {
                     request(Some("%5"), Some(RERUN_SOCKET)),
                     &[],
                     &runner,
-                    &UnreadTable,
+                    &plain_chain(),
                 );
                 let message = error.message();
                 assert_eq!(
@@ -2685,7 +2819,7 @@ mod tests {
         }
 
         #[test]
-        fn an_explicit_herdr_pane_reads_no_process_table_and_ignores_a_tmux_environment() {
+        fn an_explicit_herdr_pane_ignores_a_tmux_environment() {
             let (_dir, mut conn) = database();
             let runner = FakeRunner::with_binary("herdr");
             herdr_creation(&runner, "w4", "w4:t1", "w4:p3N", "cafleet-1-0");
@@ -2694,7 +2828,7 @@ mod tests {
                 request(Some("w4:p3N"), Some("default")),
                 &env(TMUX_ENV),
                 runner.clone(),
-                &UnreadTable,
+                &plain_chain(),
             )
             .unwrap();
             let placement = director_placement(&fleet);
@@ -2762,7 +2896,7 @@ mod tests {
                 request(Some("%5"), Some(RERUN_SOCKET)),
                 &[],
                 &runner,
-                &UnreadTable,
+                &plain_chain(),
             );
             assert_eq!(
                 error.to_string(),
@@ -2771,7 +2905,7 @@ mod tests {
         }
 
         #[test]
-        fn a_malformed_pane_fails_before_any_command_or_process_read() {
+        fn a_malformed_pane_fails_before_any_mux_command() {
             let (_dir, mut conn) = database();
             let runner = FakeRunner::with_binary("tmux");
             let error = refused(
@@ -2779,7 +2913,7 @@ mod tests {
                 request(Some("12"), Some(RERUN_SOCKET)),
                 TMUX_ENV,
                 &runner,
-                &UnreadTable,
+                &plain_chain(),
             );
             assert_eq!(
                 error.to_string(),
@@ -3125,7 +3259,7 @@ mod tests {
                     request(Some("%5"), Some(RERUN_SOCKET)),
                     &[],
                     &runner,
-                    &UnreadTable,
+                    &plain_chain(),
                 );
                 assert!(
                     error
@@ -3167,7 +3301,7 @@ mod tests {
                     request(Some("w4:p3N"), Some("default")),
                     &[],
                     &runner,
-                    &UnreadTable,
+                    &plain_chain(),
                 );
                 assert!(error.to_string().contains(expected), "{error}");
             }
@@ -3263,7 +3397,7 @@ mod tests {
                     request(Some(target.pane), Some(target.server)),
                     &HashMap::new(),
                     probe.clone(),
-                    &UnreadTable,
+                    &plain_chain(),
                 );
                 probe
                     .observer
@@ -3325,7 +3459,7 @@ mod tests {
                     request(Some(target.pane), Some(target.server)),
                     &HashMap::new(),
                     runner.clone(),
-                    &UnreadTable,
+                    &plain_chain(),
                 )
                 .unwrap();
                 assert_eq!(fleet.fleet_id, 2);
@@ -3361,7 +3495,7 @@ mod tests {
                         request(Some(target.pane), Some(target.server)),
                         &[],
                         &runner,
-                        &UnreadTable,
+                        &plain_chain(),
                     );
                     target.assert_diagnostic(&error, Some(cause));
                     assert_eq!(
@@ -3394,7 +3528,7 @@ mod tests {
                         request(Some(target.pane), Some(target.server)),
                         &[],
                         &runner,
-                        &UnreadTable,
+                        &plain_chain(),
                     );
                     target.assert_diagnostic(&error, None);
                     assert_eq!(
@@ -3446,7 +3580,7 @@ mod tests {
                         request(Some(target.pane), Some(target.server)),
                         &[],
                         &runner,
-                        &UnreadTable,
+                        &plain_chain(),
                     );
                     target.assert_diagnostic(&error, None);
                     assert_eq!(runner.run_argvs(), target.calls("cafleet-1-0"));
@@ -3475,7 +3609,7 @@ mod tests {
                         request(Some(target.pane), Some(target.server)),
                         &[],
                         &runner,
-                        &UnreadTable,
+                        &plain_chain(),
                     );
                     target.assert_diagnostic(&error, Some("registration failure"));
                     assert_eq!(runner.run_argvs(), target.calls("cafleet-1-0"));
@@ -3496,7 +3630,7 @@ mod tests {
                     request(Some(target.pane), Some(target.server)),
                     &[],
                     &runner,
-                    &UnreadTable,
+                    &plain_chain(),
                 );
                 assert!(
                     error.message().contains("fleet insertion failure"),
@@ -3522,7 +3656,7 @@ mod tests {
                     request(Some(target.pane), Some(target.server)),
                     &[],
                     &runner,
-                    &UnreadTable,
+                    &plain_chain(),
                 );
                 conn.commit_hook(None::<fn() -> bool>).unwrap();
                 target.assert_diagnostic(&error, Some("unconfirmed"));
@@ -3573,7 +3707,7 @@ mod tests {
                 request,
                 &HashMap::new(),
                 runner.clone(),
-                &UnreadTable,
+                &plain_chain(),
             )
             .unwrap();
             assert_eq!(fleet.name, "alpha");

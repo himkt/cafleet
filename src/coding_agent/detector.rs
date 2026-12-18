@@ -10,7 +10,7 @@ use crate::coding_agent::catalog::ComposerText;
 use crate::coding_agent::catalog::ComposerTextSpec;
 use crate::coding_agent::catalog::CursorRule;
 use crate::coding_agent::catalog::DirectorComposerLocator;
-use crate::coding_agent::catalog::DirectorDelivery;
+use crate::coding_agent::catalog::DirectorPty;
 use crate::coding_agent::catalog::EditorTextEvidence;
 use crate::coding_agent::catalog::FocusStyle;
 use crate::coding_agent::catalog::MarginRows;
@@ -27,7 +27,6 @@ use crate::coding_agent::geometry::Headroom;
 use crate::coding_agent::geometry::LiveComposer;
 use crate::error::CafleetError;
 use crate::error::Result;
-use crate::multiplexer::DirectorCaptureWindow;
 use crate::runtime::ScreenSnapshot;
 use serde_json::Value;
 use serde_json::json;
@@ -95,14 +94,13 @@ pub(crate) struct ScreenRegion {
 #[derive(Clone, Copy)]
 pub(crate) enum ComposerSource<'a> {
     Member,
-    Director(&'a DirectorDelivery),
+    Director(&'a DirectorPty),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ComposerPhase {
     Admission,
     PreSubmit,
-    Parked,
     Verify,
 }
 
@@ -188,9 +186,21 @@ pub(crate) struct ComposerInspection {
     reason: Option<ComposerReason>,
     cursor_known: bool,
     structural_bare_clear: bool,
+    chat_text: Option<String>,
 }
 
 impl ComposerInspection {
+    pub(crate) fn chat_text(&self) -> Option<String> {
+        if self.guard != ComposerGuard::Clear || self.live_composer().is_none() {
+            return None;
+        }
+        match self.occupancy {
+            ComposerOccupancy::Empty | ComposerOccupancy::Suggestion => Some(String::new()),
+            ComposerOccupancy::Draft => self.chat_text.clone(),
+            ComposerOccupancy::Unknown => None,
+        }
+    }
+
     pub(crate) fn live_composer(&self) -> Option<&LiveComposer> {
         let editor = self.editor.as_ref()?;
         if editor.clipped || editor.scrolled {
@@ -1707,9 +1717,15 @@ impl<'a> DirectorRows<'a> {
                 .unwrap_or(end - 1),
         };
         let padding = self.cell(row, padding_col);
+        let block_cursor = if locator == DirectorComposerLocator::ClaudeFrame {
+            crate::coding_agent::catalog::claude_block_cursor(self.screen, row)
+        } else {
+            None
+        };
         (start..end).any(|col| {
             let cell = self.cell(row, col);
             cell.contents() == " "
+                && Some(col) != block_cursor
                 && (cell.inverse()
                     || cell.fgcolor() != padding.fgcolor()
                     || cell.bgcolor() != padding.bgcolor()
@@ -2302,49 +2318,11 @@ fn evidence(base: &Value, rule: &Rule, operation: Option<&str>, excerpt: &str) -
     evidence
 }
 impl Detector {
-    pub(crate) fn director_capture_window(
-        &self,
-        delivery: &DirectorDelivery,
-    ) -> Option<DirectorCaptureWindow> {
-        if delivery.composer_locator() != Some(DirectorComposerLocator::CodexEditor) {
-            return None;
-        }
-        let profile = self
-            .profile
-            .as_ref()
-            .expect("Director delivery has a compiled profile");
-        let mut editor_rows = 0;
-        let mut guard_lookbehind = CODEX_MODAL_TAIL_ROWS - 1;
-        for rule in &profile.rules {
-            if matches!(rule.kind, ObservationKind::Interaction(_)) || rule.continuation.is_some() {
-                if rule.id != "codex-exec-approval"
-                    || rule.frame.is_some()
-                    || rule.region.panel_separator.is_some()
-                    || rule.region.cursor != CursorRule::Inside
-                {
-                    return None;
-                }
-                guard_lookbehind = guard_lookbehind.max(rule.region.max_rows - 1);
-            } else if rule.kind == ObservationKind::ComposerText
-                && delivery.rule_ids().contains(&rule.id)
-            {
-                editor_rows = editor_rows.max(rule.region.max_rows);
-            }
-        }
-        let status_rows = 15;
-        let insets = 2;
-        Some(DirectorCaptureWindow {
-            min_rows: CODEX_MODAL_TAIL_ROWS.max(status_rows + insets + 1),
-            // The earliest editor start is cursor minus its span plus one. Read its upper inset too.
-            rows_above_cursor: editor_rows.max(guard_lookbehind),
-        })
-    }
-
     #[cfg(test)]
     pub(crate) fn director_composer(
         &self,
         screen: &ScreenSnapshot,
-        delivery: &DirectorDelivery,
+        delivery: &DirectorPty,
         fit_cols: u16,
         literal: Option<&str>,
     ) -> Result<DirectorComposerObservation> {
@@ -2389,11 +2367,11 @@ impl Detector {
         context: ComposerContext<'_>,
     ) -> Result<ComposerInspection> {
         let locator = match context.source {
-            ComposerSource::Member => Some(match self.backend {
+            ComposerSource::Member => match self.backend {
                 CodingAgent::Claude => DirectorComposerLocator::ClaudeFrame,
                 CodingAgent::Codex => DirectorComposerLocator::CodexEditor,
                 CodingAgent::Opencode => DirectorComposerLocator::OpencodeMini,
-            }),
+            },
             ComposerSource::Director(delivery) => delivery.composer_locator(),
         };
         let mut inspection = ComposerInspection {
@@ -2410,6 +2388,7 @@ impl Detector {
             reason: Some(ComposerReason::UnsupportedLayout),
             cursor_known: screen.cursor.is_some(),
             structural_bare_clear: false,
+            chat_text: None,
         };
         if inspection.observation.kind != ObservationKind::Unknown
             || inspection.observation.match_evidence == MatchEvidence::Conflicting
@@ -2417,7 +2396,7 @@ impl Detector {
             inspection.guard = ComposerGuard::Interaction;
             inspection.reason = None;
         }
-        let (Some(locator), Some(profile)) = (locator, &self.profile) else {
+        let Some(profile) = &self.profile else {
             return Ok(inspection);
         };
         let Some(spec) = &profile.composer_text else {
@@ -2599,10 +2578,7 @@ impl Detector {
             ComposerOccupancy::Unknown
         };
         let comparing_shell = matches!(context.source, ComposerSource::Member)
-            && matches!(
-                context.phase,
-                ComposerPhase::PreSubmit | ComposerPhase::Parked
-            )
+            && matches!(context.phase, ComposerPhase::PreSubmit)
             && context.operation == ComposerOperation::Exec
             && context.expected.is_some();
         if inspection.guard == ComposerGuard::Clear {
@@ -2657,35 +2633,45 @@ impl Detector {
             live,
             require_visible_literal: empty && inspection.guard == ComposerGuard::Clear,
         };
-        if let Some(expected) = context.expected {
-            if let Some(live) = &editor.live
-                && inspection.occupancy == ComposerOccupancy::Draft
-                && (editor.mode == ComposerMode::Chat || comparing_shell)
-                && let Some(text) = spec.read_editor(
-                    rule,
-                    screen,
-                    editor.editable,
-                    &live.geometry,
-                    EditorTextEvidence {
-                        clipped: editor.clipped,
-                        scrolled: editor.scrolled,
-                        mode: editor.mode,
-                        layout: editor.layout,
-                    },
-                )
-            {
+        if let Some(live) = &editor.live
+            && inspection.occupancy == ComposerOccupancy::Draft
+            && (editor.mode == ComposerMode::Chat || comparing_shell)
+            && let Some(text) = spec.read_editor(
+                rule,
+                screen,
+                editor.editable,
+                &live.geometry,
+                EditorTextEvidence {
+                    clipped: editor.clipped,
+                    scrolled: editor.scrolled,
+                    mode: editor.mode,
+                    layout: editor.layout,
+                },
+            )
+        {
+            inspection.chat_text = text.chat_text();
+            if let Some(expected) = context.expected {
                 inspection.comparison = text.compare_operation(
                     expected.chunks,
                     context.operation,
                     expected.require_visible_literal,
                 );
+                if inspection.comparison == CompareOutcome::Complete
+                    && inspection.chat_text.is_some()
+                {
+                    inspection.chat_text = Some(expected.chunks.concat());
+                }
             }
-            if locator == DirectorComposerLocator::ClaudeFrame && !clipped && !scrolled {
-                let literal = expected.chunks.concat();
-                inspection.queue = rows.claude_queue(editable.top, &literal);
-                (inspection.transcript, inspection.transcript_anchor) =
-                    rows.claude_transcript(editable.top, &literal, bare_clear || suggestion);
-            }
+        }
+        if let Some(expected) = context.expected
+            && locator == DirectorComposerLocator::ClaudeFrame
+            && !clipped
+            && !scrolled
+        {
+            let literal = expected.chunks.concat();
+            inspection.queue = rows.claude_queue(editable.top, &literal);
+            (inspection.transcript, inspection.transcript_anchor) =
+                rows.claude_transcript(editable.top, &literal, bare_clear || suggestion);
         }
 
         if inspection.guard == ComposerGuard::Clear {
@@ -3370,7 +3356,7 @@ mod tests {
             fixture_alternate, fixture_cursor, fixture_lines, fixture_size, replay_as_captured,
         };
         use crate::coding_agent::geometry::Headroom;
-        use crate::multiplexer::{DirectorScreenCapture, ScreenCapture};
+        use crate::multiplexer::ScreenCapture;
         use crate::runtime::{ScreenSnapshot, TerminalSize, TerminalState};
 
         const CLAUDE_ROWS: u16 = 60;
@@ -3387,7 +3373,7 @@ mod tests {
             literal: Option<&str>,
         ) -> DirectorComposerObservation {
             let catalog = ProfileCatalog::bundled();
-            let capability = catalog.director_delivery(backend).unwrap();
+            let capability = catalog.director_profile(backend).unwrap();
             Detector::new(catalog, backend, None)
                 .director_composer(screen, capability, screen.cols, literal)
                 .unwrap()
@@ -3401,17 +3387,16 @@ mod tests {
             alternate_screen: Option<bool>,
         ) -> ScreenSnapshot {
             let body = format!("{}\n", lines[usize::from(first_row)..].join("\n"));
-            TerminalState::replay_director(&DirectorScreenCapture {
-                screen: ScreenCapture {
+            TerminalState::replay_rows(
+                &ScreenCapture {
                     rows: height,
                     cols: 120,
                     cursor,
                     alternate_screen,
                     body,
                 },
-                first_row,
-                end_row: height,
-            })
+                first_row..height,
+            )
             .unwrap()
         }
 
@@ -3425,17 +3410,16 @@ mod tests {
             let size = fixture_size(fixture);
             let value = bundled_fixture_value(fixture);
             let cursor = fixture_cursor(value);
-            TerminalState::replay_director(&DirectorScreenCapture {
-                screen: ScreenCapture {
+            TerminalState::replay_rows(
+                &ScreenCapture {
                     rows: size.rows,
                     cols: size.cols,
                     cursor,
                     alternate_screen: cursor.map(|_| fixture_alternate(value)),
                     body: format!("{}\n", lines[usize::from(first_row)..].join("\n")),
                 },
-                first_row,
-                end_row: size.rows,
-            })
+                first_row..size.rows,
+            )
             .unwrap()
         }
 
@@ -3540,6 +3524,48 @@ mod tests {
                         expected,
                         "{fixture}: {:?}",
                         result.kind
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn claude_painted_cursor_is_not_a_trailing_space() {
+            use super::super::{ComposerContext, ComposerPhase, ComposerSource, ExpectedComposer};
+            use crate::coding_agent::catalog::{CompareOutcome, ComposerOperation};
+            let agent = CodingAgent::Claude;
+            let catalog = ProfileCatalog::bundled();
+            let detector = Detector::new(catalog, agent, Some("2.1.337"));
+            let profile = catalog.director_profile(agent).unwrap();
+            let literal = "[cafleet #1]";
+            for text in ["", " ", literal, "[cafleet #1] "] {
+                let mut screen = TerminalState::new(crate::runtime::TerminalSize {
+                    rows: 32,
+                    cols: 120,
+                })
+                .unwrap();
+                let border = format!("\x1b[38;5;244m{}\x1b[0m", "─".repeat(120));
+                screen.feed(format!("\x1b[?1049h\x1b[?25l\x1b[29;1H{border}\r\n❯\u{a0}{text}\x1b[7m \x1b[0m\r\n{border}\r\n  ⏵⏵ auto mode on (shift+tab to cycle)\x1b[30;{}H",text.len()+3).as_bytes()).unwrap();
+                for source in [ComposerSource::Director(profile), ComposerSource::Member] {
+                    let result = detector
+                        .inspect_composer(
+                            &screen.snapshot(),
+                            ComposerContext {
+                                source,
+                                phase: ComposerPhase::PreSubmit,
+                                operation: ComposerOperation::Prompt,
+                                fit_cols: 120,
+                                expected: Some(ExpectedComposer {
+                                    chunks: &[literal],
+                                    require_visible_literal: true,
+                                }),
+                            },
+                        )
+                        .unwrap();
+                    assert_eq!(result.chat_text().as_deref(), Some(text), "{text:?}");
+                    assert_eq!(
+                        result.comparison == CompareOutcome::Complete,
+                        text == literal
                     );
                 }
             }
@@ -3784,6 +3810,103 @@ mod tests {
         }
 
         #[test]
+        fn chat_text_uses_only_the_active_editor_and_preserves_prefix_boundaries() {
+            use super::super::{ComposerContext, ComposerPhase, ComposerSource};
+            use crate::coding_agent::catalog::ComposerOperation;
+            let backend = CodingAgent::Codex;
+            let catalog = ProfileCatalog::bundled();
+            let detector = Detector::new(catalog, backend, None);
+            let delivery = catalog.director_profile(backend).unwrap();
+            for (name, content, expected) in [
+                ("draft", "[cafleet #42]", Some("[cafleet #42]")),
+                ("whitespace", " [cafleet #42]", Some(" [cafleet #42]")),
+                ("quote", "> [cafleet #42]", Some("> [cafleet #42]")),
+                (
+                    "suggestion",
+                    "\x1b[2mAsk Codex to do anything\x1b[0m",
+                    Some(""),
+                ),
+            ] {
+                let mut lines = vec![String::new(); 44];
+                lines[38] = "[cafleet #1] old transcript".into();
+                lines[41] = format!("\x1b[1m›\x1b[0m {content}");
+                lines[43] = codex_footer();
+                let screen = replay(&lines, 44, 0, Some((41, 2)), Some(true));
+                for source in [ComposerSource::Member, ComposerSource::Director(delivery)] {
+                    let inspection = detector
+                        .inspect_composer(
+                            &screen,
+                            ComposerContext {
+                                source,
+                                phase: ComposerPhase::Admission,
+                                operation: ComposerOperation::Prompt,
+                                fit_cols: screen.cols,
+                                expected: None,
+                            },
+                        )
+                        .unwrap();
+                    assert_eq!(inspection.chat_text().as_deref(), expected, "{name}");
+                }
+            }
+        }
+
+        #[test]
+        fn codex_event_wraps_preserve_punctuation_without_inventing_spaces() {
+            use super::super::{ComposerContext, ComposerPhase, ComposerSource, ExpectedComposer};
+            use crate::coding_agent::catalog::{CompareOutcome, ComposerOperation};
+            let catalog = ProfileCatalog::bundled();
+            let backend = CodingAgent::Codex;
+            let detector = Detector::new(catalog, backend, Some("0.177.3"));
+            let mut lines = vec![String::new(); 44];
+            lines[43] = codex_footer();
+            for (left, right, wrap) in [
+                ("[cafleet #1] 2026-12-", "18T01:10:51", true),
+                ("[cafleet #2] \"evidence\":", "{\"backend\":\"codex\"", true),
+                ("[cafleet #3] \"rule_id\":\"runner-", "lifecycle", true),
+                ("[cafleet #4] \"rule_id\":\"runner", "lifecycle", false),
+            ] {
+                for padding in [0, 95] {
+                    let right = format!("{right}{}", "x".repeat(padding));
+                    let literal = format!("{left}{right}");
+                    lines[40] = format!("\x1b[1m›\x1b[0m {left}");
+                    lines[41] = format!("  {right}");
+                    let screen = replay(
+                        &lines,
+                        44,
+                        0,
+                        Some((41, right.len() as u16 + 2)),
+                        Some(true),
+                    );
+                    for source in [
+                        ComposerSource::Member,
+                        ComposerSource::Director(catalog.director_profile(backend).unwrap()),
+                    ] {
+                        let result = detector
+                            .inspect_composer(
+                                &screen,
+                                ComposerContext {
+                                    source,
+                                    phase: ComposerPhase::PreSubmit,
+                                    operation: ComposerOperation::Prompt,
+                                    fit_cols: 120,
+                                    expected: Some(ExpectedComposer {
+                                        chunks: &[&literal],
+                                        require_visible_literal: true,
+                                    }),
+                                },
+                            )
+                            .unwrap();
+                        assert_eq!(
+                            result.comparison == CompareOutcome::Complete,
+                            wrap && padding > 0,
+                            "{left}, {padding}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
         fn codex_status_off_has_positive_empty_evidence_on_both_multiplexers() {
             for tmux in [true, false] {
                 for (name, content, native_footer, expected) in [
@@ -3839,7 +3962,7 @@ mod tests {
             let backend = CodingAgent::Codex;
             let catalog = ProfileCatalog::bundled();
             let detector = Detector::new(catalog, backend, None);
-            let capability = catalog.director_delivery(backend).unwrap();
+            let capability = catalog.director_profile(backend).unwrap();
             let mut lines = vec![String::new(); 44];
             lines[43] = codex_footer();
             let expected = ExpectedComposer {
@@ -4014,7 +4137,7 @@ mod tests {
             let catalog = ProfileCatalog::bundled();
             let backend = CodingAgent::Codex;
             let detector = Detector::new(catalog, backend, Some("0.172.0"));
-            let delivery = catalog.director_delivery(backend).unwrap();
+            let delivery = catalog.director_profile(backend).unwrap();
             let one = format!("Reply OK. {}", "a".repeat(31));
             let wrapped = format!("{one}{}", " a".repeat(84));
             for (capture, source, painted_cols) in [
@@ -4363,17 +4486,16 @@ mod tests {
                 "  \x1b[1mtab\x1b[0m to queue message{:>101}",
                 "100% context left"
             );
-            let screen = TerminalState::replay_director(&DirectorScreenCapture {
-                screen: ScreenCapture {
+            let screen = TerminalState::replay_rows(
+                &ScreenCapture {
                     rows: 44,
                     cols: 125,
                     cursor: None,
                     alternate_screen: None,
                     body: format!("{}\n", rows.join("\n")),
                 },
-                first_row: 0,
-                end_row: 44,
-            })
+                0..44,
+            )
             .unwrap();
             let staged = observe(CodingAgent::Codex, &screen, Some(literal));
             assert_eq!(staged.region, editable(41, 42));
@@ -4769,17 +4891,16 @@ mod tests {
                     .feed(format!("{}\x1b[18;3H", lines.join("\r\n")).as_bytes())
                     .unwrap();
                 let member = detector.observe(&terminal.snapshot()).unwrap();
-                let capture = TerminalState::replay_director(&DirectorScreenCapture {
-                    screen: ScreenCapture {
+                let capture = TerminalState::replay_rows(
+                    &ScreenCapture {
                         rows: size.rows,
                         cols: size.cols,
                         cursor: None,
                         alternate_screen: None,
                         body: format!("{}\n", lines.join("\n")),
                     },
-                    first_row: 0,
-                    end_row: size.rows,
-                })
+                    0..size.rows,
+                )
                 .unwrap();
                 let director = observe(CodingAgent::Opencode, &capture, None);
                 for (source, kind) in [("member", member.kind), ("Director", director.kind)] {
@@ -5540,7 +5661,7 @@ mod tests {
             let mut changed = Vec::new();
             for &backend in CodingAgent::all() {
                 if ProfileCatalog::bundled()
-                    .director_delivery(backend)
+                    .director_profile(backend)
                     .is_none()
                 {
                     continue;
@@ -9876,7 +9997,7 @@ mod tests {
 
         fn director_detector(backend: CodingAgent) -> (Detector, Vec<String>) {
             let rules = ProfileCatalog::bundled()
-                .director_delivery(backend)
+                .director_profile(backend)
                 .expect("a Director backend declares Director delivery")
                 .rule_ids()
                 .to_vec();
@@ -9917,7 +10038,7 @@ mod tests {
             let mut misclassified = Vec::new();
             for &backend in CodingAgent::all() {
                 if ProfileCatalog::bundled()
-                    .director_delivery(backend)
+                    .director_profile(backend)
                     .is_none()
                 {
                     continue;
@@ -9952,7 +10073,7 @@ mod tests {
         fn a_drafted_director_composer_below_an_empty_shaped_box_classifies_not_empty() {
             for &backend in CodingAgent::all() {
                 if ProfileCatalog::bundled()
-                    .director_delivery(backend)
+                    .director_profile(backend)
                     .is_none()
                 {
                     continue;

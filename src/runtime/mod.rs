@@ -1,9 +1,12 @@
 mod artifacts;
 pub(crate) mod control;
 pub(crate) mod diagnostics;
+pub(crate) mod director;
+pub(crate) mod director_session;
 mod input;
 pub(crate) mod input_client;
 mod lifecycle;
+mod marker;
 pub(crate) mod observation;
 mod press;
 pub(crate) mod preview;

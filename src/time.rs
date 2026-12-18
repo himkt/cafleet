@@ -294,7 +294,6 @@ pub(crate) mod test_support {
 
     struct TestClockState {
         elapsed: Duration,
-        sleeps: Vec<Duration>,
         shutdown_unit: Duration,
         wall_origin: Timestamp,
     }
@@ -308,7 +307,6 @@ pub(crate) mod test_support {
                 origin,
                 state: Mutex::new(TestClockState {
                     elapsed: Duration::ZERO,
-                    sleeps: Vec::new(),
                     shutdown_unit: SHUTDOWN_UNIT,
                     wall_origin: "2026-01-01T00:00:00Z".parse().expect("fixed wall origin"),
                 }),
@@ -342,10 +340,6 @@ pub(crate) mod test_support {
         pub(crate) fn set_elapsed(&self, elapsed: Duration) {
             self.state().elapsed = elapsed;
         }
-
-        pub(crate) fn sleeps(&self) -> Vec<Duration> {
-            self.state().sleeps.clone()
-        }
     }
 
     impl Clock for TestClock {
@@ -375,7 +369,6 @@ pub(crate) mod test_support {
         fn sleep(&self, duration: Duration) {
             assert!(!duration.is_zero(), "idle checks advance the clock");
             let mut state = self.state();
-            state.sleeps.push(duration);
             state.elapsed += duration;
         }
 
