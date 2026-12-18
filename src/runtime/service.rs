@@ -1299,42 +1299,10 @@ fn shutdown_diagnostics(
     (entries, dropped)
 }
 
-fn record_sweep_failure(coordinator: &InputCoordinator, cause: &CafleetError) {
-    coordinator.record_diagnostic(
-        RunnerDiagnosticSource::PreviewSweep,
-        &format!("preview sweep: {}", cause.message()),
-    );
-}
-
-/// The sweep's read snapshot: the run's member is an active ordinary member whose recorded run
-/// is this run with a concrete placement, and its oldest unnotified pending message.
-fn sweep_snapshot(conn: &mut Connection, run: &RunRecord) -> Result<Option<broker::MessageRecord>> {
-    let tx = conn.transaction()?;
-    let Some(fleet_id) = broker::active_member_fleet(&tx, run.member_id)? else {
-        return Ok(None);
-    };
-    let current = broker::get_member(&tx, run.member_id, fleet_id)?.filter(|member| {
-        member.kind == broker::MemberKind::Member
-            && member.placement.mux_pane_id.is_some()
-            && member
-                .runtime
-                .as_ref()
-                .is_some_and(|runtime| runtime.run.run_id == run.run_id)
-    });
-    let message = match current {
-        Some(_) => broker::oldest_pending_preview(&tx, run.member_id)?,
-        None => None,
-    };
-    tx.commit()?;
-    Ok(message)
-}
-
 /// The in-flight immediate input attempt that later turns drive to its reply.
-enum PendingAttempt {
-    /// A control client's attempt, answered on that client.
-    Client { id: u64, deadline: Instant },
-    /// The runner's own sweep preview, which has no client to answer.
-    Sweep { deadline: Instant },
+struct PendingAttempt {
+    id: u64,
+    deadline: Instant,
 }
 
 /// What a turn's input work asks the runner loop to do next.
@@ -1352,7 +1320,6 @@ pub(crate) enum InputTurnOutcome {
 pub(crate) trait InputTurnIo {
     fn clock(&self) -> &dyn crate::time::Clock;
     fn controller(&self) -> &ObservationController;
-    fn transport(&self) -> &Transport;
     fn quiesce(
         &mut self,
         coordinator: &mut InputCoordinator,
@@ -1364,6 +1331,13 @@ pub(crate) trait InputTurnIo {
         conn: &mut Connection,
         deadline: Instant,
     ) -> Result<Option<InputControlReply>>;
+    fn advance_message(
+        &mut self,
+        coordinator: &mut InputCoordinator,
+        conn: &mut Connection,
+        allow_stage: bool,
+        deadline: Instant,
+    ) -> Result<()>;
     /// A termination request, which preempts any further write.
     fn terminate_requested(&self) -> bool;
     /// A pending resize, which defers a write to a later turn.
@@ -1379,7 +1353,7 @@ pub(crate) trait InputTurnIo {
 }
 
 /// The runner's input work after each transport turn: queue housekeeping, the in-flight
-/// immediate attempt, deferred retries and the preview sweep.
+/// immediate attempt, deferred retries and message delivery.
 pub(crate) struct InputTurns {
     pending: Option<PendingAttempt>,
     preview_sweep: PreviewSweep,
@@ -1403,7 +1377,7 @@ impl InputTurns {
             self.pending.is_none(),
             "an accepted immediate input requires no other attempt in flight",
         )?;
-        self.pending = Some(PendingAttempt::Client { id, deadline });
+        self.pending = Some(PendingAttempt { id, deadline });
         Ok(())
     }
 
@@ -1412,31 +1386,28 @@ impl InputTurns {
         &mut self,
         coordinator: &mut InputCoordinator,
         conn: &mut Connection,
-        run: &RunRecord,
+        _run: &RunRecord,
         io: &mut impl InputTurnIo,
     ) -> Result<InputTurnOutcome> {
         self.housekeep_queue(coordinator, conn, io)?;
-        let deadline = io.clock().now() + Duration::from_secs(5);
-        if self.pending.is_none() && coordinator.resume_preview(deadline) {
-            self.pending = Some(PendingAttempt::Sweep { deadline });
-        }
-        if coordinator.observe_marker(io.transport(), io.controller()) && self.pending.is_none() {
-            if matches!(
-                io.quiesce(coordinator, deadline)
-                    .map_err(CafleetError::from)?,
-                InputDrain::Quiescent
-            ) {
-                if io.terminate_requested() {
-                    return Ok(InputTurnOutcome::Shutdown(io.shutdown_deadlines()));
+        let allow_stage = self.preview_sweep.due(io.clock().now());
+        if let Some(_pane) = coordinator.message_pane(allow_stage)? {
+            let deadline = io.clock().now() + Duration::from_millis(200);
+            match io.quiesce(coordinator, deadline) {
+                Ok(_) => {
+                    if io.terminate_requested() {
+                        return Ok(InputTurnOutcome::Shutdown(io.shutdown_deadlines()));
+                    }
+                    if let Some(deadlines) = io.observe_exit(coordinator, conn)? {
+                        return Ok(InputTurnOutcome::Shutdown(deadlines));
+                    }
+                    io.advance_message(coordinator, conn, allow_stage, deadline)?;
                 }
-                if let Some(deadlines) = io.observe_exit(coordinator, conn)? {
-                    return Ok(InputTurnOutcome::Shutdown(deadlines));
+                Err(failure) if failure.source.transient_storage() => {
+                    coordinator.reset_message_quiet();
                 }
-                if !io.resize_requested() {
-                    io.advance(coordinator, conn, deadline)?;
-                }
+                Err(failure) => return Err(failure.into()),
             }
-            return Ok(InputTurnOutcome::Continue);
         }
         if self.pending.is_none() || coordinator.finalizing_deferred() {
             self.retry_deferred(coordinator, conn, io)?;
@@ -1444,24 +1415,21 @@ impl InputTurns {
         if self.pending.is_some() {
             return self.complete_pending_input(coordinator, conn, io);
         }
-        self.sweep_previews(coordinator, conn, run, io)?;
         Ok(InputTurnOutcome::Continue)
     }
 
-    /// Drives the in-flight immediate input to its reply: a client-owned attempt answers its
-    /// client, and the runner's own sweep attempt settles without a reply.
+    /// Drives the in-flight immediate input to its client's reply.
     fn complete_pending_input(
         &mut self,
         coordinator: &mut InputCoordinator,
         conn: &mut Connection,
         io: &mut impl InputTurnIo,
     ) -> Result<InputTurnOutcome> {
-        let deadline = match self.pending.as_ref().expect("an attempt is in flight") {
-            PendingAttempt::Client { deadline, .. } => *deadline,
-            PendingAttempt::Sweep { deadline } => {
-                coordinator.pending_deadline().unwrap_or(*deadline)
-            }
-        };
+        let deadline = self
+            .pending
+            .as_ref()
+            .expect("an attempt is in flight")
+            .deadline;
         let verify_until = coordinator.verification_deadline();
         let drain_until = verify_until.map_or(deadline, |until| deadline.min(until));
         let verification_expired = |now| verify_until.is_some_and(|until| now >= until);
@@ -1488,33 +1456,16 @@ impl InputTurns {
                 }
             }
         };
-        if coordinator.preview_framing_failed
-            && let Err(failure) = result
-        {
-            return Err(failure);
-        }
         if matches!(result, Ok(None)) {
-            if coordinator.suspend_preview() {
-                self.pending = None;
-            }
             return Ok(InputTurnOutcome::Continue);
         }
         coordinator.finish_pending_attempt();
         self.deferred_retry.next_at = None;
-        match self.pending.take().expect("an attempt is in flight") {
-            PendingAttempt::Sweep { .. } => {
-                self.finish_sweep(
-                    coordinator,
-                    result.map(|reply| reply.expect("a completed sweep attempt has a reply")),
-                    io.clock().now(),
-                );
-                Ok(InputTurnOutcome::Continue)
-            }
-            PendingAttempt::Client { id, .. } => Ok(InputTurnOutcome::Reply {
-                client: id,
-                result: result.map(|reply| reply.expect("completed input has a reply")),
-            }),
-        }
+        let attempt = self.pending.take().expect("an attempt is in flight");
+        Ok(InputTurnOutcome::Reply {
+            client: attempt.id,
+            result: result.map(|reply| reply.expect("completed input has a reply")),
+        })
     }
 
     fn retry_deferred(
@@ -1595,86 +1546,6 @@ impl InputTurns {
         }
         Ok(())
     }
-
-    /// Delivers the member's oldest unnotified pending message, strictly oldest-first, when no
-    /// ordinary attempt is active and the FIFO is empty.
-    fn sweep_previews(
-        &mut self,
-        coordinator: &mut InputCoordinator,
-        conn: &mut Connection,
-        run: &RunRecord,
-        io: &impl InputTurnIo,
-    ) -> Result<()> {
-        let now = io.clock().now();
-        self.preview_sweep
-            .observe(io.controller().status().eligibility);
-        if !coordinator.sweep_may_start() || !self.preview_sweep.due(now) {
-            return Ok(());
-        }
-        let deadline = now + SWEEP_ATTEMPT_BUDGET;
-        if !coordinator.recover_unwritten_preview(conn, deadline, None)? {
-            return Ok(());
-        }
-        match with_database_deadline(conn, deadline, |conn| sweep_snapshot(conn, run)) {
-            Ok(Some(message)) => {
-                let reply = coordinator
-                    .handle_preview(conn, &message, io.controller(), deadline)
-                    .map_err(CafleetError::from);
-                match reply {
-                    Ok(None) => self.pending = Some(PendingAttempt::Sweep { deadline }),
-                    Ok(Some(reply)) => {
-                        self.finish_sweep(coordinator, Ok(reply), io.clock().now());
-                    }
-                    Err(cause) => self.finish_sweep(coordinator, Err(cause), io.clock().now()),
-                }
-            }
-            Ok(None) => {}
-            Err(cause) => {
-                record_sweep_failure(coordinator, &cause);
-                self.preview_sweep.back_off(io.clock().now());
-            }
-        }
-        Ok(())
-    }
-
-    /// Feeds a completed sweep attempt's outcome to the run-wide backoff: a submitted preview
-    /// resets it, and a transient obstacle arms it.
-    fn finish_sweep(
-        &mut self,
-        coordinator: &InputCoordinator,
-        reply: Result<InputControlReply>,
-        now: Instant,
-    ) {
-        let submission = match reply {
-            Ok(InputControlReply::Submission(submission)) => submission,
-            Ok(_) => unreachable!("a preview submission replies with a submission"),
-            Err(cause) => {
-                record_sweep_failure(coordinator, &cause);
-                self.preview_sweep.back_off(now);
-                return;
-            }
-        };
-        match submission.status {
-            SubmissionStatus::Accepted => self.preview_sweep.reset(),
-            SubmissionStatus::Held
-                if matches!(
-                    submission.reason.as_deref(),
-                    Some(
-                        "pane_input_busy"
-                            | "storage_unavailable"
-                            | "observer_unavailable"
-                            | "delivery_budget_exhausted"
-                    )
-                ) =>
-            {
-                self.preview_sweep.back_off(now)
-            }
-            SubmissionStatus::Held
-            | SubmissionStatus::Queued
-            | SubmissionStatus::Rejected
-            | SubmissionStatus::Uncertain => {}
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1693,17 +1564,11 @@ impl InputTurns {
         self.pending.is_none()
     }
 
-    /// The earliest instants at which a turn has timer work: the next sweep pass (after any
-    /// backoff) and the next queue housekeeping.
     pub(crate) fn wakes(&self, now: Instant) -> [Option<Instant>; 2] {
-        let sweep = self
-            .preview_sweep
-            .next_at
-            .into_iter()
-            .chain(self.preview_sweep.backoff_until)
-            .max()
-            .unwrap_or(now);
-        [Some(sweep), self.queue_housekeeping_at]
+        [
+            Some(self.preview_sweep.next_at.unwrap_or(now)),
+            self.queue_housekeeping_at,
+        ]
     }
 }
 
@@ -1722,9 +1587,6 @@ impl InputTurnIo for LoopIo<'_, '_> {
     }
     fn controller(&self) -> &ObservationController {
         self.native.controller
-    }
-    fn transport(&self) -> &Transport {
-        self.native.transport
     }
     fn quiesce(
         &mut self,
@@ -1749,6 +1611,26 @@ impl InputTurnIo for LoopIo<'_, '_> {
                 deadline,
             )
             .map_err(CafleetError::from)
+    }
+    fn advance_message(
+        &mut self,
+        coordinator: &mut InputCoordinator,
+        conn: &mut Connection,
+        allow_stage: bool,
+        deadline: Instant,
+    ) -> Result<()> {
+        let terminate = self.terminate;
+        let resize = self.resize;
+        coordinator.advance_message(
+            conn,
+            self.native.transport,
+            self.native.input,
+            self.native.pty,
+            self.native.controller,
+            allow_stage,
+            deadline,
+            || terminate.load(Ordering::Acquire) || resize.load(Ordering::Acquire),
+        )
     }
     fn terminate_requested(&self) -> bool {
         self.terminate.load(Ordering::Acquire)
@@ -1794,44 +1676,11 @@ fn publish_stopped_results(
 
 const IDLE_TICK_SLEEP: Duration = Duration::from_millis(2);
 const DEFERRED_RETRY_INTERVAL: Duration = Duration::from_millis(100);
-pub(crate) const PREVIEW_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
+pub(crate) const PREVIEW_SWEEP_INTERVAL: Duration = Duration::from_millis(100);
 const QUEUE_HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(1);
-const SWEEP_BACKOFF_FLOOR: Duration = Duration::from_secs(1);
-const SWEEP_BACKOFF_CAP: Duration = Duration::from_secs(30);
-
-#[derive(Debug, Default)]
-pub(crate) struct SweepBackoff {
-    delay: Duration,
-}
-
-impl SweepBackoff {
-    pub(crate) fn delay(&self) -> Duration {
-        self.delay
-    }
-
-    pub(crate) fn transient(&mut self) {
-        self.delay = if self.delay.is_zero() {
-            SWEEP_BACKOFF_FLOOR
-        } else {
-            (self.delay * 2).min(SWEEP_BACKOFF_CAP)
-        };
-    }
-
-    pub(crate) fn reset(&mut self) {
-        self.delay = Duration::ZERO;
-    }
-}
-
-const SWEEP_ATTEMPT_BUDGET: Duration = Duration::from_secs(5);
-
-/// Paces the pending-preview sweep: one pass per interval, none before the run-wide backoff
-/// expires.
 #[derive(Default)]
 struct PreviewSweep {
     next_at: Option<Instant>,
-    backoff: SweepBackoff,
-    backoff_until: Option<Instant>,
-    eligibility: Option<InputEligibility>,
     #[cfg(test)]
     disabled: bool,
 }
@@ -1842,39 +1691,11 @@ impl PreviewSweep {
         if self.disabled {
             return false;
         }
-        let due = self.next_at.is_none_or(|next_at| now >= next_at)
-            && self.backoff_until.is_none_or(|until| now >= until);
-        if due {
-            self.next_at = Some(now + PREVIEW_SWEEP_INTERVAL);
+        if self.next_at.is_some_and(|next| now < next) {
+            return false;
         }
-        due
-    }
-
-    /// An interaction closing or a candidate clearing resets the backoff.
-    fn observe(&mut self, eligibility: InputEligibility) {
-        let released = matches!(
-            self.eligibility,
-            Some(InputEligibility::Hold(
-                GateReason::Interaction | GateReason::Candidate
-            ))
-        ) && !matches!(
-            eligibility,
-            InputEligibility::Hold(GateReason::Interaction | GateReason::Candidate)
-        );
-        if released {
-            self.reset();
-        }
-        self.eligibility = Some(eligibility);
-    }
-
-    fn back_off(&mut self, now: Instant) {
-        self.backoff.transient();
-        self.backoff_until = Some(now + self.backoff.delay());
-    }
-
-    fn reset(&mut self) {
-        self.backoff.reset();
-        self.backoff_until = None;
+        self.next_at = Some(now + PREVIEW_SWEEP_INTERVAL);
+        true
     }
 }
 

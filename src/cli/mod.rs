@@ -38,7 +38,7 @@ struct CliArgs {
 enum Command {
     /// Run a native interactive Director in a PTY. Register a fleet later with fleet create.
     #[command(
-        after_help = "Example\n  cafleet launch -- codex --model MODEL\n\nAfter registration, a preview waiting behind an unchanged chat draft for 10 minutes can be appended and submitted with the draft. Keep private notes outside the editor. Automatic Enter requires an exact match with the expected text."
+        after_help = "Example\n  cafleet launch -- codex --model MODEL\n\nAfter registration, messages wait for a verified empty editor. Automatic Enter requires the exact staged text to remain stable for one second."
     )]
     Launch {
         /// Native agent followed by optional model and resume arguments.

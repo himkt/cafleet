@@ -225,8 +225,8 @@ pub(crate) fn delete_fleet_rows(conn: &Connection, fleet_id: i64) -> Result<usiz
     require_fleet(conn, fleet_id)?;
     conn.execute(
         "UPDATE director_sessions SET fleet_id=NULL,observed_at=NULL,rows=NULL,columns=NULL,
-         min_rows=NULL,min_columns=NULL,delivery_state=NULL,reason=NULL,message_id=NULL,submit_attempts=0,
-         last_uncertain_at=NULL,last_uncertain_reason=NULL,last_uncertain_message_id=NULL WHERE fleet_id=?1",
+         min_rows=NULL,min_columns=NULL,delivery_state=NULL,reason=NULL,message_id=NULL,
+         last_uncertain_at=NULL,last_uncertain_message_id=NULL WHERE fleet_id=?1",
         [fleet_id],
     )?;
     let now = now_stamp();

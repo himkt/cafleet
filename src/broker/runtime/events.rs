@@ -289,9 +289,6 @@ fn published_delivery(
     if event.kind == RuntimeEventKind::InputDeliveryStalled {
         return stalled_delivery(conn, &get_run(conn, event.run_id)?, payload, true);
     }
-    if payload["input_id"].is_null() {
-        return preview_delivery(conn, &get_run(conn, event.run_id)?, payload);
-    }
     let input_id = payload["input_id"]
         .as_i64()
         .ok_or_else(|| invalid("payload_json.input_id", "input identity required"))?;
@@ -317,7 +314,6 @@ fn published_delivery(
     validate_result_stage(&payload["stage"], "payload_json.stage")?;
     Ok(DeliveryFields {
         input_id: Some(input_id),
-        message_id: None,
         blocked_by_input_id: None,
         cause: result_stop_cause(&input, published.status),
         action: Value::Null,
@@ -325,52 +321,6 @@ fn published_delivery(
         archive: None,
         delivery: Some(published),
         stage: payload["stage"].clone(),
-    })
-}
-
-/// The fields of an uncertain preview's result, which has no input receipt: the message must be
-/// addressed to the run's member, and the published delivery is uncertain with its method.
-fn preview_delivery(
-    conn: &Connection,
-    run: &RunRecord,
-    record: &Value,
-) -> Result<DeliveryFields, CafleetError> {
-    let message_id = record["message_id"]
-        .as_i64()
-        .ok_or_else(|| invalid("message_id", "an uncertain preview names its message"))?;
-    let message = crate::broker::messaging::get_message(conn, message_id)?;
-    require(
-        message.to_member_id == run.member_id,
-        "message_id",
-        "an uncertain preview addresses the run's member",
-    )?;
-    let method = match record.get("delivery") {
-        Some(delivery) => delivery["method"].clone(),
-        None => record["method"].clone(),
-    };
-    let method = method
-        .as_str()
-        .and_then(|method| DeliveryMethod::try_from(method).ok())
-        .ok_or_else(|| invalid("delivery.method", "an uncertain preview records its method"))?;
-    validate_result_stage(&record["stage"], "stage")?;
-    let cause = record["cause"]["kind"]
-        .as_str()
-        .and_then(|kind| StopCause::try_from(kind).ok())
-        .ok_or_else(|| invalid("cause", "an uncertain preview records its stop cause"))?;
-    Ok(DeliveryFields {
-        input_id: None,
-        message_id: Some(message_id),
-        blocked_by_input_id: None,
-        delivery: Some(DeliveryProjection {
-            status: DeliveryStatus::Uncertain,
-            method: Some(method),
-            reason: None,
-        }),
-        stage: record["stage"].clone(),
-        cause: Some(cause),
-        action: Value::Null,
-        waiting_since: None,
-        archive: None,
     })
 }
 
@@ -405,17 +355,12 @@ pub(crate) fn original(view: &RuntimeEventView) -> Result<ObservedTransition, Ca
         cause_json: if view.event.kind == RuntimeEventKind::InputDeliveryStalled {
             Some(
                 json!({"kind":"input_delivery_stalled","input_id":payload["input_id"],
-                "message_id":payload["message_id"],
                 "blocked_by_input_id":payload["blocked_by_input_id"],
                 "waiting_since":payload["waiting_since"]}),
             )
         } else if view.event.kind == RuntimeEventKind::InputDeliveryResult {
             let mut cause = json!({"kind":"input_delivery_result",
                 "input_id":payload["input_id"],"stage":payload["stage"]});
-            if payload["input_id"].is_null() {
-                cause["message_id"] = payload["message_id"].clone();
-                cause["method"] = payload["delivery"]["method"].clone();
-            }
             if let Some(diagnostic) = payload.get("cause") {
                 cause["cause"] = diagnostic.clone();
             }
@@ -441,18 +386,6 @@ pub(crate) fn input_delivery_result_cause(
         cause["cause"] = stop_cause_payload(stop_cause);
     }
     cause
-}
-
-/// The runner's internal record of an uncertain preview's result, which has no input receipt:
-/// its message, the delivery method it was typed with, its written stage and its stop cause.
-pub(crate) fn preview_delivery_result_cause(
-    message_id: i64,
-    method: DeliveryMethod,
-    stage: &str,
-    stop_cause: StopCause,
-) -> Value {
-    json!({"kind":"input_delivery_result","input_id":null,"message_id":message_id,
-        "method":method.as_str(),"stage":stage,"cause":stop_cause_payload(stop_cause)})
 }
 
 fn stop_cause_payload(cause: StopCause) -> Value {
@@ -521,13 +454,7 @@ pub(crate) fn validate_transition(
     Ok(())
 }
 
-const STALLED_RECORD_KEYS: [&str; 5] = [
-    "kind",
-    "input_id",
-    "message_id",
-    "blocked_by_input_id",
-    "waiting_since",
-];
+const STALLED_RECORD_KEYS: [&str; 4] = ["kind", "input_id", "blocked_by_input_id", "waiting_since"];
 
 fn validate_stalled_record(transition: &ObservedTransition) -> Result<(), CafleetError> {
     let record = transition
@@ -543,17 +470,13 @@ fn validate_stalled_record(transition: &ObservedTransition) -> Result<(), Caflee
         })
         .ok_or_else(|| invalid("cause_json", "stalled delivery record required"))?;
     let named = |id: &Value| id.as_i64().is_some_and(|id| id > 0);
-    let ids = [
-        &record["input_id"],
-        &record["message_id"],
-        &record["blocked_by_input_id"],
-    ];
+    let ids = [&record["input_id"], &record["blocked_by_input_id"]];
     require(
         record["kind"] == "input_delivery_stalled"
             && ids.iter().all(|id| id.is_null() || named(id))
             && ids.iter().filter(|id| named(id)).count() == 1,
         "cause_json",
-        "a stalled record names exactly one waiting input, message or blocker and its wait start",
+        "a stalled record names exactly one waiting input or blocker and its wait start",
     )?;
     rfc3339(
         record["waiting_since"]
@@ -569,28 +492,11 @@ fn validate_delivery_cause(transition: &ObservedTransition) -> Result<(), Caflee
         .as_ref()
         .and_then(Value::as_object)
         .ok_or_else(|| invalid("cause_json", "delivery result record required"))?;
-    let preview = cause.get("input_id").is_some_and(Value::is_null);
-    let keys: &[&str] = if preview {
-        &["kind", "input_id", "message_id", "method", "stage", "cause"]
-    } else {
-        &["kind", "input_id", "stage", "cause"]
-    };
-    let identified = if preview {
-        cause
-            .get("message_id")
-            .and_then(Value::as_i64)
-            .is_some_and(|id| id > 0)
-            && cause
-                .get("method")
-                .and_then(Value::as_str)
-                .is_some_and(|method| DeliveryMethod::try_from(method).is_ok())
-            && cause.contains_key("cause")
-    } else {
-        cause
-            .get("input_id")
-            .and_then(Value::as_i64)
-            .is_some_and(|id| id > 0)
-    };
+    let keys = ["kind", "input_id", "stage", "cause"];
+    let identified = cause
+        .get("input_id")
+        .and_then(Value::as_i64)
+        .is_some_and(|id| id > 0);
     require(
         cause.keys().all(|key| keys.contains(&key.as_str()))
             && cause.get("kind").and_then(Value::as_str) == Some("input_delivery_result")
@@ -600,7 +506,7 @@ fn validate_delivery_cause(transition: &ObservedTransition) -> Result<(), Caflee
                 .and_then(Value::as_str)
                 .is_some_and(|stage| DELIVERY_RESULT_STAGES.contains(&stage)),
         "cause_json",
-        "a delivery result names its input or preview message and its stage",
+        "a delivery result names its input and its stage",
     )?;
     if let Some(uncertain) = cause.get("cause") {
         let kind = uncertain
@@ -849,7 +755,6 @@ fn apply_interaction(
 /// The public fields an input delivery result adds from its input receipt.
 struct DeliveryFields {
     input_id: Option<i64>,
-    message_id: Option<i64>,
     blocked_by_input_id: Option<i64>,
     delivery: Option<DeliveryProjection>,
     stage: Value,
@@ -875,9 +780,6 @@ fn action_database_args(run: &RunRecord) -> Result<Vec<String>, CafleetError> {
     database_url_args(canonical_path, &crate::config::default_database_url()?)
 }
 
-/// The fields of a stalled event: a queued ordinary head of this run, a message addressed to
-/// the run's member, or a `prompt`/`exec` input of this run that blocks them in any state. A new
-/// record whose head is no longer ready archives as `head_not_ready`.
 fn stalled_delivery(
     conn: &Connection,
     run: &RunRecord,
@@ -885,11 +787,10 @@ fn stalled_delivery(
     published: bool,
 ) -> Result<DeliveryFields, CafleetError> {
     let input_id = record["input_id"].as_i64();
-    let message_id = record["message_id"].as_i64();
     let blocked_by_input_id = record["blocked_by_input_id"].as_i64();
     let mut archive = None;
-    let action = match (input_id, message_id, blocked_by_input_id) {
-        (Some(input_id), None, None) => {
+    let action = match (input_id, blocked_by_input_id) {
+        (Some(input_id), None) => {
             let input = get_input(conn, input_id)?;
             require(
                 input.run_id == run.run_id && input.deferred_at.is_some(),
@@ -901,16 +802,7 @@ fn stalled_delivery(
             }
             review_stalled_delivery_action(run)?
         }
-        (None, Some(message_id), None) => {
-            let message = crate::broker::messaging::get_message(conn, message_id)?;
-            require(
-                message.to_member_id == run.member_id,
-                "message_id",
-                "a stalled preview addresses the run's member",
-            )?;
-            review_stalled_delivery_action(run)?
-        }
-        (None, None, Some(blocker)) => {
+        (None, Some(blocker)) => {
             require(
                 get_input(conn, blocker)?.run_id == run.run_id,
                 "blocked_by_input_id",
@@ -921,7 +813,7 @@ fn stalled_delivery(
         _ => {
             return Err(invalid(
                 "input_id",
-                "a stalled event names exactly one waiting input, message or blocker",
+                "a stalled event names exactly one waiting input or blocker",
             ));
         }
     };
@@ -932,7 +824,6 @@ fn stalled_delivery(
     rfc3339(&waiting_since, "waiting_since")?;
     Ok(DeliveryFields {
         input_id,
-        message_id,
         blocked_by_input_id,
         delivery: None,
         stage: Value::Null,
@@ -1009,7 +900,6 @@ fn payload(
             payload["cause"] = stop_cause_payload(cause);
         }
         payload["input_id"] = json!(fields.input_id);
-        payload["message_id"] = json!(fields.message_id);
         match (&fields.waiting_since, &fields.delivery) {
             (Some(waiting_since), None) => {
                 payload["blocked_by_input_id"] = json!(fields.blocked_by_input_id);
@@ -1049,37 +939,20 @@ pub(crate) fn persist_transition(
     })
 }
 
-/// The persisted delivery record of the same kind that names the same waiting input, preview or
-/// blocker; stalled head and preview records match only unblocked rows.
 fn duplicated_delivery(
     conn: &Connection,
     run: &RunRecord,
     kind: RuntimeEventKind,
     record: &Value,
 ) -> Result<Option<i64>, CafleetError> {
-    let unblocked = if kind == RuntimeEventKind::InputDeliveryStalled {
-        " AND json_type(payload_json,'$.blocked_by_input_id')='null'"
-    } else {
-        ""
-    };
     let (condition, id) = if let Some(input_id) = record["input_id"].as_i64() {
-        (
-            format!("json_extract(payload_json,'$.input_id')=?3{unblocked}"),
-            input_id,
-        )
-    } else if let Some(message_id) = record["message_id"].as_i64() {
-        (
-            format!(
-                "json_type(payload_json,'$.input_id')='null' AND json_extract(payload_json,'$.message_id')=?3{unblocked}"
-            ),
-            message_id,
-        )
+        ("json_extract(payload_json,'$.input_id')=?3", input_id)
     } else {
         let blocker = record["blocked_by_input_id"]
             .as_i64()
-            .expect("a validated delivery record names its input, message or blocker");
+            .expect("a validated delivery record names its input or blocker");
         (
-            "json_extract(payload_json,'$.blocked_by_input_id')=?3".to_owned(),
+            "json_extract(payload_json,'$.blocked_by_input_id')=?3",
             blocker,
         )
     };
@@ -1154,12 +1027,14 @@ pub(crate) fn persist_transition_in_transaction(
         duplicate = duplicated_delivery(conn, run, transition.kind, record)?.is_some();
         if transition.kind == RuntimeEventKind::InputDeliveryStalled {
             Some(stalled_delivery(conn, run, record, false)?)
-        } else if let Some(input_id) = record["input_id"].as_i64() {
+        } else {
+            let input_id = record["input_id"]
+                .as_i64()
+                .expect("a validated delivery result names its input");
             let (input, delivery) = result_delivery(conn, run.run_id, input_id, "input_id")?;
             validate_result_stage(&record["stage"], "cause_json.stage")?;
             Some(DeliveryFields {
                 input_id: Some(input_id),
-                message_id: None,
                 blocked_by_input_id: None,
                 cause: result_stop_cause(&input, delivery.status),
                 action: Value::Null,
@@ -1168,8 +1043,6 @@ pub(crate) fn persist_transition_in_transaction(
                 delivery: Some(delivery),
                 stage: record["stage"].clone(),
             })
-        } else {
-            Some(preview_delivery(conn, run, record)?)
         }
     } else {
         None

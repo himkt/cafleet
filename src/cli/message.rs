@@ -23,7 +23,7 @@ pub(crate) struct BodyArgs {
 
 #[derive(Subcommand)]
 pub(crate) enum MessageCommand {
-    /// Send a unicast message.
+    /// Queue a message for automatic delivery to one recipient.
     Send {
         /// Sender's member ID.
         #[arg(long = "from-member-id")]
@@ -37,7 +37,7 @@ pub(crate) enum MessageCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Fetch and consume incoming messages.
+    /// Manually consume queued and manual-only messages.
     Poll {
         /// Recipient whose inbox is fetched.
         #[arg(value_name = "MEMBER_ID")]
@@ -46,7 +46,7 @@ pub(crate) enum MessageCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Show one message.
+    /// Read the original message body and status without consuming it.
     Show {
         /// Message to fetch.
         #[arg(value_name = "MESSAGE_ID")]

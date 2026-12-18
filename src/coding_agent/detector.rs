@@ -21,7 +21,6 @@ use crate::coding_agent::catalog::Region;
 use crate::coding_agent::catalog::Rule;
 use crate::coding_agent::catalog::ScreenSelector;
 use crate::coding_agent::catalog::SuggestionStyle;
-use crate::coding_agent::catalog::matches_word_wrapped_rows;
 #[cfg(test)]
 use crate::coding_agent::geometry::Headroom;
 use crate::coding_agent::geometry::LiveComposer;
@@ -180,12 +179,8 @@ pub(crate) struct ComposerInspection {
     pub(crate) occupancy: ComposerOccupancy,
     pub(crate) guard: ComposerGuard,
     pub(crate) comparison: CompareOutcome,
-    pub(crate) queue: DirectorQueueEvidence,
-    pub(crate) transcript: DirectorTranscriptEvidence,
-    pub(crate) transcript_anchor: Option<DirectorTranscriptAnchor>,
     reason: Option<ComposerReason>,
     cursor_known: bool,
-    pub(crate) cursor_at_end: bool,
     structural_bare_clear: bool,
     chat_text: Option<String>,
 }
@@ -212,16 +207,6 @@ impl ComposerInspection {
 
     pub(crate) fn structural_bare_clear(&self) -> bool {
         self.structural_bare_clear
-    }
-
-    pub(crate) fn transcript_confirms(&self, before: &Self) -> bool {
-        self.transcript == DirectorTranscriptEvidence::Present
-            && before.transcript == DirectorTranscriptEvidence::Absent
-            && self
-                .transcript_anchor
-                .as_ref()
-                .zip(before.transcript_anchor.as_ref())
-                .is_some_and(|(after, before)| after.continues(before))
     }
 
     pub(crate) fn layout_name(&self) -> &'static str {
@@ -269,75 +254,14 @@ impl ComposerInspection {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DirectorQueueEvidence {
-    Absent,
-    Present,
-    Unavailable,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DirectorTranscriptEvidence {
-    Absent,
-    Present,
-    Unavailable,
-}
-
-pub(crate) struct DirectorTranscriptAnchor {
-    viewport: (u16, u16, u16),
-    first_row: u16,
-    history: Vec<String>,
-    appended_rows: usize,
-}
-
-impl DirectorTranscriptAnchor {
-    fn continues(&self, before: &Self) -> bool {
-        if self.viewport != before.viewport || self.first_row > before.first_row {
-            return false;
-        }
-        let Some(clipped_rows) = before.history.len().checked_sub(self.history.len()) else {
-            return false;
-        };
-        let displacement = usize::from(before.first_row - self.first_row) + clipped_rows;
-        if displacement > self.appended_rows || !before.history.ends_with(&self.history) {
-            return false;
-        }
-        // The terminal can scroll old rows off the top. A repeated overlap cannot identify
-        // which occurrence preceded the newly painted input.
-        clipped_rows == 0
-            || (self.first_row == 0
-                && before
-                    .history
-                    .windows(self.history.len())
-                    .filter(|rows| *rows == self.history)
-                    .nth(1)
-                    .is_none())
-    }
-}
-
 #[cfg(test)]
 pub(crate) struct DirectorComposerObservation {
     pub(crate) kind: ObservationKind,
     pub(crate) region: Option<ScreenRegion>,
     pub(crate) live: Option<LiveComposer>,
     pub(crate) comparison: Option<CompareOutcome>,
-    pub(crate) queue: DirectorQueueEvidence,
-    pub(crate) transcript: DirectorTranscriptEvidence,
-    pub(crate) transcript_anchor: Option<DirectorTranscriptAnchor>,
 }
 
-#[cfg(test)]
-impl DirectorComposerObservation {
-    pub(crate) fn transcript_confirms(&self, before: &Self) -> bool {
-        self.transcript == DirectorTranscriptEvidence::Present
-            && before.transcript == DirectorTranscriptEvidence::Absent
-            && self
-                .transcript_anchor
-                .as_ref()
-                .zip(before.transcript_anchor.as_ref())
-                .is_some_and(|(after, before)| after.continues(before))
-    }
-}
 #[derive(Clone)]
 pub(crate) struct ScreenObservation {
     pub(crate) kind: ObservationKind,
@@ -630,8 +554,6 @@ fn codex_visible_rows_cap(rows: u16) -> u16 {
 }
 
 const CODEX_MODAL_TAIL_ROWS: u16 = 24;
-const CLAUDE_QUEUE_GAP_ROWS: u16 = 11;
-const CLAUDE_UPDATE_HINT: &str = "Update available · run mise upgrade claude";
 
 struct DirectorRows<'a> {
     screen: &'a ScreenSnapshot,
@@ -1536,173 +1458,6 @@ impl<'a> DirectorRows<'a> {
             })
     }
 
-    fn claude_update_hint(&self, row: u16, default_color: bool) -> Option<&str> {
-        let prefix = self.at(row).strip_suffix(CLAUDE_UPDATE_HINT)?;
-        (self
-            .uniform_foreground(row, prefix, CLAUDE_UPDATE_HINT)
-            .is_some()
-            || (default_color
-                && self.has_foreground(row, prefix, CLAUDE_UPDATE_HINT, vt100::Color::Default)))
-        .then_some(prefix)
-    }
-
-    fn claude_queue_chrome(&self, row: u16, default_color: bool) -> bool {
-        let Some(prefix) = self.claude_update_hint(row, default_color) else {
-            return false;
-        };
-        if prefix.trim_start().is_empty() {
-            return true;
-        }
-        let Some(before_separator) = prefix.strip_suffix(" · ") else {
-            return false;
-        };
-        let badge = before_separator.trim_start_matches(' ');
-        let padding = &before_separator[..before_separator.len() - badge.len()];
-        static BADGE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new(r"\A◎ /goal active(?: \([0-9]+[dhms](?: [0-9]+[hms])*\))?\z")
-                .expect("valid Claude goal badge grammar")
-        });
-        let goal = self.uniform_foreground(row, padding, badge);
-        let separator = self.uniform_foreground(row, &prefix[..before_separator.len() + 1], "·");
-        let update = self.uniform_foreground(row, prefix, CLAUDE_UPDATE_HINT);
-        BADGE.is_match(badge)
-            && separator.is_some()
-            && goal.is_some_and(|goal| Some(goal) != separator)
-            && update.is_some_and(|update| Some(update) != separator)
-    }
-
-    fn claude_queue(&self, top: u16, literal: &str) -> DirectorQueueEvidence {
-        use DirectorQueueEvidence::{Absent, Present, Unavailable};
-
-        if !self.whole() {
-            return Unavailable;
-        }
-        let default_color = self.cell(top - 1, 0).fgcolor() == vt100::Color::Default;
-        let mut rows = (0..top - 1).rev();
-        if rows
-            .clone()
-            .next()
-            .is_some_and(|row| self.claude_queue_chrome(row, default_color))
-        {
-            rows.next();
-        }
-        let mut gap = 0;
-        let Some(notice) = rows.by_ref().find(|&row| {
-            if self.at(row).is_empty() {
-                gap += 1;
-                false
-            } else {
-                true
-            }
-        }) else {
-            return if gap > CLAUDE_QUEUE_GAP_ROWS {
-                Absent
-            } else {
-                Unavailable
-            };
-        };
-        let text = self.at(notice);
-        if !text.contains("Queued ·") || !text.contains("to send now") {
-            return if rows.any(|row| {
-                self.at(row).contains("Queued ·") && self.at(row).contains("to send now")
-            }) {
-                Unavailable
-            } else {
-                Absent
-            };
-        }
-        let queue_color = self.cell(notice, 2).fgcolor();
-        let queue_style = |row, col| self.cell(row, col).fgcolor() == queue_color;
-        if gap > CLAUDE_QUEUE_GAP_ROWS
-            || !matches!(
-                text,
-                "  ⎿  Queued · ctrl+enter to send now" | "  ⎿  Queued · ctrl+x ctrl+s to send now"
-            )
-            || (queue_color == vt100::Color::Default && !default_color)
-            || !self.has_foreground(notice, "  ", &text[2..], queue_color)
-        {
-            return Unavailable;
-        }
-        let mut echo = Vec::new();
-        for row in rows {
-            let text = self.at(row);
-            if let Some(first) = text.strip_prefix("❯ ")
-                && queue_style(row, 0)
-            {
-                echo.push(first);
-                echo.reverse();
-                return if matches_word_wrapped_rows(literal, &echo) {
-                    Present
-                } else {
-                    Unavailable
-                };
-            }
-            let Some(continuation) = text.strip_prefix("  ") else {
-                break;
-            };
-            if continuation.is_empty() || !queue_style(row, 2) {
-                break;
-            }
-            echo.push(continuation);
-        }
-        Unavailable
-    }
-
-    fn claude_transcript_chrome(&self, row: u16, opening: u16) -> bool {
-        use unicode_width::UnicodeWidthStr;
-        use vt100::Color::Default;
-
-        const EFFORT: &str = "◐ medium · /effort";
-        let text = self.at(row);
-        let content = text.trim_start_matches(' ');
-        let padding = &text[..text.len() - content.len()];
-        if padding.is_empty() || text.width() + 2 != self.at(opening).width() {
-            return false;
-        }
-        let (effort, update_prefix) = match content.strip_suffix(CLAUDE_UPDATE_HINT) {
-            None if content == EFFORT => (EFFORT, None),
-            Some("") => ("", Some(padding)),
-            Some(prefix) if prefix.strip_suffix(" · ") == Some(EFFORT) => {
-                let update_prefix = &text[..text.len() - CLAUDE_UPDATE_HINT.len()];
-                (&prefix[..prefix.len() - 1], Some(update_prefix))
-            }
-            _ => return false,
-        };
-        let native_style = |cell: &vt100::Cell, color| {
-            cell.fgcolor() == color && cell.bgcolor() == Default && !cell.dim() && !cell.inverse()
-        };
-        let secondary = if effort.is_empty() {
-            None
-        } else {
-            let Some(secondary) = self.uniform_foreground(row, padding, effort) else {
-                return false;
-            };
-            if !self
-                .text_cells(row, padding, effort)
-                .all(|cell| native_style(cell, secondary) && !cell.bold())
-            {
-                return false;
-            }
-            Some(secondary)
-        };
-        update_prefix.is_none_or(|prefix| {
-            let Some(update) = self.uniform_foreground(row, prefix, CLAUDE_UPDATE_HINT) else {
-                return false;
-            };
-            Some(update) != secondary
-                && secondary.is_none_or(|secondary| {
-                    self.text_cells(row, &prefix[..prefix.len() - 1], " ")
-                        .all(|cell| {
-                            !cell.bold()
-                                && (native_style(cell, Default) || native_style(cell, secondary))
-                        })
-                })
-                && self
-                    .text_cells(row, prefix, CLAUDE_UPDATE_HINT)
-                    .all(|cell| native_style(cell, update))
-        })
-    }
-
     fn has_distinct_trailing_spaces(&self, row: u16, locator: DirectorComposerLocator) -> bool {
         let end = self.screen.painted_cols;
         let start = (2..end)
@@ -1735,98 +1490,6 @@ impl<'a> DirectorRows<'a> {
                     || cell.italic() != padding.italic()
                     || cell.underline() != padding.underline())
         })
-    }
-
-    fn claude_transcript_anchor(
-        &self,
-        end: u16,
-        appended_rows: usize,
-    ) -> Option<DirectorTranscriptAnchor> {
-        let first_row = (0..end).find(|&row| !self.at(row).is_empty())?;
-        let last_row = (first_row..end).rfind(|&row| !self.at(row).is_empty())?;
-        Some(DirectorTranscriptAnchor {
-            viewport: (self.screen.rows, self.screen.cols, self.screen.painted_cols),
-            first_row,
-            history: self.text[usize::from(first_row)..=usize::from(last_row)].to_vec(),
-            appended_rows,
-        })
-    }
-
-    fn claude_transcript_input(&self, row: u16, end: u16) -> Option<Vec<&str>> {
-        use vt100::Color::Default;
-
-        let first = self.at(row).strip_prefix("❯ ")?;
-        let glyph = self.cell(row, 0);
-        let background = glyph.bgcolor();
-        let payload = self.uniform_foreground(row, "❯ ", first)?;
-        if glyph.fgcolor() == Default
-            || glyph.fgcolor() == payload
-            || background == Default
-            || self.cell(row, 1).bgcolor() != background
-            || !self
-                .text_cells(row, "❯ ", first)
-                .all(|cell| cell.bgcolor() == background)
-        {
-            return None;
-        }
-        let mut input = vec![first];
-        for row in row + 1..end {
-            let Some(continuation) = self.at(row).strip_prefix("  ") else {
-                break;
-            };
-            // tmux, the multiplexer that reports a cursor, can leave the prior physical row's
-            // background implicit in its capture.
-            if continuation.is_empty()
-                || !self.text_cells(row, "  ", continuation).all(|cell| {
-                    cell.fgcolor() == payload
-                        && (cell.bgcolor() == background
-                            || (!cursor_free(self.screen) && cell.bgcolor() == Default))
-                })
-            {
-                break;
-            }
-            input.push(continuation);
-        }
-        Some(input)
-    }
-
-    fn claude_transcript(
-        &self,
-        top: u16,
-        literal: &str,
-        cleared: bool,
-    ) -> (DirectorTranscriptEvidence, Option<DirectorTranscriptAnchor>) {
-        use DirectorTranscriptEvidence::{Absent, Present, Unavailable};
-
-        if !self.whole() {
-            return (Unavailable, None);
-        }
-        let opening = top - 1;
-        let end = if opening > 0 && self.claude_transcript_chrome(opening - 1, opening) {
-            opening - 1
-        } else {
-            opening
-        };
-        let mut latest = true;
-        for row in (0..end).rev() {
-            if let Some(input) = self.claude_transcript_input(row, end) {
-                if matches_word_wrapped_rows(literal, &input) {
-                    let anchor = if latest && cleared {
-                        let appended_rows =
-                            (row..end).filter(|&row| !self.at(row).is_empty()).count();
-                        self.claude_transcript_anchor(row, appended_rows)
-                    } else {
-                        None
-                    };
-                    return (Present, anchor);
-                }
-                latest = false;
-            }
-        }
-        match self.claude_transcript_anchor(end, 0) {
-            Some(anchor) => (Absent, Some(anchor)),
-            None => (Unavailable, None),
-        }
     }
 }
 
@@ -2356,9 +2019,6 @@ impl Detector {
             live: inspection.live_composer().cloned(),
             comparison: (inspection.comparison != CompareOutcome::Unreadable)
                 .then_some(inspection.comparison),
-            queue: inspection.queue,
-            transcript: inspection.transcript,
-            transcript_anchor: inspection.transcript_anchor,
         })
     }
 
@@ -2383,12 +2043,8 @@ impl Detector {
             occupancy: ComposerOccupancy::Unknown,
             guard: ComposerGuard::Clear,
             comparison: CompareOutcome::Unreadable,
-            queue: DirectorQueueEvidence::Unavailable,
-            transcript: DirectorTranscriptEvidence::Unavailable,
-            transcript_anchor: None,
             reason: Some(ComposerReason::UnsupportedLayout),
             cursor_known: screen.cursor.is_some(),
-            cursor_at_end: false,
             structural_bare_clear: false,
             chat_text: None,
         };
@@ -2652,7 +2308,6 @@ impl Detector {
             )
         {
             inspection.chat_text = text.chat_text();
-            inspection.cursor_at_end = text.cursor_at_end();
             if let Some(expected) = context.expected {
                 inspection.comparison = text.compare_operation(
                     expected.chunks,
@@ -2665,16 +2320,6 @@ impl Detector {
                     inspection.chat_text = Some(expected.chunks.concat());
                 }
             }
-        }
-        if let Some(expected) = context.expected
-            && locator == DirectorComposerLocator::ClaudeFrame
-            && !clipped
-            && !scrolled
-        {
-            let literal = expected.chunks.concat();
-            inspection.queue = rows.claude_queue(editable.top, &literal);
-            (inspection.transcript, inspection.transcript_anchor) =
-                rows.claude_transcript(editable.top, &literal, bare_clear || suggestion);
         }
 
         if inspection.guard == ComposerGuard::Clear {

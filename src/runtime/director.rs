@@ -1,19 +1,18 @@
 use super::director_session::{Binding, Sample, Session};
 use super::marker::Marker;
+use super::preview::{Delivery, MessagePty};
 use super::service::{NonblockingFile, SignalGuards};
 use super::*;
-use crate::broker::{self, runtime as storage};
-use crate::coding_agent::catalog::{CompareOutcome, DirectorPty, LiteralFraming};
+use crate::coding_agent::catalog::DirectorPty;
 use crate::coding_agent::detector::{
-    ComposerContext, ComposerGuard, ComposerInspection, ComposerOccupancy, ComposerPhase,
-    ComposerSource, DirectorQueueEvidence, ExpectedComposer,
+    ComposerContext, ComposerInspection, ComposerPhase, ComposerSource, ExpectedComposer,
 };
 use crate::coding_agent::{CodingAgent, ComposerOperation, Detector, ProfileCatalog, SpawnProbe};
 use crate::config::Settings;
 use crate::pane_lock::PaneLock;
 use crate::time::{Clock, SystemClock};
 use filedescriptor::FileDescriptor;
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::Connection;
 use std::io::IsTerminal;
 use std::sync::{
     Arc,
@@ -65,8 +64,6 @@ pub(crate) fn native_argv(agent: CodingAgent, args: &[String]) -> Result<Vec<Str
 
 const SWEEP: Duration = Duration::from_millis(250);
 const SAMPLE: Duration = Duration::from_secs(1);
-const VERIFY: Duration = Duration::from_secs(2);
-const DRAFT_WAIT: Duration = Duration::from_secs(10 * 60);
 
 pub(crate) fn run(
     settings: &Settings,
@@ -251,39 +248,15 @@ impl<I: ByteInput, P: PtyIo, D: Display> Relay<I, P, D> {
             &mut self.observer,
         )
     }
-    fn drain(&mut self, deadline: Instant) -> Result<Option<DrainedInput>> {
-        match self.transport.quiesce_for_input(
+    fn drain(&mut self, deadline: Instant) -> Result<()> {
+        self.transport.quiesce_for_input(
             &mut self.input,
             &mut self.pty,
             &mut self.output,
             &mut self.observer,
             deadline,
-        )? {
-            InputDrain::Pending => Ok(None),
-            InputDrain::Quiescent => Ok(Some(
-                self.transport
-                    .take_input_drain()
-                    .expect("quiescent drain supplies proof"),
-            )),
-        }
-    }
-    fn write(
-        &mut self,
-        proof: &DrainedInput,
-        bytes: &[u8],
-        deadline: Instant,
-    ) -> Result<Option<ProgrammaticWrite>> {
-        if !self
-            .transport
-            .preview_ready(proof, &mut self.input, &mut self.pty, deadline)?
-            || self.stopping()
-            || self.resize.load(Ordering::Acquire)
-        {
-            return Ok(None);
-        }
-        self.transport
-            .write_preview(proof, &mut self.pty, bytes, deadline)
-            .map(Some)
+        )?;
+        Ok(())
     }
 }
 
@@ -296,41 +269,13 @@ struct Director<'a> {
     detector: Detector,
     binding: Option<Binding>,
     marker: Marker,
-    held: Option<HeldDraft>,
-    preview: Option<Preview>,
-    unwritten: Option<(i64, u8)>,
     next_sweep: Instant,
     next_sample: Instant,
     next_check: Instant,
     reason: &'static str,
-    last_error: Option<(&'static str, i64)>,
+    last_error: Option<i64>,
 }
 
-struct HeldDraft {
-    message_id: i64,
-    text: String,
-    editor_input: u64,
-    resize: u64,
-    since: Instant,
-}
-
-struct Preview {
-    id: i64,
-    typing: u8,
-    full: bool,
-    editor_input: u64,
-    state: Delivery,
-}
-
-enum Delivery {
-    Staged,
-    Submitted {
-        until: Instant,
-        before: Box<ComposerInspection>,
-        output_seq: u64,
-    },
-    Settle(storage::PreviewStamp),
-}
 impl<'a> Director<'a> {
     fn new(
         session: &'a Session,
@@ -349,10 +294,7 @@ impl<'a> Director<'a> {
             profile,
             detector: Detector::new(catalog, agent, version),
             binding: None,
-            marker: Marker::director(),
-            held: None,
-            preview: None,
-            unwritten: None,
+            marker: Marker::new(),
             next_sweep: now,
             next_sample: now,
             next_check: now,
@@ -398,23 +340,11 @@ impl<'a> Director<'a> {
                     }
                     self.next_check = now + SWEEP;
                     self.reason = "storage_unavailable";
-                    self.held = None;
-                    self.marker
-                        .observe(now, &io.transport, &io.transport.snapshot(), None);
+                    self.marker.reset_quiet();
                 }
             }
             if progress.forwarded_bytes == 0 && progress.human_bytes == 0 {
                 io.clock.sleep(Duration::from_millis(2));
-            }
-        }
-        if let Some(binding) = self.binding.clone() {
-            let deadline = io.clock.now() + SWEEP;
-            while let Err(cause) = self.settle(conn, &binding) {
-                if !cause.transient_storage() || io.clock.now() >= deadline {
-                    eprintln!("Director preview settlement failed: {cause}");
-                    break;
-                }
-                nap_until(io.clock.as_ref(), deadline);
             }
         }
         Ok(match exit {
@@ -438,10 +368,7 @@ impl<'a> Director<'a> {
             tx.commit()?;
             if binding != self.binding {
                 self.binding = binding;
-                self.marker = Marker::director();
-                self.held = None;
-                self.preview = None;
-                self.unwritten = None;
+                self.marker.cancel();
                 self.last_error = None;
             }
         }
@@ -479,9 +406,8 @@ impl<'a> Director<'a> {
                             .map(|(rows, cols)| TerminalSize { rows, cols }),
                         state,
                         reason: self.reason,
-                        message_id: self.preview.as_ref().map(|p| p.id),
-                        uncertainty: self.last_error,
-                        submit_attempts: self.marker.attempts(),
+                        message_id: self.marker.message_id(),
+                        uncertain_message_id: self.last_error,
                     },
                 )
                 .is_ok()
@@ -505,10 +431,10 @@ impl<'a> Director<'a> {
                 require_visible_literal: true,
             }
         });
-        let phase = match self.preview.as_ref().map(|p| &p.state) {
-            Some(Delivery::Submitted { .. }) => ComposerPhase::Verify,
-            _ if expected.is_some() => ComposerPhase::PreSubmit,
-            _ => ComposerPhase::Admission,
+        let phase = if expected.is_some() {
+            ComposerPhase::PreSubmit
+        } else {
+            ComposerPhase::Admission
         };
         self.detector.inspect_composer(
             screen,
@@ -522,51 +448,6 @@ impl<'a> Director<'a> {
         )
     }
 
-    fn stage_candidate(
-        &mut self,
-        conn: &Connection,
-        binding: &Binding,
-        transport: &Transport,
-        draft: Option<&str>,
-        now: Instant,
-        sweep: bool,
-    ) -> Result<Option<i64>> {
-        let Some(text) = draft.filter(|_| !self.marker.busy() && self.preview.is_none()) else {
-            self.held = None;
-            return Ok(None);
-        };
-        let editor_input = transport.editor_input_generation();
-        let resize = transport.resize_generation();
-        if self.held.as_ref().is_some_and(|held| {
-            held.text != text || held.editor_input != editor_input || held.resize != resize
-        }) {
-            self.held = None;
-        }
-        if !sweep {
-            return Ok(None);
-        }
-        let Some(head) = broker::oldest_pending_preview(conn, binding.director_id)? else {
-            self.held = None;
-            return Ok(None);
-        };
-        if text.is_empty() {
-            return Ok(Some(head.message_id));
-        }
-        if let Some(held) = &self.held
-            && held.message_id == head.message_id
-        {
-            return Ok((now.duration_since(held.since) >= DRAFT_WAIT).then_some(head.message_id));
-        }
-        self.held = Some(HeldDraft {
-            message_id: head.message_id,
-            text: text.to_owned(),
-            editor_input,
-            resize,
-            since: now,
-        });
-        Ok(None)
-    }
-
     fn drive(
         &mut self,
         io: &mut Relay<impl ByteInput, impl PtyIo, impl Display>,
@@ -576,296 +457,57 @@ impl<'a> Director<'a> {
         now: Instant,
         sweep: bool,
     ) -> Result<()> {
-        if let Some((id, typing)) = self.unwritten {
-            let Some(_lock) =
-                PaneLock::try_acquire(&self.settings.database_url, &binding.placement)?
-            else {
-                return Ok(());
-            };
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if self.session.binding(&tx)?.as_ref() == Some(binding)
-                && storage::preview_typings(&tx, id)? == typing
-            {
-                storage::release_preview_typing(&tx, id, typing)?;
-            }
-            tx.commit()?;
-            self.unwritten = None;
-        }
-        let deadline = now + Duration::from_millis(200);
-        let Some(proof) = io.drain(deadline)? else {
-            self.held = None;
-            self.marker
-                .observe(now, &io.transport, &io.transport.snapshot(), None);
-            self.reason = "draining";
-            return Ok(());
-        };
-        let screen = io.transport.snapshot();
-        let inspection = self.inspect(&screen, profile)?;
-        let paste = profile.literal_framing() != LiteralFraming::BracketedPaste
-            || io.transport.bracketed_paste();
-        let text = inspection.chat_text();
-        let eligible = if paste
-            && io.transport.preview_screen_current()
-            && !io.transport.manual_input_pending()
-        {
-            text.as_deref()
-        } else {
-            None
-        };
-        let ready = self.marker.observe(now, &io.transport, &screen, eligible)
-            && inspection.comparison == CompareOutcome::Complete;
-        self.reason = match eligible {
-            Some("") if !self.marker.busy() => "ready",
-            _ if !paste => "paste_disabled",
-            _ if self.marker.attempts() >= 2 => "attempts_exhausted",
-            _ if self.marker.blocked() => "waiting_for_clear",
-            _ => "composer_busy",
-        };
-        self.account(
-            conn,
-            binding,
-            &io.transport,
-            &inspection,
-            &proof,
-            io.clock.now(),
-        )?;
-        if self
-            .preview
-            .as_ref()
-            .is_some_and(|p| !matches!(p.state, Delivery::Staged))
-        {
+        if !sweep && !self.marker.busy() {
             return Ok(());
         }
-        let draft = eligible.filter(|s| {
-            s.is_empty() || (inspection.cursor_at_end && !s.trim_start().starts_with(['!', '/']))
-        });
-        let candidate = self.stage_candidate(conn, binding, &io.transport, draft, now, sweep)?;
-        if !ready && candidate.is_none() {
-            return Ok(());
-        }
-        let Some(_lock) = PaneLock::try_acquire(&self.settings.database_url, &binding.placement)?
+        let Some(_pane) = PaneLock::try_acquire(&self.settings.database_url, &binding.placement)?
         else {
+            self.marker.reset_quiet();
+            self.reason = "pane_busy";
             return Ok(());
         };
+        let deadline = now + Duration::from_millis(200);
+        io.drain(deadline)?;
+        let inspection = self.inspect(&io.transport.snapshot(), profile)?;
         let plan = self
             .catalog
             .composer_plan(self.agent, ComposerOperation::Prompt)
             .expect("validated Director prompt plan");
-        if ready {
-            let key = plan.submit();
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if self.session.binding(&tx)?.as_ref() != Some(binding) {
-                return Ok(());
-            }
-            let Some(result) = io.write(&proof, key, deadline)? else {
-                return Ok(());
-            };
-            self.marker
-                .attempt(now, matches!(result, ProgrammaticWrite::Pending));
-            if let Some(p) = self.preview.as_mut() {
-                match result {
-                    ProgrammaticWrite::Complete { .. } => {
-                        p.state = Delivery::Submitted {
-                            until: io.clock.now() + VERIFY,
-                            before: Box::new(inspection),
-                            output_seq: proof.output_seq(),
-                        };
-                    }
-                    ProgrammaticWrite::Pending if !self.marker.blocked() => {}
-                    _ => {
-                        p.state = Delivery::Settle(storage::PreviewStamp::Notify);
-                        self.last_error = Some(("uncertain", p.id));
-                    }
-                }
-            }
-            tx.commit()?;
-            return Ok(());
+        let session = self.session;
+        let terminate = &io.terminate;
+        let resize = &io.resize;
+        let report = Delivery {
+            recipient: binding.director_id,
+            marker: &mut self.marker,
+            plan: &plan,
+            framing: profile.literal_framing(),
+            allow_stage: sweep,
+            deadline,
         }
-
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if self.session.binding(&tx)?.as_ref() != Some(binding) {
-            return Ok(());
-        }
-        let Some(message) = broker::oldest_pending_preview(&tx, binding.director_id)? else {
-            return Ok(());
-        };
-        let id = message.message_id;
-        if candidate != Some(id) {
-            self.held = None;
-            return Ok(());
-        }
-        let previous = storage::preview_typings(&tx, id)?;
-        if previous > 0 {
-            storage::stamp_pending_preview(&tx, id, previous, storage::PreviewStamp::Notify)?;
-            self.last_error = Some(("abandoned", id));
-            tx.commit()?;
-            return Ok(());
-        }
-        let framing = profile.literal_framing();
-        let draft = draft.expect("a staging candidate requires a verified editor");
-        let separator = if draft.is_empty() { "" } else { " " };
-        let prefix = format!("{draft}{separator}");
-        let preview::RungSelection::Selected { rung, literal } = preview::select_rung_after(
-            &message,
-            &prefix,
-            inspection.live_composer(),
-            framing,
-            true,
-            &|s| {
-                framing == LiteralFraming::BracketedPaste
-                    || profile.plain_literal_allowed(&format!("{separator}{s}"))
+        .drive(
+            conn,
+            MessagePty {
+                transport: &mut io.transport,
+                outer: &mut io.input,
+                pty: &mut io.pty,
+                clock: io.clock.as_ref(),
             },
-        ) else {
-            self.reason = "composer_too_small";
-            return Ok(());
+            &inspection,
+            |literal| profile.plain_literal_allowed(literal),
+            |tx| Ok(session.binding(tx)?.as_ref() == Some(binding)),
+            || terminate.load(Ordering::Acquire) || resize.load(Ordering::Acquire),
+        )?;
+        self.reason = match report.reason {
+            "storage_unavailable" => "storage_unavailable",
+            _ if self.marker.busy() => "waiting_for_clear",
+            reason => reason,
         };
-        let [bytes, _] = plan.stages(&format!("{separator}{literal}"), framing)?;
-        let Some(typing) = storage::count_preview_typing(&tx, id)? else {
-            return Ok(());
-        };
-        self.unwritten = Some((id, typing));
-        tx.commit()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if self.session.binding(&tx)?.as_ref() != Some(binding)
-            || !pending(&tx, binding, id, typing)?
-        {
-            return Ok(());
-        }
-        let result = match io.write(&proof, &bytes, deadline) {
-            Err(CafleetError::DeadlineExceeded) => None,
-            other => other?,
-        };
-        match result {
-            None | Some(ProgrammaticWrite::Pending) => {
-                storage::release_preview_typing(&tx, id, typing)?
-            }
-            Some(outcome) => {
-                self.unwritten = None;
-                self.held = None;
-                self.marker.stage_after(&prefix, &literal, &io.transport);
-                let mut state = Delivery::Staged;
-                if let ProgrammaticWrite::Partial { .. } = outcome {
-                    self.marker.suppress();
-                    self.last_error = Some(("short_write", id));
-                    state = Delivery::Settle(storage::PreviewStamp::Notify);
-                }
-                self.preview = Some(Preview {
-                    id,
-                    typing,
-                    full: rung.consumes_on_delivery(),
-                    editor_input: io.transport.editor_input_generation(),
-                    state,
-                });
-                if let ProgrammaticWrite::Partial { bytes: written } = outcome {
-                    drop(tx);
-                    return super::marker::close_paste(
-                        &mut io.pty,
-                        io.clock.as_ref(),
-                        &bytes,
-                        written,
-                    );
-                }
-            }
-        }
-        tx.commit()?;
-        self.unwritten = None;
-        Ok(())
-    }
-
-    fn account(
-        &mut self,
-        conn: &mut Connection,
-        binding: &Binding,
-        transport: &Transport,
-        inspection: &ComposerInspection,
-        proof: &DrainedInput,
-        now: Instant,
-    ) -> Result<()> {
-        let Some(p) = self.preview.as_mut() else {
-            return Ok(());
-        };
-        if !pending(conn, binding, p.id, p.typing)? {
-            self.preview = None;
-            return Ok(());
-        }
-        let manual = transport.editor_input_generation() != p.editor_input;
-        match &p.state {
-            Delivery::Settle(_) => {}
-            _ if manual => {
-                p.state = Delivery::Settle(storage::PreviewStamp::Notify);
-                self.last_error = Some(("literal_mismatch", p.id));
-            }
-            Delivery::Submitted {
-                until,
-                before,
-                output_seq,
-            } => {
-                if now < *until
-                    && proof.observes_child_output_after(*output_seq)
-                    && confirmed(before, inspection, !self.marker.busy())
-                {
-                    self.marker.released();
-                    p.state = Delivery::Settle(if p.full {
-                        storage::PreviewStamp::Consume
-                    } else {
-                        storage::PreviewStamp::Notify
-                    });
-                } else if now >= *until {
-                    p.state = Delivery::Settle(storage::PreviewStamp::Notify);
-                    self.last_error = Some(("submit_unconfirmed", p.id));
-                }
-            }
-            Delivery::Staged if !self.marker.busy() || self.marker.blocked() => {
-                p.state = Delivery::Settle(storage::PreviewStamp::Notify);
-                self.last_error = Some(("uncertain", p.id));
-            }
-            Delivery::Staged => {}
-        }
-        self.settle(conn, binding)
-    }
-
-    fn settle(&mut self, conn: &mut Connection, binding: &Binding) -> Result<()> {
-        if let Some(p) = &self.preview
-            && let Delivery::Settle(stamp) = p.state
-        {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if self.session.settlement_binding(&tx)?.as_ref() == Some(binding)
-                && pending(&tx, binding, p.id, p.typing)?
-            {
-                storage::stamp_pending_preview(&tx, p.id, p.typing, stamp)?;
-            }
-            tx.commit()?;
-            self.preview = None;
+        if let Some((id, diagnostic)) = report.diagnostic {
+            eprintln!("Director message {id}: {diagnostic}");
+            self.last_error = Some(id);
         }
         Ok(())
     }
-}
-
-fn pending(conn: &Connection, binding: &Binding, id: i64, typing: u8) -> Result<bool> {
-    Ok(broker::oldest_pending_preview(conn, binding.director_id)?
-        .is_some_and(|message| message.message_id == id)
-        && storage::preview_typings(conn, id)? == typing)
-}
-
-fn confirmed(before: &ComposerInspection, after: &ComposerInspection, empty: bool) -> bool {
-    if after.guard != ComposerGuard::Clear
-        || after.occupancy == ComposerOccupancy::Draft
-        || matches!(
-            after.comparison,
-            CompareOutcome::Complete | CompareOutcome::Partial | CompareOutcome::TrailingNewline
-        )
-    {
-        return false;
-    }
-    let cleared = matches!(
-        after.occupancy,
-        ComposerOccupancy::Empty | ComposerOccupancy::Suggestion
-    ) && after.live_composer().is_some();
-    (cleared && (empty || after.occupancy == ComposerOccupancy::Suggestion))
-        || ((cleared || after.structural_bare_clear())
-            && ((before.queue == DirectorQueueEvidence::Absent
-                && after.queue == DirectorQueueEvidence::Present)
-                || after.transcript_confirms(before)))
 }
 
 #[cfg(test)]

@@ -1,262 +1,320 @@
 use std::fmt::Write;
+use std::time::Instant;
 
-use crate::broker::MessageRecord;
-use crate::coding_agent::catalog::LiteralFraming;
+use rusqlite::{Connection, TransactionBehavior};
+
+use crate::broker::{self, MessageRecord, MessageStatus};
+use crate::coding_agent::catalog::{ComposerPlan, LiteralFraming};
+use crate::coding_agent::detector::ComposerInspection;
 use crate::coding_agent::geometry::Headroom;
-use crate::coding_agent::geometry::LiveComposer;
+use crate::db::with_database_budget;
+use crate::error::CafleetError;
+use crate::time::{Clock, Deadline};
 
-const INLINE_BODY_LIMIT: usize = 4000;
-const RESUME_CLAUSE: &str = "resume your work if something was running";
-const ESCAPE_CLAUSE: &str =
-    "; if this Escape dismissed a prompt, the user did not reject it: re-issue it";
-const SEPARATOR: &str = " | ";
+use super::marker::{Marker, close_paste};
+use super::{ByteInput, ProgrammaticWrite, PtyIo, Result, Transport};
 
-struct FoldBoundary {
-    rendered_end: usize,
-    stored_scalars: usize,
-}
-
-struct FoldedBody {
-    text: String,
-    boundaries: Vec<FoldBoundary>,
-    stored_scalars: usize,
-}
-
-fn fold_visible(text: &str, limit: usize) -> Option<FoldedBody> {
-    let trailing_start = text
-        .trim_end_matches(|ch: char| ch.is_whitespace() && !ch.is_ascii_control())
-        .len();
-    let mut folded = FoldedBody {
-        text: String::new(),
-        boundaries: Vec::new(),
-        stored_scalars: 0,
-    };
-    let mut rendered_scalars = 0;
+fn fold_body(text: &str) -> Option<String> {
+    if text.len() > ComposerPlan::MAX_PAYLOAD_BYTES {
+        return None;
+    }
+    let trailing = text.trim_end().len();
+    let mut folded = String::new();
     let mut chars = text.char_indices().peekable();
     while let Some((index, ch)) = chars.next() {
-        let rendered_start = folded.text.len();
-        folded.stored_scalars += 1;
         match ch {
             '\r' => {
                 if chars.peek().is_some_and(|&(_, next)| next == '\n') {
                     chars.next();
-                    folded.stored_scalars += 1;
                 }
-                folded.text.push('⏎');
+                folded.push('⏎');
             }
-            '\n' => folded.text.push('⏎'),
-            '\t' => folded.text.push('␉'),
-            '\u{00}'..='\u{1f}' | '\u{7f}' => {
-                write!(folded.text, "\\x{:02x}", u32::from(ch)).expect("writing to a String");
+            '\n' => folded.push('⏎'),
+            '\t' => folded.push('␉'),
+            '\0'..='\x1f' | '\x7f' => {
+                write!(folded, "\\x{:02x}", u32::from(ch)).expect("writing to a String");
             }
-            ' ' if index >= trailing_start => folded.text.push('␠'),
-            _ if index >= trailing_start => {
-                write!(folded.text, "\\u{{{:x}}}", u32::from(ch)).expect("writing to a String");
+            ' ' if index >= trailing => folded.push('␠'),
+            ch if ch.is_control() || index >= trailing => {
+                write!(folded, "\\u{{{:x}}}", u32::from(ch)).expect("writing to a String");
             }
-            _ => folded.text.push(ch),
+            _ => folded.push(ch),
         }
-        rendered_scalars += folded.text[rendered_start..].chars().count();
-        if rendered_scalars > limit {
+        if folded.len() > ComposerPlan::MAX_PAYLOAD_BYTES {
             return None;
         }
-        folded.boundaries.push(FoldBoundary {
-            rendered_end: folded.text.len(),
-            stored_scalars: folded.stored_scalars,
-        });
     }
     Some(folded)
 }
 
-/// The `canonical` literal with the Escape clause inserted after the header's resume clause.
-pub(crate) fn fallback_preview_line(canonical: &str) -> String {
-    let (head, tail) = canonical
-        .split_once(RESUME_CLAUSE)
-        .expect("every canonical preview header carries the resume clause");
-    format!("{head}{RESUME_CLAUSE}{ESCAPE_CLAUSE}{tail}")
-}
-
 fn header(message: &MessageRecord) -> String {
     format!(
-        "[cafleet #{} from #{}] {RESUME_CLAUSE}",
-        message.message_id, message.from_member_id
+        "[cafleet #{} from #{}] resume your work if something was running",
+        message.message_id, message.from_member_id,
     )
 }
 
-fn inline_body(message: &MessageRecord) -> Option<FoldedBody> {
-    fold_visible(&message.text, INLINE_BODY_LIMIT)
-}
-
-/// The full literal for an inline body, the pointer literal otherwise.
-pub(crate) fn canonical_preview_line(message: &MessageRecord) -> String {
-    match inline_body(message) {
-        Some(body) => format!("{}{SEPARATOR}{}", header(message), body.text),
-        None => pointer_preview_line(message),
-    }
-}
-
-pub(crate) fn pointer_preview_line(message: &MessageRecord) -> String {
-    format!("{}{SEPARATOR}{}", header(message), body_pointer(message))
-}
-
-fn body_pointer(message: &MessageRecord) -> String {
-    format!(
-        "{} chars; run {}",
-        message.text.chars().count(),
-        crate::cli::poll_command(message.to_member_id, None)
-    )
-}
-
-#[cfg(test)]
-pub(crate) fn compact_preview_line(message: &MessageRecord, prefix: usize) -> String {
-    let body = fold_visible(&message.text, usize::MAX).expect("an unlimited fold fits");
-    assert!(prefix <= body.stored_scalars, "prefix is within the body");
-    let boundary = body
-        .boundaries
-        .iter()
-        .rev()
-        .find(|boundary| boundary.stored_scalars <= prefix);
-    let (excerpt, stored) = boundary.map_or(("", 0), |boundary| {
-        (&body.text[..boundary.rendered_end], boundary.stored_scalars)
-    });
-    compact_literal(message, excerpt, body.stored_scalars - stored)
-}
-
-fn compact_literal(message: &MessageRecord, excerpt: &str, more: usize) -> String {
-    format!(
-        "{}{SEPARATOR}{excerpt}… (+{more} chars; run {})",
-        header(message),
-        crate::cli::poll_command(message.to_member_id, None)
-    )
-}
-
-pub(crate) fn cue_preview_line(message: &MessageRecord) -> String {
-    format!(
-        "[cafleet #{}] run {}",
+pub(super) fn select_literal(
+    message: &MessageRecord,
+    inspection: &ComposerInspection,
+    plan: &ComposerPlan,
+    framing: LiteralFraming,
+    plain_allowed: impl Fn(&str) -> bool,
+) -> Result<Option<(String, Vec<u8>)>> {
+    let Some(live) = inspection.live_composer() else {
+        return Ok(None);
+    };
+    let head = header(message);
+    let body = fold_body(&message.text).map(|body| format!("{head} | body: {body}"));
+    let fetch = format!(
+        "{head} | fetch: cafleet message show {} --json",
         message.message_id,
-        crate::cli::poll_command(message.to_member_id, None)
-    )
-}
-
-pub(crate) fn minimal_preview_line(message: &MessageRecord) -> String {
-    format!("[cafleet #{}]", message.message_id)
-}
-
-/// A preview form, longest first; selection takes the first that fits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Rung {
-    Full,
-    Compact,
-    Pointer,
-    Cue,
-    Minimal,
-}
-
-impl Rung {
-    /// Only a `Full` preview carries the whole body, so only its confirmed submission consumes.
-    pub(crate) fn consumes_on_delivery(self) -> bool {
-        self == Rung::Full
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum RungSelection {
-    Selected {
-        rung: Rung,
-        literal: String,
-    },
-    /// The composer verifies empty but no rung fits it.
-    ComposerTooSmall,
-    /// The screen selects no single `composer.text` rule, so no geometry describes it.
-    ComposerGeometryUnavailable,
-}
-
-/// The first fitting rung. Bodies above the inline limit begin at the pointer.
-#[cfg(test)]
-pub(crate) fn select_rung(
-    message: &MessageRecord,
-    live: Option<&LiveComposer>,
-    framing: LiteralFraming,
-    allowed: &dyn Fn(&str) -> bool,
-) -> RungSelection {
-    select_rung_with_visibility(message, live, framing, false, allowed)
-}
-
-pub(crate) fn select_rung_with_visibility(
-    message: &MessageRecord,
-    live: Option<&LiveComposer>,
-    framing: LiteralFraming,
-    require_visible_literal: bool,
-    allowed: &dyn Fn(&str) -> bool,
-) -> RungSelection {
-    select_rung_after(message, "", live, framing, require_visible_literal, allowed)
-}
-
-pub(super) fn select_rung_after(
-    message: &MessageRecord,
-    prefix: &str,
-    live: Option<&LiveComposer>,
-    framing: LiteralFraming,
-    require_visible_literal: bool,
-    allowed: &dyn Fn(&str) -> bool,
-) -> RungSelection {
-    let Some(live) = live else {
-        return RungSelection::ComposerGeometryUnavailable;
-    };
-    let fits_geometry = if require_visible_literal {
-        LiveComposer::fits_visible
-    } else {
-        LiveComposer::fits
-    };
-    let fits = |literal: &str, headroom: Headroom| {
-        allowed(literal)
-            && if prefix.is_empty() {
-                fits_geometry(live, literal, framing, headroom)
-            } else {
-                fits_geometry(live, &format!("{prefix}{literal}"), framing, headroom)
-            }
-    };
-    let selected = |rung, literal| RungSelection::Selected { rung, literal };
-    if let Some(body) = inline_body(message) {
-        let full = format!("{}{SEPARATOR}{}", header(message), body.text);
-        if fits(&full, Headroom::Transient) {
-            return selected(Rung::Full, full);
-        }
-        if let Some(literal) =
-            longest_compact(message, &body, |literal| fits(literal, Headroom::Transient))
+    );
+    for literal in body.into_iter().chain([fetch]) {
+        if literal.len() <= plan.max_literal_bytes(framing)
+            && (framing != LiteralFraming::Plain || plain_allowed(&literal))
+            && live.fits_visible(&literal, framing, Headroom::Zero)
         {
-            return selected(Rung::Compact, literal);
+            let [bytes, _] = plan.stages(&literal, framing)?;
+            return Ok(Some((literal, bytes)));
         }
     }
-    [
-        (Rung::Pointer, pointer_preview_line(message)),
-        (Rung::Cue, cue_preview_line(message)),
-        (Rung::Minimal, minimal_preview_line(message)),
-    ]
-    .into_iter()
-    .find(|(_, literal)| fits(literal, Headroom::Zero))
-    .map_or(RungSelection::ComposerTooSmall, |(rung, literal)| {
-        selected(rung, literal)
-    })
+    Ok(None)
 }
 
-/// The compact literal with the longest stored prefix of at least one scalar that `fits`,
-/// cut outside every CRLF so each fold unit lies wholly inside or outside the excerpt.
-fn longest_compact(
-    message: &MessageRecord,
-    body: &FoldedBody,
-    fits: impl Fn(&str) -> bool,
-) -> Option<String> {
-    body.boundaries
-        .iter()
-        .rev()
-        .map(|boundary| {
-            compact_literal(
-                message,
-                &body.text[..boundary.rendered_end],
-                body.stored_scalars - boundary.stored_scalars,
-            )
-        })
-        .find(|literal| fits(literal))
+pub(super) struct MessagePty<'a, I, P> {
+    pub(super) transport: &'a mut Transport,
+    pub(super) outer: &'a mut I,
+    pub(super) pty: &'a mut P,
+    pub(super) clock: &'a dyn Clock,
+}
+
+pub(super) struct DeliveryReport {
+    pub(super) reason: &'static str,
+    pub(super) diagnostic: Option<(i64, String)>,
+}
+
+impl DeliveryReport {
+    pub(super) fn held(reason: &'static str) -> Self {
+        Self {
+            reason,
+            diagnostic: None,
+        }
+    }
+}
+
+enum Action {
+    Enter,
+    Literal {
+        id: i64,
+        text: String,
+        bytes: Vec<u8>,
+    },
+}
+
+pub(super) struct Delivery<'a> {
+    pub(super) recipient: i64,
+    pub(super) marker: &'a mut Marker,
+    pub(super) plan: &'a ComposerPlan,
+    pub(super) framing: LiteralFraming,
+    pub(super) allow_stage: bool,
+    pub(super) deadline: Instant,
+}
+
+impl Delivery<'_> {
+    pub(super) fn drive(
+        self,
+        conn: &mut Connection,
+        io: MessagePty<'_, impl ByteInput, impl PtyIo>,
+        inspection: &ComposerInspection,
+        plain_allowed: impl Fn(&str) -> bool,
+        valid: impl FnOnce(&Connection) -> Result<bool>,
+        halted: impl Fn() -> bool,
+    ) -> Result<DeliveryReport> {
+        let Self {
+            recipient,
+            marker,
+            plan,
+            framing,
+            allow_stage,
+            deadline,
+        } = self;
+        let Some(proof) = io.transport.take_input_drain() else {
+            marker.reset_quiet();
+            return Ok(DeliveryReport::held("draining"));
+        };
+        let text = inspection.chat_text();
+        let enter = marker.observe(
+            io.clock.now(),
+            io.transport,
+            &io.transport.snapshot(),
+            text.as_deref(),
+        );
+        if marker.fenced() {
+            return Ok(DeliveryReport::held("storage_unavailable"));
+        }
+        let can_paste = framing != LiteralFraming::BracketedPaste || io.transport.bracketed_paste();
+        if !can_paste {
+            marker.reset_quiet();
+            return Ok(DeliveryReport::held("paste_disabled"));
+        }
+        let action = if enter && !halted() {
+            Action::Enter
+        } else if marker.busy() || text.as_deref() != Some("") || !allow_stage {
+            return Ok(DeliveryReport::held("composer_busy"));
+        } else if halted() {
+            return Ok(DeliveryReport::held("draining"));
+        } else {
+            let queued = with_database_budget(conn, Deadline::until(deadline), |conn| {
+                conn.busy_handler(Some(|_| false))?;
+                broker::oldest_queued_message(conn, recipient)
+            });
+            let Some(message) = (match queued {
+                Ok(message) => message,
+                Err(cause) if cause.transient_storage() => {
+                    return Ok(DeliveryReport::held("storage_unavailable"));
+                }
+                Err(cause) => return Err(cause),
+            }) else {
+                return Ok(DeliveryReport::held("ready"));
+            };
+            let Some((text, bytes)) =
+                select_literal(&message, inspection, plan, framing, plain_allowed)?
+            else {
+                return Ok(DeliveryReport::held("composer_too_small"));
+            };
+            Action::Literal {
+                id: message.message_id,
+                text,
+                bytes,
+            }
+        };
+
+        let mut may_have_written = false;
+        let mut short = None;
+        let mut uncertain_frame = false;
+        let mut report = DeliveryReport::held("ready");
+        let progress = with_database_budget(conn, Deadline::until(deadline), |conn| {
+            conn.busy_handler(Some(|_| false))?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if !valid(&tx)? {
+                marker.reset_quiet();
+                return Ok(());
+            }
+            let bytes = match &action {
+                Action::Enter => plan.submit(),
+                Action::Literal { id, bytes, .. } => {
+                    if broker::queued_head_id(&tx, recipient)? != Some(*id) {
+                        return Ok(());
+                    }
+                    bytes
+                }
+            };
+            if halted()
+                || !io
+                    .transport
+                    .preview_ready(&proof, io.outer, io.pty, deadline)?
+                || halted()
+            {
+                marker.reset_quiet();
+                return Ok(());
+            }
+            let write = io.transport.write_preview(&proof, io.pty, bytes, deadline);
+            if matches!(write, Err(CafleetError::DeadlineExceeded)) {
+                marker.reset_quiet();
+                return Ok(());
+            }
+            let unwritten = matches!(write, Ok(ProgrammaticWrite::Pending));
+            match &action {
+                Action::Enter => {
+                    marker.attempt(io.transport, unwritten);
+                    let diagnostic = match write {
+                        Ok(ProgrammaticWrite::Partial { bytes }) => {
+                            Some(format!("short message Enter write after {bytes} bytes"))
+                        }
+                        Err(cause) => Some(format!(
+                            "uncertain message Enter write: {}",
+                            cause.message()
+                        )),
+                        _ => None,
+                    };
+                    if let Some(diagnostic) = diagnostic {
+                        report.diagnostic = Some((
+                            marker
+                                .message_id()
+                                .expect("Enter requires a staged message"),
+                            diagnostic,
+                        ));
+                    }
+                    return Ok(());
+                }
+                Action::Literal { .. } if unwritten => return Ok(()),
+                Action::Literal { id, text, .. } => {
+                    may_have_written = true;
+                    marker.stage(*id, text, io.transport);
+                    let status = match write {
+                        Ok(ProgrammaticWrite::Complete { .. }) => MessageStatus::Sent,
+                        outcome => {
+                            marker.cancel();
+                            let diagnostic = match outcome {
+                                Ok(ProgrammaticWrite::Partial { bytes }) => {
+                                    short = Some(bytes);
+                                    format!("short message literal write after {bytes} bytes")
+                                }
+                                Err(cause) => {
+                                    uncertain_frame = framing == LiteralFraming::BracketedPaste;
+                                    format!("uncertain message literal write: {}", cause.message())
+                                }
+                                _ => unreachable!(
+                                    "complete and zero-byte writes have their own disposition"
+                                ),
+                            };
+                            report.diagnostic = Some((*id, diagnostic));
+                            MessageStatus::ManualOnly
+                        }
+                    };
+                    broker::record_message_write(&tx, *id, status, &io.clock.wall_stamp())?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        });
+
+        let cleanup = match (&action, short) {
+            (Action::Literal { bytes, .. }, Some(written)) => {
+                close_paste(io.pty, io.clock, bytes, written)
+            }
+            _ if uncertain_frame => Err(super::error("uncertain bracketed paste framing")),
+            _ => Ok(()),
+        };
+        match progress {
+            Err(cause) if may_have_written => {
+                marker.fence();
+                let Action::Literal { id, .. } = action else {
+                    unreachable!("literal changed storage")
+                };
+                report = DeliveryReport {
+                    reason: "storage_unavailable",
+                    diagnostic: Some((
+                        id,
+                        format!("message write could not be recorded: {}", cause.message()),
+                    )),
+                };
+            }
+            Err(cause) if cause.transient_storage() => marker.reset_quiet(),
+            Err(cause) => return Err(cause),
+            Ok(()) => {}
+        }
+        if let Err(cause) = cleanup {
+            return Err(match report.diagnostic {
+                Some((id, diagnostic)) => {
+                    cause.with_diagnostic(format!("message {id}: {diagnostic}"))
+                }
+                None => cause,
+            });
+        }
+        Ok(report)
+    }
 }
 
 #[cfg(test)]

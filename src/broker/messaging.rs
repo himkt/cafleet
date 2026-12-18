@@ -11,6 +11,7 @@ pub(crate) const MESSAGE_COLUMNS: &str =
     "message_id, from_member_id, to_member_id, created_at, status_state, status_timestamp, text";
 
 const POLLABLE: &str = "status_state IN ('queued', 'manual_only')";
+const QUEUED_HEAD: &str = "SELECT message_id FROM messages WHERE to_member_id=?1 AND status_state='queued' ORDER BY created_at, message_id LIMIT 1";
 
 pub(crate) fn map_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRecord> {
     Ok(MessageRecord {
@@ -97,16 +98,43 @@ pub(crate) fn oldest_queued_message(
     member_id: i64,
 ) -> Result<Option<MessageRecord>, CafleetError> {
     conn.query_row(
-        &format!(
-            "SELECT {MESSAGE_COLUMNS} FROM messages \
-             WHERE to_member_id=?1 AND status_state='queued' \
-             ORDER BY created_at, message_id LIMIT 1"
-        ),
+        &format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE message_id=({QUEUED_HEAD})"),
         [member_id],
         map_message_row,
     )
     .optional()
     .map_err(CafleetError::from)
+}
+
+pub(crate) fn queued_head_id(
+    conn: &Connection,
+    member_id: i64,
+) -> Result<Option<i64>, CafleetError> {
+    Ok(conn
+        .query_row(QUEUED_HEAD, [member_id], |row| row.get(0))
+        .optional()?)
+}
+
+pub(crate) fn record_message_write(
+    tx: &rusqlite::Transaction<'_>,
+    message_id: i64,
+    status: MessageStatus,
+    stamp: &str,
+) -> Result<(), CafleetError> {
+    assert!(matches!(
+        status,
+        MessageStatus::Sent | MessageStatus::ManualOnly
+    ));
+    let changed = tx.execute(
+        "UPDATE messages SET status_state=?2, status_timestamp=?3 WHERE message_id=?1 AND status_state='queued'",
+        params![message_id, status.as_str(), stamp],
+    )?;
+    if changed != 1 {
+        return Err(CafleetError::App(
+            "queued message changed during literal write".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn poll_messages(

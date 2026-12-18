@@ -796,7 +796,6 @@ pub(super) struct EditorTextEvidence {
 #[derive(Debug, Clone)]
 struct MeasuredEditor {
     mode: ComposerMode,
-    cursor_at_end: bool,
     visible: Vec<Segment>,
     collapsed: Option<Vec<Segment>>,
     trailing_blank_rows: usize,
@@ -809,7 +808,6 @@ struct MeasuredEditor {
 
 struct EditorRow {
     payload: String,
-    cursor_at_end: bool,
     remaining: usize,
     painted_remaining: usize,
     first_cell_width: usize,
@@ -876,6 +874,7 @@ enum Segment {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TextItem {
     Char(char),
+    #[cfg(test)]
     /// A word-wrap row break, which can hide consecutive literal spaces.
     Break,
     RowJoin {
@@ -913,6 +912,7 @@ fn match_text_item(
             .filter(|&at| literal.get(at) == Some(&character))
             .map(|at| at + 1)
             .collect(),
+        #[cfg(test)]
         TextItem::Break => {
             let mut joined = BTreeSet::new();
             for at in positions {
@@ -961,21 +961,6 @@ fn match_text_item(
             joined
         }
     }
-}
-
-pub(super) fn matches_word_wrapped_rows(literal: &str, rows: &[&str]) -> bool {
-    let literal = literal.chars().collect::<Vec<_>>();
-    let items = rows.iter().enumerate().flat_map(|(index, row)| {
-        (index > 0)
-            .then_some(TextItem::Break)
-            .into_iter()
-            .chain(row.chars().map(TextItem::Char))
-    });
-    items
-        .fold(BTreeSet::from([0]), |positions, item| {
-            match_text_item(&literal, positions, item, false)
-        })
-        .contains(&literal.len())
 }
 
 /// The offset where `regex` matches `text` when the match starts at offset 0.
@@ -1102,7 +1087,6 @@ impl ComposerTextSpec {
             explicit_scroll: evidence.scrolled,
             measured: Some(MeasuredEditor {
                 mode: evidence.mode,
-                cursor_at_end: final_row.cursor_at_end,
                 visible,
                 collapsed,
                 trailing_blank_rows,
@@ -1244,9 +1228,6 @@ impl ComposerTextSpec {
         payload.extend(std::iter::repeat_n(' ', proven_end - rendered_end));
         Some(EditorRow {
             payload,
-            cursor_at_end: screen
-                .cursor
-                .is_some_and(|(y, x)| y == row && usize::from(x) == proven_end),
             remaining: text_end.saturating_sub(proven_end),
             painted_remaining: (payload_start + painted_width).saturating_sub(proven_end),
             first_cell_width,
@@ -1448,12 +1429,6 @@ impl ComposerText {
 }
 
 impl ComposerText {
-    pub(super) fn cursor_at_end(&self) -> bool {
-        self.measured
-            .as_ref()
-            .is_some_and(|editor| editor.cursor_at_end)
-    }
-
     pub(super) fn chat_text(&self) -> Option<String> {
         let measured = self.measured.as_ref()?;
         if measured.mode != ComposerMode::Chat
@@ -1487,6 +1462,7 @@ impl ComposerText {
                     ..
                 } if word_width >= remaining => text.push(' '),
                 TextItem::RowJoin { .. } => text.push('\n'),
+                #[cfg(test)]
                 TextItem::Break => return None,
             }
         }
@@ -2860,6 +2836,16 @@ pub(crate) struct ComposerPlan {
 }
 
 impl ComposerPlan {
+    pub(crate) const MAX_PAYLOAD_BYTES: usize = 65536;
+
+    pub(crate) fn max_literal_bytes(&self, framing: LiteralFraming) -> usize {
+        let markers = match framing {
+            LiteralFraming::Plain => 0,
+            LiteralFraming::BracketedPaste => 12,
+        };
+        Self::MAX_PAYLOAD_BYTES - self.operation.prefix().len() - self.submit.len() - markers
+    }
+
     pub(crate) fn submit(&self) -> &[u8] {
         &self.submit
     }
@@ -2909,14 +2895,12 @@ impl ComposerPlan {
 
     fn encode(&self, literal: &str) -> std::result::Result<Vec<u8>, CafleetError> {
         let prefix = self.operation.prefix();
-        let size = prefix
-            .len()
-            .checked_add(literal.len())
-            .and_then(|size| size.checked_add(self.submit.len()))
-            .filter(|size| *size <= 65536)
-            .ok_or_else(|| {
-                CafleetError::App("native composer payload exceeds 65536 bytes".into())
-            })?;
+        if literal.len() > self.max_literal_bytes(LiteralFraming::Plain) {
+            return Err(CafleetError::App(
+                "native composer payload exceeds 65536 bytes".into(),
+            ));
+        }
+        let size = prefix.len() + literal.len() + self.submit.len();
         let mut bytes = Vec::with_capacity(size);
         bytes.extend_from_slice(prefix);
         bytes.extend_from_slice(literal.as_bytes());
@@ -2936,11 +2920,7 @@ impl ComposerPlan {
                     "native composer plan requires plain literal framing".into(),
                 ));
             }
-            if encoded
-                .len()
-                .checked_add(12)
-                .is_none_or(|size| size > 65536)
-            {
+            if literal.len() > self.max_literal_bytes(framing) {
                 return Err(CafleetError::App(
                     "native composer payload exceeds 65536 bytes".into(),
                 ));

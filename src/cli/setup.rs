@@ -444,20 +444,15 @@ impl DirectorHealth {
         };
         let mut detail = String::new();
         if observed_at.is_some() {
-            detail = format!(
-                "reason={} attempts={}",
-                row.get::<_, String>("reason")?,
-                row.get::<_, u8>("submit_attempts")?
-            );
+            detail = format!("reason={}", row.get::<_, String>("reason")?);
             if let Some(message) = row.get::<_, Option<i64>>("message_id")? {
                 detail.push_str(&format!(" message={message}"));
             }
         }
         if let Some(at) = row.get::<_, Option<String>>("last_uncertain_at")? {
             detail.push_str(&format!(
-                " last_uncertain={} cause={} at={at}",
-                row.get::<_, i64>("last_uncertain_message_id")?,
-                row.get::<_, String>("last_uncertain_reason")?
+                " last_uncertain={} at={at}",
+                row.get::<_, i64>("last_uncertain_message_id")?
             ));
         }
         Ok(Self {

@@ -1,7 +1,7 @@
 # Message Delivery Through Existing PTY Loops
 
 **Status**: In Progress
-**Progress**: 0/3 tasks complete
+**Progress**: 2/3 tasks complete
 **Last Updated**: 2026-12-18
 
 ## Overview
@@ -61,13 +61,13 @@ Enter requires fresh output after the literal write and one quiet second with th
 
 ### Step 1: Simplify message storage
 
-- [ ] Implement the queue and roster timestamps. Update the embedded schema and preflight to the new application ID. Verify fresh setup, rejection of the previous ID at the same release without file changes, and poll/write ordering. <!-- completed: -->
+- [x] Implement the queue and roster timestamps. Update the embedded schema and preflight to the new application ID. Verify fresh setup, rejection of the previous ID at the same release without file changes, and poll/write ordering. <!-- completed: 2026-12-18T20:18 -->
 
 ### Step 2: Share staging and submit guards
 
 Remove the preview ladder, typing reservations, preview-specific post-Enter verification and settlement, message-only stall and result events, Director draft append, reserved-prefix authority and messaging's Escape fallback. Keep explicit prompt and exec receipts, verification and delivery events, and retain permission handling.
 
-- [ ] Wire the shared path into both loops and remove the superseded message-specific code. Verify ordinary delivery, full-body overflow selecting a working `show` notice in the recipient's database context, zero and partial writes, split opener and failed close, two queued messages with delayed rendering, dialogs, edits, and a later explicit input yielding to staged Enter. <!-- completed: -->
+- [x] Wire the shared path into both loops and remove the superseded message-specific code. Verify ordinary delivery, full-body overflow selecting a working `show` notice in the recipient's database context, zero and partial writes, split opener and failed close, two queued messages with delayed rendering, dialogs, edits, and a later explicit input yielding to staged Enter. <!-- completed: 2026-12-18T20:22 -->
 
 ### Step 3: Verify the reduction and update the workflow
 
