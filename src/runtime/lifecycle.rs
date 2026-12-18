@@ -2834,6 +2834,89 @@ mod tests {
         }
 
         #[test]
+        fn registration_checks_the_fleet_once_before_writing_and_again_after_the_ordinal() {
+            use crate::db::test_support::{immediate_transaction, trace_statements};
+
+            let mut fixture = Fixture::new();
+            let (member, settings) = overflow_member(&fixture);
+            let clock = crate::runtime::test_support::virtual_clock();
+            let deadline = clock.now() + Duration::from_secs(2);
+            let (pending, trace) = trace_statements(&mut fixture.conn, |conn| {
+                register_pending_run(conn, &member, &settings, deadline)
+            });
+            let pending = pending.unwrap();
+            assert_eq!(
+                pending.run.director_member_id,
+                fixture.run.director_member_id
+            );
+            let sql = immediate_transaction(&trace, "COMMIT");
+            let position = |prefix: &str| {
+                sql.iter()
+                    .position(|query| query.starts_with(prefix))
+                    .unwrap_or_else(|| panic!("missing {prefix} in {sql:?}"))
+            };
+            let first_write = position("INSERT INTO members");
+            let ordinal = position("UPDATE fleets SET last_window_ordinal");
+            let run = position("INSERT INTO member_runs");
+            let phases = [
+                ("before writes", &sql[..first_write]),
+                ("after ordinal", &sql[ordinal + 1..run]),
+            ];
+            for (phase, statements) in phases {
+                let count = |part: &str| statements.iter().filter(|s| s.contains(part)).count();
+                assert_eq!(count("FROM fleets"), 1, "{phase}: {statements:?}");
+                assert_eq!(
+                    count("SELECT status FROM members"),
+                    1,
+                    "{phase}: {statements:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn registration_rejects_an_inactive_director_and_rolls_back_all_writes() {
+            use crate::db::test_support::table_snapshot;
+
+            let cases = [
+                (
+                    "before registration",
+                    "UPDATE members SET status='deregistered'
+                     WHERE member_id IN (SELECT director_member_id FROM fleets)",
+                ),
+                (
+                    "during registration",
+                    "CREATE TRIGGER deactivate AFTER UPDATE OF last_window_ordinal ON fleets
+                     BEGIN
+                       UPDATE members SET status='deregistered'
+                       WHERE member_id=NEW.director_member_id;
+                     END",
+                ),
+            ];
+            for (name, setup) in cases {
+                let mut fixture = Fixture::new();
+                let (member, settings) = overflow_member(&fixture);
+                let fleet = member.fleet_id;
+                let director = fixture.run.director_member_id;
+                fixture.conn.execute_batch(setup).unwrap();
+                let before = table_snapshot(&fixture.conn, |_| true);
+                let clock = crate::runtime::test_support::virtual_clock();
+                let result = register_pending_run(
+                    &mut fixture.conn,
+                    &member,
+                    &settings,
+                    clock.now() + Duration::from_secs(2),
+                );
+                let error = result.err().expect(name);
+                assert_eq!(
+                    error.message(),
+                    format!("fleet {fleet}'s root Director (member {director}) is not active."),
+                    "{name}"
+                );
+                assert_eq!(table_snapshot(&fixture.conn, |_| true), before, "{name}");
+            }
+        }
+
+        #[test]
         fn registration_advances_the_window_ordinal_only_for_a_new_window() {
             let mut fixture = Fixture::new();
             let (member, settings) = inputs(&fixture);

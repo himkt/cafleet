@@ -1079,7 +1079,7 @@ mod tests {
         #[test]
         fn director_inventory_reads_one_statement_for_empty_and_mixed_fleets() {
             let mut conn = initialized_memory_conn();
-            let (empty, statements) = trace_statements(&mut conn, director_panes);
+            let (empty, statements) = trace_statements(&mut conn, |conn| director_panes(conn));
             assert!(empty.unwrap().is_empty());
             assert_eq!(statements.len(), 1, "{statements:?}");
 
@@ -1126,7 +1126,7 @@ mod tests {
             .unwrap();
             conn.execute("UPDATE member_placements SET coding_agent='codex', mux_pane_id='%42' WHERE member_id=?1", [last.1]).unwrap();
 
-            let (panes, statements) = trace_statements(&mut conn, director_panes);
+            let (panes, statements) = trace_statements(&mut conn, |conn| director_panes(conn));
             let panes = panes.unwrap();
             assert_eq!(
                 panes

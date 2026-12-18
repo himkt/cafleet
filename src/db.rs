@@ -612,7 +612,7 @@ pub(crate) mod test_support {
 
     pub(crate) fn trace_statements<T>(
         conn: &mut Connection,
-        operation: impl FnOnce(&Connection) -> T,
+        operation: impl FnOnce(&mut Connection) -> T,
     ) -> (T, Vec<String>) {
         use rusqlite::trace::{TraceEvent, TraceEventCodes};
         let statements = Arc::new(Mutex::new(Vec::new()));
@@ -633,6 +633,18 @@ pub(crate) mod test_support {
             result,
             Arc::try_unwrap(statements).unwrap().into_inner().unwrap(),
         )
+    }
+
+    pub(crate) fn immediate_transaction<'a>(statements: &'a [String], end: &str) -> &'a [String] {
+        let mut boundaries = statements.iter().enumerate().filter(|(_, sql)| {
+            sql.starts_with("BEGIN") || matches!(sql.as_str(), "COMMIT" | "ROLLBACK")
+        });
+        let (first, begin) = boundaries.next().expect("transaction start");
+        let (last, finish) = boundaries.next().expect("transaction end");
+        assert_eq!(begin, "BEGIN IMMEDIATE", "{statements:?}");
+        assert_eq!(finish, end, "{statements:?}");
+        assert!(boundaries.next().is_none(), "{statements:?}");
+        &statements[first + 1..last]
     }
 
     pub(crate) fn table_rows(conn: &Connection, sql: &str) -> Vec<Vec<Value>> {
@@ -797,7 +809,7 @@ pub(crate) mod test_support {
         }
     }
 
-    fn wal_snapshot(database: &Path) -> [(PathBuf, Vec<u8>); 3] {
+    pub(super) fn wal_snapshot(database: &Path) -> [(PathBuf, Vec<u8>); 3] {
         ["", "-wal", "-shm"].map(|suffix| {
             let path = PathBuf::from(format!("{}{suffix}", database.display()));
             let bytes = std::fs::read(&path).unwrap();
@@ -1911,6 +1923,77 @@ mod tests {
             matches!(state, SchemaState::Current),
             "{state:?} after {commits} commits"
         );
+    }
+
+    #[test]
+    fn current_initialization_reads_four_statements_under_the_write_lock() {
+        let mut conn = initialized_memory_conn();
+        let (result, trace) =
+            test_support::trace_statements(&mut conn, |conn| initialize(conn, IN_MEMORY_LABEL));
+        result.unwrap();
+        let reads = test_support::immediate_transaction(&trace, "ROLLBACK");
+        assert_eq!(reads.len(), 4, "{reads:?}");
+        assert_eq!(reads[0], "PRAGMA schema_version");
+        assert_eq!(reads[1], "PRAGMA application_id");
+        assert!(reads[2].contains("cafleet_database"), "{reads:?}");
+        assert!(reads[3].contains("cafleet_version"), "{reads:?}");
+    }
+
+    #[test]
+    fn live_autocommit_rechecks_identity_after_testing_emptiness() {
+        let mut conn = initialized_memory_conn();
+        let (state, trace) = test_support::trace_statements(&mut conn, |conn| {
+            classify_selected_schema(conn, IN_MEMORY_LABEL)
+        });
+        assert!(matches!(state, SchemaState::Current), "{state:?}");
+        assert_eq!(trace.len(), 6, "{trace:?}");
+        assert_eq!(trace[1], "PRAGMA application_id");
+        assert!(trace[2].contains("NOT LIKE 'sqlite_%'"), "{trace:?}");
+        assert_eq!(trace[3], "PRAGMA application_id");
+    }
+
+    #[test]
+    fn zero_identity_uses_only_tables_outside_the_sqlite_like_pattern() {
+        let cases = [
+            ("view", "CREATE VIEW v AS SELECT 1", Classification::Missing),
+            (
+                "wildcard",
+                "CREATE TABLE sqliteX(x)",
+                Classification::Missing,
+            ),
+            (
+                "short name",
+                "CREATE TABLE sqlite(x)",
+                Classification::Incompatible,
+            ),
+        ];
+        for (name, ddl, expected) in cases {
+            let mut conn = memory_conn();
+            conn.execute_batch(ddl).unwrap();
+            let tx = conn.transaction().unwrap();
+            assert_eq!(classify_schema(&tx).unwrap(), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_foreign_application_id_preserves_the_malformed_schema_error() {
+        let file = PreparedFile::new("damaged.db", |conn, _| {
+            conn.execute_batch(
+                "PRAGMA application_id=42;
+                 CREATE TABLE broken(x);
+                 PRAGMA writable_schema=ON;
+                 UPDATE sqlite_schema SET sql='CREATE TABLE' WHERE name='broken';",
+            )
+            .unwrap();
+        });
+        let mut conn = connect(&file.url).unwrap();
+        let error = initialize(&mut conn, &file.url).unwrap_err();
+        assert!(
+            error.message().contains("malformed database schema"),
+            "{error}"
+        );
+        drop(conn);
+        file.assert_unchanged("malformed foreign schema");
     }
 
     #[test]

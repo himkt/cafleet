@@ -396,7 +396,7 @@ pub(crate) mod test_support {
         placement: &NewPlacement,
     ) -> Result<RegisteredMember, CafleetError> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let member = register_member_rows(&tx, fleet_id, name, description, placement)?;
+        let (member, _) = register_member_rows(&tx, fleet_id, name, description, placement)?;
         tx.commit()?;
         Ok(member)
     }

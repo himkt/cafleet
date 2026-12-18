@@ -671,6 +671,162 @@ mod tests {
     use crate::broker::runtime::test_support::*;
     use crate::broker::runtime::*;
 
+    fn second_owner(fixture: &mut Fixture) -> RunOwner {
+        use crate::broker::members::test_support::register;
+
+        let member = register(&mut fixture.conn, fixture.fleet, "other", Some("%3"));
+        let mut spec = Fixture::spec(&fixture.conn, fixture.fleet, fixture.director, member);
+        spec.launch_nonce = "b".repeat(64);
+        spec.runtime_path = spec.runtime_path.replace("/fixture/", "/other/");
+        let other = create_run(&mut fixture.conn, &spec).unwrap();
+        fixture.conn.execute(
+            "UPDATE member_runs SET status='running',owner_kind='runner',owner_epoch=2 WHERE run_id=?1",
+            [other.run_id],
+        ).unwrap();
+        storage::get_run(&fixture.conn, other.run_id)
+            .unwrap()
+            .owner()
+    }
+
+    #[test]
+    fn owned_update_reuses_the_owner_until_the_write_then_reloads_both_rows() {
+        let mut fixture = Fixture::new();
+        let owner = fixture.activate();
+        let input = fixture.input(&owner, "prompt:owned", InputKind::Prompt);
+        let (result, statements) =
+            crate::db::test_support::trace_statements(&mut fixture.conn, |conn| {
+                record_input_state(
+                    conn,
+                    &owner,
+                    input.input_id,
+                    InputState::InProgress,
+                    InputState::Accepted,
+                )
+            });
+        assert_eq!(result.unwrap().state, InputState::Accepted);
+        let mut operations = Vec::new();
+        for sql in crate::db::test_support::immediate_transaction(&statements, "COMMIT") {
+            if sql.contains("FROM member_runs ") {
+                operations.push("run");
+            } else if sql.contains("FROM member_input_operations ") {
+                operations.push("receipt");
+            } else if sql.starts_with("UPDATE member_input_operations ") {
+                operations.push("update");
+            }
+        }
+        assert_eq!(
+            operations,
+            ["run", "receipt", "update", "receipt", "run"],
+            "{statements:?}"
+        );
+    }
+
+    #[test]
+    fn owned_update_validates_stored_parent_then_projection_then_ownership() {
+        let mut fixture = Fixture::new();
+        let owner = fixture.activate();
+        let other = second_owner(&mut fixture);
+        let foreign = fixture.input(&other, "prompt:foreign", InputKind::Prompt);
+        let local = fixture.input(&owner, "prompt:local", InputKind::Prompt);
+        let invalid_method = "member_input_operations.delivery_method";
+        let invalid_projection = "unknown stored delivery combination";
+        let cases = [
+            (
+                "invalid foreign parent",
+                foreign.input_id,
+                "[0]",
+                "fallback",
+                "member_runs.permission_argv_json",
+                "string arguments required",
+            ),
+            (
+                "invalid foreign projection",
+                foreign.input_id,
+                "[]",
+                "fallback",
+                invalid_method,
+                invalid_projection,
+            ),
+            (
+                "foreign ownership",
+                foreign.input_id,
+                "[]",
+                "profile",
+                "input_id",
+                "input belongs to another run",
+            ),
+            (
+                "invalid owned projection",
+                local.input_id,
+                "[]",
+                "fallback",
+                invalid_method,
+                invalid_projection,
+            ),
+        ];
+        for (name, id, argv, method, expected_field, expected_value) in cases {
+            fixture
+                .conn
+                .execute(
+                    "UPDATE member_runs SET permission_argv_json=?1 WHERE run_id=?2",
+                    params![argv, other.run_id],
+                )
+                .unwrap();
+            fixture
+                .conn
+                .execute(
+                    "UPDATE member_input_operations SET delivery_method=?1 WHERE input_id=?2",
+                    params![method, id],
+                )
+                .unwrap();
+            let before = durable_state(&fixture.conn);
+            let failure = record_input_state(
+                &mut fixture.conn,
+                &owner,
+                id,
+                InputState::InProgress,
+                InputState::Accepted,
+            )
+            .expect_err(name);
+            assert!(
+                matches!(&failure, CafleetError::InvalidStoredValue { field, value }
+                    if field == expected_field && value == expected_value),
+                "{name}: {failure}"
+            );
+            assert_eq!(durable_state(&fixture.conn), before, "{name}");
+        }
+    }
+
+    #[test]
+    fn corrupting_the_parent_after_an_input_update_rolls_back_both_rows() {
+        let mut fixture = Fixture::new();
+        let owner = fixture.activate();
+        let input = fixture.input(&owner, "prompt:trigger", InputKind::Prompt);
+        fixture
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER corrupt_parent AFTER UPDATE ON member_input_operations BEGIN
+                UPDATE member_runs SET permission_argv_json='[0]' WHERE run_id=NEW.run_id;
+             END",
+            )
+            .unwrap();
+        let before = durable_state(&fixture.conn);
+        let failure = record_input_state(
+            &mut fixture.conn,
+            &owner,
+            input.input_id,
+            InputState::InProgress,
+            InputState::Accepted,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&failure, CafleetError::InvalidStoredValue { field, value }
+                if field == "member_runs.permission_argv_json" && value == "string arguments required"),
+            "{failure}"
+        );
+        assert_eq!(durable_state(&fixture.reopen()), before);
+    }
+
     #[test]
     fn input_payload_digest_hashes_the_key_sorted_payload() {
         use crate::runtime::SubmitInput;
@@ -1102,22 +1258,9 @@ mod tests {
 
         #[test]
         fn result_replay_selects_only_the_unpublished_receipt_in_each_run() {
-            use crate::broker::members::test_support::register;
-
             let mut fixture = Fixture::new();
             let owner = fixture.activate();
-            let member = register(&mut fixture.conn, fixture.fleet, "other", Some("%3"));
-            let mut spec = Fixture::spec(&fixture.conn, fixture.fleet, fixture.director, member);
-            spec.launch_nonce = "b".repeat(64);
-            spec.runtime_path = spec.runtime_path.replace("/fixture/", "/other/");
-            let other = create_run(&mut fixture.conn, &spec).unwrap();
-            fixture.conn.execute(
-                "UPDATE member_runs SET status='running',owner_kind='runner',owner_epoch=2 WHERE run_id=?1",
-                [other.run_id],
-            ).unwrap();
-            let other = storage::get_run(&fixture.conn, other.run_id)
-                .unwrap()
-                .owner();
+            let other = second_owner(&mut fixture);
             let mut stopped = |owner: &RunOwner, key: &str| {
                 let input = fixture.input(owner, key, InputKind::Prompt);
                 storage::record_input_uncertain(

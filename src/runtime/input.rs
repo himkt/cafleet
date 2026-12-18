@@ -5739,6 +5739,383 @@ pub(super) fn receive_input_expiration(
 
 #[cfg(test)]
 mod tests {
+    mod queue_housekeeping {
+        use crate::broker::runtime as storage;
+        use crate::db::test_support::trace_statements;
+        use crate::error::CafleetError;
+        use crate::runtime::service::test_support::scenario::{Runner, Step};
+        use crate::time::Clock;
+        use std::time::Duration;
+
+        const DRAFT: &str = "codex-0.177.3-composer-259-tmux-member-draft-120";
+        const IDLE: &str = "codex-0.177.3-composer-259-tmux-member-clear-120";
+
+        fn enqueue(runner: &mut Runner, key: &'static str) -> i64 {
+            let queue_len = runner.coordinator.queue.len();
+            runner.step(Step::Prompt {
+                key,
+                literal: "queued",
+            });
+            assert_eq!(runner.coordinator.queue.len(), queue_len + 1, "{key}");
+            runner.coordinator.queue.back().unwrap().receipt.input_id
+        }
+
+        fn sweep(runner: &mut Runner) -> (Result<(), CafleetError>, Vec<String>) {
+            trace_statements(&mut runner.fixture.conn, |conn| {
+                runner
+                    .coordinator
+                    .queue_housekeeping(conn, &runner.controller)
+            })
+        }
+
+        fn transactions(sql: &[String]) -> Vec<&str> {
+            sql.iter()
+                .map(String::as_str)
+                .filter(|s| s.starts_with("BEGIN") || matches!(*s, "COMMIT" | "ROLLBACK"))
+                .collect()
+        }
+
+        fn count(sql: &[String], needle: &str) -> usize {
+            sql.iter().filter(|s| s.contains(needle)).count()
+        }
+
+        #[track_caller]
+        fn assert_sweep(sql: &[String], receipts: usize, parents: usize) {
+            const TARGET_RUN_READS: usize = 3;
+            assert_eq!(transactions(sql), ["BEGIN DEFERRED", "COMMIT"], "{sql:?}");
+            assert_eq!(count(sql, "MIN(input_id)"), 0, "{sql:?}");
+            assert_eq!(
+                count(sql, "FROM member_input_operations WHERE input_id"),
+                receipts,
+                "{sql:?}"
+            );
+            assert_eq!(
+                count(sql, "FROM member_runs WHERE run_id"),
+                parents + TARGET_RUN_READS,
+                "{sql:?}"
+            );
+        }
+
+        #[track_caller]
+        fn after_blocker(sql: &[String]) -> &[String] {
+            let end = sql
+                .iter()
+                .position(|s| s == "COMMIT")
+                .expect("blocker commit");
+            let (blocker, rest) = sql.split_at(end + 1);
+            assert_eq!(
+                transactions(blocker),
+                ["BEGIN DEFERRED", "COMMIT"],
+                "{sql:?}"
+            );
+            assert_eq!(count(blocker, "FROM member_input_operations"), 1, "{sql:?}");
+            assert_eq!(count(blocker, "MIN(input_id)"), 1, "{sql:?}");
+            assert_eq!(count(blocker, "FROM member_runs "), 0, "{sql:?}");
+            rest
+        }
+
+        #[test]
+        fn empty_fifo_reads_only_the_target_for_an_active_zero_byte_attempt() {
+            let mut runner = Runner::new(DRAFT, Some(IDLE));
+            runner.settle();
+            let (idle, sql) = sweep(&mut runner);
+            idle.unwrap();
+            assert!(sql.is_empty(), "{sql:?}");
+
+            let id = enqueue(&mut runner, "prompt:active");
+            runner.step(Step::Screen(IDLE));
+            for _ in 0..2000 {
+                if runner.coordinator.active_deferred().is_some() {
+                    break;
+                }
+                runner.turn();
+            }
+            let (active, _, written) = runner.coordinator.active_deferred().unwrap();
+            assert_eq!(active, id);
+            assert!(!written);
+            assert!(runner.coordinator.queue.is_empty());
+            let (result, sql) = sweep(&mut runner);
+            result.unwrap();
+            assert_sweep(&sql, 0, 0);
+            assert!(runner.child.written.is_empty());
+        }
+
+        #[test]
+        fn each_sweep_revalidates_distinct_stored_parents_and_the_target_independently() {
+            let mut runner = Runner::new(DRAFT, None);
+            runner.settle();
+            enqueue(&mut runner, "prompt:first");
+            let middle = enqueue(&mut runner, "prompt:middle");
+            enqueue(&mut runner, "prompt:last");
+            let run = &runner.fixture.run;
+            let conn = &mut runner.fixture.conn;
+            let member = crate::broker::members::test_support::register(
+                conn,
+                run.fleet_id,
+                "other",
+                Some("%3"),
+            );
+            let mut spec = storage::test_support::Fixture::spec(
+                conn,
+                run.fleet_id,
+                run.director_member_id,
+                member,
+            );
+            spec.launch_nonce = "b".repeat(64);
+            let foreign = storage::test_support::create_run(conn, &spec).unwrap();
+            conn.execute(
+                "UPDATE member_input_operations SET run_id=?1 WHERE input_id=?2",
+                [foreign.run_id, middle],
+            )
+            .unwrap();
+
+            let (result, sql) = sweep(&mut runner);
+            result.unwrap();
+            let reads = after_blocker(&sql);
+            runner
+                .fixture
+                .conn
+                .execute(
+                    "UPDATE member_runs SET permission_argv_json='[0]' WHERE run_id=?1",
+                    [foreign.run_id],
+                )
+                .unwrap();
+            let (failure, sql) = sweep(&mut runner);
+            assert_eq!(
+                failure.unwrap_err().message(),
+                "invalid stored value for member_runs.permission_argv_json: string arguments required"
+            );
+            assert_eq!(
+                transactions(after_blocker(&sql)),
+                ["BEGIN DEFERRED", "ROLLBACK"]
+            );
+            assert!(!runner.coordinator.input_fenced);
+            assert!(runner.child.written.is_empty());
+            assert_sweep(reads, 3, 2);
+        }
+
+        #[test]
+        fn a_later_invalid_row_precedes_fencing_on_a_changed_head() {
+            let cases = [
+                (
+                    "missing",
+                    "DELETE FROM member_input_operations WHERE input_id=?1",
+                ),
+                (
+                    "corrupt",
+                    "UPDATE member_input_operations SET delivery_method='profile' WHERE input_id=?1",
+                ),
+            ];
+            for (name, damage) in cases {
+                let mut runner = Runner::new(DRAFT, None);
+                runner.settle();
+                let head = enqueue(&mut runner, "prompt:head");
+                let tail = enqueue(&mut runner, "prompt:tail");
+                storage::settle_zero_byte_deferred(
+                    &mut runner.fixture.conn,
+                    &runner.fixture.run.owner(),
+                    head,
+                    storage::InputState::Ready,
+                    "target_inactive",
+                )
+                .unwrap();
+                assert_eq!(
+                    runner.fixture.conn.execute(damage, [tail]).unwrap(),
+                    1,
+                    "{name}"
+                );
+                let (failure, sql) = sweep(&mut runner);
+                let expected = match name {
+                    "missing" => format!("Input {tail} not found"),
+                    "corrupt" => "invalid stored value for member_input_operations.delivery_method: a queued input has no selected method".into(),
+                    _ => unreachable!(),
+                };
+                assert_eq!(failure.expect_err(name).message(), expected, "{name}");
+                assert_eq!(
+                    transactions(after_blocker(&sql)),
+                    ["BEGIN DEFERRED", "ROLLBACK"],
+                    "{name}: {sql:?}"
+                );
+                assert!(!runner.coordinator.input_fenced, "{name}");
+                assert!(!runner.coordinator.deferred_failed(), "{name}");
+                assert!(runner.child.written.is_empty(), "{name}");
+            }
+        }
+
+        #[test]
+        fn a_committed_sweep_fences_on_the_first_changed_entry_and_skips_later_reads() {
+            let mut runner = Runner::new(DRAFT, None);
+            runner.settle();
+            enqueue(&mut runner, "prompt:ready");
+            let first = enqueue(&mut runner, "prompt:first");
+            let second = enqueue(&mut runner, "prompt:second");
+            for id in [first, second] {
+                storage::settle_zero_byte_deferred(
+                    &mut runner.fixture.conn,
+                    &runner.fixture.run.owner(),
+                    id,
+                    storage::InputState::Ready,
+                    "target_inactive",
+                )
+                .unwrap();
+            }
+            let (failure, sql) = sweep(&mut runner);
+            assert_eq!(
+                failure.unwrap_err().message(),
+                format!("queued input {first} changed to settled outside the runner queue")
+            );
+            let reads = after_blocker(&sql);
+            assert!(runner.coordinator.input_fenced);
+            assert!(runner.coordinator.deferred_failed());
+            let (fenced, sql) = sweep(&mut runner);
+            fenced.unwrap();
+            assert!(sql.is_empty(), "{sql:?}");
+            assert!(runner.child.written.is_empty());
+            assert_sweep(reads, 3, 1);
+        }
+
+        fn in_progress(runner: &mut Runner) -> i64 {
+            storage::test_support::reserve_input(
+                &mut runner.fixture.conn,
+                &runner.fixture.run.owner(),
+                &storage::NewInput {
+                    operation_key: "prompt:blocker".into(),
+                    kind: storage::InputKind::Prompt,
+                    payload_digest: "b".repeat(64),
+                },
+            )
+            .unwrap()
+            .input_id
+        }
+
+        #[test]
+        fn dispatch_checks_in_progress_attempts_separately_from_the_uncertain_watch() {
+            let mut runner = Runner::new(DRAFT, None);
+            runner.settle();
+            let head = enqueue(&mut runner, "prompt:waiting");
+            in_progress(&mut runner);
+            let (result, sql) = sweep(&mut runner);
+            result.unwrap();
+            assert_eq!(count(&sql, "MIN(input_id)"), 1, "{sql:?}");
+            assert_eq!(
+                count(&sql, "state IN ('in_progress','uncertain')"),
+                0,
+                "{sql:?}"
+            );
+            assert!(runner.coordinator.blocked_wait.is_none());
+
+            let deadline = runner.clock.now() + Duration::from_secs(5);
+            let (result, sql) = trace_statements(&mut runner.fixture.conn, |conn| {
+                runner
+                    .coordinator
+                    .start_deferred(conn, &runner.controller, deadline)
+            });
+            result.unwrap();
+            assert_eq!(
+                count(&sql, "state IN ('in_progress','uncertain')"),
+                1,
+                "{sql:?}"
+            );
+            assert_eq!(
+                runner.coordinator.queue.front().unwrap().receipt.input_id,
+                head
+            );
+            assert!(runner.child.written.is_empty());
+        }
+
+        #[test]
+        fn a_contended_sweep_preserves_the_blocker_clock_while_preflight_retries_finalization() {
+            use rusqlite::{Connection, OpenFlags};
+            let mut runner = Runner::new(DRAFT, None);
+            runner.settle();
+            let head = enqueue(&mut runner, "prompt:cancel");
+            let next = enqueue(&mut runner, "prompt:behind");
+            let blocker = in_progress(&mut runner);
+            storage::record_input_uncertain(
+                &mut runner.fixture.conn,
+                &runner.fixture.run.owner(),
+                blocker,
+                storage::StopCause::WriteFailed,
+            )
+            .unwrap();
+
+            let path = runner.fixture.conn.path().unwrap().to_owned();
+            let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_SHARED_CACHE;
+            runner.fixture.conn = Connection::open_with_flags(&path, flags).unwrap();
+            runner
+                .fixture
+                .conn
+                .pragma_update(None, "foreign_keys", true)
+                .unwrap();
+            let writer = Connection::open_with_flags(&path, flags).unwrap();
+            let since = runner.clock.now();
+            sweep(&mut runner).0.unwrap();
+            writer
+                .execute_batch(
+                    "BEGIN IMMEDIATE;
+                 UPDATE member_input_operations SET state=state;",
+                )
+                .unwrap();
+            runner.clock.advance(Duration::from_secs(1));
+            let (result, sql) = sweep(&mut runner);
+            result.unwrap();
+            assert_eq!(
+                transactions(&sql),
+                ["BEGIN DEFERRED", "ROLLBACK", "BEGIN DEFERRED", "ROLLBACK"],
+                "{sql:?}"
+            );
+            assert_eq!(
+                runner.coordinator.blocked_wait.as_ref().unwrap().since,
+                since
+            );
+            assert_eq!(runner.coordinator.queue.len(), 2);
+            assert!(!runner.coordinator.input_fenced);
+            writer.execute_batch("ROLLBACK; BEGIN IMMEDIATE").unwrap();
+            runner
+                .coordinator
+                .cancel_head(
+                    &mut runner.fixture.conn,
+                    &runner.controller,
+                    "target_changed",
+                )
+                .unwrap();
+            assert!(runner.coordinator.finalizing_deferred());
+            writer.execute_batch("ROLLBACK").unwrap();
+
+            runner.clock.advance(runner.coordinator.stall_bound);
+            let (result, sql) = sweep(&mut runner);
+            result.unwrap();
+            assert!(after_blocker(&sql).is_empty(), "{sql:?}");
+            let wait = runner.coordinator.blocked_wait.as_ref().unwrap();
+            assert_eq!(wait.blocker_input_id, blocker);
+            assert_eq!(wait.since, since);
+            assert!(wait.stalled);
+            assert!(runner.coordinator.finalizing_deferred());
+            assert_eq!(
+                runner.coordinator.queue.front().unwrap().receipt.input_id,
+                next
+            );
+
+            let (retried, sql) = trace_statements(&mut runner.fixture.conn, |conn| {
+                runner
+                    .coordinator
+                    .deferred_preflight(conn, &runner.controller)
+            });
+            assert!(retried.unwrap());
+            assert_eq!(
+                transactions(&sql),
+                ["BEGIN DEFERRED", "COMMIT", "BEGIN IMMEDIATE", "COMMIT"],
+                "{sql:?}"
+            );
+            assert_eq!(count(&sql, "UPDATE member_input_operations"), 1, "{sql:?}");
+            assert!(!runner.coordinator.finalizing_deferred());
+            let receipt = storage::get_input(&runner.fixture.conn, head).unwrap();
+            assert_eq!(receipt.state, storage::InputState::Settled);
+            assert_eq!(receipt.delivery_reason.as_deref(), Some("target_changed"));
+            assert!(runner.child.written.is_empty());
+        }
+    }
+
     #[test]
     fn staged_bracketed_message_waits_for_paste_mode_and_a_new_quiet_second() {
         use crate::broker::MessageStatus::Sent;
@@ -11734,6 +12111,26 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
         use std::sync::atomic::Ordering;
         use std::time::Duration;
+
+        #[test]
+        fn inspection_association_binds_the_loaded_view_to_the_requested_event_id() {
+            let mut fixture = storage::test_support::Fixture::new();
+            let owner = fixture.activate();
+            let opened = fixture.open(&owner);
+            let mut input = PermissionInspectInput {
+                event_id: opened.event_id,
+                interaction_id: opened.interaction_id.unwrap(),
+                director_member_id: fixture.director,
+            };
+            let view = inspection_association(&fixture.conn, &fixture.run, &input).unwrap();
+            input.event_id += 1;
+            let error = validate_inspection_association(&fixture.conn, &fixture.run, &input, &view)
+                .unwrap_err();
+            assert_eq!(
+                error.message(),
+                "permission inspection current event/interaction/message mismatch"
+            );
+        }
 
         struct Tokens {
             calls: Arc<AtomicUsize>,
