@@ -7921,12 +7921,29 @@ mod tests {
 
             #[test]
             fn a_parked_member_withholds_the_key_when_utc_expires_before_monotonic_time() {
-                for during_final_check in [false, true] {
-                    assert_parked_member_utc_expiry(during_final_check);
+                let cases = [
+                    ("already at expiry", false, Duration::ZERO),
+                    (
+                        "at expiry during the final reservation check",
+                        true,
+                        Duration::ZERO,
+                    ),
+                    (
+                        "past expiry during the final reservation check",
+                        true,
+                        Duration::from_nanos(1),
+                    ),
+                ];
+                for (name, during_final_check, past_expiry) in cases {
+                    assert_parked_member_utc_expiry(name, during_final_check, past_expiry);
                 }
             }
 
-            fn assert_parked_member_utc_expiry(during_final_check: bool) {
+            fn assert_parked_member_utc_expiry(
+                name: &str,
+                during_final_check: bool,
+                past_expiry: Duration,
+            ) {
                 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
                 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -8001,10 +8018,48 @@ mod tests {
                             storage::preview_parked_until(&host.fixture.conn, id).unwrap()
                         })
                         .expect("the unreadable preview parks");
-                    host.show(opencode_verification_screen(
-                        &[&literal],
-                        literal.chars().count() + 3,
-                    ));
+                    let original_until = host
+                        .coordinator
+                        .pending
+                        .as_ref()
+                        .unwrap()
+                        .composer()
+                        .unwrap()
+                        .late
+                        .as_ref()
+                        .unwrap()
+                        .until;
+                    let revealed =
+                        opencode_verification_screen(&[&literal], literal.chars().count() + 3);
+                    host.show(revealed.clone());
+                    for _ in 0..100 {
+                        if host.pending_snapshot().4 == InputPhase::AwaitBeforeWrite {
+                            break;
+                        }
+                        assert!(turn(host).is_none(), "{name}");
+                        host.clock.advance(WAIT_STEP);
+                    }
+                    assert!(
+                        host.pending_snapshot().4 == InputPhase::AwaitBeforeWrite,
+                        "{name}"
+                    );
+                    host.show(b"\x1b[2J\x1b[1;1Htemporarily unreadable again".to_vec());
+                    for _ in 0..100 {
+                        if host.pending_snapshot().4 == InputPhase::Parked {
+                            break;
+                        }
+                        assert!(turn(host).is_none(), "{name}");
+                        host.clock.advance(WAIT_STEP);
+                    }
+                    assert!(host.pending_snapshot().4 == InputPhase::Parked, "{name}");
+                    assert_eq!(
+                        storage::preview_parked_until(&host.fixture.conn, id)
+                            .unwrap()
+                            .as_deref(),
+                        Some(expiry.as_str()),
+                        "{name}: renewing keeps the original wall expiry"
+                    );
+                    host.show(revealed);
                     for _ in 0..100 {
                         if host.pending_snapshot().4 == InputPhase::Armed {
                             break;
@@ -8023,9 +8078,14 @@ mod tests {
                         .late
                         .as_ref()
                         .expect("the armed key retains the park");
-                    assert!(host.clock.now() < late.until);
-                    assert!(host.clock.wall_stamp() < expiry);
-                    let shifted_wall: jiff::Timestamp = expiry.parse().unwrap();
+                    assert_eq!(
+                        late.until, original_until,
+                        "{name}: renewing keeps the monotonic deadline"
+                    );
+                    assert!(host.clock.now() < late.until, "{name}");
+                    assert!(host.clock.wall_stamp() < expiry, "{name}");
+                    let wall_until: jiff::Timestamp = expiry.parse().unwrap();
+                    let shifted_wall = wall_until.checked_add(past_expiry).unwrap();
                     let rolled_over = Arc::new(AtomicBool::new(!during_final_check));
                     host.coordinator.services.clock = Arc::new(RolloverClock {
                         monotonic: host.clock.clone(),
@@ -8058,23 +8118,27 @@ mod tests {
                             .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
                             .unwrap();
                     }
-                    let _reply = reply.unwrap();
+                    let _reply = reply.unwrap_or_else(|error| panic!("{name}: {error}"));
                     assert!(
                         rolled_over.load(Ordering::SeqCst),
-                        "the final reservation read triggered the UTC rollover"
+                        "{name}: the UTC rollover occurred"
                     );
                     assert_eq!(
                         host.pty.offers,
                         [literal.as_bytes()],
-                        "no Enter at UTC expiry (rollover inside final check: {during_final_check})"
+                        "{name}: no Enter at or after UTC expiry"
                     );
-                    assert_eq!(storage::preview_typings(&host.fixture.conn, id).unwrap(), 1);
+                    assert_eq!(
+                        storage::preview_typings(&host.fixture.conn, id).unwrap(),
+                        1,
+                        "{name}"
+                    );
                     let polled =
                         crate::broker::messaging::poll_messages(&host.fixture.conn, run.member_id)
                             .unwrap();
-                    assert_eq!(polled.len(), 1);
-                    assert_eq!(polled[0].message_id, id);
-                    assert_eq!(polled[0].text, message.text);
+                    assert_eq!(polled.len(), 1, "{name}");
+                    assert_eq!(polled[0].message_id, id, "{name}");
+                    assert_eq!(polled[0].text, message.text, "{name}");
                 });
             }
 

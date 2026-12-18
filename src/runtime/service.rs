@@ -14158,7 +14158,11 @@ mod tests {
 
                 let remaining = Duration::from_millis(600);
                 let response_delay = Duration::from_millis(900);
-                for (name, utc_first) in [("monotonic time", false), ("stored UTC", true)] {
+                let cases = [
+                    ("monotonic time after a backward wall shift", false),
+                    ("stored UTC after a forward wall shift", true),
+                ];
+                for (name, utc_first) in cases {
                     let (mut run, mut sweep, message) = parked("a delayed late Director key", clip);
                     let id = message.message_id;
                     reveal(&mut run.pane.state());
@@ -14170,7 +14174,13 @@ mod tests {
                     let (now, utc) = if utc_first {
                         (run.clock.now(), utc_expiry.checked_sub(remaining).unwrap())
                     } else {
-                        (park.until - remaining, run.clock.wall_now())
+                        (
+                            park.until - remaining,
+                            run.clock
+                                .wall_now()
+                                .checked_sub(Duration::from_secs(1))
+                                .unwrap(),
+                        )
                     };
                     run.clock = Arc::new(TestClock::starting_at(now).with_wall_origin(utc));
                     sweep.clock = run.clock.clone();
