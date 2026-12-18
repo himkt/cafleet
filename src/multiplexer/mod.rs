@@ -1436,8 +1436,9 @@ mod tests {
         let runner = test_support::FakeRunner::without_binaries();
         let mux = HerdrMultiplexer::for_server(runner.clone(), HERDR_SESSION)
             .bounded(crate::time::Deadline::until(std::time::Instant::now()));
-        assert!(mux.close_pane("w1:p2", "w1:t1").is_err());
-        mux.restore_after_close().unwrap();
+        assert!(mux.close_pane("w1:p2").is_err());
+        assert!(mux.restore_after_close("w1:t1").is_err());
+        assert!(mux.kill_pane("w1:p2", "w1:t1").is_err());
         assert!(runner.events().is_empty());
     }
 

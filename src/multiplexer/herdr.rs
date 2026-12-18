@@ -794,6 +794,15 @@ mod tests {
     }
 
     #[test]
+    fn structured_reads_use_the_last_result_object() {
+        let runner = FakeRunner::with_binary("herdr");
+        runner.respond(Ok(
+            r#"{"result":null,"result":{"process_info":{"shell_pid":42}}}"#.into(),
+        ));
+        assert_eq!(on_server(runner).pane_process("w1:p1").unwrap(), Some(42));
+    }
+
+    #[test]
     fn pane_process_reads_the_shell_pid_and_treats_only_a_missing_pane_as_none() {
         let missing = "herdr pane process-info missing 'shell_pid' field";
         for (name, reply, expected) in [
@@ -1056,6 +1065,58 @@ mod tests {
 
     mod spawn {
         use crate::multiplexer::herdr::tests::*;
+
+        #[test]
+        fn splitting_requires_both_layout_arrays_before_creating_a_pane() {
+            let cases = [
+                ("panes", json!({"panes": {}, "splits": []})),
+                ("splits", json!({"panes": stacked(&["w1:p1"])})),
+            ];
+            for (field, layout) in cases {
+                let runner = FakeRunner::with_binary("herdr");
+                runner.respond(Ok(herdr_envelope(json!({"layout": layout}))));
+                let error = on_server(runner.clone())
+                    .spawn_member_pane(
+                        &column(ColumnSide::Right, &[], &["w1:p1"]),
+                        "worker",
+                        CWD,
+                        &command(),
+                    )
+                    .unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    format!("herdr pane layout missing '{field}' field"),
+                    "{field}"
+                );
+                assert_eq!(
+                    runner.run_argvs(),
+                    [herdr(&["pane", "layout", "--pane", "w1:p1"])],
+                    "{field}"
+                );
+            }
+        }
+
+        #[test]
+        fn an_unconfirmed_move_reports_the_complete_ordered_result() {
+            let cases = [
+                (
+                    "unchanged",
+                    r#"{"pane":"w1:p5","move_result":{"changed":false,"target":{}},"id":1}"#,
+                ),
+                ("missing move result", r#"{"pane":"w1:p5","id":1}"#),
+                ("wrong type", r#"{"move_result":{"changed":"true"}}"#),
+            ];
+            for (name, result) in cases {
+                let runner = FakeRunner::with_binary("herdr");
+                runner.respond(Ok(format!(r#"{{"result":{result}}}"#)));
+                let error = on_server(runner).move_to_new_tab("w1:p5").unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    format!("herdr pane move of w1:p5 changed nothing: {result}"),
+                    "{name}"
+                );
+            }
+        }
 
         #[test]
         fn a_column_with_members_splits_its_live_bottom_pane_then_runs_names_and_equalizes() {
@@ -1500,11 +1561,11 @@ mod tests {
         }
 
         #[test]
-        fn restoration_equalizes_every_column_of_the_recorded_tab() {
+        fn restoration_equalizes_every_column_of_the_requested_tab() {
             let runner = FakeRunner::with_binary("herdr");
             runner.respond(Ok(String::new()));
             let mux = on_server(runner.clone());
-            mux.close_pane("w1:px", TAB).unwrap();
+            mux.close_pane("w1:px").unwrap();
             assert_eq!(
                 runner.run_argvs(),
                 vec![herdr(&["pane", "close", "w1:px"])],
@@ -1517,7 +1578,7 @@ mod tests {
             ]}))));
             runner.respond(two_columns());
             runner.succeed(2);
-            mux.restore_after_close().unwrap();
+            mux.restore_after_close(TAB).unwrap();
             let calls = runner.run_argvs();
             assert_eq!(calls[1], herdr(&["pane", "list"]));
             assert_eq!(calls[2], herdr(&["pane", "layout", "--pane", "w1:pd"]));
@@ -1536,7 +1597,7 @@ mod tests {
             let runner = FakeRunner::with_binary("herdr");
             runner.respond(Ok(String::new()));
             let mux = on_server(runner.clone());
-            mux.close_pane("w1:px", TAB).unwrap();
+            mux.close_pane("w1:px").unwrap();
             runner.respond(Ok(herdr_envelope(
                 json!({"panes": [{"pane_id": "w1:pa", "tab_id": TAB}]}),
             )));
@@ -1551,7 +1612,7 @@ mod tests {
                     split("down", (60, 0, 120, 60), 0.7),
                 ],
             ));
-            mux.restore_after_close().unwrap();
+            mux.restore_after_close(TAB).unwrap();
             assert_eq!(
                 runner.run_argvs().len(),
                 3,
@@ -1646,14 +1707,18 @@ mod tests {
                 assert_eq!(runner.run_argvs().len(), 1);
             };
             refused(&|mux| mux.kill_pane("w1:p2", TAB).is_err());
-            refused(&|mux| mux.close_pane("w1:p2", TAB).is_err());
+            refused(&|mux| mux.close_pane("w1:p2").is_err());
         }
 
         #[test]
-        fn restoration_without_a_prior_close_does_nothing() {
-            let runner = FakeRunner::without_binaries();
-            on_server(runner.clone()).restore_after_close().unwrap();
-            assert!(runner.events().is_empty());
+        fn restoration_requires_a_pane_array_before_selecting_an_anchor() {
+            let runner = FakeRunner::with_binary("herdr");
+            runner.respond(Ok(herdr_envelope(json!({"panes": null}))));
+            let error = on_server(runner.clone())
+                .restore_after_close(TAB)
+                .unwrap_err();
+            assert_eq!(error.to_string(), "herdr pane list missing 'panes' field");
+            assert_eq!(runner.run_argvs(), [herdr(&["pane", "list"])]);
         }
     }
 

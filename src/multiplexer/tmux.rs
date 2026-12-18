@@ -992,15 +992,15 @@ mod tests {
         }
 
         #[test]
-        fn close_pane_closes_only_and_restoration_equalizes_the_recorded_window_later() {
+        fn close_pane_closes_only_and_restoration_equalizes_the_requested_window_later() {
             let runner = FakeRunner::with_binary("tmux");
             runner.succeed(1);
             let mux = on_server(runner.clone());
-            mux.close_pane("%7", "@4").unwrap();
+            mux.close_pane("%7").unwrap();
             assert_eq!(runner.run_argvs(), vec![tmux(&["kill-pane", "-t", "%7"])]);
             runner.respond(Ok("%20|0\n%21|0\n%22|61\n".into()));
             runner.succeed(1);
-            mux.restore_after_close().unwrap();
+            mux.restore_after_close("@4").unwrap();
             assert_eq!(
                 runner.run_argvs()[1..],
                 [

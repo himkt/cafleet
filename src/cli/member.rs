@@ -1433,9 +1433,10 @@ mod tests {
             let run_id = run.run_id;
             let expected_epoch = owner.owner_epoch;
             let mutation = scenario.clone();
+            let terminal = scenario == "terminal";
             let runner = Rc::new(CloseRunner {
                 calls: Cell::new(0),
-                failure: None,
+                restore: Box::new(move || assert!(terminal)),
                 check: Box::new(move || {
                     assert!(
                         PaneLock::try_acquire(&database_url, &placement)
@@ -2388,7 +2389,7 @@ mod tests {
     struct CloseRunner {
         check: Box<dyn Fn()>,
         calls: Cell<usize>,
-        failure: Option<&'static str>,
+        restore: Box<dyn Fn()>,
     }
 
     impl CommandRunner for CloseRunner {
@@ -2415,17 +2416,13 @@ mod tests {
                 "#{pane_id}|#{pane_left}",
             ];
             if argv == restoration {
+                (self.restore)();
                 return Ok("%0|0\n".into());
             }
             assert_eq!(argv, &["tmux", "-S", CLOSE_SOCKET, "kill-pane", "-t", "%9"]);
             self.calls.set(self.calls.get() + 1);
             (self.check)();
-            match self.failure {
-                Some(cause) => Err(RunError::Failed {
-                    stderr: cause.into(),
-                }),
-                None => Ok(String::new()),
-            }
+            Ok(String::new())
         }
     }
 
@@ -2460,14 +2457,28 @@ mod tests {
                 Authorization::Allow
             }))
             .unwrap();
-            let deadline = Deadline::until(Instant::now() + Duration::from_millis(500));
+            let deadline = if expire_after_close {
+                Deadline::until(Instant::now() + Duration::from_millis(500))
+            } else {
+                Deadline::new()
+            };
             let mut locked = lock_member_deletion(&mut conn, &settings, worker, deadline).unwrap();
             let placement = locked.snapshot.placement.clone();
             assert_eq!(placement.mux_pane_id.as_deref(), Some("%9"));
             let url = settings.database_url.clone();
+            let reader = crate::db::connect(&url).unwrap();
+            let restored = Rc::new(Cell::new(false));
+            let observed = restored.clone();
             let runner = Rc::new(CloseRunner {
                 calls: Cell::new(0),
-                failure: None,
+                restore: Box::new(move || {
+                    assert!(!observed.replace(true), "one restoration per close");
+                    assert!(
+                        broker::get_member(&reader, worker, fleet)
+                            .unwrap()
+                            .is_none()
+                    );
+                }),
                 check: Box::new(move || {
                     assert!(PaneLock::try_acquire(&url, &placement).unwrap().is_none());
                     crate::db::connect(&url)
@@ -2479,12 +2490,13 @@ mod tests {
                     }
                 }),
             });
-            let mux = TmuxMultiplexer::for_server(runner.clone(), CLOSE_SOCKET).bounded(deadline);
+            let mux = TmuxMultiplexer::for_server(runner.clone(), CLOSE_SOCKET);
             assert_eq!(
-                close_member(&mut conn, &settings, worker, &mut locked, &*mux, deadline).unwrap(),
+                close_member(&mut conn, &settings, worker, &mut locked, &mux, deadline).unwrap(),
                 "%9 (killed)"
             );
             assert_eq!(runner.calls.get(), 1);
+            assert_eq!(restored.get(), !expire_after_close);
             assert!(broker::get_member(&conn, worker, fleet).unwrap().is_none());
             assert!(
                 broker::get_member(&conn, director, fleet)
@@ -2518,7 +2530,7 @@ mod tests {
         let mut locked = lock_member_deletion(&mut conn, &settings, worker, deadline).unwrap();
         let runner = Rc::new(CloseRunner {
             calls: Cell::new(0),
-            failure: None,
+            restore: Box::new(|| panic!("restoration requires committed deregistration")),
             check: Box::new(|| {}),
         });
         let mux = TmuxMultiplexer::for_server(runner.clone(), CLOSE_SOCKET).bounded(deadline);
@@ -3848,7 +3860,7 @@ mod tests {
             let mut locked = lock_member_deletion(&mut conn, &settings, worker, deadline).unwrap();
             let runner = Rc::new(CloseRunner {
                 calls: Cell::new(0),
-                failure: None,
+                restore: Box::new(|| panic!("restoration requires a successful close")),
                 check: Box::new(|| {}),
             });
             let mux = TmuxMultiplexer::for_server(runner.clone(), CLOSE_SOCKET).bounded(deadline);

@@ -667,13 +667,14 @@ mod tests {
                 Deadline::new(),
                 |_| {
                     Ok((
-                        (),
+                        placement.clone(),
                         vec![(member, placement.clone()), (member + 1, placement.clone())],
                     ))
                 },
-                |_, _, _| {
+                |_, snapshot: &Placement| {
+                    assert_eq!(snapshot, &placement);
                     assert!(
-                        PaneLock::try_acquire(&fixture.settings.database_url, &placement)
+                        PaneLock::try_acquire(&fixture.settings.database_url, snapshot)
                             .unwrap()
                             .is_none()
                     );
@@ -716,7 +717,7 @@ mod tests {
                         loaded.send(()).unwrap();
                         Ok(((), targets.iter().rev().cloned().collect()))
                     },
-                    |_, _, _| Ok(Some(())),
+                    |_, _| Ok(Some(())),
                     |_| CafleetError::App("sorted lock wait expired".into()),
                 )
                 .unwrap();

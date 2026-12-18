@@ -419,9 +419,11 @@ mod tests {
 
     const OPENCODE_GOAL_SCENARIOS: &str = r#"
 import assert from "node:assert/strict"
+import { writeFileSync } from "node:fs"
 import { registerHooks } from "node:module"
 import test from "node:test"
-import { pathToFileURL } from "node:url"
+import { setImmediate } from "node:timers/promises"
+import { fileURLToPath, pathToFileURL } from "node:url"
 
 registerHooks({
   resolve(specifier, context, next) {
@@ -431,7 +433,17 @@ registerHooks({
     return next(specifier, context)
   },
 })
-const { default: plugin } = await import(pathToFileURL(process.argv[1]).href)
+const installed = pathToFileURL(process.argv[1])
+const verifier = new URL("./verify", installed)
+writeFileSync(verifier, `#!/bin/sh
+case "$# $*" in
+  "4 member show 17 --json"|"6 --database-url sqlite:goals member show 17 --json") echo '{"kind":"director"}' ;;
+  "4 member show 18 --json") echo '{"kind":"member"}' ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 })
+writeFileSync(new URL("./cafleet.executable", installed), fileURLToPath(verifier) + "\n")
+const { default: plugin } = await import(installed.href)
 
 async function host(storage = new Map()) {
   const sessionID = "goal-session"
@@ -440,7 +452,19 @@ async function host(storage = new Map()) {
   const items = []
   const attempts = []
   const faults = {}
-  let command, contextHook
+  const tools = new Map()
+  const permissions = []
+  let command, contextHook, subscriptions
+  let next = Promise.withResolvers()
+
+  async function* events() {
+    while (true) {
+      const { event, done } = await next.promise
+      next = Promise.withResolvers()
+      yield event
+      done()
+    }
+  }
 
   function inject(key) {
     if (Object.hasOwn(faults, key)) {
@@ -452,14 +476,21 @@ async function host(storage = new Map()) {
 
   await plugin.setup({
     command: { transform: install => install({ add: value => { command = value } }) },
-    tool: { transform: install => install({ add() {} }) },
+    tool: { transform: install => install({ add: tool => tools.set(tool.name, tool) }) },
+    permission: { assert(request) {
+      permissions.push(request)
+      inject("permission")
+    } },
     storage: {
       get(key) {
         if (key === goalKey) inject("read")
         return storage.get(key)
       },
       set(key, value) {
-        if (key === goalKey && value.status === "paused") inject("pause")
+        if (key === goalKey) {
+          inject("write")
+          if (value.status === "paused") inject("pause")
+        }
         storage.set(key, structuredClone(value))
       },
       remove: key => storage.delete(key),
@@ -486,11 +517,26 @@ async function host(storage = new Map()) {
         contextHook = handle
       },
     },
-    event: { subscribe: () => (async function* () {})() },
+    event: { subscribe({ types }) {
+      subscriptions = types
+      return events()
+    } },
   })
 
   return {
-    storage, entries, items, attempts, faults,
+    storage, entries, items, attempts, faults, tools, permissions,
+    async tool(name, input = {}) {
+      const context = { sessionID, agent: "agent", messageID: "message", id: "call" }
+      const result = await tools.get(name).execute({ director_id: 17, ...input }, context)
+      return JSON.parse(result.content)
+    },
+    emit(type, data = {}) {
+      assert.ok(subscriptions.includes(type), type)
+      const { promise, resolve } = Promise.withResolvers()
+      next.resolve({ event: { type, data: { sessionID, ...data } }, done: resolve })
+      return promise
+    },
+    deliver() { return this.emit("session.inbox.delivered", { inboxID: items.at(-1).id }) },
     command: text => command.execute({ sessionID, prompt: { text } }),
     goal: () => storage.get(goalKey),
     async inContext(item) {
@@ -590,6 +636,209 @@ for (const status of ["absent", "paused"]) {
     ])
   })
 }
+
+const missing = { ok: false, error: "no CAFleet goal is set for this session" }
+const toolCases = [
+  ["cafleet_goal_status", {}, null],
+  ["cafleet_goal_progress", { note: "step" }, missing],
+  ["cafleet_goal_complete", { summary: "done" }, missing],
+]
+for (const [name, args, absent] of toolCases) {
+  test(`${name} authorizes each call before goal access`, async t => {
+    const h = await host()
+    const schema = h.tools.get(name).input
+    assert.deepEqual(schema.required, ["director_id", ...Object.keys(args)])
+    assert.equal(schema.additionalProperties, false)
+    assert.equal(schema.properties.director_id.type, "integer")
+    for (const key of ["database_url", ...Object.keys(args)]) assert.equal(schema.properties[key].type, "string")
+
+    const accesses = ["get", "set", "delete"].map(method => t.mock.method(h.storage, method))
+    const denied = Error("permission denied")
+    h.faults.permission = denied
+    await assert.rejects(h.tool(name, args), error => error === denied)
+    assert.deepEqual(await h.tool(name, { ...args, director_id: 18 }), {
+      ok: false, error: "cafleet tools run only in a Director session: ",
+    })
+    for (const access of accesses) assert.equal(access.mock.callCount(), 0)
+    assert.deepEqual(await h.tool(name, { ...args, database_url: "sqlite:goals" }), absent)
+    assert.deepEqual(h.permissions, Array(3).fill({
+      sessionID: "goal-session", agent: "agent", action: "cafleet", resources: [name],
+      source: { type: "tool", messageID: "message", id: "call" },
+    }))
+  })
+}
+
+test("verified tools restore instructions once and accept inactive goals", async () => {
+  const original = await host()
+  await original.command("objective")
+  await original.deliver()
+  await original.emit("session.execution.succeeded")
+  const h = await host(original.storage)
+  assert.deepEqual(await h.tool("cafleet_goal_status"), original.goal())
+  assert.deepEqual(h.entries, original.entries)
+  h.faults.put = Error("unexpected repeat restoration")
+  await h.tool("cafleet_goal_status")
+  delete h.faults.put
+  await h.command("pause")
+  const paused = h.goal()
+  assert.equal(paused.idle_streak, 1)
+  assert.deepEqual(await h.tool("cafleet_goal_progress", { note: "step" }), { ok: true })
+  assert.deepEqual(h.goal(), { ...paused, idle_streak: 0 })
+  assert.deepEqual(await h.tool("cafleet_goal_complete", { summary: "done" }), { ok: true })
+  assert.deepEqual(h.goal(), { ...paused, idle_streak: 0, status: "complete", generation: paused.generation + 1 })
+  await h.emit("session.execution.succeeded")
+  assert.equal(h.items.length, 0)
+})
+
+test("a rejected tool leaves later work behind the blocked command", async t => {
+  const h = await host()
+  await h.command("objective")
+  const active = h.goal()
+  const first = Promise.withResolvers()
+  const second = Promise.withResolvers()
+  const started = Promise.withResolvers()
+  const blocked = Promise.withResolvers()
+  const reads = t.mock.method(h.storage, "get")
+  reads.mock.mockImplementationOnce(() => {
+    started.resolve()
+    return first.promise
+  }, 0)
+  reads.mock.mockImplementationOnce(() => {
+    blocked.resolve()
+    return second.promise
+  }, 1)
+  const error = Error("status read failed")
+  const failed = assert.rejects(h.tool("cafleet_goal_status"), cause => cause === error)
+  await started.promise
+  const pause = h.command("pause")
+  await setImmediate()
+  assert.equal(reads.mock.callCount(), 1)
+  first.reject(error)
+  await failed
+  await blocked.promise
+  const status = h.command("status")
+  const event = h.emit("session.execution.succeeded")
+  await setImmediate()
+  assert.equal(reads.mock.callCount(), 2)
+  second.resolve(active)
+  await Promise.all([pause, status, event])
+  assert.equal(h.goal().status, "paused")
+  assert.equal(h.items.length, 2)
+  assert.equal(h.items[1].text, `[cafleet goal] status: ${JSON.stringify(h.goal())}`)
+})
+
+for (const fault of ["write", "put"]) {
+  test(`failed progress at ${fault} leaves the delivered turn idle`, async () => {
+    const h = await host()
+    await h.command("objective")
+    await h.deliver()
+    await h.emit("session.execution.succeeded")
+    await h.deliver()
+    const failure = Error("progress failed")
+    h.faults[fault] = failure
+    await assert.rejects(h.tool("cafleet_goal_progress", { note: "step" }), error => error === failure)
+    const durable = fault === "write" ? 1 : 0
+    assert.equal(h.goal().idle_streak, durable)
+    await h.emit("session.execution.succeeded")
+    assert.equal(h.goal().idle_streak, durable + 1)
+    assert.equal(h.goal().continuations, 3)
+  })
+}
+
+test("progress counts only after the latest remembered delivery", async () => {
+  const h = await host()
+  await h.command("objective")
+  await h.emit("session.inbox.delivered", { inboxID: "unrelated" })
+  await h.emit("session.execution.succeeded")
+  assert.equal(h.goal().idle_streak, 0)
+  const delivered = h.items.at(-1)
+  await h.deliver()
+  assert.deepEqual(await h.tool("cafleet_goal_progress", { note: "step" }), { ok: true })
+  await h.deliver()
+  await h.emit("session.execution.succeeded", { sessionID: "other" })
+  await h.emit("session.execution.succeeded")
+  assert.equal(h.goal().idle_streak, 1)
+  await h.deliver()
+  await h.tool("cafleet_goal_progress", { note: "step" })
+  await h.emit("session.execution.succeeded")
+  assert.equal(h.goal().idle_streak, 0)
+  await h.command("clear")
+  await h.command("new objective")
+  assert.ok(h.goal().generation > delivered.metadata.cafleetGoalGeneration)
+  assert.equal(await h.inContext({ ...delivered, metadata: h.items.at(-1).metadata }), 0)
+})
+
+for (const reason of ["user", "other"]) {
+  test(`interrupt reason ${reason} clears the pending turn`, async () => {
+    const h = await host()
+    await h.command("objective")
+    const active = h.goal()
+    await h.deliver()
+    await h.emit("session.execution.interrupted", { reason })
+    if (reason === "user") {
+      assert.deepEqual(h.goal(), { ...active, status: "paused", generation: active.generation + 1 })
+      await h.command("resume")
+    } else {
+      assert.deepEqual(h.goal(), active)
+    }
+    await h.emit("session.execution.succeeded")
+    assert.equal(h.goal().idle_streak, 0)
+    assert.equal(h.goal().continuations, 2)
+    assert.equal(h.items.length, reason === "user" ? 3 : 2)
+  })
+}
+
+const idleReason = "no progress in 3 consecutive continuation turns"
+const limits = [
+  ["idle", 3, 3, idleReason],
+  ["total", 50, 1, "reached 50 continuations"],
+  ["idle before total", 50, 3, idleReason],
+]
+for (const [name, issued, idle, reason] of limits) {
+  test(`the ${name} limit pauses exactly at the boundary`, async () => {
+    const h = await host()
+    await h.command("objective")
+    const active = h.goal()
+    for (let turn = 1; turn <= issued; turn++) {
+      assert.equal(h.goal().status, "active")
+      assert.equal(h.goal().continuations, turn)
+      if (turn > issued - idle) await h.deliver()
+      await h.emit("session.execution.succeeded")
+    }
+    assert.deepEqual(h.goal(), {
+      ...active, status: "paused", generation: active.generation + 1, continuations: issued, idle_streak: idle,
+    })
+    assert.equal(h.items.length, issued + 1)
+    const notice = h.items.at(-1)
+    assert.equal(notice.text, `[cafleet goal] paused: ${reason}; the operator resumes it with /cafleet-goal resume`)
+    assert.equal(notice.delivery, "queue")
+    assert.equal(notice.resume, false)
+    await h.command("resume")
+    assert.deepEqual(h.goal(), { ...active, generation: active.generation + 2 })
+  })
+}
+
+test("event enqueue failure pauses the restored goal and keeps the subscription alive", async t => {
+  const original = await host()
+  await original.command("objective")
+  const h = await host(original.storage)
+  await h.emit("session.inbox.delivered", { inboxID: "unknown" })
+  assert.deepEqual(h.entries, original.entries)
+  const diagnostic = t.mock.method(console, "error", () => {})
+  const error = Error("event queue failed")
+  h.faults.before = error
+  await h.emit("session.execution.succeeded")
+  assert.ok(diagnostic.mock.calls.some(call => call.arguments.includes(error)))
+  assert.equal(h.goal().status, "paused")
+  assert.equal(h.goal().continuations, 2)
+  assert.equal(h.items[0].text,
+    "[cafleet goal] paused: the goal cannot continue (event queue failed); the operator resumes it with /cafleet-goal resume")
+  assert.equal(h.items[0].resume, false)
+  await h.command("resume")
+  await h.emit("session.execution.succeeded")
+  assert.equal(h.goal().status, "active")
+  assert.equal(h.goal().continuations, 2)
+})
 "#;
 
     #[test]
