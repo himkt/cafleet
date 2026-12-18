@@ -1,7 +1,7 @@
 # Repository simplification
 
 **Status**: In Progress
-**Progress**: 36/44 tasks complete
+**Progress**: 39/44 tasks complete
 **Last Updated**: 2026-12-18
 
 ## Overview
@@ -143,9 +143,9 @@ Repeat with bundled SQLite, the complete §8 schema, foreign keys and file-backe
 
 ### Step 12: Reduce terminal and observation work
 
-- [ ] In `src/runtime/transport.rs`, offer lazy intermediate snapshots to observers. Only the Director relay skips construction. Forward both deadline checks and preserve every parser step, sequence, failure and remainder. In `preview.rs`, share one frame and inspection with marker observation for both roles. Check `SNAPSHOT_COUNT`, ANSI-heavy drains, transient forms, resize, edits, manual Enter, paste toggles and final readiness. <!-- completed: -->
-- [ ] Reuse logical lines across interaction and idle selection in `src/coding_agent/detector.rs` for a single frame. Reuse full lines for empty clipping. Preserve separate rule priorities and visible-interaction checks. Let the observation controller use the detector's selected profile for plans and geometry. Count one line build on panel-free Claude idle inspection and test clipped panels, wide cursors, missing profiles, focus changes and unplanned questions. <!-- completed: -->
-- [ ] Move transitions through `src/runtime/writer.rs` once. Save sequence before sending and recover the original boxed value on full or disconnected channels. Advance pending and sequence state only on success under the mailbox lock. Check refusal at capacity, evidence rejection, retry ordering, fencing and shutdown. Merge diagnostic retries in order with checked counts before eviction. <!-- completed: -->
+- [x] In `src/runtime/transport.rs`, offer lazy intermediate snapshots to observers. Only the Director relay skips construction. Forward both deadline checks and preserve every parser step, sequence, failure and remainder. In `preview.rs`, share one frame and inspection with marker observation for both roles. Check `SNAPSHOT_COUNT`, ANSI-heavy drains, transient forms, resize, edits, manual Enter, paste toggles and final readiness. <!-- completed: 2026-12-18T22:23 -->
+- [x] Reuse logical lines across interaction and idle selection in `src/coding_agent/detector.rs` for a single frame. Reuse full lines for empty clipping. Preserve separate rule priorities and visible-interaction checks. Let the observation controller use the detector's selected profile for plans and geometry. Count one line build on panel-free Claude idle inspection and test clipped panels, wide cursors, missing profiles, focus changes and unplanned questions. <!-- completed: 2026-12-18T22:23 -->
+- [x] Move transitions through `src/runtime/writer.rs` once. Save sequence before sending and recover the original boxed value on full or disconnected channels. Advance pending and sequence state only on success under the mailbox lock. Check refusal at capacity, evidence rejection, retry ordering, fencing and shutdown. Merge diagnostic retries in order with checked counts before eviction. <!-- completed: 2026-12-18T22:23 -->
 
 ### Step 13: Simplify staged writes and shutdown
 
@@ -193,3 +193,9 @@ The profile accessor had 21 call sites, including 18 read-only uses that cloned 
 Checked spawn syntax before registration and used a literal replacement URL containing braces. The prompt and capture selection passed 25 tests, including raw rows, redraws, ANSI, exact JSON, write failures and argv boundaries. Simulated adapters and real pane locks covered missing and moved panes, failed closes, inodes and single restoration after commit (177 passed). Doctor passed 42 cases including reverse-order socket replies, with one child entry ignored. Six installation tests covered symlinks and partial failures.
 
 The control selection passed 156 tests, including strict request routing, exact response bytes and private-field rejection. Thread-local counters recorded one hash on creation, zero for invalid identity and two on readback of the independent evidence copies. Both tampered copies were rejected. The installed OpenCode harness passed 24 Node cases, including blocked and rejected operations, interruption and pause boundaries. A local host stub exercised the tools. The combined `mise //:lint` passed after updating the doctor test to check fixed-size pairs.
+
+### Step 11
+
+Compared traces from the new tests before and after changing production code. Counts exclude transaction delimiters. Pinned current initialization fell from six statements to four including the readability probe. WAL preflight uses the same classification after its own probe. The WAL comparison checked classification and source bytes, including absent shared memory. Independent autocommit checks remain.
+
+Each pre-write registration check and each missing-path takeover lookup fell from two reads to one. For inspection and response, event loads across preparation, lock, health and exchange went from `[2,1,1,1]` to `[1,1,1,1]`. The owned update went from three parent loads to two including the post-write validation. Three queued receipts took six run loads before and four or five after for one or two parents, including three separate target reads. Tests checked the independent blocker, target-only sweep and retry, later-row corruption, foreign parents and trigger rollback. The focused identity, permission and queue selections passed 31, 57 and 49 tests respectively.

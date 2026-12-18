@@ -1,12 +1,10 @@
 use super::director_session::{Binding, Sample, Session};
 use super::marker::Marker;
-use super::preview::{Delivery, MessagePty};
+use super::preview::{Delivery, MessagePty, Preview};
 use super::service::{NonblockingFile, SignalGuards};
 use super::*;
 use crate::coding_agent::catalog::DirectorPty;
-use crate::coding_agent::detector::{
-    ComposerContext, ComposerInspection, ComposerPhase, ComposerSource, ExpectedComposer,
-};
+use crate::coding_agent::detector::ComposerSource;
 use crate::coding_agent::{CodingAgent, ComposerOperation, Detector, ProfileCatalog, SpawnProbe};
 use crate::config::Settings;
 use crate::pane_lock::PaneLock;
@@ -161,6 +159,9 @@ struct RelayObserver {
 
 impl ScreenObserver for RelayObserver {
     fn observe(&mut self, _: &ScreenSnapshot) -> Result<()> {
+        Ok(())
+    }
+    fn observe_step(&mut self, _: impl FnOnce() -> ScreenSnapshot) -> Result<()> {
         Ok(())
     }
     fn parser_failure(&mut self) -> Result<()> {
@@ -418,36 +419,6 @@ impl<'a> Director<'a> {
         Ok(())
     }
 
-    fn inspect(
-        &self,
-        screen: &ScreenSnapshot,
-        profile: &DirectorPty,
-    ) -> Result<ComposerInspection> {
-        let mut chunks = [""];
-        let expected = self.marker.expected().map(|literal| {
-            chunks[0] = literal;
-            ExpectedComposer {
-                chunks: &chunks,
-                require_visible_literal: true,
-            }
-        });
-        let phase = if expected.is_some() {
-            ComposerPhase::PreSubmit
-        } else {
-            ComposerPhase::Admission
-        };
-        self.detector.inspect_composer(
-            screen,
-            ComposerContext {
-                source: ComposerSource::Director(profile),
-                phase,
-                operation: ComposerOperation::Prompt,
-                fit_cols: screen.cols,
-                expected,
-            },
-        )
-    }
-
     fn drive(
         &mut self,
         io: &mut Relay<impl ByteInput, impl PtyIo, impl Display>,
@@ -468,7 +439,12 @@ impl<'a> Director<'a> {
         };
         let deadline = now + Duration::from_millis(200);
         io.drain(deadline)?;
-        let inspection = self.inspect(&io.transport.snapshot(), profile)?;
+        let preview = Preview::inspect(
+            &self.detector,
+            ComposerSource::Director(profile),
+            io.transport.snapshot(),
+            self.marker.expected(),
+        )?;
         let plan = self
             .catalog
             .composer_plan(self.agent, ComposerOperation::Prompt)
@@ -492,7 +468,7 @@ impl<'a> Director<'a> {
                 pty: &mut io.pty,
                 clock: io.clock.as_ref(),
             },
-            &inspection,
+            &preview,
             |literal| profile.plain_literal_allowed(literal),
             |tx| Ok(session.binding(tx)?.as_ref() == Some(binding)),
             || terminate.load(Ordering::Acquire) || resize.load(Ordering::Acquire),

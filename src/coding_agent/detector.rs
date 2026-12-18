@@ -435,12 +435,13 @@ fn panel_clips(screen: &ScreenSnapshot, separator: char) -> BTreeMap<u16, u16> {
     }
 }
 /// The unclipped logical lines and, per declared separator glyph, the clipped ones.
-struct ScreenLines {
+struct ScreenLines<'a> {
+    profile: &'a Profile,
     full: Vec<LogicalLine>,
-    clipped: BTreeMap<char, Vec<LogicalLine>>,
+    clipped: BTreeMap<char, Option<Vec<LogicalLine>>>,
 }
-impl ScreenLines {
-    fn new(screen: &ScreenSnapshot, profile: &Profile) -> Result<Self> {
+impl<'a> ScreenLines<'a> {
+    fn new(screen: &ScreenSnapshot, profile: &'a Profile) -> Result<Self> {
         let mut clipped = BTreeMap::new();
         for separator in profile
             .rules
@@ -448,22 +449,25 @@ impl ScreenLines {
             .filter_map(|rule| rule.region.panel_separator)
         {
             if let std::collections::btree_map::Entry::Vacant(entry) = clipped.entry(separator) {
-                entry.insert(clipped_logical_lines(
-                    screen,
-                    &panel_clips(screen, separator),
-                )?);
+                let clips = panel_clips(screen, separator);
+                entry.insert(if clips.is_empty() {
+                    None
+                } else {
+                    Some(clipped_logical_lines(screen, &clips)?)
+                });
             }
         }
         Ok(Self {
+            profile,
             full: clipped_logical_lines(screen, &BTreeMap::new())?,
             clipped,
         })
     }
     fn of(&self, rule: &Rule) -> &[LogicalLine] {
-        match rule.region.panel_separator {
-            Some(separator) => &self.clipped[&separator],
-            None => &self.full,
-        }
+        rule.region
+            .panel_separator
+            .and_then(|separator| self.clipped[&separator].as_deref())
+            .unwrap_or(&self.full)
     }
 }
 struct Matched<'a> {
@@ -2029,6 +2033,7 @@ impl Detector {
         screen: &ScreenSnapshot,
         context: ComposerContext<'_>,
     ) -> Result<ComposerInspection> {
+        let lines = self.screen_lines(screen)?;
         let locator = match context.source {
             ComposerSource::Member => match self.backend {
                 CodingAgent::Claude => DirectorComposerLocator::ClaudeFrame,
@@ -2038,7 +2043,7 @@ impl Detector {
             ComposerSource::Director(delivery) => delivery.composer_locator(),
         };
         let mut inspection = ComposerInspection {
-            observation: self.observe_where(screen, |_, rule| {
+            observation: self.observe_lines(screen, lines.as_ref(), |_, rule| {
                 rule.continuation.is_some() || matches!(rule.kind, ObservationKind::Interaction(_))
             })?,
             editor: None,
@@ -2056,9 +2061,10 @@ impl Detector {
             inspection.guard = ComposerGuard::Interaction;
             inspection.reason = None;
         }
-        let Some(profile) = &self.profile else {
+        let Some(lines) = &lines else {
             return Ok(inspection);
         };
+        let profile = lines.profile;
         let Some(spec) = &profile.composer_text else {
             return Ok(inspection);
         };
@@ -2208,7 +2214,7 @@ impl Detector {
                 || (layout.is_synthetic()
                     && matches!(rows.at(editable.top), "Synthetic state" | ">")));
         let idle = (bare_clear || suggestion)
-            .then(|| self.observe_where(screen, |_, rule| idle_selected(rule)))
+            .then(|| self.observe_lines(screen, Some(lines), |_, rule| idle_selected(rule)))
             .transpose()?
             .filter(|idle| {
                 idle.kind == ObservationKind::ComposerEmpty
@@ -2355,6 +2361,18 @@ impl Detector {
         }
         inspection.editor = Some(editor);
         Ok(inspection)
+    }
+
+    pub(crate) fn answer_plans(&self, request: &str) -> Vec<AnswerPlan> {
+        self.profile
+            .as_ref()
+            .expect("a matched request has a selected profile")
+            .answer_plans(request)
+    }
+
+    pub(crate) fn composer_minimum(&self) -> Option<(u16, u16)> {
+        let geometry = self.profile.as_ref()?.composer_geometry.as_ref()?;
+        Some((geometry.min_rows, geometry.min_columns))
     }
 
     /// Matches every plan whose request `observed` (this detector's observation of `screen`)
@@ -2546,9 +2564,23 @@ impl Detector {
                 || composer_rules.contains(&rule.id)
         })
     }
+    fn screen_lines(&self, screen: &ScreenSnapshot) -> Result<Option<ScreenLines<'_>>> {
+        self.profile
+            .as_ref()
+            .map(|profile| ScreenLines::new(screen, profile))
+            .transpose()
+    }
     fn observe_where(
         &self,
         screen: &ScreenSnapshot,
+        selected: impl Fn(&Profile, &Rule) -> bool,
+    ) -> Result<ScreenObservation> {
+        self.observe_lines(screen, self.screen_lines(screen)?.as_ref(), selected)
+    }
+    fn observe_lines(
+        &self,
+        screen: &ScreenSnapshot,
+        lines: Option<&ScreenLines<'_>>,
         selected: impl Fn(&Profile, &Rule) -> bool,
     ) -> Result<ScreenObservation> {
         let mut observation = ScreenObservation {
@@ -2562,10 +2594,10 @@ impl Detector {
             output_seq: screen.screen_seq,
             continues_rule_id: None,
         };
-        let Some(profile) = &self.profile else {
+        let Some(lines) = lines else {
             return Ok(observation);
         };
-        let lines = ScreenLines::new(screen, profile)?;
+        let profile = lines.profile;
         let mut matched = profile
             .rules
             .iter()

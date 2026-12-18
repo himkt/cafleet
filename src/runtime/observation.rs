@@ -80,6 +80,7 @@ struct PendingExit {
 pub(crate) struct ObservationController {
     run: RunRecord,
     detector: Detector,
+    composer_minimum: Option<(u16, u16)>,
     tracker: EpisodeTracker,
     next_event_seq: i64,
     pending: Option<PendingEpisodeUpdate>,
@@ -99,7 +100,6 @@ pub(crate) struct ObservationController {
     exit_recorded: Option<ChildExit>,
     last_time: Option<Instant>,
     last_output: Option<u64>,
-    catalog: ProfileCatalog,
     request_generation: u64,
     request_generation_failed: bool,
     current_request: Option<ObservedRequest>,
@@ -222,9 +222,11 @@ impl ObservationController {
             catalog.detection_coverage(backend) == run.coverage,
             "observer coverage mismatch",
         )?;
+        let detector = Detector::new(catalog, backend, run.native_version.as_deref());
         Ok(Self {
             run: run.clone(),
-            detector: Detector::new(catalog, backend, run.native_version.as_deref()),
+            composer_minimum: detector.composer_minimum(),
+            detector,
             tracker: EpisodeTracker::new(run.run_id)?,
             next_event_seq: 1,
             pending: None,
@@ -243,7 +245,6 @@ impl ObservationController {
             exit_recorded: None,
             last_time: None,
             last_output: None,
-            catalog: catalog.clone(),
             request_generation: 0,
             request_generation_failed: false,
             current_request: None,
@@ -356,9 +357,7 @@ impl ObservationController {
             let Some((episode_seq, classification)) = self.tracker.active_episode() else {
                 return Ok(None);
             };
-            let backend = crate::coding_agent::coding_agent(&self.run.backend)
-                .expect("validated observer backend");
-            let plans = self.catalog.answer_plans(backend, &observed.rule_id);
+            let plans = self.detector.answer_plans(&observed.rule_id);
             if plans.is_empty() && classification == storage::InteractionClass::Question {
                 unplanned_question_episode = Some(episode_seq);
             }
@@ -992,9 +991,7 @@ impl ObservationController {
     /// The latest observed pane size against the profile's minimum, or `None` before the
     /// child's first screen or for a profile without composer geometry.
     fn pane_geometry(&self) -> Option<PaneGeometry> {
-        let backend = crate::coding_agent::coding_agent(&self.run.backend)
-            .expect("an observed run records a known backend");
-        let (min_rows, min_columns) = self.catalog.composer_minimum(backend)?;
+        let (min_rows, min_columns) = self.composer_minimum?;
         let (rows, columns) = self.pane_size.filter(|_| self.started)?;
         Some(PaneGeometry {
             rows,

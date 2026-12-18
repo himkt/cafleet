@@ -25,7 +25,7 @@ use crate::db::bounded_by_inherited;
 use crate::db::with_database_budget;
 use crate::error::CafleetError;
 use crate::pane_lock::PaneLock;
-use crate::runtime::preview::{Delivery, MessagePty};
+use crate::runtime::preview::{Delivery, MessagePty, Preview};
 use crate::runtime::*;
 use crate::time::Deadline;
 use rusqlite::Connection;
@@ -2407,23 +2407,11 @@ impl InputCoordinator {
             self.marker.observe(clock.now(), transport, &screen, None);
             return Ok(());
         }
-        let expected = self.marker.expected().map(|text| [text]);
-        let inspection = self.composer_reader.inspect_composer(
-            &screen,
-            ComposerContext {
-                source: ComposerSource::Member,
-                phase: if expected.is_some() {
-                    ComposerPhase::PreSubmit
-                } else {
-                    ComposerPhase::Admission
-                },
-                operation: ComposerOperation::Prompt,
-                fit_cols: screen.cols,
-                expected: expected.as_ref().map(|chunks| ExpectedComposer {
-                    chunks,
-                    require_visible_literal: true,
-                }),
-            },
+        let preview = Preview::inspect(
+            &self.composer_reader,
+            ComposerSource::Member,
+            screen,
+            self.marker.expected(),
         )?;
         let plan = self
             .services
@@ -2454,7 +2442,7 @@ impl InputCoordinator {
                 pty,
                 clock: clock.as_ref(),
             },
-            &inspection,
+            &preview,
             |literal| plan.plain_literal_allowed(literal),
             |tx| {
                 Self::validate_run_binding(tx, &self.run, &self.placement, &self.lock)?;

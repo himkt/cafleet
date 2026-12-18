@@ -12,6 +12,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::mpsc;
+use std::sync::mpsc::TrySendError;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -219,39 +220,38 @@ impl EventWriter {
     pub(crate) fn diagnostics(&self) -> &RunnerDiagnostics {
         &self.diagnostics
     }
-    fn send(&self, transition: Box<ObservedTransition>) -> Result<()> {
-        self.sender
-            .try_send(transition)
-            .map_err(|_| error("runtime observation channel is full or unavailable"))
-    }
     pub(crate) fn try_submit(
         &self,
-        transition: ObservedTransition,
+        mut transition: ObservedTransition,
     ) -> std::result::Result<(), Box<RetainedTransition>> {
+        let event_seq = transition.event_seq;
         let mut state = self.mailbox.lock().expect("writer mailbox");
-        let refusal = if state.fenced {
-            Some((RetainReason::Fenced, error("event writer is fenced")))
+        let (reason, cause) = if state.fenced {
+            (RetainReason::Fenced, error("event writer is fenced"))
         } else if state.stop {
-            Some((RetainReason::Stopped, error("event writer is stopped")))
-        } else if transition.event_seq <= state.last_sequence {
-            Some((
+            (RetainReason::Stopped, error("event writer is stopped"))
+        } else if event_seq <= state.last_sequence {
+            (
                 RetainReason::SequenceRegressed,
                 error("accepted event sequence regressed"),
-            ))
+            )
         } else if let Err(cause) = storage::validate_evidence(&transition.evidence_json) {
-            Some((RetainReason::EvidenceInvalid, cause))
-        } else if let Err(cause) = self.send(Box::new(transition.clone())) {
-            Some((RetainReason::ChannelFull, cause))
+            (RetainReason::EvidenceInvalid, cause)
+        } else if let Err(TrySendError::Full(original) | TrySendError::Disconnected(original)) =
+            self.sender.try_send(Box::new(transition))
+        {
+            transition = *original;
+            (
+                RetainReason::ChannelFull,
+                error("runtime observation channel is full or unavailable"),
+            )
         } else {
-            None
-        };
-        let Some((reason, cause)) = refusal else {
             state.pending = state
                 .pending
                 .checked_add(1)
                 .expect("writer pending overflow");
             assert!(state.pending <= 128, "bounded accepted writer capacity");
-            state.last_sequence = transition.event_seq;
+            state.last_sequence = event_seq;
             return Ok(());
         };
         if !matches!(reason, RetainReason::EvidenceInvalid | RetainReason::Fenced) {

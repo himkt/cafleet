@@ -33,8 +33,12 @@ impl Buffer {
                     .count
                     .checked_add(entry.count)
                     .expect("runner diagnostic count overflow");
-                held.first_at = held.first_at.clone().min(entry.first_at);
-                held.last_at = held.last_at.clone().max(entry.last_at);
+                if entry.first_at < held.first_at {
+                    held.first_at = entry.first_at;
+                }
+                if entry.last_at > held.last_at {
+                    held.last_at = entry.last_at;
+                }
             }
             None => self.entries.push_back(entry),
         }
@@ -86,7 +90,7 @@ impl RunnerDiagnostics {
     /// Returns drained entries that a transient flush failure kept, ahead of newer records.
     pub(crate) fn restore(&self, entries: Vec<RunnerDiagnosticEntry>, dropped: u64) {
         let mut buffer = self.buffer();
-        let newer: Vec<_> = buffer.entries.drain(..).collect();
+        let newer = std::mem::take(&mut buffer.entries);
         for entry in entries.into_iter().chain(newer) {
             buffer.merge(entry);
         }

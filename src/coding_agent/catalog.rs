@@ -2705,6 +2705,7 @@ impl ProfileCatalog {
             Coverage::Unknown
         }
     }
+    #[cfg(test)]
     pub(crate) fn answer_plans(&self, backend: CodingAgent, request: &str) -> Vec<AnswerPlan> {
         self.profile(backend)
             .map(|profile| profile.answer_plans(request))
