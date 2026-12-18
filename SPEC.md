@@ -1,80 +1,62 @@
 # CAFleet — Reimplementation Specification
 
-This is the self-contained interface and observable-behavior specification for the `cafleet` CLI, broker, independent coding-agent sessions and embedded assets. Every observable this document states is normative and byte-exact, except the implementation-defined surfaces that §1.1 Conformance lists. Text that an operating-system or library error contributes after an authored prefix (written `<io error>`, `<error>` or `<cause>`) is implementation-defined: an implementation preserves the error's meaning, not its wording, quoting or numeric suffix. An errno name shown in a diagnostic (such as `ECONNREFUSED`) is normative; the description after it is not. Complete module contracts appear in §6 Module specifications.
-
 ## 1. Overview & goals
 
-CAFleet multiplexes coding-agent sessions in tmux or herdr and coordinates them with durable point-to-point SQLite messages. The host owns task continuation and native execution results; the Director owns delegation, wake handling, evidence inspection, authorization and cleanup. The shipped product consists of the CLI, embedded skills/presets and documentation site.
-
-Reproduce the documented command/option/exit surface, configuration defaults, current schema, enum values, output shapes, lifecycle, consuming poll, notification, locking, termination deferral and native dispatch semantics. The current format identity defines compatibility; required data corruption surfaces at its read boundary.
+CAFleet coordinates independent coding-agent sessions in tmux or herdr through durable point-to-point messages. The inputs to an implementation are this specification, the release version and its matching `assets/` tree. A command's result depends on its arguments and streams, environment and working directory, the selected database and filesystem, the clock, concurrent operations and host responses.
 
 ### 1.1 Conformance
 
-An implementation conforms when every normative observable equals this specification's statement byte for byte. Everything not listed as implementation-defined below is normative:
+Compare the observables in §9 at the stated boundaries. Require exact authored bytes, including whitespace, escaping and JSON key order, exact argv tokens and PTY input, exit status, stored values, ordering, lock effects and timing constraints. Substitute fields such as IDs, paths, clock readings and generated identities from the run being compared. Keep each identity consistent across all its uses.
 
-| Surface | Status |
+| Permitted variation | Required boundary |
 |---|---|
-| Authored stdout and stderr text, JSON bytes and key order, text layouts, exit codes | Normative |
-| Multiplexer and native argv, bytes written to a child PTY, §8 rows and their values | Normative |
-| Process, lock, signal and deadline behavior stated as observable outcomes | Normative |
-| Operating-system and library cause text after an authored prefix (`<io error>`, `<error>`, `<cause>`) | Implementation-defined |
-| `--help` layout, except the strings this specification quotes (§6.3 Help text) | Implementation-defined |
-| A parse error's stderr after the first line's `error: ` prefix and the named argument (§6.3 CLI parse rules) | Implementation-defined |
-| A diagnostic for a violated internal invariant that no conforming environment reaches; the process exits non-zero | Implementation-defined |
-| The `__member-run` descriptor file exchanged between processes of one binary version (§6.9 Runner boundary and creation transaction) | Implementation-defined |
-| Internal scheduling not stated as a constant, such as an idle tick or a pipe-drain loop | Implementation-defined |
+| System and library causes (`<io error>`, `<error>`, `<cause>`) and native exit-status descriptions | Preserve the underlying failure, authored prefixes, any named errno, stream, order and cleanup diagnostics. Host wording, quoting and numeric suffixes may vary. |
+| Help layout and parser diagnostics | Preserve the quoted strings, argument identification, output streams and exit rules in §6.3 CLI parse rules and Help text. |
+| Runtime probe failures | §6.3 Runtime presentation specifies which `observation_error` text may vary. Preserve all other fields and the authored missing-path error. |
+| Unicode version | §6.4 Quoted text permits variation only for scalars whose classification changes. |
+| Profile dialect and invalid bundled data | §6.9 Pattern syntax and Profile rule object delimit out-of-language patterns and diagnostics for broken catalog invariants. The shipped data must pass §9.3. |
+| Private runner descriptor | Its encoding and size bound are local to one binary version. Enforce §6.9 Runner boundary and creation transaction at both ends. |
+| Internal scheduling, pipe read sizes, signal masking and platform lock interactions | Meet the specified deadlines, cleanup, exclusion and signal behavior (§6.5 and §6.9). The platform determines interaction of `flock` with `fcntl` locks. |
+| Unreachable internal invariant violation | Fail with a nonzero exit. Diagnostic wording may vary. Reachable invalid inputs and corrupt rows follow their specified errors. |
 
-## 2. Architecture stance
+## 2. Host requirements
 
-The synchronous broker persists messages in SQLite. Each recipient with automatic delivery owns its PTY and checks its inbox independently (§6.9 Recipient PTY delivery). Separate processes coordinate SQLite changes through transactions and complete pane submissions through process-shared file locks. Host-native tools collect native results; a poll consumes every delivery it returns, and deferred actions and native handles remain in host-owned state. Director delivery sends no Escape keypress; a Director profile declaring `bracketed_paste` framing writes the paste markers within the same pane write as the literal (§6.9 Recipient PTY delivery).
+Use a host with process identity and ancestry inspection, local files and advisory locks, Unix-domain sockets, signals and PTYs as specified in §§6.3, 6.5 and 6.9. SQLite must support the exact DDL in §8, foreign keys, JSON operations, transactional writes and `RETURNING`. Database-only operations can run without a live multiplexer or native agent. Apply executable, terminal, role and version checks at the operations that require them.
 
-## 3. Module layout
+## 3. Release inputs
 
-| Concern | Responsibility |
-|---|---|
-| Configuration | Selected database from `--database-url` |
-| Persistence | Connection factory, format diagnosis and the embedded schema |
-| Broker | Typed fleet/member/message/asset records and synchronous transactions |
-| Output | Ordered wire presenters, truncation and capture formatting |
-| Multiplexer | Discovery, pane creation/capture/input/kill and layout compensation |
-| Pane input | Stable OS locks, runner-state gating and durable receipt settlement |
-| Member runtime | Owned PTY transport, typed observations, durable event/inbox transactions and identity-pinned recovery |
-| Notification / receiving | Recipient-owned PTY previews and durable inbox polling |
-| Coding-agent backends | Registry, availability, model/effort validation and spawn argv |
-| CLI | Parse/guard/compose these contracts and emit results |
+Embed the release data offline. For each of `assets/skills/`, `assets/presets/` and `assets/extensions/`, recursively collect files, skipping names beginning with `.` at every depth. Require a readable, nonempty tree with UTF-8 names. Order files by their UTF-8 relative paths with `/` separators and retain their bytes. §6.3 Asset installation defines selection, destinations, existing-file handling and the executable record. Installed files and directories are filesystem state. The version in an installation success line is output.
 
-## 4. Architecture & module dependency graph
+Load the matching `assets/profiles/<backend>.json` as data under §6.9. Use its executable rules for runtime selection and its native screens for §9.3 conformance. §6.7 defines the semantics of the shipped backend configuration and extensions. Embed the SQL in §8 and use the vectors in §9.2 as conformance inputs.
 
-```text
-CLI -> receiving / notification -> broker -> persistence
-       pane input -> multiplexer -> bounded process runner
-CLI -> coding-agent backends -> availability probes
-CLI -> ordered output presenters
-```
+## 4. Process responsibilities
 
-The broker persists/queries typed data. It performs no pane I/O. Multiplexer utilities run processes through one bounded runner; bounded pipe draining and owned-child cleanup remain independent of native command submission. Pane ownership transfers only after a successful member pane spawn, with explicit rollback on every failure path.
+The CLI resolves the invocation and synchronously reads or commits broker state. SQLite serializes competing writes. A commit makes the result durable independently of subsequent output or pane I/O. Multiplexer commands discover placement, manage windows and panes, capture output and dispatch explicit keys. Locks coordinate processes that share a database (§6.5).
+
+Each member runner owns its native child PTY, observes it, accepts control requests and checks that member's inbox. A Director started by `cafleet launch` owns a separate PTY and can service its bound inbox independently. Polling acts directly on the database. The native host controls the effect of submitted input and the continuation of its work. Authored submission evidence, message consumption, authorization and native execution are separate observations.
 
 ## 5. Shared domain model
 
 ### 5.1 Timestamps
 
-Serialize timestamps as fixed-width UTC `YYYY-MM-DDTHH:MM:SS.ffffff+00:00` text with six fractional digits. Compare canonical timestamps lexicographically for SQL ordering/maxima. One write takes one clock reading for every timestamp it stores: `message send` stores one value as `created_at`, `status_timestamp` and a self-send's `notified_at`, `fleet create` one for the fleet, the Director's `registered_at` and its placement, and member registration one for `registered_at` and the placement. Parse only for age/idle arithmetic. Stored-timestamp parsing accepts at least the canonical form and every RFC 3339 `date-time`, including a missing fractional part and any UTC offset spelling; whether it accepts any other text is implementation-defined. Durations/deadlines use monotonic time.
+Write UTC timestamps as fixed-width `YYYY-MM-DDTHH:MM:SS.ffffff+00:00` with six fractional digits. Share one reading across a send's creation, status and self-notification times, a poll's consumed rows, a fleet's creation and Director registration and placement, or a member's registration and placement. Use monotonic time for durations and deadlines.
+
+Order stored timestamps by their text. For age arithmetic parse the selected value as a valid Gregorian date and time with four-digit year, two-digit components, `-` date separators, `T`, `t` or space before the time, and `:` time separators. Accept seconds 00–60, mapping 60 to 59. An optional decimal point requires one or more ASCII digits. Keep the first nine fractional digits, padding on the right with zeros to nanoseconds. Require `Z`, `z` or a signed `HH:MM` offset (00–23 hours, 00–59 minutes, ASCII sign or U+2212 minus). Subtract the offset to obtain UTC. Reject malformed stored values when parsed.
 
 ### 5.2 Core entities
 
-| Entity | Required shape |
+| Entity | Identity and state |
 |---|---|
-| Fleet | ID, name, creation/deletion timestamp, root Director reference and last allocated window ordinal |
-| Member | ID, fleet, name, description, active/deregistered status and registration timestamp |
-| Placement | Member, multiplexer session, window ordinal and column side, window ID/name and pane (all pending until published), mux backend, agent backend and creation time |
-| Message | Sender, integer recipient, exact text, creation and consumption state/timestamp |
-| Asset install | Backend/config-path identity and installation timestamp |
-
-The full column and index declarations are in §8. Records decode required columns with typed errors.
+| Fleet | A database-assigned ID, name, creation time, optional deletion time, root Director and highest allocated window ordinal |
+| Member | A database-assigned ID, fleet, name, description, registration time and status |
+| Placement | One member's registration in a multiplexer and coding-agent backend, with server, session, slot, optional concrete target and creation time |
+| Message | A database-assigned ID, sender, recipient, exact text, creation time, consumption state and timestamp, and private delivery state |
+| Director session | A launch generation with a database and pane identity and at most one fleet binding |
+| Member run | A launch and owner generation with its interactions, events, input operations and diagnostics (§6.9) |
 
 ### 5.3 Enums
 
-A member's `status` is `active` or `deregistered`; a message's `status_state` is `input_required` or `completed`. Unknown required enum strings fail. Supported backend tokens come from their registries.
+Decode the stored domains in §8, including required fields in optional records once present. Unknown required values fail at the read boundary. §6.5 and §6.7 define the multiplexer and coding-agent tokens.
 
 ### 5.4 Member kind discriminator
 
@@ -82,45 +64,45 @@ Derive `director` exactly when `fleets.director_member_id == members.member_id`,
 
 ### 5.5 Recipient and pending placement
 
-Every message has an integer `to_member_id` identifying its inbox owner. Nullable `mux_pane_id` represents pending member creation and documented diagnostics; `mux_window_id` and `mux_window_name` are null exactly when it is, because an overflow window's ID exists only after its creation. Required concrete pane actions fail contextually until all three are patched.
+The integer `to_member_id` identifies one inbox. An active member can receive a message while placement is pending. At registration the placement already has a `window_ordinal` and `column_side`. Publication supplies `mux_window_id`, `mux_window_name` and `mux_pane_id` together. Until then all three are null, the member occupies no concrete slot and a concrete pane action fails with its command-specific error. A Director is registered with a concrete placement.
 
 ### 5.6 Typed records and wire presenters
 
-Broker records carry typed values independently of CLI formatting. Public message records are ordered `message_id, from_member_id, to_member_id, created_at, status_state, status_timestamp, text`. Full JSON remains untruncated; internal notification state stays in storage.
+Read required values before rendering a result. §6.4 defines the public message projection and §6.3 the command wrappers. A completed delivery records consumption independently of work on the message.
 
-## 6. Module specifications
+## 6. Operations
 
 ### 6.1 Persistence & Schema
 
-Schema compatibility and the application identity are specified in §8 Database schema.
+Resolve the plain file path under §6.3 Database selection. Enable foreign keys and a 5000 ms busy timeout on each connection. Bound a timed operation's database waits by its remaining budget. Use the canonical database file for shared lock paths (§6.5).
 
-Connections use SQLite foreign-key enforcement and a normal five-second busy timeout; a bounded operation caps that wait to its remaining budget. The selected file path resolves per §6.3 Database selection, and its canonical database file keys lock-directory construction.
-
-Format validation, schema initialization, incompatible-file refusal and file preservation follow §6.3 Schema-version guard. Every operation that writes the database validates the current format first.
+Classify the selected file under §8 before using application rows. Apply §6.3 Schema-version guard to existing-file operations. Only setup initializes an empty database. A successful format check establishes the application and version, with individual row and field checks still required at read time.
 
 ### 6.2 Broker
 
 #### Fleets
 
-Bootstrap validates the Director's multiplexer server, pane and backend token, then inserts the fleet in a transaction to allocate its ID. A placement factory receives that ID once, names and verifies the Director window (§6.3 `fleet create`), and supplies the placement before the broker inserts the Director and placement and backfills the Director reference. Construct the returned Director from rows read inside the transaction, then commit. The Director placement is ordinal `0`, column `left`; public creation records `cafleet-<fleet_id>-0`, and the fleet starts with `last_window_ordinal` `0`. The current session remains the Director; no pane split or process launch occurs.
+For a live-fleet check, require the fleet row, reject a non-null `deleted_at`, then require an active Director row belonging to that fleet. A command that needs a placement also validates the placement.
 
-List, show and delete follow §6.3 `fleet list`, `fleet show` and `fleet delete`; deletion preserves messages, and repeat deletion returns zero newly deregistered members.
+After §6.3 `fleet create` verifies the caller, begin a transaction and insert the fleet to allocate its ID. Perform the launch binding checks, window naming and context confirmation in the order given there. Insert the active root Director and concrete placement at ordinal `0`, column `left`. Backfill `director_member_id`, read back the result inside the transaction and commit. The original pane stays with the Director. §6.3 defines the effects of failure on the window and transaction.
+
+At final fleet deletion, in one immediate transaction clear the launch binding and its samples, set `deleted_at` only if null, deregister remaining active members and delete all the fleet's placements. Keep messages and runtime history. A repeated deletion counts zero new deregistrations. §6.3 `fleet delete` defines the earlier per-member commits and partial outcomes.
 
 #### Members
 
-Registration requires a live fleet and active valid root Director. Insert the member and pending placement atomically, recording the chosen slot's `window_ordinal` and `column_side` with a null window ID, window name and pane (§6.5 Fleet window layout). A new-window choice advances the fleet's ordinal in the same transaction with `UPDATE fleets SET last_window_ordinal=<new> WHERE fleet_id=<fleet> AND last_window_ordinal=<read>`; the fleet layout lock makes a mismatch impossible, so a changed-row count other than 1 rolls the transaction back and fails creation with the ordinal invariant error (§6.3 Error Messages). Creation owns compensation for later prompt/spawn/patch failures. Root Director individual deletion fails. Member deletion locks its concrete pane and the fleet layout, kills the pane and deregisters it; a pending member requires no concrete pane lock.
+Under the fleet layout lock, choose a slot (§6.5 Slot selection). Require a live fleet and insert the active member and pending placement atomically with the launch intent (§6.9 Runner boundary and creation transaction). For a new window, advance `last_window_ordinal` in that transaction conditional on the fleet ID and previously read ordinal. Require exactly one changed row or roll back with the §6.3 ordinal invariant error. Later compensation preserves a committed ordinal.
 
-Slot occupancy counts the fleet's active members with a concrete placement by `window_ordinal` and `column_side`, excluding the Director row; a pending placement holds no slot (§6.5 Fleet window layout).
+Deregistration changes an active ordinary member's status to `deregistered` and removes its placement in one transaction. Individual deletion of the root Director fails. §6.3 `member delete` specifies pending deregistration and the locks, revalidation and shutdown required for a concrete pane.
 
-Roster reads active members of live fleets, derive kind (§5.4 Member kind discriminator) and include nullable activity. Activity is the maximum sent, received and consumption timestamp (`last_consumed`); `idle` is the elapsed seconds since the latest known activity, truncated to an integer, and null is the correct state without activity. Detailed views retain registration, description and placement data. Placement mutations acquire the same pane input locks as input writers. Required Director/placement/enum corruption fails rather than producing placeholder values.
+Read the active roster in ascending member ID order. For each member take the maximum sent and received `created_at` separately, and the maximum received `status_timestamp` among completed messages as `last_consumed`. Select the lexicographically greatest non-null value across these fields before parsing it. Without activity, `idle` is null. Otherwise reject an invalid selected timestamp, clamp future activity to zero and truncate elapsed seconds to an integer.
 
 #### Messaging
 
-Send requires active sender/recipient in the same live fleet and persists exact text. Every individual fan-out send commits independently; keep already committed IDs when another recipient fails. Poll selects every incoming `input_required` message by descending status timestamp/message ID and completes exactly those rows in the same write transaction (§6.3 `message poll`), which removes their notification eligibility (§6.4 Persisted shape). Show requires existence and changes no state.
+For each send, begin an immediate transaction. Require an active sender, a live sender fleet, an active destination and then equal fleet IDs, in that order. Insert exact text with `input_required` and the timestamps of §5.1. Self-sends start notified. Commit before reporting the ID. Each send commits independently. SQLite serializes the inserting transactions, so increasing committed `AUTOINCREMENT` message IDs give commit order.
 
-Message ID order is commit order. `messages.message_id` is `AUTOINCREMENT`, allocated inside the inserting write transaction, and SQLite serializes writers, so a message with a larger ID always commits after every message with a smaller ID.
+For poll, begin an immediate transaction and require an active member. Select its `input_required` IDs by descending `status_timestamp`, breaking ties by descending `message_id`. In that order, update each still-pending row to `completed` with one shared consumption time and collect the updated records. Commit before returning. Competing polls consume disjoint sets. Show reads one existing message without changing it.
 
-Select the oldest pending, unnotified message by `(created_at, message_id)` for the active recipient. Stamp self-sends at insertion. Revalidate the recipient, placement, ownership and pending head at the first payload byte. Settle against the original recipient and typing reservation (§6.9 Recipient PTY delivery).
+The preview head is the recipient's first `input_required` row with null `notified_at` in ascending `(created_at, message_id)` order. The typing reservation does not change this selection. §6.9 Recipient PTY delivery governs revalidation, settlement and races with poll.
 
 #### Broker errors
 
@@ -153,7 +135,7 @@ Preserve the validation boundary and explicit cause. Missing member/message, ina
 
 #### Database selection
 
-The global option `--database-url <url>` selects the SQLite database. It is accepted before or after the subcommand, so a prefix allow rule such as `Bash(cafleet message *)` matches `cafleet message poll 7 --database-url <url>`. The option may appear once on each level of the command path: after `cafleet`, after a command group such as `fleet`, and after the leaf subcommand. A repeat on one level is a parse error (exit 2); when several levels carry it, the deepest level's value wins, so `cafleet --database-url A fleet list --database-url B` selects `B`. Omitted, the default `sqlite:///` + `~/.local/share/cafleet/cafleet_<VERSION>.db` applies, `<VERSION>` being the release version (§7.6), e.g. `0.31.1`.
+The global option `--database-url <url>` selects the SQLite database. Allow one occurrence per level of the command path: after `cafleet`, after a command group such as `fleet`, and after the leaf subcommand. A repeat on one level is a parse error (exit 2). When several levels carry the option, use the deepest level's value. For example, `cafleet --database-url A fleet list --database-url B` selects `B`. When the option is omitted, use `sqlite:///` plus `~/.local/share/cafleet/cafleet_<VERSION>.db` with `<VERSION>` set to the running release version (§7.6).
 
 The default expands HOME once, before any command runs, `setup` and `doctor` included. An unset `HOME` fails with `HOME is not set; cannot derive the default database path` and a `HOME` that is not valid UTF-8 with `HOME is not valid UTF-8; cannot derive the default database path`, both exit 1; an explicit `--database-url` reads no `HOME` for selection. `member create` still reads `HOME` to decide whether `{database_url}` renders `default` (§ Spawn-prompt substitution), after the native version probe and before the placeholder check, failing with the `HOME` errors above. Building or re-validating a runtime event with a Director action also reads `HOME` for the same default database decision, even with an explicit `--database-url` (§6.9 Persistence, notification and read interfaces).
 
@@ -172,7 +154,7 @@ Argument parsing completes before any other step (§ Validation order):
 - `-h` and `--help` print help on any command; `cafleet help [COMMAND…]` prints the same help as `cafleet COMMAND… --help`. Help, `--version` and `-V` write to stdout, exit 0 and open no database.
 - `--opt=value` and `--opt value` are equivalent, except that a separate value starting with `-`, other than `-` itself, is read as an option unless it follows `--` (a parse error such as `--from-member-id -1` or the positional `message show -5`), while the `--opt=value` form passes it to the command (`--lines=-5` reaches § Capture windowing).
 - An integer ID accepts an optional leading `+` and leading zeros (`+5` names 5 and `007` names 7); a value outside the 64-bit signed range is an invalid-value parse error.
-- An option or flag given twice on one command level (for example `--json --json`) is a parse error; `--database-url` follows § Database selection.
+- A singleton option or flag given twice on one command level (for example `--json --json`) is a parse error. Apply the per-level rule in § Database selection to `--database-url`. Each `setup --coding-agent` occurrence accepts one or more values, and the option can recur.
 - `cafleet` with no arguments, and a command group with nothing after its name (for example `cafleet fleet`), writes that command's help to stderr and exits 2; a group followed only by options, such as `cafleet fleet --database-url URL`, is a parse error.
 - `__member-run` is a hidden subcommand absent from help; it runs only as the runner a `member create` launches (§6.9 Runner boundary and creation transaction).
 - Every other parse error writes nothing to stdout and exits 2. Its first stderr line begins with `error: ` and names the offending argument (§6.3 Error Messages); the rest of its text is implementation-defined.
@@ -183,12 +165,21 @@ Argument parsing completes before any other step (§ Validation order):
 
 | Option | Help shows | Source |
 |---|---|---|
-| `--coding-agent AGENT` on `fleet create`, `member create` and `setup` | Possible values: `claude`, `codex`, `opencode` | `CodingAgent` in `src/coding_agent/mod.rs` |
+| `--coding-agent AGENT` on `fleet create`, `member create` and `setup` | Possible values in registry order | §6.7 Registry resolution |
 | `member create --permission-mode MODE` | Each backend's accepted modes and its omitted default, in backend registry order, as `BACKEND: MODE, MODE (default MODE)` joined by `; ` | The backend policy catalog (§6.9 Launch policy and capability registry) |
 | `permission respond --decision` | Its possible values | The decision enum of §6.3 Permission commands |
 | `input reconcile --disposition` | Its possible values | Its command enum |
 
-An invalid value for an option with possible values exits 2 with a usage error that lists those values. `member create` resolves its backend at run time, so a `--permission-mode` value outside that backend's catalog keeps its run-time usage error `--permission-mode for BACKEND must be one of CHOICES (got 'VALUE')`, also with exit 2. Help reads `Launch-only native permission policy for the resolved backend — claude: default, manual, dontAsk, acceptEdits, auto, bypassPermissions, plan (default auto); codex: on-request, never, approve-for-me (default approve-for-me); opencode: cafleet, cafleet-ask (default cafleet-ask)`.
+An invalid value for an option with possible values exits 2 with a usage error that lists them. `member create` resolves its backend at run time. For an invalid `--permission-mode`, exit 2 with `--permission-mode for BACKEND must be one of CHOICES (got 'VALUE')`. Render `CHOICES` by joining that backend's ordered registry sequence with `, `, and render `VALUE` as supplied. For help, start with `Launch-only native permission policy for the resolved backend — ` and append the clauses in the table above, using the same choice order for each backend.
+
+For `member exec`, use the usage body `cafleet member exec [OPTIONS] <MEMBER_ID> <COMMAND|--file <PATH>>`. Append this help text to `launch`:
+
+```text
+Example
+  cafleet launch -- codex --model MODEL
+
+After registration, a preview waiting behind an unchanged chat draft for 10 minutes can be appended and submitted with the draft. Keep private notes outside the editor. Automatic Enter requires an exact match with the expected text.
+```
 
 #### Output shapes
 
@@ -226,7 +217,7 @@ Rows are in ascending `member_id`. Text starts with the heading `N members:` for
 ```text
 2 members:
   member_id  name           kind      backend   window         pane_id  idle
-  8          director       director  claude    main           %3       12s
+  8          Director       director  claude    cafleet-3-0    %3       12s
   9          drafter        member    claude    cafleet-3-1    %12      5s
 ```
 
@@ -269,15 +260,11 @@ Prefix rules such as `Bash(cafleet message *)` cover broker operations, includin
 Ask entries for the Director's pane-input prefixes follow §6.7 Claude permission posture, which states the permission-profile contract.
 `cafleet permission respond` runs under the Director host's effective policy after its request-specific decision and bypasses no ask, deny or managed rule. Ordinary member role authority covers broker reception and evidence routing, while the Director owns permission responses.
 
-#### Message Body Truncation
-
-CLI text output truncates only message bodies, to a fixed 200 codepoints per §6.4 Text-mode projection; `--json` carries full bodies, pane captures preserve their complete content, and pane notification lines follow §6.5 Push notifications.
-
 #### Text bodies (positional `TEXT` / `--file`)
 
-Send and member creation require exactly one positional body or `--file PATH`; `--file -` reads UTF-8 stdin. Preserve exact nonblank body text. A text is **blank** when every scalar in it has the Unicode `White_Space` property, the empty text included; every command that refuses blank text uses this definition. Missing/both sources or a blank positional body exit 2; blank file/stdin sources and file-read errors exit 1 with the authored diagnostics below (§6.3 Error Messages). A `--file <path>` read error appends ` (<io error>)` to its message, and a stdin read failure is `--file -: <io error>`. A closed standard input reads as empty, so `--file -` then fails with `--file -: stdin is empty.`
+Send, member creation and native exec require exactly one positional body or `--file PATH`. Missing or conflicting sources are parse errors. Read `--file -` from stdin and decode file and stdin bytes as UTF-8. All three commands exit 1 for read and decode failures (§ Error Messages). A closed stdin supplies zero bytes.
 
-`member prompt` takes one positional line. Native exec has the separate command contract (§6.3 `member exec`).
+A text is **blank** when every scalar has the Unicode `White_Space` property, including empty text. For send and member creation, preserve the exact nonblank text. A blank positional body exits 2 with `text may not be empty.`. A blank file exits 1 with `--file <path>: file is empty.`. Blank stdin exits 1 with `--file -: stdin is empty.`. Exec validates its source as one native command line (§ `member exec`). Prompt takes one positional line.
 
 #### Validation order
 
@@ -285,49 +272,11 @@ Each command applies its checks in the order below. The first failing check deci
 
 1. Argument parsing (§ CLI parse rules); a parse error exits 2.
 2. Without `--database-url`, the default database derivation (§ Database selection); a `HOME` error exits 1.
-3. `member press` only: key validation (§ `member press`), exit 2.
-4. The database URL form (§ Database selection), opening the database and the schema-version guard (§ Schema-version guard), exit 1. `setup` and `doctor` replace steps 4–7 with their own sections. A `member press` failure here appends the line `keys were not dispatched to member <id>.`, and a permission command's failure appends its context line (§ Error Messages).
+3. For `member press`, validate keys (§ `member press`). For `launch`, resolve the backend and validate the native argv (§ `launch`). Either command exits 2 on validation failure.
+4. Validate the database URL (§ Database selection), classify the database and open and revalidate the invocation connection (§ Schema-version guard). Failures exit 1. `setup`, `doctor` and `__member-run` use their own storage entry paths. A `member press` failure here appends `keys were not dispatched to member <id>.`. A permission command's failure here appends its context line (§ Error Messages).
 5. The Director-only command guard (§ Director-only command guard), exit 1.
 6. `member exec` only: the command line from its inline or `--file` source (§ `member exec`), exit 2 for an invalid line and exit 1 for a `--file` error.
-7. The command's own checks, in the order its list below gives; a command without a list performs its subject lookups in its own section's order.
-
-`message send`:
-
-1. The body source (§ Text bodies).
-2. The sender is an active member (`Sender member not found or not active: <from-member-id>`).
-3. The sender's fleet is live (`fleet <fleet-id> is deleted`, then `fleet <fleet-id>'s root Director (member <id>) is not active.`).
-4. The recipient is an active member (`Destination member not found: <to-member-id>`).
-5. Both are in the same fleet.
-
-`member prompt` and `member exec`:
-
-1. `member prompt` only: the text line (§ `member prompt`), exit 2.
-2. The target is an active member (`Member <member-id> not found`).
-3. The root Director refusal (§ `member prompt`, § `member exec`).
-4. The pending-placement refusal (§6.3 Error Messages).
-5. The runner submission (§ Member targeting and key delivery).
-
-`member press`:
-
-1. The target is an active member, and the multiplexer recorded for its fleet's Director is supported and on `PATH` (§6.5 Backend selection).
-2. The root Director refusal, then the pending-placement refusal.
-3. Termination deferral (§6.5 Termination during pane input), the pane input lock, the key-target check and the placement revalidation (§ `member press`).
-
-`member create`:
-
-1. The fleet exists (`fleet '<fleet-id>' not found.`) and is not deleted (`fleet <fleet-id> is deleted`).
-2. Without `--coding-agent`, the live-fleet guard and the Director's recorded backend.
-3. `--model`, then `--effort` (§6.7 Model selection; §6.7 Reasoning effort), exit 2.
-4. `--permission-mode` (§ Help text), exit 2.
-5. The body source (§ Text bodies), exit 2.
-6. The fleet layout lock (§ `member create`), then termination deferral (§6.5 Termination during pane input).
-7. The Director placement (`fleet <fleet-id> has no recorded Director placement; re-create the fleet with 'cafleet fleet create'.`), then the recorded multiplexer backend and its binary on `PATH` (§6.5 Backend selection).
-8. Backend availability: the backend's config-dir resolution (§ Config-dir resolution), its binary on `PATH`, then the OpenCode agent preset when selected (§ `member create`).
-9. Slot selection (§6.5 Slot selection); a slot-selection error therefore follows every availability error.
-10. The bounded native version probe (§6.9 Native version probe), which only warns.
-11. Spawn-prompt placeholders (§ Spawn-prompt substitution), exit 2, then the `{database_url}` requirement of a non-default database.
-12. The forwarded config-location variable (§ Member environment), the runtime artifact paths (§6.9 Runner boundary and creation transaction), the working directory and the launch nonce.
-13. Registration, whose live-fleet guard runs here when step 2 did not run it, then the steps of § Creation failure compensation.
+7. Perform the checks in the command's own section, in the stated order.
 
 #### `cafleet setup` — Onboarding and Schema Management
 
@@ -346,11 +295,11 @@ Every surface that installs to or checks a backend's user-level config directory
 | opencode (skills) | `~/.config/opencode` (fixed discovery path) | `<base>/skills` | — |
 | opencode (preset) | `$OPENCODE_CONFIG_DIR`, else `~/.config/opencode` | — | `<base>/agents/cafleet.md`, `<base>/agents/cafleet-ask.md` |
 
-OpenCode discovers skills only at the fixed path but loads agent definitions from `OPENCODE_CONFIG_DIR`, so only its presets follow the variable.
+OpenCode discovers skills at the fixed path. Its agent presets, plugin and executable record follow the base resolved from `OPENCODE_CONFIG_DIR`.
 
 **Validation.** A set variable must hold an absolute path; any other value (the empty string, a relative path, a literal unexpanded `~/…`) fails at resolution time with exit 1 and `Error: <VAR> must be an absolute path (got '<value>')`. A set config-location variable or `HOME` whose value is not valid UTF-8 fails at the same point with exit 1 and `Error: <VAR> is not valid UTF-8` instead of selecting the default.
 
-Validation is lazy: a site reads and validates a variable only when it resolves that backend's directory. `setup` alone reads `HOME` once after its database preparation and before its first backend, whatever the config-location variables hold, and an unset `HOME` fails with `Error: HOME is not set`, exit 1. `cafleet setup --coding-agent claude` with an invalid `CODEX_HOME` succeeds because the selector resolves only the targeted agent's directory; plain `cafleet setup` resolves each backend in registry order, so an invalid variable stops installation at that backend. `member create` resolves only the selected backend's directory during its availability check and forwards the validated value into the member environment (§6.3 Member environment). `doctor` reports a per-agent resolution error as that agent's `<agent>.configuration` check instead of aborting (§6.3 `cafleet doctor` — Environment Diagnosis).
+Read each backend's variable when resolving its directory. After database preparation, setup reads `HOME` before installing any selected backend, including when all selected backends have config overrides. The member availability check reads `HOME` before resolving its selected backend, then launch forwards the validated backend variable (§6.3 Member environment). Doctor reads `HOME` for backend checks and reports resolution failures in `<agent>.configuration` (§6.3 `cafleet doctor` — Environment Diagnosis). An unset `HOME` at this configuration boundary yields `HOME is not set`. Database URL selection has its own HOME check (§ Database selection).
 
 ##### Asset installation
 
@@ -371,25 +320,37 @@ Each agent's presets and extensions, where they exist, are static files embedded
 | codex | `assets/presets/codex/cafleet.rules` → `<codex base>/rules/cafleet.rules` | — | — |
 | opencode | `assets/presets/opencode/cafleet.md` → `<preset base>/agents/cafleet.md`; `assets/presets/opencode/cafleet-ask.md` → `<preset base>/agents/cafleet-ask.md` | `assets/extensions/opencode/cafleet.ts` → `<preset base>/plugins/cafleet.ts` | `<preset base>/plugins/cafleet.executable` |
 
-Existing targets are deleted before their replacements are written; a symlink target is unlinked as an entry, keeping its referent. Unrelated skills and plugins remain untouched.
+Select skills by the sorted paths `<skill>/SKILL.md` directly below `assets/skills/` (§3). Require at least one. For each selected root, remove its installed entry, then copy every embedded file below that root in path order, creating parent directories as needed. For each preset, extension file and executable record, create its parent directories and remove the target before writing. Remove a directory recursively, unlink a file or symlink without following the final link and accept an absent target. Leave unrelated entries intact. A later write to the same target replaces the earlier one. On failure stop with completed writes and removals intact.
 
 `<preset base>` is the opencode preset base (`$OPENCODE_CONFIG_DIR`, else `~/.config/opencode`). Setup runs no backend command, so it needs no backend executable on `PATH`. Extension files are embedded verbatim, so the embedded bytes equal the installed bytes.
 
-The *executable record* is a one-line file holding the absolute path of the running `cafleet` executable as the OS reports it (Linux: the target of `/proc/self/exe`, macOS: the kernel-reported image path), with every symbolic link resolved. Setup writes it after the plugin. OpenCode discovers only plugin modules and directories, so it leaves the record for the CAFleet plugin to read. The record is generated by setup and checked for usability rather than byte equality. The plugin executes the recorded path.
+The *executable record* is a one-line file holding the absolute path of the running `cafleet` executable as the OS reports it (Linux: the target of `/proc/self/exe`, macOS: the kernel-reported image path), with every symbolic link resolved and one final LF. Resolution failure uses the extension error below with cause `cannot resolve the running cafleet: <io error>`. Setup writes it after the plugin. OpenCode discovers only plugin modules and directories, so it leaves the record for the CAFleet plugin to read. The record is generated by setup and checked for usability rather than byte equality. The plugin executes the recorded path.
 
 Skills-operation errors retain `failed to install skills into <skills_dir>: <error>`, preset-operation errors `failed to install preset into <target>: <error>`, and extension-operation errors, including the executable record, `failed to install extension into <target>: <error>`. A failure on any preset or extension step fails setup.
 
-Setup prints each success line after its operation completes: the skills line, which lists the skill names in bytewise order of their full relative paths, one preset line per installed preset target in install order, then one extension line per extension target once the target and its executable record are written. Claude prints the skills line, Codex adds its preset line, and OpenCode prints its preset and extension lines:
+Setup writes success lines to stdout. Print the skills line after copying all skills, listing in bytewise relative-path order the top-level directories with a `SKILL.md`. Print each preset line in installation order after writing its target. Print extension lines in installation order after writing the extension files and the executable record.
 
 ```
-<agent>: installed cafleet-design-doc, cafleet (v<version>) -> <skills dir>
+<agent>: installed <skill names joined by ", "> (v<version>) -> <skills dir>
 <agent>: installed preset (v<version>) -> <target>
 <agent>: installed extension (v<version>) -> <target>
 ```
 
 #### Schema-version guard
 
-Every fleet, member, message, event, input and permission command validates the current format before any other database read or write. Setup, doctor and every guarded command share the §8 compatibility diagnosis. A WAL-mode preflight uses a read-only WAL index to classify a committed snapshot, leaving the selected database and its SHM index bytes intact. When the database has no WAL, the preflight reads the main file under a shared lock and confirms that no WAL appeared during the read. A WAL without an accessible index is inspected on a private copy, retried within the inspection deadline when either source changes while copying. After a current result, the invocation revalidates the live connection and applies normal SQLite locks. Setup also opens a live connection to initialize an empty selection. Setup initializes a missing file, or an empty SQLite file with identity zero and no user tables (§8 compatibility diagnosis, `Empty` row), with the embedded schema atomically; every other guarded command refuses such a file with `no cafleet database; run 'cafleet setup'`. Every other populated or identified file, including one recorded by another cafleet version and a file SQLite reports as not a database, fails before database mutation, asset installation or asset-install recording with `database format is incompatible at 'PATH'; choose an empty database path and run 'cafleet setup'.` `PATH` and `<path>` in these errors, and in doctor's `cafleet <VERSION> at <path>`, are the URL's path as written, so a relative URL stays relative. Preserve database open/read causes, incompatible file bytes and existing sidecars: a path whose existence cannot be checked fails with `cannot inspect database at '<path>': <io error>`, an open failure with `failed to open database at '<path>': <cause>` and a connection-setting failure with `failed to apply connection PRAGMAs: <cause>`, all exit 1. Every other SQLite failure, here and in every later database operation, is `database error: <cause>`, exit 1, with `<cause>` implementation-defined. Doctor reports the classification rather than blocking, completing its other read-only diagnostics even when the database is unavailable.
+Use the §8 classifier for setup, doctor and every invocation that opens an existing database, including `launch`. Classify a committed snapshot before reading application rows. Use a read-only WAL index when available. Without a WAL, read the main file under a shared lock and confirm that no WAL appeared. With a WAL but no accessible index, inspect a private copy, retrying within the inspection deadline if either source changes during copying. Preserve the database and existing sidecars during preflight.
+
+Revalidate a current file on the live connection under normal SQLite locking. Setup also accepts a missing or empty selection and initializes it atomically (§8). Other guarded commands reject it with `no cafleet database; run 'cafleet setup'`. Reject an incompatible file before mutation or asset installation with `database format is incompatible at 'PATH'; choose an empty database path and run 'cafleet setup'.` Doctor reports the classification and continues independent checks.
+
+Use the path as written in the URL for these diagnostics and doctor's `cafleet <VERSION> at <path>`. Preserve the cause and exit 1 on failure.
+
+| Failure | Message |
+|---|---|
+| Path inspection | `cannot inspect database at '<path>': <io error>` |
+| Open | `failed to open database at '<path>': <cause>` |
+| Connection settings | `failed to apply connection PRAGMAs: <cause>` |
+| Schema initialization | `database initialization failed: <cause>` |
+| Other SQLite errors, including later operations | `database error: <cause>` |
 
 `--help` renders at parse time and exits before any command body runs, so neither group-level help (`cafleet fleet --help`) nor subcommand help (`cafleet fleet create --help`) triggers the guard; both print help and exit 0 even under a missing database.
 
@@ -399,14 +360,14 @@ Every fleet, member, message, event, input and permission command validates the 
 
 `cafleet fleet create --name NAME --coding-agent AGENT [--pane PANE_ID [--mux-server SERVER]] [--json]`
 
-`fleet create` and `doctor`'s `multiplexer` and `multiplexer.caller_pane` rows are the only surfaces that read the caller's multiplexer environment, and both verify the caller's pane against its process ancestry (§ Caller pane verification). Require the selected backend token, then resolve each input, first match wins:
+The caller multiplexer environment is read by `fleet create`, `launch` and the multiplexer checks of `doctor`. For bare fleet registration, resolve each input using the first applicable source:
 
 | Input | Source |
 |---|---|
 | Backend | With `--pane`, its ID form (§ `--pane` ID form); else `TMUX`/`HERDR_ENV` auto-detection (§6.5 Backend selection) after the shared-server check, where a detection failure exits 1 with `cafleet fleet create must be run inside a tmux or herdr session` |
 | `mux_server` (tmux) | `--mux-server`; else everything before the last two commas of a non-empty `TMUX`, so a socket path containing `,` is kept whole; else `env -u TMUX tmux display-message -p '#{socket_path}'` (the default server). With `--pane`, these environment sources apply only when the detected backend equals the pane's (§ `--pane` ID form) |
 | `mux_server` (herdr) | `--mux-server`; else a non-empty `HERDR_SESSION`; else the `herdr session list` row whose socket equals `HERDR_SOCKET_PATH`; else `default`. With `--pane`, these environment sources apply only when the detected backend equals the pane's (§ `--pane` ID form) |
-| Director pane | `--pane`, an operator assertion checked only for existence on the chosen server; else a non-empty `TMUX_PANE` (tmux) or `HERDR_PANE_ID` (herdr), verified against the caller's process ancestry (§ Caller pane verification) |
+| Director pane | `--pane`, checked for existence on the chosen server; else a non-empty `TMUX_PANE` (tmux) or `HERDR_PANE_ID` (herdr), verified against the caller's process ancestry (§ Caller pane verification) |
 
 Read the pane on the chosen server — `tmux -S <server> display-message -p -t <pane> '#{session_name}|#{window_id}|#{pane_id}'` or `herdr --session <server> pane current --pane <pane>` — to resolve its concrete session, window and pane IDs (§6.5 Multiplexer context). tmux prints `||` and exits 0 for a missing pane, so a reply with an empty field, or whose `pane_id` differs from the requested pane, means the pane was not found. Target resolution and this initial pane-context read precede registration and naming. `cafleet doctor` reads only pane context and process information. Each failure below exits 1 before any write:
 
@@ -424,7 +385,7 @@ Read the pane on the chosen server — `tmux -S <server> display-message -p -t <
 | `--pane` | `The Director's pane; its tmux %N or herdr <workspace>:<pane> form selects the multiplexer [default: the caller's TMUX_PANE or HERDR_PANE_ID, verified against the caller's process ancestry]` |
 | `--mux-server` | `The Director's tmux socket path or herdr session [default: the caller's server on the pane's multiplexer]` |
 
-`--pane`, optionally with `--mux-server`, is the only override of caller pane verification.
+First read the caller's multiplexer environment, walk the process ancestry and discover a launch (§ Director launch discovery). On the wrapped route, use the launch's recorded pane and server. A supplied `--pane` or `--mux-server` must equal the recorded value, or fail with `cafleet fleet create placement does not match cafleet launch`. On the bare route, resolve the explicit target or verify the environment pane (§ Caller pane verification). After resolving the target on either route, require a complete walk before reading the concrete pane context. On the wrapped route, require the resolved backend and concrete context to match the launch, or fail with `cafleet fleet create pane context does not match cafleet launch`. Reverify the recorded pane against ancestry, propagating probe errors and failing on refusal with `cafleet fleet create cannot verify cafleet launch pane`.
 
 Registration follows the §6.2 Fleets bootstrap transaction. After allocating the fleet ID, overwrite the resolved Director window/tab name with `cafleet-<fleet_id>-0` through the Rename window operation, read it back and require exact equality (§6.5 Backend operations). Re-read the Director pane context and require the original session, window ID and pane ID. Record the canonical name as `mux_window_name`, construct the result before commit, and emit success only after confirmed commit. The Director has `name="Director"` and `description="Root Director for this fleet"`; its pane title/label retains its current value.
 
@@ -447,11 +408,11 @@ fleet create naming attempt: fleet_id=<fleet-id> backend=<backend> server=<quote
 
 Applied names remain after a failure, crash or fleet deletion, and the Director pane keeps running. The rename and database commit are separate operations: a crash can leave a changed name without registration, or committed registration without delivered output. An output error after confirmed commit preserves registration and the name. Existing fleets keep their recorded names, and subsequent user renames leave placement snapshots unchanged.
 
-Run `fleet create` from the coding-agent session declared by `--coding-agent`. A bare session receives messages through `message poll`.
+A bare Director reads its inbox with `message poll`. On the wrapped route, recheck the live, unbound session (§ Director launch discovery) inside the registration transaction before naming and again after verifying name and context. Then compare-and-set the binding from null to the new fleet ID. If the conditional update changes a row count other than one, fail with `cafleet launch binding changed during registration`. Failed registration leaves the binding governed by the transaction result. After an error with naming attempted, reread the binding. A committed binding appends `cafleet launch is bound to fleet ID director=DIRECTOR_ID; inspect 'cafleet fleet list' before retrying`. An unreadable binding appends `cannot confirm registration: CAUSE; check 'cafleet fleet list' with the selected database`. Put these lines before the naming-attempt diagnostic.
 
 ##### `launch`
 
-Use `cafleet launch [--database-url URL] -- <agent> [<native-args>...]` with the existing database selector. Require an interactive outer terminal and a verified concrete tmux or herdr pane before taking terminal ownership. Use the launch directory and the operator's native configuration and permission policy. Resolve the backend executable directly, parse the initial grammar below, and construct native argv without a shell.
+`cafleet launch [--database-url URL] -- AGENT [NATIVE_ARGS...]` resolves AGENT from the backend registry. An unknown token exits 2 with `unknown coding agent 'AGENT'`. Construct native argv from the accepted argument grammar and forward the accepted tokens in their supplied order after the backend prefix.
 
 | Agent | Native argv and accepted arguments after the agent name |
 | --- | --- |
@@ -459,23 +420,23 @@ Use `cafleet launch [--database-url URL] -- <agent> [<native-args>...]` with the
 | Codex | `codex --no-daemon` followed by optional `--model MODEL`, or `codex --no-daemon resume (--last \| SESSION_ID)` followed by optional `--model MODEL`. Use `--no-daemon` on both paths so native tool calls stay in the session-local ancestry (SPEC §6.7). |
 | OpenCode | `opencode mini --standalone` followed by optional `--model PROVIDER/MODEL` and an optional resume selector (`--continue` or `--session SESSION_ID`). Use the native default agent and installed CAFleet goal plugin. |
 
-Each named option appears at most once. `--model`, `--resume` and `--session` take one nonempty token that does not start with a hyphen. The other listed options take zero values. Accept long, separate-token forms only. For Codex resume, require `resume` first, then either `--last` or one nonempty session ID that does not start with a hyphen, then the optional model pair. Accept Claude and OpenCode listed options in either order. A positional prompt, unknown option, conflicting resume selectors or mode-changing argument exits 2 before terminal takeover.
+Each named option appears at most once. `--model`, `--resume` and `--session` take one nonempty token that does not start with a hyphen. The other listed options take zero values. Accept long, separate-token forms only. Accept Claude and OpenCode options in either order. An argument outside this grammar exits 2 with `unsupported interactive arguments for AGENT (use --model MODEL or a native resume selector)`. Model values then follow §6.7 Model selection when the parser encounters the model pair.
 
-For a non-default database, use the same URL at setup, launch, registration and poll. For example, in a tmux or herdr shell, initialize with `cafleet setup --database-url sqlite:////tmp/director-example.db`, then launch with `cafleet launch --database-url sqlite:////tmp/director-example.db -- codex`. When a fleet is needed, ask the native agent to run `cafleet fleet create --name example --coding-agent codex --database-url sqlite:////tmp/director-example.db` through its regular command tool. Use the returned Director member ID for manual polling from that tool or another shell. If the returned ID is 42, run `cafleet message poll 42 --json --database-url sqlite:////tmp/director-example.db`.
+After argv validation, open the selected database through the schema-version guard. Then:
 
-Reuse the Unix PTY, raw-terminal guard, child process identity, resize propagation and bounded relay from the ordinary runner. The wrapper owns the PTY master, relays terminal input and replies, and forwards native output byte-for-byte while parsing it locally. Native dialogs, trust, approvals, goals and session history remain under the native client. The wrapper exposes neither an ordinary member run nor an input control socket.
+1. Require terminal stdin and stdout, or fail with `cafleet launch requires interactive stdin and stdout`.
+2. Resolve AGENT's executable on PATH, or fail with `binary AGENT not found on PATH`. Use its path as argv[0], or fail with `native executable path is not UTF-8`. Probe its native version with a three-second bound (§6.9 Native version probe) and emit any warning to stderr.
+3. Duplicate stdin, read its terminal size, and resolve the working directory. Read the caller's multiplexer environment and require a complete ancestry walk (§ Director launch discovery). Scan for wrappers and fail with `nested cafleet launch sessions are unsupported` if a single verified wrapper exists. Verify the env pane through § Caller pane verification, substituting `cafleet launch` for `cafleet fleet create` in that failure text. Read the concrete pane context, or fail with `Director pane disappeared during launch` if the selected pane no longer exists.
+4. Publish the unbound launch identity. Select the Director profile using §6.9 Director PTY capability. Without a usable profile, write `Director delivery unavailable for this native version. Use cafleet message poll.` to stderr and continue with manual polling.
+5. Prepare the Unix PTY relay, install signal handlers and enter raw mode. Spawn the resolved argv directly, using the launch directory, terminal size and the inherited environment. Record the native process generation. A publication failure aborts the relay while the child is alive. Relay native output byte-for-byte, parsing it locally, and relay outer input, replies and resize to the owned PTY. The native client owns its dialogs, trust, approvals, goals and history. The launch uses its own session record and has no ordinary-member input control socket.
 
-Store launch discovery in the selected SQLite database. Pin the launching executable’s device and inode as `executable_identity`. Use `director_sessions` with `session_id` (random 128-bit primary key), `runner_pid` and `runner_started_at` (the existing process-generation identity, unique as a pair), nullable `native_pid` and `native_started_at` (both present or both absent), `coding_agent`, `mux_backend`, `mux_server`, `mux_session`, `mux_pane_id`, and nullable unique `fleet_id` referencing `fleets`. Use the existing process and placement field types. Store `database_identity` as the existing runtime identity JSON containing the canonical path, device, inode and instance ID, captured when opening the selected file and checked against the live file thereafter. Publish the unbound row before native spawn and record the native generation immediately after spawn. A missing native generation means the launch is starting. A dead runner or replaced process generation is ineligible even when its row persists.
+Insert a `director_sessions` row (§8) with the runner's PID and start identity, `executable_identity` as decimal `device:inode` of the running CAFleet executable, the coding agent and the resolved mux backend, server, session, window ID and pane ID. Use the §6.9 database identity JSON (canonical path, device, inode and instance ID). Let SQLite generate the session ID. Initially the fleet and native process pair are null. Publish the child's PID and start identity together on the same session while the pair is absent. Apply zero SQLite busy wait during relay.
 
-Walk process ancestry for every `fleet create`, including explicit placement. Read kernel argument vectors with original token boundaries (NUL-delimited process argv on Linux and the equivalent kernel argv on macOS), and use the running executable's kernel identity instead of looking up its name on PATH. A candidate is an ancestor with CAFleet's executable identity or with `cafleet` as its executable or argv program basename. Parse its args with CAFleet's own global-option grammar to identify `launch`. A matching `launch` from a different binary, an unparseable candidate, or any unreadable ancestry that prevents proving the route fails before naming or writing. A complete walk with exactly one verified wrapper takes the wrapped route. Multiple wrappers fail before naming or writing. A complete walk with no wrapper takes the existing ordinary route, including the shared-server refusal when no explicit pane is supplied and the existing explicit pane/server route for bare Codex.
+Begin automatic delivery only for a committed binding whose fleet root and placement match the launch. Recheck this tuple during delivery (§6.9 Recipient PTY delivery).
 
-On the wrapped route, require any matching Codex app-server ancestor to be at or below the recorded native child on the verified chain to the wrapper. This identifies a session-local process even when the argv matches the shared-server signature. A match outside that chain fails with the shared-server diagnostic. Resolve the registry row by the wrapper's verified process generation, require the recorded native generation on the same chain, and compare the selected database's identity to the launch's stored identity before any window naming or binding. A copied file with the same instance ID fails this comparison. Wait up to one second for initial publication of the native generation. A missing row, bad identity, mismatched backend or mismatched explicit placement fails on this route and names the launch/database or placement to check. The CLI uses its existing database and process-table access under the installed host policy, including the existing Codex `cafleet` rule. Discovery requires neither new socket permissions nor inherited environment tokens.
+On native exit, stop generating input and drain output through child EOF or 250 ms, whichever comes first. On outer EOF, hangup or handled termination, stop the relay. With a binding, try to settle proved outcomes for up to 250 ms, retrying transient storage errors. On failure write `Director preview settlement failed: CAUSE` to stderr. Return the native exit code, 128 plus the terminating signal number, or 1 when stopping without an observed native exit.
 
-Use the existing fleet-create transaction to insert the fleet, root member and placement and set `director_sessions.fleet_id` by compare-and-set from NULL. Revalidate the process generations, concrete pane context, backend and pinned database before commit. An already bound launch reports the existing fleet and Director IDs before changing window naming. A concurrent loser sees that same binding. A rollback leaves the launch unbound and retains the current diagnostic for an external rename that may have landed. If commit returns an ambiguous outcome, reread the binding by launch ID in the pinned database before any retry. With unreadable state, report the uncertainty and direct the operator to check `fleet list` with the selected database. The wrapper only starts delivery for a committed binding whose fleet root and placement match the launch. Recheck this tuple during delivery. A wrapper can create a new fleet after its own fleet is deleted. Restarting a native session in a new wrapper creates a new launch identity and supports a fresh fleet.
-
-On successful `fleet delete`, clear its binding in the same transaction as the fleet state change. Continue the native UI so the user can create again. Existing fleet deletion owns member teardown and retains the Director pane. A failed deletion leaves the binding governed by the last committed fleet state.
-
-On child exit, outer EOF, hangup or handled termination, fence preview writes first, settle only outcomes already proved within the existing shutdown budget, then drain output, reap owned process generations and restore terminal settings. Propagate the native exit code or signal-derived status on native exit. Best-effort removal of the launch row leaves fleet and inbox records intact. Forced wrapper death closes the owned PTY and makes the stored generation stale. It may leave terminal settings requiring the outer shell's `stty sane`. Operator recovery uses the existing fleet IDs, `message poll --json`, and explicit member and fleet operations. A fresh wrapper receives automatic previews only for a fleet it creates.
+Shut down the owned PTY and restore terminal settings, retaining cleanup failures alongside any primary error. Remove only this launch row, preserving the fleet and inbox. On removal failure write `Director session cleanup failed: CAUSE` to stderr and keep the relay result. Forced wrapper death closes the owned PTY and leaves a stale generation without guaranteed terminal restoration. A new wrapper starts unbound.
 
 ##### Caller pane verification
 
@@ -483,14 +444,14 @@ A coding agent whose tool commands run in a long-lived shared server passes that
 
 On the bare route without `--pane`, `fleet create` completes the caller checks before registration or naming, then runs the registration sequence:
 
-1. **Shared-server check.** Walk the caller's ancestry (§ Ancestry walk) and apply row 1 (§ Verification rows), before any multiplexer command; the walk itself runs none.
+1. **Shared-server check.** Apply row 1 (§ Verification rows) to the supplied ancestry before any multiplexer command.
 2. **Backend.** Detect the backend (§6.5 Backend selection).
 3. **Env pane.** Read a non-empty `TMUX_PANE` (tmux) or `HERDR_PANE_ID` (herdr); an unset variable fails with the unset body (§ Refusal messages).
 4. **Server.** Resolve the server and check availability (§ `fleet create`), keeping their error messages.
 5. **Verification.** Apply rows 2–7.
-6. **Registration.** Read the pane context, allocate the fleet ID, name and verify its window, then commit registration (§ `fleet create`).
+6. **Registration.** For `fleet create`, require a complete walk after verification and before reading the context, allocating the fleet ID, naming and verifying the window and committing (§ `fleet create`). A pane PID match at row 4 can verify the pane with an incomplete walk, and the subsequent complete-walk check still fails. `launch` checks completeness before wrapper discovery. `doctor` reports the pane verification outcome.
 
-On the bare route after launch discovery, `--pane` overrides environment verification. the pane's ID form selects the backend, the server follows § `--pane` ID form, availability is checked, then step 6 runs.
+On the bare route after launch discovery, an explicit `--pane` selects the backend and server under § `--pane` ID form. Check availability and require a complete ancestry walk before step 6.
 
 ###### Ancestry walk
 
@@ -522,6 +483,23 @@ On macOS, a non-root caller may continue after `KERN_PROCARGS2` returns `EINVAL`
 | Other entry | The first field is absent or not an integer | `ps printed no parent for <pid>: <line>` |
 | Other entry | No field follows the parent | `ps printed no command for <pid>: <line>` |
 
+###### Director launch discovery
+
+Scan the recorded ancestors nearest first, excluding the invoking process. Read executable identity as device and inode from the kernel's executable reference. Propagate executable lookup or metadata errors. A candidate has CAFleet's executable identity, or the basename `cafleet` in its executable path or argv[0]. Parse its original argv with CAFleet's command grammar. A parse failure yields `cannot identify ancestor CAFleet command`. A parsed `launch` with a different executable yields `ancestor cafleet launch uses another executable; select the launching binary`. The second verified launch yields `multiple cafleet launch ancestors`.
+
+For a check that requires a complete walk, an unreadable entry yields `cannot identify Director launch: CAUSE`; a stopped walk yields `cannot identify Director launch: ancestry stopped at pid PID`. Both exit 1. A bare `fleet create` resolves its target using the recorded walk before the completeness check. Wrapped `fleet create` checks completeness before reading the launch session. `launch` checks completeness before scanning its ancestors for wrappers.
+
+For a wrapped `fleet create`, apply these checks before resolving or comparing any explicit pane or server:
+
+1. Read the wrapper's process generation. If the process disappeared, fail with `cafleet launch ancestor exited`.
+2. Find the launch row by that PID and start identity in the selected database. A missing row yields `Director launch not found; select the same database as cafleet launch`. Compare the recorded executable identity to the invoking executable, yielding `Director launch executable changed` on mismatch. Decode the recorded database identity, yielding `invalid Director database identity: CAUSE` on invalid JSON. Compare it to the selected file's identity, including canonical path, device, inode and instance ID. A mismatch yields `runtime database identity changed`.
+3. If the row lacks the native child generation, repeat the row and identity checks at 10 ms intervals until publication or the one-second deadline. A still-absent child yields `cafleet launch is still starting; retry fleet create`.
+4. Require the requested coding agent to match the row, or fail with `coding agent does not match cafleet launch`. Next require the PID immediately below the wrapper on the walked chain to equal the published native PID, or fail with `caller is not descended from the native Director`.
+5. Apply the shared-server signature check to the ancestry at and above the wrapper. A match yields the shared-server refusal from § Refusal messages, with the `cafleet fleet create` prefix. The native subtree below the wrapper is session-local.
+6. Reread the launch row with the identity checks in step 2 and require the same session snapshot and both recorded process generations alive, or fail with `Director launch identity changed`. Propagate process probe errors. If the session is bound, resolve its live fleet and root Director, then fail with `cafleet launch already bound to fleet ID director=DIRECTOR_ID`.
+
+Each failure here exits 1 before naming or registration. Repeat the step 6 recheck inside the registration transaction as specified in § `fleet create`.
+
 ###### Verification rows
 
 The first matching row decides. Row 1 runs right after the walk, and rows 2–7 run after server availability:
@@ -536,7 +514,7 @@ The first matching row decides. Row 1 runs right after the walk, and rows 2–7 
 | 6 | The walk stopped | Refused with the unverified body |
 | 7 | Otherwise (the walk completed) | Refused with the unverified body |
 
-Row 1 runs first because a daemon started from pane A can serve a session in pane C while pane A's process is still an ancestor, so row 4 alone would accept pane A. It also refuses a cross-multiplexer caller before its stale environment selects a backend or server. Row 3 precedes row 4 because pids inside a nested namespace are not comparable with the multiplexer's host pids. A pane-process command failure and a nested-namespace read error propagate as errors, not refusals.
+A pane-process command failure or a nested-namespace read error propagates as an error. Only a pane PID in the same namespace can satisfy row 4.
 
 ###### `--pane` ID form
 
@@ -586,12 +564,6 @@ The shared-server body names both multiplexers because a shared server's environ
 | 6 | `the process ancestry stopped at pid <pid> before reaching pid 1` |
 | 7 | `the pane's process <pane_pid> is not an ancestor of this command` |
 
-Example (a Codex Director whose tool commands run under the shared daemon):
-
-```
-Error: cafleet fleet create cannot verify this session's pane: a shared codex app-server server (pid 407596) runs this command, so its multiplexer environment can belong to another pane; ask the user to read the Director pane ID and server with the tmux command prompt (the user presses the tmux prefix key in the Director pane, then types :display-message -d 0 "#{pane_id} #{socket_path}" and Enter; the status line shows the pane ID, then the server socket) in tmux, or with ! env -u HERDR_PANE_ID herdr --session <session> pane current --current (typed by the user into the Director's composer while the Director pane is focused; <session> is the herdr session the user attached, default unless herdr was started with --session <name>, and herdr session list shows the running sessions; the pane ID is result.pane.pane_id and the server is <session>) in herdr, then run cafleet fleet create with --pane <pane-id> --mux-server <server>
-```
-
 ##### `fleet list`
 
 `cafleet fleet list [--json]` lists non-deleted fleets by descending creation timestamp/fleet ID. Rows retain the Director reference so its ID remains discoverable. JSON is an array of objects ordered `fleet_id, name, created_at, director_member_id, member_count`, where `member_count` counts the fleet's `active` members, root Director included. Text prints the header `FLEET_ID DIRECTOR NAME MEMBERS CREATED_AT`, then one line per fleet with its `fleet_id`, `director_member_id`, `name`, `member_count` and `created_at` joined by one U+0020 and no padding; no fleets prints `No fleets found.`.
@@ -606,9 +578,9 @@ Error: cafleet fleet create cannot verify this session's pane: a shared codex ap
 
 1. **Lock.** Lock every active concrete placement in sorted key order and revalidate the placement set, retrying contention every 50 milliseconds; a set change releases every acquired lock and restarts within the same deadline. Contention until the deadline releases every acquired lock, leaves every pane and registry row unchanged and exits 1 with `fleet ID pane input remained busy for 5 seconds at member MEMBER_ID; fleet was not deleted.` After all pane locks, acquire the fleet layout lock once within the layout lock wait (60 s) (§6.5 Fleet window layout), moving the deadline later by the wait's duration; expiry exits 1 with the fleet delete busy error (§6.3 Error Messages) and leaves every member unchanged.
 2. **End members.** Under the held locks, end each active ordinary member with a concrete pane, in lock-key order, through the `member delete` procedure with the held layout lock: runner shutdown when its recorded owner is alive and recovery for a wrapped member, pane close in the placement's recorded window, that member's deregistration, then optional layout restoration of that window. The root Director's pane stays open.
-3. **Deregister the fleet.** One transaction revalidates the placement set, stamps deletion, deregisters the remaining active members (the root Director and members with a pending placement) and removes their placements.
+3. **Deregister the fleet.** One transaction revalidates the remaining concrete placement set, stamps deletion, clears any launch binding and its diagnostic sample, deregisters the remaining active members (the root Director and members with pending placement) and removes their placements. The unbound wrapper continues to run and can register another fleet.
 
-The first member that cannot be ended stops the command, and the fleet is not deleted. Members ended before it stay deregistered with closed panes; the failing member and every later member keep their registry rows and panes, so `member list` still shows them. The command exits 1 with `fleet ID was not deleted: member MEMBER_ID: CAUSE. Members already deleted: IDS.`, where `CAUSE` is the member deletion cause (§ `member delete`) with every trailing `.` of its last line removed, a multi-line cause keeping its lines and `IDS` is the ended member IDs in lock-key order joined by `, `, or `none`. A placement-set change after cleanup began exits 1 with `fleet ID placement or runtime ownership changed during cleanup; fleet was not deleted.` Rerunning `fleet delete` resumes with the members that remain.
+The first member cleanup failure stops the command before fleet deregistration. Previously ended members stay deregistered with closed panes. The failing member retains any shutdown, recovery or pane-close effect achieved before its error (§ `member delete`). Later members have received no cleanup effects. The command exits 1 with `fleet ID was not deleted: member MEMBER_ID: CAUSE. Members already deleted: IDS.`, where `CAUSE` is the member deletion cause with every trailing `.` of its last line removed, retaining internal lines, and `IDS` joins the already ended member IDs in lock-key order with `, `, or renders `none`. A placement-set change after cleanup began exits 1 with `fleet ID placement or runtime ownership changed during cleanup; fleet was not deleted.` A retry resumes with the remaining registered members.
 
 On success the text output is `Deleted fleet ID. Deregistered N members.` followed by one `  member MEMBER_ID: PANE_STATUS` line per ordinary member in ascending id. `N` counts every member the command deregistered, root Director included; `PANE_STATUS` takes the `member delete` values `PANE (killed)` and `(pending — no pane)`. JSON is ordered `fleet_id, deregistered_count, members`, with one `{member_id, pane_status}` entry per ordinary member in the same order.
 
@@ -616,18 +588,7 @@ On success the text output is `Deleted fleet ID. Deregistered N members.` follow
 
 A full-environment diagnosis that reports **every** check, with no early abort when the multiplexer is unavailable. `doctor` is exempt from the schema-version guard (§6.3 Schema-version guard), so a missing or incompatible database is reported, not fatal. Its optional flag is `--json` (§6.3 JSON output (`--json`)).
 
-Text output prints one `<status> <name>: <detail>` row per check in check order (§ Check rows), with each LF in the detail escaped as `\n` and each CR as `\r`. `--json` prints one JSON array of check objects in the same order, each ordered `name, status, detail`; each detail equals its text form without the `<status> <name>: ` prefix and with LF and CR raw.
-
-```text
-ok multiplexer: herdr server=default
-ok multiplexer.caller_pane: HERDR_PANE_ID=w2:p2N session=w2 window=w2:tP
-warn codex.skills: skills not installed at /home/user/.codex/skills; run 'cafleet setup --coding-agent codex'
-```
-
-```json
-[{"name":"multiplexer","status":"ok","detail":"herdr server=default"},
- {"name":"multiplexer.caller_pane","status":"ok","detail":"HERDR_PANE_ID=w2:p2N session=w2 window=w2:tP"}]
-```
+Text output prints one `<status> <name>: <detail>` row per check in check order (§ Check rows). Escape the detail according to §6.4 CLI diagnostic encoding. `--json` prints a compact array of objects in the same order, each ordered `name, status, detail` and using the unmodified detail as its string value.
 
 Statuses are `ok`, `info`, `warn` and `error`. After printing, doctor exits 1 with
 `Error: doctor found errors` when any check has status `error`; otherwise it
@@ -676,7 +637,7 @@ When the `database` row is `ok`, doctor adds one `member.<member_id>.runtime` ro
 | `degraded` otherwise (a younger gap, no pending gap, or a gap recorded after the native child exited) | `warn` | `run=<run_id> observation=<eligibility> diagnostic=<code>` |
 | Otherwise | `ok` | `run=<run_id> observation=<eligibility>` |
 
-`<hint>` is exactly ``inspect with `cafleet member show <member_id> --json`; if it does not recover, run `cafleet member delete <member_id>` and create a replacement member``. If the caller supplies `--database-url`, even with the default URL, append ` --database-url SHELL_WORD` inside each command's backticks. A URL made entirely of ASCII alphanumerics and `_./:~@%+=,-` stays verbatim. Enclose any other URL in single quotes and render each literal apostrophe as `'\''`. An `error` member row makes doctor exit 1 with `Error: doctor found errors`, like every other `error` row.
+`<hint>` is exactly ``inspect with `cafleet member show <member_id> --json`; if it does not recover, run `cafleet member delete <member_id>` and create a replacement member``. For an explicit `--database-url`, append ` --database-url SHELL_WORD` inside each command's backticks (§6.4 CLI diagnostic encoding).
 
 One `member.<member_id>.geometry` row follows each `member.<member_id>.runtime` row and reads the same health probe's `observation.geometry` (§6.3 Runtime presentation). `<backend>` is the member's coding agent. The first matching row applies:
 
@@ -688,15 +649,22 @@ One `member.<member_id>.geometry` row follows each `member.<member_id>.runtime` 
 
 ###### Director session checks
 
-Publish the latest sample with a conditional, best-effort update to the active session row at most once per second, using the existing bounded diagnostic write path. Store `observed_at` in UTC, nullable `rows` and `columns` as a pair, nullable `min_rows` and `min_columns` as a pair copied from the profile selected at launch, `delivery_state` (`ready`, `held` or `unavailable`), a closed-enum `reason`, `submit_attempts` (integer 0–2) and nullable `message_id`. Retain the latest uncertainty or abandonment as a single separate record with timestamp, reason and message ID until the binding clears. Store no body or terminal dump. Publication failure leaves the terminal relay live.
+Visit non-deleted fleets in ascending fleet ID. Skip an inactive root and a pending pane. Require the active root's placement, registered backend and valid recorded launch identity. Treat a valid launch identity that differs from the selected file's identity as unbound. Invalid storage produces a database check error. Probe liveness of the bound runner generation, then the native generation if the runner is alive. Read the bound launch's published sample (§6.9 Director delivery samples). The row names are `fleet.<fleet_id>.director.delivery` and `fleet.<fleet_id>.director.geometry`, in that order when both are present. Prefix each detail with `director=ID `, using the root Director's member ID.
 
-For each active fleet, `doctor` reads that row without mux capture and checks process generation and freshness. `fleet.<id>.director.delivery` reports `ok` for a live `ready` sample, `info` for manual poll mode or a normal composer hold, and `warn` for a live session with unavailable delivery or a missing or stale sample. Treat a sample older than five seconds or dated in the future as stale. A missing binding or dead generation reports manual poll mode even if a prior sample remains. `fleet.<id>.director.geometry` reports `ok` or `warn` against the published minima only when fresh dimensions and minima are available. A live bound launch without those data reports geometry as `info` unavailable.
+| Session and sample condition | Delivery status and detail after the prefix | Geometry |
+|---|---|---|
+| No matching launch binding or a recorded generation is dead | `info`, `manual poll: cafleet message poll ID --json`, with ` --database-url SHELL_WORD` for an explicit database selector | Omit the row |
+| Generation probe returns an error | `warn`, `process unavailable: CAUSE` | `info`, `geometry=unavailable: process unavailable` |
+| Live, with absent state or missing, future or older-than-five-seconds sample | `warn`, `missing or stale sample; use manual poll` | Check size and minimum if the sample is fresh |
+| Live, fresh `ready` | `ok`, `ready SAMPLE` | Check size and minimum |
+| Live, fresh `held` | `info`, `held SAMPLE` | Check size and minimum |
+| Live, fresh `unavailable` | `warn`, `unavailable SAMPLE; use manual poll` | Check size and minimum |
+
+`SAMPLE` is `reason=REASON attempts=N` with ` message=MESSAGE_ID` when present and ` last_uncertain=MESSAGE_ID cause=REASON at=TIMESTAMP` when a prior uncertainty is recorded. The size check uses the same fresh sample and the launch's published minimum. Without both, the geometry row is `info`, `geometry=unavailable: no fresh size and minimum`. With both, use `rows=R columns=C`. If either actual dimension is below its corresponding minimum, the status is `warn` and the detail appends ` below the BACKEND minimum MIN_ROWSxMIN_COLUMNS; Director previews shorten or hold until the pane grows`. Otherwise the status is `ok`.
 
 ###### OpenCode preset checks
 
-`doctor` has no selected launch policy, so it checks the preset `<preset base>/agents/<mode>.md` of every OpenCode launch-policy choice (§6.9 Launch policy and capability registry), in catalog order. The default choice's check is `opencode.preset`; every other choice's is `opencode.preset.<mode>`. After the shared `info` states of § Extension checks, a readable preset is `ok` with its path. Setup installs every preset, so a missing or unreadable one is `error` `<path>: <cause>; run 'cafleet setup --coding-agent opencode'`: the installation predates that preset or was altered.
-
-OpenCode presets installed only at another base are not the resolved installation; doctor reports through the checks at the resolved base, `~/.config/opencode` with `OPENCODE_CONFIG_DIR` unset: `opencode.configuration` is `ok` with that base and every preset check is `error`. Rerunning setup installs every preset at the resolved base and leaves the files at the other base in place.
+Check the resolved preset `<preset base>/agents/<mode>.md` for every OpenCode launch-policy choice (§6.9 Launch policy and capability registry), in catalog order. The default choice's check is `opencode.preset`. Each other choice's check is `opencode.preset.<mode>`. After the shared `info` cases of § Extension checks, a readable preset is `ok` with its path. A missing or unreadable preset is `error`, `<path>: <cause>; run 'cafleet setup --coding-agent opencode'`.
 
 ###### Extension checks
 
@@ -718,21 +686,13 @@ A preset or extension check reports the first matching state:
 
 `cafleet message send --from-member-id ID --to-member-id ID (TEXT | --file PATH) [--json]`
 
-Resolve the complete text body, including a `--file -` stdin wait, before starting the five-second persistence budget. Persist one point-to-point delivery and return; the send writes no pane input and waits for no delivery. Stamp self-sends immediately. The recipient reads messages through its own runner or `message poll` (§6.5 Push notifications).
+Resolve the complete body, including a `--file -` stdin wait, before starting the five-second persistence budget. In the broker transaction, resolve the active sender, require its live fleet, resolve the active destination, and require both members to belong to that fleet (§6.2 Messaging). Persist one point-to-point delivery, with self-sends marked notified at creation. The command returns after the database commit. The recipient runner or the recipient's `message poll` owns delivery.
 
 JSON is `{message}`. Storage failure before commit exits 1 with its cause.
 
 ##### `message poll`
 
-`cafleet message poll MEMBER_ID [--json]` returns and consumes every incoming `input_required` message in one write transaction:
-
-1. Open one `BEGIN IMMEDIATE` transaction under the ordinary database timeout.
-2. Validate an active member. An unknown or inactive member returns `Member ID not found`, exits 1 and consumes nothing.
-3. Select every `to_member_id=MEMBER_ID AND status_state='input_required'` row, ordered by `status_timestamp DESC, message_id DESC`; the order is evaluated before the update.
-4. Update exactly the selected IDs to `status_state='completed'` with one `status_timestamp` (now), and re-read them in the step-3 order.
-5. Commit, then print. JSON is the array of post-consumption records, each with `status_state` `completed`. Text keeps its 200-codepoint body truncation (§ Message Body Truncation), and `message show MESSAGE_ID --json` recovers a full body.
-
-Writers serialize on the transaction, so two concurrent polls of one member return disjoint sets whose union is the pending set. An empty inbox prints `[]` (text: `No messages found.`), commits a no-op and exits 0. A failure before commit rolls back and consumes nothing. A stdout failure after commit leaves the returned messages consumed; no later poll returns them, and `message show` still reads each one. Consumption is independent of the assignment's progress (§6.4 Persisted shape).
+`cafleet message poll MEMBER_ID [--json]` consumes pending rows through §6.2 Messaging in one write transaction under the ordinary database timeout. An unknown or inactive member exits 1 with `Member ID not found`. After commit, emit the post-consumption records in transaction selection order, as the JSON array or the text envelopes (§6.4 Text-mode projection). An empty inbox prints `[]` (text: `No messages found.`) and exits 0. A stdout failure after commit leaves the returned rows consumed and readable through `message show`.
 
 ##### `message show`
 
@@ -742,7 +702,7 @@ Writers serialize on the transaction, so two concurrent polls of one member retu
 
 ##### Member targeting and key delivery
 
-Require an active member and placement for pane operations; concrete pane IDs remain opaque. Pending placement is valid during creation and yields contextual prompt/exec/capture errors. Individual member deletion protects the root Director. Before pane I/O, prompt and exec reject the root Director (bodies at each command). They submit to the member's runner, which owns the pane input lock for actual stages (§6.5 Pane input lock) and selects the command's submission plan, delivery fallback or queueing (§6.9 Delivery method and interaction priority); exit 0 establishes complete submission or queue acceptance only.
+For prompt and exec, first validate the line, then resolve the active member, reject a root Director target, and require a concrete pane before contacting the runner. A pending placement yields the command-specific error in § Error Messages. Keep concrete pane IDs opaque. The runner owns the pane input lock for actual write stages (§6.5 Pane input lock) and selects the submission plan, fallback or queueing (§6.9 Delivery method and interaction priority). Exit 0 establishes complete submission or queue acceptance.
 
 ##### `member create`
 
@@ -761,15 +721,19 @@ Register a member **and** spawn its coding-agent pane. A fleet has exactly one r
 | `--file PATH` | one of | UTF-8 spawn-prompt file (`-` = stdin) under the shared body-input and transport contract (§6.3 Text bodies (positional `TEXT` / `--file`)). |
 | `--json` | no | Output as JSON |
 
-A missing backend binary exits 1 with `Error: binary <name> not found on PATH`. The opencode backend also requires the selected launch policy's agent preset `<preset base>/agents/<mode>.md` at the resolved preset path (§ Config-dir resolution); a missing or unreadable preset or an invalid config-location variable exits 1 (§6.3 Error Messages).
-
-After its argument and body checks (§ Validation order), `member create` acquires the fleet layout lock within the layout lock wait (60 s) (§6.5 Fleet window layout) and only then captures its ten-second creation deadline, so the native version probe, spawn, `prepared` handshake, publication and `start` keep their full budget. A busy lock exits 1 with the create busy error (§6.3 Error Messages) and registers nothing. Under the lock it resolves the Director placement, reads occupancy and each scanned window's live height, chooses the slot (§6.5 Fleet window layout) and registers the member with that slot (§6.2 Members). The lock is held until creation returns, after `started` or after compensation.
+1. Require an existing non-deleted fleet. When `--coding-agent` is omitted, resolve the active root Director's recorded backend.
+2. Validate model, effort and permission mode in that order (§6.7 Model selection, §6.7 Reasoning effort and § Help text), then resolve the body (§ Text bodies).
+3. Acquire the fleet layout lock within 60 seconds (§6.5 Fleet window layout). A busy lock exits 1 with the create busy error (§ Error Messages) and registers nothing. Defer termination (§6.5 Termination during pane input), start the ten-second creation deadline and retain the layout lock through `started` or compensation.
+4. Read the Director placement and resolve the recorded multiplexer and its executable (§6.5 Backend selection). For the native agent, read HOME and resolve the selected config directory (§ Config-dir resolution), resolve the binary on PATH or exit 1 with `binary AGENT not found on PATH`, and for OpenCode read the selected `<preset base>/agents/<mode>.md` or exit 1 with its preset error (§ Error Messages).
+5. Read occupancy and scanned window heights to choose a slot (§6.5 Slot selection). Probe the native version within the earlier of the creation deadline and two seconds from probe start (§6.9 Native version probe), and write any warning to stderr.
+6. Read the canonical database identity, derive the default URL and validate prompt syntax and required database substitution (§ Spawn-prompt substitution). Resolve the forwarded config variable, runtime artifact paths, working directory, initial terminal size (stdin's size when interactive, otherwise 24 rows × 80 columns), then launch nonce.
+7. Require a live fleet in the registration transaction, register the pending member, placement and run (§6.2 Members), then start the runner (§ Creation failure compensation).
 
 The pane target — a column of an existing window or a new overflow window in the Director's session — and the multiplexer server come from the registry and the fleet Director's recorded placement (§6.5 Multiplexer context); each new member placement copies the Director's `mux_server`. Publication patches the pane ID, window ID and window name together (§6.9 Runner boundary and creation transaction).
 
 ###### Member environment
 
-The native child runs in the multiplexer pane's environment overridden by the spawn environment. The spawn environment holds only the selected backend's config-location variable (its Variable in §6.3 Config-dir resolution; for opencode the preset variable `OPENCODE_CONFIG_DIR`), with the creator's exact value, when the creator sets it; an unset variable stays unset, so the member uses the native default, which equals the CAFleet default base. `member create` validates that variable before registration and an invalid value fails with the pinned validation error, so the member reads the configuration `member create` validated and `setup` installed into. The runner launches as `<cafleet> --database-url sqlite:///<canonical database path> __member-run --descriptor <path>` (§6.9 Runner boundary and creation transaction), so no database selection enters any environment. The launch descriptor and launch evidence record the spawn environment; config locations are paths, not secrets.
+The native child inherits the multiplexer pane environment, overridden by any validated config-location variable from the creator. Forward only the selected backend's variable (§ Config-dir resolution), with its exact value when set. When the creator leaves it unset, supply no override. The launch descriptor and launch evidence record that override. Pass the canonical database URL as an argument in `<cafleet> --database-url sqlite:///<canonical database path> __member-run --descriptor <path>` (§6.9 Runner boundary and creation transaction).
 
 ###### Spawn-prompt substitution
 
@@ -817,11 +781,13 @@ Once the runner reports `started` under the matching identity, creation removes 
 
 ##### `member delete`
 
-Request owned runner shutdown under the member's recorded run identity before pane/registry cleanup only while the run is non-terminal and its recorded owner process is alive (§6.9 Storage pressure and durability boundary liveness rule), retaining explicit unconfirmed-child diagnostics and recoverable runtime records. A non-terminal run whose recorded owner process is no longer alive receives no shutdown request and goes directly to recovery, which records its loss. An owner alive at that check that exits before the shutdown request connects fails deletion with the shutdown's connection error and leaves the member registered; a rerun finds the owner no longer alive and completes through recovery. Run recovery (§6.9 Storage pressure and durability boundary) before deregistration only within the remaining operation deadline. Lock a concrete placement before kill/deregistration (a member without a concrete pane needs no lock), retrying contention every 50 milliseconds against one five-second deadline; expiry exits 1 with `member ID's pane input remained busy for 5 seconds; member was not deleted.` and leaves state unchanged. Preserve pane/registry errors and layout cleanup ownership.
+`cafleet member delete MEMBER_ID [--json]` reads the active member. For a concrete placement, acquire its pane input lock and hold it through cleanup. Retry contention or a changed snapshot every 50 milliseconds against one five-second deadline. Expiry exits 1 with `member ID's pane input remained busy for 5 seconds; member was not deleted.` and leaves state unchanged. Revalidate the active member, placement and run identity in an immediate transaction, and refuse the root Director with `cannot deregister the root Director; use 'cafleet fleet delete' instead`. For a pending placement, deregister and remove its placement in this transaction. This branch uses neither a pane lock nor a layout lock and sends no runner shutdown request.
 
-After the pane lock and before any cleanup step (runner shutdown, pane close), acquire the fleet layout lock within the layout lock wait (60 s) (§6.5 Fleet window layout) and hold it through deregistration and layout restoration. The deletion deadline moves later by the wait's duration. Expiry exits 1 with the delete busy error (§6.3 Error Messages) and leaves the run, pane and row unchanged.
+For the concrete branch, resolve the fleet multiplexer. After the pane lock, acquire the fleet layout lock within 60 seconds (§6.5 Fleet window layout) and hold it through deregistration and layout restoration. Extend the deletion deadline by the layout wait duration. Expiry exits 1 with the layout busy error (§ Error Messages) and leaves the run, pane and row unchanged.
 
-Revalidate pending placement and deregister atomically. For a concrete pane, retain input ownership while closing it outside a SQLite write transaction, then revalidate and finalize the registry. After successful close, mandatory registry finalization uses the later of the original deadline and one second after finalization begins; actual database failures report that the pane was closed and preserve the database cause. The close passes the placement's recorded `mux_window_id`, and optional layout restoration of that window follows mandatory finalization within the original deadline (§6.5 Delete-time pane layout). A failed or expired restoration emits a stderr diagnostic while preserving successful deregistration.
+Revalidate the concrete member and run before cleanup. For a non-terminal run whose recorded owner is alive, request shutdown under that run identity and require completed cleanup (§6.9 Storage pressure and durability boundary). If that owner exits before the shutdown exchange connects, report the connection cause and leave the member registered. A retry with a dead owner goes directly to recovery and records its loss. For a recorded run, re-read and verify its identity, then complete recovery within the remaining deadline.
+
+Revalidate before closing the pane. Pass the recorded `mux_window_id` and close outside a SQLite write transaction while holding both locks. After a successful close, revalidate and deregister atomically. Finalization uses the later of the operation deadline and one second after finalization begins. Follow mandatory finalization with optional restoration of the recorded window within the operation deadline (§6.5 Delete-time pane layout).
 
 Before each irreversible step the member's placement and run identity are revalidated. Each failure below exits 1 and is the member deletion cause that `fleet delete` composes (§ `fleet delete`):
 
@@ -862,7 +828,7 @@ A prompt whose staged write stops or whose submission is not confirmed records `
 
 ##### `member exec`
 
-`cafleet member exec MEMBER_ID --from-member-id DIRECTOR_ID COMMAND [--json]` or `cafleet member exec MEMBER_ID --from-member-id DIRECTOR_ID --file PATH [--json]`; `--file -` reads stdin. Exactly one source is required. File/stdin input is UTF-8 with at most one terminal LF or CRLF stripped; inline bytes are preserved exactly.
+`cafleet member exec MEMBER_ID --from-member-id DIRECTOR_ID COMMAND [--json]` or `cafleet member exec MEMBER_ID --from-member-id DIRECTOR_ID --file PATH [--json]`. Read the source under § Text bodies. From file or stdin, remove one terminal CRLF if present, otherwise one terminal LF if present. Preserve the entire inline argument.
 
 Require a nonblank line without CR/LF, NUL or other C0/DEL controls, including tabs. Invalid input exits 2 before pane I/O with `command must be one non-empty line without control characters.` A multiline task supplies a one-line explicit script invocation.
 
@@ -882,7 +848,7 @@ Ordered JSON is:
 | Runner refusal before any byte (`rejected` at stage `zero_bytes`) | `native command was not dispatched to member ID: CAUSE` |
 | Every other refusal: held, rejected after typing began, or uncertain | `native command delivery to member ID is STATUS`, with `: REASON` and ` (method=METHOD)` as for `member prompt` |
 
-An exec whose staged write stops or whose submission is not confirmed records `uncertain`, exits 1 and requires a deliberate retry. An immediate oversized command with no safe framing is refused with zero bytes; a queued refusal settles `not_submitted/plain_limit_exceeded` with a result event. Insufficient immediate budget queues with reason `delivery_budget_exhausted` (§6.9 Measured submission plans and settle intervals). A literal that does not fit the live composer queues with `composer_too_small` or `composer_geometry_unavailable`, as for `member prompt`.
+Apply the same runner delivery gates, queuing and uncertainty rules as for `member prompt`, measuring the command with its `! ` prefix.
 
 For verified prompt and exec, the runner compares the exact staged bytes as rendered before pressing Enter. A required trailing-space suffix with indeterminate evidence records `uncertain/composer_unreadable` before the key (§6.9 Composer-text extraction). Inspect the receipt and pane before retrying. `member show MEMBER_ID --json` exposes the companion classification (§6.9 Composer diagnostics).
 
@@ -894,7 +860,7 @@ The first text-writing call can partially type even if it fails. Failure after E
 
 Use the ordinary `--` option separator before literal punctuation that could be read as an option; put `--json` before that separator. For example, `cafleet member press 42 --from-member-id 1 -- '-' '+' ';'` requests three keys. It supplies no Escape prelude, Enter suffix, prompt text or shell-command submission.
 
-Resolve an active ordinary member and its concrete placement under the shared input lock, selected-context validation and original budget (§6.5 Explicit key dispatch). Wrapped members receive the request through their outer pane as manual native input (§6.9 Explicit manual key input). Success means backend acknowledgment of this ordered request; actual PTY bytes, native approval and completion require their own observation.
+After the schema and Director guards, resolve the active member, then the fleet's recorded multiplexer and executable. Refuse the root Director, then a pending placement. Defer termination, acquire the pane input lock, validate the selected live context and revalidate the recorded placement. Dispatch the explicit keys within the original budget (§6.5 Explicit key dispatch). The runner receives the request through the outer pane as manual native input (§6.9 Explicit manual key input). Success means backend acknowledgment of this ordered request.
 
 Exit 0 prints compact ordered JSON when `--json` is selected:
 
@@ -943,7 +909,7 @@ JSON stamps `captured_at` from the local UTC clock at the capture read boundary 
 
 Member create and member show append `runtime` to their ordered `member_id,name,registered_at,placement` and `member_id,name,description,status,registered_at,kind,placement` keys respectively. Member creation records the member's run in its registration transaction, so every ordinary member it creates has a recorded run. `runtime` is `null` for the root Director and for an ordinary member without a recorded run, whose text output then has no runtime line. The runtime object has ordered keys `run_id,resolved_mode,status,owner_epoch,last_health_at,coverage,current_interaction_id,unresolved_input_ids,owner_kind,owner_pid,owner_start_identity,runner_pid,runner_start_identity,child_pid,child_start_identity`, preserving stored nullability. `unresolved_input_ids` lists, in input-ID order, the run's `in_progress`, `accepted` and `uncertain` inputs and its `ready` inputs carrying deferred metadata: `in_progress` and `uncertain` inputs need Director reconciliation, an accepted input needs none and stays listed until a settlement records its disposition, and a deferred ready input stays listed while the runner owns it in its queue. These registry fields make no live-health claim; member show's probe keys below do.
 
-Member show alone appends four keys to the runtime object, after `child_start_identity`; member create, `member list` and `event show` keep the runtime object above:
+Member create and event show use that runtime object. Member list uses its roster projection (§ Member list output). Member show appends four keys after `child_start_identity`:
 
 | Key | Value |
 |---|---|
@@ -985,7 +951,7 @@ All event/input IDs are positive database-assigned integers; malformed IDs/optio
 | `input_id`, `message_id`, `stage`, `delivery`, `blocked_by_input_id`, `waiting_since` and a delivery `cause` | The published delivery records of an `input_delivery_result` or `input_delivery_stalled` event |
 | `director_action` | The delivery records for those two kinds, otherwise rebuilt from the run, kind, classification, event and interaction. The argv database URL pair is derived from the run's recorded database identity (§6.9 Persistence, notification and read interfaces) |
 
- other invalid stored state fails explicitly. Event and input text render `-` for an unavailable optional value. Interaction fields are ordered `interaction_id,run_id,episode_seq,classification,evidence_digest,opened_at,evidence_json,closed_at,close_reason`.
+Invalid stored values fail at the read boundary (§8). Event and input text render `-` for an unavailable optional value. Interaction fields are ordered `interaction_id,run_id,episode_seq,classification,evidence_digest,opened_at,evidence_json,closed_at,close_reason`.
 
 #### Permission commands
 
@@ -997,7 +963,7 @@ The inspection JSON is `{request}`. Its object has ordered keys:
 event_id,message_id,member_id,fleet_id,director_member_id,run_id,owner_epoch,interaction_id,episode_seq,classification,visibility,backend,native_version,answer_rule_id,answer_capability,capability_reason,supported_decisions,supported_choices,request_token,output_seq,evidence,missing_evidence
 ```
 
-IDs/epoch/episode are positive integers and `output_seq` an unsigned integer; `message_id` is the verified inbox message ID. `classification` is the current interactive class or null; `visibility` is `visible`, `obscured`, `not_visible` or `unknown`. `native_version` and `answer_rule_id` are null when unavailable. `answer_rule_id` is the unique common rule of the currently supported decision plans (permission request) or choice plans (question), so one supported decision or choice yields its actual rule and differing rules yield null; respond derives its chosen rule internally. The runner's reply and evidence carry the run's backend and native version. `answer_capability` is `tested` or `unknown`; `capability_reason` is null when the current request is answerable, otherwise a bounded explanation. `tested` requires a non-null, non-blank `answer_rule_id` of at most 256 bytes, a token, a null capability reason, and a visible permission request with a non-empty decision set or a visible question with a non-empty choice set.
+IDs, epoch and episode are positive integers. `output_seq` is an unsigned integer. `message_id` is the verified inbox message ID. `classification` is the current interactive class or null. `visibility` is `visible`, `obscured`, `not_visible` or `unknown`. `native_version` is null when unavailable. `answer_rule_id` is the common rule of all supported plans, or null when their rules differ or there are no supported plans. Validate a present rule as nonblank and at most 256 bytes. Respond resolves the chosen plan internally. The reply and evidence carry the run's backend and native version. `answer_capability` is `tested` or `unknown`. A tested inspection requires a visible permission request with a nonempty decision set or a visible question with a nonempty choice set, a token, and null `capability_reason`. An unknown capability carries a bounded explanation.
 
 | Field | Permission request | Question |
 |---|---|---|
@@ -1034,7 +1000,7 @@ status,member_id,run_id,owner_epoch,interaction_id,event_id,decision,choice,stag
 
 `status` is `accepted`, `held`, `rejected` or `uncertain`. Decision and choice retain their command values; exactly one of them is non-null. `stage` is `zero_bytes`, `partial`, `submitted` or `unknown`: accepted has `submitted`, held/rejected `zero_bytes`, and uncertainty the observed partial/submitted stage or `unknown`. `output_seq` is an unsigned integer, null when no current sequence can be established. `reason` is a bounded explanation. An accepted reply may use null. Every held, rejected or uncertain reply gives a nonblank reason. An uncertain reply reports its stop cause (§6.9 Stop cause), or `manual_input` when keyboard or pointer input, or failed manual-input accounting, revoked the answer's authority after a written stage.
 
-The runner accepts one answer per episode (§6.9 One answer per episode). Nothing about a response is stored: no input receipt, audit or claim, so `input show` and `input reconcile` have no permission rows.
+The runner tracks one answer per episode in memory (§6.9 One answer per episode). Failures can produce sanitized diagnostics. Only prompt and exec create durable receipts for `input show` and `input reconcile`.
 
 Response text is:
 
@@ -1073,11 +1039,11 @@ An answer of the wrong kind for the current interaction, a choice without a test
 | `--choice` naming no tested plan of the current question | `choice CHOICE_ID has no tested answer for this question` |
 | An answer was already written for this episode | `an answer was already sent for this episode` |
 
-The CLI takes semantic decisions and question choices. The pinned runner validates the current stable permission request or question, token, answer capability, manual input and output state, records in memory that the episode has an answer, and sends only a tested single-request choice for a decision, or a tested declared dismissal choice for a question. Unknown capability preserves manual native input. `member prompt`, `member exec`, message previews, receipt settlement and recovery remain separate operations.
+For a decision, the runner sends only a tested single-request choice. For a question, it sends only a tested declared dismissal choice. Apply §6.9 Request-bound permission responses for validation, write order and episode state. Unknown capability preserves manual native input.
 
 #### Error Messages
 
-Application errors print to stderr even with `--json`, which selects only successful output; the permission-response exception (§6.3 Permission commands) also prints its structured held/rejected/uncertain response to stdout, alongside its stderr diagnostic, before exit 1. Input errors use the documented usage/application category; a parse error follows its row below. Dispatch, input-lock, compatibility and deletion-lock errors are specified at their action owners above. The executable prefixes the first stderr line of every application error with `Error: `, including messages this document quotes without it. `<quoted>` in a message follows §6.4 Quoted text.
+Use §6.4 CLI diagnostic encoding for error streams and prefixes. Input errors use the documented usage/application category. See the action rules for dispatch, input-lock, compatibility and deletion failures.
 
 | Command | Situation | Error message | Exit |
 |---|---|---|---|
@@ -1096,7 +1062,6 @@ Application errors print to stderr even with `--json`, which selects only succes
 | `setup` | The operating system cannot report the running executable's path for an extension's executable record (§6.3 Asset installation) | `failed to install extension into <record>: cannot resolve the running cafleet: <io error>`, `<record>` being the executable record path | 1 |
 | (any command with output) | Writing stdout fails with a broken pipe, e.g. `cafleet member list 1` piped into `head -1`; the command stops writing and nothing goes to stderr | — | The command's own result |
 | (any command with output) | Writing stdout fails with any other error | `Error: failed to write output: <cause>` | 1 |
-| `member prompt` / `member exec` / `member press` / `permission respond` / `input reconcile` | `--from-member-id` is not the live subject fleet's root Director, checked after the schema-version guard and the subject's not-found check, before multiplexer, lock, socket or file access; stdout stays empty | §6.3 Director-only command guard | 1 |
 | `input reconcile` | The pinned input has no recorded placement (a deregistered member; a deleted fleet's input fails the Director-only guard first), so no live runner can synchronize the receipt; the receipt stays uncertain (§6.9 Durable input receipts and settlement) | `Error: receipt reconciliation requires the member's live runner; the input stays uncertain` | 1 |
 | (runner queue housekeeping) | A queued receipt is no longer `ready`; the runner fences ordinary input (§6.9 Queue housekeeping) | `queued input INPUT_ID changed to STATE outside the runner queue` | — |
 | `member prompt` / `member exec` | Above the plain-input limit and profile framing is `plain`; CAUSE in the command's pre-write error | `the input is N UNIT, above the BACKEND plain-input limit of MAX UNIT, and the BACKEND profile has no bracketed-paste delivery` | 1 |
@@ -1156,31 +1121,11 @@ A *context line* is one stderr line after the primary error, made of the known f
 
 ### 6.4 Output & Formatting
 
-A message is a durable point-to-point delivery. The recipient owns its inbox, and its poll consumes every message it returns.
-
-#### Persisted shape
-
-The messages table stores typed routing/status columns, exact body text and internal `notified_at` and `preview_typings` state. Required values decode with typed errors.
-
-The ordered public record is:
-
-```json
-{
-  "message_id": 42,
-  "from_member_id": 7,
-  "to_member_id": 3,
-  "created_at": "2026-05-05T05:42:11.123456+00:00",
-  "status_state": "input_required",
-  "status_timestamp": "2026-05-05T05:42:11.123456+00:00",
-  "text": "build OK"
-}
-```
-
-`to_member_id` is always an integer. The recipient's consuming poll (§6.3 `message poll`), or a confirmed whole-body preview (§6.5 Push notifications), changes `status_state` to `completed` and stamps `status_timestamp` with the consumption time; completion means consumption, independent of the assignment's progress.
-
 #### Rendered shape
 
-§6.3 Output shapes owns each command's wrapper. Poll returns an array of full records it consumed; show wraps one record as `message`; send wraps the stored record as `message`. Capture timestamping, hashing, mode selection and text output follow §6.3 `member capture`, and its JSON key order §6.3 Output shapes.
+§6.3 defines the command projections. Write each result to stdout, ending its text or compact JSON with LF. Text capture writes the selected pane content directly without an added line break (§6.3 `member capture`).
+
+Each public message record has ordered keys `message_id,from_member_id,to_member_id,created_at,status_state,status_timestamp,text`. Each ID is an integer. Use the stored status and timestamps from §6.2 Messaging. The `text` string contains the complete body.
 
 ##### Text-mode projection
 
@@ -1197,11 +1142,17 @@ The ordered public record is:
 build OK
 ```
 
-Several envelopes are joined by one empty line. A body of at most 200 Unicode scalars renders unchanged; a longer body renders its first 200 scalars followed by `…`. `--json` preserves the complete exact text. Pane preview lines, their folding, inline limit and long-body `message poll` pointer follow §6.5 Push notifications.
+Join several envelopes with two LFs. A body of at most 200 Unicode scalars renders unchanged. For a longer body, render its first 200 scalars followed by `…`. JSON output and captures preserve complete text. Pane preview lines follow §6.5 Push notifications.
+
+#### CLI diagnostic encoding
+
+Write diagnostics to stderr in both output modes. Prefix the first application-error line with `Error: `. Parse errors use §6.3 CLI parse rules. A structured held, rejected or uncertain permission reply prints its result to stdout first (§6.3 Permission commands). Doctor writes its complete report to stdout before failing for any `error` check. When writing stdout encounters a broken pipe, stop output and keep the command's own result. Any other output failure yields `Error: failed to write output: CAUSE` and exit 1.
+
+In a doctor text row, replace LF in the detail with `\n` and CR with `\r`. For command hints that include `--database-url SHELL_WORD`, insert the URL verbatim when every character is an ASCII alphanumeric or one of `_./:~@%+=,-`. Otherwise quote it with single quotes and replace each internal apostrophe with `'\''`.
 
 #### Runtime observation messages
 
-A runtime notification is an ordinary inbox record whose `text` is the complete versioned event JSON. The pinned observed member is its sender and the Director its recipient; verify the durable event/message association through `event show` before acting. Its typed source distinguishes runner observation from model-authored speech. Version-2 permission-opening events carry a broker-built `director_action` (review instruction and inspection argv), validated against the stored event/Director association (§6.9 Request-bound permission responses). The Director's poll or a confirmed whole-body preview consumes the message independently of the attributed decision, answer submission, event visibility and actual continuation. §6.9 Persistence, notification and read interfaces owns the evidence object, atomic association and archived recovery.
+Render a runtime notification with the same message projection and envelope. Its body is the compact event JSON, its sender is the observed member and its recipient is the pinned Director. §6.9 Persistence, notification and read interfaces defines event association, evidence and recovery. Verify the durable association with `event show` before using a permission event's `director_action` (§6.9 Request-bound permission responses).
 
 #### ANSI stripping and CR-defrag
 
@@ -1225,24 +1176,11 @@ JSON that a bundled extension emits on its host's behalf is any valid JSON; the 
 
 ### 6.5 Multiplexer (tmux + herdr)
 
-CAFleet hosts coding-agent sessions in tmux or herdr panes. Both backends are driven as CLI subprocesses, and wrapped input on both goes through the pinned PTY runner control socket. The adapters preserve pane ownership, layout, literal input and bounded subprocess behavior.
-
-#### Backend matrix
-
-| Behavior | tmux | herdr |
-|---|---|---|
-| Pane ID example | `%7` | `w1:p1` |
-| Window | tmux window | herdr tab |
-| Spawn working directory | Splitting pane inheritance; explicit `new-window -c` for an overflow window | Explicit `--cwd` |
-| Overflow window creation | `new-window -d -n <name>` | `tab create --label <name> --no-focus` |
-| Member pane name | Pane title through `select-pane -T` | Pane label through `pane rename` |
-| Column equalization | `select-layout -E` per column | Arithmetic `pane resize` per column, with re-parenting for a full-height column |
-| Capture for `member capture` | `capture-pane -p -e` | `pane read --format ansi` |
-| Delete layout | Best-effort per-column equalization of the closed pane's recorded window | Best-effort restoration of the closed pane's recorded tab |
+Use tmux windows or herdr tabs for placement. Invoke the selected program directly with the server selector in § Multiplexer context. § Backend operations defines process arguments, reply parsing and failure effects. The only multiplexer write to an existing agent's editor is explicit key dispatch. Prompt, exec and preview bytes go through the recipient's PTY (§6.9).
 
 #### Backend selection
 
-`fleet create` and the `cafleet doctor` `multiplexer` and `multiplexer.caller_pane` rows are the only readers of the caller's multiplexer environment. Both run the shared-server check before reading it and verify the env pane afterwards (§6.3 Caller pane verification). Both use one resolver, where a non-empty `HERDR_ENV` signals herdr and a non-empty `TMUX` signals tmux; an empty value counts as unset:
+`launch`, `fleet create` and the caller checks in `doctor` read the caller's multiplexer environment. Apply §6.3 Caller pane verification, including the shared-server check before automatic selection. For automatic selection treat an empty variable as absent.
 
 | `HERDR_ENV` | `TMUX` | Result |
 |---|---|---|
@@ -1251,7 +1189,7 @@ CAFleet hosts coding-agent sessions in tmux or herdr panes. Both backends are dr
 | unset or empty | non-empty | tmux |
 | unset or empty | unset or empty | Error `no supported multiplexer detected: neither HERDR_ENV nor TMUX is set; run cafleet inside a tmux or herdr session` |
 
-An explicit `fleet create --pane` selects the backend by its ID form instead of this resolver (§6.3 Caller pane verification). `fleet create` records the backend, its server and the Director's pane context (§6.3 `fleet create`); `cafleet doctor` reports the detected backend, its server and the caller pane verification (§6.3 `cafleet doctor` — Environment Diagnosis). Every other multiplexer-driving command — `member create`, `member delete`, `fleet delete`, `member prompt`, `member exec`, `member press`, `member capture`, and runner recovery — builds it from the fleet Director's placement row (backend, `mux_server`, session, window, pane) and targets the recorded server explicitly (§ Multiplexer context).
+The table gives the resolver's diagnostics. For either detection failure on the automatic route, `fleet create` and `launch` instead report `cafleet fleet create must be run inside a tmux or herdr session` and `cafleet launch must be run inside a tmux or herdr session`, respectively. A bare explicit `--pane` selects by ID form. A wrapped caller must match the launch placement even with an explicit pane (§6.3). Subsequent operations on registered panes target the recorded server (§ Multiplexer context).
 
 #### Error taxonomy
 
@@ -1288,13 +1226,13 @@ The shared subprocess runner starts each process with null stdin and the caller'
 - An operation interrupted by a signal is retried against the same deadline.
 - A timeout that is zero, or a deadline already passed, starts no process and fails with `command deadline expired before launch` (§ Error taxonomy).
 
-The read sizes and poll intervals that achieve these guarantees are implementation-defined. A call without a timeout waits for the child's exit and both pipes' end of file without a bound. These multiplexer processes run without a deadline: `fleet create` caller and pane discovery before inserting the fleet, the multiplexer processes of `doctor`'s `multiplexer` and `multiplexer.caller_pane` rows, and the `member capture` capture. During `fleet create`, the Director window rename and the name and pane-context confirmations share a single five-second monotonic budget starting immediately before rename in the registration transaction. Each call receives the remaining budget. Every other multiplexer process runs under its operation's deadline.
+The read sizes and poll intervals that achieve these guarantees are implementation-defined. A call without a timeout waits for the child's exit and both pipes' end of file without a bound. These multiplexer processes run without a deadline: `launch` discovery, `fleet create` caller and pane discovery before inserting the fleet, the multiplexer processes of `doctor`'s `multiplexer` and `multiplexer.caller_pane` rows, and the `member capture` capture. During `fleet create`, the Director window rename and the name and pane-context confirmations share a single five-second monotonic budget starting immediately before rename in the registration transaction. Each call receives the remaining budget. Every other multiplexer process runs under its operation's deadline.
 
 At the deadline, including when the direct child has exited but a descendant still holds a pipe open, the runner kills and reaps the direct child, closes both read pipes and reports a timeout; descendant termination is outside this contract. FD setup, read, poll and child-status failures also release the pipes and kill/reap the child; cleanup failures accompany the primary error instead of replacing it: a failed kill or wait appends `cleanup failed for child <pid> kill: <io error>` or `cleanup failed for child <pid> wait: <io error>` as a further line of a command-failure's stderr, and for a timeout or start failure writes that line to the CLI's stderr. The deadline bounds observation and the start of cleanup; an unresponsive operating system can delay cleanup itself.
 
 #### Pane spawn working directory
 
-A member pane spawned by `cafleet member create` starts in the invoking process's working directory (the Director's pane cwd): a tmux split inherits it from the splitting pane and a tmux overflow window receives it as `new-window -c <cwd>`, and herdr receives it verbatim as `--cwd` rather than relying on herdr's own inheritance, which spawns `/bin/sh` instead of the passwd login shell when `SHELL` is unset ([herdr discussion #1517](https://github.com/ogulcancelik/herdr/discussions/1517)). The invoking working directory is the physical path `getcwd(3)` reports, never `$PWD`; the same directory governs `--cwd`, relative database paths (§6.3 Database selection), and tmux `-c`. An unresolvable cwd fails the spawn with `cannot resolve the working directory for pane spawn: <cause>`, and a cwd that is not valid UTF-8 with `cannot resolve the working directory for pane spawn: <path> is not valid UTF-8`; there is no fallback directory.
+Resolve the invoking process's physical working directory with `getcwd(3)`. Use it for relative database paths, tmux overflow `new-window -c <cwd>` and herdr `--cwd <cwd>`. A tmux split inherits the splitting pane's directory. Fail before spawn with `cannot resolve the working directory for pane spawn: <cause>` on resolution failure or `cannot resolve the working directory for pane spawn: <path> is not valid UTF-8` on encoding failure.
 
 #### Delete-time pane layout
 
@@ -1337,14 +1275,14 @@ Process exit releases ownership. Read-only capture needs no input lock. Deletion
 
 #### Termination during pane input
 
-Interrupting a host turn, including through Escape-first delivery fallback, can also end the turn's in-flight shell tool, such as a running `cafleet` command. The CLI therefore defers `SIGINT`, `SIGTERM` and `SIGHUP` across every pane-input and lifecycle span: within a span, none of these signals delivered to the process takes its default action until the outermost span ends, and then each pending one does; spans nest. The masking mechanism is implementation-defined. A span that cannot begin fails with `cannot defer termination signals: <io error>`, exit 1.
+The CLI defers `SIGINT`, `SIGTERM` and `SIGHUP` across every pane-input and lifecycle span: within a span, none of these signals delivered to the process takes its default action until the outermost span ends, and then each pending one does; spans nest. The masking mechanism is implementation-defined. A span that cannot begin fails with `cannot defer termination signals: <io error>`, exit 1.
 
 | Command | Span |
 |---|---|
 | `member prompt`, `member exec` | From the runner request through its reply |
 | `member press` | Begin before acquiring the lock; retain it through the writing process and bounded cleanup, releasing the lock before restoring signals |
 | `member create` | From fleet layout lock acquisition (§ Fleet window layout) through `started` or the end of its compensation |
-| `member delete`, `fleet delete` | From pane lock acquisition through fleet layout lock acquisition, deregistration and layout cleanup |
+| `member delete`, `fleet delete` | From the pane-lock acquisition phase through deregistration and any layout cleanup. Pending individual deletion needs neither lock. |
 
 Every span is bounded by its own deadline, so a deferred signal waits at most one span. A multiplexer client process started by the thread that holds a span starts with `SIGINT`, `SIGTERM` and `SIGHUP` in its blocked set and stays bounded by its timeout; a shell or program the client runs may change its own mask. The member session, started by the multiplexer server, does not inherit the set.
 
@@ -1354,12 +1292,12 @@ Every span is bounded by its own deadline, so a deferred signal waits at most on
 |---|---|---|
 | `member prompt` / `member exec` after typing began | Partial or complete input | `member capture`; re-dispatch only after inspecting the pane |
 | `member press` after its writing process starts | Any prefix, including empty or complete, may have been handled | Inspect the pane before an explicitly authorized new action |
-| `member create` | A pane without a registry row, or a row whose placement stays pending; the OS releases the fleet layout lock, and a consumed overflow ordinal stays consumed | `member list` and `member capture`; `member delete` the row, and close an unregistered pane with the multiplexer's own kill command |
-| `member delete` / `fleet delete` | A closed pane whose row remains, or the reverse | `member list`; rerun the delete |
+| `member create` | An unfinished run with a pending or published placement, possibly with a pane unseen by the registry; the OS releases the fleet layout lock, and a consumed overflow ordinal stays consumed | `member list` and `member capture`; `member delete` the row, and close an unregistered pane with the multiplexer's own kill command |
+| `member delete` / `fleet delete` | Already committed deregistrations persist. A closed pane can still have an active row | `member list`; rerun the delete |
 
 #### Explicit key dispatch
 
-`member press` maps the complete validated ordered vector from the CLI contract (§6.3 `member press`) to one writing invocation: `tmux send-keys -t PANE KEY...` or `herdr pane send-keys PANE KEY...`. The typed registry owns the common grammar and mappings below. Single printable characters preserve case; named keys and modifiers match ASCII case-insensitively, and control letters normalize to lowercase.
+`member press` maps the complete validated ordered vector from the CLI contract (§6.3 `member press`) to one writing invocation: `tmux send-keys -t PANE KEY...` or `herdr pane send-keys PANE KEY...`. Single printable characters preserve case; named keys and modifiers match ASCII case-insensitively, and control letters normalize to lowercase.
 
 | Common key | tmux argument | herdr argument |
 |---|---|---|
@@ -1374,33 +1312,20 @@ Every span is bounded by its own deadline, so a deferred signal waits at most on
 | `Ctrl+a` through `Ctrl+z` | `C-a` through `C-z` | `ctrl+a` through `ctrl+z` |
 | `Shift+Tab` | `BTab` | `shift+tab` |
 
-Accept only these productions, with the CLI's count/UTF-8 bounds and complete-vector validation. The dedicated key adapter sends only requested keys, using shell-free argv and no prompt phase or settling sleep.
+Validate the complete vector under §6.3 `member press`. Use a single inherited or new five-second deadline beginning before key parsing and database validation. Use the remaining time for every check and subprocess (§ Subprocess output and deadlines). An expired deadline prevents dispatch.
 
-Each backend exposes target validation against the recorded placement and key sending, which accepts only a validated vector (canonical names plus backend arguments) and performs the single bounded writing invocation. The press entry keeps its original connection and deadline and holds the validated lock through process cleanup.
-
-Acquire the canonical pane-input lock shared with deletion and validate its retained descriptor/path binding. Build the adapter from the fleet Director's recorded placement (§ Backend selection) and, on that recorded server, verify the target's complete tuple against the recorded session/workspace and window: tmux reads `#{pane_id}|#{window_id}|#{session_name}` for the target and splits only the first two separators; herdr reads `herdr pane list`, requires the string fields `pane_id`, `workspace_id` and `tab_id` on every listed pane (missing: `herdr pane list missing '<key>' field`) and requires exactly one pane with the target ID, on the recorded workspace and tab. Re-read the active member after metadata, compare its fixed fleet/kind/full placement and validate the held lock immediately before writing. A missing, ambiguous, malformed or changed target fails before the writing invocation.
-
-Validation establishes the tuple within the current recorded server only: the placement records no socket/server-generation identity, so it supplies no cross-server fallback or proof of historical server/build equivalence. Keep one adapter/environment across every probe and the write.
-
-Capture one inherited-or-new five-second invocation deadline before invocation database validation. Every press process — the target-metadata read and the write, the only two processes `member press` runs (availability is a `PATH` lookup), and every pane-input caller's processes — runs through the shared bounded subprocess runner (§ Subprocess output and deadlines) with a timeout equal to the remaining invocation deadline, so its spawn, collection and cleanup follow that runner's contract. The lock wait reserves one second for metadata/dispatch/cleanup (not the prompt reservation). Every later check uses the remaining invocation deadline, and an expired deadline starts no new writing process.
-
-Both writing adapters acknowledge only successful process completion with empty/whitespace stdout. Unexpected non-whitespace stdout on success is unreadable acknowledgment with uncertain effects; herdr metadata retains its command-specific JSON parsing. Backend keyboard modes or key interception can affect actual PTY bytes even after acknowledgment. Use the CLI result/error contract (§6.3 `member press`), including its zero-write and no-retry cases, and observe actual native effects separately.
+1. Read the active target and resolve the multiplexer from the Director's placement. Reject the Director and a pending target. Under termination deferral acquire the pane input lock, reserving one second for the remaining work.
+2. On that server verify the recorded tuple. For tmux run <code>tmux display-message -p -t PANE "#{pane_id}&#124;#{window_id}&#124;#{session_name}"</code>, trim the reply and split on the first two separators. Require an exact match. For herdr run `herdr pane list`. Require string `pane_id`, `workspace_id` and `tab_id` on every listed pane and exactly one target ID with matching workspace and tab.
+3. Read the active member again. Require unchanged fleet, kind and complete placement. Validate the held lock's path identity and remaining time immediately before the one shell-free key invocation. Hold the lock through bounded cleanup. A failed check dispatches no keys.
+4. Require successful exit with empty or whitespace-only stdout. Other stdout on success fails with `<backend> key acknowledgment was unreadable`. An error after process start leaves effects uncertain (§6.3 `member press`). An acknowledgment proves neither a particular PTY byte sequence nor a native outcome. The tuple identifies placement on the recorded server without attesting to the server's generation.
 
 #### Prompt dispatch
 
-Every ordinary member uses a pinned, healthy control socket and its runner's owned child PTY (§6.9 Input arbitration and the original native answer). The runner selects profile delivery without Escape, zero-byte queueing or Escape-first delivery fallback by §6.9 Delivery method and interaction priority. Uncertain reachability preserves manual terminal use while holding generated input.
-
-Validate a nonblank literal line without CR/LF or C0/DEL controls before starting any process. Native shell input starts with `! ` followed by the actual validated command; composer controls begin the submitted input.
-
-An OpenCode member (`opencode mini`, §6.7 Per-backend spawn argv) receives pushed notifications and direct prompts as submitted user turns. Native `! ` input executes a shell command.
-
-Deletion and prompt/exec operations start their five-second budgets after the invocation's schema-version guard. Resolve native command bodies before starting their input budget. Runner-owned staged writes use the original attempt deadline (§6.9 Runner-owned deferred delivery).
-
-A started write with an ambiguous result retains uncertainty; failure after submission can mean the command ran. Inspect native output and durable receipts before any newly authorized retry. The lock excludes CAFleet writers while the user's keyboard and host UI remain independent; successful dispatch establishes submission only.
+After §6.3 validates the line and caller, submit `member prompt` or `member exec` to the pinned member runner over its control socket. §6.9 Input arbitration and the original native answer defines the PTY writer, including the native shell prefix, method selection, queuing and durable receipts. An ambiguous write can have executed. Its receipt and native output supply distinct evidence.
 
 #### Push notifications
 
-Each active member receives previews through its own PTY runner. The root Director receives automatic previews while bound to a live `cafleet launch` with a verified profile, even when all ordinary runners have exited. A bare Director, an unsupported native version or a detached fleet uses `message poll`. Self-sends stay poll-only.
+Use the recipient path in §6.6 and the write and settlement rules in §6.9 Recipient PTY delivery.
 
 A preview that names its sender opens with the header `[cafleet #MESSAGE_ID from #SENDER_ID]`; the `cue` and `minimal` forms open with `[cafleet #MESSAGE_ID]`. Both IDs are decimal with no padding, and no form carries a timestamp. In a sender-naming form the resume clause `resume your work if something was running` (lowercase, no trailing period) follows the header after one space, and the separator ` | ` (space, U+007C, space) ends the clauses. The first ` | ` after the header is the boundary between clauses and body text; the body may itself contain `|`.
 
@@ -1416,21 +1341,21 @@ Delivery fallback (§6.9 Delivery method and interaction priority), whose submis
 [cafleet #MESSAGE_ID from #SENDER_ID] resume your work if something was running; if this Escape dismissed a prompt, the user did not reject it: re-issue it | BODY
 ```
 
-Stored text remains exact. Every form first folds CRLF/LF/CR to `⏎`, tabs to `␉`, and other C0/DEL controls to visible hexadecimal escapes (`\xNN`). In the maximal trailing Unicode White_Space run of the folded body, render each U+0020 as `␠` and each other scalar as `\u{hex}` with lowercase unpadded hexadecimal digits. Each such escape is one fold unit covering its original scalar. For example, `draft` followed by two spaces renders as `draft␠␠`. Interior spaces keep their existing rendering. A rendered body of at most 4000 Unicode scalar values is *inline* and appears as `BODY`; for a longer body the canonical line is the `pointer` literal below, whose `N` counts stored text. `RECIPIENT_ID` in every poll command is the message's `to_member_id`. The poll command is identical for every database and never carries `--database-url`. Use the rendered literal's bytes, scalars and cell widths for framing limits and fit. A member can use bracketed paste when declared and enabled (§6.9 Measured submission plans and settle intervals). The Director uses its profile's Director framing (§6.9 Recipient PTY delivery). The inline limit is independent of the 200-codepoint text-output limit (§6.4 Text-mode projection).
+Stored text remains exact. Every form first folds CRLF/LF/CR to `⏎`, tabs to `␉`, and other C0/DEL controls to visible `\xNN` escapes with two lowercase hexadecimal digits. In the maximal trailing Unicode White_Space run of the folded body, render each U+0020 as `␠` and each other scalar as `\u{hex}` with lowercase unpadded hexadecimal digits. Each such escape is one fold unit covering its original scalar. For example, `draft` followed by two spaces renders as `draft␠␠`. Interior spaces keep their existing rendering. A rendered body of at most 4000 Unicode scalar values is *inline* and appears as `BODY`; for a longer body the canonical line is the `pointer` literal below, whose `N` counts stored text. `RECIPIENT_ID` in every poll command is the message's `to_member_id`. The poll command is identical for every database and never carries `--database-url`. Use the rendered literal's bytes, scalars and cell widths for framing limits and fit. A member can use bracketed paste when declared and enabled (§6.9 Measured submission plans and settle intervals). The Director uses its profile's Director framing (§6.9 Recipient PTY delivery). The inline limit is independent of the 200-codepoint text-output limit (§6.4 Text-mode projection).
 
-Profile delivery on a verified-composer run and Director delivery choose the preview's *rung* from the live pane geometry. Selection walks the rungs in order and takes the first whose literal fits the live composer (§6.9 Composer geometry and fit) and that the limits above allow:
+For a fresh verified typing, test rungs in order. Require the framing limit and the live geometry and visibility checks of §6.9 Composer geometry and fit. Use transient headroom for `full` and `compact`, zero for shorter forms. When appending, include the Director's draft and separator in the fit calculation (§6.9 Recipient PTY delivery).
 
 | Rung | Literal | Eligible when |
 |---|---|---|
-| `full` | <code>[cafleet #MESSAGE_ID from #SENDER_ID] resume your work if something was running &#124; BODY</code> | The message has not been typed before and its folded body is inline |
-| `compact` | <code>[cafleet #MESSAGE_ID from #SENDER_ID] resume your work if something was running &#124; EXCERPT… (+N chars; run cafleet message poll RECIPIENT_ID --json)</code> | The message has not been typed before, its folded body is inline and an `EXCERPT` of at least one scalar fits |
+| `full` | <code>[cafleet #MESSAGE_ID from #SENDER_ID] resume your work if something was running &#124; BODY</code> | The folded body is inline |
+| `compact` | <code>[cafleet #MESSAGE_ID from #SENDER_ID] resume your work if something was running &#124; EXCERPT… (+N chars; run cafleet message poll RECIPIENT_ID --json)</code> | The folded body is inline and an `EXCERPT` of at least one scalar fits |
 | `pointer` | <code>[cafleet #MESSAGE_ID from #SENDER_ID] resume your work if something was running &#124; N chars; run cafleet message poll RECIPIENT_ID --json</code> | Always |
 | `cue` | `[cafleet #MESSAGE_ID] run cafleet message poll RECIPIENT_ID --json` | Always |
 | `minimal` | `[cafleet #MESSAGE_ID]` | Always |
 
-`EXCERPT` is the longest prefix of the whole-body fold units for which the compact literal fits. The fold classification of an interior space survives when the excerpt ends there. The compact `N` is the stored body's scalar count minus the stored scalar spans of those units; the pointer `N` is the stored body's scalar count. A message whose rendered body exceeds the inline limit starts at the `pointer` rung. On a verified path, selection reruns on a fresh snapshot until the first byte pins the rung, framing and visibility requirement (§6.9 Whole-editor inspection). When revalidation finds no eligible rung, disarm the unwritten attempt, release its lock and any unwritten reservation, and hold with zero bytes (§ Held delivery). A run without composer verification submits the same canonical line and uses the `pointer` literal when the plain limit requires it.
+`EXCERPT` is the longest fitting nonempty prefix of complete fold units. A space classified as interior stays interior even at the cut. Compact `N` is the stored scalar count minus the stored spans of the included units. Pointer `N` counts all stored scalars. A folded body over the inline limit starts at `pointer`. Recompute on fresh observations until the first byte fixes the form. If none fits, hold without writing.
 
-The recipient stamps `notified_at` after submission or an uncertain typing. Only a verified, attributed `full` preview consumes the message, setting `status_state` to `completed` and updating `status_timestamp` in the same transaction. Shorter forms, uncertain deliveries and unverified fallback submissions leave the body pending for poll (§6.9 Recipient PTY delivery).
+A member plan without composer verification uses the canonical line, switching to `pointer` if the plain limit requires it. A member missing the operation plan uses the canonical line with the Escape clause. A busy verified composer waits. A prior typing reservation is handled by §6.9 Message accounting before selecting any new form.
 
 Every preview is a wake, and its recipient classifies it by shape:
 
@@ -1442,39 +1367,17 @@ Every preview is a wake, and its recipient classifies it by shape:
 | `[cafleet #MESSAGE_ID] run cafleet message poll RECIPIENT_ID --json` | `cue` | One `message poll RECIPIENT_ID --json` |
 | `[cafleet #MESSAGE_ID]` | `minimal` | One `message poll RECIPIENT_ID --json` |
 
-Misclassification errs only toward an extra poll: a body that ends like a compact or pointer tail makes the recipient poll, which returns `[]` or other pending messages. A `full` preview from a run without composer verification is not consumed, so the recipient's next poll returns it with its body. A `full` preview whose header carries the Escape clause marks a rejection reported just before it as delivery-caused (§ Accepted trade-offs).
+A body that resembles an abbreviated form can prompt an extra poll. A poll can also return a body already seen in an unverified preview. Deduplicate observations by message ID. Use `message show MESSAGE_ID --json` for the exact stored body, including after consumption.
 
 ##### Held delivery
 
-A preview stays pending, with `notified_at` unset, while the recipient's composer is not verified empty on a verified-composer run, no rung fits the live composer, an interaction is open, the runner's FIFO holds prompt or exec input or is stopped, the observer is degraded, ownership or storage is unavailable, the pane is not yet placed, the pane input lock is busy or an earlier typing of the message is parked for late submission; the runner's sweep retries it with no caller command. Pending delivery creates no permission event and grants no native answer.
-
-A *geometry hold* writes zero bytes and needs no Director action. It holds a preview when the composer is verified empty but no rung fits (`composer_too_small`), or when no composer or interaction rule matches a pane below the profile's minimum size (`hold:geometry`). While a pane is below its profile's minimum, or a hold is `composer_too_small`, no `input_delivery_stalled` wait runs; a hold that persists once the pane reaches the minimum starts a fresh wait. A grow that lets a rung fit delivers the preview at the next sweep interval (§6.9 Composer geometry and fit).
-
-A bound Director holds incoming previews while its composer is occupied, unreadable or too small, while a dialog is open or while the pane lock or database is unavailable. Inspect `doctor` for its latest delivery sample.
+§6.9 Runner pending-preview sweep and Recipient PTY delivery define eligibility, timing, geometry holds, stall reporting and the Director draft exception. A hold authorizes neither a native answer nor a change to the message's consumption state.
 
 ##### Accepted trade-offs
 
-These trade-offs apply to delivery fallback, which leads with Escape. A single Escape's effect depends on the backend, which may need more than one Escape to interrupt a running session. Delivery is correct whatever Escape does: when Escape does not interrupt, the line is still typed into the composer and the host submits or queues it, and both conditional clauses in the header stay accurate.
+Fallback Escape may interrupt a turn, leave a draft in place or dismiss an undetected dialog. A later line can be submitted together with that draft. The Escape clause attributes a preceding dismissal to delivery. Explicit prompts and commands carry no such clause.
 
-- Where Escape interrupts an ordinary member's working turn, the resume clause tells the recipient to continue.
-- Where Escape dismisses an ordinary member's question, confirmation or approval prompt, the host can report a user rejection before the input arrives; Claude Code reports `The user doesn't want to proceed with this tool use.` The Escape clause in the preview's header marks that rejection as delivery-caused, and the member re-issues the required tool call or re-asks the question. `member prompt` and `member exec` input carries no clause; the Director checks the pane for an open prompt before that dispatch.
-- Escape does not reliably clear typed composer text on every host; unsent text in an ordinary member's pane can be submitted together with the delivered line.
-- A failed or interrupted notification is retried, so a recipient can see the same `[cafleet #ID …]` line more than once; it deduplicates by ID.
-- Two sends in quick succession from different senders each lead with Escape; the second can interrupt the turn the first delivery started.
-- A wrapped runner suppresses fallback for detected and candidate interactions only (§6.9 Delivery method and interaction priority). On a run with unknown or partial detection coverage, fallback can dismiss an undetected permission request or question; a changed native UI can trigger fallback while its unsupported permission answer remains unavailable.
-- OpenCode `mini` captures can expose only the status bar. Inspect retained session records for submitted input and native shell output when capture omits them; a message's `completed` state, read with `message show`, establishes its consumption by the member's poll or a whole-body preview.
-
-Verified-composer delivery additionally accepts these trade-offs (§6.9 Durable input receipts and settlement):
-
-- A poll can consume a message whose preview is already visible. Deduplicate by message ID.
-- Screen verification records release of the displayed literal. A native acceptance and a manual clear can produce the same evidence, and the host can discard a queued preview or exit before its next turn. A confirmed whole-body preview is already `completed` in those cases. Recover its ID from the pane or the sender's `message send` result and read the exact body with `message show MESSAGE_ID --json`. A recovery poll returns pending messages.
-- A resize or changing chrome can hide part of a preview. The monitor waits for a readable editor. Explicit prompt and exec retain their pre-submit deadlines.
-- Fit estimates word wrap greedily plus the profile's measured slack. A native wrap that wastes more rows than that estimate scrolls or clips the literal with the same outcome as a resize.
-- Below a profile's minimum size an interaction may render outside every rule and go undetected, a recorded layout limit (§6.7 Role requirements); ordinary input still writes nothing, because the composer does not verify empty.
-- A human draft blocks member previews until it is cleared or submitted. A bound Director can append a waiting preview to an unchanged chat draft after 10 minutes and submit both together (§6.9 Recipient PTY delivery).
-- After a prompt or exec records `uncertain`, no preview and no queued input reaches the member until `input reconcile` settles it (§6.9 Runner-owned deferred delivery).
-- A composer rule that never verifies empty after clearing keeps previews and queued input waiting. `input_delivery_stalled` signals the Director after 3 minutes; recovery inspects the whole literal and presses Enter when appropriate, sends other keys the capture shows are needed, or asks the user to clear or submit the composer, and reconciles uncertain input from that evidence. A composer that never verifies empty after clearing is a profile defect reported for correction.
-- In an ordinary member, the entire draft starting with `[cafleet #` can be submitted after one quiet second, including user edits. Prefix a quotation with `> `. A Director requires an exact match with the staged text. In either role a keystroke arriving after the final readiness check can still race the write. Intervening manual input vetoes message consumption.
+Screen evidence of editor release can match both manual clearing and native acceptance. A host can discard queued work after release. Clipping, resize and wrapping beyond the fitted slack can hide the literal and delay verification. OpenCode mini capture may expose only the status bar. A completed message establishes consumption even when native execution cannot be observed.
 
 #### Multiplexer context
 
@@ -1560,12 +1463,12 @@ A fleet-scoped OS file lock serializes every operation that creates or closes a 
 | Holder | Acquired | Held through |
 |---|---|---|
 | `member create` | After its argument and body checks (§6.3 Validation order), before resolving the Director placement; the ten-second creation deadline starts after acquisition | `started`, or the end of compensation |
-| `member delete` | After its pane lock, before any cleanup step | Deregistration and layout restoration |
-| `fleet delete` | Once, after all its pane locks and before the first member's cleanup | The last member's layout restoration |
+| `member delete` with a concrete placement | After its pane lock, before any cleanup step | Deregistration and layout restoration |
+| `fleet delete` | Once after all distinct concrete pane locks, including the Director's, in ascending lock-path order with member ID breaking ties | Final fleet transaction, including pending members and launch detachment |
 
-A deletion's operation deadline moves later by the layout-lock wait. Expiry exits 1 with the holder's busy error (§6.3 Error Messages) and changes no state. Lock order is always pane lock → layout lock; `member create` takes no pane lock, a runner's own delivery takes only its pane lock.
+Extend the deletion deadline by the actual time spent acquiring the layout lock. Expiry exits 1 with the holder's busy error (§6.3 Error Messages) and changes no state. Lock order is always pane lock → layout lock; `member create` takes no pane lock, a runner's own delivery takes only its pane lock.
 
-Creation holds the lock until it completes because before publication its new pane is invisible to other creations: occupancy counts only concrete placements, and the pane ID is published only after the `prepared` handshake (§6.9 Runner boundary and creation transaction). After publication, `start` can still fail, and its compensation closes the published pane, which a concurrent creation could otherwise already target as a split anchor, bottom pane or re-parenting move. A creation holds the lock for at most its ten-second deadline plus compensation, so the 60-second wait admits several queued creations.
+Keep the creation lock across publication and start. Compensation can still close the new pane after publication, so a competing creation may use it as an anchor only after this lock is released.
 
 #### Capture windowing
 
@@ -1575,17 +1478,13 @@ Return the last `lines` remaining lines joined by `"\n"`, with no trailing newli
 
 #### Backend operations
 
-Both backends run their CLI as an argv subprocess without a shell. Opaque pane IDs are
-passed verbatim. Every argv below starts with the recorded server selector,
-`tmux -S <mux_server>` or `herdr --session <mux_server>` (§ Multiplexer
-context), shown as plain `tmux` and `herdr`. Prompt and key operations use the
-argv in § Prompt dispatch and § Explicit key dispatch.
+Pass opaque pane IDs verbatim. In the operations below, expand `tmux` to `tmux -S <mux_server>` and `herdr` to `herdr --session <mux_server>` (§ Multiplexer context). Apply the same selectors to § Explicit key dispatch.
 
 | Operation | tmux argv | herdr argv | Failure handling |
 |---|---|---|---|
 | Availability | `tmux` on `PATH` | `herdr` on `PATH` | `<backend> binary not found on PATH` |
-| Pane context (`fleet create` and `doctor`) | <code>tmux display-message -p -t &lt;pane&gt; "#{session_name}&#124;#{window_id}&#124;#{pane_id}"</code>, split on the first two <code>&#124;</code> | `herdr pane current --pane <pane>`; `result.pane` supplies `workspace_id`, `tab_id`, `pane_id` | An unknown pane fails per §6.3 `fleet create`: tmux exits 0 with an empty `session_name` or `window_id`, or with a `pane_id` other than `<pane>` (a missing pane prints <code>&#124;&#124;</code>), and herdr reports error code `pane_not_found`. Otherwise tmux: a reply without three <code>&#124;</code>-separated fields fails with `unexpected tmux display-message output: <quoted>`; herdr: `herdr <context> missing '<key>' field` |
-| Pane process (`fleet create` and `doctor`, §6.3 Caller pane verification) | <code>tmux display-message -p -t &lt;pane&gt; "#{pane_id}&#124;#{pane_pid}"</code>, split on the first <code>&#124;</code> | `herdr pane process-info --pane <pane>`; `result.process_info.shell_pid` supplies the pid | tmux: an empty `pane_id` or one that differs from `<pane>` is a missing pane, and with a matching `pane_id` a pid that is not a positive integer fails with `unexpected tmux display-message output: <quoted>`; herdr: error code `pane_not_found` is a missing pane, and a missing or non-integer field fails with `herdr pane process-info missing 'shell_pid' field` |
+| Pane context (`launch`, `fleet create` and `doctor`) | <code>tmux display-message -p -t &lt;pane&gt; "#{session_name}&#124;#{window_id}&#124;#{pane_id}"</code>, split on the first two <code>&#124;</code> | `herdr pane current --pane <pane>`; `result.pane` supplies `workspace_id`, `tab_id`, `pane_id` | An unknown pane fails per §6.3 `fleet create`: tmux exits 0 with an empty `session_name` or `window_id`, or with a `pane_id` other than `<pane>` (a missing pane prints <code>&#124;&#124;</code>), and herdr reports error code `pane_not_found`. Otherwise tmux: a reply without three <code>&#124;</code>-separated fields fails with `unexpected tmux display-message output: <quoted>`; herdr: `herdr <context> missing '<key>' field` |
+| Pane process (`launch`, `fleet create` and `doctor`, §6.3 Caller pane verification) | <code>tmux display-message -p -t &lt;pane&gt; "#{pane_id}&#124;#{pane_pid}"</code>, split on the first <code>&#124;</code> | `herdr pane process-info --pane <pane>`; `result.process_info.shell_pid` supplies the pid | tmux: an empty `pane_id` or one that differs from `<pane>` is a missing pane, and with a matching `pane_id` a pid that is not a positive integer fails with `unexpected tmux display-message output: <quoted>`; herdr: error code `pane_not_found` is a missing pane, and a missing or non-integer field fails with `herdr pane process-info missing 'shell_pid' field` |
 | Rename window (`fleet create`) | `tmux rename-window -t <window_id> <name>` | `herdr tab rename <tab_id> <name>` | Propagate command failures; herdr also requires its JSON `result` envelope. Each value is one argv element on the resolved server |
 | Window name (`fleet create` verification) | <code>tmux display-message -p -t &lt;window_id&gt; "#{window_id}&#124;#{window_name}"</code>; remove exactly the final LF, split on the first <code>&#124;</code>, require the echoed window ID and preserve the remaining name exactly, including CR and embedded LF | `herdr tab get <tab_id>`; require `result.tab.tab_id` to equal the requested ID and a string `result.tab.label` | Propagate command failures and reject malformed output, missing fields and mismatched IDs; an empty name is valid for the reader, and registration requires exact equality with its canonical name |
 | Window height (`member create`) | `tmux display-message -p -t <window_id> "#{window_height}"`; the anchors are ignored | `herdr pane layout --pane <anchor>` for each anchor in order; the first successful `result.layout.area.height` is the height | tmux: output that is not a positive integer, including the empty line of a missing window, fails with `unexpected tmux display-message output: <quoted>`; herdr: a reply without the area fails with `herdr pane layout missing 'area' field`, any failure moves to the next anchor, and the read fails with the last anchor's error only when no anchor answers |
@@ -1599,14 +1498,13 @@ Process failures render per § Error taxonomy; other errors propagate.
 
 Reply parsing follows these rules:
 
-- **tmux replies.** A `display-message`, `split-window` or `new-window` reply is trimmed of leading and trailing Unicode `White_Space` before it is split, except the window-name reply, which loses exactly its final LF; a window-name reply without that LF or with another echoed window ID, and a malformed Director screen metadata line, fail with `unexpected tmux display-message output: <quoted>`. The Director screen metadata line splits on runs of Unicode `White_Space` into exactly five fields: four integers in 0–65535, each optionally written with a leading `+`, and a flag `0` or `1`; any other line is malformed. Integer replies such as `#{window_height}` and `#{pane_pid}` also accept a leading `+`.
+- **tmux replies.** Trim leading and trailing Unicode `White_Space` before splitting `display-message`, `split-window` and `new-window` replies. For the window-name reply remove only the required final LF. A missing LF or mismatched echoed window ID fails with `unexpected tmux display-message output: <quoted>`. Integer replies such as `#{window_height}` and `#{pane_pid}` accept a leading `+`.
 - **tmux `list-panes`.** Each non-blank reply line splits on its first `|`; a line without one fails with `unexpected tmux list-panes output: <quoted>`, quoting the whole reply. Panes group by the exact `pane_left` text, in first-appearance order.
 - **tmux pane-gone causes.** `can't find pane` and `no such pane` match the stderr case-insensitively.
 - **herdr error codes.** A herdr error code such as `pane_not_found` is the string member `error.code` of the whole stderr parsed as one JSON value; stderr that is not such a JSON value carries no code.
-- **herdr JSON numbers.** An integer field (`area.height`, `shell_pid`) requires a JSON number written without fraction or exponent. `x`, `y`, `width`, `height` of a geometry rectangle, `viewport_rows` and `ratio` accept any JSON number, and `rect.width` and `viewport_rows` must then be whole numbers from 1 to 65535 (`herdr api snapshot <field> <value> of <pane>` otherwise). A repeated JSON object key takes its last occurrence.
-- **herdr missing fields.** A missing or mistyped string field fails with `herdr <context> missing '<key>' field`, where `<context>` names the reply (`pane list`, `pane current`, `pane split`, `pane move`, `tab create`, `tab get`, `pane layout`, `api snapshot`). Other reply-shape failures are `herdr pane list missing 'panes' field`, `herdr pane layout missing 'panes' field`, `herdr pane layout missing 'splits' field`, `herdr api snapshot missing '<field>' field`, `herdr api snapshot has no pane <pane>`, `herdr tab get returned tab <quoted>, expected <quoted>`, `herdr pane split returned an empty pane ID` and, for tmux, `tmux split-window returned an empty pane ID`.
+- **herdr JSON numbers.** An integer field (`area.height`, `shell_pid`) requires a signed 64-bit JSON integer without fraction or exponent. `x`, `y`, `width`, `height` of a geometry rectangle and `ratio` accept JSON numbers as binary64. A repeated JSON object key takes its last occurrence.
+- **herdr missing fields.** A missing or mistyped string field fails with `herdr <context> missing '<key>' field`, where `<context>` names the reply (`pane list`, `pane current`, `pane split`, `pane move`, `tab create`, `tab get`, `pane layout`). Other reply-shape failures are `herdr pane list missing 'panes' field`, `herdr pane layout missing 'panes' field`, `herdr pane layout missing 'splits' field`, `herdr tab get returned tab <quoted>, expected <quoted>`, `herdr pane split returned an empty pane ID` and, for tmux, `tmux split-window returned an empty pane ID`.
 - **herdr server discovery.** `herdr session list --json` must print JSON with a `sessions` array (`herdr session list returned non-JSON output: <quoted>`, `herdr session list missing 'sessions' field`); the first session whose `socket_path` equals `HERDR_SOCKET_PATH` supplies its `name`, and no match selects `default`. tmux server discovery fails with the no-server error (§6.3 `fleet create`) when its command exits nonzero or prints only whitespace; any other process failure follows § Error taxonomy.
-- **Write acknowledgments.** A writing process that exits 0 with non-whitespace stdout fails with `<backend> <what> acknowledgment was unreadable`, where `<what>` is `key` for explicit keys, `literal` for each process of a tmux and `text` for a herdr Director literal write, and `submit key` for a submit key.
 
 #### Member pane creation
 
@@ -1623,7 +1521,7 @@ tmux creates the pane with one argv per target:
 
 A Column target's window ID is the target's own. A `new-window` reply splits on the first `|` and requires both fields non-empty; any other reply fails with `unexpected tmux new-window output: <quoted>` and an unknown pane-cleanup outcome. After creation tmux runs `tmux select-pane -t <new pane> -T <member pane name>`, then equalizes every column of the window, stopping at the first failed `select-layout`: `tmux list-panes -t <window> -F "#{pane_id}|#{pane_left}"` groups the panes by `pane_left`, and `tmux select-layout -E -t <first pane of the group>` runs for each group of 2 or more panes. Deletion runs the same equalization (§ Delete-time pane layout).
 
-herdr reads every column order (top to bottom: `L1..Lk` in the left column, `R1..Rm` in the right column, the bottom pane last) from a live `herdr pane layout` read, as the panes at the column's `rect.x` sorted by `rect.y`; the target's pane lists supply only the anchor for that read. Every split, move and tab creation passes `--no-focus`, and `pane swap` is never used.
+herdr reads every column order (top to bottom: `L1..Lk` in the left column, `R1..Rm` in the right column, the bottom pane last) from a live `herdr pane layout` read, as the panes at the column's `rect.x` sorted by `rect.y`; use the first pane in the target column, or the first opposite pane for an empty column, as anchor. If the layout lacks that pane, fail with `herdr pane layout of <anchor> does not contain <anchor>`. Every split, move and tab creation passes `--no-focus`, and `pane swap` is never used.
 
 | Target | Creation |
 |---|---|
@@ -1686,344 +1584,169 @@ spawn or a delete.
 
 ### 6.6 Receiving and pane input
 
-An ordinary member's still-pending previews are retried by that member's own runner (§6.9 Runner pending-preview sweep), with no caller command; submission budgets and pane input locking follow §6.5 Multiplexer. Director reception is the Recipient PTY delivery of every live member runner: a confirmed whole-body preview consumes its message at delivery, and every other preview prompts one consuming `message poll` (§6.5 Push notifications, §6.9 Recipient PTY delivery, §6.3 `message poll`).
+A member runner services only its own inbox. A live bound Director with a matching launch profile services the Director inbox even with no live members. Bare, detached and unsupported Directors poll manually. Self-sends are poll-only.
 
-The Director records whole-body previews by ID and polls for shorter forms. Use manual poll whenever delivery is unavailable, after context loss and before fleet deletion. Read a known completed message with `message show MESSAGE_ID --json`.
+Interpret each received form under §6.5 Push notifications. Poll consumes pending rows under §6.2 Messaging. It cannot erase an editor draft. §6.9 Recipient PTY delivery defines which observable submissions can consume automatically.
 
 ### 6.7 Coding-agent backends
 
-Every member pane runs a coding-agent binary selected from the backend registry and recorded per member in `member_placements.coding_agent`. This section specifies the backend interface, each backend's spawn argv, model and effort validation, permission posture, bundled presets and host evidence.
+#### Registry resolution
+
+Resolve the backend by exact token in registry order: `claude`, `codex`, `opencode`. These tokens are executable names, CLI values and stored `member_placements.coding_agent` values. Default setup, doctor and runtime profile selection use the same registry order. An unrecognized stored token fails with `invalid stored value for member_placements.coding_agent: VALUE`, exit 1.
 
 #### Role requirements
 
-| Role | Tier | Required backend capability |
-|---|---|---|
-| Director | Eligible | A goal requirement (§ Goal requirement) and a PTY delivery requirement (§ PTY delivery requirement), evaluated independently. Both are required. |
-| Member | Eligible | A runner-compatible PTY lifecycle, an explicit detection-coverage declaration and a classified default launch mode, `auto` or `manual`, with approval-prompt coverage: the backend's bundled profile detects every approval form the default mode renders and declares request-bound allow and deny answers for it, at every pane geometry outside its recorded layout limits. A default mode that renders no approval form meets this without request rules. |
-| Member | Bundled support | The backend's bundled profile, which declares detection, composer plans and request-bound answers independently from native evidence. Capabilities beyond approval-prompt coverage are optional, and an undeclared one is `unknown` coverage or unsupported. |
+A Director backend qualifies when it supplies both goal lifecycle controls and verified PTY delivery. Determine each capability independently.
 
-An *approval form* is a native permission request that blocks the member until answered. Question and startup dialogs are separate interactions outside approval-prompt coverage, with or without answer plans. A *recorded layout limit* is a profile-documented rendering that no request rule matches, such as a pane narrower than the profile's `W_min`, a pane below the profile's composer-geometry minimum (§6.9 Composer geometry and fit), a wrapped or clipped operation, or an uncaptured geometry; a form rendered inside one produces no `interaction_opened` event and is answered manually on the native surface.
+A Member backend qualifies when it has a runner-compatible PTY lifecycle, a declaration of detection coverage and a default launch mode classified as `auto` or `manual`. The bundled profile must detect every approval form that the default mode can render outside the profile's documented layout limits and provide a request-bound allow and deny answer for each. A default mode with no approval form satisfies the approval requirement without request rules. An approval form blocks the member on a native permission decision. Questions and startup dialogs are separate interaction classes. A form outside the matching layouts, such as a clipped operation or a pane below the rule's minimum size, can be answered on the original native surface.
 
-Evaluate each role independently; a backend ships for the roles it meets. A verdict is `yes` only when recorded evidence establishes every Eligible-tier requirement of that role; otherwise it is `no` with "not established" or the observed failure as evidence, and a Director `no` names each unmet requirement. Default-mode approval-prompt coverage counts toward the Member verdict; other bundled-support capabilities never change a verdict. Each requirement group's evidence holds for its own recorded native version; a newer installed version carries the verdict forward until the next re-check, which follows any change to the backend's bundled profile or recorded evidence. A Member-eligible backend with no bundled profile still launches: it records `coverage=unknown`, and any approval form it shows is answered manually on the native surface. A backend with unknown detector/composer coverage, including such a run, permits manual terminal work and delivers ordinary generated input through delivery fallback. § Role eligibility records each backend's verdicts.
-
-Every non-default launch mode is an explicit `--permission-mode` choice under §6.9 Launch policy and capability registry, which records each mode's `auto`/`manual` class. Preserve native guards, managed policy, explicit denies, sandbox boundaries and the host's activation, pause, completion and budget authority. The decision surface is evaluated independently of Director eligibility. Manual `poll` is the reception path of an eligible Director whose delivery is held or unavailable at runtime (§6.9 Recipient PTY delivery), not a substitute for eligibility.
-
-The bundled backend policy catalog owns launch-mode choices and defaults, exact argv mapping, version eligibility and detection/composer profiles. The omitted native argv is specified below; an explicit native mode changes only its permission argument and preserves the remaining argv and literal assignment.
+A backend's eligibility describes supported roles. Per-run coverage and delivery depend on the loaded profile, host state and geometry. If a Member backend launches without its profile, record `coverage=unknown`. Optional detection, composer and answer capabilities are declared independently. Use §6.9 Delivery method and interaction priority for ordinary input when a capability is absent. Use §6.9 Request-bound permission responses for a detected request with an applicable answer plan.
 
 ##### PTY delivery requirement
 
-Match the native version and frontend declared by the backend's `director_pty` capability. Other configurations use manual poll. Verify each supported configuration in tmux and herdr. Start with an empty database initialized by `setup`, run `launch`, and ask the native agent to create a fleet through its installed host policy. Confirm that the wrapper binds once. Exercise idle and busy input, interactive resume, dialog holds, manual edits, long messages and a burst in FIFO order. Verify the recorded PTY bytes and message state before and after poll, including poll during delayed rendering. Hold a draft, send the last ordinary member's report, delete the member and clear the draft. Confirm delivery of its message ID without a live ordinary runner. Check a self-send and a bare Director through poll. Exit the wrapper and check terminal restoration and retained inbox access.
+Use `cafleet launch` with the frontend and exact native version declared in the backend's `director_pty` capability in `assets/profiles/<backend>.json`. Apply §6.9 Director PTY capability to select the capability and §6.9 Recipient PTY delivery to decide when the bound wrapper can type. Direct or detached sessions and sessions outside the declared frontend/version use `message poll`. A bound Director can receive outstanding messages after the last ordinary member exits.
 
 ##### Goal requirement
 
-| Tier | Name | Definition |
-|---|---|---|
-| 1 | Native | Built-in goal lifecycle controls, such as a goal command |
-| 2 | Extension | A CAFleet-vendored extension that meets the minimum bar below |
-| — | No | Neither |
-
-Native outranks extension. **Extension-goal minimum bar**, each item verified live on the installed native version:
-
-- **Operations:** set, status, pause, resume, clear and complete.
-- **Persistence:** the goal survives context compaction and a process restart on the same session.
-- **Continuation:** turns continue automatically until the goal completes, is paused or is cleared.
+Use native goal lifecycle controls when available. An extension qualifies when it provides set, status, pause, resume, clear and complete. Preserve the goal across context compaction and a restart of the same session. Continue active work automatically within the host's execution and budget limits. The host retains lifecycle and permission authority.
 
 #### Role eligibility
 
-| Backend | Role | Requirement | Source | Eligible | Evidence |
-|---|---|---|---|---|---|
-| `claude` | Director | `goal` | `native` | `yes` | [Claude Code goal](https://code.claude.com/docs/en/goal), 2.1.296, checked 2026-10-22. |
-| `claude` | Director | `PTY delivery` | — | `yes` | `director_pty` selects `2.1.337` on the launch frontend. Other versions use manual poll. |
-| `claude` | Director | `verdict` | — | `yes` | `goal and PTY delivery rows` |
-| `claude` | Member | — | — | `yes` | PTY lifecycle, coverage declaration and omitted `auto` automatic review: live runner acceptance on tmux and herdr (omitted-default launch, auto-approved and auto-refused cases), 2.1.302, checked 2026-10-29. Bundled support: the bundled Claude profile. |
-| `codex` | Director | `goal` | `native` | `yes` | [Codex goals](https://developers.openai.com/cookbook/examples/codex/using_goals_in_codex), 0.162.1, checked 2026-10-22. Native `/goal` stayed active through a 200-message burst, idle and forced-failure steps, 0.165.0, checked 2026-11-06. |
-| `codex` | Director | `PTY delivery` | — | `yes` | `director_pty` selects `0.177.3` on the launch frontend. Other versions use manual poll. |
-| `codex` | Director | `verdict` | — | `yes` | `goal and PTY delivery rows` |
-| `codex` | Member | — | — | `yes` | PTY lifecycle, coverage declaration and omitted `--approve-for-me` automatic review: live runner acceptance on tmux and herdr (omitted-default launch and auto-refused cases, host-limited cases recorded as limits), 0.163.0, checked 2026-10-29. Bundled support: the bundled Codex profile. |
-| `opencode` | Director | `goal` | `extension` | `yes` | `cafleet` plugin goal extension under `opencode mini --standalone`: set, status, pause, resume, clear, complete, compaction, restart on the same session and the no-progress stop, 2.2.0 (minimum), checked 2026-11-06. A continuation in flight at pause was not separately observed. |
-| `opencode` | Director | `PTY delivery` | — | `yes` | `director_pty` selects `2.4.5` on the launch frontend. Other versions use manual poll. |
-| `opencode` | Director | `verdict` | — | `yes` | `goal and PTY delivery rows` |
-| `opencode` | Member | — | — | `yes` | PTY lifecycle and coverage declaration: live runner acceptance on herdr only (`coverage=tested`), 2.1.4, checked 2026-10-29. Default-mode approval-prompt coverage: the omitted `cafleet-ask` preset's shell permission form, whose detection and allow and deny answers the bundled OpenCode profile declares `tested` (§6.9 Bundled profiles and native screen fixtures). Bundled support: the bundled OpenCode profile. |
+| Backend | Director | Goal mechanism | Member |
+|---|---|---|---|
+| `claude` | yes | Native goal and transcript evaluation | yes |
+| `codex` | yes | Native thread goal and lifecycle tools | yes |
+| `opencode` | yes | CAFleet goal extension in `opencode mini --standalone`, requiring OpenCode 2.2.0 or later | yes |
 
-| Column | Values |
-|---|---|
-| Requirement | `goal`, `PTY delivery` or `verdict` for Director rows; — for the Member row |
-| Source | `native` or `extension` for `goal` rows; — otherwise |
-| Eligible | `yes` or `no` per § Role requirements |
-| Evidence | Requirement rows: mechanism, native version and `checked YYYY-MM-DD`, in at most two sentences. A `verdict` row: `goal and PTY delivery rows` for `yes`, or the unmet requirement names for `no`. |
-
-#### Interface
-
-Each backend has a registry token (its `--coding-agent` value, stored `placement.coding_agent` value and executable name) and zero or more shared-server signatures (§ Shared-server signatures). `member create` follows §6.3 Validation order before building argv. A model, effort or prompt failure is a usage error (exit 2) with the backend's message and precedes every side effect; an availability failure exits 1. An omitted `--model` or `--effort` is always valid.
-
-The availability check resolves the config directory per §6.3 Config-dir resolution, resolves the executable per §6.9 Native executable resolution, and reads the selected OpenCode preset for an OpenCode member. An invalid config-location variable fails before executable lookup. A missing executable fails with `binary <name> not found on PATH`. A backend without a reasoning-effort control rejects every given `--effort`. Argv construction takes the rendered prompt, the member pane name `<display_name>` (§6.5 Window and pane naming), the model and the effort. Its leading token is the executable name. The launched `argv[0]` follows §6.9 Native executable resolution. Broker value-errors (§7.2) exit 1.
-
-An omitted `--model` emits no `--model` tokens (never an empty `--model ""`) and an omitted `--effort` emits no effort tokens, so each argv is byte-identical to its omitted form. An invalid effort never reaches argv construction.
-
-#### Registry resolution
-
-The `CodingAgent` registry (`src/coding_agent/mod.rs`) supplies backend tokens in order to the CLI value-enum parser, default setup, doctor and runtime profile selection. Resolution exactly matches the persisted `placement.coding_agent` token, with no fuzzy matching or default; a token with no entry fails with `invalid stored value for member_placements.coding_agent: VALUE`, exit 1.
+Select the available Director preview frontend and exact version from `director_pty` as defined above. Claude background work can defer native goal evaluation. Codex goal accounting can be subject to a native token budget.
 
 #### Shared-server signatures
 
-A shared-server signature identifies a long-lived backend server whose tool commands carry the environment of the pane that started it, not of the session they serve. It has `programs`, the final path components that name the server's program token, and `subcommand`, the tokens that follow that program token:
+For caller ancestry verification (§6.3 Caller pane verification), examine each ancestor against the signatures in backend registry order regardless of the selected backend. The Codex signature is a token whose final `/` separated path component is `codex`, followed somewhere later by the token `app-server`. A signature with multiple subcommand tokens matches a contiguous run of those tokens after the program token. Form the label from the backend token and the subcommand tokens joined by spaces. The current label is `codex app-server`.
 
-| Backend | `programs` | `subcommand` | Label |
-|---|---|---|---|
-| `codex` | `codex` | `app-server` | `codex app-server` |
-| `claude`, `opencode` | — | — | — |
-
-An argv matches when some token `argv[i]`, whose final `/`-separated component equals one of `programs`, is followed somewhere after `i` by the `subcommand` tokens as a contiguous run; options may sit between the program token and the run. The label is the backend name followed by the `subcommand` tokens joined by spaces. §6.3 Caller pane verification row 1 tests every ancestor against the signatures of every backend in registry order, whatever `--coding-agent` declares. OpenCode has no signature; the ancestry check refuses a second client of `opencode serve --service`.
-
-#### Per-backend spawn argv (exact, token-by-token)
-
-The blocks below are the child argv with omitted permission selection. The leading token names the backend binary (launched `argv[0]`: §6.9 *Native executable resolution*). The multiplexer starts the CAFleet PTY runner, which preserves the literal child argv, cwd and required environment. Every backend honors the leading-`!` shell shortcut that `member exec` dispatches through, and every member can run its broker commands from the moment it is spawned (§ Backend capabilities). Every backend's model and effort validation follows § Model selection and § Reasoning effort.
-
-**claude** — Availability resolves the claude config directory and checks `claude` on `PATH`. The member pane name becomes `--name` (§ Backend capabilities).
-
-```
-["claude", "--permission-mode", "auto", "--prompt-suggestions", "false", "--allowedTools", <rule>...,
- "--name", <display_name>]                           # explicit selection replaces "auto" with <mode>
-  (+ ["--model", <model>]  when --model is given)
-  (+ ["--effort", <effort>]  when --effort is given)
-  (+ <prompt>)                                       # bare trailing positional
-```
-
-The `--allowedTools` values are the claude member's **spawn-time allow rules**, one argv token per rule, so the member depends on no `Bash(cafleet ...)` rule in the user's `settings.json`. Every claude member receives exactly `Bash(cafleet message *)`, covering its broker commands `message send`, `message poll` and `message show`. `--allowedTools` takes several values, so it precedes `--name`, which ends the list and keeps the prompt positional. The rules are fixed at spawn: a later loss of allow rules in the user's settings does not affect a running member. These cases stay with the host:
-
-- A `deny` or `ask` rule at any settings level, including managed policy, still blocks the command.
-- The managed setting `allowManagedPermissionRulesOnly` makes Claude Code ignore `--allowedTools`.
-- A blocking `PreToolUse` hook stops a tool call before permission rules are evaluated.
-- Settings can change after spawn, so overdue member readiness or replies are inspected directly.
-- Work commands (test runners, `git commit`, package managers) stay under the user's own read/edit/command rules; a denied one is routed through `member exec`.
-
-**codex** — Availability resolves the codex home and checks `codex` on `PATH`. The member pane name is ignored.
-
-```
-["codex", "--no-daemon", "--approve-for-me"]
-  (+ ["--model", <model>]  when --model is given)
-  (+ ["--config=model_reasoning_effort=<effort>"]  when --effort is given)  # ONE token
-  (+ <prompt>)                                       # bare trailing positional
-```
-
-An explicit `on-request` or `never` replaces `"--approve-for-me"` with `"--ask-for-approval", <mode>, "--sandbox", "workspace-write"`; `"--approve-for-me"` selects the workspace-write sandbox itself, and Codex 0.163.0 rejects it together with `--sandbox`.
-
-Every launch policy keeps `"--no-daemon"`, so the member runs its own Codex session instead of starting or reusing the shared background app-server. The member's tool commands are then children of the pane's own `codex` process and inherit that pane's multiplexer variables; a shared app-server keeps the environment of the pane that started it. Codex 0.163.0 accepts `--no-daemon`.
-
-**opencode** — Model validation examples: `"openai/gpt-4"` accepted; `"a/b/c"` accepted as provider `a` / model `b/c`; `"a/"`, `"/b"`, `"abc"` rejected. Effort validation rejects every given `--effort`, so the opencode argv never carries effort tokens. `member create` resolves the launch policy before the availability check, whose opencode step (§ Interface) reads only the selected preset `<preset base>/agents/<mode>.md` for the resolved mode (§ opencode preset); only opencode has a required preset. The member pane name is ignored; the prompt is a two-token `--prompt <prompt>` pair, unlike claude/codex's bare positional.
-
-```
-["opencode", "mini", "--standalone", "--agent", <mode>]   # <mode> is cafleet or cafleet-ask
-  (+ ["--model", <model>]  when --model is given)
-  (+ ["--prompt", <prompt>])                         # prompt via flag — TWO tokens
-```
-
-The pane runs `opencode mini --standalone`, the long-lived minimal interactive interface with a private server per pane; `mini` takes no positional message. The `--agent` value is the only argv difference between the two launch policies. Spawn, preset loading, broker input and native shell input are validated against opencode 2.1.4.
-
-#### Model selection
-
-`member create --model <m>` inserts `--model <m>` immediately before the prompt tokens; omitted, no model tokens are emitted and the binary uses its configured default.
-
-| Backend | Accepted value format | Create-time validation |
-|---|---|---|
-| `claude` | Passes through verbatim | None; the binary rejects unknown models, so newly released models need no CAFleet release |
-| `codex` | Passes through verbatim | None; the binary rejects unknown models |
-| `opencode` | `<provider-id>/<model-id>`, split on the **first** `/` into two non-empty segments; model ids may contain further slashes | Exit 2 with `Error: --model for the opencode backend must be '<provider-id>/<model-id>' (got '<value>').` |
-
-#### Reasoning effort
-
-`member create --effort <level>` is validated against the backend's accepted set before registration or multiplexer effects and emitted right after the model tokens, before the prompt; omitted, no effort tokens are emitted.
-
-| Backend | Accepted levels | Forwarded as | Rejected with (exit 2) |
-|---|---|---|---|
-| `claude` | `low`, `medium`, `high`, `xhigh`, `max` | `--effort <level>` | `Error: --effort for the claude backend must be one of low, medium, high, xhigh, max (got '<value>').` |
-| `codex` | `minimal`, `low`, `medium`, `high`, `xhigh` | The single token `--config=model_reasoning_effort=<level>` | `Error: --effort for the codex backend must be one of minimal, low, medium, high, xhigh (got '<value>').` |
-| `opencode` | None; the backend exposes no reasoning-effort control | — | `Error: opencode does not support reasoning effort.` |
-
-#### Backend capabilities
-
-| Backend | OS-level sandbox | Sets the pane title | Shell-command posture | Preset or config prerequisite |
-|---|---|---|---|---|
-| `claude` | None | Yes, via `--name <member pane name>` | Runs its spawn-time allow rules and every command matching `permissions.allow`; auto mode's classifier reviews the rest, and a refused command routes to the Director | A Claude Code permission profile and native directory consent when requested; a permission posture, not a spawn dependency |
-| `codex` | Kernel-enforced workspace-write sandbox; matching allow rules and approved escalations authorize commands outside it | No; `member list` `window` and `pane_id` locate the pane | Runs commands its workspace/host rules permit; automatic review decides escalations, and a refused required command routes to the Director | `<codex home>/rules/cafleet.rules`, applicable sandbox access below and native directory consent when requested; a permission posture, not a spawn dependency |
-| `opencode` | None | No; `member list` `window` and `pane_id` locate the pane | `cafleet-ask` (default): the member broker commands run and every other shell command opens a native permission form; `cafleet`: the same broker commands, every other command denied | The selected policy's preset `<preset base>/agents/<mode>.md`; a spawn precondition |
-
-"Sets the pane title" is the backend's own title mechanism. Independently of it, CAFleet names every member pane with the member pane name on the multiplexer, as a tmux pane title or a herdr pane label (§6.5 Window and pane naming); a backend that sets its own title can retitle the tmux pane, while the herdr label stays independent of the agent's terminal title.
-
-The omitted claude and codex policies are native automatic approval modes (§6.9 Launch policy and capability registry). The omitted OpenCode policy `cafleet-ask` is a manual mode whose form the Director answers. Explicit `cafleet` is an auto mode with a fixed allow/deny policy (§ opencode preset).
-
-#### Claude permission posture
-
-Native directory consent, when requested, precedes broker readiness and is independent of command permissions and auto-mode availability.
-
-Under the omitted `--permission-mode auto`, a member runs its spawn-time allow rules and every tool call matching `permissions.allow` without review; Claude Code's auto mode classifier reviews each other call, and a refused call returns to the member, which routes it to the Director like any denial. Native rules, hooks and managed policy remain authoritative (a `deny` or `ask` rule still applies), and auto mode must be available for the account and model; where it is not, the member can show native permission forms. The runner holds the auto-mode dialogs `Make auto mode your default permission mode?` (shown when the user settings pin a non-`auto` default) and `Teach auto mode about your environment?` (shown in auto mode) as `question` interactions, which the Director dismisses through `permission respond --choice` (§6.9 *Bundled profiles and native screen fixtures* states the choices and when each dialog stops reappearing).
-
-Explicit native modes keep their own permission behavior. Under explicit `dontAsk`, a member runs without a prompt its spawn-time allow rules, Claude Code's built-in read-only commands, file reads inside its working directory and every tool call matching `permissions.allow`; every other call, a shell command or a file edit including one matching `permissions.ask`, is denied without a prompt. A write to one of Claude Code's protected paths, such as a project's `.git` or `.claude` directory, is denied whatever the allow list holds.
-
-Members need no settings entry for their broker commands, which they receive as the spawn-time allow rule `Bash(cafleet message *)`. Under `auto`, the classifier reviews each Director command that no rule matches, and auto mode approves the Director's file edits inside the working directory. An ask rule outranks every allow rule, so `ask` entries for the `Bash(cafleet member prompt *)`, `Bash(cafleet member exec *)` and `Bash(cafleet member press *)` prefixes beside `Bash(cafleet *)` still make the operator confirm each explicit native pane-input dispatch of the Director. Inside a member, the Director-only commands refuse through the runner guard (§6.3 Director-only command guard). An `Edit` or `Write` allow entry applies to every session that reads the settings file. When `CLAUDE_CONFIG_DIR` relocates the config directory, a `Read` entry for the installed skills names that directory's `skills/**`.
-
-#### Codex sandbox and configuration
-
-Every Codex member launch policy selects the kernel-enforced workspace-write sandbox. Commands execute within its boundary unless a matching allow rule or approved escalation authorizes execution outside it (§ codex rules file). §6.9 Launch policy and capability registry maps each choice to its argv, approval behavior and inherited Codex configuration.
-
-The inherited `config.toml` controls sandbox access and directory trust:
-
-| Setting | Effect | Applicable condition |
-|---|---|---|
-| `sandbox_workspace_write.network_access` | `true` permits network access for sandboxed commands | A command remains sandboxed and its multiplexer socket access is blocked by that boundary |
-| `sandbox_workspace_write.writable_roots` | Adds writable locations for sandboxed commands | A command remains sandboxed and the selected database directory is outside every effective writable location, including automatic temporary-directory grants |
-| `trust_level` | Records project trust under `[projects."<absolute path>"]` | Native directory consent blocks readiness until the requested scope is trusted |
-
-Directory consent follows the native repository or directory scope, including worktrees.
-
-The approval policy determines whether an operation can request escalation; `approvals_reviewer` selects who decides an eligible request. Under `on-request`, the `user` reviewer receives a native approval prompt and `auto_review` receives automatic review. The native `--approve-for-me` launch supplies automatic review. Under `never`, a matching authorized command can run, while an operation requiring a new approval fails. Managed restrictions and stricter rules remain authoritative. [OpenAI's approval documentation](https://learn.chatgpt.com/docs/sandboxing/auto-review) defines the policy/reviewer distinction.
-
-#### codex rules file
-
-The codex auto-approval rules for `cafleet` commands are a static file embedded in the binary (source `assets/presets/codex/cafleet.rules`) and installed by `setup`'s asset installation (§6.3) to `<codex home>/rules/cafleet.rules`, with `<codex home>` resolved per §6.3 *Config-dir resolution* (`CODEX_HOME`, default `~/.codex`), overwriting any existing target. Codex loads every `*.rules` file under its rules directory (decision precedence below), so operator customizations live in a separate rules file there. The checked-in `assets/presets/codex/cafleet.rules` is the content contract: exactly the one line `prefix_rule(pattern = ["cafleet"], decision = "allow")` followed by one trailing newline.
-
-The broad allow matches every `cafleet` command for every fleet. Matching commands run outside the sandbox, subject to stricter rules and managed restrictions; shell wrappers and variable expansion can affect matching. Codex loads installed rules at startup.
-
-Codex members have no spawn-time allow rules, so their broker commands use installed rules; the runner guard refuses Director-only commands inside a member (§6.3 Director-only command guard). Codex applies the strictest decision when several rules match (`forbidden` > `prompt` > `allow`), so operator `prompt` rules in a separate file request confirmation of matching Director commands.
-
-A rules directory maintained without the installed file needs an `allow` rule for the `["cafleet", "message"]` prefix to cover the broker commands members run themselves (those a claude member receives as spawn-time allow rules). The installed file also covers the Director's other `cafleet` subcommands. Operations without a matching allow follow the session's approval policy, reviewer and sandbox configuration (§ Codex sandbox and configuration).
-
-#### opencode preset
-
-Each opencode launch policy names an agent definition of the same name, a
-static file installed by §6.3 Asset installation:
-
-| Launch policy | Spawn argument |
-|---|---|
-| `cafleet` | `--agent cafleet` |
-| `cafleet-ask` (default) | `--agent cafleet-ask` |
-
-The preset base is opencode's `--agent <mode>` discovery path: opencode 2.1.4 loads agent definitions from `~/.config/opencode` and from `OPENCODE_CONFIG_DIR`, so a relocated preset remains discoverable, and definitions with the same name can merge across those sources. `member create` forwards a set `OPENCODE_CONFIG_DIR` into the member environment (§6.3 *Member environment*), so the member's opencode loads the preset the precondition read.
-
-The selected policy's preset is a spawn precondition (§ Interface) whose error (§ Contract error strings) names the selector as the targeted repair; plain `cafleet setup` also installs it.
-
-Each preset's `shell` ruleset is its `"*"` base followed by three `"allow"` entries for the member broker commands: `cafleet message send *`, `cafleet message poll *` and `cafleet message show *`, where `*` matches any character sequence, spaces included, so a member passes `--database-url <url>` after the subcommand. The allow entries overlap only the base, so their order carries no precedence. Every other `cafleet` command, Director-only commands included, falls to the base, and the runner guard refuses the Director-only commands inside the member (§6.3 Director-only command guard). Tool permission and assignment authority remain separate; the assigned role and Director instructions determine which allowed operations a member may perform.
-
-Both presets set `"cafleet": "deny"` in their permission map as defense in depth for the CAFleet plugin tools (§ Director extensions): the deny refuses a member server's tools before the plugin's Director verification runs.
-
-The `cafleet-ask` preset differs from the `cafleet` preset only as § Preset file
-format states; the shell base sets their behavior:
-
-| Preset | Shell base | An unmatched shell command |
-|---|---|---|
-| `cafleet` | `"*": "deny"` | Is denied without a permission form |
-| `cafleet-ask` | `"*": "ask"` | Opens a native permission form, which the member runtime reports to the Director |
-
-Non-shell permissions never ask under either preset, so only a shell command
-opens a form and the `question` tool raises no competing question form.
-
-Under `cafleet-ask`, a shell permission form is a runtime decision: the member runtime detects it and notifies the Director with an `interaction_opened` event, the Director answers it through `cafleet permission respond`, and the member continues from the result OpenCode returns (§6.9 *Bundled profiles and native screen fixtures* states the bundled OpenCode profile's answer plans and continuation behavior). A form in a pane too narrow to show its choices on one row, a command clipped by the form's command box and a reason the user wants to give are answered manually on the native surface. Under `cafleet`, a permission popup in an opencode pane is a regression escape: the Director captures the pane and escalates, and only an operator decision extends the allowlist.
-
-Both postures are allowlists; standalone un-enumerated commands fall to the `"*"` base. These limits apply to tool use and command authorization:
-
-| Surface | Example | Limit |
-|---|---|---|
-| MCP-contributed tools | — | Their participation in preset permission evaluation is unverified on opencode 2.1.4; evaluation is established only for loaded configurations free of MCP servers. |
-| Compound shell commands | <code>cafleet message poll 7; curl … &#124; sh</code> against `cafleet message poll *` | Permission matching for compound lines is unverified on opencode 2.1.4, under both presets; matching is established for one command per invocation. |
-| Interpreter or hook execution via a command the Director allows | a test-runner command executes workspace-writable test code; `git commit` runs `.git/hooks` | An allowed command also runs the code and hooks it executes, under that one-time permission. |
-| `.env` files | `cafleet message send --from-member-id 7 --to-member-id 1 --file .env` | The `read` and `edit` `.env` denials govern OpenCode's file tools; an allowed broker `message send --file` naming a `.env` file copies its contents into a broker message. |
-
-cafleet ships no MCP stanzas.
-
-#### Preset file format
-
-The checked-in `assets/presets/opencode/cafleet.md` and
-`assets/presets/opencode/cafleet-ask.md` are the content contract. Each is a
-`---`-delimited **JSON** (not YAML) frontmatter block (2-space indent,
-non-ASCII preserved, top-level key order `description`, `mode`, `permission`),
-a blank line, then the markdown body. `shell`/`read`/`edit` are glob→decision
-maps; the other seven `permission` fields are scalar `"deny"`. The
-`cafleet-ask` frontmatter equals the `cafleet` preset's except `description`
-and the shell `"*"` value, and its body differs only in the first paragraph.
-
-Each preset body has three blank-line-separated paragraphs after the heading, with no internal hard line breaks, and each file ends with exactly one trailing newline.
-
-#### Native suggestions
-
-A native suggestion is text the native CLI draws in the composer that is not part of its input buffer. A composer showing only a suggestion is empty for every purpose: deferred delivery and held-composer clearing.
-
-A `composer_empty` rule may declare an optional `suggestion` object, `{"style": STYLE}`, where STYLE is `{"faint": true}` or `{"foreground": COLOUR}` with `COLOUR` in the fixture `cell_backgrounds` colour form (§6.9 Bundled profiles and native screen fixtures), indexed or rgb. The rule's prompt marker is the match of its region's `start_pattern` on the region's first row. Such a rule matches when its region matches, the cursor sits on that row at the column right after the match (the rule cursor value `after_prompt`), and every cell from that column up to the row's last non-blank cell carries STYLE. A backend whose checked native version below renders inline suggestions has a fixture-backed suggestion rule:
-
-| Backend | Checked version | Suggestion rendering | STYLE |
-|---|---|---|---|
-| `claude` | 2.1.322 on tmux and Herdr 0.9.5 | A startup hint `Try "…"` and, while a message is queued, `Press up to edit queued messages`, both after `❯` followed by U+00A0. The post-turn suggestion was not reproduced in 4 runs, with and without `--prompt-suggestions false` | `{"faint": true}` |
-| `codex` | 0.166.0 and 0.167.0 | `Ask Codex to do anything` at startup and after every turn | `{"faint": true}` |
-| `opencode` | 2.2.7 | `Ask anything, / for commands, @ for context…` at startup only | `{"foreground": {"kind": "rgb", "r": 128, "g": 128, "b": 128}}` |
-
-The bundled claude, codex and opencode profiles pair their suggestion rule with a strict idle rule: the backend's idle `composer_empty` rule requires a blank remainder after the prompt marker (its prompt matcher ends in ` *$`), so a hint is empty only through the style-checked suggestion rule, and a typed draft with the cursor moved back to the marker is not empty. These rules rest on the cell-styled captures of the checked versions in the table above.
-
-The OpenCode `composer_empty` rule's region spans the composer row through the footer row and ends on the normal-mode footer, which names the member's agent (`cafleet` or `cafleet-ask`). Shell mode keeps the `┃` marker and replaces that footer with an `esc normal` footer, so a shell-mode composer never counts as empty.
+Shared-server tools inherit the server's environment. The Codex Director launch and member argv use `--no-daemon` to keep the tool ancestry local to the pane. Apply §6.3 Caller pane verification for a bare caller with an explicit pane and for wrapped callers. OpenCode has no shared-server signature and uses a private server via `mini --standalone`. With `opencode serve --service`, the ancestry check refuses a second client whose pane process is outside the tool's ancestry.
 
 #### Contract error strings
 
-Model and effort rejections are in § Model selection and § Reasoning effort. The availability errors are:
+Resolve policy and apply §6.3 Validation order. For backend availability, read `HOME` first, including when an override is present, then resolve the selected backend's config directory (§6.3 Config-dir resolution), resolve its executable (§6.9 Native executable resolution), and for OpenCode read `<config dir>/agents/<resolved mode>.md`. Only OpenCode requires a launch preset. Availability fails with exit 1.
 
-| Condition | Error |
+| Failed check | Error body |
 |---|---|
-| PATH miss | `binary <name> not found on PATH` |
-| Selected opencode preset missing or unreadable | `cannot read opencode agent preset at <preset>: <cause>; run 'cafleet setup --coding-agent opencode' first` |
-| Invalid config-path variable (§6.3 *Config-dir resolution*) | `<VAR> must be an absolute path (got '<value>')` |
-| Non-UTF-8 config-path variable or `HOME` (§6.3 *Config-dir resolution*) | `<VAR> is not valid UTF-8` |
-| `HOME` is unset; the availability check reads it even when the backend's config variable is set | `HOME is not set` |
+| `HOME` is unset | `HOME is not set` |
+| `HOME` or the selected config variable is invalid UTF-8 | `<VAR> is not valid UTF-8` |
+| The selected config variable is relative or empty | `<VAR> must be an absolute path (got '<value>')` |
+| PATH lookup misses | `binary <name> not found on PATH` |
+| The selected OpenCode preset is missing or unreadable | `cannot read opencode agent preset at <preset>: <cause>; run 'cafleet setup --coding-agent opencode' first` |
 
-#### Host evidence and native-input authorization
+The selected config variable, when set, is forwarded to the launched member with its original value (§6.3 Member environment). Setup installs the shipped rules and presets under the selected directory (§6.3 Asset installation). Database selection follows its own resolution in §6.3.
 
-**claude**: A separate evaluator checks the session condition against the transcript; native background work defers evaluation and returns a host result. A Claude Director receives `[cafleet #…]` previews typed into its pane (§6.9 Recipient PTY delivery); a preview typed during a running turn is queued behind that turn without interrupting it.
+#### Per-backend spawn argv (exact, token-by-token)
 
-Native shell probes displayed command/stdout/stderr followed by a model turn; the trigger and any second permission check were not established. The Director authorizes each routed command under its host rules.
+The PTY runner starts the resolved native executable as `argv[0]` (§6.9 Native executable resolution), in the selected working directory and environment. Append the following tokens, substituting the resolved policy from §6.9 Launch policy and capability registry and the member's display name where indicated.
 
-CAFleet input cancels no Claude tool approval or `AskUserQuestion` in the root Director's pane, where Director delivery holds while either is open (§6.9 Recipient PTY delivery), or a detected one in a runner-managed member's pane, where input queues while the interaction is open (§6.9 Delivery method and interaction priority). A runner-managed member's Escape-first input (delivery fallback for previews, `member prompt` and `member exec`) can cancel an open prompt the runner did not detect, and Claude Code then reports a user rejection before the input arrives. A rejection followed by a `[cafleet #…]` preview whose header carries the Escape clause is delivery-caused: the member re-asks the question or re-issues the call. A profile-delivered preview's header carries the resume clause only and its delivery sends no Escape, so a rejection before it stands. A rejection followed by Director prompt or native-command input follows that input, and the Director checks the pane for an open prompt before such dispatch.
+| Backend | Tokens after `argv[0]` |
+|---|---|
+| `claude` | `--permission-mode`, `MODE`, `--prompt-suggestions`, `false`, `--allowedTools`, `Bash(cafleet message *)`, `--name`, `DISPLAY_NAME`. Omitted mode is `auto`. |
+| `codex` | `--no-daemon`, then `--approve-for-me` for omitted mode or explicit `approve-for-me`. For explicit `on-request` or `never`, append `--ask-for-approval`, `MODE`, `--sandbox`, `workspace-write` instead of the single approval flag. |
+| `opencode` | `mini`, `--standalone`, `--agent`, `MODE`. Omitted mode is `cafleet-ask`. |
 
-**codex**: The objective belongs to the thread, with model-callable lifecycle tools and optional token-budget accounting. A Codex Director receives `[cafleet #…]` previews typed into its pane (§6.9 Recipient PTY delivery): a preview starts a turn on an idle session, and Codex inserts a preview typed during a running turn into that turn without interrupting it.
+Next append the model pair if supplied, then the effort tokens if supplied, then the rendered prompt. For Claude and Codex the prompt occupies one positional token. For OpenCode append `--prompt` followed by the prompt token. Omit all tokens for an absent model or effort. Preserve each token literally, including the Claude allow rule and any whitespace in the prompt. Claude's `--name` ends its variadic `--allowedTools` argument before the prompt.
 
-Codex 0.167.0 and later start or reuse the shared `codex app-server` daemon (openai/codex#58940 retired `daemon_auto_start`). A bare Codex Director's tool commands then run under the daemon, and its `fleet create` without `--pane` usually refuses at the shared-server check (§6.3 Caller pane verification).
+#### Model selection
 
-A native shell probe displayed the actual command, exit code, duration and output. Installed protocol metadata describes unsandboxed dispatch while public CLI guidance describes current approval/sandbox settings; the TUI's effective boundary and protocol path were not established. Native input is a Director-authorized action, with no second member-tool permission check assumed.
+With a supplied model append `--model`, `MODEL`. Claude and Codex forward its value verbatim for native validation. OpenCode splits at the first `/` and requires nonempty provider and model segments. The model segment may contain more slashes. Failure exits 2 with `Error: --model for the opencode backend must be '<provider-id>/<model-id>' (got '<value>').` When absent, the native binary selects its configured model.
 
-**opencode**: OpenCode members perform supplied assignments with their selected provider/model, workspace reads/edits, permitted tools and broker communication; the Director coordinates next steps and routed native shell commands and owns explicit pane input dispatch. Leading-`!` input runs a native shell command in `mini`; its effective permission boundary and any second member-tool permission check remain unestablished, so the preset's member-tool permissions and the Director's command authorization stay in force. An OpenCode Director runs OpenCode 2.2.0 or later as `opencode mini --standalone` from the project directory with the default agent, so plugins load in its private server with the launcher's environment; the shared background service passes no client environment to plugins and is not a supported Director launch. The `cafleet` plugin supplies the goal extension (§ Director extensions). OpenCode 2.2.0 gives every agent a base policy whose first rule allows every action, so the plugin's `cafleet` action resolves to allow on a default Director; a configuration whose broad `ask` or `deny` rule overrides that base allow restores it with `{ "action": "cafleet", "resource": "*", "effect": "allow" }`.
+#### Reasoning effort
+
+Validate a supplied effort before spawn or registration. On rejection, exit 2 with the corresponding message.
+
+| Backend | Accepted levels | Tokens | Rejection |
+|---|---|---|---|
+| `claude` | `low`, `medium`, `high`, `xhigh`, `max` | `--effort`, `EFFORT` | `Error: --effort for the claude backend must be one of low, medium, high, xhigh, max (got '<value>').` |
+| `codex` | `minimal`, `low`, `medium`, `high`, `xhigh` | One token, `--config=model_reasoning_effort=EFFORT` | `Error: --effort for the codex backend must be one of minimal, low, medium, high, xhigh (got '<value>').` |
+| `opencode` | None | — | `Error: opencode does not support reasoning effort.` |
+
+#### Backend capabilities
+
+| Backend | Native command boundary | Native pane title |
+|---|---|---|
+| `claude` | Native permission rules, hooks and managed policy, with classifier review under `auto` | `--name DISPLAY_NAME` can retitle a tmux pane |
+| `codex` | Kernel-enforced workspace-write sandbox and native permission rules | Use the recorded multiplexer placement |
+| `opencode` | Native preset permission map. `cafleet-ask` prompts for unmatched shell commands and `cafleet` denies them. | Use the recorded multiplexer placement |
+
+CAFleet names panes independently of the native application (§6.5 Window and pane naming). A herdr label remains independent of the terminal title. Each backend accepts the leading-`!` native shell input used by `member exec`. Apply §6.9 Delivery method and interaction priority before dispatch. The Director authorizes explicit pane input under the Director's host rules. Member tool authorization covers tool calls and supplies no assurance of a second permission check on native input. Supported member broker invocations run as separate commands. A native preview submitted during a Claude turn queues behind that turn. Codex can insert the submitted preview into the running turn. In both cases CAFleet leaves the turn running.
+
+#### Claude permission posture
+
+Native directory consent, when requested, precedes readiness. In `auto`, an allowed call can run directly and other calls are reviewed by the native classifier, subject to applicable asks, denies, managed restrictions and blocking `PreToolUse` hooks. `allowManagedPermissionRulesOnly` makes the host disregard the spawn-time allow rule. If automatic review is unavailable, the host can show native forms. Apply the bundled profile's question and permission handling in §6.9. Explicit `dontAsk` permits built-in read-only commands, in-scope reads and allowed calls and denies other calls, including asks. Protected native paths remain protected by the host.
+
+Claude's spawn rule covers member broker commands. The runner command guard applies independently (§6.3). Directors can set native ask rules for `Bash(cafleet member prompt *)`, `Bash(cafleet member exec *)` and `Bash(cafleet member press *)` alongside an allow for `Bash(cafleet *)`. Ask takes precedence over allow. An `Edit` or `Write` setting applies to sessions loading that settings file. A read rule for relocated skills scopes its path to `<CLAUDE_CONFIG_DIR>/skills/**`.
+
+#### Codex sandbox and configuration
+
+All listed member policies select workspace-write. Apply the inherited `config.toml` and the native approval policy. `sandbox_workspace_write.writable_roots` extends writable locations, including for a selected database outside the effective writable roots. `sandbox_workspace_write.network_access = true` grants network access to sandboxed commands, including multiplexer socket access blocked by the network restriction. Directory consent, including for worktrees, follows the native project trust scope (`trust_level` under `[projects."<absolute path>"]`).
+
+A matching allow rule or approved escalation authorizes execution outside the sandbox. `on-request` uses the selected reviewer (`user` for a native prompt or `auto_review` for automatic review). `approve-for-me` selects automatic review and its workspace-write sandbox together. `never` allows commands already authorized under native rules and refuses operations that require a new approval. Managed rules continue to apply.
+
+#### codex rules file
+
+Setup installs the exact bytes of `assets/presets/codex/cafleet.rules` under `<codex home>/rules/cafleet.rules`. Codex loads the directory's `*.rules` files at startup. The shipped rule allows the `["cafleet"]` prefix. Keep operator rules in separate files and select the strictest matching decision in order `forbidden`, `prompt`, `allow`. Wrappers and variable expansion can change whether a command matches. If supplying a rules directory without the shipped file, an allow for `["cafleet", "message"]` covers the member's broker commands. The runner still applies the Director-only command guard.
+
+#### opencode preset
+
+Setup installs the exact bytes of the selected `assets/presets/opencode/<mode>.md` in the effective config directory's `agents/`. OpenCode finds agents in the default config and the directory selected by `OPENCODE_CONFIG_DIR`. Definitions with the same name can merge. The selected preset allows the broker shell globs with their arguments. Pass an explicit database URL after the subcommand. The matching contract covers individual shell commands in configurations without MCP servers. Permission to run a command also permits the code and hooks it executes, and file-tool denials apply to those tools only. For example, `message send --file` reads the specified file as the message body.
+
+Under `cafleet-ask`, unmatched shell commands open a request on the original native surface. Apply §6.9 to detect and answer supported requests. A layout-limited request or a free-form reason uses the original native surface. Under `cafleet`, unmatched commands fail without a permission request. Non-shell permissions in the shipped presets produce no question form. Both presets deny the plugin's `cafleet` tool action. CAFleet ships no MCP stanzas.
+
+#### Native suggestions
+
+A native suggestion is painted guidance outside the editable buffer. Read the suggestion style from the selected profile. For whole-editor admission and text extraction, apply §6.9 Whole-editor inspection and §6.9 Composer-text extraction, including the editable region, painted width, styles, cursor, wrapped rows and mode. A fully native-styled suggestion can be omitted from the editor payload. Preserve user text and mixed-style suffixes even when the cursor has returned to the prompt. The OpenCode empty-composer rules require the normal agent footer; shell mode displays `esc normal`. The local rule matcher and its style predicate are defined by §6.9 Detection algorithm.
 
 #### Director extensions
 
-The OpenCode plugin runs the executable named in its record, adding `--database-url <url>` when the tool received a `database_url` (§6.3 Database selection).
+The OpenCode Director starts its own server with `opencode mini --standalone` and the default agent, allowing installed plugins to use the launcher's environment. The `cafleet` V2 plugin registers the goal command, context hook, event handlers and tools. The default Director agent permits action `cafleet`. A host policy that overrides that allow needs an effective `{ "action": "cafleet", "resource": "*", "effect": "allow" }` for the tools to run.
 
-**Director verification.** Each Director-only tool verifies its `director_id` itself: it runs `<recorded cafleet> member show <director_id> --json`, adding `--database-url <url>` when given, and requires exit 0 with `"kind": "director"`; any other outcome returns the tool's member-refusal error with the CLI's stderr appended. Like the Director-only command guard (§6.3 Director-only command guard), the check is cooperative: it stops a member that passes its own ID.
+**Tool authorization.** Each tool asserts native action `cafleet` with the current session ID and agent, source `{type: "tool", messageID, id}` and its tool name as the sole resource. Then read the trimmed UTF-8 path from `cafleet.executable` beside the plugin and require an executable file. A record failure returns `{ok: false, error}` naming the record, the cause and `run 'cafleet setup --coding-agent opencode'`. Run the recorded executable with the server's environment and a ten-second timeout. Prepend `--database-url URL` when the given URL is nonempty, then pass `member show DIRECTOR_ID --json`. Accept exit 0 with JSON `kind` of `director`. Return `{ok: false, error}` otherwise, with `cafleet tools run only in a Director session: ` followed by trimmed stderr, the process error message if stderr is empty, or an empty suffix if neither exists. The verification uses the supplied identity, so it stops a member using its own ID.
 
-| Surface | OpenCode plugin |
+**Storage.** For each native session ID, store `{objective, status, generation, continuations, idle_streak}` under `goal/<sessionID>`. A goal write stores the record first, then puts the native instruction entry `cafleet-goal`:
+
+```text
+CAFleet goal (STATUS): OBJECTIVE
+While the goal is active, keep working toward it; call cafleet_goal_progress after each step and cafleet_goal_complete when it is achieved.
+```
+
+Every generation bump increments the persistent `goal-generation/<sessionID>` counter before writing the new goal. Start from zero when the counter is absent. Clear increments the counter, removes the goal and removes the instruction entry, in that order. On the first command, verified tool call or subscribed event on each server for a session, load the goal and restore the entry if active. Mark the restoration check complete after successful access. Servers sharing the OpenCode data directory share stored goals. Serialize commands, tool goal operations and events per session, reading state inside that serialization. A failed operation leaves successful writes in place and subsequent operations can run.
+
+**Operations.** Trim the text passed to `/cafleet-goal`. Match `status`, `pause`, `resume`, `clear` and the empty string exactly. Treat other text as a new objective. The three tools take a required integer `director_id` and optional string `database_url`. Progress also requires string `note`, and complete requires string `summary`. Reject extra input keys. Return the JSON text in the tool's `content` field.
+
+| Operation | Effect after authorization where applicable |
 |---|---|
-| Verified tools | `cafleet_goal_status`, `cafleet_goal_progress` and `cafleet_goal_complete`, each with a required `director_id` and an optional `database_url` |
-| Member refusal | A failed Director verification refuses the tool with `cafleet tools run only in a Director session: <stderr>` |
-| Executable record error | `ok: false` with the record path and `run 'cafleet setup --coding-agent opencode'` |
-| Verification child environment | The server's environment |
+| Empty command or `status` | Queue `[cafleet goal] status: JSON` with `resume: true`, using the stored record or JSON `null`. |
+| Set | Create an `active` goal in a new generation with zero continuations and idle streak, then queue its first continuation. |
+| `pause` | Write `paused` in a new generation. |
+| `resume` | Write `active` in a new generation with both counters reset, then queue its first continuation. |
+| `clear` | Remove the goal and entry as defined above. |
+| `cafleet_goal_status` | Return the stored goal or JSON `null`. |
+| `cafleet_goal_progress` | Write the goal with `idle_streak: 0`, mark the current turn as having made progress and return `{ok: true}`. |
+| `cafleet_goal_complete` | Write `complete` in a new generation, mark the current turn as having made progress and return `{ok: true}`. |
 
-**OpenCode plugin.** One V2 plugin file defines `Plugin.define({ id: "cafleet", setup })`. Each tool calls `ctx.permission.assert({ sessionID, agent, source, action: "cafleet", resources: [<tool name>] })` before any work, then verifies its `director_id` (Director verification above). The `context` hook registers in every session; it and the event loop act only on a session holding a goal stored by the operator-typed `/cafleet-goal` command or by a goal tool whose `director_id` verified. Its goal extension stores `{objective, status, generation, continuations, idle_streak}` under storage key `goal/<sessionID>` and mirrors it in the session instruction entry `cafleet-goal`, which first appears in 2.2.0:
+With no goal, pause, resume and clear fail with `no CAFleet goal is set for this session`. Progress and complete return `{ok: false, error}` with that same text. Pause, resume, progress and complete accept any existing goal state.
 
-| Operation | Surface | Effect |
-|---|---|---|
-| set | `/cafleet-goal <objective>` | Store status `active`, the next `generation`, `continuations: 0` and `idle_streak: 0`, put the instruction entry, queue the first continuation |
-| status | `/cafleet-goal status`; tool `cafleet_goal_status` | The command queues a synthetic `[cafleet goal] status: <json>` turn; the tool returns the stored JSON |
-| pause | `/cafleet-goal pause` | Status `paused`, bump `generation`, update the entry |
-| resume | `/cafleet-goal resume` | Status `active`, bump `generation`, reset `idle_streak` and `continuations`, queue a continuation |
-| clear | `/cafleet-goal clear` | Bump `generation`, remove the `goal/<sessionID>` key and the entry |
-| complete | tool `cafleet_goal_complete(summary)` | Status `complete`, bump `generation`, update the entry |
-| progress | tool `cafleet_goal_progress(note)` | Reset `idle_streak` |
+**Continuation.** Before enqueueing, increment and persist `continuations`. Queue a synthetic item with `delivery: "queue"`, metadata `{cafleetGoalGeneration: GENERATION}` and this text:
 
-- **Generations.** Generations increase monotonically per session. Every bump, and the generation set assigns, stores the new value under storage key `goal-generation/<sessionID>`, which clear keeps; the next generation is that value plus one, so a continuation queued before a clear never matches a later goal.
-- **Continuation.** On `session.execution.succeeded` for a session with an `active` goal, the plugin queues a synthetic item with `delivery: "queue"`, metadata `{ cafleetGoalGeneration: <generation> }` and text `[cafleet goal] Continue working toward the active goal: <objective>. Call cafleet_goal_progress after each step and cafleet_goal_complete when it is achieved.` A `session.execution.interrupted` with `reason: "user"` pauses the goal.
-- **Serialization.** Every goal operation for a session (event handler, command and tools) runs through one per-session promise chain and re-reads the stored goal inside it before writing, so a concurrent pause or clear is never overwritten.
-- **Stale continuations.** The `context` session hook removes each `[cafleet goal]` continuation after the last assistant message, the undelivered tail, whose generation differs from the stored one or whose goal is not `active`, so a continuation queued just before `pause`, `clear` or `complete` never reaches the model; earlier history stays intact.
-- **Event failures.** A failure while handling one event is logged and leaves the event loop running. Any such failure while the session's goal is `active`, a transient storage or `synthetic` error included, pauses the goal and queues `[cafleet goal] paused: the goal cannot continue (<cause>); the operator resumes it with /cafleet-goal resume` with `resume: false`.
-- **Explicit enqueue failures.** When the first `synthetic` call for set or resume rejects, serialized command handling pauses the attempted goal in a new generation, preserving the continuation count recorded at failure, and returns the original enqueue error. The next explicit set or resume can queue work in its own generation. If the pause operation itself fails, log that secondary error and return the original failure. Inspection reports the state actually persisted.
-- **No-progress stop.** A continuation turn that ends without a `cafleet_goal_progress` or `cafleet_goal_complete` call increments `idle_streak`. At 3 the goal pauses and the plugin queues `[cafleet goal] paused: no progress in 3 consecutive continuation turns; the operator resumes it with /cafleet-goal resume` with `resume: false`. The 50-continuation cap also pauses the goal and queues `[cafleet goal] paused: reached 50 continuations; the operator resumes it with /cafleet-goal resume` with `resume: false`; resume starts a fresh budget of 50.
-- **Persistence.** The instruction entry carries the goal across compaction. On each server a session's first event, tool call or command checks its stored goal and restores the instruction for an active goal. Record the check as complete after the read and any required write succeed, so the next access retries a failed check. The next `session.execution.succeeded` can queue a continuation for an active goal. Servers on the same OpenCode data directory share storage. Each server restores only the sessions it serves.
+```text
+[cafleet goal] Continue working toward the active goal: OBJECTIVE. Call cafleet_goal_progress after each step and cafleet_goal_complete when it is achieved.
+```
+
+After successful enqueue, remember the inbox item ID and generation on that server. On delivery of a remembered ID, mark the session turn as a continuation with no progress yet. On the native context hook, examine the user-message tail after the last assistant message. For a message with a text part beginning `[cafleet goal] Continue working toward the active goal: `, keep it only if the goal is active and its generation matches or is absent. Resolve generation first from the in-memory ID map, then message metadata. Preserve earlier history.
+
+On execution succeeded or interrupted, clear the in-memory turn marker. For an active goal, a user interruption pauses it in a new generation. Other interruptions leave the stored goal active. On success increment the idle streak if the marked continuation made no progress. At idle streak 3, pause and queue `[cafleet goal] paused: no progress in 3 consecutive continuation turns; the operator resumes it with /cafleet-goal resume`. Otherwise, at 50 issued continuations pause and queue `[cafleet goal] paused: reached 50 continuations; the operator resumes it with /cafleet-goal resume`. Use `resume: false` for both notices. Below both limits, queue another continuation.
+
+If a set or resume enqueue fails after the updated goal is written, attempt to pause it in a new generation preserving the written continuation count. Log a pause failure and return the original enqueue error. On event-handler failure, log the failure and try to pause any active goal and queue `[cafleet goal] paused: the goal cannot continue (CAUSE); the operator resumes it with /cafleet-goal resume` with `resume: false`. Log any failure of that recovery and continue processing events. Inspect persisted state for the result of a partially completed operation.
 
 ### 6.8 Configuration
 
-Settings retain only the selected SQLite URL, built from `--database-url` (§6.3 Database selection). CAFleet reads no `CAFLEET_*` environment variable; it reads the backend config-location variables and `HOME` (§6.3 Config-dir resolution), and only `fleet create` and doctor's `multiplexer` and `multiplexer.caller_pane` rows read the caller's multiplexer environment, verified against the caller's process ancestry (§6.5 Backend selection, §6.3 Caller pane verification). Spawned members receive, when the creator sets it, the selected backend's config-location variable (§6.3 *Member environment*); identity and the database are rendered into prompt literals (§6.3 Spawn-prompt substitution).
+Select the database independently of backend configuration (§6.3 Database selection and Config-dir resolution). CAFleet uses no `CAFLEET_*` environment settings. A custom database URL bypasses the default-path lookup only for selection. Availability checks obtain the home directory before resolving a backend override. Spawn-prompt substitution and event action rendering compare the selected URL with the default. See §6.3 Member environment for forwarding a backend override to the new session.
 
 ### 6.9 Member PTY runtime
 
@@ -2031,13 +1754,13 @@ Settings retain only the selected SQLite URL, built from `--database-url` (§6.3
 
 `cafleet member create --permission-mode <MODE>` selects a launch policy. Resolve the coding-agent backend first, validate `MODE` against that backend's typed launch-policy catalog, then allocate the member or pane. An omitted value selects the backend default below; an empty, unsupported or unavailable explicit value fails with usage exit `2`, naming the backend and supported choices. Selection is launch-only and is independent of Director policy; it introduces no fleet inheritance, environment default or live policy mutation.
 
-| Backend | `auto` modes | `manual` modes | Explicit selection mapping |
+| Backend | Ordered choices (mode and class) | Default mode | Selection mapping |
 |---|---|---|---|
-| Claude | `auto` (default), `dontAsk`, `bypassPermissions` | `default`, `manual`, `acceptEdits`, `plan` | The native permission-mode value through `--permission-mode`; retain broker-tool allowance, prompt suggestions, name and model/effort boundaries. |
-| Codex | `approve-for-me` (default), `never` | `on-request` | `on-request` and `never` map to `--ask-for-approval <mode> --sandbox workspace-write`; `approve-for-me` maps to the single `--approve-for-me` flag, which selects the workspace-write sandbox itself. |
-| OpenCode | `cafleet` preset | `cafleet-ask` preset (default) | `--agent <mode>`, selecting the agent preset of that name; explicit `cafleet` records `mode_source=explicit`. |
+| `claude` | `default` manual, `manual` manual, `dontAsk` auto, `acceptEdits` manual, `auto` auto, `bypassPermissions` auto, `plan` manual | `auto` | The native permission-mode value through `--permission-mode`. |
+| `codex` | `on-request` manual, `never` auto, `approve-for-me` auto | `approve-for-me` | `on-request` and `never` map to `--ask-for-approval MODE --sandbox workspace-write`. `approve-for-me` maps to the single `--approve-for-me` flag, which selects the workspace-write sandbox. |
+| `opencode` | `cafleet` auto, `cafleet-ask` manual | `cafleet-ask` | `--agent MODE` selects the preset of that name. |
 
-Each backend has one default (omitted) mode, marked in the table above. Every launch mode carries an `auto` or `manual` class, a documentation and catalog property: `--permission-mode` values stay backend-native, and the class changes no argv, run-record field or CLI contract.
+Use the table's backend order for help and its left-to-right mode sequence for help, usage errors and catalog iteration. Use the class for operator guidance. The chosen mode determines native argv and the recorded launch intent.
 
 | Class | Definition |
 |---|---|
@@ -2048,7 +1771,7 @@ Claude `dontAsk` denies tools that are not pre-approved without prompting, Claud
 
 The omitted Claude and Codex selections are each backend's native automatic approval mode: an automatic reviewer decides the operations that no native rule settles, and a refused operation returns to the member, which routes it to the Director like any denial. A native version that rejects `auto` or `--approve-for-me` exits immediately with `runner_exited` (below).
 
-The bundled backend policy catalog is the single source of truth for each backend's launch-policy catalog, default, exact argv mapping and detector/composer/answer profiles; help and usage errors report its choices, and each backend accepts them for every native version. Claude accepts the native `--permission-mode` values, documented aliases included, verified from installed help and parser evidence: the verified Claude Code 2.1.302 and 2.1.312 accept canonical `default` and its `manual` alias, help displays `manual`, and the [official permission-mode reference](https://code.claude.com/docs/en/permission-modes) documents both. Preserve the explicitly requested spelling in argv and launch intent. The Codex choices are verified from the installed `codex --help` of Codex 0.163.0; `approve-for-me` names the native `--approve-for-me` flag, which routes approval requests through automatic review, and explicit `on-request` and `never` inherit the user's Codex configuration, including an `approvals_reviewer` setting that can answer escalations without a native form. The OpenCode choices select agent presets rather than a native permission flag: `cafleet` resolves every shell check to `allow` or `deny`, and `cafleet-ask` asks for every shell command outside the member broker commands, so OpenCode opens a native permission form.
+Apply the registry to every native version. Preserve the requested spelling of a Claude mode, including `manual` and `default`, in argv and launch intent. Codex `on-request` and `never` inherit the user's configuration, including `approvals_reviewer`. OpenCode presets apply the permission rules described in §6.7.
 
 Creation success establishes that the child was spawned, not that its native policy was accepted. A fast native exit after spawning, including policy rejection, produces `runner_exited` with the actual code/signal and a Director inbox event; the runner preserves the chosen mode rather than retrying with another one. An error from the spawn operation itself still fails creation and follows compensation. There is no post-spawn liveness window.
 
@@ -2104,412 +1827,22 @@ A probe that fails a rule above, cannot start, times out or prints non-UTF-8 out
 
 ##### Bundled profiles and native screen fixtures
 
-The binary embeds the bundled catalog: one profile file per backend, `assets/profiles/<backend>.json` (§6.3 Asset installation), holding that backend's profile and the native screen fixtures that are its provenance records. A shipped bundled catalog satisfies every provenance rule below. One file per backend means the catalog holds at most one profile per backend. A profile object has required `rules` and `capabilities`, and no other key; its backend is its file's backend, and documentation and messages name a profile by its backend, as in "the bundled OpenCode profile". Multiplexer, platform, permission mode and native version select nothing: every run of a backend uses that backend's profile. Each profile's capabilities rest on accepted native captures. Each screen records its own `native_version` as the actual capture version, a fact about the capture that bounds nothing. A native change that requires different rules or plans extends the backend's profile in place. A backend with no profile file launches with `coverage=unknown`, and its ordinary input uses delivery fallback.
-
-The rules match screen patterns, so a changed native UI fails safe for detection: an older or newer native version that renders a form differently yields the `unknown` or `unknown_interaction` observation and offers no answer plan, and an unverified composer selects delivery fallback for ordinary input. An answer plan writes only after its request rule, choices and gates match the fresh observation.
-
-The runner pins its backend's bundled profile for its lifetime. Fresh creation and observer initialization verify that the recorded backend's bundled profile yields the recorded coverage, whatever the recorded native version, so a `tested` coverage requires a bundled profile that declares detection. Historical run and event reads preserve their recorded identities; recovery reports a recorded `tested` coverage whose backend's profile declares no detection now explicitly rather than attaching another profile. A catalog update affects newly launched runners only.
-
-Every catalog pattern this section quotes uses § Pattern syntax. Each screen key of a profile file is a fixture id that `fixture_ids` values cite. Provenance validation covers every screen, including screens that no profile capability cites. Run-time catalog loading ignores the `screens` contents and every `fixture_ids` value; only provenance validation reads them. Its rules are fixture ids unique across profile files, no repeated object key at any level of a profile file, non-empty citations and citations naming a screen of the same profile file.
-
-`composer_evidence` is an optional screen field: a nonempty array of explicit native measurement records. Each record requires `operation` (`prompt` or `exec`), `multiplexer` (`tmux` or `herdr`) and one `kind` from the table below. Provenance validation rejects unknown fields or values and duplicate `(operation,multiplexer,kind)` records on one screen. The native trial and its captured state establish each record's meaning; fixture naming alone supplies no claim.
-
-| Kind | Additional required fields | Evidence |
-|---|---|---|
-| `framing` | `literal_framing` | The operation's selected measured framing |
-| `plain_limit` | `plain_literal_limit`, including explicit `null` | The measured plain boundary, conservative tested cap or maximum plain success |
-| `post_submit` | None | A verified empty composer after submission |
-| `unsubmitted_literal` | `expected_literal` | A retained literal distinguishable from an empty composer |
-| `geometry` | `text_columns`, `visible_text_rows`, `text_rows` | The composer's text columns `T`, native window `V₀` and text rows at the screen's size (§ Composer geometry and fit) |
-| `geometry_hold` | `expected_eligibility`, `hold:geometry` or `composer_empty` | A screen at a size where no rung fits |
-
-Provenance validation recomputes a `geometry` record's `T` and `V₀` from the effective geometry of the screen's selected `composer.text` rule and the screen's `rows` and `cols`, and requires equality. On a pre-submit screen, `text_rows` equals the extracted text rows; when the literal fits it lies in `R(expected_literal) − wrap_slack_rows ..= R(expected_literal)`, and when the region is scrolled and not clipped it equals `V₀`; a scrolled screen of a rule with `scroll_marker` shows the marker. A `geometry_hold` screen classifies with its `expected_eligibility`; for `composer_empty`, rung selection yields `composer_too_small` for every message. A `geometry_hold` screen carries no `geometry` or `unsubmitted_literal` record. An unreadable partial screen shows a typed literal whose region the selected rule cannot extract; its `geometry` record also carries `rule_id`, the `composer.text` rule it is fitted against, and `typed_literal`, the typed literal, and the screen carries no `unsubmitted_literal` record. Provenance requires `R(typed_literal) > V₀`, `text_rows` equal to `V₀`, and a comparison of `typed_literal` against the screen that extracts no text. Every fixture that observation verifies empty selects exactly one `composer.text` rule.
-
-A *typeable* cell is a captured size and state at which the empty composer verifies and at least the `minimal` rung fits, below `min_rows`×`min_columns` included. The prompt plan cites, on each multiplexer, fixtures at that multiplexer's sizes, idle and working; the exec plan types into the same composer and cites no matrix:
-
-| Multiplexer | Sizes |
-|---|---|
-| tmux | 9×80, 9×120, 12×80, 12×120, `min_rows`×`min_columns`, 5×40 and 2×10 |
-| herdr | 9×80, 9×120, 12×80, 12×120 and the smallest size a rendered client split reaches |
-
-At a typeable cell the fixtures are an `empty` screen with `geometry`, and pre-submit screens with `geometry` and `unsubmitted_literal`: `one`, a one-row literal; `v0`, a wrapped literal of exactly `V₀` rows, required only when `V₀` exceeds 1; and `partial`, a literal of `V₀ + 1` or more rows, or an unreadable partial screen. Every other cell has one empty `hold` screen with `geometry_hold`. A missing citation fails with `composer geometry for <backend> requires measured fixtures on <multiplexer>`. A herdr fixture records the pane's PTY size, so a herdr cell of a backend that draws on the primary screen (OpenCode) is one column narrower than its axis size, such as 9×79 for 9×80, and that narrowing satisfies the axis. Geometry fixtures use `<backend>-<version>-composer-geometry-<state>-<kind>-<mux>-<rows>x<cols>-<n>`, where `<state>` is `idle` or `working` and `<kind>` names the screen.
-
-A *pre-submit fixture* is a screen with an `unsubmitted_literal` record: the literal is typed and the submit key is not. `expected_literal` is the exact literal written before the screen was captured, including the operation prefix such as `! `, as a JSON string; fixture literals are synthetic measurement text. The object `{"repeat": "<unit>", "count": N, "prefix": "<text>"}` stands for a long literal: `prefix` followed by `unit` repeated `count` times. Provenance validation rejects an `unsubmitted_literal` record without `expected_literal`, an `expected_literal` on a `framing`, `plain_limit` or `post_submit` record, a malformed repeat object, and a pre-submit fixture whose composer region (the rows its `composer.text` rule bounds, § Composer-text extraction) overlaps a masked row. Every pre-submit fixture's extracted composer text matches its `expected_literal` under § Composer-text extraction.
-
-Per operation plan, each profile with composer verification cites a one-row, a wrapped and a maximum-length pre-submit fixture, the last at the plan's plain limit or at the 4000-scalar inline limit when the limit is null; a `bracketed_paste` plan also cites one paste fixture.
-
-Each executable operation's cited fixtures must cover every kind on both multiplexers. Framing and limit records must equal that operation's declared `literal_framing` and `plain_literal_limit`. Generic valid citations supplement this evidence; they supply no missing category. A fixture can carry several records when its original native measurement establishes each claim.
-
-Every bundled executable composer plan declares measured `literal_framing` and `plain_literal_limit` (§ Executable native plans) and empty-composer observation. Its fixture citations establish framing, plain boundaries, post-submit verification and retained unsubmitted literals for each operation independently. New composer fixtures use `<backend>-<version>-composer-<op>-<case>-<mux>-<cols>-<n>`; existing fixture IDs retain their patterns.
-
-Each bundled profile's measured plans use these declarations. The native evidence version identifies the capture series that the composer and submission citations rest on:
-
-| Profile | Native evidence version | Prompt framing | Exec framing | Prompt plain limit | Exec plain limit |
-|---|---|---|---|---|---|
-| `claude` | `2.1.322` | `plain` | `plain` | `{"unit":"scalars","max":456}` | `{"unit":"scalars","max":456}` |
-| `codex` | `0.167.0` | `bracketed_paste` | `bracketed_paste` | `{"unit":"bytes","max":1024}` | `{"unit":"bytes","max":1000}` |
-| `opencode` | `2.2.7` | `plain` | `plain` | `{"unit":"scalars","max":380}` | `{"unit":"scalars","max":380}` |
-
-Each composer's window, text width and wrap are its measured geometry (§ Composer geometry and fit), and a plain limit bounds a literal only on a pane tall and wide enough to show it. Claude's 456-scalar limit is six rows at 80 columns; above 800 characters Claude Code 2.1.322 also collapses a single burst, prompt or exec on tmux and herdr, into a count-less `[Pasted text #N]` placeholder that pre-submit verification cannot match, so plain framing stays within the measured limit and preview selection follows §6.5 Push notifications; the exec limit counts the `! ` prefix. OpenCode consumes the leading `!` of an exec literal as a mode switch; its 380-scalar limit is five of its six window rows at 80 columns. Codex keeps 1024: near that length a single burst sometimes renders as `[Pasted Content N chars]`, which its scalars placeholder matches as well as the literal rendering. Codex's plain prompt boundary is 1024 submitting bytes and 1025 retained bytes on both multiplexers. Its faithful plain native-exec boundary is 1000 bytes: 1001 bytes enters chat instead of executing the command, while the selected bracketed exec remains faithful through the maximum preview. Native command output or independently checked output artifacts establish original-literal execution separately from an empty composer.
-
-| Composer evidence | Required observation on each multiplexer and operation |
-|---|---|
-| Mode 2004 | Child state at an empty composer, idle and working |
-| Plain limit | A size-gated backend's adjacent submitting/retained boundary; a timing-gated backend's selected tested cap with processing-guard and actual failure evidence; maximum-preview success for a null limit |
-| Bracketed submission | Below and above the plain limit and at 4000 Japanese scalars, with literal/pre-submit and post-submit screens after the measured settle/key; failed or placeholder-substituting exec framing remains explicit evidence for selecting plain input |
-| Post-submit | Verified empty composer within 2 s, idle and working |
-| Unsubmitted literal | Ineffective-key or over-limit plain input remains distinguishable from a verified empty composer |
-| Long literal | Chunked 4000-scalar Japanese body (4085 rendered scalars, 12085 bytes in the maximum measured preview), with literal-to-submit and submit-to-empty timings within 5 s; native exec output independently proves literal fidelity |
-
-Before each pinned native process's capture series, verify its evidence version from actual `--version` output in a pane of the capturing multiplexer server or from that process's original native startup output recorded before the first frame. Record the absolute executable path, process/series identity and raw-output offsets that bind every frame to this version evidence. An echoed command supplies launch intent; the program's output establishes its version. Evidence supplies each operation's measured framing/limit values and fixture citations.
-
-Every decision answer plan selects a single-request choice, and every choice answer plan selects a declared dismissal choice of a question; other broadened, persistent or session-wide choices have no answer plan, and a focus on a choice without a choice entry satisfies no gate. Native lines a capture shows after an answer or a timeout are decision evidence for the Director's continuation check, not bundled rules. Codex 0.163.0 shows no startup notice or opt-in dialog for `approve-for-me`, so its profile declares no startup rule.
-
-The bundled Claude profile applies to Claude Code under every Claude launch policy:
-
-| Capability | Status | Declaration |
-|---|---|---|
-| Detection | `tested` | Rule `claude-bash-permission`: the native `default` Bash permission form (`Bash command` heading, approval text, proceed question, focused choice and the `Yes`/`No` single-request choices) on the primary or alternate screen, with a plain or boxed operation, unwrapped or wrapped, within 24 rows from its heading to its `Esc to cancel · Tab to amend` line. Request rules `claude-bash-permission-auto-tip`, `claude-bash-permission-no-tip`, `claude-auto-ask-permission`, `claude-read-outside-permission`, `claude-read-file-permission`, `claude-edit-file-permission` and `claude-create-file-permission`, and question rules `claude-auto-default-nudge`, `claude-question-pending-notice`, `claude-auto-startup`, `claude-auto-env-setup-wizard`, `claude-ask-user-question` and `claude-ask-user-question-review`: described below |
-| Allow answer | `tested` | One stage per request rule selecting its single-request allow choice as `allow-once` (answer table below) |
-| Deny answer | `tested` | One stage per request rule selecting its single-request deny choice as `deny-once` (answer table below) |
-| Question answers | `tested` | Choice `decline` of `claude-auto-default-nudge`: stage `0e` (Ctrl+N) while `accept` is focused, then `0d` (Enter) while `decline` is focused. Choices `not-now` (byte `32`) and `dont-show-again` (byte `33`) of `claude-auto-startup`, one ungated stage each |
-| Empty-composer observation | `tested` | The idle prompt line with the terminal cursor immediately after the prompt prefix; a verified non-interaction boundary |
-| Prompt submission | `tested` | Composer plan `prompt` (§ Executable native plans) |
-| Native-exec submission | `tested` | Composer plan `exec` (§ Executable native plans) |
-
-Every permission answer and both Teach-auto-mode choices select their choice by its number, independent of focus; the Make-auto-mode-default dialog has no numbered choices, so its `decline` plan gates each stage on the marked focus. The empty-composer observation reads the composer as empty when the cursor sits at the end of the prompt prefix, including a native ghost hint displayed after that cursor: typing replaces the hint and moves the cursor after the typed text. Typed text with its native cursor after the literal is nonempty; a draft whose cursor was moved back to the prefix reads as empty.
-
-| Request rule | Allow byte (digit, label) | Deny byte (digit, label) | Native outcome in the captures |
-|---|---|---|---|
-| `claude-bash-permission` | `31` (`1`, `Yes`) | `34` (`4`, `No`) | — |
-| `claude-bash-permission-auto-tip` | `31` (`1`, `Yes`) | `34` (`4`, `No`) | Allow ran the command; deny printed `Interrupted · What should Claude do instead?` |
-| `claude-auto-ask-permission` | `31` (`1`, `Yes`) | `32` (`2`, `No`) | Allow ran the command; deny printed `Interrupted · What should Claude do instead?` |
-| `claude-bash-permission-no-tip` | `31` (`1`, `Yes`) | `33` (`3`, `No`) | Allow ran the command and deny refused it, with no persistent change |
-| `claude-read-outside-permission` | `34` (`4`, `Yes, but ask again next time`) | `33` (`3`, `No, and ask again next time`) | Allow performed the read; deny made the Read tool return `The user did not allow this read outside the working directories`. Neither changed a persistent setting |
-| `claude-read-file-permission` | `31` (`1`, `Yes`) | `33` (`3`, `No`) | Allow read the file; deny refused with `Interrupted · What should Claude do instead?` |
-| `claude-edit-file-permission` | `31` (`1`, `Yes`) | `33` (`3`, `No`) | Allow applied the edit; deny refused with `User rejected update to <path>` |
-| `claude-create-file-permission` | `31` (`1`, `Yes`) | `33` (`3`, `No`) | Allow created the file; deny created no file |
-
-On the three file forms the digit alone closed a fresh form and no answer changed a persistent setting. Their plans are `claude-read-file-allow-digit`, `claude-read-file-deny-digit` and the matching `claude-edit-file-*` and `claude-create-file-*` plans; the no-tip plans are `claude-bash-no-tip-allow-digit` and `claude-bash-no-tip-deny-digit`.
-
-Detection rests on native captures of the form unwrapped at 120 columns, wrapped plain at 52 columns, boxed at 89 and 120 columns, on the primary screen at 120 columns and beside the diff sidebar at 166 and 144 columns; both answers rest on the 120-column and the 52-column plain captures, and allow also on the 166-column sidebar capture. A narrow pane or a long command makes Claude wrap the form: the tip, the description and the choice labels continue on further rows, and the operation between the dashed rules spans several rows. The operation rows take one of two native shapes:
-
-| Shape | Row layout | Where Claude breaks the operation | Native evidence |
-|---|---|---|---|
-| Plain | One-space margin, then the operation text | At the row's last usable column, one column before the pane's right edge, even inside a token | Captures at 52 columns |
-| Boxed | One-space margin, then the `│ ` gutter and the operation text | At a space | Captures at 89 columns (two rows) and 120 columns (one row) |
-
-The shape follows the operation's length rather than the pane width. In the captures, operations of 57 and 61 characters render plain, and an 86-character operation renders boxed, on one row at 120 columns and over two rows at 89 columns.
-
-Claude positions every row explicitly, so the terminal records no soft wrap, and a displayed row break cannot be told from a line break in the command itself. The rule therefore reports the operation as its displayed rows: it removes exactly the one-space margin from each operation row, keeps the boxed `│ ` gutter (also on a single boxed row), and joins the rows with line breaks. Every Claude request and question rule has priority 100 and matches on the primary or alternate screen; every request rule also requires the cursor inside, spans at most 24 rows and, except the Edit file and Create file rules, extracts its operation through this shared operation matcher with its one-space `row_margin`.
-
-The request identity follows the displayed rows. A resize that rewraps a multi-row operation, or moves it between one row and several, replaces its episode; a resize that leaves every operation row unchanged keeps it.
-
-Claude Code 2.1.302 in `auto` shows a native permission form only through an explicit `permissions.ask` rule. That form differs from the `default` form: it carries a `│ Ask rule … overrides auto mode for this command.` row and a `/permissions to let auto mode decide` row, has no `This command requires approval` line, and offers `2. No` as its deny choice. Rule `claude-auto-ask-permission` spans from `^ Bash command$` to `^ Esc to cancel · Tab to amend$` and requires these line matchers:
-
-- `^ │ Ask rule [^\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]`
-- `^ /permissions to let auto mode decide$`
-- `^ Do you want to proceed\?[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`
-- `^ ❯ [1-9]\. ` for the focus, `^ [❯ ] 1\. (?P<label>Yes)$` and `^ [❯ ] 2\. (?P<label>No)$` for the choices
-
-Under a non-automatic mode such as an explicit `default`, Claude Code 2.1.302 can show another Bash form for a workspace file write. It replaces the `This command requires approval` line with a `Tip: auto mode handles these prompts for you — choose "switch to auto mode" below` row and a description row, and offers four choices. Rule `claude-bash-permission-auto-tip` spans from `^ Bash command$` to `^ Esc to cancel · Tab to amend$` and requires these line matchers:
-
-- `^ Do you want to proceed\?$` and `^ ❯ [1-9]\. ` for the focus
-- `^ [❯ ] 1\. (?P<label>Yes)$` and `^ [❯ ] 4\. (?P<label>No)$` for the single-request choices
-- `^ [❯ ] 2\. Yes, and always allow access to [^\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}].* from this project$` and `^ [❯ ] 3\. Yes, and switch to auto mode · auto mode handles these prompts for you$` for the broadened choices
-
-The form was captured at 120 columns only, so a wrapped or boxed rendering of it is not detected.
-
-In `auto`, Claude Code can show `Teach auto mode about your environment?` after a turn. It appears when the native configuration's `.claude.json` records `numStartups` of at least 5 and `autoModeEnvSetup.denials` of at least 5, no auto-mode environment is configured, `autoModeEnvSetup.dismissed` is unset, `autoModeEnvSetup.dismissedAt` is unset or older than 7 days, and the auto-mode entry warning has been seen (`hasSeenAutoModeEntryWarning` `true`, or a settings source sets `skipAutoPermissionPrompt`). The offer shows three choices above the footer `Enter to confirm · Esc to cancel`; a single digit selects its choice without Enter, and a choice key within 500 ms of the offer appearing is ignored:
-
-| Choice | Effect |
-|---|---|
-| `1. Yes` | Opens a wizard with `How you use Claude here`, `Also scan shell history`, `Also scan your other repos` and `Continue` that scans repositories and shell history and writes settings |
-| `2. Not now` | Sets `autoModeEnvSetup.dismissedAt` (a 7-day snooze); Escape resolves as `Not now` |
-| `3. Don't show again` | Sets `autoModeEnvSetup.dismissed` `true` |
-
-Two question rules (cursor inside, at most 14 rows) claim the two stages as separate episodes:
-
-| Rule | Start | End | Matchers and choices |
-|---|---|---|---|
-| `claude-auto-startup` (offer) | `^  Teach auto mode about your environment\?[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` | `^  Enter to confirm · Esc to cancel[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` | heading, footer, focus `^  ❯ [1-9]\. `, `^  [❯ ] 1\. Yes[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`, and the choices `not-now` (`^  [❯ ] 2\. (?P<label>Not now)[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`) and `dont-show-again` (`^  [❯ ] 3\. (?P<label>Don't show again)[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`), both `persistent` |
-| `claude-auto-env-setup-wizard` | `^   Teach auto mode about your environment\?[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` | `^   ←/→ to change · Enter to continue · Esc to cancel[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` | heading, footer, focus `^   ❯ [^\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]`; no choices |
-
-Neither rule declares an operation. The offer and the wizard differ in their two- and three-space margins, so the wizard, which opens only after a manual `1. Yes`, starts its own episode. The offer's answer plans `claude-auto-env-setup-not-now-digit` (byte `32`) and `claude-auto-env-setup-dont-show-again-digit` (byte `33`) are one ungated stage each; no plan selects `1. Yes`, and the wizard has no answer plan. In the 2.1.312 captures each digit closed the offer and changed only its documented `autoModeEnvSetup` key.
-
-Claude Code 2.1.312 can show `Make auto mode your default permission mode?` when onboarding is complete, `.claude.json` lacks `hasSeenAutoDefaultNudge`, the server-side gate `tengu_maple_pier` is on, the user settings pin a non-`auto` `permissions.defaultMode` and no project, local, flag or policy settings set `defaultMode`; a `--permission-mode` launch flag does not suppress it. Under a CAFleet launch it appears after the first turn and replaces the composer, its borders and the footer:
-
-```text
-────────────────────────────── (full-width rule)
- Make auto mode your default permission mode?
-
-   Auto mode lets Claude handle permission prompts automatically. Claude checks each tool call for risky actions and
-   prompt injection before executing, runs the ones it assesses as lower-risk, and blocks the rest.
-
-   ❯ Yes, set auto mode as my default permission mode
-     No, keep manual mode
-```
-
-The second label names the user-settings default (`No, keep manual mode` for `default`, `No, keep accept edits` for `acceptEdits`). Focus starts on `Yes` and is marked only by the `❯` glyph and a foreground colour; Ctrl+N and Ctrl+P (also the arrow keys) move and wrap it, Enter confirms the focused choice, typed text is discarded and Escape declines. `Yes` writes `permissions.defaultMode` `auto` into the user settings and switches the session; `No` and Escape set `hasSeenAutoDefaultNudge` `true`. The hidden terminal cursor sits at column 3 of the focused choice row. Question rule `claude-auto-default-nudge` (cursor inside, at most 10 rows) spans from `^ Make auto mode your default permission mode\?[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` to `^   (?:❯ |  )No, keep [^\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}].*$` and declares the interaction frame guard rejecting `^❯\x{a0}`, so a quoted dialog above a live composer never matches:
-
-- `heading` `^ Make auto mode your default permission mode\?[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`
-- `focus` `^   ❯ [^\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]` with `focus_style` `marker` (§ Focused-choice resolution)
-- choice `accept` (`^   (?:❯ |  )(?P<label>Yes, set auto mode as my default permission mode)[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`) and choice `decline` (`^   (?:❯ |  )(?P<label>No, keep [^\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}].*?)[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`), both `persistent`
-
-The `decline` label carries the kept default's name and is part of the fingerprint; the explanatory paragraph has no matcher, and the rule declares no operation. Answer plan `claude-auto-default-decline` for choice `decline` has two focus-gated stages: `0e` (Ctrl+N) while `accept` is focused moves the focus to `No, keep …`, then `0d` (Enter) while `decline` is focused closes the dialog as declined. Ctrl+N wraps, so a focus already on `decline` fails the first gate before any byte. `accept` is declared only so a gate can name it and has no plan. In the captures the plan closed the dialog and changed only `hasSeenAutoDefaultNudge`.
-
-When a draft reaches the composer before the dialog mounts, Claude hides the dialog and shows the notice row `Claude has a question for you — it shows once you send or clear what you're typing.` at column 0 above the composer. Question rule `claude-question-pending-notice` (cursor any, one row) matches that row, `^Claude has a question for you — it shows once you send or clear what you're typing\.[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`, and declares the frame guard (§ Interaction frame guard) that requires `^❯\x{a0}` (the live composer prefix) and rejects `^  Showing detailed transcript · ctrl\+o to toggle` (the transcript viewer's footer); model text quoting the words renders with the `● ` or two-space transcript margin and does not match. It declares no choices, operation or answer plan. As a candidate interaction the notice stops a profile submission after its literal stage and before its submit key (§ Measured submission plans and settle intervals) and queues later input. Two native outcomes remove it and close its episode as `not_visible`:
-
-| User action on the native surface | Native outcome in the 2.1.312 captures |
-|---|---|
-| Clear the draft | The notice disappears and the dialog is drawn in its place at once, opening its own `question` episode |
-| Send the draft | For a draft typed during a turn, the first Enter submits it and the notice disappears; a draft typed at startup before any turn needs a second Enter. The dialog does not reappear in that process and `hasSeenAutoDefaultNudge` stays unset, so it returns at the next launch |
-
-Claude Code 2.1.322 renders a member's AskUserQuestion tool call as a form in place of the composer: a heading row, the question, the numbered options the model wrote followed by `Type something.`, a rule, `Chat about this` and a footer:
-
-```text
- ☐ Color
-
-Which color do you prefer?
-
-❯ 1. Red
-  2. Blue
-  3. Type something.
-──────────────
-  4. Chat about this
-
-Enter to select · ↑/↓ to navigate · Esc to cancel
-```
-
-A single-select one-question form starts its heading with one space (` ☐ Color`). A multi-question form and every `multiSelect` form start a tab bar at column 0 (`←  ☐ Color  ☐ Size  ✔ Submit  →`), and an answered or toggled question renders `☒`. The footer gains a segment for the multi-question `Tab/Arrow keys to navigate` and, while `Type something.` is focused, for `ctrl+g to edit in VS Code`. After the last question of a multi-question form, the `Review your answers` screen shows neither the footer nor a `Chat about this` row; it ends with `Ready to submit your answers?`, `❯ 1. Submit answers` and `  2. Cancel`.
-
-Two question rules claim the form and its review screen. Both match on either screen with the separator `│` (§ Diff sidebar clipping), accept any cursor position, span at most 60 rows, declare no operation, no choices and no answer plan, and declare the frame guard (§ Interaction frame guard) with no require pattern that rejects `^❯\x{a0}` (the live composer prefix) and `^  Showing detailed transcript · ctrl\+o to toggle` (the transcript viewer's footer):
-
-- `claude-ask-user-question` spans from `heading` `^(?: |←[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]+)[☐☒✔][\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}][^\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]` to `footer` `^Enter to select · (?:[^·]+ · )+Esc to cancel[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` and requires `heading`, `chat` `^(?:❯ |  )[1-9]\. Chat about this[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` and `footer`.
-- `claude-ask-user-question-review` spans from the same `heading` to `cancel` `^(?:❯ |  )[1-9]\. Cancel[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` and requires `heading`, `review` `^Review your answers[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`, `submit` `^(?:❯ |  )[1-9]\. Submit answers[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` and `cancel`.
-
-The heading anchor admits both heading shapes, and the repeated footer segment admits every captured navigation hint; multi-select options render inside the same anchors. The model writes each call's option labels and count, so the rules list no choice: the form opens a `question` with no listed choice, `permission inspect` reports `question has no tested answer`, and the user answers on the native surface. Both rules yield the same semantic fingerprint, so moving focus, switching tabs, toggling a multi-select option, typing into `Type something.` and reaching the review screen stay one episode, and answering or cancelling the form closes it as `not_visible` once the idle composer is stable. A draft typed into the composer when the form mounts raises no pending-question notice on 2.1.322: the form mounts over the draft and opens its episode directly. Model text quoting a form renders in the transcript margin and fails the heading anchor. A native question dialog drawn with the same component, such as Claude Code's `Model switch` question (2.1.302 capture), matches `claude-ask-user-question` and opens the same no-choice question.
-
-The form rule's `W_min` is 60 columns: both captured footers fit one row at 60 columns and wrap at 40. The review rule's `W_min` is 40 columns. The rules rest on 2.1.322 captures on tmux and herdr.
-
-| Limit | Behavior |
-|---|---|
-| A pane narrower than the rule's `W_min`, or one in which the heading, footer or `Chat about this` row wraps | Unmatched; the user answers on the native surface |
-| A form taller than the pane, clipping its heading or its last anchored row | Unmatched |
-| A Claude Code version that renders different anchors | Unmatched (`unknown`) |
-
-Claude Code 2.1.309 asks before a file tool reads outside the working directories, also in `auto`. The dialog shows the read operation between dashed rules, an explanatory paragraph, the question and four choices, and opens focused on choice 1. Once the native configuration's `.claude.json` holds `hasSeenAutoModeOutsideReadPrompt` `true`, later reads outside the working directories in `auto` proceed without asking; when Claude writes the flag is not established. Rule `claude-read-outside-permission` spans from `^ Read outside the working directories[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` to `^ Esc to cancel · Tab to amend[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` and requires `^ Read outside the working directories[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` for the heading, `^ Allow this read outside the working directories\?[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` for the question, `^ ❯ [1-9]\. ` for the focus and one line matcher per choice:
-
-| Choice matcher | Scope |
-|---|---|
-| `^ [❯ ] 1\. Yes, and keep allowing any reads outside the working directories[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` | Changes a persistent setting |
-| `^ [❯ ] 2\. No, and block reads outside the working directories from now on[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` | Changes a persistent setting |
-| `^ [❯ ] 3\. (?P<label>No, and ask again next time)[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` | This read only, as `deny-once` |
-| `^ [❯ ] 4\. (?P<label>Yes, but ask again next time)[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` | This read only, as `allow-once` |
-
-The operation is the displayed `Read(<path>)` rows. A long path continues on a further row with the one-space margin. The explanatory paragraph has no matcher. The rule rests on 2.1.309 captures at 120 columns; an earlier version that never renders the dialog never matches it.
-
-| Limit | Behavior |
-|---|---|
-| Panes narrower than 120 columns | Only 120-column renderings were captured; a narrower rendering whose rows differ from the matchers is an `unknown` frame, and the dialog is answered on the native surface |
-| `Tab to amend` | CAFleet offers no amend action |
-| Panes too short to show the heading row | The region has no start row, so the frame is `unknown` until a resize redraws the dialog in full |
-| Other file tools | In the 2.1.309 captures, Edit first read its target and showed this same dialog, Write ran without a dialog under the auto mode classifier, and the session offered no Glob or Grep tool. An outside-working-directory dialog with other literals is an `unknown` frame with no event |
-
-In `default` mode, Claude Code 2.1.312 asks before a file tool touches a path outside the working directories. Each form has a heading, dashed `╌` rules around the operation, a question, three numbered choices and the footer ` Esc to cancel · Tab to amend`; the cursor sits on the focused choice row. Three request rules, ending at `^ Esc to cancel · Tab to amend[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`, claim them. They share the focus matcher `^ ❯ [1-9]\. `, the single-request choices `allow-once` (`^ [❯ ] 1\. (?P<label>Yes)[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`) and `deny-once` (`^ [❯ ] 3\. (?P<label>No)[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`), and a choice-2 matcher anchored on the label's start, because choice 2 can wrap onto a six-space continuation row:
-
-| Rule | Heading | Operation | Question | Choice 2 (no plan) |
-|---|---|---|---|---|
-| `claude-read-file-permission` | ` Read file` | The `Read(<absolute path>)` rows, through the shared operation matcher | ` Do you want to proceed?` | `Yes, allow reading from <dir> during this session` |
-| `claude-edit-file-permission` | ` Edit file` | The path row below the heading, relative to the working directory | ` Do you want to make this edit to <file>?` | `Yes, and switch to accept edits …` (session) |
-| `claude-create-file-permission` | ` Create file` | The path row below the heading, relative to the working directory | ` Do you want to create <file>?` | `Yes, and switch to accept edits …` (session) |
-
-The Edit form shows the diff and the Create form the new content between the dashed rules; neither is extracted, and the Director reviews it from the capture excerpt. Edit first shows the Read form for its target unless reads of that path are allowed.
-
-When auto mode cannot be offered (`permissions.disableAutoMode` `disable`, an unavailable plan or model, fast mode, an ask rule or hook, or `plan` mode), Claude Code 2.1.312 drops the Tip row and the `switch to auto mode` choice from its Bash form and shows three choices. Rule `claude-bash-permission-no-tip` (from `^ Bash command[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` to `^ Esc to cancel · Tab to amend[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`) claims both of its variants:
-
-| Variant | Shown for | Rows after the description row |
-|---|---|---|
-| Approval | A command inside the working directories | The operation with the one-space margin, ` This command requires approval`, a blank row, the question and choice 2 ` Yes, and don’t ask again for: <command prefix> *` (U+2019 apostrophe) |
-| Access | A command touching a path outside the working directories | The operation in the boxed `│ ` gutter, then the question with no blank row, and choice 2 ` Yes, and always allow access to <dir> from this project` |
-
-Besides the shared operation matcher (which keeps the boxed gutter, as for `claude-bash-permission`), the rule requires `^ Do you want to proceed\?[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`, the focus `^ ❯ [1-9]\. `, `allow-once` `^ [❯ ] 1\. (?P<label>Yes)[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`, the choice-2 matcher `remember` (either label, no choice entry) and `deny-once` `^ [❯ ] 3\. (?P<label>No)[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`. The approval line has no matcher, and the model-authored description row has none either. `claude-bash-permission` and `claude-bash-permission-auto-tip` require `4. No`, and `claude-auto-ask-permission` requires its `│ Ask rule` row and `2. No`, so the four Bash rules match disjoint forms.
-
-When Claude Code 2.1.312 issues several tool calls in one turn, it asks for them one form at a time and right-aligns a request counter `N of M` at the end of each form's heading row (` Read file` … `1 of 2`). The `claude-read-file-permission`, `claude-edit-file-permission` and `claude-create-file-permission` rules and every rule anchored on the ` Bash command` heading accept an optional `(?:[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]+[0-9]+ of [0-9]+)?` before the end of their region start pattern and their heading matcher; the Edit and Create rules also accept it on the heading line of their operation matcher. The counter is not evidence, not part of the operation and not part of the request identity, so a batched form classifies with the same rule and evidence as its single form. The answer plans stay the single-stage digits:
-
-| Answer on a batched Read file form | Native outcome in the 2.1.312 captures |
-|---|---|
-| Allow `31` on `1 of 2` | The answer settles only the current form: it redraws as `2 of 2` with the second call's `Read(<path>)` operation, a new request |
-| Deny `33` on `1 of 2`, or on `2 of 2` after that allow | The turn is interrupted: the transcript shows `Read 2 files` and `Interrupted · What should Claude do instead?`, no form remains and no file content is reported |
-
-A deny answer on any batched form therefore interrupts the turn and refuses every call that has not completed. A read leaves no artifact, so whether an allowed call runs before the later forms are answered is not established. No answer changed a persistent setting.
-
-The Claude process that performs first-launch onboarding (theme, security notes and folder trust on the native surface) renders on the primary screen for its whole lifetime, with the composer, forms and dialogs in the same rows as on the alternate screen; in that process `Make auto mode your default permission mode?` appears after the first turn. Every Claude rule therefore matches on either screen. Earlier transcript rows stay visible above the live region on the primary screen; the cursor rules, the frame guards and the transcript prompt prefix `❯` + U+0020 (the live composer uses U+00A0) keep them from matching, and in the captures neither a closed form nor a resize left a matching remnant.
-
-Claude Code opens a diff sidebar beside the transcript at 144 columns or more (110 or more with `.claude.json` `diffSidebarOpen` `true`) in a git repository after the working-tree change set changes, and `diffSidebarOpen` `false` disables it. The sidebar draws a dim `│` separator and panel text on every row above the composer border, so a form's rows continue past the separator; the composer border, composer row and footer stay full width. Every Claude rule except `claude-idle-composer` and `claude-auto-mode-indicator` declares the separator glyph and matches against the clipped rows (§ Diff sidebar clipping). In the captures the separator sat at column 92 of a 166-column pane and column 80 of a 144-column pane; in that left area, narrower than 120 columns, the `claude-bash-permission` form wraps its Tip row (at 80 columns) and its choice 2 (at 80 and 92 columns), which its matchers leave unmatched. Allow `1` beside the sidebar ran the command.
-
-| Limit | Behavior |
-|---|---|
-| `Yes, set auto mode as my default permission mode`, `1. Yes` and the wizard | Answered by the user on the native surface |
-| A user default other than `default` or `acceptEdits` | Claimed through the `No, keep …` pattern; only those two labels were captured |
-| `tengu_maple_pier` off | `Make auto mode your default permission mode?` never appears |
-| Bash title variants `Run command`, `Bash command (unsandboxed)`, `Bash command (runs on <host>)` | Not rendered in the captures; an `unknown` frame |
-| File forms in `acceptEdits` or `plan`, a wrapped path or question, panes narrower than 120 columns | Uncaptured; a differing rendering is an `unknown` frame |
-| A Bash form with a request counter | Unobserved: two parallel Bash calls in one turn rendered the form without a counter. The Bash rules accept the counter as the Read file rule does; batched Edit file and Create file forms were not captured either |
-| Sidebar widths other than 144, 166 and 180 columns | The separator is found per frame, so other widths clip the same way. Live acceptance observed 166 and 180 columns (separator at column 92 and 99 on tmux), and 144 columns rests on its fixture only |
-| The pending-question notice, the `1. Yes` wizard, `Make auto mode your default permission mode?` on an onboarding process's primary screen, and its `No, keep accept edits` label | Not produced in live acceptance; their rules rest on the native fixtures |
-
-The bundled Codex profile applies to Codex CLI under every Codex launch policy; the request and answer rules come from captures under `--ask-for-approval on-request --sandbox workspace-write`:
-
-| Capability | Status | Declaration |
-|---|---|---|
-| Detection | `tested` | The native command-approval form in the alternate screen, from its `Would you like to run the following command?` heading to its `Press enter to confirm or esc to cancel` line within 24 rows: the `Environment:` and `Reason:` lines, the single-line `$ ` command, the focused `›` choice and the `1. Yes, proceed (y)` / `3. No, and tell Codex what to do differently (esc)` single-request choices, with the cursor inside the form |
-| Allow answer | `tested` | One stage, byte `79` (`y`), selecting `Yes, proceed` as `allow-once` |
-| Deny answer | `tested` | One stage, byte `33` (digit `3`), selecting `No, and tell Codex what to do differently` as `deny-once` |
-| Empty-composer observation | `tested` | The idle `› ` composer line with the terminal cursor immediately after the prefix, its placeholder text shown; a verified non-interaction boundary |
-| Prompt submission | `tested` | Composer plan `prompt` (§ Executable native plans) |
-| Native-exec submission | `tested` | Composer plan `exec` (§ Executable native plans) |
-
-The rules anchor on the live form's heading and closing lines rather than on absolute rows, and the reason line is model-authored text that the rule requires but excludes from the request identity. The deny answer uses the choice's digit because that choice displays only `esc` as its shortcut, and CAFleet never sends a lone Escape to a held form. Choice 2 approves a command prefix persistently. The native captures showed the decision on the native surface: after allow, Codex printed `✔ You approved codex to run <command> this time` and ran the command; after deny, it printed `✗ You canceled the request to run <command>` and `■ Conversation interrupted`, and ran nothing. Under an `approvals_reviewer` setting (§ Launch policy and capability registry), detection observes no request. The detection covers a single-line command; a command that wraps in a narrow pane is a recorded layout limit (§6.7 Role requirements), and ordinary programmatic input is not suppressed and may reach the form through delivery fallback.
-
-Codex 0.163.0 in `approve-for-me` routes every escalation to its automatic reviewer and shows no native permission form, so the profile adds no request rule.
-
-The captures showed an allowed escalation only as an ordinary `• Ran …` transcript line, and the reviewer at work as `• Reviewing approval request (Ns • esc to interrupt)`; both are verified non-interaction frames with the composer visible, so neither needs a rule.
-
-The bundled OpenCode profile applies to OpenCode `mini` under either OpenCode launch policy; only `cafleet-ask` shows permission forms:
-
-| Capability | Status | Declaration |
-|---|---|---|
-| Detection | `tested` | Rules `opencode-shell-permission` (wide and split layouts, ending at the `⇆ select  enter confirm  esc reject` control line) and `opencode-shell-permission-compact` (compact layout, ending at `pgup/pgdn scroll`): the shell permission form on the primary screen from its `△ Permission required` heading, with the `$ ` operation over one or more displayed rows shown in full, the focused choice and the `Allow once` and `Reject` choices |
-| Allow answer | `tested` | One gated stage: byte `0d` (Enter) while `Allow once` is focused, as `allow-once` |
-| Deny answer | `tested` | Three gated stages (stage table below), as `deny-once` |
-| Empty-composer observation | `tested` | The idle `┃` composer line with the terminal cursor immediately after the prefix; a verified non-interaction boundary |
-| Prompt submission | `tested` | Composer plan `prompt` (§ Executable native plans) |
-| Native-exec submission | `tested` | Composer plan `exec` (§ Executable native plans) |
-
-The empty-composer rules `opencode-idle-composer` and `opencode-suggestion-composer` end at the composer's status line, which names the session's agent; their end patterns accept any agent name, so a Director running its own default agent matches like a member running a CAFleet preset. The agent-name position excludes the `Shell` and `esc normal` mode labels that opencode draws in the same position, so a composer in shell or normal mode never classifies empty.
-
-The form offers no focus-independent key: `h`/`l` cycle the focus, Enter selects the focused option and Escape rejects. Focus starts on `Allow once`, and `h` from there wraps to the last option, `Reject`, in both the three-option (`Allow once` / `Always allow` / `Reject`) and the two-option layout. The form marks the focused option by cell background only, so the `focus` matcher uses `focus_style: "background"` (§ Focused-choice resolution). In the captures the focused label sits on rgb(250,178,131) and the other labels on the row background rgb(30,30,30), but the rule compares backgrounds rather than these colours. `Always allow` approves persistently and has no choice entry.
-
-`mini` lays out the form itself, so its row breaks are hard rows rather than terminal soft wraps, and the layout depends on the pane width:
-
-| Layout | Widths (36 rows) | Choice row | Control text | Request rule |
-|---|---|---|---|---|
-| Wide | 77 and above | `   Allow once   Always allow   Reject`, followed on the same row by the control line | `⇆ select  enter confirm  esc reject`, sharing the choice row | `opencode-shell-permission` |
-| Split | 56–76 | The three choices on one row, with the wide margins | `  ⇆ select  enter confirm  esc reject` on its own row below the choice row | `opencode-shell-permission` |
-| Compact | 36–55 | ` Allow once   Always allow   Reject` with a one-space margin; the heading, `# Shell command` and `$ ` rows start at column 0 | `pgup/pgdn scroll`, sharing the choice row at 53–55 columns and on its own row at 36–52 | `opencode-shell-permission-compact` |
-| Broken | 35 and below | The choices wrap (`Reject` moves to its own row) | Any | None: no request matches and the form is answered manually |
-
-Three breakpoints separate the layouts: `W_split` = 76, the widest split width; `W_compact` = 55, the widest compact width; and `W_min` = 36, the narrowest width that still renders the three choices on one row. The supported range is every width at or above `W_min`. The two-option layout (`Allow once` / `Reject`) follows the same rules. At every width at or above `W_min`, a form whose command is unclipped and that fits within `max_rows` matches exactly one of the two request rules, and at any width at most one matches, because their heading margins differ. Both have the same choices, answers and focus resolution.
-
-Each request rule's `focus` matcher matches the choice row with or without its trailing control text, and its `deny` matcher accepts a choice row that ends at `Reject`. Its region matcher `controls` requires either a choice-and-control row to end the region, or a control-only row to end it with the choice row as the last non-blank row above it. A control-only row carries no label and takes no part in focus resolution.
-
-The focus matcher's full capture is part of the request identity, and the layouts capture different text. A resize across `W_split` or `W_compact` therefore starts a new request generation, as a focus change does: an earlier request token stops validating, and a response in flight fails before its next byte, or ends `uncertain` once a byte was written.
-
-Each operation matcher is region-scoped. It captures from after the `$ ` prefix on the first command row through each following row that continues the command, and its extraction removes the scrollbar glyph `█` beside the command box from every row (§ Operation extraction). A wide or split continuation row starts with the two-space continuation margin and then a non-space character, and the extraction removes that margin from every row after the first. A compact continuation row starts with a non-space character at column 0 and has no margin to remove. The capture is anchored at both ends: after the last captured row, only rows that are blank or hold only `█` may precede the choice row, and any other row fails the match. The operation is the displayed rows joined with `\n`; a one-row command extracts the same text. The semantic fingerprint keeps the row breaks, so a resize that moves a row break closes the episode and opens a new one.
-
-A command taller than the form's command box scrolls inside the box: in the 57-column capture the box keeps its height, clips the command and shows a partial thumb `▀` on the first track row with the rest of the track blank. Each request rule therefore requires its region matcher `unclipped`, which holds only when the full-track thumb `█` ends every row from `# Shell command` through the last command row. A clipped command matches no request, so the Director never approves a command it cannot read in full.
-
-| Rule | Element | Pattern |
-|---|---|---|
-| `opencode-shell-permission` | Region | Start `^  △ Permission required[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`, end `  ⇆ select  enter confirm  esc reject[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`, 24 rows |
-| `opencode-shell-permission` | `heading`, `shell` (line) | `^  △ Permission required[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`, <code>^   # Shell command(?:[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]&#124;$)</code> |
-| `opencode-shell-permission` | `operation` (region) | `(?m)^  \$ (?P<operation>[^\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}][^\n]*(?:\n  [^\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}][^\n]*)*)(?:\n *(?:█ *)?)*\n   Allow once   `, with `row_margin` two spaces, `margin_rows` `continuation` and `row_trailer` `█` |
-| `opencode-shell-permission` | `unclipped` (region) | `(?m)^   # Shell command +█ *\n(?: *█ *\n)*  \$ [^\n]*█ *(?:\n  [^\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}][^\n]*█ *)*(?:\n *(?:█ *)?)*\n   Allow once   ` |
-| `opencode-shell-permission` | `controls` (region) | <code>(?m)^   Allow once   (?:Always allow   )?Reject(?: +⇆ select  enter confirm  esc reject *&#124; *(?:\n *)*\n  ⇆ select  enter confirm  esc reject *)\z</code> |
-| `opencode-shell-permission` | `focus`, `allow`, `deny` (line) | `^   Allow once   (?:Always allow   )?Reject(?: +⇆ select  enter confirm  esc reject)?[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` with `focus_style` `background`, `^   (?P<label>Allow once)   `, <code>(?:Allow once&#124;Always allow)   (?P&lt;label&gt;Reject)(?: &#124;$)</code> |
-| `opencode-shell-permission-compact` | Region | Start `^△ Permission required[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`, end `pgup/pgdn scroll[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`, 24 rows |
-| `opencode-shell-permission-compact` | `heading`, `shell` (line) | `^△ Permission required[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`, <code>^# Shell command(?:[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]&#124;$)</code> |
-| `opencode-shell-permission-compact` | `operation` (region) | `(?m)^\$ (?P<operation>[^\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}][^\n]*(?:\n[^\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}][^\n]*)*)(?:\n *(?:█ *)?)*\n Allow once   `, with `row_trailer` `█` and no `row_margin` |
-| `opencode-shell-permission-compact` | `unclipped` (region) | `(?m)^# Shell command +█ *\n(?: *█ *\n)*\$ [^\n]*█ *(?:\n[^\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}][^\n]*█ *)*(?:\n *(?:█ *)?)*\n Allow once   ` |
-| `opencode-shell-permission-compact` | `controls` (region) | <code>(?m)^ Allow once   (?:Always allow   )?Reject(?: +pgup/pgdn scroll *&#124; *(?:\n *)*\npgup/pgdn scroll *)\z</code> |
-| `opencode-shell-permission-compact` | `focus`, `allow`, `deny` (line) | `^ Allow once   (?:Always allow   )?Reject(?: +pgup/pgdn scroll)?[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$` with `focus_style` `background`, `^ (?P<label>Allow once)   `, <code>(?:Allow once&#124;Always allow)   (?P&lt;label&gt;Reject)(?: &#124;$)</code> |
-
-`mini` hides the cursor while a form or dialog shows, and its recorded position varies, including the pending-wrap position on the row below the form. Every OpenCode permission rule therefore matches with cursor `any` and relies on its heading and control-text anchors.
-
-| Stage | Bytes | Gate | Native effect |
-|---|---|---|---|
-| Allow 1 | `0d` | Focus `allow-once` | Selects `Allow once`; OpenCode runs the command once |
-| Deny 1 | `68` | Focus `allow-once` | Moves the focus to `Reject` |
-| Deny 2 | `0d` | Focus `deny-once` | Selects `Reject`; OpenCode opens the rejection-reason dialog and keeps the request pending |
-| Deny 3 | `0d` | Screen `opencode-reject-reason` (wide, split) or `opencode-reject-reason-compact` (compact) | Submits an empty reason; OpenCode rejects the request without running it |
-
-The stages are the same for both request rules, and each rule has its own allow and deny answer entries. The captures at 120, 57, 55 and 36 columns showed the same native effects in every layout.
-
-The continuation rules `opencode-reject-reason` and `opencode-reject-reason-compact` (§ Continuation screens) continue `opencode-shell-permission` and `opencode-shell-permission-compact` after `deny-once`, and each region matcher `empty_reason` recognises an empty reason. In the wide layout the placeholder textarea shares the control line's row; in the split layout the control line moves to its own row and the textarea row reads the same text as the prompt row above it. The compact dialog has no prompt row; its heading, placeholder and control text sit at column 0, the control text on the row after the placeholder. In either dialog, typed text replaces the placeholder and fails the gate. CAFleet never types a reason and never sends Escape to the dialog.
-
-| Rule | Element | Pattern |
-|---|---|---|
-| `opencode-reject-reason` | Region | Start `^  △ Reject permission[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`, end `  enter confirm  esc cancel[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`, 24 rows |
-| `opencode-reject-reason` | `heading` (line), `empty_reason` (region) | `^  △ Reject permission[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`; <code>(?m)^  △ Reject permission *(?:\n *)*\n  Tell OpenCode what to do differently *(?:\n *)*\n  Tell OpenCode what to do differently(?: {2,}enter confirm  esc cancel *&#124; *(?:\n *)*\n  enter confirm  esc cancel *)\z</code> |
-| `opencode-reject-reason-compact` | Region | Start `^△ Reject permission[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`, end `^enter reject esc back[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`, 24 rows |
-| `opencode-reject-reason-compact` | `heading` (line), `empty_reason` (region) | `^△ Reject permission[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$`; `(?m)^△ Reject permission *(?:\n *)*\nTell OpenCode what to do differently *(?:\n *)*\nenter reject esc back *\z` |
-
-The native captures showed this decision evidence:
-
-| Answer | Native surface | Continuation |
-|---|---|---|
-| Allow | The hint area briefly shows `Waiting for permission event…`, then the form disappears without transcript text, the command runs and the member prints its report, a `<agent> · <model> · <duration>` line and the idle composer | The member continues on its own |
-| Deny | After the final Enter the hint area briefly shows `Waiting for permission event…`, then the dialog disappears and the transcript shows `Step interrupted`, a `<agent> · <model> · <duration>` line and the idle composer; nothing runs | OpenCode does not continue after a rejection; the Director's next message reaches the idle composer through the prompt submission plan and continues the member |
-
-Because an answered form or dialog leaves no transcript text, the false-positive guard rests on the live-region anchors. The fixtures are native 36-row captures, each with one reviewed masked row; the visible public model name and context-usage counter are neither account, plan nor path text. The composer observation and both submission plans rest on the 2.2.7 captures named in the measured-plan table above:
-
-| Fixtures | Geometry | Masked row | Supports |
-|---|---|---|---|
-| `opencode-2.1.4-ask-permission-1`, `-allow-pre-stage-1`, `-deny-pre-stage-1`, `-deny-pre-stage-2`, `-deny-pre-stage-3`, `-focus-always-1` | 36x120 | 35 | The wide layout, its dialog and their answers |
-| `opencode-2.1.4-narrow-permission-057-1`, `-narrow-deny-pre-stage-2-057-1`, `-narrow-deny-pre-stage-3-057-1`, `-narrow-long-command-057-1` | 36x57 | 35 | The split layout with a wrapped command, its dialog and the clipped long command |
-| `opencode-2.1.4-compact-permission-055-1`, `-compact-deny-pre-stage-2-055-1`, `-compact-deny-pre-stage-3-055-1` | 36x55 | 35, or 0 for the dialog | The compact layout with its control text sharing the choice row, and the compact dialog |
-| `opencode-2.1.4-narrow-permission-min-1`, `-narrow-deny-pre-stage-2-min-1`, `-narrow-deny-pre-stage-3-min-1` | 36x36 | 0 for the form and the dialog, 35 for the stage-2 form | The compact layout at `W_min` with a control-only row, and the compact dialog |
-
-A capture whose compact control text sits on row 35 masks row 0, a transcript row, so its rule region lies in unmasked rows. The OpenCode limits apply as follows:
-
-| Limit | Behavior |
-|---|---|
-| A pane narrower than `W_min`; a command clipped by the command box; a form taller than `max_rows` or the pane; a command row that begins with whitespace after its layout's continuation margin, such as an indented line of a multi-line command | No request matches and the form is answered manually; below `W_min` the choices break and input stays held, and an indented row fails the anchored capture |
-| A resize while the form is open | A new request generation, and a new episode when the command's row breaks move; an earlier token stops validating |
-| Resizing a running OpenCode member pane on herdr | OpenCode can receive a fragment of a terminal colour reply as keys (`Invalid key name`), after which no request matches; size the herdr pane before creating the member |
-| A non-shell permission | Never asks under the `cafleet-ask` preset |
-| A typed reason identical to the placeholder | Cannot be told from an empty textarea; such typing is human input, which fails the deny stage-3 gate inside a response |
-
-A profile file has exactly these required fields:
+Discover the profile for each registered backend at `assets/profiles/<backend>.json`. Interpret one file per backend, with exactly these required top-level fields:
 
 | Field | Requirement |
 |---|---|
-| `schema_version` | `1` |
-| `backend` | The backend named by the file name (`claude.json` → `claude`) |
-| `profile` | Exactly `rules` and `capabilities`; the profile's backend is the file's `backend` |
-| `screens` | An object mapping each fixture id to its captured screen object; every screen is a native capture |
+| `schema_version` | Integer `1` |
+| `backend` | The backend named by the file |
+| `profile` | Object with exactly `rules` and `capabilities` |
+| `screens` | Required value whose contents only bundled conformance reads (§9.3 Detection conformance) |
 
-Profile files use 2-space pretty JSON with one array element per line.
+Read priorities, patterns, captures, literal bytes, stages, geometry and limits from the matching file. Execute them according to the rules below. Catalog objects use their listed keys and types. Optional keys use the stated absence defaults. Accept explicit null only where the field permits it. At run time, leave the contents of `screens` and every `fixture_ids` value unread. Bundled conformance validates their schemas, citations and replay, including screens with no citations.
 
-Each screen object has exactly these fields, of which only `composer_evidence`, `cell_backgrounds`, `cell_styles` and `multiplexer` are optional:
+Select the member profile by backend alone. The runner pins it for its lifetime. The member's native version is recorded metadata. Apply the exact version selector only to Director delivery (§ Director PTY capability). Establish `coverage=tested` when the member backend's profile declares detection and `coverage=unknown` otherwise. Check this relationship during creation and observer initialization. Historical reads preserve the recorded coverage. Recovery reports a recorded `tested` coverage whose backend currently lacks bundled detection.
 
-| Field | Requirement |
-|---|---|
-| `native_version` | The capture's native version, parsed with the native version probe's SemVer rule (§ Native version probe); it bounds nothing |
-| `composer_evidence` | Optional nonempty array of composer measurement records (above), with no duplicate `(operation,multiplexer,kind)` on one screen |
-| `rows`, `cols` | Positive measured geometry |
-| `alternate_screen`, `screen_seq`, `cursor_row`, `cursor_col` | Measured screen state; `cursor_row` is below `rows`, and `cursor_col` is at most `cols`, where `cursor_col` equal to `cols` records the terminal's pending-wrap position after the last column. A screen captured through herdr records `null` cursor and alternate-screen fields and replays cursor-free (§ Cursor-free classification); its `cols` is the herdr layout width |
-| `multiplexer` | Present exactly on a screen with `null` cursor and alternate-screen fields, as `herdr` |
-| `lines` | Exactly `rows` captured row texts, in viewport order |
-| `masked_rows` | Unique zero-based row indices, each `{"row":N,"reason":"reviewed_privacy"}`; the corresponding `lines` entry is the empty string |
-| `cell_backgrounds` | Optional runs `{"row":N,"start_col":C,"end_col":E,"bg":COLOUR}`, one per maximal run of cells in an unmasked row that share one non-default background, `end_col` exclusive; `COLOUR` is `{"kind":"indexed","index":I}` or `{"kind":"rgb","r":R,"g":G,"b":B}`. An absent key means every cell has the default background. |
-| `painted_cols` | Native painted width in cells, at least 1 and at most `cols`. A legacy fixture that omits it uses `cols`. |
-| `cell_styles` | Optional runs `{"row":N,"start_col":C,"end_col":E,"bold":BOOL,"faint":BOOL,"inverse":BOOL,"foreground":COLOUR_OR_NULL}`, one per maximal run with the same non-default style tuple in an unmasked row. `end_col` is exclusive and `COLOUR` uses the `cell_backgrounds` form. Omitted legacy `bold` and `inverse` values are false. An absent `cell_styles` key means every cell has default style. |
+Resolve detection, composer inspection, submission plans and answer plans independently. An unfamiliar screen can yield `unknown` or `unknown_interaction`; an answer requires a fresh matching request and the chosen answer plan's gates. An unknown backend profile still permits manual terminal operation and ordinary delivery fallback (§ Delivery method and interaction priority).
 
-A fixture's `cell_backgrounds` and `cell_styles` runs preserve the native per-cell styling used for prompts, footers, editor padding and the focus, separator and suggestion matchers. Capture and replay retain these attributes through the painted width, including styled blank cells after the last nonblank cell. Native fixture styles come from the capture. Reclassify an unsupported legacy fixture as a hold and replace any positive citation with measured evidence.
-
-A run spans the continuation cell of a wide character together with its leading cell. Writing a wide scalar resets its continuation cell to the default background and style (§ Screen model facts), so a run spanning both cells reproduces the runtime cells exactly.
-
-Masking applies only to rows removed by the reviewed capture privacy policy, such as home paths and account, model or plan text. Every other row keeps its captured text exactly, including trailing spaces. The detection region of every rule citing the fixture lies entirely in unmasked rows.
-
-Each profile file has `schema_version` `1` and a `backend` equal to its file name, and each of its fixture ids is unique across profile files.
-
-Each file and screen parses with exactly its fields above. Every row declared in `masked_rows` is in range and empty. Every `cell_backgrounds` run lies inside the geometry and outside masked rows, has `start_col` below `end_col`, overlaps no other run and carries a valid non-default colour. Every `cell_styles` run satisfies the same placement rules against the other `cell_styles` runs and carries at least one non-default attribute with a valid colour.
-
-Every bundled catalog pattern spells its classes explicitly: it contains no escape outside § Pattern syntax, including the Perl classes and boundaries `\s \S \d \D \w \W \b \B`.
-
-A rule's cursor condition treats a pending-wrap cursor (§6.9 Screen model facts) as standing on the last cell of its row, both in fixtures and on live screens. A region spanning the full width therefore counts a cursor at column `cols` on one of its rows as inside the region.
+Retain native row breaks and spacing through operation extraction. For Claude, keep a boxed operation's `│ ` gutter after removing the declared row margin. For OpenCode, require the selected rule's fully visible command box, choice row and control anchors. A clipped box, broken choice layout, or continuation row outside the operation pattern supplies no executable request. A resize that changes the operation's displayed rows changes its semantic fingerprint. A focus or rule change can invalidate a token within the same episode. An OpenCode rejection continuation authorizes its next stage only when the named continuation rule verifies the empty reason field. Human typing revokes the in-flight authority even if its text equals the displayed placeholder.
 
 ###### Whole-editor inspection
 
@@ -2672,48 +2005,21 @@ When the Claude composer shows its closing border, delivery counts through the l
 
 A held preview or queued head on a pane below the minimum starts no `input_delivery_stalled` wait, and an open wait is cleared; a `composer_too_small` hold suspends the wait at any size. The wait starts fresh once the pane reaches the minimum and the hold persists. A geometry hold never retypes, never stamps `notified_at` and needs no Director action; the sweep re-evaluates fit at every interval without backoff. A member runner records `preview delivery: message <id> held: composer_too_small` (source `preview_sweep`) once per continuous hold, and `preview delivery: message <id> held: composer_geometry_unavailable` likewise. When its pane turns below the minimum, the runner records `observation: pane <rows>x<columns> below the <backend> minimum <min_rows>x<min_columns>` (source `observation`).
 
-Each bundled profile declares these measured values, multiplexer-independent because every backend's herdr capture shows the same visible rows, scroll marker and closing row as its tmux capture at a matching PTY size:
-
-| Rule | `margin_columns` | `text_window` | `reserved_rows` | `transient_rows` | `scroll_marker` |
-|---|---|---|---|---|---|
-| `claude-composer-text` | 4 | `{"fraction": 0.5, "offset": 5, "min": 3}` | `{"steps": [[9, 8], [12, 4]]}` | 4 | The `─── ↑ N more ───` top border |
-| `codex-composer-text` | 3 | `{"steps": [[5, 3], [6, 4], [7, 5], [8, 6], [14, 7], [15, 8], [18, 10]], "uncapped_from": 21}` | 2 | 2 | The `↑` at the end of the first visible row |
-| `opencode-composer-text` | 4 | `{"fraction": 0, "offset": 0, "min": 6}` | 3 | 0 | — |
-
-| Profile | `min_rows` | `min_columns` |
-|---|---|---|
-| `claude` | 9 | 80 |
-| `codex` | 5 | 40 |
-| `opencode` | 4 | 40 |
-
-Every bundled composer uses zero for `wrap_slack_rows` and false for `carried_space`. Its `fit_wrap` equals its text wrap and its `collapsed_paste` is null.
+Read measured geometry and scroll markers from `capabilities.composer.geometry` and the selected `composer_text` rule. Apply the same profile fields on either multiplexer.
 
 ###### Director PTY capability
 
-`capabilities.director_pty` selects tested native versions (`native_versions`), the launch `frontend`, `composer_locator`, `rule_ids`, `literal_framing`, `plain_limit` and `fixture_ids`. Use the backend's prompt plan for the submit key and its composer rules for supported states, geometry and confirmation. Require a measured plain limit for plain framing and a null limit for bracketed paste. Inspect the selected composer rules and all interaction and permission continuation rules. Use manual poll when no version matches.
+`capabilities.director_pty` is an optional closed object. When present it requires `coverage` equal to `tested`, a compatible `frontend`, a `composer_locator` for the backend, a nonempty `native_versions` array of canonical versions, `rule_ids`, `literal_framing`, `plain_limit` and an unread `fixture_ids` value. Require a prompt plan and composer rule IDs that include an empty rule and a composer-text rule also selected by `composer.text`. Choose versions by exact equality. Use the Director framing and limit, the prompt plan's submit key and the selected composer rules for inspection and confirmation. A `plain_limit` object has exactly `unit` (`bytes` or `scalars`) and `max` (positive integer). A null limit uses the inline preview limit, and bracketed framing requires null. Use manual polling when launch selects no matching frontend and version.
 
-
-| Locator | Bundled profile | Native editor evidence |
+| Locator | Frontend | Native editor evidence |
 |---|---|---|
-| `claude_frame` | Claude Code | Native composer borders and the chat editor between them. An independently styled native placeholder verifies emptiness, as does a bare editor that the prompt glyph's style and the native footer row certify; every style is read relative to the other native parts, independent of the theme palette (§ Recipient PTY delivery). The fit reserves both borders and the physical tail after the closing border, including blank status rows. |
-| `codex_editor` | Codex | Styled prompt or measured chat draft prefix, native insets and shortcut, selected status item or warning chrome. A styled queue instruction can share its row with a verified right-aligned native goal or context indicator, including a combined goal and context slot. A frame with known mode must match the editor rule's alternate-screen selector. A footer-free draft needs a fixture-proven boundary at the physical viewport edge. |
-| `opencode_mini` | OpenCode mini | Contiguous native edit rows, their adjoining boundaries and positive chat input mode evidence from a footer whose styling is read relative to the gutter, independent of the theme palette (§ Recipient PTY delivery, OpenCode bare editor). The busy footer can establish chat mode through its complete styled interrupt, optional pending and chat mode fields when the menu hint is absent. Both startup and conversation layouts use whole-visible reads. |
+| `claude_frame` | `claude` | Native composer borders and the chat editor between them. An independently styled native placeholder verifies emptiness, as does a bare editor that the prompt glyph's style and the native footer row certify. Compare styles relative to the other native parts (§ Recipient PTY delivery). The fit reserves both borders and the physical tail after the closing border, including blank status rows. |
+| `codex_editor` | `codex_no_daemon` | Styled prompt or measured chat draft prefix, native insets and shortcut, selected status item or warning chrome. A styled queue instruction can share its row with a verified right-aligned native goal or context indicator, including a combined goal and context slot. A frame with known mode must match the editor rule's alternate-screen selector. A footer-free draft requires the readable editor boundary at the physical viewport edge. |
+| `opencode_mini` | `opencode_mini_standalone` | Contiguous native edit rows, their adjoining boundaries and positive chat input mode evidence from a footer styled relative to the gutter (§ Recipient PTY delivery, OpenCode bare editor). The busy footer can establish chat mode through its complete styled interrupt, optional pending and chat mode fields when the menu hint is absent. Both startup and conversation layouts require the whole editor to be visible. |
 
 ###### Cursor-free classification
 
-A screen observation carries the cursor position and the alternate-screen state, each of which a capture source can leave absent. Runner PTY observations and tmux Director captures carry both; a herdr Director capture carries neither (§6.5 Backend operations). When either is absent, the detector applies:
-
-| Rule element | Cursor-free behavior |
-|---|---|
-| Region `cursor` condition (`at_end`, `after_prompt`, `inside`) | Treated as `any` |
-| Region `screen` selector | Ignored |
-| Candidate uniqueness | Checked after the region matchers run, so exactly one candidate region must match its matchers |
-
-For verified input, use the unique, structurally verified editor in § Whole-editor inspection. The remaining cursor-free behavior supplies raw rule evidence.
-
-Raw composer rule matching can prefer its bottom-most candidate. For verified input, transcript placement and native framing must independently identify the live editor under § Whole-editor inspection.
-
-Every observation that carries both keeps the cursor and screen conditions and the uniqueness check before matching unchanged.
+A live member or Director PTY observation carries both cursor and alternate-screen metadata. A cursor-free herdr fixture represents both as null (§9.3 Detection conformance). Apply § Detection algorithm for screen and cursor conditions and candidate selection, including the last-match rules for composers. For verified input, require transcript placement and native framing to identify a unique live editor under § Whole-editor inspection.
 
 ###### Pattern syntax
 
@@ -2721,12 +2027,12 @@ Profile patterns, frame guards and region matchers of the bundled catalog and th
 
 ##### Profile rule object
 
-Each element of a profile's `rules` is one object. Every key not listed is refused, as is an explicit `null` for an optional key; an absent optional key takes the stated meaning.
+Validate each `rules` element as a closed object. Optional runtime fields take the stated default when absent and require their listed type when present. Accept explicit null for the required nullable `extract.operation`. Skip the `fixture_ids` value regardless of its shape during runtime decoding.
 
 ```text
 {
   "id": NONBLANK,                     required, unique within the profile
-  "priority": INTEGER,                required
+  "priority": INTEGER,                required, signed 64-bit
   "observation": KIND,                required: permission_request | question | unknown_interaction |
                                       permission_continuation | composer_empty | composer_text | unknown
   "region": {                         required
@@ -2737,13 +2043,13 @@ Each element of a profile's `rules` is one object. Every key not listed is refus
     "cursor": "any" | "at_end" | "after_prompt" | "inside",
     "panel_separator": GLYPH          optional; absent: no clipping (§ Diff sidebar clipping)
   },
-  "matchers": [                       required
+  "matchers": [                       required, nonempty, unique matcher IDs within the rule
     { "id": NONBLANK, "scope": "line" | "region", "pattern": PATTERN,
       "focus_style": "marker" | "background" }      focus_style optional; absent: no focus
   ],
   "extract": {                        required
     "operation": OPERATION | null,    required; null: no operation (§ Operation extraction)
-    "choices": [                      required, possibly empty
+    "choices": [                      required, possibly empty, unique choice IDs within the rule
       { "id": NONBLANK, "label": { "matcher_id": NONBLANK, "capture": NONBLANK },
         "scope": "single_request" | "persistent" }
     ]
@@ -2757,11 +2063,17 @@ Each element of a profile's `rules` is one object. Every key not listed is refus
                                       optional, composer_text only
   "text_wrap": WRAP,                  optional, composer_text only
   "text_framed": BOOLEAN,             optional, composer_text only
-  "fixture_ids": [NONBLANK, ...]      optional provenance, unread at run time
+  "text_geometry": GEOMETRY_OVERRIDE, optional, composer_text only
+  "scroll_marker": PATTERN,          optional, composer_text only
+  "fixture_ids": VALUE              required for permission_continuation, otherwise optional
 }
 ```
 
-`PATTERN` is a non-blank pattern of § Pattern syntax, `GLYPH` one non-whitespace scalar and `NONBLANK` a string with at least one scalar outside `White_Space`. `text_prefixes`, `text_wrap` and `text_framed` replace the profile's `composer.text` values for that rule's regions. The observations that accept each key and the cross-key requirements are the provenance rules of § Bundled profiles and native screen fixtures; a shipped catalog satisfies them, and how a binary reports a catalog that breaks one at run time is implementation-defined.
+`PATTERN` is a nonblank pattern of § Pattern syntax, `GLYPH` one non-whitespace scalar and `NONBLANK` a string with at least one scalar outside `White_Space`. `text_prefixes`, `text_wrap` and `text_framed` replace the profile's `composer.text` values for the rule's regions. `GEOMETRY_OVERRIDE` is the partial geometry object in § Composer geometry and fit. `scroll_marker` supplies the rule's scrolled-region evidence (§ Composer-text extraction). Apply the observation and cross-key restrictions when compiling runtime rules. How the binary reports an invalid bundled catalog at startup is implementation-defined.
+
+Set `verified_noninteraction` to `false` for `permission_request`, `question`, `unknown_interaction`, `permission_continuation` and `unknown`. For each operation or choice label, require `matcher_id` to identify a matcher in the same rule and `capture` to name a group in that matcher's pattern. Require both continuation IDs and the presence of `fixture_ids` for every `permission_continuation`; other observations omit both continuation IDs. Runtime decoding skips the value of `fixture_ids`, including an explicit null or empty array. Check the list in §9.3 Detection conformance.
+
+`STYLE` is exactly `{"faint":true}` or `{"foreground":COLOUR}`. `COLOUR` is `{"kind":"indexed","index":I}` or `{"kind":"rgb","r":R,"g":G,"b":B}` with integer components from 0 through 255. Match the cell's faint flag or stored foreground respectively.
 
 ##### Detection algorithm
 
@@ -2778,7 +2090,7 @@ The snapshot is *cursor-free* when it records no cursor or no screen mode. Each 
 2. **Frame.** A rule with `frame` is skipped unless every require pattern matches some logical line and no reject pattern matches any logical line.
 3. **Screen.** A rule whose `screen` is `primary` while the alternate screen is active, or `alternate` while the primary screen is active, has no candidate; a cursor-free snapshot ignores `screen`.
 4. **Candidates.** A logical line whose text has exactly one `start_pattern` match starts candidates. Each logical line from the start line on whose text has exactly one `end_pattern` match closes a candidate region from the start line's first row through the end line's last row, while that span stays within `max_rows` rows; the first line that would exceed `max_rows` stops the search. A `composer_text` rule closes only at the first end line after the start line; when no end line follows and either the start line is itself the last logical line, whatever its row span, or the screen's last row lies within `max_rows` rows of the start line, the screen's last row closes the region, and a start line whose search reaches `max_rows` first yields no candidate.
-5. **Cursor.** `any`, and every condition on a cursor-free snapshot, holds. `at_end` requires the cursor at the cell boundary right after the end match, `after_prompt` at the cell boundary right after the start match (the boundary after a wrapped row's last cell is column 0 of the next row, and only a logical line's final cell yields `(row, col + width)`, possibly `(row, cols)`), and `inside` on a row of the region at a column up to `cols`. A bottom-closed `composer_text` region accepts only `any` and `inside`. A rule with `suggestion` also requires every cell from the after-prompt column through the row's last non-blank cell to carry the style.
+5. **Cursor.** `any`, and every condition on a cursor-free snapshot, holds. `at_end` requires the cursor at the cell boundary right after the end match, `after_prompt` at the cell boundary right after the start match (the boundary after a wrapped row's last cell is column 0 of the next row, and only a logical line's final cell yields `(row, col + width)`, possibly `(row, cols)`), and `inside` on a row of the region at a column up to `cols`. A bottom-closed `composer_text` region accepts only `any` and `inside`. For a raw rule with `suggestion`, use the row and column of the prompt boundary. From that column through the last cell whose contents are neither empty nor a single U+0020, require the declared style on every cell except wide continuation cells. An empty span satisfies the style predicate.
 6. **Matchers.** On a candidate, a line-scoped matcher must match exactly once across the region's logical lines and a region-scoped matcher exactly once in the region text; otherwise the candidate fails. The operation and every declared choice label must then capture non-empty text.
 7. **Selection.** A `composer_text` rule, and a `composer_empty` rule on a cursor-free snapshot, takes its last candidate that passes step 6. On a cursor-free snapshot every other rule needs exactly one candidate that passes step 6. Otherwise a rule needs exactly one candidate after step 5, and that candidate must pass step 6.
 
@@ -2792,7 +2104,7 @@ On a cursor-free snapshot, the matched `composer_empty` and `composer_text` rule
 
 The semantic fingerprint of an interaction or `permission_continuation` observation is the sorted, deduplicated list of the top-priority matches' `(observation, operation, choices)` triples, compared for exact equality; the backend is fixed per detector.
 
-**Composer-text extraction** applies steps 1–7 to each `composer.text` rule only, without the cursor-free reduction or the priority filter, and needs exactly one of them to match; it then reads the region's rows through the profile's prefixes, dropping cells drawn in any of those rules' suggestion styles (§6.7 Native suggestions).
+**Composer-text extraction.** Apply steps 1–7 to the `composer.text` rule set. Require one matching rule before the cursor-free observation reduction and priority filter. Use its region and the profile's extraction rules (§ Composer-text extraction). Whole-editor inspection classifies a suggestion only from a complete editor that meets the suggestion conditions (§ Whole-editor inspection). In an editor containing typed text, preserve the entire visible mixed payload, including cells that carry a suggestion style.
 
 **Answer matching** applies to a `complete` observation only. For each answer whose `request_rule_id` is the observed rule, focused-choice resolution reads the answer's focus matcher: `marker` selects the one choice whose label matched on the focus matcher's line, and `background` the one choice whose label cells share one background that differs from their row's majority background (the background of more than half the row's cells); any other count yields no focused choice.
 
@@ -2868,7 +2180,7 @@ A rule that declares `panel_separator` matches against the clipped set, and its 
 
 ##### Executable native plans
 
-Each operation's eligibility for the run's bundled profile is independent (§ Bundled profiles and native screen fixtures): empty-composer observation, executable prompt submission and executable native-shell submission each have their own coverage, `tested` exactly when the backend's bundled profile has a validated executable definition for that operation and otherwise `unknown`, with ordinary input for that operation using delivery fallback. Observing an empty composer supplies input-state evidence; executable submission additionally requires its measured literal/submit plan, so an observation definition without a submission plan keeps its observation coverage and yields no executable composer capability. Synthetic plans run only in explicitly selected test services, and a catalog selected explicitly by test services describes its fixture coverage.
+`capabilities` is a closed object with required `detection`, `composer` and `answers`, and optional `director_pty`. Each of `detection` and `composer` is null or an object with a nonempty unique `rule_ids` array and a required `fixture_ids` value. Detection IDs reference non-composer rules. Composer IDs reference `composer_empty` or `composer_text` rules. The composer object additionally requires `text`, `geometry` and `submission`. Resolve each capability from its declaration independently. Use ordinary delivery fallback when the requested operation has no executable plan.
 
 `capabilities.answers` holds two entry forms, distinguished by the `decision` key:
 
@@ -2886,15 +2198,13 @@ An answer definition retains its validated `choice_id`, `focus_matcher_id` and o
 | `required_focus_choice_id` | The plan's focus matcher resolves this choice id as focused on the request form |
 | `required_screen_rule_id` | This `permission_continuation` rule matches as the continuation of the bound request (§ Continuation screens) |
 
-A stage without a gate is focus-independent; every bundled stage is ungated except the two `claude-auto-default-decline` stages and the OpenCode stages. The catalog fails to load unless:
+A stage without a gate is focus-independent. Validate the ordered gate declarations in the shipped plan:
 
 - every focus gate names a choice of the request rule;
 - every screen gate names a `permission_continuation` rule whose `continues_rule_id` is the answer's request rule, and the stage immediately before it is gated on that rule's `continues_choice_id`;
 - a plan with any gated stage gates every stage, and its final stage is gated either on the answer's own `choice_id` or on a continuation rule whose `continues_choice_id` is that choice;
 - a plan with a focus gate has a focus matcher that declares `focus_style`, and every choice label it compares is captured by a line-scoped matcher;
 - a `permission_continuation` rule declares no operation, choices or answers.
-
-Provenance validity additionally requires every `permission_continuation` rule to cite a fixture.
 
 ###### Focused-choice resolution
 
@@ -2910,7 +2220,7 @@ The majority rule holds in every layout: the OpenCode compact layout has no left
 
 A focus on an option without a choice entry, on several options or on none resolves to no choice, and a gate that does not hold is never written. The focus value compared in the observed request, the answer match and the write-time binding is the resolved focused choice id (or none) together with a capture that depends on the focus style. Under `background` the capture is the focus matcher's capture; the focus text alone does not change when a styling-only focus moves, so the resolved choice id makes a styling-only focus change start a new request generation. Under `marker` the capture is the choice-label row layout, the row each choice label matched, which stays constant while only the marker moves (the focus matcher's own text changes), so a between-stage focus gate compares an unchanged capture and only a change in the choice rows' layout changes it.
 
-The composer object at `capabilities.composer` has required `rule_ids,fixture_ids` and `submission`. `submission` has exactly the required operation definitions `prompt,exec`, each an object with exactly `prefix_hex,submit_hex,literal_framing,plain_literal_limit,fixture_ids`. Prompt has an empty prefix; exec has prefix `2120`, the UTF-8 bytes of `! `; `submit_hex` is the measured native submit key. Prompt and exec carry independent provenance. Every plan's fixture references establish the complete composer/work boundary for that operation, and provenance validation checks them against the profile's provenance rules (§ Bundled profiles and native screen fixtures). Unknown fields fail catalog loading, and incomplete or incompatible provenance fails provenance validation.
+The required `capabilities.composer.submission` object has exactly `prompt` and `exec`. Each holds exactly `prefix_hex,submit_hex,literal_framing,plain_literal_limit,fixture_ids`. Prompt has an empty prefix and exec has `2120`, encoding `! `. Use the operation's own submit bytes and framing. Validate each plan's citations independently under §9.3 Detection conformance.
 
 | Composer field | Required value |
 |---|---|
@@ -2933,7 +2243,7 @@ Validate the complete shape, reference set, hex form and byte/stage bounds befor
 
 ##### Measured submission plans and settle intervals
 
-Measurement establishes each operation plan. For each bundled profile, capture native empty-composer, typed-literal/pre-submit and post-submit behavior for prompt and native shell input on an installed native version. Record the native version, multiplexer, screen geometry, policy, exact stage bytes and times, the observed native result and privacy-reviewed fixtures. An idle screen capture alone is insufficient evidence that either operation executes.
+Use the measured operation plans in the shipped catalog, validated by §9.3 Detection conformance.
 
 The runner uses these monotonic bounds within the original attempt deadline:
 
@@ -2957,11 +2267,13 @@ Before the first byte and on each zero-byte reselection, §6.5 Push notification
 | Immediate prompt/exec exceeds the plain limit | Zero-byte refusal before receipt reservation (§6.3 Error Messages) |
 | Queued prompt/exec exceeds the plain limit | Settle `not_submitted` with outcome reason `plain_limit_exceeded`, publish the result and advance the FIFO |
 
-Fallback applies the same selection to its literal stage. A run whose backend has no bundled profile writes plainly with no limit. The 4000-scalar inline limit remains unchanged; framing and inline/pointer rendering are outside the digest preimage and become pinned at the first byte.
+When an executable plan applies without composer verification, keep its declared submit key and use its framing with mode 2004 enabled, or plain framing with mode 2004 disabled. Select the canonical preview form and substitute the pointer if plain framing exceeds the plan's plain limit (§6.5 Push notifications). A complete submit key stamps a pending preview for poll (§ Message accounting).
+
+Without a plan, use three stages: `1b` (Escape), the unframed operation prefix followed by the literal's unchanged UTF-8 bytes, then `0d` (Enter). Wait 500 ms after Escape and apply the backend's literal settle interval after the last literal byte. For a preview use the canonical line with the fallback Escape clause (§6.5 Push notifications). Check `prefix_bytes + literal_bytes + 1 ≤ 65536`, counting Enter and excluding the separate Escape. Issue `native composer payload exceeds 65536 bytes` before writing if it fails. Zero-byte reselection can change the framing or preview form. Pin both on the first positive write.
 
 For verified previews follow § Recipient PTY delivery. The stage sequence below applies to explicit prompt and exec and to fallback delivery. A verified-composer run is one whose recorded backend's bundled profile supplies empty-composer observation and an executable plan for the operation: `prompt` for previews/prompts, `exec` for native commands. The runner and every client derive this predicate from the same recorded identity. The attempt budget must cover the literal settle, the Escape settle for fallback delivery, and the 250 ms stage write margin. A verified-composer run also requires the 2 s post-submit verification window. An immediate attempt below that bound queues with zero bytes and `defer_reason=delivery_budget_exhausted`; a deferred head waits with zero bytes under the same obstacle and retries with its own five-second attempt budget.
 
-1. Revalidate run, placement, observer and interaction state, then durably reserve the input before any child byte.
+1. Revalidate run, placement, observer and interaction state. Before any child byte, reserve a durable input receipt for prompt or exec (§ Durable input receipts and settlement), or commit the broker message's typing reservation for a sweep preview (§ Message accounting).
 2. Write the selected literal stage. A positive short write retains the unwritten suffix and cumulative count, stays `partial` and returns to the pre-write wait without settling; each further chunk needs a fresh write authorization after fresh ordinary draining and an interaction check.
 3. Start the backend's literal settle after the last literal chunk, including any closing paste marker. Service child output, outer input and control traffic throughout it.
 4. Revalidate identity and interaction state; keyboard and pointer input and terminal replies during this settle preserve the submit stage. On a verified-composer run, reserve the full 2 s verification window plus the stage write margin (250 ms) before writing the submit key; insufficient budget records `uncertain/deadline_expired`, stage `partial`.
@@ -2969,7 +2281,7 @@ For verified previews follow § Recipient PTY delivery. The stage sequence below
 6. Write the submit-key stage once. A positive short submit key records `uncertain/write_failed`.
 7. On a verified run, retain the active input and pane lock through § Submission proof. Confirmation records `accepted`. Expiry records `uncertain/submit_unconfirmed`, stage `submitted`.
 
-A key typed before the pre-submit observation fails the comparison; a key typed between that observation and the submit key joins the submission (§6.5 Accepted trade-offs). Keyboard input during verification reaches the child; a resulting nonempty composer can cause `submit_unconfirmed` and duplicate preview delivery (§6.5 Accepted trade-offs). A run without composer verification records `accepted` after the complete submit key, records every staged stop as `uncertain`, automatically re-delivers nothing and keeps the FIFO stopped until reconciliation. Chunk continuation and zero-byte selection still apply.
+A key typed before the pre-submit observation fails the comparison; a key typed between that observation and the submit key joins the submission (§6.5 Accepted trade-offs). Keyboard input during verification reaches the child; a resulting nonempty composer can cause `submit_unconfirmed` (§6.5 Accepted trade-offs). An attempt without composer verification records `accepted` after the complete submit key. After a possible write, settle a stopped prompt or exec as uncertain and stop the FIFO until reconciliation. Settle a stopped sweep preview under § Message accounting. Chunk continuation and zero-byte selection still apply.
 
 The literal chunk loop stops 250 ms before the attempt deadline. A complete prefix ends on a UTF-8 scalar boundary and outside paste markers. If a stop follows a complete opening marker but precedes the closing marker, a mandatory close stage writes `1b5b3230317e` within the reserve, even if the literal ends inside a scalar; the latter then records `uncertain/short_write`. A prefix inside the opening marker writes no close and records `uncertain/short_write`; a failed or short close records `uncertain/write_failed`. Outcome recording follows the close stage and § Stop cause.
 
@@ -3094,7 +2406,7 @@ The screen model is the snapshot-visible state below, changed only by the contro
 
 | Snapshot-visible state | Contents |
 |---|---|
-| Cells | Each cell's contents (one base scalar plus appended zero-width scalars, or none), its wide-leading and continuation flags, its foreground and background colours (default, indexed 0–255 or RGB) and its faint attribute |
+| Cells | Each cell's contents (one base scalar plus appended zero-width scalars, or none), its wide-leading and continuation flags, its foreground and background colours (default, indexed 0–255 or RGB), and its bold, faint, italic, underline and inverse attributes |
 | Rows | Each row's wrap flag |
 | Cursor | Row and column of each screen; the column equals `cols` while a wrap is pending |
 | Screen | Primary or alternate; each screen has its own cells, cursor, saved cursor, scroll region and origin mode |
@@ -3160,6 +2472,8 @@ Current attributes, one saved-attributes slot, the last printed scalar and the c
 |---|---|---|
 | `0` or empty | Default attributes | `sgr-faint-bold-interplay` |
 | `1`, `2`, `22` | Bold on and faint off; faint on and bold off; both off | `sgr-faint-bold-interplay` |
+| `3`, `23`, `4`, `24` | Italic on, italic off, underline on, underline off | — |
+| `7`, `27` | Inverse on, inverse off. Store inverse as an independent attribute and retain the stored foreground and background colours. Editor inspection reads the attribute, including on a painted space (§ Composer-text extraction). Parameter `0` also clears it. | §9.3 Detection conformance |
 | `30`–`37`, `90`–`97`, `39` | Foreground indexed 0–7, indexed 8–15, default | `sgr-indexed-and-default` |
 | `40`–`47`, `100`–`107`, `49` | Background indexed 0–7, indexed 8–15, default | `sgr-indexed-and-default` |
 | `38;5;i`, `38;2;r;g;b`, `48;5;i`, `48;2;r;g;b` and their colon forms `38:5:i`, `38:2:r:g:b`, `48:5:i`, `48:2:r:g:b` | Indexed or RGB foreground or background | `sgr-extended-colours` |
@@ -3268,11 +2582,12 @@ The paste state follows a manual `CSI 200 ~`: every byte counts as manual, and `
 
 | Consumer | Keyboard generation | Pointer generation |
 |---|---|---|
-| Ordinary preview/prompt/exec drain proof | yes | no |
+| Ordinary prompt/exec and unverified preview drain proof | yes | no |
+| Verified preview payload and Enter drain proof | yes | yes |
 | Permission token minting/revocation, gated answer stages and permission drain proof | yes | yes |
 | `member press` accounting | yes | — |
 
-An ordinary staged write reads neither generation after its first byte: keyboard and pointer input during it leave the write running (§ Stop cause).
+After a positive write, ordinary prompt and exec continue without a generation veto (§ Stop cause). Verified previews and request-bound answers apply their respective write-boundary generation checks.
 
 A pending prefix resolves as manual input once 100 milliseconds pass since its last byte:
 
@@ -3346,50 +2661,36 @@ Readers return existing records and their associated message bytes unchanged on 
 
 `coverage` is `tested` when the run's backend's bundled profile declares detection, and `unknown` otherwise (§6.9 Bundled profiles and native screen fixtures); it describes the bundled profile's declared detection, not universal prompt detection. `launch_nonce` is a random 32-byte value encoded as hex and stored with the run so later same-user control clients can present it; it prevents accidental reuse of stale endpoints and is not a privileged authorization credential. Validate member/fleet/Director ownership against broker records within each mutation transaction; inbox inserts additionally require their active/live status, while archived recovery validates historical ownership.
 
-Runtime event kinds are the §8 `member_runtime_events.kind` values. A permission-opening event for the default database has this shape:
+Use the event kind domain from §8 `member_runtime_events.kind`. Write the common keys in order `event_id,run_id,event_seq,member_id,fleet_id,director_member_id,kind,interaction_id,classification,observed_at,source,decision_outcome,evidence`. Append the kind-specific keys below, then a required `director_action`.
 
-```json
-{
-  "event_id": 481,
-  "run_id": 37,
-  "event_seq": 4,
-  "member_id": 92,
-  "fleet_id": 23,
-  "director_member_id": 91,
-  "kind": "interaction_opened",
-  "interaction_id": 108,
-  "classification": "permission_request",
-  "observed_at": "2026-10-26T02:30:00Z",
-  "source": "runner_screen",
-  "decision_outcome": "unknown",
-  "evidence": {
-    "backend": "codex",
-    "native_version": "recorded-at-launch",
-    "rule_id": "native-tool-permission",
-    "screen_seq": 120,
-    "evidence_digest": "sha256-of-evidence"
-  },
-  "director_action": {
-    "kind": "review_permission_request",
-    "instruction": "INSTRUCTION",
-    "inspect_argv": ["cafleet", "permission", "inspect", "108", "--event-id", "481", "--from-member-id", "91", "--json"]
-  }
-}
-```
-
-`INSTRUCTION` is the permission-request instruction (§ Request-bound permission responses). Event keys are ordered `event_id,run_id,event_seq,member_id,fleet_id,director_member_id,kind,interaction_id,classification,observed_at,source,decision_outcome,evidence`, followed by `close_reason` for closures or `cause` for applicable lifecycle/result events. Delivery results append `input_id,message_id,delivery,stage`; stalled delivery appends `input_id,message_id,blocked_by_input_id,waiting_since`; all events finish with required `director_action`. Permission/question actions order `kind,instruction,inspect_argv`; delivery actions follow § Input delivery result event and § Input delivery stalled event. Other events carry null action.
+For a permission or question opening, use the corresponding instruction in § Request-bound permission responses. The action keys are `kind,instruction,inspect_argv` with kind `review_permission_request` or `review_question` and argv `["cafleet","permission","inspect","INTERACTION_ID","--event-id","EVENT_ID","--from-member-id","DIRECTOR_ID","--json"]`, substituting the allocated IDs as decimal strings. Delivery actions follow § Input delivery result event and § Input delivery stalled event. Other events carry null action.
 
 Every non-null action ends its `inspect_argv` with `"--database-url","sqlite:///<canonical path>"` after `"--json"` when the run's recorded `database_identity_json.canonical_path` (§ Runner boundary and creation transaction) identifies a non-default database under the `{database_url}` rule (§6.3 Spawn-prompt substitution). For the default database, the argv ends with `"--json"`. `event show` re-derives this argv from the stored run identity, so a copied or moved non-default database retains the original canonical URL and passes payload validation. Request-bound inspection still checks that the selected database matches the run's identity. A reader whose `HOME` changes the default-path decision, or who reads a copied or moved default database while the default path no longer resolves to the recorded path, receives `invalid stored value for payload_json: stored payload does not match its event`, exit 1. A missing or invalid `HOME` produces the errors in §6.3 Database selection when building or re-validating an action. A runner that encounters such an error publishes `runner_degraded` with cause `event_rejected`.
 
-The evidence object, in events and in stored interaction evidence, has ordered keys `backend,native_version,rule_id,screen_seq,evidence_digest`; it carries no screen text. `evidence_digest` is the SHA-256 of the canonical evidence object without that key. Semantic fingerprints for live episode comparison stay in memory, never in logs or database.
+The evidence object, in events and in stored interaction evidence, has exactly the ordered keys `backend,native_version,rule_id,screen_seq,evidence_digest`. Require `backend` and `rule_id` to be nonempty strings of at most 256 UTF-8 bytes, `native_version` to be null or a string at most 256 UTF-8 bytes, and `screen_seq` to be an unsigned 64-bit integer. Validate the backend against the run. Set `evidence_digest` to the lowercase SHA-256 hex of the canonical evidence object without the digest key and recompute it on read. Store metadata only and keep the semantic fingerprint in memory.
 
-Run-level events use null interaction/classification, `source=runner_lifecycle` and a typed health/exit cause in the payload. Missing command, cwd or environment stays null, never filled with invented execution data from screen parsing. Limit the complete payload to 16 KiB. Treat screen text as untrusted evidence, never as a command or instruction to approve.
+For lifecycle evidence take `backend` and `native_version` from the run. Use `rule_id=runner-lifecycle` and the current screen sequence for live delivery results and stalls. Use `rule_id=runtime-recovery` and `screen_seq=0` for results produced by recovery.
+
+Use `source=runner_screen` and an allocated interaction ID and classification for `interaction_opened` and `interaction_closed`. All other kinds have `source=runner_lifecycle` and explicit null for `interaction_id` and `classification`. `decision_outcome` is always `unknown`. The event keys above are the full envelope. The control protocol's `protocol_version` applies only to control frames. Limit the complete serialized event to 16384 bytes.
+
+| Kind | Ordered keys between `evidence` and `director_action` |
+|---|---|
+| `interaction_opened` | None |
+| `interaction_closed` | `close_reason` |
+| `coverage_unknown` | `cause` with `kind=coverage_unknown` |
+| `runner_exited` | `cause` with `kind=native_exit` and actual `exit_code` or `exit_signal` |
+| `runner_lost` | `cause` with `kind=monitor_lost` or `runtime_path_missing` |
+| `runner_degraded` | `cause` with `kind=storage_pressure`, `storage_recovered`, `observer_error` or `event_rejected` |
+| `input_delivery_result` | `cause` when a stop cause was recorded, then `input_id,message_id,delivery,stage` |
+| `input_delivery_stalled` | `input_id,message_id,blocked_by_input_id,waiting_since` |
+
+Lifecycle cause objects start with `kind`. For `native_exit`, the only other accepted keys are `exit_code,exit_signal` with nullable signed integers and at least one integer. For the storage and observer causes, the only other accepted keys are `gap_count,gap_started_at,gap_ended_at`, a nullable signed integer and nullable RFC 3339 timestamps. The rejection cause uses the shape below. `coverage_unknown`, `monitor_lost` and `runtime_path_missing` use the `kind` key alone.
 
 Persist a transition, its event and a normal `input_required` inbox message to the pinned Director in one immediate transaction. The message's text is the full event JSON and its sender is the observed member; the typed `source` distinguishes runtime observation from model-authored speech. The transaction applies the broker's fleet and active-member checks (§6.2). Insert the message and event, fill the final ID-bearing payload and validate the complete association before commit; no intermediate message body is externally visible. A retry of the same `(run_id, event_seq)` returns the existing event/message IDs and verifies identical payload identity; conflicting reuse fails.
 
 An observed transition carries nullable `episode_seq`, kind, original observation time and immutable evidence. Its commit transaction allocates `event_seq` and allocates or resolves interaction/event/message IDs and produces the final public payload. Idempotence compares these original transition fields, excluding generated IDs and commit timestamps.
 
-The runner writes events and inbox messages through its own database transactions and never depends on its child invoking `cafleet message send`. A persisted notification remains pending through Director absence, a held Director delivery or a fleet with no live member runner. Live events use `notification_state=inbox`; active ownership and the sender/recipient fleet checks remain mandatory. After closure, ordinary observation stops. Exclusive recovery may commit its recovery events as `notification_state=archived`, `message_id=null`, with `archive_reason=member_inactive|fleet_deleted|director_inactive`, retaining the event/interaction history without inserting a message from an inactive sender or claiming Director notification.
+The runner writes events and inbox messages through its own database transactions and never depends on its child invoking `cafleet message send`. A notification stays pending until a poll or attributable full delivery consumes it. A bound Director can receive the notification after the last ordinary runner exits. Live events use `notification_state=inbox`; active ownership and the sender/recipient fleet checks remain mandatory. After closure, ordinary observation stops. Exclusive recovery may commit its recovery events as `notification_state=archived`, `message_id=null`, with `archive_reason=member_inactive|fleet_deleted|director_inactive`, retaining the event/interaction history without inserting a message from an inactive sender or claiming Director notification.
 
 The live runner fills every `event_seq` it materializes; persistence never leaves a slot empty, because a later transition requires the next sequence value. Two delivery records commit as silent archived rows (`notification_state=archived`, `message_id=null`, no inbox message) at their own `event_seq`, with the normal payload built from the record so an idempotent retry compares equal. Both apply only when historical ownership supplies no archive reason, and `duplicate_delivery` takes precedence over `head_not_ready`:
 
@@ -3420,7 +2721,7 @@ The runner emits one `input_delivery_result` event to the run's Director for a d
 | `interaction_id`, `classification` | `null` |
 | `source` | `runner_lifecycle` |
 | `decision_outcome` | `"unknown"` |
-| `evidence` | The run's ordered evidence object with null screen-derived fields |
+| `evidence` | Lifecycle evidence for the run (§ Persistence, notification and read interfaces) |
 | `cause` | `{"kind":STOP_CAUSE}` whenever a stop cause is recorded (§ Stop cause), absent otherwise; for prompt and exec, live and recovery publishers derive it from the durable receipt |
 | `input_id` | The prompt or exec input's ID, or null for a preview |
 | `message_id` | The preview's message ID, or null for prompt and exec input |
@@ -3450,7 +2751,7 @@ Time an open interaction blocks the input never counts: the `interaction_opened`
 | `interaction_id`, `classification` | `null` |
 | `source` | `runner_lifecycle` |
 | `decision_outcome` | `"unknown"` |
-| `evidence` | Ordered run evidence with null screen-derived fields |
+| `evidence` | Live lifecycle evidence for the run (§ Persistence, notification and read interfaces) |
 | `input_id` | The waiting head's input ID; `null` otherwise |
 | `message_id` | The waiting preview's message ID; `null` otherwise |
 | `blocked_by_input_id` | The blocker's input ID; `null` otherwise |
@@ -3560,7 +2861,7 @@ Derive the terminal outcome from durable terminal records or the preserved origi
 
 For a runner-managed member, every `member prompt` and `member exec` goes through the pinned runner control socket instead of multiplexer pane input, and the runner's own sweep types previews (§ Runner pending-preview sweep). The client validates and submits without holding the outer pane input lock while awaiting the runner. The runner owns that lock for wrapped writes: it acquires it nonblockingly from its event loop under the attempt deadline, revalidates the concrete placement and holds it across an active staged write, so explicit press, deletion and other programmatic writers serialize; it releases the lock while a request is only queued. Its own terminal-state loop serializes the final check and child writes.
 
-Control frames are length-prefixed JSON with protocol version, run/nonce/owner epoch, operation key, kind and literal payload. A four-byte unsigned big-endian prefix encodes the serialized UTF-8 JSON body length; the inclusive 65536-byte (64 KiB) body limit excludes that prefix, and an oversized declared length fails immediately after the header is read. Requests and replies require the top-level integer `protocol_version: 1`; missing or unsupported versions and truncated frames fail explicitly. § Input control frames and deadlines lists the complete set of request kinds and `receipt` actions. Submission replies distinguish `accepted`, `queued`, `held`, `rejected` and `uncertain`, carrying a nullable input ID, output-sequence evidence, byte/submission stage and the delivery projection; the ID is null for a zero-byte attempt with no durable row, and `queued` preserves zero-byte stage evidence. Conflicting reuse of an operation key with another payload digest fails; store no literal prompt/command in the receipt table.
+Encode each control frame as length-prefixed JSON. A four-byte unsigned big-endian prefix encodes the serialized UTF-8 JSON body length; the inclusive 65536-byte (64 KiB) body limit excludes that prefix, and an oversized declared length fails immediately after the header is read. Requests and replies require the top-level integer `protocol_version: 1`; missing or unsupported versions and truncated frames fail explicitly. § Input control frames and deadlines lists the complete set of request kinds and `receipt` actions. Submission replies distinguish `accepted`, `queued`, `held`, `rejected` and `uncertain`, carrying a nullable input ID, output-sequence evidence, byte/submission stage and the delivery projection; the ID is null for a zero-byte attempt with no durable row, and `queued` preserves zero-byte stage evidence. Conflicting reuse of an operation key with another payload digest fails; store no literal prompt/command in the receipt table.
 
 ##### Input control frames and deadlines
 
@@ -3591,12 +2892,13 @@ Lifecycle requests have exactly `protocol_version`, `kind`, `identity` and, for 
 | `prepare` | `identity` (the control identity with the runner's new `owner_epoch`), `runner` |
 | `start` | `identity`, `runner`, `child` |
 | `health` | `identity`, `runner`, `child` (null before the native child starts), `output_seq`, and `observation` (§6.3 Runtime presentation) only once the observer reports |
+| `shutdown` | `native_exit`, `cleanup_state`, `diagnostics`, in that order. `native_exit` is `null`, `{"Code":N}` or `{"Signal":N}` with a signed 32-bit integer. `cleanup_state` is `complete` or `incomplete`. `diagnostics` is an array of strings, empty for complete cleanup. |
 
 `runner` and `child` are `{"pid": <pid>, "start_identity": <token>}` (§8 `member_runs` start identities).
 
 ##### Bounded input draining
 
-Before a programmatic input attempt, drain actual human and child input through the runner's manual queue, terminal parser, ordered observer and outer display. A drain ends *pending* or *quiescent* and reports cumulative `human_generation`, `pointer_generation` (§ Terminal reply classification) and terminal `output_seq`. The drain proof records both counters: ordinary input validation compares the keyboard generation, and permission validation compares both. Quiescence describes transport and observation health; the input coordinator separately validates composer/request eligibility, ownership, reservation and the original deadline before a write.
+Before a programmatic input attempt, drain actual human and child input through the runner's manual queue, terminal parser, ordered observer and outer display. A drain ends *pending* or *quiescent* and reports cumulative `human_generation`, `pointer_generation` (§ Terminal reply classification) and terminal `output_seq`. The drain proof records both counters: prompt, exec and unverified preview validation compare the keyboard generation. Verified preview and permission writes compare both. Quiescence describes transport and observation health; the input coordinator separately validates composer/request eligibility, ownership, reservation and the original deadline before a write.
 
 Each call executes at most eight rounds under the original deadline. A round attempts at most one human read, one manual-queue PTY write, one child read, one display-queue write and one display flush, in that order. Skip an operation only for unavailable capacity or remaining quota, an empty queue or a previously observed end of file on the stream. Let B be 16384 bytes, the per-drain transfer quota; each actual read buffer is bounded by the minimum of B, the remaining stream quota and available queue capacity.
 
@@ -3623,13 +2925,13 @@ A held/rejected zero-byte attempt creates no side-effect receipt; a reserved row
 
 An ordinary `receipt query` reads the durable operation for its fixed run/key and reports its durable status with the last real retained stage and output sequence. `missing` requires an absent durable row and absent matching cache entry. A durable row remains `present` after cache retirement; a cache entry without its durable reservation is an identity error. Validate the retained immutable input identity before using its stage. The receipt projection table in § Delivery reporting maps each durable receipt to its `submission.status` and its stage without a cache entry. With a matching retained entry, return its actual stage and output sequence alongside that durable status; otherwise the output sequence is null. Query preserves pending writers, clients, permits, receipts and native bytes. Its results describe observations: new write authority and zero-byte retirement proof still require their separate validated authorizations. A settled `not_submitted` or `abandoned_uncertain` disposition alone supplies no observed byte stage; its absent-cache result remains `unknown` and leaves the original transmission uncertainty intact.
 
-Before the first child byte, commit `in_progress` to `member_input_operations` under the current ownership epoch and bounded database budget. A failed commit permits zero child bytes. After writing, persist `accepted` or `uncertain` before promising that outcome; when that persistence fails, the runner records the row `uncertain/write_failed` (§ Immediate attempt failure bookkeeping) and returns uncertainty, and the row stays in progress only when that record also fails. The live runner may reconcile retained stage evidence into the same row. A stopped or unconfirmed prompt or exec records `uncertain` with its stop cause (§ Stop cause), exits 1 and is retried only by a deliberate action; the runner sends no second submit key and leaves composer clearing to the human or Director.
+Before the first prompt or exec byte, commit `in_progress` to `member_input_operations` under the current ownership epoch and bounded database budget. A failed commit permits zero child bytes. Confirm the durable `accepted` or `uncertain` result before reporting it. On bookkeeping failure follow § Immediate attempt failure bookkeeping and carry any unresolved `in_progress` row into reconciliation. A stopped or unconfirmed prompt or exec exits 1 and requires a deliberate retry after reconciliation. Preserve the composer for the human or Director and suppress a second submit key.
 
 Retire only the in-memory receipt after validating durable settlement, the current full run/owner and original run lock, exclusion of every active writer, and absence of a held write authorization or available attempt permit for that input. Cache absence is idempotent only after the same durable and ownership checks. For prompt/exec, the durable accepted input row itself is the queryable submission record: the creator or runner can settle it as submitted and retire the cache after verifying that stored row. Printed stdout only presents its input ID and supplies no durable acknowledgement. Settled operation keys/digests/dispositions persist for the lifetime of the database file, so a delayed request still returns the prior disposition and never types again.
 
 Bound unretired side-effect receipts, including queued deferred inputs, to 4096: while that unresolved set is full, new side-effect attempts fail with an explicit zero-byte capacity error; settled receipts leave the set. Keep uncertain receipts until the Director records an evidence-based disposition through `input reconcile` (§6.3 Runtime event and input commands), which settles the key and permits cache retirement. For prompt/exec, a consumed not-submitted key requires a new deliberate operation key.
 
-Reconciliation runs under the original deadline clipped to any inherited SQL bound, and every transaction it commits is a supplied-connection immediate transaction. It pins the original input row in its supplied-connection snapshot: `input_id`, `run_id`, `operation_key`, `kind`, `payload_digest`, `created_at` and expected state remain fixed through live reconciliation and settlement. For a recorded concrete placement, acquire its genuine pane/input lock and hold that same lock through current-owner synchronization. Synchronize with the pinned runner's receipt handler so an active byte-writing operation cannot be settled concurrently. An unreachable writer leaves the receipt uncertain, and the Director records `abandoned-uncertain` through `input reconcile`. Compare-and-swap the original expected operation state in the settlement transaction; a changed row requires a separate invocation. Settlement records the observed input disposition, not the native command's execution outcome.
+Reconciliation runs under the original deadline clipped to any inherited SQL bound, and every transaction it commits is a supplied-connection immediate transaction. It pins the original input row in its supplied-connection snapshot: `input_id`, `run_id`, `operation_key`, `kind`, `payload_digest`, `created_at` and expected state remain fixed through live reconciliation and settlement. For a recorded concrete placement, acquire its genuine pane/input lock and hold that same lock through current-owner synchronization. Synchronize with the pinned runner's receipt handler so an active byte-writing operation cannot be settled concurrently. An unreachable writer leaves the unsettled receipt uncertain for every requested disposition, including `abandoned-uncertain`. Compare-and-swap the original expected operation state in the settlement transaction; a changed row requires a separate invocation. Settlement records the observed input disposition, not the native command's execution outcome.
 
 For a receipt already settled with the requested disposition, reconciliation returns the unchanged validated durable row and its original `evidence_ref` before live locks, health probes or exchange. A conflicting disposition fails with the row unchanged. This historical return grants no new input authority. For a live nonsettled receipt, validate the full fixed identity and original ownership lock inside the transaction of the expected-state settlement CAS, after the SQL wait. After a new reconciliation, require the matching `settled` acknowledgment and a validated durable reread, then exactly one `retire` exchange with a matching input ID under the same held pane lock and original expiration. A post-commit failure retains the known input context and original cause while the durable settlement remains authoritative. A changed expected state requires a separately reconciled attempt.
 
@@ -3641,7 +2943,7 @@ Live input authorization distinguishes native-write authority and receipt-only w
 
 A process loss, ownership change or unavailable receipt preserves durable uncertainty. Explicit prompt/exec use generated keys and printed input IDs and require a separate deliberate action.
 
-Native-exec success means submission, not execution success. A pending message keeps `notified_at` unset until the sweep stamps it (§ Runner pending-preview sweep); a consuming poll (§6.3 `message poll`) removes it from preview eligibility. Queueing supplies no new permission event and never closes the native request.
+Native-exec success establishes submission only. Queueing creates no permission event and leaves the native request open. § Message accounting governs preview state, including races with poll.
 
 Screen observation cannot create an atomic native request API: unread child output may race with a write, an unknown CLI can redraw unexpectedly, and a person can type concurrently. The runner therefore guarantees zero ordinary-input bytes for detected and candidate interactions and refuses uncertain states; tested composer profiles bound the remaining race for profile delivery without asserting universal prompt preservation. Release evidence must include this race and preserve uncertainty instead of authorizing a second submission.
 
@@ -3649,13 +2951,13 @@ Human keystrokes from the outer terminal pass to the child as native input, incl
 
 ##### Delivery method and interaction priority
 
-These ordered rules select the delivery of every sweep preview, `member prompt` and `member exec`; where a rule queues input, a preview stays pending instead and the sweep retries it (§ Runner pending-preview sweep):
+Apply these rules in order to member sweep previews, `member prompt` and `member exec`. When a rule queues ordinary input, hold the preview for § Runner pending-preview sweep. The Director uses only § Recipient PTY delivery.
 
 1. Validate target/run identity, reachability, writer ownership, storage and receipt history. An uncertain prior attempt under this operation's own key is an operational failure; while another prompt or exec of this run is uncertain, the FIFO is stopped (§ Runner-owned deferred delivery). Unknown detection coverage is valid capability absence.
 2. A candidate or open detected interaction queues ordinary input with zero bytes. An obscured interaction remains preserved, and `permission_request`, `question` and `unknown_interaction` are all blocking interactions.
 3. A verified empty composer with the operation's executable plan uses profile delivery without Escape (§ Measured submission plans and settle intervals). The literal must fit the live composer: a preview takes the first rung that fits or holds, and a prompt or exec queues with zero bytes under `composer_too_small`, or `composer_geometry_unavailable` when the screen selects no single `composer.text` rule, until it fits (§ Composer geometry and fit). This includes a working member whose composer row is empty: the native CLI queues the submitted input behind its current turn without interrupting it.
 4. With an executable plan and a busy composer, queue with zero bytes under `composer_busy` and drain by profile delivery when verified empty. On a verified-composer run every preview and queued input waits for a verified empty composer.
-5. Otherwise use delivery fallback: Escape, settle 500 ms, literal prefix and text, wait for the backend's literal settle, and send Enter (`0d`). This covers missing operation plans and missing profile coverage.
+5. With no executable plan for this operation, including when the profile is absent, use delivery fallback. Send Escape, settle 500 ms, write the literal prefix and text, wait for the fallback literal settle interval, then send Enter (`0d`).
 
 | Selection | Bytes | `delivery.method` | Selection reason |
 |---|---|---|---|
@@ -3665,7 +2967,7 @@ These ordered rules select the delivery of every sweep preview, `member prompt` 
 
 The Director interrupts a working member explicitly with `cafleet member press MEMBER_ID --from-member-id DIRECTOR_ID Escape`; ordinary delivery sends a member whose profile has an executable plan no Escape.
 
-Fallback runs through the owned child PTY and the same input coordinator and receipts and preserves the literal and exec `! ` prefix. Revalidate the higher-priority interaction rule before Escape and every later stage: a newly detected interaction before the first byte requeues input; one after a positive write follows § Stop cause, including a stop during the first fallback settle after Escape.
+Send fallback through the member's PTY. Preserve the literal and any exec `! ` prefix. Prompt and exec use ordinary receipts. Previews use § Message accounting. Recheck interactions before Escape and every later stage. A newly detected interaction before the first byte requeues ordinary input and holds a preview. After any positive write, including Escape alone, follow § Stop cause.
 
 Fallback may interrupt work, mix text with a draft, and dismiss an undetected permission request or question on an unknown-coverage run (§6.5 Accepted trade-offs). The guarantee is suppression for detected and candidate interactions, not detection of every native form. Semantic permission answers continue to require their independently tested request-bound plans and never use fallback. Human keystrokes and request-bound permission responses keep their separate paths and can resolve the interaction that blocks ordinary input; closing that interaction grants no permission and supplies no native execution result.
 
@@ -3708,7 +3010,11 @@ Orderly shutdown cancels queued zero-byte requests as `settled/not_submitted` wi
 
 ##### Immediate attempt failure bookkeeping
 
-Every path that ends an immediate `prompt` or `exec` attempt after its first child byte records the receipt `uncertain` with `stop_cause=write_failed` before the runner replies to the client. This covers an error while advancing the attempt's stages, including an expired deadline, and an input-drain failure while the runner completes the in-flight attempt. When the caller's deadline has passed, the bookkeeping transaction uses the deferred finalization interval (1 s) from now as its storage deadline. A zero-byte attempt returns to `ready`. The uncertain receipt stops the FIFO (§ Runner-owned deferred delivery). A sweep preview that fails after its first child byte is an uncertain preview (§ Input delivery result event).
+An expected stop after a possible write records `uncertain` with its specific cause (§ Stop cause) and retains the observed stage. In particular, expiry at the post-submit verification cutoff records `submit_unconfirmed`, with stage `submitted`. Expiry at the literal write cutoff follows the deadline and paste-cleanup rules in § Measured submission plans and settle intervals.
+
+On an unexpected error advancing an immediate attempt or draining its input, keep the original error. If an `in_progress` attempt may already have written, attempt one bookkeeping transition to `uncertain/write_failed`, preserving its actual retained stage and known byte count. A positive prefix before a complete submit key is `partial`, a complete key is `submitted`, and possible I/O without any confirmed byte is `unknown`. Use the remaining bounded deadline or a one-second bookkeeping deadline when the original deadline has expired. An error recording an already selected terminal outcome preserves that outcome's cause and adds the storage failure as a diagnostic where applicable. A failed uncertainty transaction may leave the original `in_progress` receipt for reconciliation. Both unresolved states hold the FIFO (§ Runner-owned deferred delivery).
+
+Return a reserved prompt or exec to `ready` only when the current owner and exclusive writer establish `zero_bytes` with cumulative count zero. An error before that proof grants no readiness transition. For a sweep preview use the retained in-memory stage and the message typing reservation, publishing uncertainty only after a pending stamp commits (§ Message accounting).
 
 ##### Queue housekeeping
 
@@ -3754,11 +3060,11 @@ Each ordinary member's runner delivers that member's own unnotified pending mess
 
 Stamped self-sends are excluded by `notified_at`, and a consumed message is never selected. A selected preview held on the composer for the stall bound publishes one `input_delivery_stalled` event (§ Input delivery stalled event). A pending preview held behind an `uncertain` prompt or exec counts as a waiter for queue housekeeping's blocked-input watch, which publishes the blocked event (§ Queue housekeeping). Because the sweep starts a preview only when the FIFO is empty and not stopped and no ordinary attempt is active, a queued prompt or exec always precedes a sweep-selected preview.
 
-For verified previews use the shared recipient protocol below. The following clientless tracking rules govern the unverified fallback path.
+For verified previews use § Recipient PTY delivery. For a member preview without composer verification, apply the executable-plan or no-plan path in § Measured submission plans and settle intervals and track the outcome in the runner's event loop.
 
 **Submission.** The sweep acquires no lock beforehand. It hands the canonical preview to the runner-internal input entry point that serves `member prompt`, built with the run's own control identity, which applies § Delivery method and interaction priority; a preview that cannot be written now stays pending for a later tick. For actual stages the runner acquires the pane input lock nonblockingly from its event loop (§6.5 Pane input lock).
 
-**Clientless tracking.** A sweep request has no control-socket client. The runner tracks a sweep attempt separately from client-owned attempts, holding its attempt deadline:
+**Clientless tracking.** Keep the sweep attempt's stage and deadline in memory, bound to the message's broker typing reservation. Durable input receipts belong to prompt and exec. A sweep request has no control-socket client:
 
 - When the entry point leaves an immediate sweep attempt awaiting its result, the runner records it as the pending sweep attempt. The completion path that drives client-owned attempts drives it to its outcome without replying to any client, feeding that outcome to the backoff.
 - An outcome returned at once is handled the same way, and no pending sweep attempt is recorded.
@@ -3769,11 +3075,31 @@ For verified previews use the shared recipient protocol below. The following cli
 
 **Lifecycle.** Orderly shutdown and runner loss stop the sweep. A recovered or new run sweeps under its own run key. A member with no live runner keeps its messages pending.
 
+##### Director delivery samples
+
+On each 250 ms sweep read the launch binding. A change resets the in-memory marker, held draft, pending preview, unwritten reservation tracking and unpublished uncertainty. An unbound launch relays the terminal without sampling. While bound, check the editor every 50 ms when the child is live, observation is healthy and no longer wait applies. After a transient storage error clear the held draft, mark the editor ineligible and wait one sweep interval.
+
+Publish at most once per second, starting at the first eligible turn. Require the same database identity and update only the matching session and fleet. Record the UTC observation time, current rows and columns, the selected profile's minimum pair when available, the current preview ID if any and the monitor's submit-attempt count. Store no editor text. A failed sample update leaves the relay running and retains unpublished uncertainty for the next attempt.
+
+| Check in order | Reason | State |
+|---|---|---|
+| No matching Director plan | `unverified_version` | `unavailable` |
+| Storage unavailable | `storage_unavailable` | `unavailable` |
+| Bounded drain did not establish quiescence | `draining` | `held` |
+| Eligible empty chat editor and free marker, but no preview form fits | `composer_too_small` | `held` |
+| Eligible empty chat editor and free marker | `ready` | `ready` |
+| Required bracketed paste disabled | `paste_disabled` | `held` |
+| Two submit attempts used | `attempts_exhausted` | `held` |
+| Marker blocked pending release | `waiting_for_clear` | `held` |
+| Remaining editor holds | `composer_busy` | `held` |
+
+If selection runs and no rung fits, `composer_too_small` also overrides a draft hold. Retain the last uncertainty separately until replacement or detachment. Set its timestamp to the publication time and store the affected message ID and reason. Use `abandoned` for a prior reservation without an active attempt, `short_write` for a partial payload, `literal_mismatch` for intervening editor input, `submit_unconfirmed` for expired proof and `uncertain` for a blocked or lost staged attempt or ambiguous submit. §6.3 Director session checks defines the public projection.
+
 ##### Recipient PTY delivery
 
 A bound Director checks its inbox every 250 ms. Ordinary members retain their own sweep cadence, FIFO priority and run ownership. Each selects the oldest pending, unnotified message by `(created_at, message_id)`, excluding self-sends. Only the recipient's runner writes to its child PTY. Polling consumes inbox rows. It cannot remove text already in a native editor.
 
-Use `director_pty`. Each entry names the exact verified native versions, frontend, composer locator, supported turn states, minimum geometry, framing, literal limit, submit bytes and confirmation rules backed by direct PTY fixtures. Probe the resolved executable's version once under a bounded deadline before spawn. Select the matching version and frontend. Ordinary members use their verified composer profile. Use the owned terminal parser for geometry, cursor, paste mode and styles. Preserve the measured Director framing (bracketed paste for Codex, plain for Claude and OpenCode). Require mode 2004 throughout an automatic bracketed write and before submit on a profile that requires it. Unvalidated Director configurations use manual poll. Ordinary member fallback without a verified composer keeps its existing protocol and runs no marker monitor.
+Select the bound Director's plan under § Director PTY capability. Use the owned parser's live geometry, cursor, paste mode and styles. Maintain mode 2004 throughout a bracketed payload and before submit when the selected plan requires it. Use manual polling for a bare, detached or unsupported Director. The bound Director sweep is independent of live member runners. Apply the member fallback only under § Delivery method and interaction priority.
 
 Stage the first fitting form from §6.5 in a freshly verified empty chat editor. Ordinary members wait for an empty editor. A bound Director can also append to a held draft under the rule below. Under the pane input lock, **commit** the `preview_typings` reservation against the live recipient, placement and pending head before the first byte. An uncertain commit permits no write. Resolve it by reading the pinned database. Release a proven zero-byte reservation for a later sweep. Limit payload writing to five seconds from reservation.
 
@@ -3810,26 +3136,29 @@ Release the editor after a verified post-submit transition that clears it (SPEC 
 Buttonless mouse motion restarts the quiet interval and advances the pointer generation for permission and write checks. It preserves preview attribution and requires no child redraw. Recognize SGR `M` reports and X10 reports whose button code is 35 after removing the X10 offset where applicable and masking out modifier bits 4, 8 and 16. Keyboard input and all other pointer reports require subsequent child output and veto attribution, including when mixed with motion in one read.
 
 1. Inspect on editor or input changes and at least once per second. Start a one-second quiet interval on the first eligible observation using the injected monotonic clock. Require the same logical text, editor, cursor and geometry on a fresh observation at or after that interval. Reset the timer on edits, keyboard or pointer activity, resize, observation gaps or loss of eligibility. Unrelated transcript repaints can continue.
-2. Require a supported chat state, stable geometry, healthy observation, no candidate or open interaction and a quiescent transport. Give manual input priority. Track bracketed paste through the entire closing delimiter, including split delimiters and pauses. Hold during payload writes, framing cleanup, active explicit input, permission answers, submit verification or a stopped member FIFO. Keep prompt, exec and permission writes under their own receipt protocol and exclude their drafts from the monitor through release. A FIFO head waiting for an empty editor yields to submission of a marked draft already present.
+2. Require a supported chat state, stable geometry, healthy observation, no candidate or open interaction and a quiescent transport. Give manual input priority. Track bracketed paste through the entire closing delimiter, including split delimiters and pauses. Hold during payload writes, framing cleanup, active explicit input, permission answers, submit verification or a stopped member FIFO. Prompt and exec use durable receipts, permission answers use request-bound in-memory state, and previews use message typing reservations. Keep explicit-operation drafts out of the monitor through editor release. A FIFO head waiting for an empty editor yields to submission of a marked draft already present.
 3. Repeat all checks at the write boundary. A busy lock or unavailable storage defers the check. Enter requires a live recipient and its role's submission evidence, independent of the message row or sender. Wait for eligibility without a late-submission timeout.
 4. Allow at most two submit write calls per draft. Retry only after the writer proves zero bytes accepted and a fresh one-second quiet interval passes. Any accepted byte, unknown outcome or exhausted budget suppresses further automatic Enter until editor release. A retained newline, edits, dialogs, resizes, redraws and poll do not replenish the budget.
 5. Apply the same suppression to manual submit keys, even before a staged draft renders. Extend the transport classifier to recognize the profile's submit sequence across actual manual reads, excluding terminal replies and bytes inside a paste. Hold while a sequence is incomplete. A manual submit outside a tracked draft follows ordinary relay behavior.
 
 ###### Message accounting
 
-Keep one in-memory record of the original binding, message ID, typing count, form and literal. Preserve it through delayed rendering and holds, even beyond 120 seconds. Only a live, unedited, exact match immediately before an automatic Enter can establish attribution. Allow the full two seconds after a complete key for the profile's post-submit proof, clipped by shutdown. Manual intervention during verification vetoes confirmation. Apply these outcomes to the original message only.
+Keep one in-memory record of the original binding, message ID, typing count, form and literal. Preserve it through delayed rendering and holds, without an age cutoff. Only a live, unedited, exact match immediately before an automatic Enter can establish attribution. Allow the full two seconds after a complete key for the profile's post-submit proof, clipped by shutdown. Manual intervention during verification vetoes confirmation. Apply these outcomes to the original message only.
 
 | Outcome | Settlement |
 | --- | --- |
-| Confirmed full preview | Set `notified_at` and complete the message atomically. |
-| Confirmed shorter preview | Set only `notified_at`. The recipient polls for the body. |
-| Poll already consumed the message | Preserve status, completion timestamp and notification stamp. Release accounting only. |
-| Interrupted payload with possible effect, lost attribution, manual clear, exhausted key attempts or missing proof | Set only `notified_at` to end automatic typing. Leave the message pending for poll. |
-| Marked text without a record | Leave every message and receipt untouched. |
+| Proven zero-byte payload | Release its reservation (`preview_typings` returns to 0). Preserve status and stamp. |
+| Confirmed and attributable full preview | Keep `preview_typings=1`. Set `notified_at` and `status_timestamp` to the same current time and `status_state` to `completed` in one transaction. |
+| Confirmed shorter preview | Keep `preview_typings=1` and set `notified_at`. The message remains pending for poll. |
+| Poll consumed the message after bytes were written | Keep `preview_typings=1` and preserve the status, completion timestamp and notification stamp. Release accounting only. |
+| Interrupted payload with possible effect, lost attribution, manual clear, exhausted key attempts or missing proof | Keep `preview_typings=1` and stamp `notified_at` while the message is pending. The recipient can poll for the body. |
+| Marked text without a record | Preserve all broker state. |
+
+Use the same reservation and zero-byte release for both unverified member paths (profile submission without verification and fallback). On complete submission or possible effects after a stopped attempt, leave `preview_typings=1`, stamp a pending row and preserve its status and status timestamp for poll.
 
 Check the owner, recipient, message ID, typing count, pending status and null stamp in the settlement transaction. A concurrent poll wins over a late stamp. Retry unavailable settlement without replaying input. Hold the next sweep until settlement and editor release. A surviving verified runner discovering a counted preview without a live attempt after recovery treats it as possibly written and stamps it for poll. Lost Directors remain poll-only.
 
-For an uncertain member preview publish the existing `input_delivery_result` once after its pending stamp commits, deduplicated by run and message. Use the observed stage and SPEC §6.9 stop cause. Poll-consumed and unassociated drafts emit no delivery event. Keep preview recovery under `runner_lost`, member stall reporting and explicit input receipts unchanged. Director outcomes use diagnostics only. Report holds and exhausted key budgets with a bounded reason and attempt count, without editor text.
+For an uncertain member preview publish `input_delivery_result` once after its pending stamp commits, deduplicated by run and message. Use the observed stage and § Stop cause. Poll-consumed and unassociated drafts emit no delivery event. Keep preview recovery under `runner_lost`, member stall reporting and explicit input receipts unchanged. Director outcomes use diagnostics only. Report holds and exhausted key budgets with a bounded reason and attempt count, without editor text.
 
 ###### Native submission evidence
 
@@ -3907,7 +3236,7 @@ Every result consumer projects these durable fields rather than recomputing a re
 | `settled/not_submitted` | `rejected` | `unknown` | `not_submitted` | Null method and recorded outcome reason for a zero-byte cancellation; recorded selection for a reconciled attempt that may have written bytes |
 | `settled/abandoned_uncertain` | `rejected` | `unknown` | `uncertain` | Recorded selection; abandonment ends retries without establishing zero bytes |
 
-`submission.status` is the runner's outcome vocabulary for the attempt (§ Durable input receipts and settlement); `delivery.status` is the separate delivery projection. Every attempted ordinary receipt records its delivery method, and a stored attempted receipt without one fails as an invalid stored value. A not-submitted receipt whose method and reason were never recorded reports a null method and reason `method_unrecorded`; no method or cancellation reason is invented. Permission-response receipts expose `delivery:null` and null deferred metadata; their semantic decision/submission/settlement projection remains authoritative. Unknown stored combinations fail validation.
+`submission.status` is the runner's outcome vocabulary for the attempt (§ Durable input receipts and settlement); `delivery.status` is the separate delivery projection. Every attempted ordinary receipt records its delivery method, and a stored attempted receipt without one fails as an invalid stored value. A not-submitted receipt whose method and reason were never recorded reports a null method and reason `method_unrecorded`; no method or cancellation reason is invented. Permission responses have `delivery:null` and no durable input receipt. Unknown stored combinations fail validation.
 
 The stage vocabulary is `zero_bytes,partial,submitted,unknown`. A stopped or in-progress attempt reports `partial` for every written prefix short of the submit key, a complete literal and a lone fallback Escape included, and `submitted` once the submit key is written. Asynchronous completion leaves originating CLI output unchanged; `input show` and § Input delivery result event expose the outcome. Queue reasons include `delivery_budget_exhausted`, `composer_too_small` and `composer_geometry_unavailable`, and terminal zero-byte reasons include `plain_limit_exceeded`.
 
@@ -3927,10 +3256,10 @@ An attempt that ends after its first byte without confirmed submission records `
 | `submit_unconfirmed` | The 2 s post-submit verification window ends without confirmation; stage `submitted` |
 | `deadline_expired` | The chunk bound is reached, or too little budget remains for the full verification window plus the stage write margin (250 ms) before the submit key |
 | `short_write` | A stop leaves a prefix inside a UTF-8 scalar or paste marker, or a permission answer stage writes short |
-| `write_failed` | A PTY error, unrecorded possible I/O, a failed checkpoint, a failed or short close, a positive short submit key, a failed deferred or written immediate attempt (§ Immediate attempt failure bookkeeping), or a failed permission response |
+| `write_failed` | A PTY error, unrecorded possible I/O, a failed checkpoint, a failed or short close, a positive short submit key, or an unexpected deferred or immediate attempt error after a possible write (§ Immediate attempt failure bookkeeping) |
 | `runner_stopped` | Shutdown ended an active attempt that may have written a child byte |
 
-Apply the incomplete-prefix `short_write` override after an interaction stop, and finish any mandatory paste close before outcome recording. Settlement and reconciliation preserve the cause. Other inputs without a stop and in-progress rows left by runner loss have a null `stop_cause`. Input inspection reports it, stopped replies carry it as `reason`, and result events carry it as `cause` (§ Input delivery result event).
+When a state check stops the write inside a UTF-8 scalar or paste marker, record `short_write` in place of the check's cause. Complete mandatory paste cleanup before recording the outcome, and use `write_failed` for a failed or short close. Settlement and reconciliation preserve the cause. A receipt without a recorded stop, including an in-progress row left by runner loss, has a null `stop_cause`. Input inspection reports it, stopped replies carry it as `reason`, and result events carry it as `cause` (§ Input delivery result event).
 
 ##### Explicit manual key input
 
@@ -3964,7 +3293,9 @@ The next stage waits for its gate within the responding invocation's deadline, a
 
 Inspection exposes the current metadata evidence only through its §6.3 projection, independently of private request/match/plan state: neither operation text nor private plan eligibility substitutes for a disclosed structured fact, and a proved `single_request` choice establishes answer eligibility whether or not public evidence states the choice scope. Keep transient raw semantics, focus and plan bytes in memory; persist no token or screen-text digest.
 
-Use versioned control operations `permission_inspect` and `permission_respond`. A five-second command deadline covers locking, database reads and socket exchange. Before the first byte, the serialized runner resolves pending manual input and unread output, revalidates the current visible stable permission request/token and tested answer capability, and records in memory that the episode has an answer under the current ownership epoch. The capability binds to the response without a profile identifier: its backend equals the run's, its request rule equals the event evidence `rule_id`, and its plan key equals the requested decision or choice with a non-empty fixture list. The request token, expected owner epoch and event/message association bind the response to the inspection that minted the token. A decision on a question, a choice on another class, a choice without a tested plan of the current question, other interaction classes, a second answer for the episode, stale identity or unavailable storage receive zero-byte rejection. Write only the profile's answer plan for that key, rechecking relevant state and each stage's gate before that stage; partial writes or ambiguous state return `uncertain`. The CLI accepts semantic allow/deny decisions and declared question choice ids, not arbitrary key sequences.
+A tested inspection lists the supported keys from the current plan set. Set `answer_rule_id` to the common plan ID when every listed key resolves to the same ID, or null when they differ. A client accepts null and validates a supplied ID as nonblank and at most 256 UTF-8 bytes. Resolve the chosen decision or choice against the token's bound live plan set on response.
+
+Use versioned control operations `permission_inspect` and `permission_respond`. A five-second command deadline covers locking, database reads and socket exchange. Before the first byte, the serialized runner resolves pending manual input and unread output, revalidates the current visible stable permission request/token and tested answer capability, and reserves the active response under the current ownership epoch. The capability binds to the response without a profile identifier: its backend equals the run's, its request rule equals the event evidence `rule_id`, and its plan key equals the requested decision or choice. An answer definition requires the `fixture_ids` key, whose value runtime loading and response validation leave unread. Bundled conformance validates that list under §9.3. The request token, expected owner epoch and event/message association bind the response to the inspection that minted the token. A decision on a question, a choice on another class, a choice without a tested plan of the current question, other interaction classes, a second answer for the episode, stale identity or unavailable storage receive zero-byte rejection. Write only the profile's answer plan for that key, rechecking relevant state and each stage's gate before that stage; partial writes or ambiguous state return `uncertain`. The CLI accepts semantic allow/deny decisions and declared question choice ids, not arbitrary key sequences.
 
 Track answer progress as cumulative actual positive byte counts across ordered stages. A complete nonfinal stage retains `partial` progress; only complete final-stage submission establishes `submitted` and returns acceptance. A stage write returning `EAGAIN`/`EWOULDBLOCK` or `EINTR` with zero bytes may yield within the same attempt and original expiration. Retain the untouched next-stage index and any cumulative `partial` progress, then retry only that stage after fresh actual drain, current token/request/choice/focus/plan, `human_generation`, `pointer_generation` and owner validation under a fresh write authorization. Completed stages stay completed, and this continuation is not a new invocation.
 
@@ -3972,7 +3303,7 @@ Record a syscall result before yielding. A recorded zero-byte `EAGAIN`/`EWOULDBL
 
 ##### One answer per episode
 
-The runner keeps, in memory, which observed episodes already have an answer written; nothing about a response is stored. Once the first byte of an answer is written, the episode accepts no further answer: a later `permission respond` for it returns `rejected/zero_bytes` with reason `an answer was already sent for this episode`. An answer refused with zero bytes leaves the episode answerable. The record ends with the episode or the runner; a new episode or a restarted runner issues a new token. Recovery sends no answer keys. Key submission and decision `allow` establish neither native approval nor command success.
+Record the episode's first positive answer byte in memory. From that point the active gated plan can finish and a different response for that episode returns `rejected/zero_bytes` with reason `an answer was already sent for this episode`. A proven zero-byte refusal leaves the episode answerable. The record ends with the episode or runner. A new episode or runner issues a fresh token and recovery sends zero answer bytes. Persist only applicable sanitized diagnostics under § Storage pressure and durability boundary. Native decision and execution evidence come from the continuation checks below.
 
 §6.3 Permission commands fixes the inspection and response output, exit codes and failure output. When asking the user to execute a response, present the concrete command with actual snapshot values; stale values fail before bytes.
 
@@ -3990,7 +3321,7 @@ A whole-body preview or the poll consumes the message. Before running any other 
 | Persistence | Event ID plus committed inbox message ID | Director consumption. |
 | Consumption | The consuming poll or confirmed whole-body preview plus Director-owned pending-action record | Risk review, decision and actual operation outcome. |
 | Decision | Director auto-mode evidence and attributed decision, or the user's request-specific decision | Answer-key submission and native result. |
-| Answer-key submission | Bound durable receipt/stage, or attributed manual native input | Native decision evidence and actual operation result. |
+| Answer-key submission | The bound response's stage and the runner's in-memory episode state, or attributed manual native input | Native decision evidence and actual operation result. |
 | Native decision observed | Explicit profile-supported native evidence, when available | Actual operation result and dependent continuation. |
 | Episode disappears | Closure reason and current screen | Decision and execution outcome may remain unknown. |
 | Continuation verified | Actual operation result/output and member's resumed dependent work | Any remaining task-specific work. |
@@ -4027,27 +3358,27 @@ Runner and runtime-client operations fail with the texts below, exit 1 when they
 
 ### 7.1 Configuration & environment
 
-The database URL resolves per §6.3 Database selection, and config directories resolve lazily per selected backend (§6.3 Config-dir resolution). Validate supplied values and required state at their boundary.
+Resolve configuration as in §6.8. For caller multiplexer discovery by `launch`, `fleet create` and `doctor`, use §6.5 Backend selection. Existing placements supply the server for later pane operations.
 
 ### 7.2 Error handling & exit-code policy
 
-Usage errors, parse errors (§6.3 Error Messages) and model/effort/line-validation errors exit 2. Application, database and transport errors exit 1 and print per §6.3 Error Messages. Preserve primary causes alongside explicit cleanup failures. Missing required state or unknown enum/column values propagate instead of substituting meaningless defaults.
+Return 0 on success, 2 on parsing or usage failures and 1 on application, database or transport failures. §6.3 Validation order determines the first error, including the distinction between blank positional and file bodies, invalid command lines and read failures. Print parser errors as specified there. For a handled command failure write `Error: ` followed by the primary message and any additional diagnostic lines to stderr, ending with LF. Retain the primary exit code through cleanup. §6.3 `launch` and §6.9 define child exit propagation.
 
 ### 7.3 Output / JSON / truncation
 
-JSON follows §6.4 JSON encoding with the member orders §6.3 lists; message-body truncation follows §6.3 Message Body Truncation.
+Apply §6.4 JSON encoding and Text-mode projection to the command-specific field orders and wrappers in §6.3. Preview folding and abbreviation use §6.5 Push notifications.
 
 ### 7.4 Logging & stdout discipline
 
-Successful command records stay on stdout. Post-commit notification diagnostics and creation compensation failures go to stderr. A committed message retains successful output even when its preview cannot be delivered; an uncertain native command prints no success record.
+Write command records to stdout and warnings and cleanup diagnostics to stderr. Preserve records and side effects already committed on a later failure. A committed send succeeds independently of asynchronous preview delivery. A submission without a confirmed outcome follows §6.9 Delivery reporting. For command record output, a broken pipe ends output successfully. Other write errors fail with `failed to write output: <io error>`.
 
 ### 7.5 Time discipline
 
-Use UTC for durable timestamps, monotonic clocks for budgets and deadlines. Cap every bounded process/database operation to remaining time. Every acquired lock, descriptor and owned child process is released on every error path and at process exit.
+Use §5.1 clocks. Pass the remaining time to each bounded operation. Release owned locks and descriptors on each exit path. Apply the cleanup schedule for each owned child, including §6.5 Subprocess output and deadlines and §6.9 Terminal transport and lifecycle.
 
 ### 7.6 Packaging & distribution
 
-Ship one `cafleet` binary per release target. The release version, printed by `cafleet --version` and used bare as the release tag, names the default database file and asset stamps. Archives are `cafleet-v<version>-<target>.tar.gz` containing the binary, where `<target>` is the platform name in target-triple form, for example `x86_64-unknown-linux-musl`. The release version (above) owns `--version`, asset stamps and doctor's installation checks. Embed the `assets/` tree (§6.3 Asset installation) offline. Building the binary requires no documentation-site output.
+Ship a self-contained `cafleet` executable with §3 data for each release target. Use the bare release version as the tag, the version in `cafleet --version` and installation output, and the database version and filename component. Package the executable as `cafleet-v<version>-<target>.tar.gz` with the platform target triple substituted for `<target>`. Building the binary requires no documentation-site output.
 
 ### 7.7 Agent-operation contract — one-shot command isolation
 
@@ -4055,22 +3386,7 @@ Agents run each CAFleet process as the only command in its shell-tool invocation
 
 ## 8. Database schema
 
-The binary embeds one complete schema, whose application identity is `PRAGMA application_id` `1128351297` (`0x43414641`, ASCII `CAFA`). Each cafleet version owns its default database file, `cafleet_<VERSION>.db`, where `<VERSION>` is the release version (§7.6), so each version starts from a fresh file; schema initialization records that version in the `cafleet_database` row. A fresh initialization creates exactly the application tables declared in the schema. Compatibility diagnosis verifies, in order, the application identity and a `cafleet_database` row recording the running binary's version. Any other identified or populated file, including one recorded by another cafleet version and one with the application identity but no `cafleet_database` table, is an incompatible format whose bytes are preserved, and `cafleet doctor` reports the version's default file as absent until `cafleet setup` creates it.
-
-| Table | Responsibility |
-|---|---|
-| `fleets` | Fleet identity, creation/deletion and root Director reference |
-| `members` | Member registration and active/deregistered state |
-| `member_placements` | Multiplexer and coding-agent association |
-| `director_sessions` | Process generations, database identity, launch placement, optional fleet binding and latest Director observations |
-| `messages` | Point-to-point delivery, poll consumption and preview stamp |
-| `runtime_database_identity` | Singleton database-instance identity for runtime namespaces |
-| `cafleet_database` | Singleton record of the cafleet version that initialized the file |
-| `member_runs` | Launch intent, ownership, lifecycle and recorded coverage |
-| `member_interactions` | Observed interactive episodes and visibility closure |
-| `member_runtime_events` | Sequenced events with atomic Director inbox association or archival |
-| `member_input_operations` | Durable submission receipts, delivery method/deferral metadata, payload digests and settled replay protection |
-| `member_runner_diagnostics` | Deduplicated, bounded runner diagnostics per run |
+Classify the selected file before reading application rows. A missing file is absent. On an existing file read `PRAGMA schema_version` to establish readability. SQLite's not-a-database result means incompatible. Propagate other read failures. Check emptiness as defined below. For a nonempty database require `PRAGMA application_id` equal to `1128351297` (`0x43414641`, ASCII `CAFA`), then a table named `cafleet_database`, then its row with `singleton_id=1` and `cafleet_version` exactly equal to the running release version. A missing or mismatched identity, table, row or version makes the file incompatible. Preserve incompatible files unchanged. §6.3 Schema-version guard defines command outcomes and WAL handling.
 
 Exact schema DDL:
 
@@ -4294,11 +3610,16 @@ Column semantics:
 
 | Table | Semantics |
 |---|---|
-| `fleets` | `director_member_id` is backfilled inside the bootstrap transaction. A live fleet has null `deleted_at` and an active valid Director with placement |
-| `members` | `status` decodes as `active` or `deregistered`; unknown values fail. Deregistration is soft and keeps the row |
-| `member_placements` | `mux_pane_id`, `mux_window_id` and `mux_window_name` are null exactly while member creation is pending. `mux_server` is the server every invocation for the fleet targets (§6.5 Multiplexer context); member placements copy the Director's |
-| `director_sessions` | A launch publishes its runner generation before spawn and its native generation after spawn. Fleet creation binds the launch inside the bootstrap transaction. Fleet deletion clears the binding and samples. Exit removes only the launch. Stale process generations grant no delivery authority. |
-| `messages` | `status_state` decodes as `input_required` or `completed`. The recipient's consuming poll or a confirmed whole-body preview (§6.5 Push notifications) sets `completed`. The public record omits `notified_at` and `preview_typings`. A self-send stamps `notified_at` on insertion and stays pending until a poll consumes it. |
+| `fleets` | A committed fleet has a root Director. A live fleet has null `deleted_at` and an active Director with a concrete placement. §6.2 Fleets defines bootstrap and soft deletion. |
+| `members` | Decode `status` as `active` or `deregistered`. Retain deregistered rows for references. |
+| `member_placements` | Require the pending or concrete target of §5.5. Copy the Director's `mux_server` to member placements. Use §6.5 Multiplexer context for server identity. |
+| `director_sessions` | Publish the runner generation before native spawn and the native generation afterward. Bind during registration. Detach and clear samples on fleet deletion. Exit removes only the session. Stale generations grant no write authority. |
+| `messages` | Decode `status_state` as `input_required` or `completed`. The internal `preview_typings` is a reservation bit. A non-null `notified_at` ends preview eligibility. Neither field denotes consumption. See §6.2 Messaging and §6.9 Message accounting. |
+| `runtime_database_identity` | The singleton's random instance ID distinguishes initialized databases. Combine it with the file identity under §6.9. |
+| `member_runs` | Keep launch and generation data after deregistration. The partial unique index limits each member to one run outside the terminal states. |
+| `member_interactions`, `member_runtime_events` | Preserve episode and sequenced event history. Validate identities and payloads on read (§6.9 Persistence, notification and read interfaces). |
+| `member_input_operations` | Durable prompt and exec receipts only. Apply §6.9 Durable input receipts and settlement, including replay and uncertainty. |
+| `member_runner_diagnostics` | Apply the per-run limits and deduplication of §6.9. |
 
 Window layout columns follow §6.5 Fleet window layout:
 
@@ -4308,9 +3629,7 @@ Window layout columns follow §6.5 Fleet window layout:
 | `member_placements.mux_window_name` | Creation-time window name: public fleet creation sets `cafleet-<fleet_id>-0`, overflow creation sets `cafleet-<fleet_id>-<ordinal>`, and members using an existing window copy its recorded name |
 | `member_placements.window_ordinal` | Chosen at registration; `0` for the Director and Director-window members |
 | `member_placements.column_side` | Chosen at registration; `left` for the Director row and `right` for every Director-window member. A stored value outside `left` / `right` fails decoding |
-
-A concrete placement selects the shared pane input lock, and duplicate entries targeting the same backend/session/pane share it. The preview stamp and typing count track notification attempts. Only `status_state` records consumption.
-
+Reject unknown stored enum values and invalid required fields when decoding, including domains without a SQL check. The executable DDL specifies nullability, foreign keys and uniqueness. §6.9 defines runtime transitions, privacy and validation of free-text reasons.
 Runtime records keep their run/member/fleet/Director references after soft deregistration, so history survives member and fleet closure.
 
 Initialization runs in one `BEGIN IMMEDIATE` transaction, so concurrent initializers of one file serialize on the SQLite write lock within the connection's busy timeout. Inside that transaction it classifies the file:
@@ -4321,9 +3640,7 @@ Initialization runs in one `BEGIN IMMEDIATE` transaction, so concurrent initiali
 | Current | A file the compatibility diagnosis above classifies current | Writes nothing and succeeds |
 | Other | Every other file | Writes nothing and fails with the §6.3 incompatible-format error naming the database path |
 
-A read error during that classification fails initialization with its cause and writes nothing. A failed initialization leaves no identity, table or version row, and two concurrent initializations of one empty file both succeed with exactly one version row.
-
-The DDL above owns every runtime table column, type, enum, nullability constraint, foreign key, uniqueness invariant and partial unique index. Section 6.9 specifies their runtime semantics, including database-instance identity and privacy. Runtime validates the free-text defer/outcome reasons of §6.9 Delivery reporting.
+A read error during classification aborts initialization with its cause. Failed initialization of an empty file leaves no application identity, tables or version row. Two successful concurrent initializers create one version row because the second classifies the committed file under the write lock.
 
 ## 9. Testing strategy
 
@@ -4340,13 +3657,13 @@ A conforming implementation is verified at four levels:
 
 ### 9.2 Terminal conformance vectors
 
-Each fenced block with the info string `vt-vector` is one JSON object, a normative test of the screen model (§6.9 Terminal emulation). A fresh model of `rows × cols` takes the steps in order; afterwards each `expect` key present must equal the model's state:
+Read the `vt-vector` fenced blocks in document order. Each is a single JSON object with the fields below. For each vector create a fresh model (§6.9 Terminal emulation), run its steps in order, compare any intermediate observations and assert each present final `expect` field. Reject unknown keys at the vector, step, expectation and cell-assertion levels.
 
 | Key | Required | Value |
 |---|---|---|
 | `id` | yes | A string unique among the vectors |
-| `rows`, `cols` | yes | Positive integers: the initial terminal size |
-| `steps` | yes | A non-empty array, each element exactly one of `{"feed_hex": H}` (the bytes of the lowercase hex string `H`, delivered as one PTY read) or `{"resize": [ROWS, COLS]}` (rows first) |
+| `rows`, `cols` | yes | Initial size as positive unsigned 16-bit integers |
+| `steps` | yes | A nonempty array, each element exactly `{"feed_hex": H}` for an even-length lowercase hexadecimal byte string delivered as one PTY read, or `{"resize": [ROWS, COLS]}` with two positive unsigned 16-bit dimensions, rows first |
 | `observations` | no | When present, the exact sequence of `screen_seq` values the observer sees across all steps (§6.9 Screen model facts); a resize step produces no observation |
 | `expect` | yes | The final state; each key below is asserted only when present |
 
@@ -5956,4 +5273,63 @@ Each fenced block with the info string `vt-vector` is one JSON object, a normati
 
 ### 9.3 Detection conformance
 
-The bundled screens' `expected_observation` values are the detection vectors (§6.9 Fixture replay and expected observation). Replay every screen through its applicable production entry points, including the Director locator used by the sweep and the member locator used by PTY observation. Pre-submit citations drive the actual source and operation with the measured unframed prefix and body chunks. Preserve their boundary when validating line-count placeholders. Replay the same native evidence on both sources where it contains the required metadata. Test artificial mutations separately. A bottom-cut editor may supply a provable partial match, and missing boundaries withhold complete authorization.
+Load the shipped files selected in §6.9 Bundled profiles and native screen fixtures. Validate every file and screen, including screens no capability or rule cites. Reject repeated object keys at any depth and duplicate fixture IDs across files. Each file's `screens` is an object from nonblank fixture IDs to native captured screens. Validate every present `fixture_ids` value, including those required for continuations and answers, as a nonempty array of unique nonblank IDs from the same file. Validate each cited fixture against the rule, capability, operation or answer stage that declares it. Check pattern-bearing values against §6.9 Pattern syntax.
+
+#### Fixture shape
+
+A fixture is a closed object with these fields. Optional fields accept their declared types when present.
+
+| Field | Requirement |
+|---|---|
+| `native_version` | Required capture-version string in canonical SemVer (§6.9 Native version probe). Replay uses the file's profile regardless of the capture version. |
+| `rows`, `cols` | Required positive 16-bit dimensions. |
+| `screen_seq` | Required unsigned 64-bit capture sequence. |
+| `alternate_screen`, `cursor_row`, `cursor_col` | Required. Accept a boolean and in-range coordinates (`0 ≤ cursor_row < rows`, `0 ≤ cursor_col ≤ cols`) or three explicit nulls for a cursor-free fixture. Column `cols` represents pending wrap. |
+| `multiplexer` | Required as `herdr` for a cursor-free fixture and absent otherwise. |
+| `painted_cols` | Optional positive 16-bit width at most `cols`. Use `cols` when absent. |
+| `lines` | Required array of exactly `rows` strings in viewport order. Preserve trailing spaces. |
+| `masked_rows` | Required array of `{"row":N,"reason":"reviewed_privacy"}` objects. Each row index is unique, zero-based, in bounds and has an empty line. Cited regions must use unmasked rows. |
+| `cell_backgrounds` | Optional array of runs `{"row":N,"start_col":C,"end_col":E,"bg":COLOUR}`. Each run applies a non-default colour, either `{"kind":"indexed","index":I}` or `{"kind":"rgb","r":R,"g":G,"b":B}`, with integer components in 0–255. An absent array leaves default backgrounds. |
+| `cell_styles` | Optional array of runs with required `row,start_col,end_col,faint,foreground` and optional `bold,inverse`. The three flags are booleans and omitted flags default to false. `foreground` is `COLOUR` or null for default. Each run supplies at least one non-default attribute. An absent array leaves default styles. |
+| `composer_evidence` | Optional nonempty array of measurement records (below). |
+| `expected_observation` | Required oracle object of §6.9 Fixture replay and expected observation. |
+
+Each style or background run covers one unmasked row and columns `start_col ≤ col < end_col`, with `0 ≤ start_col < end_col ≤ painted_cols`. Runs within each array are disjoint. Background and style runs can overlap across arrays. Keep painted padding, including styled blank cells after the last nonblank cell. Replaying a wide scalar sets its continuation to default attributes (§6.9 Screen model facts).
+
+#### Replay oracle
+
+Replay every fixture by the byte feeds in §6.9 Fixture replay and expected observation. Compare each applicable detector result to `expected_observation`, including the Director and member locator paths, composer text and answer focus. A pre-submit case drives the operation and source with the measured prefix and body chunks, preserving their boundary when checking line-count placeholders. Apply evidence on each source whose metadata requirements it satisfies. Check each answer's cited request and continuation stages against its declared rule, action and focus or screen gate. Report the first differing key as specified in §6.9 Fixture replay and expected observation.
+
+#### Composer measurements
+
+`composer_evidence` is an optional screen field: a nonempty array of explicit native measurement records. Each record requires `operation` (`prompt` or `exec`), `multiplexer` (`tmux` or `herdr`) and one `kind` from the table below. Provenance validation rejects unknown fields or values and duplicate `(operation,multiplexer,kind)` records on one screen. Use the captured screen and the record fields to validate the measurement.
+
+| Kind | Additional required fields | Evidence |
+|---|---|---|
+| `framing` | `literal_framing` | The operation's selected measured framing |
+| `plain_limit` | `plain_literal_limit`, including explicit `null` | The measured plain boundary, conservative tested cap or maximum plain success |
+| `post_submit` | None | A verified empty composer after submission |
+| `unsubmitted_literal` | `expected_literal` | A retained literal distinguishable from an empty composer |
+| `geometry` | `text_columns`, `visible_text_rows`, `text_rows` | The composer's text columns `T`, native window `V₀` and text rows at the screen's size (§ Composer geometry and fit) |
+| `geometry_hold` | `expected_eligibility`, `hold:geometry` or `composer_empty` | A screen at a size where no rung fits |
+
+Provenance validation recomputes a `geometry` record's `T` and `V₀` from the effective geometry of the screen's selected `composer.text` rule and the screen's `rows` and `cols`, and requires equality. On a pre-submit screen, `text_rows` equals the extracted text rows; when the literal fits it lies in `R(expected_literal) − wrap_slack_rows ..= R(expected_literal)`, and when the region is scrolled and not clipped it equals `V₀`; a scrolled screen of a rule with `scroll_marker` shows the marker. A `geometry_hold` screen classifies with its `expected_eligibility`; for `composer_empty`, rung selection yields `composer_too_small` for every message. A `geometry_hold` screen carries no `geometry` or `unsubmitted_literal` record. An unreadable partial screen shows a typed literal whose region the selected rule cannot extract; its `geometry` record also carries `rule_id`, the `composer.text` rule it is fitted against, and `typed_literal`, the typed literal, and the screen carries no `unsubmitted_literal` record. Provenance requires `R(typed_literal) > V₀`, `text_rows` equal to `V₀`, and a comparison of `typed_literal` against the screen that extracts no text. Every fixture that observation verifies empty selects exactly one `composer.text` rule.
+
+A *typeable* cell is a captured size and state at which the empty composer verifies and at least the `minimal` rung fits, below `min_rows`×`min_columns` included. The prompt plan cites, on each multiplexer, fixtures at that multiplexer's sizes, idle and working; the exec plan types into the same composer and cites no matrix:
+
+| Multiplexer | Sizes |
+|---|---|
+| tmux | 9×80, 9×120, 12×80, 12×120, `min_rows`×`min_columns`, 5×40 and 2×10 |
+| herdr | 9×80, 9×120, 12×80, 12×120 and the smallest size a rendered client split reaches |
+
+At a typeable cell the fixtures are an `empty` screen with `geometry`, and pre-submit screens with `geometry` and `unsubmitted_literal`: `one`, a one-row literal; `v0`, a wrapped literal of exactly `V₀` rows, required only when `V₀` exceeds 1; and `partial`, a literal of `V₀ + 1` or more rows, or an unreadable partial screen. Every other cell has one empty `hold` screen with `geometry_hold`. A missing citation fails with `composer geometry for <backend> requires measured fixtures on <multiplexer>`. Accept a herdr primary-screen fixture one column narrower than its axis size. Geometry fixtures use `<backend>-<version>-composer-geometry-<state>-<kind>-<mux>-<rows>x<cols>-<n>`, where `<state>` is `idle` or `working` and `<kind>` names the screen.
+
+A *pre-submit fixture* is a screen with an `unsubmitted_literal` record: the literal is typed and the submit key is not. `expected_literal` is the exact literal written before the screen was captured, including the operation prefix such as `! `, as a JSON string; fixture literals are synthetic measurement text. The object `{"repeat": "<unit>", "count": N, "prefix": "<text>"}` stands for a long literal: `prefix` followed by `unit` repeated `count` times. Provenance validation rejects an `unsubmitted_literal` record without `expected_literal`, an `expected_literal` on a `framing`, `plain_limit` or `post_submit` record, a malformed repeat object, and a pre-submit fixture whose composer region (the rows its `composer.text` rule bounds, § Composer-text extraction) overlaps a masked row. Every pre-submit fixture's extracted composer text matches its `expected_literal` under § Composer-text extraction.
+
+Per operation plan, each profile with composer verification cites a one-row, a wrapped and a maximum-length pre-submit fixture, the last at the plan's plain limit or at the 4000-scalar inline limit when the limit is null; a `bracketed_paste` plan also cites one paste fixture.
+
+Each executable operation's cited fixtures cover `framing`, `plain_limit`, `post_submit` and `unsubmitted_literal` on both multiplexers. Framing and limit records must equal that operation's declared `literal_framing` and `plain_literal_limit`. The geometry matrix applies to the prompt plan. A fixture can carry several records when its capture establishes each claim.
+
+The Director capability's own `fixture_ids` cite a one-row prompt pre-submit fixture, a wrapped prompt pre-submit fixture, and a prompt pre-submit fixture at its `plain_limit` on each multiplexer. For a null limit require a 4000-scalar literal in the limit fixture. Each cited prompt framing record agrees with the Director framing. A bracketed Director plan also cites bracketed prompt framing and post-submit evidence on each multiplexer.
+
+Every bundled executable composer plan declares measured `literal_framing` and `plain_literal_limit` (§ Executable native plans) and empty-composer observation. Its fixture citations establish framing, plain boundaries, post-submit verification and retained unsubmitted literals for each operation independently.
