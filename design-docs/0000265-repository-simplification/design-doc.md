@@ -1,7 +1,7 @@
 # Repository simplification
 
 **Status**: In Progress
-**Progress**: 22/44 tasks complete
+**Progress**: 25/44 tasks complete
 **Last Updated**: 2026-12-18
 
 ## Overview
@@ -123,9 +123,9 @@ Repeat with bundled SQLite, the complete §8 schema, foreign keys and file-backe
 
 ### Step 9: Remove duplicate serialization
 
-- [ ] Serialize `PermissionInspection` and `DeliveryProjection` in declaration order. Share an explicit ordered permission response projection between `src/runtime/control.rs` and `src/output/json.rs`. Add CLI wrappers only at output. Exercise real lazy emission through shared test capture, including structured rejection before error and silence for malformed replies. <!-- completed: -->
-- [ ] Route valid control frames from one recursively unique JSON value and deserialize by reference. Keep the routing probe on strict-parse failure for exact diagnostics and retain canonical shape comparisons. Check nonobjects, duplicate kinds in both orders, nested duplicates, versions, nullable keys, private canaries and the 65,536-byte boundary. <!-- completed: -->
-- [ ] In `src/digest.rs`, sort disposable values recursively and encode once, preserving ordinary field order elsewhere. Fill a single lowercase hex buffer. In broker runtime events, validate identity fields and hash once at metadata creation. Recompute at each independent trust boundary. Compare canonical bytes and digests for nested arrays, Unicode, controls and leading zeros, plus tampering failures. <!-- completed: -->
+- [x] Serialize `PermissionInspection` and `DeliveryProjection` in declaration order. Share an explicit ordered permission response projection between `src/runtime/control.rs` and `src/output/json.rs`. Add CLI wrappers only at output. Exercise real lazy emission through shared test capture, including structured rejection before error and silence for malformed replies. <!-- completed: 2026-12-18T22:09 -->
+- [x] Route valid control frames from one recursively unique JSON value and deserialize by reference. Keep the routing probe on strict-parse failure for exact diagnostics and retain canonical shape comparisons. Check nonobjects, duplicate kinds in both orders, nested duplicates, versions, nullable keys, private canaries and the 65,536-byte boundary. <!-- completed: 2026-12-18T22:09 -->
+- [x] In `src/digest.rs`, sort disposable values recursively and encode once, preserving ordinary field order elsewhere. Fill a single lowercase hex buffer. In broker runtime events, validate identity fields and hash once at metadata creation. Recompute at each independent trust boundary. Compare canonical bytes and digests for nested arrays, Unicode, controls and leading zeros, plus tampering failures. <!-- completed: 2026-12-18T22:09 -->
 
 ### Step 10: Clarify adapter and extension ownership
 

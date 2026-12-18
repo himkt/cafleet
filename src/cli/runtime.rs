@@ -210,13 +210,6 @@ pub(crate) fn permission(
         command,
         deadline,
         &mut crate::runtime::input_client::NativeInputHost,
-        |json, response| {
-            emit(
-                json,
-                || crate::output::json::permission_response_result(response),
-                || crate::output::format_permission_response_result(response),
-            )
-        },
     )
 }
 
@@ -226,10 +219,6 @@ fn permission_with_host(
     command: PermissionCommand,
     deadline: crate::time::Deadline,
     host: &mut impl crate::runtime::input_client::InputCommandHost,
-    emit_response: impl FnOnce(
-        bool,
-        &crate::runtime::PermissionResponseResult,
-    ) -> Result<(), CafleetError>,
 ) -> Result<(), CafleetError> {
     use crate::runtime::PermissionInspectInput;
     use crate::runtime::PermissionRespondInput;
@@ -290,7 +279,11 @@ fn permission_with_host(
                 host,
             )
             .map_err(CafleetError::from)?;
-            emit_response(json, &response)?;
+            emit(
+                json,
+                || crate::output::json::permission_response_result(&response),
+                || crate::output::format_permission_response_result(&response),
+            )?;
             if response.submission.status == SubmissionStatus::Accepted {
                 return Ok(());
             }

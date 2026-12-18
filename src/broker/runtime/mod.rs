@@ -751,12 +751,6 @@ pub(crate) struct DeliveryProjection {
     pub(crate) method: Option<DeliveryMethod>,
     pub(crate) reason: Option<String>,
 }
-impl DeliveryProjection {
-    pub(crate) fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({"status":self.status.as_str(),
-            "method":self.method.map(DeliveryMethod::as_str),"reason":self.reason})
-    }
-}
 
 stored_enum!(values PermissionDecision, "response.decision", { Allow => "allow", Deny => "deny" });
 

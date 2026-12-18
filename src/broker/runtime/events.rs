@@ -13,16 +13,17 @@ pub(crate) fn metadata_evidence(raw: &Value) -> Result<Value, CafleetError> {
     let raw = raw
         .as_object()
         .ok_or_else(|| invalid("evidence", "object required"))?;
-    let mut fields = Map::new();
+    let mut fields = Map::with_capacity(EVIDENCE_FIELDS.len() + 1);
     for key in EVIDENCE_FIELDS {
         let value = raw
             .get(key)
             .ok_or_else(|| invalid(key, "required evidence field"))?;
         fields.insert(key.into(), value.clone());
     }
+    validate_identity_fields(&fields)?;
     let mut evidence = Value::Object(fields);
-    evidence["evidence_digest"] = json!(evidence_digest(&evidence));
-    validate_evidence(&evidence)?;
+    let canonical = crate::digest::canonical_json_in_place(&mut evidence);
+    evidence["evidence_digest"] = Value::String(crate::digest::sha256_hex(canonical.as_bytes()));
     Ok(evidence)
 }
 
@@ -38,15 +39,6 @@ pub(crate) fn run_evidence(
     }))
 }
 
-fn evidence_digest(value: &Value) -> String {
-    let mut value = value.clone();
-    value
-        .as_object_mut()
-        .expect("evidence is an object")
-        .remove("evidence_digest");
-    crate::digest::sha256_hex(crate::digest::canonical_json(&value).as_bytes())
-}
-
 pub(crate) fn validate_evidence(value: &Value) -> Result<(), CafleetError> {
     let object = value
         .as_object()
@@ -60,6 +52,15 @@ pub(crate) fn validate_evidence(value: &Value) -> Result<(), CafleetError> {
         "evidence_json",
         "metadata evidence has exactly its identity fields and digest",
     )?;
+    let expected = metadata_evidence(value)?;
+    require(
+        object["evidence_digest"] == expected["evidence_digest"],
+        "evidence_digest",
+        "evidence digest mismatch",
+    )
+}
+
+fn validate_identity_fields(object: &Map<String, Value>) -> Result<(), CafleetError> {
     for field in ["backend", "rule_id"] {
         require(
             object[field]
@@ -81,11 +82,6 @@ pub(crate) fn validate_evidence(value: &Value) -> Result<(), CafleetError> {
         object["screen_seq"].as_u64().is_some(),
         "screen_seq",
         "nonnegative sequence required",
-    )?;
-    require(
-        object["evidence_digest"].as_str() == Some(evidence_digest(value).as_str()),
-        "evidence_digest",
-        "evidence digest mismatch",
     )
 }
 
@@ -906,7 +902,7 @@ fn payload(
                 payload["waiting_since"] = json!(waiting_since);
             }
             (None, Some(delivery)) => {
-                payload["delivery"] = delivery.to_json();
+                payload["delivery"] = json!(delivery);
                 payload["stage"] = fields.stage.clone();
             }
             _ => {

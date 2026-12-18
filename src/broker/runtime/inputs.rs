@@ -113,8 +113,12 @@ fn validate_input(
 }
 
 pub(crate) fn input_payload_digest(run_id: i64, input: &crate::runtime::SubmitInput) -> String {
-    let payload = json!({"run_id":run_id,"kind":input.input_kind.as_str(),"literal":input.literal});
-    crate::digest::sha256_hex(crate::digest::canonical_json(&payload).as_bytes())
+    let mut payload = json!({
+        "run_id": run_id,
+        "kind": input.input_kind.as_str(),
+        "literal": input.literal,
+    });
+    crate::digest::sha256_hex(crate::digest::canonical_json_in_place(&mut payload).as_bytes())
 }
 
 /// How a new ordinary receipt is reserved: the delivery selected before its first byte, or a

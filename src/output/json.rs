@@ -51,7 +51,7 @@ pub(crate) fn input_operation(row: &crate::broker::runtime::InputOperation) -> V
         "kind":row.kind.as_str(),"payload_digest":row.payload_digest,"state":row.state.as_str(),
         "created_at":row.created_at,"updated_at":row.updated_at,
         "disposition":row.disposition.map(|disposition| disposition.as_str()),"evidence_ref":row.evidence_ref,
-        "delivery":row.delivery().to_json(),"deferred_at":row.deferred_at,"defer_reason":row.defer_reason,
+        "delivery":row.delivery(),"deferred_at":row.deferred_at,"defer_reason":row.defer_reason,
         "stop_cause":row.stop_cause.map(|cause| cause.as_str())}})
 }
 
@@ -86,7 +86,7 @@ pub(crate) fn member_prompt(
     delivery: &crate::broker::runtime::DeliveryProjection,
 ) -> Value {
     json!({"member_id":member_id,"pane_id":pane_id,"text":text,"input_id":input_id,
-        "delivery":delivery.to_json()})
+        "delivery":delivery})
 }
 
 pub(crate) fn member_exec(
@@ -99,7 +99,7 @@ pub(crate) fn member_exec(
 ) -> Value {
     json!({"member_id":member_id,"pane_id":pane_id,"coding_agent":coding_agent,"command":command,
         "dispatched":delivery.status == crate::broker::runtime::DeliveryStatus::Submitted,
-        "input_id":input_id,"delivery":delivery.to_json()})
+        "input_id":input_id,"delivery":delivery})
 }
 
 pub(crate) fn member_capture(capture: &crate::cli::MemberCapture) -> Value {
@@ -133,21 +133,11 @@ pub(crate) fn deleted_fleet(row: &DeletedFleet) -> Value {
 }
 
 pub(crate) fn permission_response_result(row: &crate::runtime::PermissionResponseResult) -> Value {
-    json!({"response":{"status":row.submission.status.as_str(),"member_id":row.member_id,
-        "run_id":row.run_id,"owner_epoch":row.owner_epoch,"interaction_id":row.interaction_id,"event_id":row.event_id,
-        "decision":row.key.decision(),"choice":row.key.choice(),"stage":row.submission.stage.as_str(),
-        "output_seq":row.submission.output_seq,"reason":row.submission.reason}})
+    json!({"response":row})
 }
 
 pub(crate) fn permission_inspection(row: &crate::runtime::PermissionInspection) -> Value {
-    json!({"request":{"event_id":row.event_id,"message_id":row.message_id,"member_id":row.member_id,"fleet_id":row.fleet_id,
-        "director_member_id":row.director_member_id,"run_id":row.run_id,"owner_epoch":row.owner_epoch,
-        "interaction_id":row.interaction_id,"episode_seq":row.episode_seq,"classification":row.classification,
-        "visibility":row.visibility,"backend":row.backend,"native_version":row.native_version,
-        "answer_rule_id":row.answer_rule_id,"answer_capability":row.answer_capability,
-        "capability_reason":row.capability_reason,"supported_decisions":row.supported_decisions,
-        "supported_choices":row.supported_choices,"request_token":row.request_token,
-        "output_seq":row.output_seq,"evidence":row.evidence,"missing_evidence":row.missing_evidence}})
+    json!({"request":row})
 }
 
 #[cfg(test)]

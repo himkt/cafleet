@@ -18,6 +18,7 @@ use serde::de::IgnoredAny;
 use serde::de::MapAccess;
 use serde::de::SeqAccess;
 use serde::de::Visitor;
+use serde::ser::SerializeStruct;
 use serde_json::Map;
 use serde_json::Number;
 use std::fmt;
@@ -62,7 +63,7 @@ fn frame_control_body(body: &[u8]) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(super) fn decode_lifecycle_control_body(body: &[u8]) -> Result<Value> {
+fn decode_control_body(body: &[u8]) -> Result<Value> {
     let frame = decode_strict_json(body)?;
     validate_version(&frame)?;
     Ok(frame)
@@ -247,6 +248,27 @@ pub(crate) struct PermissionResponseResult {
     pub(crate) key: AnswerKey,
 }
 
+impl Serialize for PermissionResponseResult {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let mut response = serializer.serialize_struct("PermissionResponseResult", 11)?;
+        response.serialize_field("status", &self.submission.status)?;
+        response.serialize_field("member_id", &self.member_id)?;
+        response.serialize_field("run_id", &self.run_id)?;
+        response.serialize_field("owner_epoch", &self.owner_epoch)?;
+        response.serialize_field("interaction_id", &self.interaction_id)?;
+        response.serialize_field("event_id", &self.event_id)?;
+        response.serialize_field("decision", &self.key.decision())?;
+        response.serialize_field("choice", &self.key.choice())?;
+        response.serialize_field("stage", &self.submission.stage)?;
+        response.serialize_field("output_seq", &self.submission.output_seq)?;
+        response.serialize_field("reason", &self.submission.reason)?;
+        response.end()
+    }
+}
+
 /// The wire's separate `decision` and `choice` fields, exactly one of them non-null.
 mod answer_wire {
     use crate::broker::runtime::PermissionDecision;
@@ -308,7 +330,7 @@ pub(crate) struct SupportedChoice {
     pub(crate) label: String,
     pub(crate) scope: ChoiceScope,
 }
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PermissionInspection {
     pub(crate) event_id: i64,
@@ -478,12 +500,14 @@ fn decode_strict_json(body: &[u8]) -> Result<Value> {
         .map_err(|_| error("malformed or duplicate control JSON fields"))
 }
 
-struct InputRoute(bool);
-impl<'de> Deserialize<'de> for InputRoute {
+// Preserve the routing diagnostic on strict parse failures. The probe parses each
+// kind as JSON and skips other values, including fields with repeated names.
+struct RequestProbe;
+impl<'de> Deserialize<'de> for RequestProbe {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         struct RouteVisitor;
         impl<'de> Visitor<'de> for RouteVisitor {
-            type Value = InputRoute;
+            type Value = RequestProbe;
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
                 formatter.write_str("a control request object")
             }
@@ -491,35 +515,18 @@ impl<'de> Deserialize<'de> for InputRoute {
                 self,
                 mut entries: A,
             ) -> std::result::Result<Self::Value, A::Error> {
-                let mut input = false;
                 while let Some(key) = entries.next_key::<String>()? {
                     if key == "kind" {
-                        let value: Value = entries.next_value()?;
-                        input |= value.as_str().is_some_and(|kind| {
-                            matches!(
-                                kind,
-                                "submit_prompt"
-                                    | "submit_exec"
-                                    | "permission_inspect"
-                                    | "permission_respond"
-                                    | "receipt"
-                            )
-                        });
+                        entries.next_value::<Value>()?;
                     } else {
                         entries.next_value::<IgnoredAny>()?;
                     }
                 }
-                Ok(InputRoute(input))
+                Ok(RequestProbe)
             }
         }
         deserializer.deserialize_map(RouteVisitor)
     }
-}
-
-fn routes_input(body: &[u8]) -> Result<bool> {
-    serde_json::from_slice::<InputRoute>(body)
-        .map(|route| route.0)
-        .map_err(|_| error("malformed control request object"))
 }
 
 /// A control frame: `protocol_version` beside the flattened request or reply.
@@ -534,20 +541,12 @@ fn wire<T: Serialize>(value: &T) -> Result<Value> {
     serde_json::to_value(value).map_err(io_error)
 }
 
-fn public(mut projection: Value, field: &str) -> Value {
-    projection[field].take()
-}
-
-/// Decodes `value` and requires `encode` to reproduce it exactly, so an unknown, missing or
+/// Decodes `value` and requires serialization to reproduce it exactly, so an unknown, missing or
 /// defaulted field is refused like a wrongly typed one.
-fn decode_exact<T: DeserializeOwned>(
-    value: &Value,
-    encode: impl FnOnce(&T) -> Result<Value>,
-) -> Result<T> {
-    let decoded: T =
-        serde_json::from_value(value.clone()).map_err(|_| error("invalid control fields"))?;
+fn decode_exact<T: DeserializeOwned + Serialize>(value: &Value) -> Result<T> {
+    let decoded = T::deserialize(value).map_err(|_| error("invalid control fields"))?;
     ensure(
-        encode(&decoded)? == *value,
+        wire(&decoded)? == *value,
         "control object requires its exact fields",
     )?;
     Ok(decoded)
@@ -639,14 +638,6 @@ impl InputControlRequest {
     }
 }
 
-fn decode_input_request(body: &[u8]) -> Result<InputControlRequest> {
-    let value = decode_strict_json(body)?;
-    validate_version(&value)?;
-    let request = decode_exact(&value, wire::<Frame<InputControlRequest>>)?.body;
-    request.validate()?;
-    Ok(request)
-}
-
 /// A lifecycle control request; each variant carries the frame's `protocol_version`.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -690,12 +681,28 @@ pub(in crate::runtime) enum ServiceControlRequest {
     Input(Box<InputControlRequest>),
 }
 pub(in crate::runtime) fn decode_service_request(body: &[u8]) -> Result<ServiceControlRequest> {
-    if routes_input(body)? {
-        decode_input_request(body).map(|request| ServiceControlRequest::Input(Box::new(request)))
-    } else {
-        serde_json::from_value(decode_lifecycle_control_body(body)?)
+    const MALFORMED: &str = "malformed control request object";
+    let value = match decode_strict_json(body) {
+        Ok(value) => value,
+        Err(cause) => {
+            serde_json::from_slice::<RequestProbe>(body).map_err(|_| error(MALFORMED))?;
+            return Err(cause);
+        }
+    };
+    ensure(value.is_object(), MALFORMED)?;
+    validate_version(&value)?;
+    match value.get("kind").and_then(Value::as_str) {
+        Some(
+            "submit_prompt" | "submit_exec" | "permission_inspect" | "permission_respond"
+            | "receipt",
+        ) => {
+            let request = decode_exact::<Frame<InputControlRequest>>(&value)?.body;
+            request.validate()?;
+            Ok(ServiceControlRequest::Input(Box::new(request)))
+        }
+        _ => LifecycleRequest::deserialize(&value)
             .map(ServiceControlRequest::Lifecycle)
-            .map_err(|_| error("invalid lifecycle control fields"))
+            .map_err(|_| error("invalid lifecycle control fields")),
     }
 }
 
@@ -731,9 +738,8 @@ pub(in crate::runtime) fn encode_reply<T: Serialize>(
 
 /// Decodes an exact reply envelope; a runner error becomes `runner control: <cause>`.
 fn decode_reply<T: Serialize + DeserializeOwned>(body: &[u8]) -> Result<T> {
-    let value = decode_strict_json(body)?;
-    validate_version(&value)?;
-    match decode_exact(&value, wire::<Frame<ReplyBody<T>>>)?.body {
+    let value = decode_control_body(body)?;
+    match decode_exact::<Frame<ReplyBody<T>>>(&value)?.body {
         ReplyBody::Error(cause) => Err(error(format!("runner control: {cause}"))),
         ReplyBody::Result(result) => Ok(result),
     }
@@ -908,35 +914,24 @@ fn validate_reply(reply: &InputControlReply) -> Result<()> {
 }
 
 fn decode_result(result: ResultWire) -> Result<InputControlReply> {
-    let submission = |value: &Value| decode_exact(value, wire::<SubmissionResult>);
     Ok(match result {
-        ResultWire::Submission { submission: value } => {
-            InputControlReply::Submission(submission(&value)?)
+        ResultWire::Submission { submission } => {
+            InputControlReply::Submission(decode_exact(&submission)?)
         }
         ResultWire::Inspection { request } => {
-            InputControlReply::Inspection(Box::new(decode_exact(&request, |inspection| {
-                Ok(public(
-                    crate::output::json::permission_inspection(inspection),
-                    "request",
-                ))
-            })?))
+            InputControlReply::Inspection(Box::new(decode_exact(&request)?))
         }
         ResultWire::PermissionResponse { response } => {
-            InputControlReply::PermissionResponse(decode_exact(&response, |response| {
-                Ok(public(
-                    crate::output::json::permission_response_result(response),
-                    "response",
-                ))
-            })?)
+            InputControlReply::PermissionResponse(decode_exact(&response)?)
         }
         ResultWire::Receipt { receipt } => InputControlReply::Receipt(match receipt {
             ReceiptWire::Missing { .. } => ReceiptReply::Missing,
             ReceiptWire::Present {
                 input_id,
-                submission: value,
+                submission,
             } => ReceiptReply::Present {
                 input_id,
-                submission: submission(&value)?,
+                submission: decode_exact(&submission)?,
             },
             ReceiptWire::Retired { input_id, .. } => ReceiptReply::Retired { input_id },
             ReceiptWire::Settled { input_id, .. } => ReceiptReply::Settled { input_id },
@@ -1024,16 +1019,10 @@ fn encode_result(reply: &InputControlReply) -> Result<ResultWire> {
             submission: wire(submission)?,
         },
         InputControlReply::Inspection(inspection) => ResultWire::Inspection {
-            request: public(
-                crate::output::json::permission_inspection(inspection),
-                "request",
-            ),
+            request: wire(inspection)?,
         },
         InputControlReply::PermissionResponse(response) => ResultWire::PermissionResponse {
-            response: public(
-                crate::output::json::permission_response_result(response),
-                "response",
-            ),
+            response: wire(response)?,
         },
         InputControlReply::Receipt(receipt) => ResultWire::Receipt {
             receipt: match receipt {
