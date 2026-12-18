@@ -6521,14 +6521,16 @@ pub(crate) mod test_support {
 
             /// Sets the message's `preview_parked_until` `offset` from the wall clock, as
             /// another runner's park leaves it.
-            pub(crate) fn park_elsewhere(&self, body: &str, offset: chrono::Duration) {
+            pub(crate) fn park_elsewhere(&self, body: &str, offset: jiff::SignedDuration) {
                 self.fixture
                     .conn
                     .execute(
                         "UPDATE messages SET preview_parked_until=?2 WHERE text=?1",
                         rusqlite::params![
                             body,
-                            crate::time::format_utc(self.clock.wall_now() + offset)
+                            crate::time::format_utc(
+                                self.clock.wall_now().checked_add(offset).unwrap()
+                            )
                         ],
                     )
                     .unwrap();
@@ -8125,7 +8127,7 @@ mod tests {
             let mut runner = Runner::synthetic(Rc::new(Cell::new(Paint::Whole)));
             runner.settle();
             runner.step(Step::Message(BODY));
-            runner.park_elsewhere(BODY, chrono::Duration::seconds(60));
+            runner.park_elsewhere(BODY, jiff::SignedDuration::from_secs(60));
             runner.step(Step::Message(NEWER));
             runner.run_for(Duration::from_secs(10));
             assert_eq!(
@@ -8149,7 +8151,7 @@ mod tests {
             runner.settle();
             runner.step(Step::Message(BODY));
             runner.set_typings(BODY, 2);
-            runner.park_elsewhere(BODY, chrono::Duration::seconds(-1));
+            runner.park_elsewhere(BODY, jiff::SignedDuration::from_secs(-1));
             let expired = runner.parked_until(BODY).expect("expired second park");
             let head = runner.message(BODY).message_id;
             runner.step(Step::Message(NEWER));
@@ -8199,7 +8201,7 @@ mod tests {
             runner.settle();
             runner.step(Step::Message(BODY));
             runner.set_typings(BODY, 1);
-            runner.park_elsewhere(BODY, chrono::Duration::seconds(-1));
+            runner.park_elsewhere(BODY, jiff::SignedDuration::from_secs(-1));
             runner.run_for(Duration::from_secs(5));
             assert_eq!(runner.parked_until(BODY), None, "the lapsed park clears");
             assert!(
@@ -10922,7 +10924,7 @@ mod tests {
                     self.clock.now()
                 }
 
-                fn wall_now(&self) -> chrono::DateTime<chrono::Utc> {
+                fn wall_now(&self) -> jiff::Timestamp {
                     self.clock.wall_now()
                 }
 
@@ -13904,7 +13906,10 @@ mod tests {
                                 rusqlite::params![
                                     message.message_id,
                                     crate::time::format_utc(
-                                        run.clock.wall_now() + chrono::Duration::seconds(60)
+                                        run.clock
+                                            .wall_now()
+                                            .checked_add(Duration::from_secs(60))
+                                            .unwrap()
                                     )
                                 ],
                             )
@@ -14160,15 +14165,10 @@ mod tests {
                     run.tick_for(&mut sweep, 1);
                     assert_eq!(run.pane.submits(), 0, "{name}");
                     let park = sweep.parked.as_ref().expect("a live park");
-                    let utc_expiry =
-                        chrono::DateTime::parse_from_rfc3339(&park.reservation.parked_until)
-                            .unwrap()
-                            .with_timezone(&chrono::Utc);
+                    let utc_expiry: jiff::Timestamp =
+                        park.reservation.parked_until.parse().unwrap();
                     let (now, utc) = if utc_first {
-                        (
-                            run.clock.now(),
-                            utc_expiry - chrono::Duration::from_std(remaining).unwrap(),
-                        )
+                        (run.clock.now(), utc_expiry.checked_sub(remaining).unwrap())
                     } else {
                         (park.until - remaining, run.clock.wall_now())
                     };
@@ -14625,7 +14625,7 @@ mod tests {
             fn park_elsewhere(
                 run: &DirectorRun,
                 message: &crate::broker::MessageRecord,
-                offset: chrono::Duration,
+                offset: jiff::SignedDuration,
             ) {
                 run.fixture
                     .conn
@@ -14633,7 +14633,9 @@ mod tests {
                         "UPDATE messages SET preview_parked_until=?2 WHERE message_id=?1",
                         rusqlite::params![
                             message.message_id,
-                            crate::time::format_utc(run.clock.wall_now() + offset)
+                            crate::time::format_utc(
+                                run.clock.wall_now().checked_add(offset).unwrap()
+                            )
                         ],
                     )
                     .unwrap();
@@ -14644,7 +14646,7 @@ mod tests {
                 let mut run = DirectorRun::new();
                 let head = run.report("parked by another runner");
                 let newer = run.report("queued behind the parked head");
-                park_elsewhere(&run, &head, chrono::Duration::seconds(60));
+                park_elsewhere(&run, &head, jiff::SignedDuration::from_secs(60));
                 let mut sweep = run.sweep(delivering());
                 run.tick_for(&mut sweep, 10);
                 assert!(
@@ -14663,7 +14665,7 @@ mod tests {
             fn a_lapsed_park_of_a_lost_runner_is_cleared_before_the_head_is_typed() {
                 let mut run = DirectorRun::new();
                 let head = run.report("parked by a lost runner");
-                park_elsewhere(&run, &head, chrono::Duration::seconds(-1));
+                park_elsewhere(&run, &head, jiff::SignedDuration::from_secs(-1));
                 let mut sweep = run.sweep(delivering());
                 run.tick(&mut sweep);
                 assert_eq!(
@@ -14694,7 +14696,7 @@ mod tests {
                     let mut sweep = run.sweep(delivering());
                     if lost_runner {
                         run.set_typings(message.message_id, 2);
-                        park_elsewhere(&run, &message, chrono::Duration::seconds(-1));
+                        park_elsewhere(&run, &message, jiff::SignedDuration::from_secs(-1));
                     } else {
                         run.set_typings(message.message_id, 1);
                         clip(&mut run.pane.state());

@@ -3252,10 +3252,8 @@ mod tests {
     use std::io;
     const WHEN: &str = "2026-09-06T01:02:03.000007+00:00";
     const PLAIN_HASH: &str = "526a35d455e79594452b17d2378d09d811ce0fb0ece884ac1198c3fc619c10f4";
-    fn now() -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(WHEN)
-            .unwrap()
-            .with_timezone(&Utc)
+    fn now() -> jiff::Timestamp {
+        "2026-09-06T01:02:03.000007999Z".parse().unwrap()
     }
     fn capture() -> MemberCapture {
         MemberCapture {

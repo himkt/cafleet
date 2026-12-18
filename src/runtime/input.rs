@@ -7932,7 +7932,7 @@ mod tests {
 
                 struct RolloverClock {
                     monotonic: Arc<TestClock>,
-                    wall_shift: chrono::TimeDelta,
+                    wall_shift: jiff::SignedDuration,
                     rolled_over: Arc<AtomicBool>,
                 }
 
@@ -7941,10 +7941,11 @@ mod tests {
                         self.monotonic.now()
                     }
 
-                    fn wall_now(&self) -> chrono::DateTime<chrono::Utc> {
+                    fn wall_now(&self) -> jiff::Timestamp {
                         let wall = self.monotonic.wall_now();
                         if self.rolled_over.load(Ordering::SeqCst) {
-                            wall + self.wall_shift
+                            wall.checked_add(self.wall_shift)
+                                .expect("test wall shift fits")
                         } else {
                             wall
                         }
@@ -8024,13 +8025,11 @@ mod tests {
                         .expect("the armed key retains the park");
                     assert!(host.clock.now() < late.until);
                     assert!(host.clock.wall_stamp() < expiry);
-                    let shifted_wall = chrono::DateTime::parse_from_rfc3339(&expiry)
-                        .unwrap()
-                        .with_timezone(&chrono::Utc);
+                    let shifted_wall: jiff::Timestamp = expiry.parse().unwrap();
                     let rolled_over = Arc::new(AtomicBool::new(!during_final_check));
                     host.coordinator.services.clock = Arc::new(RolloverClock {
                         monotonic: host.clock.clone(),
-                        wall_shift: shifted_wall - host.clock.wall_now(),
+                        wall_shift: shifted_wall.duration_since(host.clock.wall_now()),
                         rolled_over: rolled_over.clone(),
                     });
                     if during_final_check {
@@ -10804,11 +10803,10 @@ mod tests {
                             .is_some_and(|instruction| !instruction.trim().is_empty()),
                         "one instruction: {payload}"
                     );
-                    let waited = chrono::Duration::from_std(host.clock.now().duration_since(since))
-                        .expect("bounded stall wait");
+                    let waited = host.clock.now().duration_since(since);
                     assert_eq!(
                         payload["waiting_since"],
-                        crate::time::format_utc(host.clock.wall_now() - waited),
+                        crate::time::format_utc(host.clock.wall_now().checked_sub(waited).unwrap()),
                         "waiting_since is the head's wait start: {payload}"
                     );
                     housekeep(host);
@@ -11006,11 +11004,10 @@ mod tests {
                     assert_eq!(payload["input_id"], Value::Null, "{payload}");
                     assert_eq!(payload["message_id"], Value::Null, "{payload}");
                     assert_eq!(payload["blocked_by_input_id"], blocker, "{payload}");
-                    let waited = chrono::Duration::from_std(host.clock.now().duration_since(since))
-                        .expect("bounded stall wait");
+                    let waited = host.clock.now().duration_since(since);
                     assert_eq!(
                         payload["waiting_since"],
-                        crate::time::format_utc(host.clock.wall_now() - waited),
+                        crate::time::format_utc(host.clock.wall_now().checked_sub(waited).unwrap()),
                         "{payload}"
                     );
                     assert_eq!(
@@ -16700,7 +16697,7 @@ pub(crate) mod test_support {
         fn now(&self) -> Instant {
             panic!("input expiration reads only paired monotonic samples")
         }
-        fn wall_now(&self) -> chrono::DateTime<chrono::Utc> {
+        fn wall_now(&self) -> jiff::Timestamp {
             panic!("input expiration reads only paired monotonic samples")
         }
         fn monotonic_sample(&self) -> Result<crate::time::MonotonicSample> {

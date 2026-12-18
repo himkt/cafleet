@@ -558,13 +558,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(registered.name, "worker");
-        assert!(parse_lenient(&registered.registered_at).is_some());
+        assert!(crate::time::parse_rfc3339(&registered.registered_at).is_ok());
         let member = get_member(&conn, registered.member_id, fleet)
             .unwrap()
             .unwrap();
         assert_eq!(member.description, "literal assignment");
         assert_eq!(member.kind, MemberKind::Member);
         assert_eq!(member.placement.mux_pane_id, None);
+        assert_eq!(member.registered_at, member.placement.created_at);
     }
 
     #[test]
@@ -727,14 +728,14 @@ mod tests {
 
     #[test]
     fn idle_clamps_future_activity_to_zero() {
-        let now = parse_lenient("2026-01-01T00:00:00Z").unwrap();
+        let now = "2026-01-01T00:00:00Z".parse().unwrap();
         let row = activity(None, None, Some("2026-01-01T00:01:00Z"));
         assert_eq!(idle_seconds(&row, now).unwrap(), Some(0));
     }
 
     #[test]
     fn idle_measures_from_a_consumption_later_than_every_send_and_receipt() {
-        let now = parse_lenient("2026-01-01T00:00:00Z").unwrap();
+        let now = "2026-01-01T00:00:00Z".parse().unwrap();
         let row = activity(
             Some("2025-12-31T23:00:00Z"),
             Some("2025-12-31T23:00:00Z"),
@@ -745,7 +746,7 @@ mod tests {
 
     #[test]
     fn idle_is_absent_without_activity_and_refuses_a_corrupt_latest_timestamp() {
-        let now = parse_lenient("2026-01-01T00:00:00Z").unwrap();
+        let now = "2026-01-01T00:00:00Z".parse().unwrap();
         assert_eq!(
             idle_seconds(&activity(None, None, None), now).unwrap(),
             None
@@ -773,13 +774,52 @@ mod tests {
 
     #[test]
     fn idle_selects_raw_lexicographic_maximum_before_parsing_offsets() {
-        let now = parse_lenient("2026-01-01T00:00:00Z").unwrap();
+        let now = "2026-01-01T00:00:00Z".parse().unwrap();
         let row = activity(
-            Some("2026-01-01T08:00:00+09:00"),
+            Some("2026-01-01 08:00:00+09:00"),
             Some("2025-12-31T23:59:50Z"),
             None,
         );
         assert_eq!(idle_seconds(&row, now).unwrap(), Some(3600));
+    }
+
+    #[test]
+    fn roster_uses_sql_text_order_and_keeps_legacy_timestamp_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = initialized_file_conn(&dir);
+        let (fleet, director) = create_fleet_fixture(&mut conn, "timestamp order");
+        let worker = register(&mut conn, fleet, "worker", Some("%2"));
+        let cases = [
+            ("earlier microsecond", "2026-01-01T23:59:59.999998+00:00"),
+            ("next day", "2026-01-02T00:00:00.000000+00:00"),
+            ("last microsecond", "2026-01-01T23:59:59.999999+00:00"),
+        ];
+        for (name, stamp) in cases {
+            let message = broker::send_message(&mut conn, director, worker, name).unwrap();
+            let updated = conn
+                .execute(
+                    "UPDATE messages SET created_at=?1 WHERE message_id=?2",
+                    params![stamp, message.message_id],
+                )
+                .unwrap();
+            assert_eq!(updated, 1, "{name}");
+        }
+        let rows = list_members(&conn, fleet).unwrap();
+        assert_eq!(
+            rows[1].last_recv.as_deref(),
+            Some("2026-01-02T00:00:00.000000+00:00")
+        );
+
+        let legacy = "9999-12-31 23:59:59.123456789987−23:59";
+        let message = broker::send_message(&mut conn, director, worker, "legacy").unwrap();
+        conn.execute(
+            "UPDATE messages SET created_at=?1 WHERE message_id=?2",
+            params![legacy, message.message_id],
+        )
+        .unwrap();
+        let rows = list_members(&conn, fleet).unwrap();
+        assert_eq!(rows[1].last_recv.as_deref(), Some(legacy));
+        assert_eq!(rows[1].idle, Some(0));
     }
 
     mod occupancy {
@@ -1029,10 +1069,15 @@ mod tests {
 
     #[test]
     fn idle_preserves_fractional_second_truncation() {
-        let now = parse_lenient("2026-01-01T00:00:01.900000+00:00").unwrap();
-        let row = activity(Some("2026-01-01T00:00:00.950000+00:00"), None, None);
-        assert_eq!(idle_seconds(&row, now).unwrap(), Some(0));
-        let row = activity(None, None, Some("2025-12-31T23:59:59.950000+00:00"));
-        assert_eq!(idle_seconds(&row, now).unwrap(), Some(1));
+        let now = "2026-01-01T00:00:01.900000+00:00".parse().unwrap();
+        let cases = [
+            ("2026-01-01T00:00:00.950000+00:00", 0),
+            ("2026-01-01T00:00:00.900000+00:00", 1),
+            ("2025-12-31T23:59:59.950000+00:00", 1),
+        ];
+        for (stamp, seconds) in cases {
+            let row = activity(Some(stamp), None, None);
+            assert_eq!(idle_seconds(&row, now).unwrap(), Some(seconds), "{stamp}");
+        }
     }
 }

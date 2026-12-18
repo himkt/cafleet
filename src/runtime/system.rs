@@ -847,7 +847,7 @@ mod tests {
                 }
             }
 
-            fn wall_now(&self) -> chrono::DateTime<chrono::Utc> {
+            fn wall_now(&self) -> jiff::Timestamp {
                 self.clock.wall_now()
             }
 
