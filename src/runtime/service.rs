@@ -1391,7 +1391,7 @@ impl InputTurns {
     ) -> Result<InputTurnOutcome> {
         self.housekeep_queue(coordinator, conn, io)?;
         let allow_stage = self.preview_sweep.due(io.clock().now());
-        if let Some(_pane) = coordinator.message_pane(allow_stage)? {
+        if let Some(pane) = coordinator.message_pane(allow_stage)? {
             let deadline = io.clock().now() + Duration::from_millis(200);
             match io.quiesce(coordinator, deadline) {
                 Ok(_) => {
@@ -1408,6 +1408,7 @@ impl InputTurns {
                 }
                 Err(failure) => return Err(failure.into()),
             }
+            pane.release()?;
         }
         if self.pending.is_none() || coordinator.finalizing_deferred() {
             self.retry_deferred(coordinator, conn, io)?;

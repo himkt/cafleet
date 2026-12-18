@@ -161,7 +161,8 @@ impl PaneLock {
         Ok(open_and_try_lock(&path, PANE_INPUT)?.map(|file| Self { file, path }))
     }
 
-    /// Releases this held lock so the member's runner can write its staged input.
+    /// Unlock explicitly between PTY turns. A forked child can keep the same file
+    /// description open until exec, extending a lock released by close alone.
     pub(crate) fn release(&self) -> Result<(), CafleetError> {
         self.file.unlock().map_err(|error| {
             CafleetError::App(format!(

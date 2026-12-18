@@ -460,7 +460,7 @@ impl<'a> Director<'a> {
         if !sweep && !self.marker.busy() {
             return Ok(());
         }
-        let Some(_pane) = PaneLock::try_acquire(&self.settings.database_url, &binding.placement)?
+        let Some(pane) = PaneLock::try_acquire(&self.settings.database_url, &binding.placement)?
         else {
             self.marker.reset_quiet();
             self.reason = "pane_busy";
@@ -497,6 +497,7 @@ impl<'a> Director<'a> {
             |tx| Ok(session.binding(tx)?.as_ref() == Some(binding)),
             || terminate.load(Ordering::Acquire) || resize.load(Ordering::Acquire),
         )?;
+        pane.release()?;
         self.reason = match report.reason {
             "storage_unavailable" => "storage_unavailable",
             _ if self.marker.busy() => "waiting_for_clear",
