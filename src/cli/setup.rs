@@ -22,9 +22,8 @@ use crate::runtime::SystemProcessTable;
 use crate::runtime::control::CheckStatus;
 use crate::runtime::system::SystemProbe;
 use crate::runtime::system::SystemRunner;
-use chrono::DateTime;
-use chrono::Utc;
 use clap::Args;
+use jiff::Timestamp;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::Path;
@@ -292,7 +291,7 @@ pub(crate) fn gather(inputs: &DoctorInputs<'_>) -> Report {
             })
             .collect();
         let agents = agent_checks(&backends);
-        let now = Utc::now();
+        let now = Timestamp::now();
         let database_url = inputs
             .settings
             .database_url_explicit
@@ -542,7 +541,7 @@ pub(crate) fn member_runtime_check(
     member_id: i64,
     run: &RunRecord,
     probe: &ObservationProbe,
-    now: DateTime<Utc>,
+    now: Timestamp,
     database_url: Option<&str>,
 ) -> Check {
     let run_id = run.run_id;
@@ -667,10 +666,17 @@ pub(crate) fn director_geometry_check(
     )
 }
 
-fn gap_age(since: &str, now: DateTime<Utc>) -> Duration {
+fn gap_age(since: &str, now: Timestamp) -> Duration {
     let since =
-        crate::time::parse_lenient(since).expect("validated health carries an RFC 3339 gap start");
-    (now - since).to_std().unwrap_or(Duration::ZERO)
+        crate::time::parse_rfc3339(since).expect("validated health carries an RFC 3339 gap start");
+    let age = now
+        .as_duration()
+        .checked_sub(since.utc_since_epoch)
+        .expect("observation gap age fits in a signed duration");
+    if age.is_negative() {
+        return Duration::ZERO;
+    }
+    Duration::try_from(age).expect("a nonnegative observation gap age fits in Duration")
 }
 
 fn recovery_hint(member_id: i64, database_url: Option<&str>) -> String {

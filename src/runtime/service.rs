@@ -2285,11 +2285,14 @@ impl DirectorSweep {
                 ready_at,
                 stamp,
             } => {
-                let until = crate::time::format_utc(
-                    self.clock.wall_now()
-                        + chrono::Duration::from_std(crate::runtime::input::LATE_SUBMISSION_WINDOW)
-                            .expect("the late-submission window is representable"),
-                );
+                let wall_until = self
+                    .clock
+                    .wall_now()
+                    .checked_add(crate::runtime::input::LATE_SUBMISSION_WINDOW)
+                    .map_err(|error| {
+                        CafleetError::App(format!("Director preview expiry: {error}"))
+                    })?;
+                let until = crate::time::format_utc(wall_until);
                 let storage_deadline = storage_until(deadline);
                 let mut written = None;
                 let result = self.with_storage_deadline(conn, storage_deadline, |conn| {
@@ -2540,7 +2543,10 @@ impl DirectorSweep {
                 return Ok(());
             }
         }
-        let wall_until = crate::time::parse_lenient(&park.reservation.parked_until)
+        let wall_until = park
+            .reservation
+            .parked_until
+            .parse::<jiff::Timestamp>()
             .expect("the parked expiry was stored as a UTC timestamp");
         if clock.now() >= park.until || clock.wall_now() >= wall_until {
             self.end_park(
@@ -2666,7 +2672,7 @@ impl DirectorSweep {
         pane: &DirectorPane<'_>,
         park: &DirectorPark,
         deadline: Instant,
-        wall_until: chrono::DateTime<chrono::Utc>,
+        wall_until: jiff::Timestamp,
         stopped: &dyn Fn() -> bool,
     ) -> Result<DirectorParkWrite> {
         let previous_timeout: u32 = conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
@@ -2690,9 +2696,13 @@ impl DirectorSweep {
             }
             let real_now = Instant::now();
             let now = self.clock.now();
-            let wall_remaining = (wall_until - self.clock.wall_now())
-                .to_std()
-                .unwrap_or(Duration::ZERO);
+            let wall_remaining = wall_until.duration_since(self.clock.wall_now());
+            let wall_remaining = if wall_remaining.is_negative() {
+                Duration::ZERO
+            } else {
+                Duration::try_from(wall_remaining)
+                    .expect("a nonnegative Director park remainder fits in Duration")
+            };
             let park_remaining = wall_remaining.min(park.until.saturating_duration_since(now));
             if park_remaining.is_zero() {
                 return Ok(DirectorParkWrite::Expired);

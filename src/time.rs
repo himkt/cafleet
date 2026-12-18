@@ -1,6 +1,8 @@
 use crate::error::CafleetError;
-use chrono::DateTime;
-use chrono::Utc;
+use jiff::SignedDuration;
+use jiff::Timestamp;
+use jiff::civil::DateTime;
+use jiff::tz::TimeZone;
 use nix::sys::signal::SigSet;
 use nix::sys::signal::SigmaskHow;
 use nix::sys::signal::Signal;
@@ -9,20 +11,107 @@ use std::time::Duration;
 use std::time::Instant;
 
 pub(crate) fn now_stamp() -> String {
-    format_utc(Utc::now())
+    format_utc(Timestamp::now())
 }
 
 /// Emit the canonical storage form: fixed-width 6-digit microseconds and the
 /// literal `+00:00` offset, so rows sort lexicographically.
-pub(crate) fn format_utc(dt: DateTime<Utc>) -> String {
-    dt.format("%Y-%m-%dT%H:%M:%S%.6f+00:00").to_string()
+pub(crate) fn format_utc(timestamp: Timestamp) -> String {
+    assert!(
+        (0..=9999).contains(&TimeZone::UTC.to_datetime(timestamp).year()),
+        "canonical timestamps require a four-digit UTC year"
+    );
+    timestamp
+        .strftime("%Y-%m-%dT%H:%M:%S%.6f+00:00")
+        .to_string()
 }
 
-/// Parses a stored canonical timestamp.
-pub(crate) fn parse_lenient(value: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(value)
-        .ok()
-        .map(|dt| dt.with_timezone(&Utc))
+#[derive(Debug)]
+pub(crate) struct TimestampParseError;
+
+#[derive(Debug)]
+pub(crate) struct ParsedTimestamp {
+    pub(crate) offset_seconds: i32,
+    pub(crate) utc_since_epoch: SignedDuration,
+}
+
+pub(crate) fn parse_rfc3339(value: &str) -> Result<ParsedTimestamp, TimestampParseError> {
+    let (civil, suffix) = value
+        .as_bytes()
+        .split_at_checked(19)
+        .ok_or(TimestampParseError)?;
+    let separators = (civil[4], civil[7], civil[10], civil[13], civil[16]);
+    if !matches!(separators, (b'-', b'-', b'T' | b't' | b' ', b':', b':')) {
+        return Err(TimestampParseError);
+    };
+    let (nanoseconds, offset) = match suffix.strip_prefix(b".") {
+        Some(fraction) => {
+            let width = fraction
+                .iter()
+                .take_while(|byte| byte.is_ascii_digit())
+                .count();
+            let kept = width.min(9);
+            let nanoseconds = decimal(&fraction[..kept])? * 10_i32.pow((9 - kept) as u32);
+            (nanoseconds, &fraction[width..])
+        }
+        None => (0, suffix),
+    };
+    let offset_seconds = rfc3339_offset(offset)?;
+    let second = decimal(&civil[17..19])?;
+    if second > 60 {
+        return Err(TimestampParseError);
+    }
+    let local = DateTime::new(
+        decimal(&civil[..4])? as i16,
+        decimal(&civil[5..7])? as i8,
+        decimal(&civil[8..10])? as i8,
+        decimal(&civil[11..13])? as i8,
+        decimal(&civil[14..16])? as i8,
+        second.min(59) as i8,
+        nanoseconds,
+    )
+    .map_err(|_| TimestampParseError)?;
+    const EPOCH: DateTime = jiff::civil::date(1970, 1, 1).at(0, 0, 0, 0);
+    let utc_since_epoch = local
+        .duration_since(EPOCH)
+        .checked_sub(SignedDuration::from_secs(i64::from(offset_seconds)))
+        .expect("the four-digit civil range and a sub-day offset fit in a signed duration");
+    Ok(ParsedTimestamp {
+        offset_seconds,
+        utc_since_epoch,
+    })
+}
+
+fn decimal(digits: &[u8]) -> Result<i32, TimestampParseError> {
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return Err(TimestampParseError);
+    }
+    Ok(digits
+        .iter()
+        .fold(0, |value, digit| value * 10 + i32::from(digit - b'0')))
+}
+
+fn rfc3339_offset(offset: &[u8]) -> Result<i32, TimestampParseError> {
+    let (sign, time) = match offset {
+        [b'Z' | b'z'] => return Ok(0),
+        [b'+', time @ ..] => (1, time),
+        [b'-', time @ ..] => (-1, time),
+        _ => (
+            -1,
+            offset
+                .strip_prefix("−".as_bytes())
+                .ok_or(TimestampParseError)?,
+        ),
+    };
+    let [_, _, b':', _, _] = time else {
+        return Err(TimestampParseError);
+    };
+    let hours = decimal(&time[..2])?;
+    let minutes = decimal(&time[3..])?;
+    if hours > 23 || minutes > 59 {
+        return Err(TimestampParseError);
+    }
+    Ok(sign * (hours * 3600 + minutes * 60))
 }
 
 /// Blocks SIGINT, SIGTERM and SIGHUP for the calling thread until dropped;
@@ -120,7 +209,7 @@ pub(crate) enum ClockKind {
 
 pub(crate) trait Clock: Send + Sync {
     fn now(&self) -> Instant;
-    fn wall_now(&self) -> DateTime<Utc>;
+    fn wall_now(&self) -> Timestamp;
     /// The canonical storage form of [`Clock::wall_now`] (see [`format_utc`]).
     fn wall_stamp(&self) -> String {
         format_utc(self.wall_now())
@@ -139,8 +228,8 @@ impl Clock for SystemClock {
         Instant::now()
     }
 
-    fn wall_now(&self) -> DateTime<Utc> {
-        Utc::now()
+    fn wall_now(&self) -> Timestamp {
+        Timestamp::now()
     }
 
     fn monotonic_sample(&self) -> Result<MonotonicSample, CafleetError> {

@@ -491,8 +491,10 @@ struct LateSubmission {
 }
 
 impl LateSubmission {
-    fn wall_until(&self) -> chrono::DateTime<chrono::Utc> {
-        crate::time::parse_lenient(&self.reservation.parked_until)
+    fn wall_until(&self) -> jiff::Timestamp {
+        self.reservation
+            .parked_until
+            .parse()
             .expect("the park records a canonical UTC expiry")
     }
 
@@ -708,8 +710,10 @@ fn blocked_record(
 }
 
 fn waiting_since(since: Instant, now: Instant, clock: &dyn crate::time::Clock) -> String {
-    let waiting_since = clock.wall_now()
-        - chrono::Duration::from_std(now.duration_since(since)).expect("bounded stall wait");
+    let waiting_since = clock
+        .wall_now()
+        .checked_sub(now.duration_since(since))
+        .expect("the bounded stall wait leaves a representable wall timestamp");
     crate::time::format_utc(waiting_since)
 }
 
@@ -810,7 +814,7 @@ pub(crate) struct InputGuard<'a> {
     retained: Option<&'a mut RetainedInput>,
     proof: Option<DrainedInput>,
     deadline: Instant,
-    parked_until: Option<chrono::DateTime<chrono::Utc>>,
+    parked_until: Option<jiff::Timestamp>,
     permit: GuardPermit,
     pub(super) deferred: bool,
     clock: Arc<dyn crate::time::Clock>,
@@ -5080,15 +5084,18 @@ impl InputCoordinator {
                 ..late.clone()
             },
             None => {
-                let until = crate::time::format_utc(
-                    self.services.clock.wall_now()
-                        + chrono::Duration::from_std(LATE_SUBMISSION_WINDOW)
-                            .expect("the late-submission window is representable"),
-                );
+                let wall_until = self
+                    .services
+                    .clock
+                    .wall_now()
+                    .checked_add(LATE_SUBMISSION_WINDOW)
+                    .map_err(|error| {
+                        CafleetError::App(format!("member preview expiry: {error}"))
+                    })?;
                 let reservation = storage::PreviewReservation {
                     message_id,
                     typings: composer.typing.expect("a parked preview was typed"),
-                    parked_until: until,
+                    parked_until: crate::time::format_utc(wall_until),
                 };
                 if !storage::park_member_preview(conn, &reservation)? {
                     let message = crate::broker::get_message(conn, message_id)?;
@@ -5423,9 +5430,12 @@ impl InputCoordinator {
                 }
                 let wall_until = late.wall_until();
                 let now = guard.clock.now();
-                let wall_remaining = (wall_until - guard.clock.wall_now())
-                    .to_std()
-                    .map_err(|_| CafleetError::DeadlineExceeded)?;
+                let wall_remaining = wall_until.duration_since(guard.clock.wall_now());
+                if wall_remaining.is_negative() {
+                    return Err(CafleetError::DeadlineExceeded);
+                }
+                let wall_remaining = Duration::try_from(wall_remaining)
+                    .expect("a nonnegative member park remainder fits in Duration");
                 let submit_by = now + wall_remaining.min(submit_by.saturating_duration_since(now));
                 check_deadline(now, submit_by)?;
                 guard.parked_until = Some(wall_until);

@@ -38,7 +38,7 @@ pub(super) fn nonblank(value: &str, field: &str) -> Result<(), CafleetError> {
 }
 
 pub(super) fn rfc3339(value: &str, field: &str) -> Result<(), CafleetError> {
-    chrono::DateTime::parse_from_rfc3339(value)
+    crate::time::parse_rfc3339(value)
         .map(drop)
         .map_err(|_| invalid(field, "RFC 3339 timestamp required"))
 }

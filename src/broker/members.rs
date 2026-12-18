@@ -7,7 +7,7 @@ use crate::broker::RegisteredMember;
 use crate::error::CafleetError;
 use crate::multiplexer::layout::ColumnSide;
 use crate::time::now_stamp;
-use crate::time::parse_lenient;
+use crate::time::parse_rfc3339;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 use rusqlite::params;
@@ -318,10 +318,7 @@ pub(crate) fn deregister_member_rows(
     Ok(true)
 }
 
-fn idle_seconds(
-    row: &MemberActivity,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Result<Option<i64>, CafleetError> {
+fn idle_seconds(row: &MemberActivity, now: jiff::Timestamp) -> Result<Option<i64>, CafleetError> {
     let latest = [
         ("messages.created_at", &row.last_sent),
         ("messages.created_at", &row.last_recv),
@@ -333,11 +330,15 @@ fn idle_seconds(
     let Some((field, latest)) = latest else {
         return Ok(None);
     };
-    let parsed = parse_lenient(latest).ok_or_else(|| CafleetError::InvalidStoredValue {
+    let parsed = parse_rfc3339(latest).map_err(|_| CafleetError::InvalidStoredValue {
         field: field.into(),
         value: latest.clone(),
     })?;
-    Ok(Some((now - parsed).num_seconds().max(0)))
+    let age = now
+        .as_duration()
+        .checked_sub(parsed.utc_since_epoch)
+        .expect("member activity age fits in a signed duration");
+    Ok(Some(age.as_secs().max(0)))
 }
 
 pub(crate) fn list_members(
@@ -345,7 +346,7 @@ pub(crate) fn list_members(
     fleet_id: i64,
 ) -> Result<Vec<MemberActivity>, CafleetError> {
     crate::broker::fleets::require_live_fleet(conn, fleet_id)?;
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let mut stmt = conn.prepare(&format!(
         "SELECT {},
                 (SELECT MAX(created_at) FROM messages WHERE from_member_id=m.member_id),
