@@ -1,7 +1,7 @@
 # Repository simplification
 
 **Status**: In Progress
-**Progress**: 42/44 tasks complete
+**Progress**: 44/44 tasks complete
 **Last Updated**: 2026-12-18
 
 ## Overview
@@ -23,12 +23,12 @@ The audit established control flow, counts and an isolated SQLite result. Applic
 
 ## Success Criteria
 
-- [ ] Each duplicated procedure below has one detailed owner per audience. Each of the four documentation surfaces is smaller in aggregate, with working anchors, runnable examples and a recorded before/after comparison.
-- [ ] The §8 SQL, all 88 ordered §9.2 vectors, complete profile sources, historical designs and model data retain their original bytes. Every screen still goes through strict conformance.
-- [ ] Corrected negative cases reach the intended checks. Distinct corruption, concurrency, privacy, partial-write and recovery assertions survive fixture consolidation.
-- [ ] Traces show one fleet check before registration writes, one initial event load per permission transaction and one parent validation per distinct queued run in a sweep, excluding the independent target check.
-- [ ] Counters show zero intermediate Director relay snapshots, one frame for preview inspection and marker observation together, and zero suffix-buffer copies across short literal writes. Member observation sequences and emitted bytes match the baseline.
-- [ ] Rust and site gates pass. Both experiments produce reproducible comparisons and separate recommendations, with the shipped schema and profile loading unchanged.
+- [x] Each duplicated procedure below has one detailed owner per audience. Each of the four documentation surfaces is smaller in aggregate, with working anchors, runnable examples and a recorded before/after comparison.
+- [x] The §8 SQL, all 88 ordered §9.2 vectors, complete profile sources, historical designs and model data retain their original bytes. Every screen still goes through strict conformance.
+- [x] Corrected negative cases reach the intended checks. Distinct corruption, concurrency, privacy, partial-write and recovery assertions survive fixture consolidation.
+- [x] Traces show one fleet check before registration writes, one initial event load per permission transaction and one parent validation per distinct queued run in a sweep, excluding the independent target check.
+- [x] Counters show zero intermediate Director relay snapshots, one frame for preview inspection and marker observation together, and zero suffix-buffer copies across short literal writes. Member observation sequences and emitted bytes match the baseline.
+- [x] Rust and site gates pass. Both experiments produce reproducible comparisons and separate recommendations, with the shipped schema and profile loading unchanged.
 
 ---
 
@@ -160,8 +160,8 @@ Repeat with bundled SQLite, the complete §8 schema, foreign keys and file-backe
 
 ### Step 15: Evaluate experiments and verify the complete change
 
-- [ ] Run the SQLite and profile comparisons independently under the controls above, using isolated test-only instrumentation for the bundled engine and `mise //:build` for release comparisons. Report results, limitations and a recommendation for each. Exclude prototype code, indexes and generated projections from the change. <!-- completed: -->
-- [ ] Recheck all success criteria and removed references in living files. Run `mise //:test`, `mise //:lint` and `mise //docs:build` after the focused checks. Use `mise //docs:install` for a fresh site environment. Compare installed-tree walkthroughs in an isolated home, preserving the active fleet's runtime and assets. Record remaining decisions separately from the reviewed simplifications. <!-- completed: -->
+- [x] Run the SQLite and profile comparisons independently under the controls above, using isolated test-only instrumentation for the bundled engine and `mise //:build` for release comparisons. Report results, limitations and a recommendation for each. Exclude prototype code, indexes and generated projections from the change. <!-- completed: 2026-12-18T22:33 -->
+- [x] Recheck all success criteria and removed references in living files. Run `mise //:test`, `mise //:lint` and `mise //docs:build` after the focused checks. Use `mise //docs:install` for a fresh site environment. Compare installed-tree walkthroughs in an isolated home, preserving the active fleet's runtime and assets. Record remaining decisions separately from the reviewed simplifications. <!-- completed: 2026-12-18T22:33 -->
 
 ## Verification record
 
@@ -213,3 +213,53 @@ For a five-byte UTF-8 literal the test PTY observed offers at offsets 0, 1, 1, 2
 ### Step 14
 
 Ran 15 offline checks against each variant. Disposable builds used the same cached dependencies and release optimization level 0 for behavior checks. Additions and removals updated every generated table, nested hidden entries stayed out and the 11,649 SQL bytes matched §8. A profile-only edit rebuilt the binary without running the candidate build script. Expanded jobs, caches and Linux flags matched. Real tar with stub executables produced six archives with matching names, paths and modes. A simulated second upload exiting 42 blocked publication under the dependency model. No hosted jobs, cross-compilation or live releases were run.
+
+### Step 15 — SQLite comparison
+
+**Retain the current schema.** The empty poll and the sent-only member list benefited from partial indexes. Each adds write traffic. Revisit the choice with a representative send-to-poll ratio and sustained writer load.
+
+Used `35ee2fdd` on an M1 Max with 32 GiB, Darwin 27.2.0, mise 2026.12.10, Rust 1.100.1, rusqlite 0.43.0 and bundled SQLite 3.54.1. Two independent `mise //:test --locked --offline` builds used the same test profile and a disposable broker harness. Initialized the complete §8 schema, foreign keys and file-backed WAL with 4 KiB pages, synchronous 2 and a 1,000-page checkpoint threshold. Used the histories above plus a recipient with a tenth as many rows and an independent queued transition. Creation times tie every eight messages, pending status times every four. Each consuming request starts from a checkpointed copy. Warmed schema and queued-head reads before timing, with filesystem caches shared.
+
+P indexes pollable status times, D completed status times and R all incoming creation times as defined above. A and B are unchanged controls, Z uses the candidate build without added indexes. Warmed in order A P D R Z PD PR DR B PDR, reversed on odd rounds and rotated the forward order three places left before each subsequent even round. Six measured rounds included 48 reads per case, 24 committed requests per write operation and 24 concurrent races per case. The local `.work/sqltrial.md` records the commands. Per-request samples are under `.work/sqltrial/raw/` and batch medians, ranges and p95 values in `.work/sqltrial/statistics.csv`.
+
+| 10,000 rows | Control A | P | D | PD | PDR |
+|---|---:|---:|---:|---:|---:|
+| Empty poll, ms | 1.837 | 0.070 | 1.860 | 0.067 | 0.066 |
+| 1% pending poll, ms | 4.520 | 2.747 | 4.436 | 3.468 | 2.874 |
+| Sent-only list, ms | 2.302 | 2.292 | 0.828 | 0.878 | 0.086 |
+| 50% pending send, ms | 0.490 | 0.648 | 0.478 | 0.603 | 1.188 |
+| Added database bytes at 50% | 0 | 237,568 | 122,880 | 360,448 | 835,584 |
+| Poll WAL bytes at 50% | 1,392,592 | 1,610,952 | 1,726,312 | 1,738,672 | 1,738,672 |
+
+Times are medians of batch medians. On sent-only histories, pollable selection, incoming maximum and latest completion changed from 60,012, 60,014 and 50,014 VM steps to 11, 17 and 13 with the respective indexes. The queued head stayed at 11. Empty poll medians ranged from 1.725–2.014 ms across controls versus 0.066–0.072 with P. Median batch p95 fell from 4.446 to 0.116 ms. At 100 rows the median ranges were 0.081–0.090 and 0.063–0.071 ms, with 4,096–20,480 extra database bytes across candidates. At 50% pending the full poll ranges overlap. P raised each independent queued transition from 12,392 to 28,872 WAL bytes. Send medians with PR and PDR at 50% exceeded the full control range of 0.388–0.640 ms.
+
+All 8,640 measured races preserved the allowed outcomes, row contents and ordering with zero terminal busy errors. The busy handler waited on 6,227 sends, 6,227 polls and 4,238 status changes. It slept for 100 µs per retry up to five seconds, so measured waits include scheduling. Long 50% control A send waits had median 9.902 ms and median batch p95 47.532 ms. Overlapping ranges on this shared host leave tail costs uncertain. These synthetic workloads exclude CLI startup and sustained checkpoint cycles.
+
+### Step 15 — Profile embedding comparison
+
+**Keep full embedding.** The projection saved 186,021 compressed bytes and reduced median first access by about 39%. It changed public diagnostics. Removing a Codex rule’s `priority` reported line 78 column 7 from the full source and line 1 column 2163 from compact JSON. A repeated `native_version` inside an ignored screen passed the full release build and catalog load. The prototype failed at build time. Both full-source guards rejected duplicates. Any follow-up needs a decision on failure timing, source positions and maintenance of the extra parser.
+
+On the same revision and host, A and C used independent full builds. B used a disposable strict build parser to empty only the `screens` object for runtime and kept full original test inputs. Each catalog selection passed 212 tests. Reports comparing compiled profiles, selections, 733 replays and 36 invalid-source diagnostics were byte-identical. Those checks used the original text or parsed values. Separate malformed release probes exposed the differences above.
+
+Used offline `mise //:build` with four Cargo jobs. Excluded warm-ups, including empty-target Cargo times of 323 s (A) and 426 s (B). B overlapped compilation and its wall time and peak were unavailable for that warm-up. Measured five serial batches in ACB, BCA, CAB, BAC and ACB order. Cleaned the package while retaining dependencies, then rebuilt after changing only the Codex Director native version. The edited and restored inputs selected the expected profiles. Fresh-process tests timed the first bundled catalog load in matched instrumented releases, with 40 processes per variant per batch. The table gives medians and ranges across batches. Peak memory uses macOS wait4. Compressed sizes use gzip level 9 with zero timestamp and exclude archive metadata.
+
+| Metric | A full | B projected | C full repeat |
+|---|---:|---:|---:|
+| Raw bytes | 14,896,992 | 9,827,856 | 14,896,992 |
+| gzip bytes | 4,016,360 | 3,830,339 | 4,016,360 |
+| Clean package s | 22.25 [19.34–37.96] | 21.90 [20.26–28.81] | 22.73 [19.79–31.80] |
+| Incremental s | 28.28 [20.03–34.90] | 25.79 [19.71–38.59] | 24.16 [21.51–56.03] |
+| Clean peak MiB | 908 [898–950] | 865 [864–867] | 903 [899–916] |
+| Incremental peak MiB | 907 [900–911] | 867 [856–868] | 899 [897–930] |
+| Catalog ms | 10.90 [10.85–10.97] | 6.62 [6.56–6.71] | 10.94 [10.81–11.10] |
+| Catalog p95 ms | 11.70 [11.22–12.45] | 6.99 [6.71–7.25] | 11.29 [11.03–11.69] |
+| First-use peak MiB | 13.25 [13.19–13.33] | 8.28 [8.27–8.28] | 13.32 [13.24–13.34] |
+| First-use peak p95 MiB | 13.41 [13.38–13.47] | 8.63 [8.58–8.67] | 13.41 [13.39–13.48] |
+
+Build time ranges overlapped the variation between unchanged controls. Local commands and limitations are in `.work/profiletrial.md`, with samples under `.work/profiletrial/` in `builds.jsonl`, `first.jsonl`, `selection.jsonl` and `duplicate.jsonl`.
+
+### Integration
+
+At `1705cc6d`, `mise //:test` with four threads passed 1,600 tests, failed zero and ignored 11 (baseline 1,533 passed and 11 ignored). `mise //:lint`, `mise //:build`, `mise //docs:build` and `git diff --check main` passed. The fresh site control used `mise //docs:install`. Checked removed symbols across living files and compared all protected data. Test additions dominate the diff. The Rust implementation commits reduced `src/` by a net 131 lines while the test and fixture commits added a net 2,054.
+
+Compared release executables from the original archive and this branch. Exit codes, stdout and stderr matched across 30 help pages, the version command and four invalid argument cases. Ran setup twice per binary with default paths and again with isolated overrides. All eight runs succeeded. Output matched after normalizing home paths. Verified each revision’s 28 installed payloads against Git, the absolute executable records, database integrity, fixed OpenCode skill location and installed role links. The active installation stayed in place. Native adapter cases used simulated command runners. Verification covered local subprocesses, sockets and PTYs without live external providers.
