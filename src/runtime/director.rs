@@ -908,6 +908,24 @@ mod tests {
     }
 
     #[test]
+    fn director_submits_a_visible_draft_containing_literal_paste_placeholder_text() {
+        with_delivery(|fixture, director| {
+            let message = fixture.send("Read [Pasted text #1: 2 lines]");
+            let literal = fixture.literal(&message, "body: Read [Pasted text #1: 2 lines]");
+            let staged = format!("\x1b[200~{literal}\x1b[201~").into_bytes();
+            fixture.step(director, Some(""), 0).unwrap();
+            assert_eq!(fixture.io.pty.written, staged);
+
+            fixture.step(director, Some(&literal), 100).unwrap();
+            fixture.step(director, None, 900).unwrap();
+            assert_eq!(fixture.io.pty.written, staged);
+
+            fixture.step(director, None, 150).unwrap();
+            assert_eq!(fixture.io.pty.written, [staged.as_slice(), b"\r"].concat());
+        });
+    }
+
+    #[test]
     fn director_starts_a_new_quiet_interval_after_a_dialog_releases_the_exact_draft() {
         use crate::broker::MessageStatus::Sent;
 
