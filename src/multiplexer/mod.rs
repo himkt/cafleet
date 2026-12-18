@@ -1,4 +1,3 @@
-use crate::coding_agent::catalog::LiteralFraming;
 use crate::error::CafleetError;
 pub(crate) use crate::multiplexer::herdr::HerdrMultiplexer;
 pub(crate) use crate::multiplexer::tmux::TmuxMultiplexer;
@@ -38,6 +37,7 @@ pub(crate) enum PaneTarget {
     },
 }
 
+#[cfg(test)]
 /// One screenful of a pane as the multiplexer renders it. `cursor` and `alternate_screen` are
 /// `None` when the capture source exposes no cursor or screen-mode data.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +49,7 @@ pub(crate) struct ScreenCapture {
     pub(crate) body: String,
 }
 
+#[cfg(test)]
 impl ScreenCapture {
     pub(crate) fn widest_row_columns(&self) -> u16 {
         let widest = self
@@ -63,33 +64,6 @@ impl ScreenCapture {
             .unwrap_or_default();
         u16::try_from(widest).unwrap_or(u16::MAX)
     }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct DirectorCaptureWindow {
-    pub(crate) min_rows: u16,
-    pub(crate) rows_above_cursor: u16,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DirectorScreenCapture {
-    pub(crate) screen: ScreenCapture,
-    pub(crate) first_row: u16,
-    pub(crate) end_row: u16,
-}
-
-/// How far a literal write got when it returned without an error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LiteralWrite {
-    Complete,
-    /// Stopped before any pane byte was written.
-    StoppedUnwritten,
-    /// Stopped after some pane bytes were written.
-    StoppedPartial,
-}
-
-fn bracketed_paste(literal: &str) -> String {
-    format!("\x1b[200~{literal}\x1b[201~")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -379,26 +353,6 @@ impl BackendCore {
         }
     }
 
-    /// One writing process bounded by the runner's own deadline, acknowledged like
-    /// [`BackendCore::acknowledged_write`].
-    fn acknowledged_run(&self, argv: &[String], what: &str) -> Result<(), MultiplexerError> {
-        let output = self
-            .runner
-            .run(argv)
-            .map_err(|error| self.write_error(argv, error))?;
-        self.acknowledge(&output, what)
-    }
-
-    /// One acknowledged process that writes no pane input, so none of its failures is after-write.
-    fn acknowledged_unwritten_run(
-        &self,
-        argv: &[String],
-        what: &str,
-    ) -> Result<(), MultiplexerError> {
-        let output = self.run(argv)?;
-        self.check_acknowledgment(&output, what)
-    }
-
     fn acknowledge(&self, output: &str, what: &str) -> Result<(), MultiplexerError> {
         self.check_acknowledgment(output, what)
             .map_err(MultiplexerError::after_write)
@@ -539,35 +493,6 @@ pub(crate) trait Multiplexer {
     ) -> Result<SpawnedPane, MultiplexerError>;
 
     fn capture_pane(&self, target_pane_id: &str, lines: i64) -> Result<String, MultiplexerError>;
-
-    /// The visible screen of `pane` with its geometry, plus the cursor and screen mode when the
-    /// backend exposes them.
-    fn capture_screen(&self, pane: &str) -> Result<ScreenCapture, MultiplexerError>;
-
-    fn capture_director_screen(
-        &self,
-        pane: &str,
-        window: Option<DirectorCaptureWindow>,
-    ) -> Result<DirectorScreenCapture, MultiplexerError>;
-
-    /// Types `literal` into `pane` as plain text, without a paste frame.
-    #[cfg(test)]
-    fn type_literal(&self, pane: &str, literal: &str) -> Result<(), MultiplexerError> {
-        self.type_literal_until(pane, literal, LiteralFraming::Plain, &|| false)
-            .map(|_| ())
-    }
-
-    /// Types `literal` in `framing`, checking `stopped` before each process after the first.
-    fn type_literal_until(
-        &self,
-        pane: &str,
-        literal: &str,
-        framing: LiteralFraming,
-        stopped: &dyn Fn() -> bool,
-    ) -> Result<LiteralWrite, MultiplexerError>;
-
-    /// Presses the key sequence whose bytes are `submit`.
-    fn press_submit(&self, pane: &str, submit: &[u8]) -> Result<(), MultiplexerError>;
 
     /// Closes the pane and records `window_id` for the next [`Multiplexer::restore_after_close`].
     fn close_pane(&self, target_pane_id: &str, window_id: &str) -> Result<(), MultiplexerError>;
@@ -833,31 +758,6 @@ impl PressKeys {
             })?);
         }
         Ok(Self(parsed))
-    }
-
-    /// The keys whose bytes are `bytes`, or `None` when a byte has no explicit-key mapping.
-    pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let named = |name: &str| {
-            NAMED_KEYS
-                .iter()
-                .find(|named| named.0 == name)
-                .map(PressKey::Named)
-        };
-        bytes
-            .iter()
-            .map(|byte| match byte {
-                b'!'..=b'~' => Some(PressKey::Literal(*byte)),
-                b' ' => named("Space"),
-                0x1b => named("Escape"),
-                b'\r' => named("Enter"),
-                b'\t' => named("Tab"),
-                0x7f => named("Backspace"),
-                0x01..=0x1a => Some(PressKey::Control(b'a' + byte - 1)),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>()
-            .filter(|keys| !keys.is_empty())
-            .map(Self)
     }
 
     pub(crate) fn canonical(&self) -> Vec<String> {

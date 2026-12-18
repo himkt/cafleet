@@ -8,6 +8,7 @@ For command authority and procedures, see [Member](SKILL.md#member) and the [Dir
 |---|---|---|---|
 | `setup` | Initialize the version's database and install assets | — | no |
 | `doctor` | Diagnose multiplexer, database and agent assets | — | yes |
+| `launch` | Start an interactive Director session in a PTY | Native agent after `--` | no |
 | `fleet create` | Register the calling Director atomically | — | yes |
 | `fleet list` / `fleet show` | Read fleet registry | `FLEET_ID` for show | yes |
 | `fleet delete` | End a fleet's ordinary members, then deregister the fleet | `FLEET_ID` | yes |
@@ -79,10 +80,24 @@ Text prints `N members:` or `1 member:`, then columns `member_id name kind backe
 
 `message send` and `member create` take exactly one positional body or `--file PATH` (`--file -` reads UTF-8 stdin). They preserve nonblank text exactly. Empty or all-Unicode-whitespace text is blank. Missing or conflicting sources and blank positionals exit 2. Blank, unreadable or invalid file or stdin bodies exit 1 ([Error messages](#error-messages)).
 
+## Launch
+
+Run `cafleet launch [--database-url URL] -- AGENT [ARGS...]` in an interactive tmux or herdr pane from the project directory. Launch uses native settings and permissions and leaves the session unbound until the agent runs `fleet create`. Use the same database for setup, launch, registration and polling.
+
+| Arguments after `--` | Native mode |
+|---|---|
+| `claude [--model MODEL] [--continue \| --resume SESSION_ID]` | Interactive Claude Code |
+| `codex [resume (--last \| SESSION_ID)] [--model MODEL]` | Codex with `--no-daemon` |
+| `opencode [--model PROVIDER/MODEL] [--continue \| --session SESSION_ID]` | OpenCode `mini --standalone` |
+
+Supply each option once in separate tokens. For Codex put the resume selector first. Other native options or positional prompts exit 2. A new session can register one active fleet at a time. After exit, members and the inbox remain. Use the same Director ID for manual polling of that fleet. A new launch receives previews only for a fleet it creates.
+
 ## Fleet commands
 
 The CLI derives `--coding-agent` choices for `fleet create`, `member create` and `setup` from the backend registry. An unsupported value exits 2 during argument parsing, before database or multiplexer access.
-`cafleet fleet create --name NAME --coding-agent AGENT [--pane PANE_ID [--mux-server SERVER]] [--json]` registers the calling Director's pane and multiplexer server as the root Director's placement without spawning; every later command targets that recorded server. Outside tmux and herdr it fails with `cafleet fleet create must be run inside a tmux or herdr session`. Without `--pane`, it refuses a caller under the shared `codex app-server` and registers `TMUX_PANE` / `HERDR_PANE_ID` only when that pane's process is an ancestor of `cafleet`. With `--pane`, it reads no process ancestry and accepts an environment naming either multiplexer.
+`cafleet fleet create --name NAME --coding-agent AGENT [--pane PANE_ID [--mux-server SERVER]] [--json]` registers the calling Director's pane and multiplexer server as the root Director's placement without spawning; every later command targets that recorded server. Outside tmux and herdr it fails with `cafleet fleet create must be run inside a tmux or herdr session`. Registration checks process ancestry even with explicit placement. Under `cafleet launch`, the agent, executable, database identity and placement must match the live session. Check `fleet list` for an existing binding before retrying a failed registration.
+
+For direct sessions without `--pane`, it refuses a caller under the shared `codex app-server` and registers `TMUX_PANE` / `HERDR_PANE_ID` only when that pane's process is an ancestor of `cafleet`. With `--pane`, a direct session can name either multiplexer.
 
 | Input | Source, first match wins |
 |---|---|
@@ -152,17 +167,19 @@ Sender-naming previews start with `[cafleet #MESSAGE_ID from #SENDER_ID] resume 
 
 Previews fold newlines to `⏎`, tabs to `␉`, other C0/DEL controls to `\xNN`, trailing ASCII spaces to `␠` and other trailing Unicode whitespace to `\u{hex}`. Rendered bodies up to 4,000 Unicode scalars are inline. A longer body starts at `pointer`. Excerpts use whole rendering units and counts refer to stored scalars. Use [message show](#message-show) for exact text. Poll hints omit the database option. Supply it per [IDs](SKILL.md#ids).
 
-Verified-composer members and Directors get the first form that fits live geometry and framing limits, in order `full`, `compact`, `pointer`, `cue`, `minimal`. Only a first typing of an inline body can use `full` or `compact`, and a compact excerpt must be nonempty. When no form fits, the message waits with zero bytes. Without composer verification, the canonical `full` or long-body `pointer` applies, with `pointer` also used when `full` exceeds the plain limit.
+Verified-composer members and Directors get the first form that fits live geometry and framing limits, in order `full`, `compact`, `pointer`, `cue`, `minimal`. Only an inline body can use `full` or `compact`, and a compact excerpt must be nonempty. When no form fits, the message waits with zero bytes. Without composer verification, the canonical `full` or long-body `pointer` applies, with `pointer` also used when `full` exceeds the plain limit.
 
-A confirmed `full` from a verified-composer run or Director sweep consumes the message as `completed`. Other outcomes leave it `input_required` until polled, including `full` without composer verification. A confirmed full body resembling a compact or pointer tail causes an extra poll, which returns any other pending messages or `[]`. After uncertain typing, a verified-composer member or Director can type the message once more as `pointer`, `cue` or `minimal`. A second uncertain typing stops retries and leaves the message pollable. Without composer verification, the first uncertain typing stops retries.
+A confirmed, unedited `full` preview in a verified composer consumes the message as `completed`. Short, edited, interrupted and unconfirmed previews leave it `input_required` for poll. A poll may return `[]` for a previously completed message. Use `message show` to recover a known body.
 
 ### Director previews
 
-Live member runners deliver Director messages oldest first across senders, without Escape. They stage input only in a verified empty composer without a blocking interaction and use the profile's literal framing. Bracketed-paste markers and the literal share one pane write. Enter requires a fresh screen confirming the complete staged literal and no blocking interaction. A changed literal can withhold Enter. A retained draft after Enter, including a preview followed by a blank edit row, leaves submission unconfirmed.
+The [launched](#launch) Director checks for pending messages oldest first every 250 ms while bound, even with no active members. Supported versions use the profile selected at launch. Direct sessions and unverified versions use manual polling. Check `cafleet doctor` for delivery state, then follow [Director wake](director.md#director-wake).
 
-A draft, ambiguous or unrecognized editor, open interaction, unavailable pane, multiplexer or storage, missing live runner, or geometry below the required limit holds the oldest message and every newer one, without a runtime event. A parked typing holds the queue for up to 120 seconds, until a locked recheck verifies the full literal and no blocking interaction for late submission. For manual polling and recovery, follow [Director wake](director.md#director-wake).
+### Reserved preview prefix
 
-The delivering member's `member show --json` diagnostics include `director delivery: message <id> held: <reason>` after 3 minutes, or immediately for `composer_too_small`, and `director delivery: message <id> uncertain: <cause>` after an uncertain attempt. Diagnostics also report abandonment, consumed parks and unavailability. Companion `composer` records identify phase, stage and bounded classification without input text, including unsupported or ambiguous editors at the persistent hold report.
+On a bound Director or member with a verified composer, CAFleet stages one preview at a time in a verified empty chat editor. Once the editor has been seen empty, any draft starting with the exact ASCII prefix `[cafleet #` can trigger Enter after one second of stable text, cursor and geometry. The whole draft can be submitted, including pasted text and edits. Put `> ` before the marker to quote it. Verify message IDs and event authority separately. Polling leaves visible drafts in place and a marked draft can still submit after poll.
+
+Keyboard or pointer activity, resizing, an open dialog or an unreadable editor interrupt the quiet interval. A slow partial rendering waits for completion. A manual submit or a possibly accepted automatic key suppresses further automatic Enter for that draft. CAFleet retries Enter once after another quiet interval only when zero bytes were accepted. It leaves uncertain payloads for manual polling. Clear or submit a held draft to release the editor.
 
 ### Wrapped delivery methods
 
@@ -176,7 +193,7 @@ A successful immediate prompt or exec reports `delivery.status=submitted` in the
 
 A queued prompt or exec reports `delivery.status=queued` and returns the ID of a durable `ready` receipt with `deferred_at` and `defer_reason` set. The queue drains automatically ahead of previews. The Director receives one `input_delivery_result` event for the queued input's first `submitted`, `not_submitted` or `uncertain` outcome.
 
-Zero-byte reasons are `pane_input_busy,storage_unavailable,observer_unavailable,delivery_budget_exhausted,composer_too_small,composer_geometry_unavailable,plain_limit_exceeded,target_inactive,target_changed,runner_stopped,runner_lost`. A native suggestion can count as empty. An editor with indistinguishable spaces requires the complete staged literal before Enter. `literal_mismatch` proves a difference. `composer_clipped` or `composer_unreadable` can park a preview for up to 120 seconds pending a complete comparison under lock. `submit_unconfirmed` records a written key without release evidence.
+Zero-byte reasons are `pane_input_busy,storage_unavailable,observer_unavailable,delivery_budget_exhausted,composer_too_small,composer_geometry_unavailable,plain_limit_exceeded,target_inactive,target_changed,runner_stopped,runner_lost`. A native suggestion can count as empty. For explicit input, `literal_mismatch` proves a difference. `composer_clipped` or `composer_unreadable` indicates incomplete evidence. See [Reserved preview prefix](#reserved-preview-prefix) for preview timing. `submit_unconfirmed` records a written key without release evidence.
 
 An uncertain preview reports `input_delivery_result` with its `message_id` and null `input_id`. An uncertain prompt or exec blocks the queue and previews until [reconciled](#input-show-and-input-reconcile). Input waiting 3 minutes raises [`input_delivery_stalled`](#runtime-events), excluding time too small for the input or below the backend's pane minimum.
 
@@ -404,11 +421,11 @@ When `database` is `ok`, one `member.<member_id>.runtime` row follows per active
 
 `<hint>` is ``inspect with `cafleet member show <member_id> --json`; if it does not recover, run `cafleet member delete <member_id>` and create a replacement member``. When the caller supplied `--database-url`, including an explicit default URL, both commands include that option with its value quoted as one shell argument.
 
-A `member.<member_id>.geometry` row follows each runtime row from the same probe. With a compatible Director geometry profile, `fleet.<fleet_id>.director.geometry` rows follow the member rows in fleet-ID order, from one read-only capture per Director within 1 s.
+A `member.<member_id>.geometry` row follows each runtime row from the same probe. Each active fleet has a `fleet.<fleet_id>.director.delivery` row. A live launch reports `ok` for ready, `info` for an ordinary hold and `warn` for unavailable delivery or a missing or stale sample. Manual poll mode reports `info`. Its `fleet.<fleet_id>.director.geometry` row uses the fresh dimensions and minima sampled by that launch.
 
 | Situation | Status | Member detail | Director detail |
 |---|---|---|---|
-| No geometry | `info` | `run=<run_id> geometry=unavailable` when skipped, failed or unavailable | `director=<member_id> geometry=unavailable: <cause>` on capture failure |
+| No geometry | `info` | `run=<run_id> geometry=unavailable` when skipped, failed or unavailable | `director=<member_id> geometry=unavailable` when fresh dimensions or minima are unavailable |
 | Below the minimum | `warn` | `run=<run_id> rows=<r> columns=<c> below the <backend> minimum <min_rows>x<min_columns>; previews shorten or hold until the pane grows` | `director=<member_id> rows=<r> columns=<c> below the <backend> minimum <min_rows>x<min_columns>; Director previews shorten or hold until the pane grows` |
 | Otherwise | `ok` | `run=<run_id> rows=<r> columns=<c>` | `director=<member_id> rows=<r> columns=<c>` |
 

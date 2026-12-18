@@ -78,15 +78,32 @@ Keep an existing automatic reviewer that supports the needed escalation.
 [Codex configuration](concepts/coding-agents.md#codex-configuration) explains
 reviewer selection and conditional sandbox grants.
 
-Registration may ask for the Director's pane ID and server
+Direct Codex sessions using a shared server may ask for the Director's pane ID and server
 ([Director pane verification](concepts/members.md#director-pane-verification)).
 
 ### OpenCode
 
-Use OpenCode 2.2.0 or later and launch the Director with
-`opencode mini --standalone` from the project directory, with the default agent.
+Use OpenCode 2.2.0 or later with the default agent. The Director launch selects
+`mini --standalone`.
 [OpenCode configuration](concepts/coding-agents.md#opencode-configuration) covers
 member permissions and the installed plugin.
+
+## Start the Director
+
+In your project directory inside tmux or herdr, launch the agent that will
+coordinate the fleet. For example, run the following command for Codex.
+
+```bash
+cafleet launch -- codex
+```
+
+See [Director sessions](concepts/director.md#launch-and-register) for other
+agents, model selection, resume options and a separate database example.
+A direct session can create a fleet and receive replies by manual poll.
+
+Reserve `[cafleet #` at the start of chat input. Automatic delivery can
+[submit the whole draft](concepts/director.md#automatic-submission), even
+when pasted by hand. Start a quotation with `> ` instead.
 
 ## Simple example — invoke from a coding agent
 

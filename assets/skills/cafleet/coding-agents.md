@@ -10,7 +10,7 @@ Model data is refreshed at least every 30 days (last refreshed: 2026-12-13). Pri
 
 A role is eligible (`yes`) only when evidence establishes every requirement; otherwise `no`, naming each unmet one. A Director needs:
 
-- **Pane delivery**: the bundled profile declares Director-screen coverage on tmux and herdr, and a live Director delivery probe passed on both for the installed native version. The fleet's member runners then type each pending message's preview into the Director's pane only while its composer is verified empty with no dialog open; a preview starts a turn on an idle session and arrives no later than the end of a busy turn.
+- **PTY delivery**. The bundled `director_pty` profile identifies the native frontend and exact versions for automatic previews. Use [`cafleet launch`](cli.md#launch) and register the fleet from inside that session. Other versions and direct launches use `message poll`.
 - **Goal**: native goal lifecycle controls, or a CAFleet extension verified live for lifecycle, persistence and continuation.
 
 Follow [Director wake](director.md#director-wake) when delivery is held or unavailable.
@@ -82,7 +82,7 @@ Sources: [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pr
 
 | Role | Eligible | Basis |
 |---|---|---|
-| Director | `yes` | `goal` `native` (2.1.296); `pane delivery` on tmux 3.8 and herdr 0.9.5 (2.1.337, checked 2026-12-16); a full preview consumes its message; a Director pane too small for it receives a shorter preview form, each a wake for one `message poll` |
+| Director | `yes` | `goal` `native` (2.1.296); `PTY delivery` 2.1.337 via `cafleet launch` with manual polling on other versions and direct launches |
 | Member | `yes` | Omitted `auto` automatic review; the bundled Claude profile |
 
 ## codex
@@ -132,7 +132,7 @@ Sources: [OpenAI pricing](https://developers.openai.com/api/docs/pricing.md) and
 | Default `approve-for-me` (class `auto`, as is `never`; `on-request` is `manual`): run host-permitted workspace commands; automatic review decides escalations; route a necessary refused command. Explicit `on-request` uses the native form and runtime-event procedure. | `{permission_flags}`; [member routing](SKILL.md#reconsider-then-route) |
 | Restart Codex to load the installed `<codex home>/rules/cafleet.rules`, whose allows run outside the sandbox. Run one CAFleet command per invocation; wrappers and variable expansion can affect matching. | `{permission_flags}`; [command execution](SKILL.md#command-execution) |
 | The Director's approval policy permits escalation requests, with `approvals_reviewer` selecting user or automatic review; `never` cannot obtain a new approval. Member `--permission-mode` sets only that member's policy. | `{permission_flags}`; [Member launch policy](director.md#member-launch-policy) |
-| A Director's tool commands run under the shared `codex app-server` daemon, so `fleet create` needs Director pane identification. | Director launch; [Director pane identification](director.md#director-pane-identification) |
+| `cafleet launch -- codex` selects `--no-daemon` for the session. A directly started Codex under a shared `codex app-server` needs explicit Director pane identification for `fleet create`. | Director launch; [Director pane identification](director.md#director-pane-identification) |
 | Three consecutive automatic denials interrupt the turn; ask a member idle without a report whether refused operations are still needed. | `{permission_flags}`; [Member launch policy](director.md#member-launch-policy) |
 | Resolve native `Trust this folder?` before unattended startup; worktree trust follows the native repository scope. | `{permission_flags}`; [observed interactions](director.md#consume-observed-interactions) |
 
@@ -140,7 +140,7 @@ Sources: [OpenAI pricing](https://developers.openai.com/api/docs/pricing.md) and
 
 | Role | Eligible | Basis |
 |---|---|---|
-| Director | `yes` | `goal` `native` (0.162.1); `pane delivery` on tmux 3.8 and herdr 0.9.5 (0.177.3, checked 2026-12-16); a full preview consumes its message; a Director pane too small for it receives a shorter preview form, each a wake for one `message poll` |
+| Director | `yes` | `goal` `native` (0.162.1); `PTY delivery` 0.177.3 via `cafleet launch` with manual polling on other versions and direct launches |
 | Member | `yes` | Omitted `--approve-for-me` automatic review; the bundled Codex profile |
 
 ## opencode
@@ -322,7 +322,7 @@ Sources: [OpenCode Go models endpoint](https://opencode.ai/inference/go/v1/model
 
 #### OpenCode Director launch and goal
 
-1. Launch the Director with `opencode mini --standalone` (2.2.0+) from the project directory with the default agent.
+1. Launch the Director with `cafleet launch -- opencode` from the project directory. This starts `opencode mini --standalone` (2.2.0+) with the default agent.
 2. The operator manages the goal with `/cafleet-goal <objective>` and its `pause`, `resume`, `clear` and `status` subcommands; `cafleet_goal_status` also reports it.
 3. Report each step toward an active goal with `cafleet_goal_progress`; finish with `cafleet_goal_complete`.
 4. Rerun `cafleet setup --coding-agent opencode` for a missing tool or an executable-record error.
@@ -333,5 +333,5 @@ After a restart, the session's next event restores an active goal.
 
 | Role | Eligible | Basis |
 |---|---|---|
-| Director | `yes` | `goal` `extension` through the `cafleet` plugin under `opencode mini --standalone` (2.2.0 minimum); `pane delivery` on tmux 3.8 and herdr 0.9.5 (2.4.5, checked 2026-12-16); a full preview consumes its message; a Director pane too small for it receives a shorter preview form, each a wake for one `message poll` |
+| Director | `yes` | `goal` `extension` through the `cafleet` plugin under `opencode mini --standalone` (2.2.0 minimum); `PTY delivery` 2.4.5 via `cafleet launch` with manual polling on other versions and direct launches |
 | Member | `yes` | Omitted `cafleet-ask`, whose form the bundled OpenCode profile detects and answers; runner acceptance on herdr only |

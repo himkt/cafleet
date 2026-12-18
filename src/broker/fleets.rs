@@ -58,6 +58,14 @@ pub(crate) fn create_fleet_with(
     name: &str,
     director: impl FnOnce(i64) -> Result<NewPlacement, CafleetError>,
 ) -> Result<CreatedFleet, CafleetError> {
+    register_fleet(conn, name, |_, id| director(id))
+}
+
+pub(crate) fn register_fleet(
+    conn: &mut Connection,
+    name: &str,
+    director: impl FnOnce(&Connection, i64) -> Result<NewPlacement, CafleetError>,
+) -> Result<CreatedFleet, CafleetError> {
     let now = now_stamp();
     let tx = conn.transaction()?;
     let result = (|| {
@@ -66,7 +74,7 @@ pub(crate) fn create_fleet_with(
             params![name, now],
             |row| row.get(0),
         )?;
-        let director = director(fleet_id)?;
+        let director = director(&tx, fleet_id)?;
         assert!(
             director.pane.is_some()
                 && director.window_ordinal == 0
@@ -140,13 +148,14 @@ fn missing_director_placement(fleet_id: i64) -> CafleetError {
 
 pub(crate) fn visit_live_director_placements(
     conn: &Connection,
-    mut visit: impl FnMut(i64, i64, Placement) -> Result<(), CafleetError>,
+    mut visit: impl FnMut(i64, i64, Placement, &rusqlite::Row<'_>) -> Result<(), CafleetError>,
 ) -> Result<(), CafleetError> {
     let mut statement = conn.prepare(&format!(
-        "SELECT f.fleet_id, f.director_member_id, m.status, p.member_id, {}
+        "SELECT f.fleet_id, f.director_member_id, m.status, p.member_id, {}, s.*
          FROM fleets f
          LEFT JOIN members m ON m.member_id=f.director_member_id AND m.fleet_id=f.fleet_id
          LEFT JOIN member_placements p ON p.member_id=m.member_id
+         LEFT JOIN director_sessions s ON s.fleet_id=f.fleet_id
          WHERE f.deleted_at IS NULL ORDER BY f.fleet_id",
         crate::broker::PLACEMENT_COLUMNS
     ))?;
@@ -162,7 +171,7 @@ pub(crate) fn visit_live_director_placements(
         if row.get::<_, Option<i64>>(3)?.is_none() {
             return Err(missing_director_placement(fleet_id));
         }
-        visit(fleet_id, director, Placement::from_row(row, 4)?)?;
+        visit(fleet_id, director, Placement::from_row(row, 4)?, row)?;
     }
     Ok(())
 }
@@ -214,6 +223,12 @@ pub(crate) fn list_fleets(conn: &Connection) -> Result<Vec<FleetSummary>, Caflee
 
 pub(crate) fn delete_fleet_rows(conn: &Connection, fleet_id: i64) -> Result<usize, CafleetError> {
     require_fleet(conn, fleet_id)?;
+    conn.execute(
+        "UPDATE director_sessions SET fleet_id=NULL,observed_at=NULL,rows=NULL,columns=NULL,
+         min_rows=NULL,min_columns=NULL,delivery_state=NULL,reason=NULL,message_id=NULL,submit_attempts=0,
+         last_uncertain_at=NULL,last_uncertain_reason=NULL,last_uncertain_message_id=NULL WHERE fleet_id=?1",
+        [fleet_id],
+    )?;
     let now = now_stamp();
     conn.execute(
         "UPDATE fleets SET deleted_at=?1 WHERE fleet_id=?2 AND deleted_at IS NULL",

@@ -708,6 +708,7 @@ pub(crate) struct ProcessEntry {
 
 pub(crate) trait ProcessTable {
     fn own_pid(&self) -> i64;
+    fn is_wrapper(&self, pid: i64, argv: &[String]) -> Result<bool>;
     /// `None` when the process no longer exists.
     fn entry(&self, pid: i64) -> Result<Option<ProcessEntry>>;
     /// Whether this process runs in a PID namespace nested below the initial one.
@@ -716,7 +717,106 @@ pub(crate) trait ProcessTable {
 
 pub(crate) struct SystemProcessTable;
 
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn process_executable(pid: i64) -> Result<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut path = vec![0u8; 4096];
+    // SAFETY: proc_pidpath receives a writable buffer of the declared length.
+    let length = unsafe {
+        nix::libc::proc_pidpath(
+            i32::try_from(pid).map_err(io_error)?,
+            path.as_mut_ptr().cast(),
+            path.len() as u32,
+        )
+    };
+    if length <= 0 {
+        return Err(io_error(io::Error::last_os_error()));
+    }
+    path.truncate(length as usize);
+    Ok(PathBuf::from(std::ffi::OsString::from_vec(path)))
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn kernel_arguments(pid: i64) -> Result<Vec<String>> {
+    let mut mib = [
+        nix::libc::CTL_KERN,
+        nix::libc::KERN_PROCARGS2,
+        i32::try_from(pid).map_err(io_error)?,
+    ];
+    // Darwin rejects a KERN_PROCARGS2 buffer larger than the system argument limit.
+    // SAFETY: sysconf takes a constant selector and has no pointer arguments.
+    let limit = unsafe { nix::libc::sysconf(nix::libc::_SC_ARG_MAX) };
+    let mut bytes = vec![0u8; usize::try_from(limit).map_err(io_error)?];
+    let mut length = bytes.len();
+    // SAFETY: the MIB and destination are live buffers of the supplied lengths. This query sets no value.
+    let rc = unsafe {
+        nix::libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as u32,
+            bytes.as_mut_ptr().cast(),
+            &mut length,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(io_error(io::Error::last_os_error()));
+    }
+    let (count, body) = bytes[..length]
+        .split_first_chunk::<4>()
+        .ok_or_else(|| error("missing process argument count"))?;
+    let count = usize::try_from(i32::from_ne_bytes(*count)).map_err(io_error)?;
+    let end = body
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or_else(|| error("missing process executable"))?;
+    let mut fields = body[end..].split(|&b| b == 0).skip_while(|s| s.is_empty());
+    (0..count)
+        .map(|_| {
+            let bytes = fields
+                .next()
+                .ok_or_else(|| error("incomplete process argument vector"))?;
+            String::from_utf8(bytes.to_vec()).map_err(io_error)
+        })
+        .collect()
+}
+
+fn launch_candidate(same: bool, path: &std::path::Path, argv: &[String]) -> Result<bool> {
+    let named = |path: &std::path::Path| path.file_name().is_some_and(|name| name == "cafleet");
+    if !same && !named(path) && !argv.first().is_some_and(|arg| named(arg.as_ref())) {
+        return Ok(false);
+    }
+    let launch = crate::cli::is_launch_argv(argv)?;
+    ensure(
+        !launch || same,
+        "ancestor cafleet launch uses another executable; select the launching binary",
+    )?;
+    Ok(launch)
+}
+
 impl ProcessTable for SystemProcessTable {
+    fn is_wrapper(&self, pid: i64, argv: &[String]) -> Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        #[cfg(target_os = "macos")]
+        let path = process_executable(pid)?;
+        #[cfg(not(target_os = "macos"))]
+        let path = std::fs::read_link(format!("/proc/{pid}/exe")).map_err(io_error)?;
+        #[cfg(target_os = "macos")]
+        let own = std::env::current_exe()
+            .and_then(std::fs::metadata)
+            .map_err(io_error)?;
+        #[cfg(not(target_os = "macos"))]
+        let own = std::fs::metadata("/proc/self/exe").map_err(io_error)?;
+        #[cfg(target_os = "macos")]
+        let other = path.metadata().map_err(io_error)?;
+        #[cfg(not(target_os = "macos"))]
+        let other = std::fs::metadata(format!("/proc/{pid}/exe")).map_err(io_error)?;
+        let same = (own.dev(), own.ino()) == (other.dev(), other.ino());
+        launch_candidate(same, &path, argv)
+    }
+
     fn own_pid(&self) -> i64 {
         i64::from(std::process::id())
     }
@@ -746,7 +846,13 @@ impl ProcessTable for SystemProcessTable {
             .stdin(std::process::Stdio::null())
             .output()
             .map_err(|error| CafleetError::App(format!("cannot run ps: {error}")))?;
-        parse_ps_output(pid, &String::from_utf8_lossy(&output.stdout))
+        let entry = parse_ps_output(pid, &String::from_utf8_lossy(&output.stdout))?;
+        #[cfg(target_os = "macos")]
+        if let Some(mut entry) = entry {
+            entry.argv = kernel_arguments(pid)?;
+            return Ok(Some(entry));
+        }
+        Ok(entry)
     }
 
     #[cfg(target_os = "linux")]
@@ -914,6 +1020,14 @@ pub(crate) mod test_support {
     }
 
     impl ProcessTable for FixtureProcessTable {
+        fn is_wrapper(&self, _pid: i64, argv: &[String]) -> Result<bool, CafleetError> {
+            if argv.first().is_some_and(|arg| arg == "cafleet") {
+                crate::cli::is_launch_argv(argv)
+            } else {
+                Ok(false)
+            }
+        }
+
         fn own_pid(&self) -> i64 {
             self.own_pid
         }
@@ -2119,6 +2233,26 @@ mod tests {
 
         mod system_table {
             use crate::runtime::process::tests::process_table_tests::*;
+
+            #[test]
+            fn wrapper_discovery_requires_the_launching_executable_and_original_tokens() {
+                let path = std::path::Path::new("/bin/cafleet");
+                let args = argv(&[
+                    "cafleet",
+                    "launch",
+                    "--database-url",
+                    "sqlite:////tmp/selected database",
+                    "--",
+                    "codex",
+                ]);
+                assert!(launch_candidate(true, path, &args).unwrap());
+                assert!(launch_candidate(false, path, &args).is_err());
+                assert!(
+                    launch_candidate(false, std::path::Path::new("/opt/another"), &args).is_err()
+                );
+                assert!(launch_candidate(true, path, &argv(&["cafleet", "--malformed"])).is_err());
+                assert!(!launch_candidate(true, path, &argv(&["cafleet", "doctor"])).unwrap());
+            }
 
             #[test]
             fn own_pid_is_this_process() {

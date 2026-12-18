@@ -11,7 +11,7 @@ use std::borrow::Cow;
 use std::ffi::OsString;
 use std::io::Write;
 
-mod fleet;
+pub(crate) mod fleet;
 pub(crate) mod member;
 mod message;
 mod runtime;
@@ -36,6 +36,15 @@ struct CliArgs {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Run a native interactive Director in a PTY. Register a fleet later with fleet create.
+    #[command(
+        after_help = "Example\n  cafleet launch -- codex --model MODEL\n\nQuote drafts beginning with [cafleet # by prefixing them with > to prevent automatic submission."
+    )]
+    Launch {
+        /// Native agent followed by optional model and resume arguments.
+        #[arg(last = true, required = true, num_args = 1.., value_name = "AGENT_AND_ARGS")]
+        native: Vec<String>,
+    },
     #[command(name = "__member-run", hide = true)]
     MemberRun {
         #[arg(long, value_name = "ABSOLUTE_PATH")]
@@ -67,6 +76,12 @@ enum Command {
 
 pub fn run() -> Result<(), CafleetError> {
     run_args(std::env::args_os())
+}
+
+pub(crate) fn is_launch_argv(argv: &[String]) -> crate::error::Result<bool> {
+    let parsed = CliArgs::try_parse_from(argv)
+        .map_err(|_| CafleetError::App("cannot identify ancestor CAFleet command".into()))?;
+    Ok(matches!(parsed.command, Command::Launch { .. }))
 }
 
 fn run_args(args: impl IntoIterator<Item = OsString>) -> Result<(), CafleetError> {
@@ -187,6 +202,16 @@ fn invocation_connection(
 fn dispatch(settings: &Settings, command: Command) -> Result<(), CafleetError> {
     let director = director_only(&command);
     match command {
+        Command::Launch { native } => {
+            let (name, args) = native.split_first().expect("launch requires an agent");
+            let agent = crate::coding_agent::coding_agent(name)
+                .ok_or_else(|| CafleetError::Usage(format!("unknown coding agent '{name}'")))?;
+            let argv = crate::runtime::director::native_argv(agent, args)?;
+            let mut conn =
+                invocation_connection(&settings.database_url, crate::time::Deadline::new())?;
+            let code = crate::runtime::director::run(settings, &mut conn, agent, argv)?;
+            std::process::exit(code)
+        }
         Command::Setup(cmd) => setup::run(settings, cmd),
         Command::Doctor(cmd) => setup::doctor(settings, cmd),
         Command::MemberRun { descriptor } => {
@@ -235,6 +260,7 @@ fn dispatch(settings: &Settings, command: Command) -> Result<(), CafleetError> {
                 Command::Event(cmd) => runtime::event(&conn, cmd),
                 Command::Input(cmd) => runtime::input(&mut conn, settings, cmd, deadline),
                 Command::Setup(_)
+                | Command::Launch { .. }
                 | Command::Doctor(_)
                 | Command::MemberRun { .. }
                 | Command::Permission(_) => {
@@ -874,6 +900,32 @@ mod tests {
                     _ => panic!("{args:?} must preserve its command variant"),
                 }
             }
+        }
+    }
+
+    #[test]
+    fn launch_separates_database_and_native_arguments() {
+        let args = [
+            "cafleet",
+            "launch",
+            "--database-url",
+            "sqlite:////tmp/test db",
+            "--",
+            "codex",
+            "resume",
+            "--last",
+            "--model",
+            "custom",
+        ];
+        let cli = CliArgs::try_parse_from(args).unwrap();
+        assert_eq!(cli.database_url.as_deref(), Some(args[3]));
+        let Command::Launch { native } = cli.command else {
+            panic!("expected launch")
+        };
+        assert_eq!(native, args[5..]);
+        assert!(super::is_launch_argv(&args.map(String::from)).unwrap());
+        for argv in [&["launch"][..], &["launch", "codex"], &["launch", "--"]] {
+            assert_eq!(usage_error(argv).exit_code(), 2);
         }
     }
 

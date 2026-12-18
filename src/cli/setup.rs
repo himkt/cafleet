@@ -281,15 +281,6 @@ pub(crate) fn gather(inputs: &DoctorInputs<'_>) -> Report {
                 })
             })
             .collect();
-        let captures: Vec<_> = directors
-            .into_iter()
-            .map(|director| {
-                scope.spawn(move || {
-                    let capture = director_capture(&director.placement, DOCTOR_CAPTURE_DEADLINE);
-                    (director, capture)
-                })
-            })
-            .collect();
         let agents = agent_checks(&backends);
         let now = Timestamp::now();
         let database_url = inputs
@@ -307,16 +298,9 @@ pub(crate) fn gather(inputs: &DoctorInputs<'_>) -> Report {
             ));
             checks.push(member_geometry_check(run.member_id, &run, &probe));
         }
-        checks.extend(captures.into_iter().map(|capture| {
-            let (director, capture) = capture.join().expect("a Director capture thread completes");
-            director_geometry_check(
-                director.fleet_id,
-                director.director_member_id,
-                &director.placement.coding_agent,
-                &capture,
-                director.minimum,
-            )
-        }));
+        for director in directors {
+            checks.extend(director.checks(now, database_url));
+        }
         checks.extend(agents);
         Report { checks }
     })
@@ -413,13 +397,157 @@ fn escape(detail: &str) -> String {
     detail.replace('\n', "\\n").replace('\r', "\\r")
 }
 
-/// A fleet's root Director pane that receives Director delivery under a profile with
-/// composer geometry.
 struct DirectorPane {
     fleet_id: i64,
     director_member_id: i64,
     placement: crate::broker::Placement,
-    minimum: crate::runtime::TerminalSize,
+    session: Option<DirectorHealth>,
+}
+
+struct DirectorHealth {
+    runner: crate::runtime::ProcessIdentity,
+    native: crate::runtime::ProcessIdentity,
+    observed_at: Option<Timestamp>,
+    dimensions: Option<(crate::runtime::TerminalSize, crate::runtime::TerminalSize)>,
+    state: Option<String>,
+    detail: String,
+}
+
+impl DirectorHealth {
+    fn from_row(row: &rusqlite::Row<'_>) -> Result<Self, CafleetError> {
+        let observed_at = row
+            .get::<_, Option<String>>("observed_at")?
+            .map(|stamp| {
+                stamp
+                    .parse::<Timestamp>()
+                    .map_err(|_| CafleetError::InvalidStoredValue {
+                        field: "director_sessions.observed_at".into(),
+                        value: stamp,
+                    })
+            })
+            .transpose()?;
+        let dimensions = match (
+            row.get::<_, Option<u16>>("rows")?,
+            row.get::<_, Option<u16>>("min_rows")?,
+        ) {
+            (Some(rows), Some(min_rows)) => Some((
+                crate::runtime::TerminalSize {
+                    rows,
+                    cols: row.get("columns")?,
+                },
+                crate::runtime::TerminalSize {
+                    rows: min_rows,
+                    cols: row.get("min_columns")?,
+                },
+            )),
+            _ => None,
+        };
+        let mut detail = String::new();
+        if observed_at.is_some() {
+            detail = format!(
+                "reason={} attempts={}",
+                row.get::<_, String>("reason")?,
+                row.get::<_, u8>("submit_attempts")?
+            );
+            if let Some(message) = row.get::<_, Option<i64>>("message_id")? {
+                detail.push_str(&format!(" message={message}"));
+            }
+        }
+        if let Some(at) = row.get::<_, Option<String>>("last_uncertain_at")? {
+            detail.push_str(&format!(
+                " last_uncertain={} cause={} at={at}",
+                row.get::<_, i64>("last_uncertain_message_id")?,
+                row.get::<_, String>("last_uncertain_reason")?
+            ));
+        }
+        Ok(Self {
+            runner: crate::runtime::ProcessIdentity {
+                pid: row.get("runner_pid")?,
+                start_identity: row.get("runner_started_at")?,
+            },
+            native: crate::runtime::ProcessIdentity {
+                pid: row.get("native_pid")?,
+                start_identity: row.get("native_started_at")?,
+            },
+            observed_at,
+            dimensions,
+            state: row.get("delivery_state")?,
+            detail,
+        })
+    }
+
+    fn live(&self) -> Result<bool, CafleetError> {
+        Ok(self.runner.is_alive()? && self.native.is_alive()?)
+    }
+}
+
+impl DirectorPane {
+    fn checks(self, now: Timestamp, database_url: Option<&str>) -> Vec<Check> {
+        let id = self.director_member_id;
+        let name = format!("fleet.{}.director", self.fleet_id);
+        let delivery = |status, detail: String| {
+            Check::new(
+                format!("{name}.delivery"),
+                status,
+                format!("director={id} {detail}"),
+            )
+        };
+        let manual = || {
+            vec![delivery(
+                CheckStatus::Info,
+                format!(
+                    "manual poll: {}",
+                    crate::cli::poll_command(id, database_url)
+                ),
+            )]
+        };
+        let Some(session) = self.session else {
+            return manual();
+        };
+        let unavailable = |reason: String| {
+            Check::new(
+                format!("{name}.geometry"),
+                CheckStatus::Info,
+                format!("director={id} geometry=unavailable: {reason}"),
+            )
+        };
+        match session.live() {
+            Ok(false) => return manual(),
+            Err(cause) => {
+                return vec![
+                    delivery(CheckStatus::Warn, format!("process unavailable: {cause}")),
+                    unavailable("process unavailable".into()),
+                ];
+            }
+            Ok(true) => {}
+        }
+        let fresh = session.observed_at.is_some_and(|at| {
+            at <= now && now.duration_since(at) <= jiff::SignedDuration::from_secs(5)
+        });
+        let (status, detail) = match session.state.as_deref().filter(|_| fresh) {
+            Some("ready") => (CheckStatus::Ok, format!("ready {}", session.detail)),
+            Some("held") => (CheckStatus::Info, format!("held {}", session.detail)),
+            Some(_) => (
+                CheckStatus::Warn,
+                format!("unavailable {}; use manual poll", session.detail),
+            ),
+            None => (
+                CheckStatus::Warn,
+                "missing or stale sample; use manual poll".into(),
+            ),
+        };
+        let geometry = match session.dimensions.filter(|_| fresh) {
+            Some((size, minimum)) => director_geometry_check(
+                self.fleet_id,
+                id,
+                &self.placement.coding_agent,
+                size,
+                minimum,
+            ),
+            None => unavailable("no fresh size and minimum".into()),
+        };
+        vec![delivery(status, detail), geometry]
+    }
 }
 
 /// The `database` row, and the runs and Director panes that get rows when that row is `ok`.
@@ -466,76 +594,48 @@ fn database(settings: &Settings) -> (Check, Vec<RunRecord>, Vec<DirectorPane>) {
     }
 }
 
-/// Every live fleet, in fleet-ID order, whose active root Director has a concrete pane on a
-/// multiplexer its bundled profile's Director delivery lists, under a profile with composer
-/// geometry.
 fn director_panes(conn: &rusqlite::Connection) -> Result<Vec<DirectorPane>, CafleetError> {
-    let catalog = crate::coding_agent::ProfileCatalog::bundled();
     let mut panes = Vec::new();
-    visit_live_director_placements(conn, |fleet_id, director_member_id, placement| {
+    let mut identity = None;
+    visit_live_director_placements(conn, |fleet_id, director_member_id, placement, row| {
         if placement.mux_pane_id.is_none() {
             return Ok(());
         }
-        let backend =
-            crate::coding_agent::coding_agent(&placement.coding_agent).ok_or_else(|| {
+        crate::coding_agent::coding_agent(&placement.coding_agent).ok_or_else(|| {
+            CafleetError::InvalidStoredValue {
+                field: "member_placements.coding_agent".into(),
+                value: placement.coding_agent.clone(),
+            }
+        })?;
+        let session = if let Some(raw) = row.get::<_, Option<String>>("database_identity")? {
+            let recorded = serde_json::from_str::<serde_json::Value>(&raw).map_err(|_| {
                 CafleetError::InvalidStoredValue {
-                    field: "member_placements.coding_agent".into(),
-                    value: placement.coding_agent.clone(),
+                    field: "director_sessions.database_identity".into(),
+                    value: raw,
                 }
             })?;
-        let covered =
-            crate::multiplexer::MuxBackend::parse(&placement.backend).is_ok_and(|multiplexer| {
-                catalog
-                    .director_delivery(backend)
-                    .is_some_and(|delivery| delivery.covers(multiplexer))
-            });
-        let Some((rows, cols)) = catalog.composer_minimum(backend).filter(|_| covered) else {
-            return Ok(());
+            crate::broker::runtime::validate_identity(&recorded)?;
+            if identity.is_none() {
+                identity = Some(crate::broker::runtime::database_identity(conn)?);
+            }
+            (identity.as_ref() == Some(&recorded))
+                .then(|| DirectorHealth::from_row(row))
+                .transpose()?
+        } else {
+            None
         };
         panes.push(DirectorPane {
             fleet_id,
             director_member_id,
             placement,
-            minimum: crate::runtime::TerminalSize { rows, cols },
+            session,
         });
         Ok(())
     })?;
     Ok(panes)
 }
 
-/// One read-only capture of the Director pane within `deadline`, sized as the Director sweep
-/// fits its previews.
-fn director_capture(
-    placement: &crate::broker::Placement,
-    deadline: Duration,
-) -> std::result::Result<crate::runtime::TerminalSize, String> {
-    let multiplexer = crate::multiplexer::MuxBackend::parse(&placement.backend)
-        .map_err(|cause| cause.to_string())?;
-    let mux = crate::multiplexer::multiplexer_for_server(
-        &placement.backend,
-        &placement.mux_server,
-        Rc::new(SystemRunner),
-    )
-    .map_err(|cause| cause.to_string())?
-    .bounded(crate::time::Deadline::until(
-        std::time::Instant::now() + deadline,
-    ));
-    let pane = placement
-        .mux_pane_id
-        .as_deref()
-        .expect("a Director pane probe has a concrete pane");
-    let capture = mux
-        .capture_screen(pane)
-        .map_err(|cause| cause.to_string())?;
-    Ok(crate::runtime::TerminalSize {
-        rows: capture.rows,
-        cols: crate::runtime::service::fit_columns(multiplexer, &capture),
-    })
-}
-
 pub(crate) const DOCTOR_GAP_ERROR_AGE: Duration = Duration::from_secs(30);
-/// The deadline of doctor's read-only Director pane capture, as of its member probes.
-const DOCTOR_CAPTURE_DEADLINE: Duration = Duration::from_secs(1);
 
 pub(crate) fn member_runtime_check(
     member_id: i64,
@@ -631,33 +731,30 @@ pub(crate) fn member_geometry_check(
     Check::new(format!("member.{member_id}.geometry"), status, detail)
 }
 
-/// The Director pane's captured size against its backend's minimum.
-pub(crate) fn director_geometry_check(
+/// The sampled PTY size against the minimum selected by the live launch.
+fn director_geometry_check(
     fleet_id: i64,
     director_member_id: i64,
     backend: &str,
-    capture: &std::result::Result<crate::runtime::TerminalSize, String>,
+    size: crate::runtime::TerminalSize,
     minimum: crate::runtime::TerminalSize,
 ) -> Check {
-    let (status, detail) = match capture {
-        Err(cause) => (
-            CheckStatus::Info,
-            format!("director={director_member_id} geometry=unavailable: {cause}"),
-        ),
-        Ok(size) if size.rows < minimum.rows || size.cols < minimum.cols => (
+    let (status, detail) = if size.rows < minimum.rows || size.cols < minimum.cols {
+        (
             CheckStatus::Warn,
             format!(
                 "director={director_member_id} rows={} columns={} below the {backend} minimum {}x{}; Director previews shorten or hold until the pane grows",
                 size.rows, size.cols, minimum.rows, minimum.cols
             ),
-        ),
-        Ok(size) => (
+        )
+    } else {
+        (
             CheckStatus::Ok,
             format!(
                 "director={director_member_id} rows={} columns={}",
                 size.rows, size.cols
             ),
-        ),
+        )
     };
     Check::new(
         format!("fleet.{fleet_id}.director.geometry"),
@@ -889,6 +986,108 @@ mod tests {
         use crate::db::test_support::{initialized_memory_conn, trace_statements};
 
         #[test]
+        fn director_inventory_checks_only_the_live_launch_sample_and_its_published_minimum() {
+            use crate::runtime::{
+                TerminalSize,
+                director_session::{Sample, test_support::Launch},
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let mut conn = crate::db::test_support::initialized_file_conn(&dir);
+            let launch = Launch::new(&conn);
+            let bound = launch.bind(&mut conn);
+            let message = crate::broker::send_message(
+                &mut conn,
+                bound.director_id,
+                bound.director_id,
+                "private",
+            )
+            .unwrap();
+            let checks = |now| {
+                director_panes(&conn)
+                    .unwrap()
+                    .pop()
+                    .unwrap()
+                    .checks(now, None)
+            };
+            let size = TerminalSize { rows: 9, cols: 80 };
+            let publish = |state, reason, minimum, message_id| {
+                launch
+                    .session
+                    .publish_sample(
+                        &conn,
+                        &bound,
+                        Sample {
+                            size,
+                            minimum,
+                            state,
+                            reason,
+                            message_id,
+                            uncertainty: message_id.map(|id| (reason, id)),
+                            submit_attempts: 0,
+                        },
+                    )
+                    .unwrap()
+            };
+
+            let missing = checks(Timestamp::now());
+            assert_eq!(missing[0].status, CheckStatus::Warn);
+            assert_eq!(missing[1].status, CheckStatus::Info);
+            publish("unavailable", "unverified_version", None, None);
+            let unavailable = checks(Timestamp::now());
+            assert_eq!(unavailable[0].status, CheckStatus::Warn);
+            assert!(unavailable[0].detail.contains("unverified_version"));
+            assert_eq!(unavailable[1].status, CheckStatus::Info);
+            publish(
+                "held",
+                "uncertain",
+                Some(TerminalSize { rows: 10, cols: 80 }),
+                Some(message.message_id),
+            );
+            let held = checks(Timestamp::now());
+            assert_eq!(held[0].status, CheckStatus::Info);
+            assert_eq!(held[1].status, CheckStatus::Warn);
+            publish("ready", "ready", Some(size), None);
+            let now = Timestamp::now();
+            let ready = checks(now);
+            assert_eq!(ready[0].status, CheckStatus::Ok);
+            assert!(ready[0].detail.contains("cause=uncertain"));
+            assert!(!ready[0].detail.contains("private"));
+            assert_eq!(ready[1].status, CheckStatus::Ok);
+            let copy = dir.path().join("selected database.db");
+            std::fs::copy(conn.path().unwrap(), &copy).unwrap();
+            let settings = Settings::for_database(&copy);
+            let (database_check, _, mut copied) = database(&settings);
+            assert_eq!(database_check.status, CheckStatus::Ok);
+            let copy_checks = copied
+                .pop()
+                .unwrap()
+                .checks(now, Some(&settings.database_url));
+            assert_eq!(copy_checks.len(), 1);
+            assert_eq!(copy_checks[0].status, CheckStatus::Info);
+            assert_eq!(
+                copy_checks[0].detail,
+                format!(
+                    "director={0} manual poll: cafleet message poll {0} --json --database-url '{1}'",
+                    bound.director_id, settings.database_url
+                )
+            );
+            for seconds in [-6, 6] {
+                let stale = checks(
+                    now.checked_add(jiff::SignedDuration::from_secs(seconds))
+                        .unwrap(),
+                );
+                assert_eq!(stale[0].status, CheckStatus::Warn);
+                assert_eq!(stale[1].status, CheckStatus::Info);
+            }
+            conn.execute("UPDATE director_sessions SET native_started_at='stale'", [])
+                .unwrap();
+            let manual = checks(now);
+            assert_eq!(manual.len(), 1);
+            assert_eq!(manual[0].status, CheckStatus::Info);
+            assert!(manual[0].detail.contains("manual poll"));
+        }
+
+        #[test]
         fn director_inventory_reads_one_statement_for_empty_and_mixed_fleets() {
             let mut conn = initialized_memory_conn();
             let (empty, statements) = trace_statements(&mut conn, director_panes);
@@ -945,16 +1144,16 @@ mod tests {
                     .iter()
                     .map(|pane| (pane.fleet_id, pane.director_member_id))
                     .collect::<Vec<_>>(),
-                [first, last]
+                [first, uncovered, last]
             );
-            assert_eq!(panes[1].placement.mux_pane_id.as_deref(), Some("%42"));
-            let (rows, cols) = crate::coding_agent::ProfileCatalog::bundled()
-                .composer_minimum(CodingAgent::Codex)
-                .unwrap();
-            assert_eq!(
-                panes[1].minimum,
-                crate::runtime::TerminalSize { rows, cols }
-            );
+            assert_eq!(panes[2].placement.mux_pane_id.as_deref(), Some("%42"));
+            for pane in panes {
+                assert!(pane.session.is_none());
+                let checks = pane.checks(Timestamp::now(), None);
+                assert_eq!(checks.len(), 1);
+                assert_eq!(checks[0].status, CheckStatus::Info);
+                assert!(checks[0].detail.contains("manual poll"));
+            }
             assert_eq!(statements.len(), 1, "{statements:?}");
         }
 
@@ -1152,37 +1351,31 @@ mod tests {
         }
 
         #[test]
-        fn director_geometry_check_reports_the_capture_against_the_director_minimum() {
+        fn director_geometry_check_reports_the_sample_against_the_director_minimum() {
             const FLEET: i64 = 4;
             const DIRECTOR: i64 = 11;
             let minimum = crate::runtime::TerminalSize { rows: 9, cols: 80 };
-            for (name, capture, expected_status, detail) in [
+            for (name, sample, expected_status, detail) in [
                 (
-                    "a failed capture",
-                    Err("pane %3 not found".to_owned()),
-                    CheckStatus::Info,
-                    "director=11 geometry=unavailable: pane %3 not found",
-                ),
-                (
-                    "a capture with too few rows",
-                    Ok(crate::runtime::TerminalSize { rows: 8, cols: 120 }),
+                    "a sample with too few rows",
+                    crate::runtime::TerminalSize { rows: 8, cols: 120 },
                     CheckStatus::Warn,
                     "director=11 rows=8 columns=120 below the claude minimum 9x80; Director previews shorten or hold until the pane grows",
                 ),
                 (
-                    "a capture with too few columns",
-                    Ok(crate::runtime::TerminalSize { rows: 40, cols: 79 }),
+                    "a sample with too few columns",
+                    crate::runtime::TerminalSize { rows: 40, cols: 79 },
                     CheckStatus::Warn,
                     "director=11 rows=40 columns=79 below the claude minimum 9x80; Director previews shorten or hold until the pane grows",
                 ),
                 (
-                    "a capture at the minimum",
-                    Ok(crate::runtime::TerminalSize { rows: 9, cols: 80 }),
+                    "a sample at the minimum",
+                    crate::runtime::TerminalSize { rows: 9, cols: 80 },
                     CheckStatus::Ok,
                     "director=11 rows=9 columns=80",
                 ),
             ] {
-                let check = director_geometry_check(FLEET, DIRECTOR, "claude", &capture, minimum);
+                let check = director_geometry_check(FLEET, DIRECTOR, "claude", sample, minimum);
                 assert_eq!(
                     check.name,
                     format!("fleet.{FLEET}.director.geometry"),

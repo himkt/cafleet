@@ -88,6 +88,7 @@ pub(crate) fn database_identity(conn: &Connection) -> Result<Value, CafleetError
     let path = conn
         .path()
         .ok_or_else(|| invalid("database_identity", "file-backed database required"))?;
+    crate::db::classify_selected_schema(conn, &format!("sqlite:///{path}")).require_current()?;
     let canonical = std::fs::canonicalize(path)
         .map_err(|error| CafleetError::App(format!("cannot identify runtime database: {error}")))?;
     let metadata = canonical
@@ -403,7 +404,7 @@ stored_enum!(test_values ArchiveReason, "member_runtime_events.archive_reason", 
 stored_enum!(RunnerDiagnosticSource, "member_runner_diagnostics.source", {
     EventWriter => "event_writer", Observation => "observation",
     DeferredInput => "deferred_input", QueueHousekeeping => "queue_housekeeping",
-    PreviewSweep => "preview_sweep", DirectorDelivery => "director_delivery",
+    PreviewSweep => "preview_sweep",
     InputResult => "input_result",
     PermissionAnswer => "permission_answer", Shutdown => "shutdown"
 });
@@ -1493,10 +1494,6 @@ mod tests {
                 "queue_housekeeping",
             ),
             (RunnerDiagnosticSource::PreviewSweep, "preview_sweep"),
-            (
-                RunnerDiagnosticSource::DirectorDelivery,
-                "director_delivery",
-            ),
             (RunnerDiagnosticSource::InputResult, "input_result"),
             (
                 RunnerDiagnosticSource::PermissionAnswer,

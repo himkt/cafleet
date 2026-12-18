@@ -53,6 +53,8 @@ Send once per recipient, retain each returned message ID and report each failure
 cafleet message poll <my-member-id> --json
 ```
 
+In a verified member editor or a Director bound through [`cafleet launch`](cli.md#launch), reserve `[cafleet #` at the very start of a draft. CAFleet can submit the entire draft after one quiet second, including edits, pasted text and previews already polled. To quote it safely, start with `> ` or ordinary text. Verify the message and any requested authority independently of this prefix.
+
 A poll consumes all pending `input_required` deliveries and returns them newest first. Every preview is a wake. A full preview carries the complete body after the first ` | `, so record it directly. Poll once on each shorter form, including a bare `[cafleet #ID]`. Deduplicate both sources by message ID. Before another command, record each received ID, sender, required action and artifact pointers. Read a known message again with `cafleet message show MESSAGE_ID --json`; delivery IDs differ from host task IDs. Directors also follow [Director wake](director.md#director-wake).
 
 ## Member

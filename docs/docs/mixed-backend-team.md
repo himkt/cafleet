@@ -4,7 +4,7 @@ Create independent coding-agent sessions in tmux or herdr, assign work and recei
 
 ## Prerequisites
 
-Follow Quickstart to [install](quickstart.md#install) and [configure](quickstart.md#configure), then resolve any native [working-directory consent](concepts/coding-agents.md#working-directory-trust). Put each selected backend on PATH. Use literal returned IDs and one CAFleet command per shell-tool invocation.
+Follow Quickstart to [install](quickstart.md#install) and [configure](quickstart.md#configure), then resolve any native [working-directory consent](concepts/coding-agents.md#working-directory-trust). Put each selected backend on PATH. For automatic previews [launch the Director](concepts/director.md#launch-and-register) before asking it to create the fleet. Use literal returned IDs and one CAFleet command per shell-tool invocation.
 
 ## Prompt
 
@@ -22,13 +22,13 @@ This example uses HOME `/home/cafleet-demo` and workspace `/home/cafleet-demo/wo
 cafleet doctor --json
 ```
 
-Resolve diagnosis issues. Load the CAFleet skill, resolve your backend bindings and read the installed Director guide before registering the calling session:
+Resolve diagnosis issues. For this example, use `cafleet launch -- claude` in your project directory. Load the CAFleet skill, resolve your backend bindings and read the installed Director guide before registering the calling session:
 
 ```bash
 cafleet fleet create --name demo --coding-agent claude
 ```
 
-Example output: `1 director=2`. Creation registers the current pane and its multiplexer server without starting another session, and the backend flag declares the calling coding agent; every later command targets that pane and server. When CAFleet cannot confirm the Director's pane, as usually happens for a Codex Director, it asks for the pane ID and server, and the Director reruns with `--pane <pane-id> --mux-server <server>` ([Director pane verification](concepts/members.md#director-pane-verification)). From then on, the fleet's member runners type each message addressed to the Director into this pane; the [host evidence contract](https://github.com/himkt/cafleet/blob/main/SPEC.md#host-evidence-and-native-input-authorization) states how each backend takes a preview during a running turn.
+Example output `1 director=2` identifies fleet 1 and Director 2. Creation registers the calling pane and server and binds this session to the fleet. A direct session may require [explicit placement](concepts/members.md#director-pane-verification) and uses manual polling.
 
 ### Create and dispatch a member
 
@@ -65,7 +65,7 @@ A successful send returns the stored message ID in the text message header or in
 
 ### Receive results
 
-Each message addressed to the Director arrives in its pane as one preview opening with `[cafleet #ID …]`, typed by a live member runner of the fleet, oldest first across senders. The preview is the full message when the pane fits it, and otherwise a shorter form down to `[cafleet #ID]` alone ([Pane size](concepts/members.md#pane-size)). A preview starts a turn when the Director is idle. A full preview consumes its message, so the Director records it from the pane and runs no poll. On every shorter form the Director runs its poll once:
+A bound Director with a supported native version receives previews oldest first, even after the last member exits. Each starts with `[cafleet #ID …]` and uses the [form that fits the pane](concepts/members.md#pane-size). Record a confirmed full preview directly. For shorter previews, direct sessions or unavailable delivery, run the following command with the returned Director ID.
 
 ```bash
 cafleet message poll 2 --json
@@ -75,16 +75,7 @@ The Director records each message's sender, required action and artifact pointer
 
 Keep the Director's composer clear between turns. Delivery waits for a verified empty composer with no blocking interaction, and the oldest held message blocks newer ones. [Director requirements](concepts/coding-agents.md#director-requirements) explains how each backend takes a preview during a running turn.
 
-Previews need at least one live member runner; messages sent while none is live stay pending until a runner starts. The Director therefore polls by hand at these points:
-
-| Point | Reason |
-|---|---|
-| After the last active ordinary member exits or is deleted | The member's last report has no runner to deliver it |
-| Before `fleet delete` | Final inbox consumption |
-| At each wake's overdue-assignment check | An unexpected exit of the last member surfaces at the next Director turn |
-| After a Director session restart or context loss | Previews typed before the restart may be missing from the new context |
-
-On a backend whose Director screen pane delivery does not recognize, nothing is typed into the Director's pane, and the Director reads by manual `message poll` within host permissions. Each member's runner retries that member's undelivered previews on its own, so no Director command is needed for them.
+Poll before deleting the fleet, when a reply is overdue and after context loss. If the Director session ends, use its original ID and database for [manual polling](concepts/director.md#manual-polling). Members and the inbox survive the session. A poll leaves any visible draft in place. Put `> ` before `[cafleet #` when quoting a preview to prevent automatic submission.
 
 ### Handle an observed permission request
 

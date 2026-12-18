@@ -518,13 +518,11 @@
           ]
         }
       ],
-      "director_delivery": {
+      "director_pty": {
         "coverage": "tested",
+        "frontend": "codex_no_daemon",
+        "native_versions": ["0.177.3"],
         "composer_locator": "codex_editor",
-        "multiplexers": [
-          "tmux",
-          "herdr"
-        ],
         "rule_ids": [
           "codex-idle-composer",
           "codex-suggestion-composer",

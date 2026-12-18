@@ -1657,13 +1657,11 @@
           ]
         }
       ],
-      "director_delivery": {
+      "director_pty": {
         "coverage": "tested",
+        "frontend": "claude",
+        "native_versions": ["2.1.337"],
         "composer_locator": "claude_frame",
-        "multiplexers": [
-          "tmux",
-          "herdr"
-        ],
         "rule_ids": [
           "claude-idle-composer",
           "claude-suggestion-composer",

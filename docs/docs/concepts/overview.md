@@ -14,7 +14,7 @@ CAFleet coordinates independent coding-agent sessions in tmux or herdr through d
 | broker | The CLI's synchronous SQLite data-access layer | [Storage](storage.md) |
 | message | One point-to-point delivery, consumed through `input_required → completed` | [Output and formatting](https://github.com/himkt/cafleet/blob/main/SPEC.md#64-output--formatting) |
 | inline preview | A literal one-line notification submitted through the member’s recorded transport when input is eligible, in the form that fits the pane. A full preview carries and consumes the whole message; every shorter form prompts the recipient to poll its inbox | [Push notifications](https://github.com/himkt/cafleet/blob/main/SPEC.md#push-notifications) |
-| Director delivery | The fleet's member runners typing each pending Director message as a `[cafleet #…]` preview into the Director's pane, only into a composer verified empty with no dialog open. A full preview consumes its message, and the `message poll` each shorter preview prompts consumes the rest | [Director delivery sweep](https://github.com/himkt/cafleet/blob/main/SPEC.md#director-delivery-sweep) |
+| Director delivery | The bound Director's PTY receives previews while the editor is available. Direct sessions receive messages through manual poll | [Director sessions](director.md) |
 | runner | The owned PTY observer and input arbiter for a member run | [Member permission events](members.md#member-permission-events) |
 | runtime event | A durable typed terminal/lifecycle observation linked to the Director’s inbox | [Member runtime](https://github.com/himkt/cafleet/blob/main/SPEC.md#69-member-pty-runtime) |
 | coding-agent backend | The selected agent binary recorded in a placement | [Coding agents](coding-agents.md) |
@@ -31,7 +31,7 @@ Fleet creation atomically registers the calling Director and its current pane, a
 |---|---|
 | Host | Continue its task and own native shell/background results |
 | Director | Assign work, receive replies, inspect evidence, resolve blockers and close the team |
-| CLI | Register sessions, persist messages, notify pending messages, preview ordinary-member messages and submit authorized pane input |
+| CLI | Register sessions, persist messages, notify pending messages, preview messages in eligible sessions and submit authorized pane input |
 | Multiplexer | Create, read, type into and close panes and overflow windows while preserving layout ownership |
 | Member | Perform its assignment, report through the broker and route required unavailable commands |
 

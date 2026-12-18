@@ -87,6 +87,9 @@ pub(crate) struct Transport {
     display: VecDeque<u8>,
     outer_eof: bool,
     child_eof: bool,
+    manual_output_boundary: Option<u64>,
+    escape_boundary: Option<u64>,
+    manual_queued: bool,
     human_generation: u64,
     pointer_generation: u64,
     replies: ReplyClassifier,
@@ -101,8 +104,8 @@ pub(crate) struct Transport {
     observation_hooks: Option<std::sync::Arc<dyn ObservationHooks>>,
     #[cfg(test)]
     observation_phase: ObservationPhase,
-    #[cfg(test)]
     deferred_child_bytes: Option<Vec<u8>>,
+    preview_turn: Option<u64>,
 }
 enum AvailableRead {
     Skipped,
@@ -182,6 +185,9 @@ impl Transport {
             display: VecDeque::new(),
             outer_eof: false,
             child_eof: false,
+            manual_output_boundary: None,
+            escape_boundary: None,
+            manual_queued: false,
             human_generation: 0,
             pointer_generation: 0,
             replies: ReplyClassifier::default(),
@@ -196,8 +202,8 @@ impl Transport {
             observation_hooks: None,
             #[cfg(test)]
             observation_phase: ObservationPhase::ChildOutput,
-            #[cfg(test)]
             deferred_child_bytes: None,
+            preview_turn: None,
         })
     }
     pub(crate) fn tick(
@@ -212,8 +218,7 @@ impl Transport {
             human_bytes: self.drain_outer(human)?,
             ..TransportProgress::default()
         };
-        progress.forwarded_bytes =
-            write_pending(&mut self.input, usize::MAX, |bytes| pty.try_write(bytes))?;
+        progress.forwarded_bytes = self.forward_input(pty, usize::MAX)?;
         if let Some(remainder) = self.observation_remainder.take() {
             self.observe_tick_child(&remainder, observer)?;
         }
@@ -311,7 +316,6 @@ impl Transport {
         Ok(forwarded)
     }
     fn read_child(&mut self, pty: &mut impl PtyIo) -> Result<Option<Vec<u8>>> {
-        #[cfg(test)]
         if let Some(bytes) = self.deferred_child_bytes.take() {
             return Ok(Some(bytes));
         }
@@ -357,26 +361,60 @@ impl Transport {
     }
     fn invalidate_input_drain(&mut self) {
         self.input_drain = None;
+        self.preview_turn = None;
         self.input_turn = self
             .input_turn
             .checked_add(1)
             .expect("input drain turn fits u64");
     }
+    fn forward_input(&mut self, pty: &mut impl PtyIo, limit: usize) -> Result<usize> {
+        let ends_in_escape = self.input.back() == Some(&ESC);
+        let written = write_pending(&mut self.input, limit, |bytes| pty.try_write(bytes))?;
+        if written > 0 {
+            self.escape_boundary =
+                (ends_in_escape && self.input.is_empty()).then(|| self.screen_seq());
+        }
+        if self.manual_queued && self.input.is_empty() {
+            self.manual_output_boundary = Some(self.screen_seq());
+            self.manual_queued = false;
+        }
+        Ok(written)
+    }
+
     fn retain_human(&mut self, bytes: Vec<u8>) {
         let classified = self.replies.feed(&bytes, self.clock.now());
+        self.manual_queued |= classified.manual > 0 || classified.pointer > 0;
         self.count_input(classified);
         self.input.extend(bytes);
     }
     fn expire_reply_prefix(&mut self) {
+        let lone_escape = self.replies.unclassified == [ESC];
         let classified = self.replies.expire(self.clock.now());
+        let expired_escape = lone_escape && classified.manual == 1;
         self.count_input(classified);
+        if expired_escape && let Some(boundary) = self.escape_boundary {
+            self.manual_output_boundary = Some(boundary);
+        }
     }
     fn close_outer(&mut self) {
         let classified = self.replies.finish();
         self.count_input(classified);
         self.outer_eof = true;
     }
+    pub(super) fn preview_screen_current(&self) -> bool {
+        self.terminal.child_output_seq == self.terminal.sequence
+            && self
+                .manual_output_boundary
+                .is_none_or(|boundary| self.terminal.child_output_seq > boundary)
+    }
+    pub(super) fn resize_generation(&self) -> u64 {
+        self.terminal.resize_seq
+    }
+
     fn count_input(&mut self, classified: Classified) {
+        if classified.manual > 0 || classified.pointer > 0 {
+            self.manual_output_boundary = Some(self.screen_seq());
+        }
         self.human_generation = self
             .human_generation
             .checked_add(u64::try_from(classified.manual).expect("manual byte count fits u64"))
@@ -389,6 +427,33 @@ impl Transport {
     pub(super) fn human_generation(&self) -> u64 {
         self.human_generation
     }
+
+    pub(super) fn set_preview_submit(&mut self, key: &[u8]) {
+        assert!(!key.is_empty());
+        assert_eq!(self.human_generation, 0);
+        self.replies.submit.key = key.to_vec();
+    }
+
+    pub(super) fn manual_submit_generation(&self) -> u64 {
+        self.replies.submit.generation
+    }
+
+    pub(super) fn manual_input_pending(&self) -> bool {
+        // A standalone Escape can close a native menu. Keep matching longer sequences
+        // across pauses, but let the editor resume after the child has redrawn.
+        let escape_resolved = self.replies.paste_start_matched == 1
+            && self.replies.submit.prefix == [ESC]
+            && self
+                .escape_boundary
+                .is_some_and(|seq| self.terminal.child_output_seq > seq);
+        self.outer_eof
+            || !self.input.is_empty()
+            || self.replies.pending()
+            || self.replies.paste_end_matched.is_some()
+            || (!escape_resolved
+                && (self.replies.paste_start_matched > 0 || !self.replies.submit.prefix.is_empty()))
+    }
+
     pub(super) fn pointer_generation(&self) -> u64 {
         self.pointer_generation
     }
@@ -469,6 +534,71 @@ impl Transport {
         )
     }
 
+    pub(super) fn preview_ready(
+        &mut self,
+        proof: &DrainedInput,
+        outer: &mut impl ByteInput,
+        pty: &mut impl PtyIo,
+        deadline: Instant,
+    ) -> Result<bool> {
+        self.preview_turn = None;
+        self.validate_permission(proof, deadline)?;
+        if self.manual_input_pending() || !self.preview_screen_current() {
+            return Ok(false);
+        }
+        let human = read_classified(
+            outer,
+            self.limits.input_bytes.min(self.limits.bytes_per_tick),
+        )
+        .map_err(io_error)?;
+        if !matches!(human, AvailableRead::WouldBlock) {
+            self.invalidate_input_drain();
+            match human {
+                AvailableRead::Data(bytes) => self.retain_human(bytes),
+                AvailableRead::Eof => self.close_outer(),
+                _ => {}
+            }
+            return Ok(false);
+        }
+        check_deadline(self.clock.now(), deadline)?;
+        let capacity =
+            (self.limits.display_bytes - self.display.len()).min(self.limits.bytes_per_tick);
+        let child = self.read_drain_child(pty, capacity)?;
+        if !matches!(child, AvailableRead::WouldBlock) {
+            self.invalidate_input_drain();
+            match child {
+                AvailableRead::Data(bytes) => self.deferred_child_bytes = Some(bytes),
+                AvailableRead::Eof => self.child_eof = true,
+                _ => {}
+            }
+            return Ok(false);
+        }
+        check_deadline(self.clock.now(), deadline)?;
+        self.preview_turn = Some(proof.turn);
+        Ok(true)
+    }
+
+    pub(super) fn write_preview(
+        &mut self,
+        proof: &DrainedInput,
+        pty: &mut impl PtyIo,
+        bytes: &[u8],
+        deadline: Instant,
+    ) -> Result<ProgrammaticWrite> {
+        self.validate_permission(proof, deadline)?;
+        ensure(
+            self.preview_turn == Some(proof.turn)
+                && !self.manual_input_pending()
+                && !bytes.is_empty(),
+            "preview requires a fresh readiness check and nonempty bytes",
+        )?;
+        self.invalidate_input_drain();
+        match pty.try_write(bytes) {
+            Ok(0) => Ok(ProgrammaticWrite::Pending),
+            result => Self::programmatic_result(result, bytes.len()),
+        }
+    }
+
     pub(super) fn write_programmatic(
         &mut self,
         pty: &mut impl PtyIo,
@@ -479,7 +609,6 @@ impl Transport {
         let effective = guard.begin_write(self, bytes, deadline)?;
         self.invalidate_input_drain();
         check_deadline(self.clock.now(), effective)?;
-        guard.check_park_expiry()?;
         guard.mark_io_possible();
         let result = pty.try_write(bytes);
         let recorded = guard.record_write_result(&result, bytes.len());
@@ -497,8 +626,18 @@ impl Transport {
         if !guard.deferred {
             check_deadline(self.clock.now(), effective)?;
         }
+        Self::programmatic_result(result, bytes.len())
+    }
+
+    fn programmatic_result(
+        result: io::Result<usize>,
+        requested: usize,
+    ) -> Result<ProgrammaticWrite> {
         match result {
-            Ok(count) if count == bytes.len() => Ok(ProgrammaticWrite::Complete { bytes: count }),
+            Ok(count) if count == requested => Ok(ProgrammaticWrite::Complete { bytes: count }),
+            Ok(count) if count > requested => {
+                Err(error("native input writer exceeded supplied bytes"))
+            }
             Ok(0) => Err(error("native input write returned zero bytes")),
             Ok(count) => Ok(ProgrammaticWrite::Partial { bytes: count }),
             Err(cause)
@@ -552,7 +691,6 @@ impl Transport {
     }
     pub(crate) fn discard_display_tail(&mut self) -> usize {
         self.invalidate_input_drain();
-        #[cfg(test)]
         if let Some(bytes) = self.deferred_child_bytes.take() {
             self.observation_fenced = true;
             self.display.extend(bytes);
@@ -652,9 +790,7 @@ impl Transport {
             }
             check_deadline(self.clock.now(), deadline)?;
             if remaining.manual > 0 && !self.input.is_empty() {
-                let written = write_pending(&mut self.input, remaining.manual, |bytes| {
-                    pty.try_write(bytes)
-                })?;
+                let written = self.forward_input(pty, remaining.manual)?;
                 remaining.manual -= written;
                 check_deadline(self.clock.now(), deadline)?;
             }
@@ -747,7 +883,6 @@ impl Transport {
         if capacity == 0 || self.child_eof {
             return Ok(AvailableRead::Skipped);
         }
-        #[cfg(test)]
         if let Some(mut bytes) = self.deferred_child_bytes.take() {
             assert!(!bytes.is_empty(), "prefetch retains positive child bytes");
             let rest = bytes.split_off(bytes.len().min(capacity));
@@ -806,6 +941,7 @@ const STRING_BODY_LIMIT: usize = 4096;
 
 const ESC: u8 = 0x1b;
 const BEL: u8 = 0x07;
+const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -846,7 +982,45 @@ pub(super) struct ReplyClassifier {
     state: State,
     pending: usize,
     last_byte: Option<Instant>,
+    paste_start_matched: usize,
     paste_end_matched: Option<usize>,
+    unclassified: Vec<u8>,
+    submit: ManualSubmit,
+}
+
+#[derive(Default)]
+struct ManualSubmit {
+    key: Vec<u8>,
+    prefix: Vec<u8>,
+    generation: u64,
+}
+
+impl ManualSubmit {
+    fn observe(&mut self, bytes: &[u8]) {
+        if self.key.is_empty() {
+            return;
+        }
+        let alternatives: &[&[u8]] = if self.key == b"\r" {
+            &[b"\x1b[13u", b"\x1b[13;1u", b"\x1b[27;1;13~"]
+        } else {
+            &[]
+        };
+        for &byte in bytes {
+            self.prefix.push(byte);
+            while !self.key.starts_with(&self.prefix)
+                && !alternatives.iter().any(|key| key.starts_with(&self.prefix))
+            {
+                self.prefix.remove(0);
+            }
+            if self.prefix == self.key || alternatives.contains(&self.prefix.as_slice()) {
+                self.generation = self
+                    .generation
+                    .checked_add(1)
+                    .expect("manual submits fit u64");
+                self.prefix.clear();
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -885,7 +1059,7 @@ impl ReplyClassifier {
     pub(super) fn expire(&mut self, now: Instant) -> Classified {
         let manual = match self.last_byte {
             Some(last) if now.saturating_duration_since(last) >= REPLY_PREFIX_BOUND => {
-                self.resolve_manual()
+                self.flush_manual()
             }
             _ => 0,
         };
@@ -893,7 +1067,13 @@ impl ReplyClassifier {
     }
 
     pub(super) fn finish(&mut self) -> Classified {
-        Classified::manual(self.resolve_manual())
+        Classified::manual(self.flush_manual())
+    }
+
+    fn flush_manual(&mut self) -> usize {
+        self.submit.observe(&self.unclassified);
+        self.unclassified.clear();
+        self.resolve_manual()
     }
 
     pub(super) fn pending(&self) -> bool {
@@ -906,20 +1086,42 @@ impl ReplyClassifier {
                 self.advance_paste(matched, byte);
                 Classified::manual(1)
             }
-            None => self.step(byte),
+            None => {
+                self.unclassified.push(byte);
+                let result = self.step(byte);
+                self.paste_start_matched =
+                    Self::delimiter_match(PASTE_START, self.paste_start_matched, byte);
+                if self.paste_start_matched == PASTE_START.len() {
+                    self.paste_start_matched = 0;
+                    self.paste_end_matched = Some(0);
+                    self.submit.prefix.clear();
+                } else if result.manual > 0 {
+                    self.submit.observe(&self.unclassified[..result.manual]);
+                }
+                if self.pending == 0 {
+                    self.unclassified.clear();
+                } else if result.manual > 0 {
+                    self.unclassified.drain(..result.manual);
+                }
+                result
+            }
         };
         self.last_byte = self.pending().then_some(now);
         classified
     }
 
-    fn advance_paste(&mut self, matched: usize, byte: u8) {
-        let matched = if byte == PASTE_END[matched] {
+    fn delimiter_match(delimiter: &[u8], matched: usize, byte: u8) -> usize {
+        if byte == delimiter[matched] {
             matched + 1
         } else if byte == ESC {
             1
         } else {
             0
-        };
+        }
+    }
+
+    fn advance_paste(&mut self, matched: usize, byte: u8) {
+        let matched = Self::delimiter_match(PASTE_END, matched, byte);
         self.paste_end_matched = (matched < PASTE_END.len()).then_some(matched);
     }
 
@@ -1036,9 +1238,6 @@ impl ReplyClassifier {
         }
         if is_csi_reply(parameters, final_byte) {
             return Classified::default();
-        }
-        if parameters == b"200" && final_byte == b'~' {
-            self.paste_end_matched = Some(0);
         }
         Classified::manual(length)
     }
@@ -1241,30 +1440,8 @@ impl TerminalState {
         Self::replay_rows(capture, 0..capture.rows)
     }
 
-    pub(crate) fn replay_director(
-        frame: &crate::multiplexer::DirectorScreenCapture,
-    ) -> Result<ScreenSnapshot> {
-        let capture = &frame.screen;
-        let covered = frame.first_row..frame.end_row;
-        let reported_rows = capture.body.lines().count();
-        let row_count = usize::from(frame.end_row.saturating_sub(frame.first_row));
-        let whole_with_blank_tail = covered == (0..capture.rows)
-            && capture.cursor.is_none()
-            && capture.alternate_screen.is_none();
-        if covered.is_empty()
-            || covered.end != capture.rows
-            || reported_rows > row_count
-            || (!whole_with_blank_tail && reported_rows != row_count)
-            || capture
-                .cursor
-                .is_some_and(|(row, col)| !covered.contains(&row) || col > capture.cols)
-        {
-            return Err(error("inconsistent Director screen row coverage"));
-        }
-        Self::replay_rows(capture, covered)
-    }
-
-    fn replay_rows(
+    #[cfg(test)]
+    pub(crate) fn replay_rows(
         capture: &crate::multiplexer::ScreenCapture,
         covered_rows: std::ops::Range<u16>,
     ) -> Result<ScreenSnapshot> {
@@ -1584,7 +1761,7 @@ mod tests {
     }
 
     mod capture_replay {
-        use crate::multiplexer::{DirectorScreenCapture, ScreenCapture};
+        use crate::multiplexer::ScreenCapture;
         use crate::runtime::transport::*;
 
         fn capture(
@@ -1604,63 +1781,6 @@ mod tests {
 
         fn rows_of(snapshot: &ScreenSnapshot) -> Vec<String> {
             snapshot.screen.rows(0, snapshot.cols).collect()
-        }
-
-        #[test]
-        fn a_director_suffix_preserves_physical_rows_and_absolute_cursor() {
-            let frame = DirectorScreenCapture {
-                screen: capture(
-                    (7, 20),
-                    Some((5, 7)),
-                    Some(true),
-                    "\x1b[2mfirst covered row\x1b[0m\n\nlast painted row\n\n",
-                ),
-                first_row: 3,
-                end_row: 7,
-            };
-            let snapshot = TerminalState::replay_director(&frame).unwrap();
-            assert_eq!((snapshot.rows, snapshot.cols), (7, 20));
-            assert_eq!(snapshot.covered_rows, 3..7);
-            assert_eq!(
-                rows_of(&snapshot),
-                ["", "", "", "first covered row", "", "last painted row", ""]
-            );
-            assert!(snapshot.screen.cell(3, 0).unwrap().dim());
-            assert_eq!(snapshot.cursor, Some((5, 7)));
-            assert_eq!(snapshot.screen.cursor_position(), (5, 7));
-            assert_eq!(snapshot.alternate_screen, Some(true));
-        }
-
-        #[test]
-        fn a_whole_herdr_director_read_establishes_its_blank_tail() {
-            let frame = DirectorScreenCapture {
-                screen: capture((5, 5), None, None, "\r\n12345678界\r\n\r\nend\r\n"),
-                first_row: 0,
-                end_row: 5,
-            };
-            let snapshot = TerminalState::replay_director(&frame).unwrap();
-            assert_eq!((snapshot.rows, snapshot.cols), (5, 10));
-            assert_eq!(snapshot.covered_rows, 0..5);
-            assert_eq!(rows_of(&snapshot), ["", "12345678界", "", "end", ""]);
-            assert_eq!(snapshot.cursor, None);
-            assert_eq!(snapshot.alternate_screen, None);
-        }
-
-        #[test]
-        fn director_replay_rejects_inconsistent_physical_coverage() {
-            for (name, first_row, end_row, body) in [
-                ("reversed bounds", 5, 4, ""),
-                ("beyond viewport", 3, 7, "\n\n\n\n"),
-                ("missing suffix row", 3, 6, "first\n\n"),
-                ("extra suffix row", 3, 6, "first\n\n\nextra\n"),
-            ] {
-                let frame = DirectorScreenCapture {
-                    screen: capture((6, 20), Some((5, 2)), Some(false), body),
-                    first_row,
-                    end_row,
-                };
-                assert!(TerminalState::replay_director(&frame).is_err(), "{name}");
-            }
         }
 
         #[test]
@@ -2310,6 +2430,184 @@ mod tests {
             assert!(drain_transport.take_input_drain().is_some());
             assert!(drain_transport.take_input_drain().is_none());
         });
+    }
+
+    #[test]
+    fn preview_final_readiness_preserves_late_input_and_consumes_authority_once() {
+        with_harness(|h| {
+            for (name, outer, child, ready) in [
+                ("quiet", "", "", true),
+                ("manual key", "\r", "", false),
+                ("redraw", "", "dialog", false),
+                ("both", "draft", "dialog", false),
+            ] {
+                let mut transport = h.transport(64, 64, 64);
+                h.seal(&mut transport);
+                let proof = transport.take_input_drain().unwrap();
+                let mut human = FakeInput::new(outer.as_bytes(), 64);
+                let mut pty = FakePty::new(child.as_bytes(), 64);
+                assert_eq!(
+                    transport
+                        .preview_ready(&proof, &mut human, &mut pty, h.until)
+                        .unwrap(),
+                    ready,
+                    "{name}"
+                );
+                let outcome = transport.write_preview(&proof, &mut pty, b"\r", h.until);
+                assert_eq!(
+                    matches!(outcome, Ok(ProgrammaticWrite::Complete { bytes: 1 })),
+                    ready,
+                    "{name}"
+                );
+                assert!(
+                    transport
+                        .write_preview(&proof, &mut pty, b"\r", h.until)
+                        .is_err(),
+                    "{name}"
+                );
+                one_tick(&mut transport, &mut human, &mut pty);
+                assert_eq!(
+                    pty.written,
+                    if ready { b"\r" } else { outer.as_bytes() },
+                    "{name}"
+                );
+                assert_eq!(transport.snapshot().screen.contents(), child, "{name}");
+            }
+        });
+    }
+
+    #[test]
+    fn previews_require_child_output_after_the_last_forwarded_key_and_resize() {
+        with_harness(|h| {
+            let mut transport = h.transport(64, 64, 64);
+            let mut human = FakeInput::new(b"x", 1);
+            let mut pty = FakePty::new(b"old screen", 64);
+            pty.blocked = true;
+            one_tick(&mut transport, &mut human, &mut pty);
+            pty.blocked = false;
+            one_tick(&mut transport, &mut human, &mut pty);
+            assert_eq!(pty.written, b"x");
+            assert!(!transport.preview_screen_current());
+            pty.output.chunks.push_back(b"draft".to_vec());
+            one_tick(&mut transport, &mut human, &mut pty);
+            assert!(transport.preview_screen_current());
+            transport
+                .resize(&mut pty, TerminalSize { rows: 29, cols: 97 })
+                .unwrap();
+            assert!(!transport.preview_screen_current());
+            pty.output.chunks.push_back(b"resized".to_vec());
+            one_tick(&mut transport, &mut human, &mut pty);
+            assert!(transport.preview_screen_current());
+        });
+    }
+
+    #[test]
+    fn a_menu_escape_allows_previews_after_reply_expiry_and_redraw() {
+        for sequence in ["\x1b", "\x1b[", "\x1b[20", "\x1b[13;"] {
+            let mut transport = transport();
+            transport.set_preview_submit(b"\r");
+            let mut pty = FakePty::new(b"", 64);
+            let mut input = FakeInput::new(sequence.as_bytes(), 64);
+            one_tick(&mut transport, &mut input, &mut pty);
+            assert!(transport.manual_input_pending());
+            pty.output.chunks.push_back(b"editor".to_vec());
+            one_tick(&mut transport, &mut input, &mut pty);
+            transport.backdate_reply_prefix(REPLY_PREFIX_BOUND);
+            one_tick(&mut transport, &mut input, &mut pty);
+            assert_eq!(
+                transport.manual_input_pending(),
+                sequence != "\x1b",
+                "{sequence:?}"
+            );
+            if sequence == "\x1b" {
+                assert!(transport.preview_screen_current());
+            }
+        }
+    }
+
+    #[test]
+    fn preview_monitor_distinguishes_submit_keys_from_paste_and_replies() {
+        let mut transport = transport();
+        transport.set_preview_submit(b"\r");
+        let mut pty = FakePty::new(b"", 1);
+        for (chunk, pending, submits) in [
+            ("\x1b[20", true, 0),
+            ("0~", true, 0),
+            ("first\r\n", true, 0),
+            ("", true, 0),
+            ("second\r\x1b[2", true, 0),
+            ("01~", false, 0),
+            ("\x1b[1;3R", false, 0),
+            ("\r", false, 1),
+            ("\x1b[13;", true, 1),
+            ("1u", false, 2),
+            ("\x1b[27;1;13~", false, 3),
+        ] {
+            one_tick(
+                &mut transport,
+                &mut FakeInput::new(chunk.as_bytes(), 1),
+                &mut pty,
+            );
+            assert_eq!(transport.manual_input_pending(), pending, "{chunk:?}");
+            assert_eq!(transport.manual_submit_generation(), submits, "{chunk:?}");
+        }
+    }
+
+    #[test]
+    fn preview_paste_and_submit_sequences_survive_pauses_beyond_reply_expiry() {
+        let now = Instant::now();
+        for (key, input) in [
+            (b"\r".as_slice(), PASTE_START),
+            (b"\r", b"\x1b[13;1u"),
+            (b"\x1b[42~", b"\x1b[42~"),
+        ] {
+            for split in 1..input.len() {
+                let mut transport = transport();
+                transport.set_preview_submit(key);
+                transport.replies.feed(&input[..split], now);
+                let later = now + Duration::from_secs(2);
+                transport.replies.expire(later);
+                assert!(transport.manual_input_pending(), "{input:?} at {split}");
+                transport.replies.feed(&input[split..], later);
+                if input == PASTE_START {
+                    transport.replies.feed(b"[cafleet #123]\r", later);
+                    assert!(transport.manual_input_pending());
+                    for &byte in PASTE_END {
+                        assert!(transport.manual_input_pending());
+                        transport.replies.feed(&[byte], later);
+                        transport.replies.expire(later + Duration::from_secs(2));
+                    }
+                    assert_eq!(transport.manual_submit_generation(), 0);
+                } else {
+                    assert_eq!(transport.manual_submit_generation(), 1);
+                }
+                assert!(!transport.manual_input_pending(), "{input:?} at {split}");
+            }
+        }
+    }
+
+    #[test]
+    fn profile_submit_sequence_spans_reads_and_ignores_terminal_replies() {
+        let mut transport = transport();
+        transport.set_preview_submit(b"xyx");
+        let mut pty = FakePty::new(b"", 1);
+        for (chunk, pending, submits) in [
+            ("\r", false, 0),
+            ("xx", true, 0),
+            ("\x1b[1;3R", true, 0),
+            ("y", true, 0),
+            ("x", false, 1),
+            ("\x1b[200~xyx\x1b[201~", false, 1),
+            ("xyx", false, 2),
+        ] {
+            one_tick(
+                &mut transport,
+                &mut FakeInput::new(chunk.as_bytes(), 1),
+                &mut pty,
+            );
+            assert_eq!(transport.manual_input_pending(), pending, "{chunk:?}");
+            assert_eq!(transport.manual_submit_generation(), submits, "{chunk:?}");
+        }
     }
 
     #[test]
