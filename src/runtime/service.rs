@@ -7217,25 +7217,29 @@ mod tests {
 
         #[test]
         fn a_rejected_event_degrades_without_a_gap_and_the_held_preview_is_delivered() {
-            const REJECTED: Scenario = Scenario {
-                name: "rejected opening",
-                screen: IDLE,
-                redraw: Some(IDLE),
-                interrupt: None,
-                steps: &[
-                    Step::Arm(REJECT_OPENING),
-                    Step::Screen(APPROVAL),
-                    Step::Run(Duration::from_secs(1)),
-                    Step::Message("preview held by the rejected form"),
-                    Step::Run(Duration::from_secs(1)),
-                    Step::Screen(IDLE),
-                    Step::Run(Duration::from_secs(5)),
-                ],
-                events: &["runner_degraded", "runner_degraded"],
-            };
-            let mut runner = REJECTED.run();
-            let body = "preview held by the rejected form";
-            let line = runner.message_line(body);
+            use crate::broker::MessageStatus;
+            use crate::runtime::writer::test_support::yield_until;
+
+            const BODY: &str = "preview held by the rejected form";
+            let mut runner = Runner::new(IDLE, Some(IDLE));
+            runner.settle();
+            runner.step(Step::Arm(REJECT_OPENING));
+            runner.step(Step::Screen(APPROVAL));
+            runner.run_for(Duration::from_secs(1));
+            runner.step(Step::Message(BODY));
+            runner.run_for(Duration::from_secs(1));
+            assert!(runner.child.written.is_empty());
+            assert_eq!(runner.message_status(BODY), MessageStatus::Queued);
+
+            runner.step(Step::Screen(IDLE));
+            // Skipping idle turns can outrun the writer's separate diagnostic commit.
+            yield_until(|| {
+                runner.turn();
+                !runner.child.written.is_empty()
+            });
+            runner.run_for(SWEEP_WINDOW);
+            runner.settle();
+            assert_eq!(runner.event_kinds(), ["runner_degraded", "runner_degraded"]);
             let rejected: Vec<_> = runner
                 .payloads("runner_degraded")
                 .into_iter()
@@ -7249,11 +7253,9 @@ mod tests {
             assert_eq!(status.diagnostic, None, "{status:?}");
             assert_eq!(status.gap_count, 0, "{status:?}");
             assert_eq!(runner.controller.status().gap_count, 0);
+            let line = runner.message_line(BODY);
             assert_eq!(runner.typed(&line), 1, "the held preview is typed once");
-            assert_eq!(
-                runner.message_status(body),
-                crate::broker::MessageStatus::Sent
-            );
+            assert_eq!(runner.message_status(BODY), MessageStatus::Sent);
             runner.finish();
         }
     }
