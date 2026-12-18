@@ -3103,8 +3103,9 @@ mod tests {
                 .iter()
                 .filter(|row| row_name(row).starts_with("member."))
                 .collect::<Vec<_>>();
-            assert_eq!(rows.len(), 4, "{rows:?}");
-            for ((member, run), pair) in runs.into_iter().zip(rows.chunks_exact(2)) {
+            assert_eq!(rows.len(), runs.len() * 2, "{rows:?}");
+            let (pairs, _) = rows.as_chunks::<2>();
+            for ((member, run), pair) in runs.into_iter().zip(pairs) {
                 assert!(
                     pair[0].starts_with(&format!(
                         "error member.{member}.runtime: run={run} health probe failed: runner control: reply {member};"
