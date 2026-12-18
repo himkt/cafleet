@@ -548,6 +548,60 @@ mod tests {
 
     mod worker {
         use crate::runtime::writer::tests::*;
+
+        fn writer_channel() -> (EventWriter, mpsc::Receiver<Box<ObservedTransition>>) {
+            let (sender, receiver) = mpsc::sync_channel(64);
+            let mailbox = Mailbox::default();
+            let writer = EventWriter {
+                sender,
+                diagnostics: mailbox.diagnostics.clone(),
+                mailbox: Arc::new(Mutex::new(mailbox)),
+                thread: None,
+                clock: clock(),
+            };
+            (writer, receiver)
+        }
+
+        #[test]
+        fn writer_sends_the_original_transition_allocations() {
+            let (writer, receiver) = writer_channel();
+            let run = crate::runtime::test_support::Fixture::new().run;
+            let mut stamps = Vec::new();
+            for sequence in 1..=64 {
+                let original = run_transition(&run, sequence);
+                stamps.push((sequence, original.observed_at.as_ptr()));
+                writer.try_submit(original).unwrap();
+            }
+            let mut copies = 0;
+            for (sequence, stamp) in stamps {
+                let received = receiver.try_recv().unwrap();
+                assert_eq!(*received, run_transition(&run, sequence));
+                copies += usize::from(received.observed_at.as_ptr() != stamp);
+            }
+            assert_eq!(copies, 0, "timestamp copies across 64 accepted transitions");
+            let state = writer.mailbox.lock().unwrap();
+            assert_eq!((state.pending, state.last_sequence), (64, 64));
+        }
+
+        #[test]
+        fn writer_returns_the_original_on_disconnect_without_advancing_the_sequence() {
+            let (writer, receiver) = writer_channel();
+            drop(receiver);
+            let run = crate::runtime::test_support::Fixture::new().run;
+            let original = run_transition(&run, 1);
+            let stamp = original.observed_at.as_ptr();
+            let retained = writer.try_submit(original).unwrap_err();
+            assert_eq!(retained.reason, RetainReason::ChannelFull);
+            assert_eq!(
+                retained.cause.message(),
+                "runtime observation channel is full or unavailable"
+            );
+            assert_eq!(retained.transition.observed_at.as_ptr(), stamp);
+            assert_eq!(retained.transition, run_transition(&run, 1));
+            let state = writer.mailbox.lock().unwrap();
+            assert_eq!((state.pending, state.last_sequence, state.gaps), (0, 0, 1));
+        }
+
         #[test]
         fn writer_worker_receive_stall_pins_64_channel_slots_and_returns_the_failed_original() {
             let clock = clock();
@@ -561,24 +615,31 @@ mod tests {
                 assert!(writer.try_submit(transition(&fixture, sequence)).is_ok());
             }
             let original = transition(&fixture, 65);
+            let stamp = original.observed_at.as_ptr();
             let rejected = writer
-                .try_submit(original.clone())
+                .try_submit(original)
                 .expect_err("channel pressure returns the original");
-            assert_eq!(rejected.transition, original);
-            assert!(
-                matches!(rejected.reason, RetainReason::ChannelFull),
-                "{:?}",
-                rejected.reason
+            assert_eq!(rejected.transition.observed_at.as_ptr(), stamp);
+            assert_eq!(rejected.transition, transition(&fixture, 65));
+            assert_eq!(rejected.reason, RetainReason::ChannelFull);
+            assert_eq!(
+                rejected.cause.message(),
+                "runtime observation channel is full or unavailable"
             );
             let status = writer.status();
             assert_eq!(status.pending_count, 64);
-            assert!(status.diagnostic.is_some());
-            assert!(status.gap_count > 0);
+            assert_eq!(
+                status.diagnostic.as_deref(),
+                Some(rejected.cause.message().as_ref())
+            );
+            assert_eq!(status.gap_count, 1);
             assert_eq!(committed(&fixture), 0);
             drop(release);
             yield_until(|| writer.status().pending_count == 0);
             assert_eq!(committed(&fixture), 64);
-            assert_eq!(writer.finish(until(&clock)).0, 0);
+            writer.try_submit(rejected.transition).unwrap();
+            assert_eq!(writer.finish(until(&clock)), (0, 0));
+            assert_eq!(committed(&fixture), 65);
         }
 
         #[test]
@@ -988,9 +1049,17 @@ mod tests {
                 "the transient cause takes the ordinary path: {held:?}"
             );
             assert_eq!(committed(&fixture), 0, "the retry waits for its backoff");
+            hooks.wait(WriterBoundary::Flush, 1);
+            REJECT_COVERAGE_UNKNOWN.clear(&mut fixture.fixture.conn);
+            writer.try_submit(transition(&fixture, 2)).unwrap();
+            assert_eq!(writer.status().pending_count, 2);
             clock.advance(Duration::from_millis(100));
-            yield_until(|| committed(&fixture) == 1 && writer.status().pending_count == 0);
+            yield_until(|| committed(&fixture) == 2 && writer.status().pending_count == 0);
             assert_rejection(&event_at(&fixture, 1), &rejected);
+            assert_eq!(
+                event_at(&fixture, 2).kind,
+                RuntimeEventKind::CoverageUnknown
+            );
             assert_eq!(writer.status().diagnostic, None);
             assert_eq!(writer.finish(until(&clock)).0, 0);
         }

@@ -265,6 +265,61 @@ mod tests {
     }
 
     #[test]
+    fn restore_merges_repeats_before_evicting_the_oldest_from_a_full_buffer() {
+        let diagnostics = RunnerDiagnostics::default();
+        let source = RunnerDiagnosticSource::Observation;
+        let mut drained = vec![
+            entry(source, "oldest", 1, 2, 2),
+            entry(source, "retained", 10, 20, 2),
+        ];
+        let others = (21..=50).map(|i| entry(source, &format!("entry {i}"), i, i, 1));
+        drained.extend(others.clone());
+        diagnostics.record(source, "new", &at(51));
+        diagnostics.record(source, "oldest", &at(52));
+        diagnostics.record(source, "retained", &at(5));
+        diagnostics.restore(drained, 4);
+
+        let mut expected = vec![entry(source, "retained", 5, 20, 3)];
+        expected.extend(others);
+        expected.push(entry(source, "new", 51, 51, 1));
+        assert_eq!(diagnostics.drain(), (expected, 7));
+    }
+
+    #[test]
+    fn restore_reuses_both_timestamp_allocations_for_an_interior_repeat() {
+        let diagnostics = RunnerDiagnostics::default();
+        let source = RunnerDiagnosticSource::Observation;
+        let original = entry(source, "repeat", 1, 3, 2);
+        let first = original.first_at.as_ptr();
+        let last = original.last_at.as_ptr();
+        diagnostics.record(source, "repeat", &at(2));
+        diagnostics.restore(vec![original], 0);
+        let (entries, dropped) = diagnostics.drain();
+        assert_eq!(dropped, 0);
+        assert_eq!(entries, [entry(source, "repeat", 1, 3, 3)]);
+        let copies = usize::from(entries[0].first_at.as_ptr() != first)
+            + usize::from(entries[0].last_at.as_ptr() != last);
+        assert_eq!(copies, 0, "copies of retained timestamps");
+    }
+
+    #[test]
+    #[should_panic(expected = "runner diagnostic count overflow")]
+    fn restore_checks_the_merged_occurrence_count() {
+        let diagnostics = RunnerDiagnostics::default();
+        let source = RunnerDiagnosticSource::Observation;
+        diagnostics.record(source, "repeat", &at(3));
+        diagnostics.restore(vec![entry(source, "repeat", 1, 2, i64::MAX)], 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "dropped diagnostic count overflow")]
+    fn restore_checks_the_combined_dropped_count() {
+        let diagnostics = RunnerDiagnostics::default();
+        diagnostics.restore(Vec::new(), u64::MAX);
+        diagnostics.restore(Vec::new(), 1);
+    }
+
+    #[test]
     fn clones_share_one_buffer() {
         let diagnostics = RunnerDiagnostics::default();
         let writer_side = diagnostics.clone();

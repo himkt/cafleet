@@ -9574,6 +9574,117 @@ mod tests {
         }
 
         #[test]
+        fn controller_diagnoses_each_crossing_below_the_selected_profile_minimum() {
+            let mut fixture = WriterFixture::new();
+            configure(&mut fixture);
+            let catalog = ProfileCatalog::bundled();
+            let (min_rows, min_columns) = catalog
+                .composer_minimum(crate::coding_agent::CodingAgent::Codex)
+                .unwrap();
+            let mut controller = ObservationController::new(&fixture.fixture.run, catalog).unwrap();
+            let mut writer = fixture.start().unwrap();
+            let clock = fixture_clock();
+            let mut terminal = TerminalState::new(TerminalSize {
+                rows: min_rows - 1,
+                cols: min_columns,
+            })
+            .unwrap();
+            controller
+                .observer(&writer, &clock)
+                .observe(&terminal.snapshot())
+                .unwrap();
+            assert_eq!(controller.health(&writer).geometry, None);
+            assert!(!controller.diagnostics.pending());
+            let child = TestChild::spawn(std::path::Path::new("/bin/cat"), &[]);
+            running(&mut fixture, &child.identity());
+            controller
+                .started(&fixture.fixture.run, &terminal.snapshot(), &writer, &clock)
+                .unwrap();
+            let cases = [
+                ("at minimum", min_rows, min_columns, false, false),
+                ("short", min_rows - 1, min_columns, true, true),
+                ("still below", min_rows, min_columns - 1, true, false),
+                ("recovered", min_rows, min_columns, false, false),
+                ("narrow", min_rows, min_columns - 1, true, true),
+            ];
+            for (name, rows, columns, below_minimum, diagnose) in cases {
+                terminal
+                    .resize(TerminalSize {
+                        rows,
+                        cols: columns,
+                    })
+                    .unwrap();
+                controller
+                    .observer_for(&writer, &clock, ObservationPhase::Resize)
+                    .observe(&terminal.snapshot())
+                    .unwrap();
+                let expected = PaneGeometry {
+                    rows,
+                    columns,
+                    min_rows,
+                    min_columns,
+                    below_minimum,
+                };
+                assert_eq!(
+                    controller.health(&writer).geometry,
+                    Some(expected),
+                    "{name}"
+                );
+                let (entries, dropped) = controller.diagnostics.drain();
+                assert_eq!(dropped, 0, "{name}");
+                assert_eq!(entries.len(), usize::from(diagnose), "{name}");
+                if diagnose {
+                    assert_eq!(entries[0].count, 1, "{name}");
+                    assert_eq!(
+                        entries[0].message,
+                        format!(
+                            "observation: pane {rows}x{columns} below the codex minimum {min_rows}x{min_columns}"
+                        ),
+                        "{name}"
+                    );
+                }
+            }
+            assert_eq!(writer.finish(deadline()), (0, 0));
+        }
+
+        #[test]
+        fn controller_orders_plans_for_the_observed_rule_independently_of_declaration_order() {
+            use crate::coding_agent::catalog::test_support::{inspection_fixture_definition, load};
+
+            let mut definition = inspection_fixture_definition();
+            definition["codex"]["profile"]["capabilities"]["answers"]
+                .as_array_mut()
+                .unwrap()
+                .reverse();
+            let catalog = load(&definition).unwrap();
+            let mut fixture = WriterFixture::new();
+            configure(&mut fixture);
+            let mut writer = fixture.start().unwrap();
+            let clock = fixture_clock();
+            let (mut controller, _child, mut terminal) =
+                started_controller(&mut fixture, &writer, &clock, &catalog);
+            terminal.feed(&form("write disposable.txt")).unwrap();
+            controller
+                .observer(&writer, &clock)
+                .observe(&terminal.snapshot())
+                .unwrap();
+            clock.set_elapsed(Duration::from_millis(100));
+            controller
+                .poll(&terminal.snapshot(), &writer, &clock)
+                .unwrap();
+            let request = controller.current_request().unwrap();
+            let plans = request
+                .answer_matches
+                .iter()
+                .map(|answer| answer.plan().capability().answer_rule_id())
+                .collect::<Vec<_>>();
+            assert_eq!(plans, ["inspection-allow-plan", "inspection-deny-plan"]);
+            assert_eq!(controller.unplanned_question_episode(), None);
+            assert_eq!(controller.health(&writer).geometry, None);
+            assert_eq!(writer.finish(deadline()), (0, 0));
+        }
+
+        #[test]
         fn controller_quiet_poll_opens_one_episode_with_the_unchanged_parser_sequence() {
             let mut fixture = WriterFixture::new();
             configure(&mut fixture);

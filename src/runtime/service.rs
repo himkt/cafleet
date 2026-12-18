@@ -5604,6 +5604,34 @@ mod tests {
         }
 
         #[test]
+        fn member_preview_adds_one_frame_to_a_quiet_observation_turn() {
+            use crate::runtime::transport::test_support::SNAPSHOT_COUNT;
+
+            let mut runner = Runner::message_runner(Paint::Whole);
+            SNAPSHOT_COUNT.set(0);
+            runner.turn();
+            let poll = SNAPSHOT_COUNT.get();
+            assert_eq!(poll, 1);
+
+            runner.step(Step::Message(BODY));
+            runner.clock.advance(Duration::from_secs(1));
+            SNAPSHOT_COUNT.set(0);
+            runner.turn();
+            let admission = SNAPSHOT_COUNT.get();
+            let literal = runner.message_line(BODY);
+            assert_eq!(runner.child.written, literal.as_bytes());
+            assert_eq!(runner.message_status(BODY), Sent);
+
+            runner.turn();
+            runner.clock.advance(Duration::from_secs(1));
+            SNAPSHOT_COUNT.set(0);
+            runner.turn();
+            let staged = SNAPSHOT_COUNT.get();
+            assert_eq!(runner.child.written, format!("{literal}\r").as_bytes());
+            assert_eq!((admission, staged), (poll + 1, poll + 1));
+        }
+
+        #[test]
         fn a_staged_enter_runs_between_inbox_sweeps() {
             let mut runner = staged(Paint::Empty);
             let literal = runner.message_line(BODY);
