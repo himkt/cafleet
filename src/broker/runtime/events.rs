@@ -1589,7 +1589,12 @@ mod tests {
             (message.from_member_id, message.to_member_id),
             (fixture.member, fixture.director)
         );
-        assert_eq!(message.status, crate::broker::MessageStatus::InputRequired);
+        assert_eq!(message.status, crate::broker::MessageStatus::Queued);
+        assert_eq!(message.status_timestamp, message.created_at);
+        assert_eq!(
+            crate::broker::messaging::oldest_queued_message(&reader, fixture.director).unwrap(),
+            Some(message.clone())
+        );
         assert_eq!(payload, event.payload_json);
         for (key, id) in [
             ("event_id", event.event_id),

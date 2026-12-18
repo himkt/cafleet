@@ -165,7 +165,7 @@ impl MessageRecord {
             from_member_id: from,
             to_member_id: to,
             created_at: Self::FIXTURE_STAMP.into(),
-            status: MessageStatus::InputRequired,
+            status: MessageStatus::Queued,
             status_timestamp: Self::FIXTURE_STAMP.into(),
             text: text.into(),
         }

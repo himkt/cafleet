@@ -155,6 +155,37 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn message_json_preserves_the_queue_state_timestamp_and_literal_body() {
+        use crate::broker::{MessageRecord, MessageStatus};
+
+        for (status, stored) in [
+            (MessageStatus::Queued, "queued"),
+            (MessageStatus::Sent, "sent"),
+            (MessageStatus::ManualOnly, "manual_only"),
+            (MessageStatus::Completed, "completed"),
+        ] {
+            let row = MessageRecord {
+                status,
+                status_timestamp: "2026-12-18T00:00:02+00:00".into(),
+                ..MessageRecord::fixture(42, 7, 9, "日本語\nsecond line\u{1b}")
+            };
+            assert_eq!(
+                super::message(&row),
+                json!({
+                    "message_id": 42,
+                    "from_member_id": 7,
+                    "to_member_id": 9,
+                    "created_at": MessageRecord::FIXTURE_STAMP,
+                    "status_state": stored,
+                    "status_timestamp": "2026-12-18T00:00:02+00:00",
+                    "text": "日本語\nsecond line\u{1b}",
+                }),
+                "{stored}"
+            );
+        }
+    }
+
+    #[test]
     fn member_press_json_is_the_canonical_acknowledgment_without_effect_counts() {
         let keys = crate::multiplexer::PressKeys::parse(&["cTrL+A".into(), ";".into()]).unwrap();
         let value = crate::runtime::KeyAcknowledgment {

@@ -1826,7 +1826,7 @@ mod tests {
     #[test]
     fn refused_wal_databases_and_sidecars_remain_byte_identical_with_a_held_reader() {
         for mutation in [
-            "PRAGMA application_id=42",
+            "PRAGMA application_id=1128351297",
             "UPDATE cafleet_database SET cafleet_version='0.0.0'",
         ] {
             let home = tempfile::tempdir().unwrap();
