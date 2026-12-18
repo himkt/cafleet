@@ -1,7 +1,7 @@
 # Repository simplification
 
 **Status**: In Progress
-**Progress**: 20/44 tasks complete
+**Progress**: 22/44 tasks complete
 **Last Updated**: 2026-12-18
 
 ## Overview
@@ -155,8 +155,8 @@ Repeat with bundled SQLite, the complete §8 schema, foreign keys and file-backe
 
 ### Step 14: Narrow build work
 
-- [ ] In `build.rs`, watch the roots passed to table generation and SPEC. Verify visible additions and removals, nested dot exclusions, exact SQL regeneration and profile-only recompilation via `include_str!` in a disposable tree. Keep the Markdown fence parser and installation manifests. <!-- completed: -->
-- [ ] Express the CI matrix as task × runner. Compare expanded jobs, cache keys, Linux formatting and test flags. Reuse archive names for packaging and upload in the release workflow. Dry-run target names and tar contents and simulate a failed second upload with publication blocked. Preserve permissions, draft and publication gates. <!-- completed: -->
+- [x] In `build.rs`, watch the roots passed to table generation and SPEC. Verify visible additions and removals, nested dot exclusions, exact SQL regeneration and profile-only recompilation via `include_str!` in a disposable tree. Keep the Markdown fence parser and installation manifests. <!-- completed: 2026-12-18T22:04 -->
+- [x] Express the CI matrix as task × runner. Compare expanded jobs, cache keys, Linux formatting and test flags. Reuse archive names for packaging and upload in the release workflow. Dry-run target names and tar contents and simulate a failed second upload with publication blocked. Preserve permissions, draft and publication gates. <!-- completed: 2026-12-18T22:04 -->
 
 ### Step 15: Evaluate experiments and verify the complete change
 
@@ -181,3 +181,9 @@ Compared with `35ee2fdd`, using UTF-8 bytes summed over the same tracked paths.
 Compared the SQL, ordered vectors, numbered headings, model catalogs and preset frontmatter directly. Checked message recovery, permission handling and setup against the CLI and focused tests. Walked the installed instructions across loaders, database choices and role prompts. Split reviewer scans returned the same 218 distinct matches as a single scan.
 
 With the pinned site tools, a disposable broken page link failed the production build. Compared identical content before and after delegating layout to Rspress. Headless Chrome reported matching hero, video and footer rectangles at widths 390, 999, 1000, 1001 and 1440 px. Checked rendered Markdown, literal table pipes, route targets and fragments.
+
+### Steps 6–7
+
+The exact-width exec fixture first failed by predicting two rows for a one-row literal. The corrected fit check passed the catalog, JSON and reply selections (235 tests). Nested identity mutations decoded before the expected refusal. The isolated PID, lock and health cases kept the original owner. Artifact and recovery selections passed 65 tests, and rollback and rejection selections passed 93.
+
+The profile accessor had 21 call sites, including 18 read-only uses that cloned the entire tree. Its borrowed return eliminates those clones. The replay selection passed 379 tests. Seven new recorder cases passed against both implementations with a fixed clock. All 13 capture tests passed on both runs. The real PTY and fault checks included shutdown drainage and queued results. A separate controller injection checked loss after exit. Focused selections passed for service and diagnostics (106), doctor and database fixtures (101) and broker registration (116). These selections overlap. Private socket cases required a host run after sandbox denials.

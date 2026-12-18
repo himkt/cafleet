@@ -4,7 +4,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn main() {
-    println!("cargo:rerun-if-changed=assets");
     println!("cargo:rerun-if-changed=SPEC.md");
 
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set by cargo");
@@ -145,8 +144,6 @@ fn schema_sql(spec: &str) -> String {
     sql
 }
 
-/// Collect every file under `dir` as a `/`-separated path relative to `root`,
-/// skipping hidden entries and interpreter caches.
 fn walk(root: &Path, dir: &Path, paths: &mut Vec<String>) {
     let entries =
         fs::read_dir(dir).unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()));
@@ -154,7 +151,7 @@ fn walk(root: &Path, dir: &Path, paths: &mut Vec<String>) {
         let entry = entry.unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()));
         let name = entry.file_name();
         let name = name.to_str().expect("embedded file names are UTF-8");
-        if is_excluded(name) {
+        if name.starts_with('.') {
             continue;
         }
         let path = entry.path();
@@ -173,13 +170,8 @@ fn walk(root: &Path, dir: &Path, paths: &mut Vec<String>) {
     }
 }
 
-fn is_excluded(name: &str) -> bool {
-    name.starts_with('.')
-}
-
-/// Emit `pub static <name>: &[(&str, &[u8])]` mapping each relative path to
-/// its `include_bytes!` contents, sorted by path.
 fn emit_table(out: &mut String, name: &str, root: &Path) {
+    println!("cargo:rerun-if-changed={}", root.display());
     let root = root
         .canonicalize()
         .unwrap_or_else(|e| panic!("cannot resolve {}: {e}", root.display()));
