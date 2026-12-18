@@ -123,23 +123,26 @@ impl SchemaState {
     }
 }
 
-fn is_empty_file(conn: &Connection) -> Result<bool, CafleetError> {
-    let identity: i64 = conn.query_row("PRAGMA application_id", [], |row| row.get(0))?;
-    let populated: bool = conn.query_row(
+fn application_id(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row("PRAGMA application_id", [], |row| row.get(0))
+}
+
+fn has_user_tables(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%')",
         [],
         |row| row.get(0),
-    )?;
-    Ok(identity == 0 && !populated)
+    )
 }
 
-fn records_running_version(conn: &Connection) -> Result<bool, CafleetError> {
+fn records_running_version(conn: &Connection, identity: i64) -> Result<bool, CafleetError> {
+    // Reading sqlite_master surfaces malformed schemas even for a foreign application ID.
     let has_version_table: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='cafleet_database')",
         [],
         |row| row.get(0),
     )?;
-    if !has_version_table {
+    if identity != APPLICATION_ID || !has_version_table {
         return Ok(false);
     }
     let recorded: Option<String> = conn
@@ -171,15 +174,28 @@ fn is_not_a_database(error: &rusqlite::Error) -> bool {
 
 fn classify_schema(conn: &Connection) -> Result<Classification, CafleetError> {
     match conn.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0)) {
-        Ok(_) => {}
-        Err(error) if is_not_a_database(&error) => return Ok(Classification::Incompatible),
-        Err(error) => return Err(error.into()),
+        Ok(_) => classify_readable_schema(conn),
+        Err(error) if is_not_a_database(&error) => Ok(Classification::Incompatible),
+        Err(error) => Err(error.into()),
     }
-    if is_empty_file(conn)? {
-        return Ok(Classification::Missing);
+}
+
+fn classify_readable_schema(conn: &Connection) -> Result<Classification, CafleetError> {
+    let mut identity = application_id(conn)?;
+    let live = conn.is_autocommit();
+    if live || identity == 0 {
+        let populated = has_user_tables(conn)?;
+        if identity == 0 && !populated {
+            return Ok(Classification::Missing);
+        }
+        if live {
+            identity = application_id(conn)?;
+        }
+        if identity != APPLICATION_ID {
+            return Ok(Classification::Incompatible);
+        }
     }
-    let identity: i64 = conn.query_row("PRAGMA application_id", [], |row| row.get(0))?;
-    if identity != crate::db::APPLICATION_ID || !records_running_version(conn)? {
+    if !records_running_version(conn, identity)? {
         return Ok(Classification::Incompatible);
     }
     Ok(Classification::Current)
@@ -587,6 +603,8 @@ pub(crate) mod test_support {
     /// The database URL in-memory test connections report in path-bearing messages.
     pub(crate) const IN_MEMORY_LABEL: &str = "sqlite:///in-memory-test.db";
 
+    pub(crate) const SLOW_SUM: &str = "WITH RECURSIVE counter(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM counter WHERE x<1000000000) SELECT sum(x) FROM counter";
+
     /// A private in-memory database carrying the PRAGMAs every `connect` applies.
     pub(crate) fn memory_conn() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
@@ -764,7 +782,38 @@ pub(crate) mod test_support {
         }
     }
 
-    pub(crate) fn wal_snapshot(database: &Path) -> [(PathBuf, Vec<u8>); 3] {
+    pub(crate) struct HeldWalReader {
+        conn: Connection,
+        before: [(PathBuf, Vec<u8>); 3],
+    }
+
+    impl HeldWalReader {
+        pub(crate) fn new(mut conn: Connection, mutation: &str) -> Self {
+            crate::broker::fleets::test_support::create_fleet_fixture(&mut conn, "old-fleet");
+            conn.execute_batch("PRAGMA journal_mode=WAL").unwrap();
+            conn.execute_batch(mutation).unwrap();
+            conn.execute_batch("BEGIN; SELECT * FROM cafleet_database")
+                .unwrap();
+            let before = wal_snapshot(Path::new(conn.path().unwrap()));
+            Self { conn, before }
+        }
+
+        pub(crate) fn assert_unchanged(&self, context: &str) {
+            for (path, bytes) in &self.before {
+                assert!(
+                    std::fs::read(path).unwrap() == *bytes,
+                    "{context}: {} changed while the reader was active",
+                    path.display()
+                );
+            }
+        }
+
+        pub(crate) fn rollback(self) {
+            self.conn.execute_batch("ROLLBACK").unwrap();
+        }
+    }
+
+    fn wal_snapshot(database: &Path) -> [(PathBuf, Vec<u8>); 3] {
         ["", "-wal", "-shm"].map(|suffix| {
             let path = PathBuf::from(format!("{}{suffix}", database.display()));
             let bytes = std::fs::read(&path).unwrap();
@@ -777,7 +826,7 @@ pub(crate) mod test_support {
         _writer: Connection,
         _dir: TempDir,
         pub(crate) path: PathBuf,
-        before: [(PathBuf, Vec<u8>); 3],
+        pub(super) before: [(PathBuf, Vec<u8>); 3],
     }
 
     impl PriorVersionWal {
@@ -839,6 +888,7 @@ mod tests {
     use crate::db::test_support::initialized_memory_conn;
     use crate::db::test_support::memory_conn;
     use crate::db::test_support::table_rows as rows;
+    use crate::db::test_support::table_snapshot;
     use crate::db::*;
 
     mod existing_file_opener {
@@ -930,23 +980,9 @@ mod tests {
         classify_selected_schema(conn, IN_MEMORY_LABEL).require_current()
     }
 
-    fn initialized_conn() -> Connection {
-        initialized_memory_conn()
-    }
-
-    fn application_rows(conn: &Connection) -> Vec<Vec<Vec<rusqlite::types::Value>>> {
-        [
-            "SELECT * FROM fleets ORDER BY fleet_id",
-            "SELECT * FROM members ORDER BY member_id",
-            "SELECT * FROM member_placements ORDER BY member_id",
-            "SELECT message_id, from_member_id, to_member_id, created_at, status_state, status_timestamp, text FROM messages ORDER BY message_id",
-            "SELECT * FROM sqlite_sequence ORDER BY name",
-        ].map(|sql| rows(conn, sql)).into()
-    }
-
     #[test]
     fn repeated_initialization_preserves_all_application_rows() {
-        let mut conn = initialized_conn();
+        let mut conn = initialized_memory_conn();
         conn.execute_batch(
                 "INSERT INTO fleets(fleet_id, name, created_at) VALUES(1, 'preserved', 'created');
                  INSERT INTO members(member_id, fleet_id, name, description, status, registered_at) VALUES
@@ -964,12 +1000,10 @@ mod tests {
                     (10, 1, 1, 'created-10', 'manual_only', 'created-10', 'self-send');"
             ).unwrap();
         require_current(&conn).unwrap();
-        let before = application_rows(&conn);
-        let version_row = rows(&conn, "SELECT * FROM cafleet_database");
+        let before = table_snapshot(&conn, |_| true);
         for _ in 0..2 {
             initialize(&mut conn, IN_MEMORY_LABEL).unwrap();
-            assert_eq!(application_rows(&conn), before);
-            assert_eq!(rows(&conn, "SELECT * FROM cafleet_database"), version_row);
+            assert_eq!(table_snapshot(&conn, |_| true), before);
             require_current(&conn).unwrap();
         }
     }
@@ -977,7 +1011,7 @@ mod tests {
     #[test]
     fn initialization_records_the_identity_and_version() {
         assert_eq!(APPLICATION_ID, 1128351298);
-        let conn = initialized_conn();
+        let conn = initialized_memory_conn();
         assert_eq!(
             conn.query_row("PRAGMA application_id", [], |row| row.get::<_, i64>(0))
                 .unwrap(),
@@ -1096,7 +1130,7 @@ mod tests {
         OtherFileCase {
             name: "unrelated-table-only",
             initialized: false,
-            damage: "CREATE TABLE unrelated(value TEXT)",
+            damage: "CREATE TABLE sqlite(value TEXT)",
         },
         OtherFileCase {
             name: "foreign-identity-without-tables",
@@ -1166,12 +1200,12 @@ mod tests {
     }
 
     mod placement_shape {
-        use crate::db::tests::initialized_conn;
+        use crate::db::test_support::initialized_memory_conn;
         use rusqlite::Connection;
         use rusqlite::params;
 
         fn fleet_with_member() -> Connection {
-            let conn = initialized_conn();
+            let conn = initialized_memory_conn();
             conn.execute_batch(
                 "INSERT INTO fleets(fleet_id, name, created_at) VALUES(1, 'layout', 'created');
                  INSERT INTO members(member_id, fleet_id, name, description, status, registered_at)
@@ -1314,12 +1348,12 @@ mod tests {
 
         use crate::broker::fleets::test_support::create_fleet_fixture;
         use crate::broker::members::test_support::register;
-        use crate::db::tests::test_support::initialized_file_conn;
+        use crate::db::test_support::initialized_file_conn;
+        use crate::db::test_support::initialized_memory_conn;
 
         const NOW: &str = "2026-10-26T10:00:00.000000+00:00";
 
         struct Fixture {
-            _dir: TempDir,
             conn: Connection,
             fleet: i64,
             director: i64,
@@ -1328,16 +1362,10 @@ mod tests {
 
         impl Fixture {
             fn new() -> Self {
-                let dir = tempfile::tempdir().unwrap();
-                let conn = initialized_file_conn(&dir);
-                Self::seeded(dir, conn)
-            }
-
-            fn seeded(dir: TempDir, mut conn: Connection) -> Self {
+                let mut conn = initialized_memory_conn();
                 let (fleet, director) = create_fleet_fixture(&mut conn, "runtime-schema");
                 let member = register(&mut conn, fleet, "worker", Some("%2"));
                 Self {
-                    _dir: dir,
                     conn,
                     fleet,
                     director,
@@ -1361,7 +1389,7 @@ mod tests {
              'unknown',?6,1,'creator',1234,'fixture-owner',
              'incomplete')",
             params![self.member,self.fleet,self.director,
-                json!({"canonical_path": self.conn.path().unwrap(), "instance_id": "a".repeat(32), "device":1,"inode":2}).to_string(),
+                json!({"canonical_path": "/isolated/broker.db", "instance_id": "a".repeat(32), "device":1,"inode":2}).to_string(),
                 "b".repeat(64),status,backend],
         )?;
                 Ok(self.conn.last_insert_rowid())
@@ -1406,8 +1434,10 @@ mod tests {
 
         #[test]
         fn database_instance_identity_is_singleton_stable_and_distinct() {
-            let mut first = Fixture::new();
-            let second = Fixture::new();
+            let first_dir = TempDir::new().unwrap();
+            let second_dir = TempDir::new().unwrap();
+            let mut first = initialized_file_conn(&first_dir);
+            let second = initialized_file_conn(&second_dir);
             let identity = |conn: &Connection| {
                 conn.query_row(
                     "SELECT instance_id FROM runtime_database_identity WHERE singleton_id=1",
@@ -1416,26 +1446,25 @@ mod tests {
                 )
                 .unwrap()
             };
-            let original = identity(&first.conn);
+            let original = identity(&first);
             assert_eq!(original.len(), 32);
             assert!(original.bytes().all(|byte| byte.is_ascii_hexdigit()));
-            assert_ne!(original, identity(&second.conn));
-            let url = format!("sqlite:///{}", first.conn.path().unwrap());
-            crate::db::initialize(&mut first.conn, &url).unwrap();
+            assert_ne!(original, identity(&second));
+            let url = format!("sqlite:///{}", first.path().unwrap());
+            crate::db::initialize(&mut first, &url).unwrap();
             assert_eq!(
                 identity(&crate::db::tests::connect(&url).unwrap()),
                 original
             );
-            assert_eq!(count(&first.conn, "runtime_database_identity"), 1);
+            assert_eq!(count(&first, "runtime_database_identity"), 1);
             assert!(
-            first
-                .conn
-                .execute(
-                    "INSERT INTO runtime_database_identity(singleton_id,instance_id) VALUES(2,?1)",
-                    ["e".repeat(32)]
-                )
-                .is_err()
-        );
+                first
+                    .execute(
+                        "INSERT INTO runtime_database_identity(singleton_id,instance_id) VALUES(2,?1)",
+                        ["e".repeat(32)]
+                    )
+                    .is_err()
+            );
         }
 
         #[test]
@@ -1901,9 +1930,51 @@ mod tests {
     }
 
     #[test]
+    fn missing_shm_reads_the_wal_only_version_without_changing_the_source() {
+        let fixture = test_support::PriorVersionWal::new();
+        let [(_, main), (_, wal), _] = &fixture.before;
+        let path = fixture.path.with_file_name("copy.db");
+        let wal_path = path.with_extension("db-wal");
+        std::fs::write(&path, main).unwrap();
+        std::fs::write(&wal_path, wal).unwrap();
+        let url = crate::config::Settings::for_database(&path).database_url;
+        let state = classify_existing_schema(&url, Deadline::inherited_or_new());
+        assert!(
+            matches!(state, SchemaState::Incompatible { .. }),
+            "{state:?}"
+        );
+        assert!(!path.with_extension("db-shm").try_exists().unwrap());
+        assert!(std::fs::read(path).unwrap() == *main);
+        assert!(std::fs::read(wal_path).unwrap() == *wal);
+    }
+
+    #[test]
+    fn a_foreign_application_id_preserves_the_malformed_schema_error() {
+        let file = PreparedFile::new("damaged.db", |conn, _| {
+            conn.execute_batch(
+                "PRAGMA application_id=42;
+                 CREATE TABLE broken(x);
+                 PRAGMA writable_schema=ON;
+                 UPDATE sqlite_schema SET sql='CREATE TABLE' WHERE name='broken';",
+            )
+            .unwrap();
+        });
+        let mut conn = connect(&file.url).unwrap();
+        let error = initialize(&mut conn, &file.url).unwrap_err();
+        assert!(
+            error.message().contains("malformed database schema"),
+            "{error}"
+        );
+        drop(conn);
+        file.assert_unchanged("malformed foreign schema");
+    }
+
+    #[test]
     fn classification_distinguishes_missing_current_and_foreign_identity() {
         let mut conn = memory_conn();
         assert_eq!(classify_schema(&conn).unwrap(), Classification::Missing);
+        conn.execute_batch("CREATE VIEW v AS SELECT 1; CREATE TABLE sqliteX(x)")
+            .unwrap();
         crate::db::initialize(&mut conn, IN_MEMORY_LABEL).unwrap();
         assert_eq!(classify_schema(&conn).unwrap(), Classification::Current);
         conn.execute_batch("PRAGMA application_id=1").unwrap();
@@ -2108,6 +2179,7 @@ mod tests {
         }
     }
     mod database_scope_tests {
+        use crate::db::test_support::{SLOW_SUM, memory_conn};
         use crate::db::*;
 
         const COUNT_STEPS: &str = "WITH RECURSIVE steps(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM steps WHERE n<2048) SELECT count(*) FROM steps";
@@ -2303,6 +2375,190 @@ mod tests {
             );
         }
 
+        const FAST_SUM: &str = "WITH RECURSIVE counter(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM counter WHERE x<10000) SELECT sum(x) FROM counter";
+
+        fn sum(conn: &Connection, sql: &str) -> Result<i64, CafleetError> {
+            Ok(conn.query_row(sql, [], |row| row.get(0))?)
+        }
+
+        #[test]
+        fn database_deadline_bounds_a_locked_write_and_restores_the_busy_timeout() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("deadline.db");
+            let mut conn = Connection::open(&path).unwrap();
+            conn.execute_batch("CREATE TABLE deadline_fixture(value INTEGER)")
+                .unwrap();
+            conn.busy_timeout(Duration::from_millis(137)).unwrap();
+            let other = Connection::open(path).unwrap();
+            other.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let start = Instant::now();
+            let result =
+                with_database_deadline(&mut conn, start + Duration::from_millis(80), |conn| {
+                    Ok(conn.execute("INSERT INTO deadline_fixture VALUES(1)", [])?)
+                });
+            assert!(
+                matches!(result, Err(CafleetError::DatabaseBusy(_))),
+                "{result:?}"
+            );
+            assert!(start.elapsed() < Duration::from_millis(750));
+            assert_timeout(&conn, 137);
+            other.execute_batch("ROLLBACK").unwrap();
+            conn.execute("INSERT INTO deadline_fixture VALUES(2)", [])
+                .unwrap();
+        }
+
+        #[test]
+        fn database_deadline_cancels_a_long_statement_and_removes_its_progress_handler() {
+            let mut conn = memory_conn();
+            let start = Instant::now();
+            let result =
+                with_database_deadline(&mut conn, start + Duration::from_millis(80), |conn| {
+                    sum(conn, SLOW_SUM)
+                });
+            let error = result.expect_err("the deadline cancels the long statement");
+            assert!(
+                error.transient_storage(),
+                "a statement cut off by its deadline is transient: {error:?}"
+            );
+            assert!(start.elapsed() < Duration::from_millis(750));
+            assert_eq!(sum(&conn, FAST_SUM).unwrap(), 50_005_000);
+            assert_timeout(&conn, 5000);
+        }
+
+        #[test]
+        fn expired_database_deadline_skips_the_operation() {
+            let mut conn = memory_conn();
+            let mut invoked = false;
+            let result =
+                with_database_deadline(&mut conn, Instant::now() - Duration::from_secs(1), |_| {
+                    invoked = true;
+                    Ok(())
+                });
+            assert!(matches!(result, Err(CafleetError::DeadlineExceeded)));
+            assert!(!invoked);
+        }
+
+        #[derive(Debug, PartialEq)]
+        struct DeadlinePanic(u32);
+
+        fn assert_deadline_unwind(conn: &mut Connection, until: Instant, code: u32, name: &str) {
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                with_database_deadline(conn, until, |_| -> Result<(), CafleetError> {
+                    std::panic::panic_any(DeadlinePanic(code));
+                })
+            }));
+            let payload = unwound.expect_err(name);
+            assert_eq!(
+                payload.downcast_ref::<DeadlinePanic>(),
+                Some(&DeadlinePanic(code)),
+                "{name}"
+            );
+        }
+
+        #[test]
+        fn database_deadline_unwind_preserves_the_panic_and_restores_connection_reuse() {
+            let mut conn = memory_conn();
+            conn.busy_timeout(Duration::from_millis(137)).unwrap();
+            let until = Instant::now() + Duration::from_millis(40);
+            assert_deadline_unwind(&mut conn, until, 194, "outer scope");
+            std::thread::sleep(
+                until.saturating_duration_since(Instant::now()) + Duration::from_millis(20),
+            );
+            assert_eq!(sum(&conn, FAST_SUM).unwrap(), 50_005_000);
+            assert_timeout(&conn, 137);
+        }
+
+        #[test]
+        fn database_deadline_preserves_operation_errors_and_restores_connection_reuse() {
+            let mut conn = memory_conn();
+            conn.busy_timeout(Duration::from_millis(173)).unwrap();
+            let until = Instant::now() + Duration::from_millis(100);
+            let started = Instant::now();
+            let error = with_database_deadline(&mut conn, until, |_| -> Result<(), CafleetError> {
+                Err(CafleetError::Usage(
+                    "fixture deadline operation error".into(),
+                ))
+            })
+            .unwrap_err();
+            assert_eq!(error.exit_code(), 2);
+            assert_eq!(error.message(), "fixture deadline operation error");
+            assert!(started.elapsed() < Duration::from_millis(750));
+            std::thread::sleep(
+                until.saturating_duration_since(Instant::now()) + Duration::from_millis(20),
+            );
+            assert_eq!(sum(&conn, FAST_SUM).unwrap(), 50_005_000);
+            assert_timeout(&conn, 173);
+        }
+
+        #[test]
+        fn later_nested_database_deadline_keeps_the_earliest_outer_budget() {
+            let mut conn = memory_conn();
+            let started = Instant::now();
+            let outer_until = started + Duration::from_millis(100);
+            let result = with_database_deadline(&mut conn, outer_until, |conn| {
+                with_database_deadline(conn, started + Duration::from_secs(1), |conn| {
+                    sum(conn, SLOW_SUM)
+                })
+            });
+            assert!(
+                matches!(result, Err(CafleetError::DeadlineExceeded)),
+                "{result:?}"
+            );
+            assert!(started.elapsed() >= Duration::from_millis(70));
+            assert!(started.elapsed() < Duration::from_millis(750));
+            assert_eq!(sum(&conn, FAST_SUM).unwrap(), 50_005_000);
+        }
+
+        #[derive(Clone, Copy)]
+        enum InnerOutcome {
+            Success,
+            Panic,
+        }
+
+        const INNER_OUTCOMES: &[(&str, InnerOutcome)] = &[
+            ("an inner scope that succeeds", InnerOutcome::Success),
+            ("an inner scope that unwinds", InnerOutcome::Panic),
+        ];
+
+        #[test]
+        fn retiring_an_inner_database_deadline_restores_the_live_outer_scope() {
+            for &(name, outcome) in INNER_OUTCOMES {
+                assert_retired_inner_scope_preserves_outer(name, outcome);
+            }
+        }
+
+        fn assert_retired_inner_scope_preserves_outer(name: &str, outcome: InnerOutcome) {
+            let mut conn = memory_conn();
+            let started = Instant::now();
+            let outer_until = started + Duration::from_millis(400);
+            let result = with_database_deadline(&mut conn, outer_until, |conn| {
+                let inner_until = Instant::now() + Duration::from_millis(40);
+                match outcome {
+                    InnerOutcome::Success => {
+                        let inner = with_database_deadline(conn, inner_until, |_| Ok(7));
+                        assert_eq!(inner.unwrap(), 7, "{name}");
+                    }
+                    InnerOutcome::Panic => assert_deadline_unwind(conn, inner_until, 195, name),
+                }
+                std::thread::sleep(
+                    inner_until.saturating_duration_since(Instant::now())
+                        + Duration::from_millis(20),
+                );
+                assert_eq!(sum(conn, FAST_SUM)?, 50_005_000, "{name}");
+                sum(conn, SLOW_SUM)
+            });
+            assert!(
+                matches!(result, Err(CafleetError::DeadlineExceeded)),
+                "{name}: {result:?}"
+            );
+            assert!(
+                started.elapsed() >= Duration::from_millis(350),
+                "{name}: {result:?}"
+            );
+            assert!(started.elapsed() < Duration::from_millis(1250), "{name}");
+            assert_eq!(sum(&conn, FAST_SUM).unwrap(), 50_005_000, "{name}");
+        }
+
         #[test]
         fn scope_exit_restores_timeouts_and_allows_sequential_connections_and_threads() {
             let mut first = Connection::open_in_memory().unwrap();
@@ -2452,7 +2708,6 @@ mod tests {
 
         #[test]
         fn shared_deadline_lowered_mid_scope_aborts_the_running_wait() {
-            const SLOW_SUM: &str = "WITH RECURSIVE counter(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM counter WHERE x<1000000000) SELECT sum(x) FROM counter";
             const LOWER_AFTER: Duration = Duration::from_millis(100);
             for case in SHARED_DEADLINE_CASES {
                 let name = case.name;

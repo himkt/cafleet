@@ -1,4 +1,3 @@
-pub(crate) use crate::cli::member::MemberCapture;
 pub(crate) use crate::cli::message::poll_command;
 use crate::config::Settings;
 use crate::error::CafleetError;
@@ -457,12 +456,17 @@ pub(crate) mod test_support {
         assert!(error.to_string().contains(input), "{args:?}: {error}");
     }
 
-    /// Runs the CLI with only `executables` (name, shell body) on PATH and `environment` added.
-    /// Runs the libtest child `test` of this binary with `command`'s environment, capturing its
-    /// output and bounding it to ten seconds.
     pub(crate) fn run_test_child(
         command: &mut std::process::Command,
         test: &str,
+    ) -> std::process::Output {
+        run_test_child_with_timeout(command, test, std::time::Duration::from_secs(10))
+    }
+
+    pub(super) fn run_test_child_with_timeout(
+        command: &mut std::process::Command,
+        test: &str,
+        timeout: std::time::Duration,
     ) -> std::process::Output {
         use crate::runtime::system::test_support::TestChild;
         use std::process::Stdio;
@@ -485,11 +489,11 @@ pub(crate) mod test_support {
             .stdin(Stdio::null())
             .stdout(Stdio::from(std::fs::File::create(&stdout_path).unwrap()))
             .stderr(Stdio::from(std::fs::File::create(&stderr_path).unwrap()));
-        let started = Instant::now();
+        let deadline = Instant::now() + timeout;
         let mut child = TestChild::new(command.spawn().unwrap());
-        let status = child.poll_until(started + Duration::from_secs(10)).unwrap();
+        let status = child.poll_until(deadline).unwrap();
         if status.is_none() {
-            child.terminate_until(started + Duration::from_secs(12));
+            child.terminate_until(deadline + Duration::from_secs(2));
         }
         std::process::Output {
             status: status.unwrap_or_else(|| {
@@ -589,12 +593,7 @@ mod tests {
         let settings = Settings::for_database(&path);
         let mut conn = crate::db::connect(&settings.database_url).unwrap();
         crate::db::initialize(&mut conn, &settings.database_url).unwrap();
-        crate::broker::fleets::test_support::create_fleet_fixture(&mut conn, "old-fleet");
-        conn.execute_batch("PRAGMA journal_mode=WAL").unwrap();
-        conn.execute_batch(mutation).unwrap();
-        conn.execute_batch("BEGIN; SELECT * FROM cafleet_database")
-            .unwrap();
-        let before = crate::db::test_support::wal_snapshot(&path);
+        let reader = crate::db::test_support::HeldWalReader::new(conn, mutation);
         for args in [
             &["fleet", "list", "--json"][..],
             &["member", "press", "1", "--from-member-id", "1", "Enter"],
@@ -616,16 +615,9 @@ mod tests {
                 message.lines().any(|line| line == expected.message()),
                 "{mutation}: {args:?}: {message}"
             );
-            for (file, bytes) in &before {
-                assert_eq!(
-                    &std::fs::read(file).unwrap(),
-                    bytes,
-                    "{mutation}: {args:?}: {}",
-                    file.display()
-                );
-            }
+            reader.assert_unchanged(&format!("{mutation}: {args:?}"));
         }
-        conn.execute_batch("ROLLBACK").unwrap();
+        reader.rollback();
     }
 
     #[test]

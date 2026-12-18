@@ -93,7 +93,7 @@ Sources: [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pr
 | `{decision_surface}` | a Director-relayed operator message |
 | `{permission_flags}` | `--approve-for-me` (default mode `approve-for-me`, class `auto`) |
 | `{pane_title}` | no `--name` analog |
-| `{skill_loader}` | absolute-path reads of each requested skill core, own backend section and role-required references |
+| `{skill_loader}` | absolute-path reads of requested skill cores, runtime bindings, applicable notes and role references |
 | `{effort_levels}` | `minimal`, `low`, `medium`, `high`, `xhigh` (spawn flag `--effort <level>`) |
 
 ### Role defaults
@@ -151,7 +151,7 @@ Sources: [OpenAI pricing](https://developers.openai.com/api/docs/pricing.md) and
 | `{decision_surface}` | a Director-relayed operator message |
 | `{permission_flags}` | `--agent cafleet-ask` (default mode `cafleet-ask`, class `manual`); `--agent cafleet` (class `auto`) under `--permission-mode cafleet` |
 | `{pane_title}` | no `--name` analog |
-| `{skill_loader}` | absolute-path reads of each requested skill core, own backend section and role-required references |
+| `{skill_loader}` | absolute-path reads of requested skill cores, runtime bindings, applicable notes and role references |
 | `{effort_levels}` | unsupported — omit `--effort` |
 
 ### Role defaults
@@ -324,9 +324,10 @@ Sources: [OpenCode Go models endpoint](https://opencode.ai/inference/go/v1/model
 1. Launch the Director with `cafleet launch -- opencode` from the project directory. This starts `opencode mini --standalone` (2.2.0+) with the default agent.
 2. The operator manages the goal with `/cafleet-goal <objective>` and its `pause`, `resume`, `clear` and `status` subcommands; `cafleet_goal_status` also reports it.
 3. Report each step toward an active goal with `cafleet_goal_progress`; finish with `cafleet_goal_complete`.
-4. Rerun `cafleet setup --coding-agent opencode` for a missing tool or an executable-record error.
 
 After a restart, the session's next event restores an active goal.
+
+For a missing tool or an `ok: false` naming `cafleet setup`, run `cafleet doctor` and ask the operator to run `cafleet setup --coding-agent opencode`. For a permission refusal, ask the operator to check the `cafleet` action above. Relay other errors verbatim to the operator.
 
 ### Role eligibility
 

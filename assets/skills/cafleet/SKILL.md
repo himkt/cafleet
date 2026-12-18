@@ -10,11 +10,13 @@ description: >-
 
 ## Required reading
 
-Assigned members open the exact role heading in the spawn prompt first. Use a non-shell reader when available. Resolve your executing backend in [coding-agents.md](coding-agents.md) before using its bindings, then load the requested skills from the supplied installation with that backend's loader. Reuse sections already read or supplied by the loader. Assigned members continue their existing assignment through [Member](#member). Main-session Directors follow [director.md](director.md).
+Assigned members open the exact role heading from the spawn prompt first, using a non-shell reader when available. [Resolve your overlay](#resolve-your-overlay), load requested skills from the supplied installation with your backend's loader and reuse supplied sections. Continue through [Member](#member) and [Receive](#receive). Main-session Directors follow [director.md](director.md).
 
 ## Resolve your overlay
 
-Use your own backend's Runtime bindings and bound notes for your actions. For a spawn, use [Director model selection](director.md#model-selection) to choose the subject, then check its Role eligibility, catalog, Role defaults, effort and launch policy. Fill runtime placeholders from the relevant bindings and model/effort from the spawn backend. Apply each bound note at the named instruction and resolve every `{token}` before emitting a command or message.
+Read your backend's Runtime bindings, applicable notes and role requirements in [coding-agents.md](coding-agents.md). Members read Role defaults and model catalogs only as assigned. Directors follow [model selection](director.md#model-selection) and check the selected backend's Role eligibility, catalog, Role defaults, effort and launch policy.
+
+Apply notes at their named instructions. Resolve every `{token}` before sending commands or messages, using your own runtime bindings and the selected backend's spawn values.
 
 ### Documented defaults
 
@@ -27,7 +29,7 @@ Use these defaults when a backend omits a token or is unknown.
 | `{reviewer_effort}`, `{other_effort}`, `{effort_levels}` | Omit `--effort` |
 | `{permission_flags}` | “host-scoped native permission policy” in prose only. Spawn flags require the backend binding. |
 | `{pane_title}` | No `--name` analog |
-| `{skill_loader}` | Absolute-path reads of the skill core and backend section |
+| `{skill_loader}` | Absolute-path reads of skill cores, runtime bindings, applicable notes and role references |
 
 Record choices, approvals and continue-or-abort decisions through the bound decision surface. Members relay through the Director.
 
@@ -45,7 +47,7 @@ Each `cafleet` process runs alone in its shell invocation, directly after any le
 cafleet message send --from-member-id <my-member-id> --to-member-id <recipient-id> "Assignment or reply"
 ```
 
-Send once per recipient, retain each returned message ID and report each failure. A send stores the message and returns before delivery. Use `--file PATH` for multiline or long bodies (`--file -` reads stdin). Read complete bodies with `--json`; text output truncates them at 200 codepoints. [Send outcomes](cli.md#message-send) owns the output and [preview shapes](cli.md#push-notifications) owns how pending messages appear.
+Send once per recipient, retain each returned message ID and report each failure. Use `--file PATH` for long or multiline text (`--file -` reads stdin). [Send](cli.md#message-send) returns before delivery. Use `--json` for [complete bodies](cli.md#output-shapes).
 
 ## Receive
 

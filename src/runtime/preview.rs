@@ -5,14 +5,17 @@ use rusqlite::{Connection, TransactionBehavior};
 
 use crate::broker::{self, MessageRecord, MessageStatus};
 use crate::coding_agent::catalog::{ComposerPlan, LiteralFraming};
-use crate::coding_agent::detector::ComposerInspection;
+use crate::coding_agent::detector::{
+    ComposerContext, ComposerInspection, ComposerPhase, ComposerSource, ExpectedComposer,
+};
 use crate::coding_agent::geometry::Headroom;
+use crate::coding_agent::{ComposerOperation, Detector};
 use crate::db::with_database_budget;
 use crate::error::CafleetError;
 use crate::time::{Clock, Deadline};
 
 use super::marker::{Marker, close_paste};
-use super::{ByteInput, ProgrammaticWrite, PtyIo, Result, Transport};
+use super::{ByteInput, ProgrammaticWrite, PtyIo, Result, ScreenSnapshot, Transport};
 
 fn fold_body(text: &str) -> Option<String> {
     if text.len() > ComposerPlan::MAX_PAYLOAD_BYTES {
@@ -54,7 +57,7 @@ fn header(message: &MessageRecord) -> String {
     )
 }
 
-pub(super) fn select_literal(
+fn select_literal(
     message: &MessageRecord,
     inspection: &ComposerInspection,
     plan: &ComposerPlan,
@@ -66,20 +69,56 @@ pub(super) fn select_literal(
     };
     let head = header(message);
     let body = fold_body(&message.text).map(|body| format!("{head} | body: {body}"));
-    let fetch = format!(
-        "{head} | fetch: cafleet message show {} --json",
-        message.message_id,
-    );
-    for literal in body.into_iter().chain([fetch]) {
+    let fetch = std::iter::once_with(|| {
+        format!(
+            "{head} | fetch: cafleet message show {} --json",
+            message.message_id,
+        )
+    });
+    for literal in body.into_iter().chain(fetch) {
         if literal.len() <= plan.max_literal_bytes(framing)
             && (framing != LiteralFraming::Plain || plain_allowed(&literal))
             && live.fits_visible(&literal, framing, Headroom::Zero)
         {
-            let [bytes, _] = plan.stages(&literal, framing)?;
+            let bytes = plan.literal_stage(&literal, framing)?;
             return Ok(Some((literal, bytes)));
         }
     }
     Ok(None)
+}
+
+pub(super) struct Preview {
+    screen: ScreenSnapshot,
+    inspection: ComposerInspection,
+}
+
+impl Preview {
+    pub(super) fn inspect(
+        detector: &Detector,
+        source: ComposerSource<'_>,
+        screen: ScreenSnapshot,
+        literal: Option<&str>,
+    ) -> Result<Self> {
+        let expected = literal.map(|text| [text]);
+        let inspection = detector.inspect_composer(
+            &screen,
+            ComposerContext {
+                source,
+                phase: if expected.is_some() {
+                    ComposerPhase::PreSubmit
+                } else {
+                    ComposerPhase::Admission
+                },
+                operation: ComposerOperation::Prompt,
+                fit_cols: screen.cols,
+                expected: expected.as_ref().map(|chunks| ExpectedComposer {
+                    chunks,
+                    require_visible_literal: true,
+                }),
+            },
+        )?;
+        Ok(Self { screen, inspection })
+    }
 }
 
 pub(super) struct MessagePty<'a, I, P> {
@@ -126,7 +165,7 @@ impl Delivery<'_> {
         self,
         conn: &mut Connection,
         io: MessagePty<'_, impl ByteInput, impl PtyIo>,
-        inspection: &ComposerInspection,
+        preview: &Preview,
         plain_allowed: impl Fn(&str) -> bool,
         valid: impl FnOnce(&Connection) -> Result<bool>,
         halted: impl Fn() -> bool,
@@ -143,13 +182,9 @@ impl Delivery<'_> {
             marker.reset_quiet();
             return Ok(DeliveryReport::held("draining"));
         };
+        let Preview { screen, inspection } = preview;
         let text = inspection.chat_text();
-        let enter = marker.observe(
-            io.clock.now(),
-            io.transport,
-            &io.transport.snapshot(),
-            text.as_deref(),
-        );
+        let enter = marker.observe(io.clock.now(), io.transport, screen, text.as_deref());
         if marker.fenced() {
             return Ok(DeliveryReport::held("storage_unavailable"));
         }

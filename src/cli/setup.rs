@@ -19,7 +19,6 @@ use crate::multiplexer::caller::CallerMux;
 use crate::multiplexer::caller::Verification;
 use crate::runtime::ProcessTable;
 use crate::runtime::SystemProcessTable;
-use crate::runtime::control::CheckStatus;
 use crate::runtime::system::SystemProbe;
 use crate::runtime::system::SystemRunner;
 use clap::Args;
@@ -96,8 +95,27 @@ pub(crate) struct DoctorArgs {
     json: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckStatus {
+    Ok,
+    Info,
+    Warn,
+    Error,
+}
+
+impl CheckStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
-pub(crate) struct Check {
+struct Check {
     name: String,
     #[serde(serialize_with = "status_text")]
     status: CheckStatus,
@@ -133,7 +151,7 @@ impl Check {
     }
 }
 
-pub(crate) enum CallerReading {
+enum CallerReading {
     /// Row 1 refused before any multiplexer command.
     SharedServer {
         label: String,
@@ -148,7 +166,7 @@ pub(crate) enum CallerReading {
     },
 }
 
-pub(crate) enum PaneReading {
+enum PaneReading {
     Verified {
         variable: &'static str,
         context: MultiplexerContext,
@@ -158,14 +176,13 @@ pub(crate) enum PaneReading {
 }
 
 /// Everything doctor reads from outside the process.
-pub(crate) struct DoctorInputs<'a> {
-    pub(crate) caller: &'a dyn Fn() -> CallerReading,
-    pub(crate) settings: &'a Settings,
-    pub(crate) probe: &'a dyn SpawnProbe,
-    pub(crate) home: &'a Result<PathBuf, CafleetError>,
+struct DoctorInputs<'a> {
+    caller: &'a dyn Fn() -> CallerReading,
+    settings: &'a Settings,
+    probe: &'a dyn SpawnProbe,
 }
 
-pub(crate) struct Report {
+struct Report {
     checks: Vec<Check>,
 }
 
@@ -178,7 +195,7 @@ impl Report {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Mode {
+enum Mode {
     Text,
     Json,
 }
@@ -187,17 +204,15 @@ pub(crate) fn doctor(settings: &Settings, args: DoctorArgs) -> Result<(), Caflee
     doctor_with(settings, args, &SystemProcessTable)
 }
 
-pub(crate) fn doctor_with(
+fn doctor_with(
     settings: &Settings,
     args: DoctorArgs,
     table: &dyn ProcessTable,
 ) -> Result<(), CafleetError> {
-    let home = crate::config::home_dir();
     let report = gather(&DoctorInputs {
         caller: &|| detect_caller(table),
         settings,
         probe: &SystemProbe,
-        home: &home,
     });
     let mode = if args.json { Mode::Json } else { Mode::Text };
     crate::cli::write_output(&render(&report, mode))?;
@@ -266,8 +281,8 @@ fn read_caller_pane(
 }
 
 /// Runs every check, the member probes overlapping the backend checks; rows keep their order.
-pub(crate) fn gather(inputs: &DoctorInputs<'_>) -> Report {
-    let backends = resolve_backends(inputs.probe, inputs.home);
+fn gather(inputs: &DoctorInputs<'_>) -> Report {
+    let backends = resolve_backends(inputs.probe);
     std::thread::scope(|scope| {
         let mut checks = multiplexer_rows((inputs.caller)());
         let (database_check, runs, directors) = database(inputs.settings);
@@ -306,7 +321,7 @@ pub(crate) fn gather(inputs: &DoctorInputs<'_>) -> Report {
     })
 }
 
-pub(crate) fn render(report: &Report, mode: Mode) -> String {
+fn render(report: &Report, mode: Mode) -> String {
     match mode {
         Mode::Json => serde_json::to_string(&report.checks).expect("doctor checks serialize"),
         Mode::Text => report
@@ -630,9 +645,9 @@ fn director_panes(conn: &rusqlite::Connection) -> Result<Vec<DirectorPane>, Cafl
     Ok(panes)
 }
 
-pub(crate) const DOCTOR_GAP_ERROR_AGE: Duration = Duration::from_secs(30);
+const DOCTOR_GAP_ERROR_AGE: Duration = Duration::from_secs(30);
 
-pub(crate) fn member_runtime_check(
+fn member_runtime_check(
     member_id: i64,
     run: &RunRecord,
     probe: &ObservationProbe,
@@ -687,11 +702,7 @@ pub(crate) fn member_runtime_check(
 }
 
 /// The member's live pane size against its backend's minimum, from the runtime row's probe.
-pub(crate) fn member_geometry_check(
-    member_id: i64,
-    run: &RunRecord,
-    probe: &ObservationProbe,
-) -> Check {
+fn member_geometry_check(member_id: i64, run: &RunRecord, probe: &ObservationProbe) -> Check {
     let run_id = run.run_id;
     let geometry = match probe {
         ObservationProbe::Answered(Some(health)) => health.geometry,
@@ -780,48 +791,45 @@ fn recovery_hint(member_id: i64, database_url: Option<&str>) -> String {
     )
 }
 
-/// One backend's configuration base, skills directory and executable, each resolved once.
-struct Backend {
-    agent: CodingAgent,
-    paths: Result<PathBuf, CafleetError>,
-    skills: Result<PathBuf, CafleetError>,
-    executable: Option<PathBuf>,
+struct BackendPaths {
+    base: PathBuf,
+    skills: PathBuf,
 }
 
-fn resolve_backends(probe: &dyn SpawnProbe, home: &Result<PathBuf, CafleetError>) -> Vec<Backend> {
+struct Backend {
+    agent: CodingAgent,
+    paths: Result<BackendPaths, CafleetError>,
+    executable: bool,
+}
+
+fn resolve_backends(probe: &dyn SpawnProbe) -> Vec<Backend> {
+    let home = probe.home_dir();
     CodingAgent::all()
         .iter()
-        .map(|agent| {
-            let paths = home
-                .as_ref()
-                .map_err(Clone::clone)
-                .and_then(|home| agent.config_dir(&|name| probe.env_var(name), home));
-            let skills = match (&paths, home) {
-                (Ok(base), Ok(home)) => Ok(crate::assets::skills_dir(*agent, base, home)),
-                (Err(cause), _) | (_, Err(cause)) => Err(cause.clone()),
-            };
+        .map(|&agent| {
+            let paths = home.as_ref().map_err(Clone::clone).and_then(|home| {
+                let base = agent.config_dir(&|name| probe.env_var(name), home)?;
+                let skills = crate::assets::skills_dir(agent, &base, home);
+                Ok(BackendPaths { base, skills })
+            });
             Backend {
-                agent: *agent,
+                agent,
                 paths,
-                skills,
-                executable: probe.resolve_binary(agent.name()),
+                executable: probe.resolve_binary(agent.name()).is_some(),
             }
         })
         .collect()
 }
 
-/// The `info` row of a check whose backend configuration failed or whose executable is absent.
-fn unavailable(
-    name: &str,
-    paths: &Result<PathBuf, CafleetError>,
-    available: bool,
-) -> Option<Check> {
-    let detail = match (paths, available) {
-        (Err(cause), _) => format!("unavailable: configuration failed: {cause}"),
-        (_, false) => "unavailable: executable is absent".to_owned(),
-        (Ok(_), true) => return None,
-    };
-    Some(Check::new(name, CheckStatus::Info, detail))
+fn installation_check(
+    name: String,
+    paths: &Result<&BackendPaths, String>,
+    inspect: impl FnOnce(String, &BackendPaths) -> Check,
+) -> Check {
+    match paths {
+        Ok(paths) => inspect(name, paths),
+        Err(reason) => Check::new(name, CheckStatus::Info, reason),
+    }
 }
 
 fn agent_checks(backends: &[Backend]) -> Vec<Check> {
@@ -829,14 +837,12 @@ fn agent_checks(backends: &[Backend]) -> Vec<Check> {
     for backend in backends {
         let agent = backend.agent;
         let name = agent.name();
-        let paths = &backend.paths;
-        let available = backend.executable.is_some();
-        let (status, detail) = match paths {
-            Ok(path) => (CheckStatus::Ok, path.display().to_string()),
+        let (status, detail) = match &backend.paths {
+            Ok(paths) => (CheckStatus::Ok, paths.base.display().to_string()),
             Err(cause) => (CheckStatus::Error, cause.to_string()),
         };
         checks.push(Check::new(format!("{name}.configuration"), status, detail));
-        let (status, detail) = if available {
+        let (status, detail) = if backend.executable {
             (CheckStatus::Ok, format!("{name} is on PATH"))
         } else {
             (
@@ -845,36 +851,43 @@ fn agent_checks(backends: &[Backend]) -> Vec<Check> {
             )
         };
         checks.push(Check::new(format!("{name}.executable"), status, detail));
+        let paths = match &backend.paths {
+            Err(cause) => Err(format!("unavailable: configuration failed: {cause}")),
+            Ok(_) if !backend.executable => Err("unavailable: executable is absent".to_owned()),
+            Ok(paths) => Ok(paths),
+        };
         if agent == CodingAgent::Opencode {
             let default_mode = agent
                 .resolve_policy(None)
                 .expect("registered backend has a valid default policy")
                 .resolved_mode();
             for mode in agent.policy_choices() {
-                checks.push(preset_check(
-                    agent,
-                    mode,
-                    *mode == default_mode,
-                    paths,
-                    available,
-                ));
+                let row = if *mode == default_mode {
+                    format!("{name}.preset")
+                } else {
+                    format!("{name}.preset.{mode}")
+                };
+                checks.push(installation_check(row, &paths, |row, paths| {
+                    preset_check(row, agent, mode, &paths.base)
+                }));
             }
-            checks.push(opencode_extension_check(paths, available));
+            checks.push(installation_check(
+                format!("{name}.extension"),
+                &paths,
+                |row, paths| opencode_extension_check(row, &paths.base),
+            ));
         }
-        checks.push(skills_check(name, &backend.skills, available));
+        checks.push(installation_check(
+            format!("{name}.skills"),
+            &paths,
+            |row, paths| skills_check(row, &paths.skills),
+        ));
     }
     checks
 }
 
 /// Compares every embedded skill file with its installed copy under the backend's skills dir.
-fn skills_check(name: &str, skills: &Result<PathBuf, CafleetError>, available: bool) -> Check {
-    let check_name = format!("{name}.skills");
-    if let Some(row) = unavailable(&check_name, skills, available) {
-        return row;
-    }
-    let dir = skills
-        .as_ref()
-        .expect("an available backend has a skills dir");
+fn skills_check(check_name: String, dir: &Path) -> Check {
     let files = crate::assets::skill_files(dir);
     let absent = |target: &Path| {
         std::fs::symlink_metadata(target)
@@ -899,27 +912,9 @@ fn skills_check(name: &str, skills: &Result<PathBuf, CafleetError>, available: b
     Check::new(check_name, CheckStatus::Ok, dir.display().to_string())
 }
 
-fn preset_check(
-    agent: CodingAgent,
-    mode: &str,
-    is_default: bool,
-    paths: &Result<PathBuf, CafleetError>,
-    available: bool,
-) -> Check {
-    let name = agent.name();
-    let check_name = if is_default {
-        format!("{name}.preset")
-    } else {
-        format!("{name}.preset.{mode}")
-    };
-    if let Some(row) = unavailable(&check_name, paths, available) {
-        return row;
-    }
+fn preset_check(check_name: String, agent: CodingAgent, mode: &str, base: &Path) -> Check {
     let preset = agent
-        .required_preset(
-            paths.as_ref().expect("an available backend has a base"),
-            mode,
-        )
+        .required_preset(base, mode)
         .expect("OpenCode has a required preset for every launch policy");
     match std::fs::read(&preset) {
         Ok(_) => Check::new(check_name, CheckStatus::Ok, preset.display().to_string()),
@@ -931,17 +926,13 @@ fn preset_check(
     }
 }
 
-fn opencode_extension_check(paths: &Result<PathBuf, CafleetError>, available: bool) -> Check {
+fn opencode_extension_check(name: String, base: &Path) -> Check {
     use crate::assets::{
         OPENCODE_EXECUTABLE_RECORD, OPENCODE_EXTENSION_PREFIX, embedded_extension,
         executable_record_problem, installed_file_problem, opencode_plugins_dir,
     };
 
-    let name = "opencode.extension";
-    if let Some(row) = unavailable(name, paths, available) {
-        return row;
-    }
-    let dir = opencode_plugins_dir(paths.as_ref().expect("an available backend has a base"));
+    let dir = opencode_plugins_dir(base);
     let mut installed_paths = Vec::new();
     for (relative, embedded) in embedded_extension(OPENCODE_EXTENSION_PREFIX) {
         let target = dir.join(relative);
@@ -1222,7 +1213,7 @@ mod tests {
     }
 
     mod member_runtime_rows {
-        use crate::broker::runtime::RunRecord;
+        use crate::broker::runtime::RunStatus;
         use crate::broker::runtime::test_support::Fixture;
         use crate::cli::member::ObservationProbe;
         use crate::cli::setup::tests::*;
@@ -1242,16 +1233,10 @@ mod tests {
             crate::time::format_utc(now().checked_sub(Duration::from_secs(seconds)).unwrap())
         }
 
-        fn run(status: &str) -> RunRecord {
-            let fixture = Fixture::new();
-            fixture
-                .conn
-                .execute(
-                    "UPDATE member_runs SET status=?1 WHERE run_id=?2",
-                    rusqlite::params![status, fixture.run.run_id],
-                )
-                .unwrap();
-            crate::broker::runtime::get_run(&fixture.conn, fixture.run.run_id).unwrap()
+        fn running_run() -> RunRecord {
+            let mut run = Fixture::new().run;
+            run.status = RunStatus::Running;
+            run
         }
 
         fn health(
@@ -1338,9 +1323,9 @@ mod tests {
                     |run| format!("run={run} rows=9 columns=80"),
                 ),
             ];
+            let run = running_run();
+            assert_eq!(run.backend, "codex", "the fixture run is a codex run");
             for (name, probe, expected_status, detail) in cases {
-                let run = run("running");
-                assert_eq!(run.backend, "codex", "the fixture run is a codex run");
                 let check = member_geometry_check(MEMBER, &run, &probe);
                 assert_eq!(check.name, format!("member.{MEMBER}.geometry"), "{name}");
                 assert_eq!(check.status, expected_status, "{name}");
@@ -1394,14 +1379,14 @@ mod tests {
         #[test]
         fn doctor_recovery_commands_round_trip_the_explicit_database_as_one_shell_word() {
             let default_url = crate::config::default_database_url().unwrap();
+            let run = running_run();
+            let probe = ObservationProbe::Failed("probe unavailable".into());
             for (name, database) in [
                 ("omitted", None),
                 ("explicit default", Some(default_url.as_str())),
                 ("space", Some("sqlite:////tmp/team A/fleet.db")),
                 ("apostrophe", Some("sqlite:////tmp/O'Brien/fleet.db")),
             ] {
-                let run = run("running");
-                let probe = ObservationProbe::Failed("probe unavailable".into());
                 let check = member_runtime_check(MEMBER, &run, &probe, now(), database);
                 let parts: Vec<_> = check.detail.split('`').collect();
                 assert_eq!(parts.len(), 5, "{name}: {}", check.detail);
@@ -1469,7 +1454,7 @@ mod tests {
                     CheckStatus::Error,
                 ),
             ];
-            let run = run("running");
+            let run = running_run();
             for (name, since, sampled_at, age, status) in cases {
                 let now = sampled_at.parse().unwrap();
                 let health = health(
@@ -1494,31 +1479,31 @@ mod tests {
         fn member_runtime_check_applies_the_first_matching_situation() {
             const GAP: InputEligibility = InputEligibility::Hold(GateReason::Gap);
             type Expect = fn(i64) -> String;
-            let cases: Vec<(&str, &str, ObservationProbe, CheckStatus, Expect)> = vec![
+            let cases: Vec<(&str, RunStatus, ObservationProbe, CheckStatus, Expect)> = vec![
                 (
                     "a starting run is not probed",
-                    "starting",
+                    RunStatus::Starting,
                     ObservationProbe::Skipped,
                     CheckStatus::Info,
                     |run| format!("run={run} status=starting: not probed"),
                 ),
                 (
                     "a prepared run is not probed",
-                    "prepared",
+                    RunStatus::Prepared,
                     ObservationProbe::Skipped,
                     CheckStatus::Info,
                     |run| format!("run={run} status=prepared: not probed"),
                 ),
                 (
                     "a recovering run is not probed",
-                    "recovering",
+                    RunStatus::Recovering,
                     ObservationProbe::Skipped,
                     CheckStatus::Info,
                     |run| format!("run={run} status=recovering: not probed"),
                 ),
                 (
                     "a failed probe",
-                    "running",
+                    RunStatus::Running,
                     ObservationProbe::Failed("cannot connect to the runner".into()),
                     CheckStatus::Error,
                     |run| {
@@ -1530,14 +1515,14 @@ mod tests {
                 ),
                 (
                     "an answer before the child started",
-                    "running",
+                    RunStatus::Running,
                     ObservationProbe::Answered(None),
                     CheckStatus::Info,
                     |run| format!("run={run} observation=pending"),
                 ),
                 (
                     "a gap open for more than 30 s",
-                    "running",
+                    RunStatus::Running,
                     ObservationProbe::Answered(Some(health(GAP, true, Some(ago(31))))),
                     CheckStatus::Error,
                     |run| {
@@ -1550,28 +1535,28 @@ mod tests {
                 ),
                 (
                     "a gap open for exactly 30 s",
-                    "degraded",
+                    RunStatus::Degraded,
                     ObservationProbe::Answered(Some(health(GAP, true, Some(ago(30))))),
                     CheckStatus::Warn,
                     |run| format!("run={run} observation=hold:gap diagnostic=sink_unavailable"),
                 ),
                 (
                     "a younger gap",
-                    "running",
+                    RunStatus::Running,
                     ObservationProbe::Answered(Some(health(GAP, true, Some(ago(5))))),
                     CheckStatus::Warn,
                     |run| format!("run={run} observation=hold:gap diagnostic=sink_unavailable"),
                 ),
                 (
                     "a terminal-fenced gap with no gap start",
-                    "running",
+                    RunStatus::Running,
                     ObservationProbe::Answered(Some(health(GAP, true, None))),
                     CheckStatus::Warn,
                     |run| format!("run={run} observation=hold:gap diagnostic=sink_unavailable"),
                 ),
                 (
                     "an empty composer",
-                    "running",
+                    RunStatus::Running,
                     ObservationProbe::Answered(Some(health(
                         InputEligibility::ComposerEmpty,
                         false,
@@ -1582,7 +1567,7 @@ mod tests {
                 ),
                 (
                     "an undegraded hold",
-                    "running",
+                    RunStatus::Running,
                     ObservationProbe::Answered(Some(health(
                         InputEligibility::Hold(GateReason::Interaction),
                         false,
@@ -1592,8 +1577,9 @@ mod tests {
                     |run| format!("run={run} observation=hold:interaction"),
                 ),
             ];
+            let mut run = Fixture::new().run;
             for (name, status, probe, expected_status, detail) in cases {
-                let run = run(status);
+                run.status = status;
                 let check = member_runtime_check(MEMBER, &run, &probe, now(), None);
                 assert_eq!(check.name, format!("member.{MEMBER}.runtime"), "{name}");
                 assert_eq!(check.status, expected_status, "{name}");
@@ -1604,6 +1590,7 @@ mod tests {
         #[test]
         fn member_runtime_check_names_a_non_default_database_in_every_hint_command() {
             const URL: &str = "sqlite:///tmp/cafleet-doctor/registry.db";
+            let run = running_run();
             for probe in [
                 ObservationProbe::Failed("cannot connect to the runner".into()),
                 ObservationProbe::Answered(Some(health(
@@ -1612,7 +1599,6 @@ mod tests {
                     Some(ago(31)),
                 ))),
             ] {
-                let run = run("running");
                 let check = member_runtime_check(MEMBER, &run, &probe, now(), Some(URL));
                 assert_eq!(check.status, CheckStatus::Error);
                 assert!(
@@ -1624,48 +1610,10 @@ mod tests {
         }
     }
 
-    fn running_cafleet_record() -> String {
-        format!(
-            "{}\n",
-            std::env::current_exe()
-                .unwrap()
-                .canonicalize()
-                .unwrap()
-                .display()
-        )
-    }
-
-    fn install_embedded_extension(prefix: &str, root: &Path, record: &Path) -> Vec<PathBuf> {
-        let installed = crate::assets::embedded_extension(prefix)
-            .into_iter()
-            .map(|(relative, bytes)| {
-                let target = root.join(relative);
-                std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-                std::fs::write(&target, bytes).unwrap();
-                target
-            })
-            .collect();
-        std::fs::write(record, running_cafleet_record()).unwrap();
-        installed
-    }
-
-    /// Returns the plugin file and its executable record.
-    fn install_opencode_extension(base: &Path) -> (PathBuf, PathBuf) {
-        let plugins = base.join("plugins");
-        let record = plugins.join("cafleet.executable");
-        let installed =
-            install_embedded_extension(crate::assets::OPENCODE_EXTENSION_PREFIX, &plugins, &record);
-        let plugin = plugins.join("cafleet.ts");
-        assert!(installed.contains(&plugin));
-        (plugin, record)
-    }
-
-    fn install_skills(skills_dir: &Path) {
-        for (relative, bytes) in crate::assets::SKILLS {
-            let target = skills_dir.join(relative);
-            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-            std::fs::write(target, bytes).unwrap();
-        }
+    fn install_for_probe(probe: &FakeProbe, agent: CodingAgent) {
+        let home = probe.home_dir().unwrap();
+        let paths = agent_paths(&|name| probe.env_var(name), &home, agent).unwrap();
+        install_agent(agent, &paths, &mut std::io::sink()).unwrap();
     }
 
     fn settings(home: &Path) -> Settings {
@@ -1830,14 +1778,9 @@ mod tests {
             let home = tempfile::tempdir().unwrap();
             let settings = settings(home.path());
             prepare_database(&settings).unwrap();
-            let mut conn = crate::db::connect(&settings.database_url).unwrap();
-            crate::broker::fleets::test_support::create_fleet_fixture(&mut conn, "old-fleet");
-            conn.execute_batch("PRAGMA journal_mode=WAL").unwrap();
-            conn.execute_batch(mutation).unwrap();
-            conn.execute_batch("BEGIN; SELECT * FROM cafleet_database")
-                .unwrap();
+            let conn = crate::db::connect(&settings.database_url).unwrap();
+            let reader = crate::db::test_support::HeldWalReader::new(conn, mutation);
             let path = crate::db::database_path(&settings.database_url).unwrap();
-            let before = crate::db::test_support::wal_snapshot(Path::new(path));
             let error = run(
                 &settings,
                 SetupArgs {
@@ -1851,10 +1794,8 @@ mod tests {
                 crate::db::incompatible_format(path).message(),
                 "{mutation}"
             );
-            for (path, bytes) in before {
-                assert_eq!(std::fs::read(&path).unwrap(), bytes, "{}", path.display());
-            }
-            conn.execute_batch("ROLLBACK").unwrap();
+            reader.assert_unchanged(mutation);
+            reader.rollback();
         }
     }
     #[test]
@@ -1923,16 +1864,15 @@ mod tests {
             .expect("every diagnostic has its stable name")
     }
 
-    fn checks_for(probe: &FakeProbe, home: &Path) -> Vec<Check> {
-        let backends = resolve_backends(probe, &Ok(home.to_path_buf()));
-        agent_checks(&backends)
+    fn checks_for(probe: &dyn SpawnProbe) -> Vec<Check> {
+        agent_checks(&resolve_backends(probe))
     }
 
     #[test]
     fn doctor_checks_backends_in_registry_order() {
         let home = tempfile::tempdir().unwrap();
         let probe = probe(home.path(), false, None);
-        let checks = checks_for(&probe, home.path());
+        let checks = checks_for(&probe);
         let agents = checks
             .iter()
             .filter_map(|check| check.name.strip_suffix(".configuration"))
@@ -1950,7 +1890,7 @@ mod tests {
         let probe = probe(home.path(), true, None);
         let skills = home.path().join(".claude/skills");
         let row = || {
-            let checks = checks_for(&probe, home.path());
+            let checks = checks_for(&probe);
             let row = find(&checks, "claude.skills");
             (row.status, row.detail.clone())
         };
@@ -1964,7 +1904,7 @@ mod tests {
                 )
             )
         );
-        install_skills(&skills);
+        install_for_probe(&probe, CodingAgent::Claude);
         assert_eq!(row(), (CheckStatus::Ok, skills.display().to_string()));
         let (relative, _) = crate::assets::SKILLS[0];
         let modified = skills.join(relative);
@@ -1985,7 +1925,7 @@ mod tests {
     fn independent_failures_keep_executable_discovery_and_mark_dependent_checks_unavailable() {
         let home = tempfile::tempdir().unwrap();
         let probe = probe(home.path(), false, Some("OPENCODE_CONFIG_DIR"));
-        let checks = checks_for(&probe, home.path());
+        let checks = checks_for(&probe);
         assert_eq!(
             find(&checks, "opencode.configuration").status,
             CheckStatus::Error
@@ -1994,16 +1934,20 @@ mod tests {
             find(&checks, "opencode.executable").status,
             CheckStatus::Info
         );
-        for name in [
-            "opencode.preset.cafleet",
-            "opencode.preset",
-            "opencode.skills",
-            "claude.skills",
-            "codex.skills",
-        ] {
+        let invalid = "unavailable: configuration failed: \
+                       OPENCODE_CONFIG_DIR must be an absolute path (got 'relative')";
+        let absent = "unavailable: executable is absent";
+        let cases = [
+            ("opencode.preset.cafleet", invalid),
+            ("opencode.preset", invalid),
+            ("opencode.skills", invalid),
+            ("claude.skills", absent),
+            ("codex.skills", absent),
+        ];
+        for (name, reason) in cases {
             let check = find(&checks, name);
-            assert_eq!(check.status, CheckStatus::Info);
-            assert!(check.detail.starts_with("unavailable:"));
+            assert_eq!(check.status, CheckStatus::Info, "{name}");
+            assert_eq!(check.detail, reason, "{name}");
         }
         assert_eq!(
             find(&checks, "claude.configuration").status,
@@ -2035,7 +1979,7 @@ mod tests {
                 }
             }
             let probe = probe(home.path(), true, None);
-            let checks = checks_for(&probe, home.path());
+            let checks = checks_for(&probe);
             let names = checks
                 .iter()
                 .map(|check| check.name.as_str())
@@ -2174,11 +2118,13 @@ mod tests {
         ];
         for (context, mutate, state) in &cases {
             let home = tempfile::tempdir().unwrap();
-            let (plugin, record) =
-                install_opencode_extension(&home.path().join(".config/opencode"));
-            mutate(&plugin, &record);
             let probe = probe(home.path(), true, None);
-            let checks = checks_for(&probe, home.path());
+            install_for_probe(&probe, CodingAgent::Opencode);
+            let plugins = home.path().join(".config/opencode/plugins");
+            let plugin = plugins.join("cafleet.ts");
+            let record = plugins.join("cafleet.executable");
+            mutate(&plugin, &record);
+            let checks = checks_for(&probe);
             assert_extension_check(
                 find(&checks, "opencode.extension"),
                 state,
@@ -2193,14 +2139,14 @@ mod tests {
     #[test]
     fn opencode_extension_check_is_unavailable_without_the_executable_or_configuration() {
         let home = tempfile::tempdir().unwrap();
-        install_opencode_extension(&home.path().join(".config/opencode"));
         let absent = probe(home.path(), false, None);
-        let check = find(&checks_for(&absent, home.path()), "opencode.extension")
+        install_for_probe(&absent, CodingAgent::Opencode);
+        let check = find(&checks_for(&absent), "opencode.extension")
             .detail
             .clone();
         assert_eq!(check, "unavailable: executable is absent");
         let invalid = probe(home.path(), true, Some("OPENCODE_CONFIG_DIR"));
-        let checks = checks_for(&invalid, home.path());
+        let checks = checks_for(&invalid);
         let check = find(&checks, "opencode.extension");
         assert_eq!(check.status, CheckStatus::Info);
         assert!(
@@ -2227,7 +2173,6 @@ mod tests {
         use rusqlite::Connection;
         use serde_json::Value;
         use serde_json::json;
-        use std::time::Instant;
 
         const TMUX_SOCKET: &str = "/tmp/tmux-1000/default";
 
@@ -2330,18 +2275,6 @@ mod tests {
                 self.executables.push(name);
             }
 
-            fn opencode_presets(&self) {
-                let agents = self.path("opencode").join("agents");
-                std::fs::create_dir_all(&agents).unwrap();
-                for preset in ["cafleet.md", "cafleet-ask.md"] {
-                    std::fs::write(agents.join(preset), "preset").unwrap();
-                }
-            }
-
-            fn seed_opencode_extension(&self) -> (PathBuf, PathBuf) {
-                install_opencode_extension(&self.path("opencode"))
-            }
-
             fn probe(&self) -> FakeProbe {
                 let mut probe = FakeProbe::installed(self.home.path());
                 probe.binaries = self
@@ -2361,12 +2294,10 @@ mod tests {
             fn report(&self) -> Report {
                 let settings = Settings::for_database(&self.database);
                 let probe = self.probe();
-                let home = Ok(self.home.path().to_path_buf());
                 gather(&DoctorInputs {
                     caller: &self.caller,
                     settings: &settings,
                     probe: &probe,
-                    home: &home,
                 })
             }
 
@@ -2521,9 +2452,6 @@ mod tests {
             ancestor: Option<&[&str]>,
             pane: ChildPane,
         ) -> Outcome {
-            use crate::runtime::system::test_support::TestChild;
-            use std::process::Stdio;
-
             let bin = tempfile::tempdir().unwrap();
             // `$PPID` is the doctor child that runs the stub, so the child's own pid is the pane pid.
             let pane_pid = match pane {
@@ -2540,19 +2468,8 @@ mod tests {
             for (name, body) in stubs {
                 crate::coding_agent::test_support::executable_stub(bin.path(), name, body);
             }
-            let capture = tempfile::tempdir().unwrap();
-            let stdout_path = capture.path().join("stdout");
-            let stderr_path = capture.path().join("stderr");
             let mut command = std::process::Command::new(std::env::current_exe().unwrap());
             command
-                .args([
-                    "--exact",
-                    test_path!(doctor_child),
-                    "--ignored",
-                    "--nocapture",
-                    "--test-threads=1",
-                    "--quiet",
-                ])
                 .env(
                     CHILD_CONFIG,
                     serde_json::json!({"database": database, "args": args, "ancestor": ancestor})
@@ -2562,36 +2479,25 @@ mod tests {
                 .env("HOME", home)
                 .env("TMUX", "cafleet-test,1,0")
                 .env_remove("TMUX_PANE")
-                .env_remove("HERDR_ENV")
-                .env("RUST_BACKTRACE", "0");
+                .env_remove("HERDR_ENV");
             if !matches!(pane, ChildPane::Unset) {
                 command.env("TMUX_PANE", "%1");
             }
             for agent in CodingAgent::all() {
                 command.env(agent.config_variable(), home.join(agent.name()));
             }
-            let started = Instant::now();
-            let mut child = TestChild::new(
-                command
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::from(std::fs::File::create(&stdout_path).unwrap()))
-                    .stderr(Stdio::from(std::fs::File::create(&stderr_path).unwrap()))
-                    .spawn()
-                    .unwrap(),
+            let child = crate::cli::test_support::run_test_child_with_timeout(
+                &mut command,
+                test_path!(doctor_child),
+                Duration::from_secs(20),
             );
-            let status = child.poll_until(started + Duration::from_secs(20)).unwrap();
-            if status.is_none() {
-                child.terminate_until(started + Duration::from_secs(22));
-            }
-            let stderr = std::fs::read_to_string(&stderr_path).unwrap();
-            let status = status
-                .unwrap_or_else(|| panic!("{args:?}: doctor exceeded its deadline: {stderr}"));
-            let stdout = std::fs::read_to_string(stdout_path).unwrap();
+            let stderr = String::from_utf8(child.stderr).unwrap();
+            let stdout = String::from_utf8(child.stdout).unwrap();
             let (_, output) = stdout
                 .split_once(&format!("{CHILD_STDOUT_MARKER}\n"))
                 .unwrap_or_else(|| panic!("{args:?}: child reached doctor: {stdout:?} {stderr}"));
             Outcome {
-                code: status.code(),
+                code: child.status.code(),
                 stdout: output.to_owned(),
                 stderr,
             }
@@ -2599,25 +2505,13 @@ mod tests {
 
         /// A home where every backend is ready, with its database and the backend stubs.
         fn healthy_home() -> (tempfile::TempDir, PathBuf, Vec<(&'static str, String)>) {
-            let home = crate::runtime::test_support::short_tempdir();
-            let conn = crate::db::test_support::initialized_file_conn(&home);
-            let database = PathBuf::from(conn.path().unwrap());
-            let opencode = home.path().join("opencode");
-            let agents = opencode.join("agents");
-            std::fs::create_dir_all(&agents).unwrap();
-            for preset in ["cafleet.md", "cafleet-ask.md"] {
-                std::fs::write(agents.join(preset), "preset").unwrap();
-            }
-            install_opencode_extension(&opencode);
-            for agent in CodingAgent::all() {
-                install_skills(&home.path().join(agent.name()).join("skills"));
-            }
-            install_skills(&crate::config::opencode_skills_base(home.path()).join("skills"));
-            let stubs = CodingAgent::all()
-                .iter()
-                .map(|agent| (agent.name(), "exit 0".to_owned()))
+            let (scenario, _conn) = healthy_scenario();
+            let stubs = scenario
+                .executables
+                .into_iter()
+                .map(|name| (name, "exit 0".to_owned()))
                 .collect();
-            (home, database, stubs)
+            (scenario.home, scenario.database, stubs)
         }
 
         fn check_lines(stdout: &str) -> Vec<String> {
@@ -2793,25 +2687,19 @@ mod tests {
         }
 
         fn healthy_backends(scenario: &mut Scenario) {
-            for agent in CodingAgent::all() {
+            let probe = scenario.probe();
+            for &agent in CodingAgent::all() {
                 scenario.executable(agent.name());
+                install_for_probe(&probe, agent);
             }
-            scenario.opencode_presets();
-            scenario.seed_opencode_extension();
-            install_skills(&scenario.path("claude").join("skills"));
-            install_skills(
-                &crate::config::opencode_skills_base(scenario.home.path()).join("skills"),
-            );
         }
 
         mod caller_pane_rows {
             use crate::cli::setup::tests::doctor_summary::*;
 
-            /// The healthy scenario's views with `caller` as the caller reading.
             fn views_with(caller: fn() -> CallerReading) -> Views {
                 let mut scenario = Scenario::new();
                 scenario.connect();
-                healthy_backends(&mut scenario);
                 scenario.caller = caller;
                 scenario.views()
             }
@@ -2956,9 +2844,7 @@ mod tests {
 
         #[test]
         fn doctor_adds_member_runtime_rows_after_the_database_row_and_fails_on_an_error_row() {
-            let mut scenario = Scenario::new();
-            let mut conn = scenario.connect();
-            healthy_backends(&mut scenario);
+            let (scenario, mut conn) = healthy_scenario();
             let (fleet, director) =
                 crate::broker::fleets::test_support::create_fleet_fixture(&mut conn, "doctor");
             let (prepared, prepared_run) =
@@ -3051,9 +2937,8 @@ mod tests {
 
         #[test]
         fn doctor_with_only_warnings_prints_ready_backends_and_exits_zero() {
-            let mut scenario = Scenario::new();
-            scenario.connect();
-            healthy_backends(&mut scenario);
+            let (scenario, _conn) = healthy_scenario();
+            std::fs::remove_dir_all(scenario.path("codex/skills")).unwrap();
             let views = scenario.views();
             views.assert_exit(0);
             assert_eq!(
@@ -3064,6 +2949,13 @@ mod tests {
                         .path("opencode")
                         .join("plugins/cafleet.ts")
                         .display()
+                )
+            );
+            assert_eq!(
+                named_row(&views.text, "opencode.skills"),
+                format!(
+                    "ok opencode.skills: {}",
+                    scenario.path(".config/opencode/skills").display()
                 )
             );
             assert_eq!(
@@ -3104,7 +2996,8 @@ mod tests {
             scenario
                 .environment
                 .push(("CLAUDE_CONFIG_DIR", "relative".into()));
-            scenario.seed_opencode_extension();
+            install_for_probe(&scenario.probe(), CodingAgent::Opencode);
+            std::fs::remove_dir_all(scenario.path("opencode/agents")).unwrap();
             let views = scenario.views();
             views.assert_exit(1);
             assert_eq!(
@@ -3131,7 +3024,7 @@ mod tests {
             let mut scenario = Scenario::new();
             scenario.executable("claude");
             let skills = Path::new(&scenario.config(CodingAgent::Claude)).join("skills");
-            install_skills(&skills);
+            install_for_probe(&scenario.probe(), CodingAgent::Claude);
             let views = scenario.views();
             views.assert_exit(1);
             assert!(
@@ -3156,7 +3049,7 @@ mod tests {
         #[test]
         fn doctor_reports_a_tampered_opencode_extension_on_its_row() {
             let (scenario, _conn) = healthy_scenario();
-            let (plugin, _) = scenario.seed_opencode_extension();
+            let plugin = scenario.path("opencode/plugins/cafleet.ts");
             std::fs::write(&plugin, "tampered").unwrap();
             let rows = scenario.rows(1);
             assert_eq!(
@@ -3170,9 +3063,7 @@ mod tests {
 
         #[test]
         fn doctor_prints_each_check_as_one_escaped_row_and_one_json_object() {
-            let mut scenario = Scenario::new();
-            scenario.connect();
-            healthy_backends(&mut scenario);
+            let (mut scenario, _conn) = healthy_scenario();
             scenario
                 .environment
                 .push(("CLAUDE_CONFIG_DIR", "rel\nat\rive".into()));

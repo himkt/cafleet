@@ -18,6 +18,7 @@ use serde::de::IgnoredAny;
 use serde::de::MapAccess;
 use serde::de::SeqAccess;
 use serde::de::Visitor;
+use serde::ser::SerializeStruct;
 use serde_json::Map;
 use serde_json::Number;
 use std::fmt;
@@ -62,7 +63,7 @@ fn frame_control_body(body: &[u8]) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(super) fn decode_lifecycle_control_body(body: &[u8]) -> Result<Value> {
+fn decode_control_body(body: &[u8]) -> Result<Value> {
     let frame = decode_strict_json(body)?;
     validate_version(&frame)?;
     Ok(frame)
@@ -247,6 +248,27 @@ pub(crate) struct PermissionResponseResult {
     pub(crate) key: AnswerKey,
 }
 
+impl Serialize for PermissionResponseResult {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let mut response = serializer.serialize_struct("PermissionResponseResult", 11)?;
+        response.serialize_field("status", &self.submission.status)?;
+        response.serialize_field("member_id", &self.member_id)?;
+        response.serialize_field("run_id", &self.run_id)?;
+        response.serialize_field("owner_epoch", &self.owner_epoch)?;
+        response.serialize_field("interaction_id", &self.interaction_id)?;
+        response.serialize_field("event_id", &self.event_id)?;
+        response.serialize_field("decision", &self.key.decision())?;
+        response.serialize_field("choice", &self.key.choice())?;
+        response.serialize_field("stage", &self.submission.stage)?;
+        response.serialize_field("output_seq", &self.submission.output_seq)?;
+        response.serialize_field("reason", &self.submission.reason)?;
+        response.end()
+    }
+}
+
 /// The wire's separate `decision` and `choice` fields, exactly one of them non-null.
 mod answer_wire {
     use crate::broker::runtime::PermissionDecision;
@@ -308,7 +330,7 @@ pub(crate) struct SupportedChoice {
     pub(crate) label: String,
     pub(crate) scope: ChoiceScope,
 }
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PermissionInspection {
     pub(crate) event_id: i64,
@@ -478,12 +500,14 @@ fn decode_strict_json(body: &[u8]) -> Result<Value> {
         .map_err(|_| error("malformed or duplicate control JSON fields"))
 }
 
-struct InputRoute(bool);
-impl<'de> Deserialize<'de> for InputRoute {
+// Preserve the routing diagnostic on strict parse failures. The probe parses each
+// kind as JSON and skips other values, including fields with repeated names.
+struct RequestProbe;
+impl<'de> Deserialize<'de> for RequestProbe {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         struct RouteVisitor;
         impl<'de> Visitor<'de> for RouteVisitor {
-            type Value = InputRoute;
+            type Value = RequestProbe;
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
                 formatter.write_str("a control request object")
             }
@@ -491,35 +515,18 @@ impl<'de> Deserialize<'de> for InputRoute {
                 self,
                 mut entries: A,
             ) -> std::result::Result<Self::Value, A::Error> {
-                let mut input = false;
                 while let Some(key) = entries.next_key::<String>()? {
                     if key == "kind" {
-                        let value: Value = entries.next_value()?;
-                        input |= value.as_str().is_some_and(|kind| {
-                            matches!(
-                                kind,
-                                "submit_prompt"
-                                    | "submit_exec"
-                                    | "permission_inspect"
-                                    | "permission_respond"
-                                    | "receipt"
-                            )
-                        });
+                        entries.next_value::<Value>()?;
                     } else {
                         entries.next_value::<IgnoredAny>()?;
                     }
                 }
-                Ok(InputRoute(input))
+                Ok(RequestProbe)
             }
         }
         deserializer.deserialize_map(RouteVisitor)
     }
-}
-
-fn routes_input(body: &[u8]) -> Result<bool> {
-    serde_json::from_slice::<InputRoute>(body)
-        .map(|route| route.0)
-        .map_err(|_| error("malformed control request object"))
 }
 
 /// A control frame: `protocol_version` beside the flattened request or reply.
@@ -534,20 +541,12 @@ fn wire<T: Serialize>(value: &T) -> Result<Value> {
     serde_json::to_value(value).map_err(io_error)
 }
 
-fn public(mut projection: Value, field: &str) -> Value {
-    projection[field].take()
-}
-
-/// Decodes `value` and requires `encode` to reproduce it exactly, so an unknown, missing or
+/// Decodes `value` and requires serialization to reproduce it exactly, so an unknown, missing or
 /// defaulted field is refused like a wrongly typed one.
-fn decode_exact<T: DeserializeOwned>(
-    value: &Value,
-    encode: impl FnOnce(&T) -> Result<Value>,
-) -> Result<T> {
-    let decoded: T =
-        serde_json::from_value(value.clone()).map_err(|_| error("invalid control fields"))?;
+fn decode_exact<T: DeserializeOwned + Serialize>(value: &Value) -> Result<T> {
+    let decoded = T::deserialize(value).map_err(|_| error("invalid control fields"))?;
     ensure(
-        encode(&decoded)? == *value,
+        wire(&decoded)? == *value,
         "control object requires its exact fields",
     )?;
     Ok(decoded)
@@ -639,14 +638,6 @@ impl InputControlRequest {
     }
 }
 
-fn decode_input_request(body: &[u8]) -> Result<InputControlRequest> {
-    let value = decode_strict_json(body)?;
-    validate_version(&value)?;
-    let request = decode_exact(&value, wire::<Frame<InputControlRequest>>)?.body;
-    request.validate()?;
-    Ok(request)
-}
-
 /// A lifecycle control request; each variant carries the frame's `protocol_version`.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -690,12 +681,28 @@ pub(in crate::runtime) enum ServiceControlRequest {
     Input(Box<InputControlRequest>),
 }
 pub(in crate::runtime) fn decode_service_request(body: &[u8]) -> Result<ServiceControlRequest> {
-    if routes_input(body)? {
-        decode_input_request(body).map(|request| ServiceControlRequest::Input(Box::new(request)))
-    } else {
-        serde_json::from_value(decode_lifecycle_control_body(body)?)
+    const MALFORMED: &str = "malformed control request object";
+    let value = match decode_strict_json(body) {
+        Ok(value) => value,
+        Err(cause) => {
+            serde_json::from_slice::<RequestProbe>(body).map_err(|_| error(MALFORMED))?;
+            return Err(cause);
+        }
+    };
+    ensure(value.is_object(), MALFORMED)?;
+    validate_version(&value)?;
+    match value.get("kind").and_then(Value::as_str) {
+        Some(
+            "submit_prompt" | "submit_exec" | "permission_inspect" | "permission_respond"
+            | "receipt",
+        ) => {
+            let request = decode_exact::<Frame<InputControlRequest>>(&value)?.body;
+            request.validate()?;
+            Ok(ServiceControlRequest::Input(Box::new(request)))
+        }
+        _ => LifecycleRequest::deserialize(&value)
             .map(ServiceControlRequest::Lifecycle)
-            .map_err(|_| error("invalid lifecycle control fields"))
+            .map_err(|_| error("invalid lifecycle control fields")),
     }
 }
 
@@ -731,9 +738,8 @@ pub(in crate::runtime) fn encode_reply<T: Serialize>(
 
 /// Decodes an exact reply envelope; a runner error becomes `runner control: <cause>`.
 fn decode_reply<T: Serialize + DeserializeOwned>(body: &[u8]) -> Result<T> {
-    let value = decode_strict_json(body)?;
-    validate_version(&value)?;
-    match decode_exact(&value, wire::<Frame<ReplyBody<T>>>)?.body {
+    let value = decode_control_body(body)?;
+    match decode_exact::<Frame<ReplyBody<T>>>(&value)?.body {
         ReplyBody::Error(cause) => Err(error(format!("runner control: {cause}"))),
         ReplyBody::Result(result) => Ok(result),
     }
@@ -908,35 +914,24 @@ fn validate_reply(reply: &InputControlReply) -> Result<()> {
 }
 
 fn decode_result(result: ResultWire) -> Result<InputControlReply> {
-    let submission = |value: &Value| decode_exact(value, wire::<SubmissionResult>);
     Ok(match result {
-        ResultWire::Submission { submission: value } => {
-            InputControlReply::Submission(submission(&value)?)
+        ResultWire::Submission { submission } => {
+            InputControlReply::Submission(decode_exact(&submission)?)
         }
         ResultWire::Inspection { request } => {
-            InputControlReply::Inspection(Box::new(decode_exact(&request, |inspection| {
-                Ok(public(
-                    crate::output::json::permission_inspection(inspection),
-                    "request",
-                ))
-            })?))
+            InputControlReply::Inspection(Box::new(decode_exact(&request)?))
         }
         ResultWire::PermissionResponse { response } => {
-            InputControlReply::PermissionResponse(decode_exact(&response, |response| {
-                Ok(public(
-                    crate::output::json::permission_response_result(response),
-                    "response",
-                ))
-            })?)
+            InputControlReply::PermissionResponse(decode_exact(&response)?)
         }
         ResultWire::Receipt { receipt } => InputControlReply::Receipt(match receipt {
             ReceiptWire::Missing { .. } => ReceiptReply::Missing,
             ReceiptWire::Present {
                 input_id,
-                submission: value,
+                submission,
             } => ReceiptReply::Present {
                 input_id,
-                submission: submission(&value)?,
+                submission: decode_exact(&submission)?,
             },
             ReceiptWire::Retired { input_id, .. } => ReceiptReply::Retired { input_id },
             ReceiptWire::Settled { input_id, .. } => ReceiptReply::Settled { input_id },
@@ -1024,16 +1019,10 @@ fn encode_result(reply: &InputControlReply) -> Result<ResultWire> {
             submission: wire(submission)?,
         },
         InputControlReply::Inspection(inspection) => ResultWire::Inspection {
-            request: public(
-                crate::output::json::permission_inspection(inspection),
-                "request",
-            ),
+            request: wire(inspection)?,
         },
         InputControlReply::PermissionResponse(response) => ResultWire::PermissionResponse {
-            response: public(
-                crate::output::json::permission_response_result(response),
-                "response",
-            ),
+            response: wire(response)?,
         },
         InputControlReply::Receipt(receipt) => ResultWire::Receipt {
             receipt: match receipt {
@@ -1330,25 +1319,6 @@ pub(crate) fn probe_health(
     let reply = request(run, LifecycleRequest::health(run), deadline, clock)?;
     HealthSnapshot::decode(reply, run)
 }
-/// A doctor row's status, ordered by severity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum CheckStatus {
-    Ok,
-    Info,
-    Warn,
-    Error,
-}
-
-impl CheckStatus {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Ok => "ok",
-            Self::Info => "info",
-            Self::Warn => "warn",
-            Self::Error => "error",
-        }
-    }
-}
 
 #[cfg(test)]
 pub(crate) mod test_support {
@@ -1449,7 +1419,7 @@ pub(crate) mod test_support {
         decoder
             .feed_admitted(bytes, Instant::now())?
             .into_iter()
-            .map(|frame| decode_lifecycle_control_body(frame.body()))
+            .map(|frame| decode_control_body(frame.body()))
             .collect()
     }
 
@@ -1572,30 +1542,6 @@ mod tests {
     use crate::runtime::control::test_support::independent_frame as frame;
     use crate::runtime::control::*;
 
-    #[test]
-    fn check_statuses_order_by_severity_and_render_their_wire_names() {
-        let mut statuses = [
-            CheckStatus::Error,
-            CheckStatus::Ok,
-            CheckStatus::Warn,
-            CheckStatus::Info,
-        ];
-        statuses.sort();
-        assert_eq!(
-            statuses,
-            [
-                CheckStatus::Ok,
-                CheckStatus::Info,
-                CheckStatus::Warn,
-                CheckStatus::Error
-            ]
-        );
-        assert_eq!(
-            statuses.map(CheckStatus::as_str),
-            ["ok", "info", "warn", "error"]
-        );
-    }
-
     mod input_frames_tests {
         use crate::runtime::control::tests::*;
         use std::time::Duration;
@@ -1618,7 +1564,7 @@ mod tests {
                 assert_eq!(frames.len(), 1, "split {cut}");
                 assert_eq!(frames[0].body(), body, "split {cut}");
                 assert_eq!(
-                    decode_lifecycle_control_body(frames[0].body()).unwrap(),
+                    decode_control_body(frames[0].body()).unwrap(),
                     value,
                     "split {cut}"
                 );
@@ -1863,10 +1809,7 @@ mod tests {
             assert_eq!(frames.len(), 3);
             for observed in frames {
                 assert_eq!(observed.admitted_at(), t);
-                assert_eq!(
-                    decode_lifecycle_control_body(observed.body()).unwrap(),
-                    value
-                );
+                assert_eq!(decode_control_body(observed.body()).unwrap(), value);
             }
             decoder.finish().unwrap();
             value["result"] = json!("x".repeat(65537 - overhead));
@@ -2885,15 +2828,18 @@ mod tests {
     }
     #[track_caller]
     fn decoded(value: &Value) -> InputControlRequest {
-        decode_input_request(&bytes(value))
-            .unwrap_or_else(|error| panic!("{value} decodes: {error}"))
+        match decode_service_request(&bytes(value)) {
+            Ok(ServiceControlRequest::Input(request)) => *request,
+            Ok(ServiceControlRequest::Lifecycle(_)) => panic!("{value} must route to input"),
+            Err(error) => panic!("{value} decodes: {error}"),
+        }
     }
     /// The decoder accepts `good` and refuses `bad`; a failure names the caller's line and the
     /// refused case's bytes.
     #[track_caller]
     fn rejection(good: &Value, bad: &[u8]) -> CafleetError {
         decoded(good);
-        match decode_input_request(bad) {
+        match decode_service_request(bad) {
             Err(error) => error,
             Ok(_) => panic!(
                 "invalid original request rejects: {}",
@@ -3044,10 +2990,6 @@ mod tests {
                     assert_eq!(evidence_ref, "fixture:settlement");
                 }
             }
-            assert!(matches!(
-                decode_service_request(&bytes(&value)).unwrap(),
-                ServiceControlRequest::Input(_)
-            ));
         }
         let identity = case.request("submit_prompt", None)["identity"].clone();
         for (kind, field) in [
@@ -3072,24 +3014,41 @@ mod tests {
     }
 
     #[test]
-    fn request_input_then_lifecycle_duplicate_kind_cannot_escape_strict_routing() {
-        let case = Case::new();
-        let good = case.request("submit_prompt", None);
-        decoded(&good);
-        let mut legacy = good.clone();
-        legacy["kind"] = json!("health");
-        assert!(decode_service_request(&prefix(&legacy, r#""kind":"submit_prompt","#)).is_err());
-        assert!(decode_service_request(&prefix(&good, r#""kind":"health","#)).is_err());
+    fn request_routing_distinguishes_malformed_objects_from_duplicate_kinds() {
+        let input = Case::new().request("submit_prompt", None);
+        let health = json!({"protocol_version":1,"kind":"health","identity":input["identity"]});
+        let malformed = "malformed control request object";
+        let duplicate = "malformed or duplicate control JSON fields";
+        let cases = [
+            ("nonobject", b"[]".to_vec(), malformed),
+            (
+                "invalid syntax after duplicate",
+                br#"{"x":1,"x":2,"y":}"#.to_vec(),
+                malformed,
+            ),
+            (
+                "input first",
+                prefix(&health, r#""kind":"submit_prompt","#),
+                duplicate,
+            ),
+            (
+                "lifecycle first",
+                prefix(&input, r#""kind":"health","#),
+                duplicate,
+            ),
+        ];
+        for (name, raw, expected) in cases {
+            assert_eq!(rejection(&input, &raw).message(), expected, "{name}");
+        }
     }
+
     #[test]
     fn request_every_envelope_and_operation_field_rejects_raw_duplication() {
         let case = Case::new();
         for (kind, action) in OPERATIONS {
             let good = case.request(kind, action);
             for field in good.as_object().unwrap().keys() {
-                let raw = duplicate(&good, field);
-                rejection(&good, &raw);
-                assert!(decode_service_request(&raw).is_err(), "{kind} {field}");
+                rejection(&good, &duplicate(&good, field));
             }
         }
     }
@@ -3662,21 +3621,7 @@ mod tests {
             );
             assert!(actual.missing_evidence.is_empty());
             let encoded = encode_input_reply(Ok(&InputControlReply::Inspection(actual))).unwrap();
-            assert_frame(&encoded, &good);
-            assert_eq!(
-                serde_json::from_slice::<Value>(body(&encoded)).unwrap()["result"]["request"]
-                    ["supported_choices"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|choice| choice.as_object().unwrap().keys().cloned().collect::<Vec<_>>())
-                    .collect::<Vec<_>>(),
-                if supported {
-                    vec![vec!["choice_id", "label", "scope"]; 2]
-                } else {
-                    Vec::<Vec<&str>>::new()
-                }
-            );
+            assert_eq!(encoded, frame(&bytes(&good)), "supported={supported}");
         }
         let good = reply("inspection", "request", case.question_inspection(true));
         for (case_name, choices) in [
@@ -3733,7 +3678,7 @@ mod tests {
         assert_eq!(actual.key, AnswerKey::Choice("decline".into()));
         let encoded =
             encode_input_reply(Ok(&InputControlReply::PermissionResponse(actual))).unwrap();
-        assert_frame(&encoded, &good);
+        assert_eq!(encoded, frame(&bytes(&good)));
         for (field, value) in [
             ("choice", json!("later")),
             ("choice", Value::Null),
@@ -4097,17 +4042,6 @@ mod tests {
         }
     }
 
-    /// The keys of `result[field]` in wire order; `serde_json`'s `preserve_order` keeps them.
-    fn result_keys(encoded: &[u8], field: &str) -> Vec<String> {
-        let value: Value = serde_json::from_slice(body(encoded)).unwrap();
-        value["result"][field]
-            .as_object()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect()
-    }
-
     #[test]
     fn reply_encoding_matches_independent_shapes_public_order_and_body_cap() {
         let case = Case::new();
@@ -4149,13 +4083,9 @@ mod tests {
         for (name, request, expected) in cases {
             let actual = decoded_reply(&expected, &request);
             let encoded = encode_input_reply(Ok(&actual)).unwrap();
-            assert_frame(&encoded, &expected);
+            assert_eq!(encoded, frame(&bytes(&expected)), "{name}");
             if request["kind"] == "permission_inspect" {
                 assert!(matches!(actual, InputControlReply::Inspection(_)), "{name}");
-                assert_eq!(result_keys(&encoded, "request"),"event_id,message_id,member_id,fleet_id,director_member_id,run_id,owner_epoch,interaction_id,episode_seq,classification,visibility,backend,native_version,answer_rule_id,answer_capability,capability_reason,supported_decisions,supported_choices,request_token,output_seq,evidence,missing_evidence".split(',').collect::<Vec<_>>(), "{name}");
-            }
-            if request["kind"] == "permission_respond" {
-                assert_eq!(result_keys(&encoded, "response"),"status,member_id,run_id,owner_epoch,interaction_id,event_id,decision,choice,stage,output_seq,reason".split(',').collect::<Vec<_>>(), "{name}");
             }
         }
         let expected = json!({"protocol_version":1,"error":"fixture failure"});
@@ -4232,7 +4162,7 @@ mod tests {
         }
 
         fn reject_decode(good: &Value, bad: &Value, label: &str) {
-            match decode_input_request(&bytes(bad)) {
+            match decode_service_request(&bytes(bad)) {
                 Err(error) => private_error(&error, good),
                 Ok(_) => panic!("owning identity schema rejects decode case: {label}"),
             }
@@ -4331,7 +4261,7 @@ mod tests {
                 reverse_bounds,
                 lexical_absolute,
             ] {
-                let decoded = decode_input_request(&bytes(&value)).unwrap();
+                let decoded = decoded(&value);
                 assert_eq!(
                     decoded.identity.database_identity_json,
                     value["identity"]["database_identity_json"]

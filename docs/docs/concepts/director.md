@@ -12,9 +12,11 @@ If your native agent is already open, it can register a fleet directly and read 
 
 | Arguments after `--` | Native session |
 |---|---|
-| `claude [--model MODEL] [--continue \| --resume SESSION_ID]` | Interactive Claude Code |
-| `codex [resume (--last \| SESSION_ID)] [--model MODEL]` | Codex with `--no-daemon` |
-| `opencode [--model PROVIDER/MODEL] [--continue \| --session SESSION_ID]` | OpenCode `mini --standalone` with the default agent |
+| <code>claude [--model MODEL] [--continue &#124; --resume SESSION_ID]</code> | Interactive Claude Code |
+| <code>codex [resume (--last &#124; SESSION_ID)] [--model MODEL]</code> | Codex with `--no-daemon` |
+| <code>opencode [--model PROVIDER/MODEL] [--continue &#124; --session SESSION_ID]</code> | OpenCode 2.2.0 or later in `mini --standalone` with the default agent |
+
+Use standalone OpenCode because its shared background service passes no client environment to plugins.
 
 Use separate tokens and specify each option at most once. For example, `cafleet launch -- codex resume --last` resumes the last native session. Enter prompts in the native editor after startup.
 
@@ -35,9 +37,9 @@ Each launch can host one active fleet at a time. If registration fails, check th
 
 ## Automatic submission
 
-After registration, a Director running an exact native version supported by the bundled profile checks its inbox every 250 ms. It continues receiving messages after the last member exits. CAFleet writes the oldest pending preview as soon as it verifies an empty chat editor.
+After registration, a Director matching the bundled profile's frontend and exact version checks its inbox every 250 ms, even after the last member exits.
 
-Directors and members share the same submission checks. CAFleet waits for an empty chat editor, then writes a [body or fetch notice](members.md#pane-size). The message becomes `sent` as soon as the complete text is written. The agent may still be waiting for Enter.
+Directors and members stage the oldest queued message in a verified empty chat editor as a [body or fetch notice](members.md#pane-size). The message becomes `sent` as soon as the complete text is written, before Enter.
 
 CAFleet presses Enter only for the unchanged text it wrote after one second with stable text, cursor and geometry. Dialogs, resizing and mouse motion restart the wait. Editing or manually submitting the draft cancels automatic submission. If the first Enter wrote zero bytes, CAFleet retries once after another quiet second. Inspect and submit or clear any retained draft before the next message can arrive.
 
@@ -49,6 +51,6 @@ Run `cafleet doctor` to check the active fleet's Director delivery and geometry.
 cafleet message poll 42 --json --database-url sqlite:////tmp/director-example.db
 ```
 
-A poll consumes `queued` and `manual_only` messages. Use `cafleet message show MESSAGE_ID --json` with the same database to recover a `sent` message. See [Receive results](../mixed-backend-team.md#receive-results) for the Director's review procedure.
+Poll while the recipient is active. It consumes `queued` and `manual_only` messages newest first. Recover a `sent` message with `cafleet message show MESSAGE_ID --json` on the same database. See [Receive results](../mixed-backend-team.md#receive-results) for the Director's review procedure.
 
 Exiting the Director leaves members and the inbox intact. Keep the original IDs for polling, member commands and [teardown](members.md#teardown). A fresh launch receives automatic previews only for a fleet it creates. If forced termination leaves the outer shell in raw mode, run `stty sane` there.

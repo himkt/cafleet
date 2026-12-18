@@ -154,22 +154,6 @@ impl NativeIo<'_> {
             )
         })
     }
-    /// Records a native exit after `before_exit` has queued every deferred result, so the
-    /// results precede `runner_exited`.
-    fn observe_exit(
-        &mut self,
-        native_exit: &mut Option<ChildExit>,
-        before_exit: impl FnOnce(&ObservationController) -> Result<()>,
-    ) -> Result<Option<ShutdownDeadlines>> {
-        let Some(exit) = self.pty.try_wait()? else {
-            return Ok(None);
-        };
-        *native_exit = Some(exit);
-        before_exit(self.controller)?;
-        self.controller
-            .child_exited(exit, &self.transport.snapshot(), self.writer, self.clock)?;
-        Ok(Some(self.shutdown_deadlines()))
-    }
 }
 
 fn input_deadline(
@@ -361,27 +345,6 @@ impl LiveShutdown<'_> {
         #[cfg(not(test))]
         self.controller.poll(&snapshot, self.writer, self.clock)
     }
-    #[cfg(test)]
-    fn await_native_exit_before_parsing(&mut self, deadline: Instant) -> Result<()> {
-        if !self
-            .transport
-            .order_shutdown_parsing_after_native_exit(deadline)
-        {
-            return Ok(());
-        }
-        while self.clock.now() < deadline {
-            self.transport.prefetch_child_bytes(self.pty)?;
-            if self.pty.try_wait()?.is_some() {
-                self.send_exit()?;
-                if !self.controller.has_pending() {
-                    return Ok(());
-                }
-            }
-            nap_until(self.clock, deadline);
-        }
-        Err(CafleetError::DeadlineExceeded)
-    }
-
     fn send_exit(&mut self) -> Result<()> {
         if let Some(exit) = self.pty.try_wait()? {
             self.controller.child_exited(
@@ -411,9 +374,6 @@ impl ShutdownHost for LiveShutdown<'_> {
         #[cfg(test)]
         self.transport
             .set_observation_phase(ObservationPhase::ShutdownDrain);
-
-        #[cfg(test)]
-        self.await_native_exit_before_parsing(deadline)?;
 
         while self.clock.now() < deadline {
             let mut tick = |transport: &mut Transport| {
@@ -746,31 +706,14 @@ pub(crate) fn run_service(
         }
     };
     if let Some(coordinator) = coordinator.as_mut() {
-        let fenced = coordinator.fence(deadlines.storage_deadline());
-        coordinator.finish_pending_attempt();
-        let unpublished = with_database_deadline(&mut conn, deadlines.storage_deadline(), |conn| {
-            storage::unpublished_delivery_results(conn, run.run_id)
-        });
-        if let Ok(unpublished) = &unpublished {
-            for &(input_id, stage, cause) in unpublished {
-                controller.publish_delivery_result(storage::input_delivery_result_cause(
-                    input_id, stage, cause,
-                ));
-            }
-        }
-        for (step, result) in [
-            ("input fence", fenced.map(|_| ())),
-            ("result publication", unpublished.map(|_| ())),
-        ] {
-            if let Err(cause) = result {
-                let message = format!("{step}: {}", cause.message());
-                if let Some(prior) = &mut failure {
-                    prior.push_str(&format!("; {message}"));
-                } else {
-                    failure = Some(message);
-                }
-            }
-        }
+        finish_stopped_inputs(
+            coordinator,
+            &mut conn,
+            run.run_id,
+            &controller,
+            deadlines.storage_deadline(),
+            &mut failure,
+        );
     }
     let deadlines = pty.begin_shutdown(deadlines);
     let mut live = LiveShutdown {
@@ -1235,17 +1178,16 @@ impl RunnerLoop<'_> {
         if progress.outer_eof {
             return Ok(ControlFlow::Break(self.shutdown_deadlines()));
         }
-        if let Some(deadlines) = self.observe_exit()? {
-            return Ok(ControlFlow::Break(deadlines));
-        }
         let mut io = LoopIo {
-            native: &mut self.native,
+            native,
             terminate: self.terminate,
             resize: self.resize,
             native_exit: &mut self.native_exit,
             run_id: self.run.run_id,
         };
-        let coordinator = started(&mut self.coordinator);
+        if let Some(deadlines) = io.observe_exit(coordinator, self.conn)? {
+            return Ok(ControlFlow::Break(deadlines));
+        }
         match self
             .turns
             .turn(coordinator, self.conn, &self.run, &mut io)?
@@ -1263,16 +1205,6 @@ impl RunnerLoop<'_> {
             }
         }
         Ok(ControlFlow::Continue(progress))
-    }
-
-    fn observe_exit(&mut self) -> Result<Option<ShutdownDeadlines>> {
-        let coordinator = started(&mut self.coordinator);
-        let (conn, run_id) = (&mut *self.conn, self.run.run_id);
-        let clock = self.native.clock;
-        self.native
-            .observe_exit(&mut self.native_exit, |controller| {
-                publish_stopped_results(coordinator, conn, run_id, controller, clock)
-            })
     }
 }
 
@@ -1647,15 +1579,28 @@ impl InputTurnIo for LoopIo<'_, '_> {
         coordinator: &mut InputCoordinator,
         conn: &mut Connection,
     ) -> Result<Option<ShutdownDeadlines>> {
-        let (clock, run_id) = (self.native.clock, self.run_id);
-        self.native.observe_exit(self.native_exit, |controller| {
-            publish_stopped_results(coordinator, conn, run_id, controller, clock)
-        })
+        let native = &mut *self.native;
+        let Some(exit) = native.pty.try_wait()? else {
+            return Ok(None);
+        };
+        *self.native_exit = Some(exit);
+        publish_stopped_results(
+            coordinator,
+            conn,
+            self.run_id,
+            native.controller,
+            native.clock,
+        )?;
+        native.controller.child_exited(
+            exit,
+            &native.transport.snapshot(),
+            native.writer,
+            native.clock,
+        )?;
+        Ok(Some(native.shutdown_deadlines()))
     }
 }
 
-/// Fences ordinary input after the native exit and queues every durable deferred result that
-/// has no event yet.
 fn publish_stopped_results(
     coordinator: &mut InputCoordinator,
     conn: &mut Connection,
@@ -1665,6 +1610,42 @@ fn publish_stopped_results(
 ) -> Result<()> {
     let deadline = clock.now() + Duration::from_secs(1);
     coordinator.fence(deadline)?;
+    enqueue_stopped_results(conn, run_id, controller, deadline)
+}
+
+fn finish_stopped_inputs(
+    coordinator: &mut InputCoordinator,
+    conn: &mut Connection,
+    run_id: i64,
+    controller: &ObservationController,
+    deadline: Instant,
+    failure: &mut Option<String>,
+) {
+    let fenced = coordinator.fence(deadline);
+    coordinator.finish_pending_attempt();
+    let published = enqueue_stopped_results(conn, run_id, controller, deadline);
+    for (step, result) in [
+        ("input fence", fenced.map(|_| ())),
+        ("result publication", published),
+    ] {
+        if let Err(cause) = result {
+            let message = format!("{step}: {}", cause.message());
+            if let Some(prior) = failure {
+                prior.push_str("; ");
+                prior.push_str(&message);
+            } else {
+                *failure = Some(message);
+            }
+        }
+    }
+}
+
+fn enqueue_stopped_results(
+    conn: &mut Connection,
+    run_id: i64,
+    controller: &ObservationController,
+    deadline: Instant,
+) -> Result<()> {
     let unpublished = with_database_deadline(conn, deadline, |conn| {
         storage::unpublished_delivery_results(conn, run_id)
     })?;
@@ -2382,7 +2363,7 @@ pub(crate) mod test_support {
             crate::runtime::service::test_support::input_service::native::run(path);
         }
         pub(crate) const NATIVE_ENV: &str = "CAFLEET_REVIEW_SERVICE_INPUT_NATIVE";
-        pub(crate) const SCREEN: &[u8] = b"\x1b[2J\x1b[23;1HSynthetic state\r\nState end";
+        pub(crate) const SYNTHETIC_EMPTY: &[u8] = b"\x1b[2J\x1b[23;1HSynthetic state\r\nState end";
         /// A manual line that makes the native child show a detected permission form instead of
         /// journaling it; the next journaled line restores the composer screen.
         pub(crate) const FORM_LINE: &str = "show-permission-form";
@@ -2485,58 +2466,43 @@ pub(crate) mod test_support {
                 .expect("original owned service deadline");
         }
 
-        /// `detecting` adds the synthetic permission-form detector, so `FORM_LINE` opens a
-        /// detected interaction and the run's coverage is tested.
-        pub(crate) fn configure_with(
+        fn configure(
             fixture: &mut Fixture,
             spec: &mut SpawnSpec,
             until: Instant,
             detecting: bool,
+            configure_catalog: impl FnOnce(&mut Value),
         ) {
+            use crate::coding_agent::catalog::test_support as catalog;
             use std::os::unix::fs::DirBuilderExt;
 
             std::fs::DirBuilder::new()
                 .mode(0o700)
                 .create(fixture._dir.path().join(PANIC_DIRECTORY))
                 .unwrap();
-            let mut catalog = crate::coding_agent::catalog::test_support::synthetic_definitions();
-            let permission_rule = catalog["codex"]["profile"]["rules"][0].clone();
-            catalog["codex"]["screens"]["synthetic-service-submission"] =
-                crate::coding_agent::catalog::test_support::fixture_at(
-                    crate::coding_agent::catalog::test_support::VERSION,
-                );
-            let rule = &mut catalog["codex"]["profile"]["rules"][0];
-            rule["id"] = json!("synthetic-service-composer");
-            rule["observation"] = json!("composer_empty");
-            rule["region"]["start_pattern"] = json!("^Synthetic state$");
-            rule["region"]["end_pattern"] = json!("^State end$");
-            rule["matchers"] = json!([{"id":"state","scope":"line","pattern":"^Synthetic state$"}]);
-            rule["extract"] = json!({"operation":null,"choices":[]});
-            rule["verified_noninteraction"] = json!(true);
-            catalog["codex"]["profile"]["capabilities"] = json!({"detection":null,"answers":[],"composer":{
-                "rule_ids":["synthetic-service-composer"],"fixture_ids":[crate::coding_agent::catalog::test_support::FIXTURE],
-                "submission":{
-                    "prompt":{"literal_framing":"plain","plain_literal_limit":null,"prefix_hex":"","submit_hex":"0d","fixture_ids":["synthetic-service-submission"]},
-                    "exec":{"literal_framing":"plain","plain_literal_limit":null,"prefix_hex":"2120","submit_hex":"0d","fixture_ids":["synthetic-service-submission"]}
-                }
-            }});
-            crate::coding_agent::catalog::test_support::add_synthetic_composer_text(
-                &mut catalog,
-                "codex",
-            );
+            let mut definitions = catalog::definition(Some("0d"), Some("0d"));
             let coverage = if detecting {
-                let fixture_id = crate::coding_agent::catalog::test_support::FIXTURE;
-                catalog["codex"]["profile"]["rules"]
+                let mut permissions = catalog::synthetic_definitions();
+                let profile = &mut definitions["codex"]["profile"];
+                let detection = &mut permissions["codex"]["profile"];
+                profile["rules"]
                     .as_array_mut()
                     .unwrap()
-                    .push(permission_rule);
-                catalog["codex"]["profile"]["capabilities"]["detection"] =
-                    json!({"rule_ids":["synthetic-permission"],"fixture_ids":[fixture_id]});
+                    .append(detection["rules"].as_array_mut().unwrap());
+                profile["capabilities"]["detection"] =
+                    detection["capabilities"]["detection"].take();
                 "tested"
             } else {
                 "unknown"
             };
-            fixture.conn.execute("UPDATE member_runs SET native_version='0.0.1-synthetic',coverage=?2 WHERE run_id=?1",rusqlite::params![fixture.run.run_id, coverage]).unwrap();
+            configure_catalog(&mut definitions);
+            fixture
+                .conn
+                .execute(
+                    "UPDATE member_runs SET native_version=?2,coverage=?3 WHERE run_id=?1",
+                    rusqlite::params![fixture.run.run_id, catalog::VERSION, coverage],
+                )
+                .unwrap();
             fixture.run = storage::get_run(&fixture.conn, fixture.run.run_id).unwrap();
             let config = fixture._dir.path().join("service-input-native.json");
             private_write(
@@ -2558,7 +2524,8 @@ pub(crate) mod test_support {
                 .push((NATIVE_ENV.into(), config.to_str().unwrap().into()));
             private_write(
                 &fixture._dir.path().join("observation-services.json"),
-                &serde_json::to_vec(&json!({"catalog":catalog,"input_stage_settle_ms":0})).unwrap(),
+                &serde_json::to_vec(&json!({"catalog":definitions,"input_stage_settle_ms":0}))
+                    .unwrap(),
             );
         }
 
@@ -2734,82 +2701,38 @@ pub(crate) mod test_support {
                 pause(until);
             }
         }
-        /// Waits until the runner observes a non-degraded screen with no open interaction and
-        /// no pending observation work, which also holds on a run without composer verification.
-        fn composer_ready(fixture: &mut ServiceFixture, until: Instant) {
-            input_service_composer(fixture, until);
-        }
+
         pub(crate) fn with_input_service(body: impl FnOnce(&mut ServiceFixture, Instant)) {
-            with_configured_input_service(false, 0, body);
+            with_input_service_catalog(|_| {}, body);
         }
 
         pub(crate) fn with_input_service_catalog(
             configure_catalog: impl FnOnce(&mut Value),
             body: impl FnOnce(&mut ServiceFixture, Instant),
         ) {
-            with_configured_input_service_catalog(false, 0, configure_catalog, body);
+            with_configured_input_service(false, 0, configure_catalog, body);
         }
 
         pub(crate) fn with_detecting_input_service(
-            body: impl FnOnce(&mut ServiceFixture, Instant),
-        ) {
-            with_configured_input_service(true, 0, body);
-        }
-
-        /// Runs a detecting input service whose body ends the run, which then exits with
-        /// `exit_code`.
-        pub(crate) fn with_detecting_input_service_exiting(
             exit_code: i32,
             body: impl FnOnce(&mut ServiceFixture, Instant),
         ) {
-            with_configured_input_service(true, exit_code, body);
+            with_configured_input_service(true, exit_code, |_| {}, body);
         }
 
         fn with_configured_input_service(
             detecting: bool,
             exit_code: i32,
-            body: impl FnOnce(&mut ServiceFixture, Instant),
-        ) {
-            with_configured_input_service_catalog(detecting, exit_code, |_| {}, body);
-        }
-
-        fn with_configured_input_service_catalog(
-            detecting: bool,
-            exit_code: i32,
             configure_catalog: impl FnOnce(&mut Value),
             body: impl FnOnce(&mut ServiceFixture, Instant),
         ) {
-            with_input_service_lifetime(
-                Duration::from_secs(10),
-                detecting,
-                exit_code,
-                |config| configure_catalog(&mut config["catalog"]),
-                composer_ready,
-                body,
-            );
-        }
-
-        fn with_input_service_lifetime(
-            lifetime: Duration,
-            detecting: bool,
-            exit_code: i32,
-            configure: impl FnOnce(&mut Value),
-            ready: impl FnOnce(&mut ServiceFixture, Instant),
-            body: impl FnOnce(&mut ServiceFixture, Instant),
-        ) {
-            let until = Instant::now() + lifetime;
+            let until = Instant::now() + Duration::from_secs(10);
             let mut fixture = ServiceFixture::configured_until(false, until, |fixture, spec| {
-                configure_with(fixture, spec, until, detecting);
-                let path = fixture._dir.path().join("observation-services.json");
-                let mut config: Value =
-                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-                configure(&mut config);
-                std::fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
+                configure(fixture, spec, until, detecting, configure_catalog);
             });
-            fixture.cleanup_deadline = Some(until);
             let primary = catch_unwind(AssertUnwindSafe(|| {
                 fixture.start_running();
-                ready(&mut fixture, until);
+                input_service_composer(&mut fixture, until);
                 body(&mut fixture, until);
             }));
             let cleanup = catch_unwind(AssertUnwindSafe(|| {
@@ -2932,7 +2855,7 @@ pub(crate) mod test_support {
                 );
                 let mut output = std::io::stdout().lock();
                 output.write_all(b"review-native-ready\r\n").unwrap();
-                output.write_all(SCREEN).unwrap();
+                output.write_all(SYNTHETIC_EMPTY).unwrap();
                 output.flush().unwrap();
                 let mut input = stdin.lock();
                 let mut pending = Vec::new();
@@ -3015,7 +2938,7 @@ pub(crate) mod test_support {
                         output
                             .write_all(format!("review-answer={line}\r\n").as_bytes())
                             .unwrap();
-                        output.write_all(SCREEN).unwrap();
+                        output.write_all(SYNTHETIC_EMPTY).unwrap();
                         output.flush().unwrap();
                         composer_shown = true;
                     }
@@ -3278,7 +3201,6 @@ pub(crate) mod test_support {
         use crate::runtime::service::test_support::*;
         use crate::runtime::writer::test_support::wait_until_within;
         use std::sync::Arc;
-        use std::sync::OnceLock;
 
         pub(crate) const CANARY: &str = "private-observation-fault-canary";
 
@@ -3286,90 +3208,9 @@ pub(crate) mod test_support {
             pub(crate) site: ObservationPhase,
             pub(crate) operation: ObservationOperation,
             pub(crate) directory: std::path::PathBuf,
-            pub(crate) buffered_tail: Option<BufferedTail>,
         }
 
-        pub(crate) struct BufferedTail {
-            pub(crate) database_url: String,
-            pub(crate) run_id: i64,
-            pub(crate) deadline: OnceLock<Instant>,
-        }
-
-        impl BufferedTail {
-            pub(crate) fn synchronize(&self, directory: &Path) -> Result<(), CafleetError> {
-                let deadline = *self
-                    .deadline
-                    .get()
-                    .expect("original service child deadline precedes the actual Parser operation");
-                check_deadline(Instant::now(), deadline)?;
-                ensure(
-                    directory.join("buffered-tail-written").exists(),
-                    "successful real native write precedes parse-after-exit Parser operation",
-                )?;
-                private_write(
-                    &directory.join("buffered-tail-parser-entered"),
-                    b"actual nonempty PTY read under original child deadline",
-                );
-                let mut conn = crate::db::connect(&self.database_url)?;
-                let run = with_database_deadline(&mut conn, deadline, |conn| {
-                    storage::get_run(conn, self.run_id)
-                })?;
-                let child = ProcessIdentity {
-                    pid: run
-                        .child_pid
-                        .ok_or_else(|| error("original native child PID required"))?,
-                    start_identity: run
-                        .child_start_identity
-                        .ok_or_else(|| error("original native child generation required"))?,
-                };
-                let current = ProcessIdentity::read(child.pid)?;
-                ensure(
-                    current.is_none(),
-                    "PtySession reaps the actual native child before selected Parser entry",
-                )?;
-                private_write(
-                    &directory.join("buffered-tail-native-terminated"),
-                    &serde_json::to_vec(&child).map_err(io_error)?,
-                );
-                private_write(
-                    &directory.join("buffered-tail-parser-native.json"),
-                    &serde_json::to_vec(&json!({"pinned":child,"current":current}))
-                        .map_err(io_error)?,
-                );
-                loop {
-                    let count = with_database_deadline(&mut conn, deadline, |conn| {
-                        conn.query_row("SELECT COUNT(*) FROM member_runtime_events WHERE run_id=?1 AND kind='runner_exited'", [self.run_id], |row| row.get::<_, i64>(0)).map_err(io_error)
-                    })?;
-                    if count == 1 {
-                        break;
-                    }
-                    ensure(count == 0, "one original terminal event required")?;
-                    check_deadline(Instant::now(), deadline)?;
-                    std::thread::sleep(
-                        Duration::from_millis(2)
-                            .min(deadline.saturating_duration_since(Instant::now())),
-                    );
-                }
-                private_write(
-            &directory.join("buffered-tail-post-fence-parser"),
-            b"actual nonempty Parser operation after durable runner_exited under original deadline",
-        );
-                Ok(())
-            }
-        }
         impl ObservationHooks for Hooks {
-            fn order_shutdown_parsing_after_native_exit(&self, deadline: Instant) -> bool {
-                let Some(tail) = &self.buffered_tail else {
-                    return false;
-                };
-                check_deadline(Instant::now(), deadline)
-                    .expect("live original service child deadline");
-                tail.deadline
-                    .set(deadline)
-                    .expect("one original shutdown child deadline");
-                private_write(&self.directory.join("buffered-tail-order-selected.json"), &serde_json::to_vec(&json!({"run_id":tail.run_id,"remaining_ns":deadline.saturating_duration_since(Instant::now()).as_nanos()})).unwrap());
-                true
-            }
             fn before(
                 &self,
                 site: ObservationPhase,
@@ -3381,15 +3222,6 @@ pub(crate) mod test_support {
                 let arm = self.directory.join("observation-fault-armed");
                 if !arm.try_exists().map_err(io_error)? {
                     return Ok(());
-                }
-                if let Some(tail) = &self.buffered_tail
-                    && let Err(cause) = tail.synchronize(&self.directory)
-                {
-                    private_write(
-                        &self.directory.join("buffered-tail-gate-error"),
-                        cause.message().as_bytes(),
-                    );
-                    panic!("owned buffered-tail prerequisite failed: {cause}");
                 }
                 std::fs::remove_file(arm).map_err(io_error)?;
                 private_write(
@@ -3422,14 +3254,6 @@ pub(crate) mod test_support {
                 site,
                 operation,
                 directory: directory.to_path_buf(),
-                buffered_tail: value.get("buffered_tail").map(|tail| BufferedTail {
-                    database_url: tail["database_url"]
-                        .as_str()
-                        .expect("owned buffered-tail database")
-                        .into(),
-                    run_id: tail["run_id"].as_i64().expect("owned buffered-tail run"),
-                    deadline: OnceLock::new(),
-                }),
             })))
         }
         pub(crate) fn configure(
@@ -3552,6 +3376,7 @@ pub(crate) mod test_support {
         use crate::runtime::service::InputTurns;
         use crate::runtime::service::SystemRequestTokens;
         use crate::runtime::service::input_deadline;
+        use crate::runtime::service::test_support::input_service::SYNTHETIC_EMPTY;
         use crate::runtime::service::tick_sleep;
         use crate::runtime::test_support::Fixture;
         use crate::runtime::transport::test_support::FakeDisplay;
@@ -3965,8 +3790,6 @@ pub(crate) mod test_support {
             Empty,
         }
 
-        pub(crate) const SYNTHETIC_EMPTY: &[u8] = b"\x1b[2J\x1b[23;1HSynthetic state\r\nState end";
-
         fn synthetic_paint(paint: Paint, typed: &str) -> Vec<u8> {
             use crate::coding_agent::catalog::test_support::synthetic_composer_echo;
             use crate::coding_agent::catalog::test_support::synthetic_composer_line;
@@ -4042,10 +3865,7 @@ pub(crate) mod test_support {
             }
 
             pub(crate) fn unverified(interrupt: Option<&str>) -> Self {
-                let catalog = crate::coding_agent::catalog::test_support::load(
-                    &crate::coding_agent::catalog::test_support::synthetic_definitions(),
-                )
-                .unwrap();
+                let catalog = crate::coding_agent::catalog::test_support::synthetic_catalog();
                 let native = NativeScreen {
                     backend: CodingAgent::Codex,
                     version: crate::coding_agent::catalog::test_support::VERSION.into(),
@@ -5351,7 +5171,7 @@ mod tests {
 
         #[test]
         fn service_native_exit_publishes_queued_results_as_runner_stopped_before_runner_exited() {
-            with_detecting_input_service(|fixture, until| {
+            with_detecting_input_service(0, |fixture, until| {
                 let id = queue_behind_the_form(fixture, until);
                 manual(fixture, b"finish\r", until);
                 assert_eq!(fixture.wait().code(), Some(0));
@@ -5361,7 +5181,7 @@ mod tests {
 
         #[test]
         fn service_shutdown_publishes_queued_results_as_runner_stopped_before_runner_exited() {
-            with_detecting_input_service_exiting(143, |fixture, until| {
+            with_detecting_input_service(143, |fixture, until| {
                 let id = queue_behind_the_form(fixture, until);
                 let outcome =
                     crate::runtime::service::test_support::injected_failures::shutdown_reply(
@@ -6353,7 +6173,10 @@ mod tests {
                     .collect::<Vec<_>>();
                 assert_eq!(results.len(), 1, "{results:?}");
                 assert_eq!(results[0]["stage"], stage);
-                assert_eq!(results[0]["delivery"], row.delivery().to_json());
+                assert_eq!(
+                    results[0]["delivery"],
+                    serde_json::to_value(row.delivery()).unwrap()
+                );
                 assert_eq!(results[0]["cause"]["kind"].as_str(), cause);
                 assert_eq!(row.stop_cause.map(|c| c.as_str()), cause);
             }
@@ -6368,6 +6191,47 @@ mod tests {
                 assert_eq!(row.delivery_reason.as_deref(), Some(reason));
                 assert_eq!(row.delivery_method, None);
                 assert!(runner.child.written.is_empty());
+            }
+
+            #[test]
+            fn a_failed_fence_leaves_publication_to_orderly_cleanup() {
+                let (mut runner, _) = native(true, None);
+                queue(&mut runner, "deferred:last", "last");
+                turn_until(&mut runner, |r| r.child.written == LITERAL.as_bytes());
+                runner.step(Step::Arm(FaultPlan::Abort {
+                    trigger: "reject_follower_settlement",
+                    on: "BEFORE UPDATE ON member_input_operations
+                         WHEN NEW.state='settled'",
+                    message: "follower settlement failed",
+                }));
+
+                let run_id = runner.fixture.run.run_id;
+                let error = crate::runtime::service::publish_stopped_results(
+                    &mut runner.coordinator,
+                    &mut runner.fixture.conn,
+                    run_id,
+                    &runner.controller,
+                    runner.clock.as_ref(),
+                )
+                .unwrap_err();
+                assert!(error.message().contains("follower settlement failed"));
+                runner.turn();
+                assert_eq!(receipt(&runner, HEAD).state, storage::InputState::Uncertain);
+                assert!(runner.payloads("input_delivery_result").is_empty());
+
+                let mut failure = Some(error.message().into_owned());
+                crate::runtime::service::finish_stopped_inputs(
+                    &mut runner.coordinator,
+                    &mut runner.fixture.conn,
+                    run_id,
+                    &runner.controller,
+                    ShutdownDeadlines::starting_now(runner.clock.as_ref()).storage_deadline(),
+                    &mut failure,
+                );
+                let message = failure.unwrap();
+                assert!(message.starts_with(&format!("{}; input fence: ", error.message())));
+                runner.turn();
+                assert_result(&runner, "unknown", Some("runner_stopped"));
             }
 
             fn hold_database_writer(runner: &mut Runner) -> rusqlite::Connection {
@@ -7353,25 +7217,29 @@ mod tests {
 
         #[test]
         fn a_rejected_event_degrades_without_a_gap_and_the_held_preview_is_delivered() {
-            const REJECTED: Scenario = Scenario {
-                name: "rejected opening",
-                screen: IDLE,
-                redraw: Some(IDLE),
-                interrupt: None,
-                steps: &[
-                    Step::Arm(REJECT_OPENING),
-                    Step::Screen(APPROVAL),
-                    Step::Run(Duration::from_secs(1)),
-                    Step::Message("preview held by the rejected form"),
-                    Step::Run(Duration::from_secs(1)),
-                    Step::Screen(IDLE),
-                    Step::Run(Duration::from_secs(5)),
-                ],
-                events: &["runner_degraded", "runner_degraded"],
-            };
-            let mut runner = REJECTED.run();
-            let body = "preview held by the rejected form";
-            let line = runner.message_line(body);
+            use crate::broker::MessageStatus;
+            use crate::runtime::writer::test_support::yield_until;
+
+            const BODY: &str = "preview held by the rejected form";
+            let mut runner = Runner::new(IDLE, Some(IDLE));
+            runner.settle();
+            runner.step(Step::Arm(REJECT_OPENING));
+            runner.step(Step::Screen(APPROVAL));
+            runner.run_for(Duration::from_secs(1));
+            runner.step(Step::Message(BODY));
+            runner.run_for(Duration::from_secs(1));
+            assert!(runner.child.written.is_empty());
+            assert_eq!(runner.message_status(BODY), MessageStatus::Queued);
+
+            runner.step(Step::Screen(IDLE));
+            // Skipping idle turns can outrun the writer's separate diagnostic commit.
+            yield_until(|| {
+                runner.turn();
+                !runner.child.written.is_empty()
+            });
+            runner.run_for(SWEEP_WINDOW);
+            runner.settle();
+            assert_eq!(runner.event_kinds(), ["runner_degraded", "runner_degraded"]);
             let rejected: Vec<_> = runner
                 .payloads("runner_degraded")
                 .into_iter()
@@ -7385,11 +7253,9 @@ mod tests {
             assert_eq!(status.diagnostic, None, "{status:?}");
             assert_eq!(status.gap_count, 0, "{status:?}");
             assert_eq!(runner.controller.status().gap_count, 0);
+            let line = runner.message_line(BODY);
             assert_eq!(runner.typed(&line), 1, "the held preview is typed once");
-            assert_eq!(
-                runner.message_status(body),
-                crate::broker::MessageStatus::Sent
-            );
+            assert_eq!(runner.message_status(BODY), MessageStatus::Sent);
             runner.finish();
         }
     }

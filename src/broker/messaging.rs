@@ -176,6 +176,7 @@ mod tests {
     use crate::broker::members::test_support::register;
     use crate::broker::messaging::*;
     use crate::db::test_support::initialized_file_conn;
+    use crate::db::test_support::initialized_memory_conn;
     use std::sync::atomic::Ordering;
     use tempfile::TempDir;
 
@@ -202,8 +203,7 @@ mod tests {
 
     #[test]
     fn send_poll_and_show_preserve_the_complete_body_and_poll_consumes_what_it_returns() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut conn = initialized_file_conn(&dir);
+        let mut conn = initialized_memory_conn();
         let (fleet, director) = create_fleet_fixture(&mut conn, "messages");
         let worker = register(&mut conn, fleet, "worker", Some("%2"));
         let text = format!("Unicode 世界\n{}\n\"quoted\" \u{1b}", "界".repeat(4096));
@@ -246,8 +246,7 @@ mod tests {
 
     #[test]
     fn polling_an_unknown_or_inactive_member_fails_and_consumes_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut conn = initialized_file_conn(&dir);
+        let mut conn = initialized_memory_conn();
         let (fleet, director) = create_fleet_fixture(&mut conn, "unknown");
         let worker = register(&mut conn, fleet, "worker", Some("%2"));
         let message = send_message(&mut conn, director, worker, "held").unwrap();
@@ -267,19 +266,26 @@ mod tests {
 
     #[test]
     fn a_poll_that_fails_before_commit_rolls_back_and_consumes_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut conn = initialized_file_conn(&dir);
+        let mut conn = initialized_memory_conn();
         let (fleet, director) = create_fleet_fixture(&mut conn, "rollback");
         let worker = register(&mut conn, fleet, "worker", Some("%2"));
-        let first = send_message(&mut conn, director, worker, "first").unwrap();
+        let mut first = send_message(&mut conn, director, worker, "first").unwrap();
         let second = send_message(&mut conn, director, worker, "second").unwrap();
-        conn.execute_batch(
-            "CREATE TRIGGER reject_second_consumption BEFORE UPDATE OF status_state ON messages
-             WHEN NEW.message_id=2
-             BEGIN SELECT RAISE(ABORT, 'injected consumption failure'); END;",
+        assert!(first.message_id < second.message_id);
+        first.status_timestamp.clone_from(&second.status_timestamp);
+        conn.execute(
+            "UPDATE messages SET status_timestamp=?1 WHERE message_id=?2",
+            params![first.status_timestamp, first.message_id],
         )
         .unwrap();
-        assert_eq!(second.message_id, 2);
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER reject_second_consumption BEFORE UPDATE OF status_state ON messages
+             WHEN NEW.message_id={} AND NEW.status_state='completed'
+              AND EXISTS (SELECT 1 FROM messages WHERE message_id={} AND status_state='completed')
+             BEGIN SELECT RAISE(ABORT, 'injected consumption failure'); END;",
+            first.message_id, second.message_id,
+        ))
+        .unwrap();
         let error = poll_messages(&conn, worker).unwrap_err();
         assert!(
             error.message().contains("injected consumption failure"),
@@ -290,11 +296,15 @@ mod tests {
             "the failed poll releases its transaction"
         );
         for message in [&first, &second] {
-            assert_eq!(status_state(&conn, message.message_id), "queued");
+            assert_eq!(get_message(&conn, message.message_id).unwrap(), *message);
         }
         conn.execute_batch("DROP TRIGGER reject_second_consumption")
             .unwrap();
-        assert_eq!(poll_messages(&conn, worker).unwrap().len(), 2);
+        let retried = poll_messages(&conn, worker).unwrap();
+        assert_eq!(
+            retried.iter().map(|row| row.message_id).collect::<Vec<_>>(),
+            [second.message_id, first.message_id]
+        );
     }
 
     #[test]
@@ -515,8 +525,7 @@ mod tests {
 
     #[test]
     fn self_sends_are_manual_only_and_pending_placement_messages_are_queued() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut conn = initialized_file_conn(&dir);
+        let mut conn = initialized_memory_conn();
         let (fleet, director) = create_fleet_fixture(&mut conn, "placement");
         let pending = register(&mut conn, fleet, "pending", None);
         let own = send_message(&mut conn, director, director, "self").unwrap();
@@ -541,8 +550,7 @@ mod tests {
 
     #[test]
     fn sending_requires_active_same_fleet_members_and_a_live_root() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut conn = initialized_file_conn(&dir);
+        let mut conn = initialized_memory_conn();
         let (fleet, director) = create_fleet_fixture(&mut conn, "alpha");
         let worker = register(&mut conn, fleet, "worker", None);
         let (_, other) = create_fleet_fixture(&mut conn, "other");
@@ -570,9 +578,31 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_recipient_status_stops_a_send_with_the_domain_cause_before_inserting() {
+        let mut conn = initialized_memory_conn();
+        let (fleet, director) = create_fleet_fixture(&mut conn, "typed-records");
+        let worker = register(&mut conn, fleet, "worker", Some("%2"));
+        conn.execute_batch("PRAGMA ignore_check_constraints=ON")
+            .unwrap();
+        conn.execute(
+            "UPDATE members SET status='corrupt-recipient' WHERE member_id=?1",
+            [worker],
+        )
+        .unwrap();
+        assert!(matches!(
+            send_message(&mut conn, director, worker, "pending assignment"),
+            Err(CafleetError::InvalidStoredValue { field, value })
+                if field == "members.status" && value == "corrupt-recipient"
+        ));
+        let messages: i64 = conn
+            .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(messages, 0);
+    }
+
+    #[test]
     fn corrupt_required_message_values_surface_their_decode_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut conn = initialized_file_conn(&dir);
+        let mut conn = initialized_memory_conn();
         let (_, director) = create_fleet_fixture(&mut conn, "corrupt");
         let message = send_message(&mut conn, director, director, "body").unwrap();
         let corrupt_status = |conn: &Connection| {
@@ -604,8 +634,7 @@ mod tests {
 
     #[test]
     fn poll_scopes_by_recipient_and_orders_by_status_timestamp_then_descending_id() {
-        let dir = TempDir::new().unwrap();
-        let mut conn = initialized_file_conn(&dir);
+        let mut conn = initialized_memory_conn();
         let (fleet, director) = create_fleet_fixture(&mut conn, "ordering");
         let worker = register(&mut conn, fleet, "worker", None);
         let peer = register(&mut conn, fleet, "peer", None);
@@ -649,8 +678,7 @@ mod tests {
 
     #[test]
     fn send_failure_rolls_back_the_message_without_leaving_an_identifier_gap() {
-        let dir = TempDir::new().unwrap();
-        let mut conn = initialized_file_conn(&dir);
+        let mut conn = initialized_memory_conn();
         let (fleet, director) = create_fleet_fixture(&mut conn, "atomic");
         let worker = register(&mut conn, fleet, "worker", None);
         conn.execute_batch(
@@ -676,8 +704,7 @@ mod tests {
 
     #[test]
     fn queued_head_uses_creation_order_then_ascending_id_and_skips_other_states() {
-        let dir = TempDir::new().unwrap();
-        let mut conn = initialized_file_conn(&dir);
+        let mut conn = initialized_memory_conn();
         let (fleet, director) = create_fleet_fixture(&mut conn, "queue");
         let worker = register(&mut conn, fleet, "worker", None);
         let mut ids = vec![

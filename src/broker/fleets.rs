@@ -37,30 +37,6 @@ pub(crate) fn require_fleet(conn: &Connection, fleet_id: i64) -> Result<FleetRec
         .ok_or_else(|| CafleetError::App(format!("fleet '{fleet_id}' not found.")))
 }
 
-/// Creates a fleet whose root Director occupies `director`, whose pane is required.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "database-only registration API for fixtures and native verification"
-    )
-)]
-pub(crate) fn create_fleet(
-    conn: &mut Connection,
-    name: &str,
-    director: &NewPlacement,
-) -> Result<CreatedFleet, CafleetError> {
-    create_fleet_with(conn, name, |_| Ok(director.clone()))
-}
-
-pub(crate) fn create_fleet_with(
-    conn: &mut Connection,
-    name: &str,
-    director: impl FnOnce(i64) -> Result<NewPlacement, CafleetError>,
-) -> Result<CreatedFleet, CafleetError> {
-    register_fleet(conn, name, |_, id| director(id))
-}
-
 pub(crate) fn register_fleet(
     conn: &mut Connection,
     name: &str,
@@ -247,11 +223,9 @@ pub(crate) mod test_support {
     use rusqlite::Connection;
 
     pub(crate) fn create_fleet_fixture(conn: &mut Connection, name: &str) -> (i64, i64) {
-        let fleet = crate::broker::fleets::create_fleet(
-            conn,
-            name,
-            &crate::broker::members::test_support::director_new_placement("%0"),
-        )
+        let fleet = crate::broker::fleets::register_fleet(conn, name, |_, _| {
+            Ok(crate::broker::members::test_support::director_new_placement("%0"))
+        })
         .unwrap();
         (fleet.fleet_id, fleet.director.member_id)
     }
@@ -264,14 +238,18 @@ mod tests {
     use crate::broker::fleets::*;
     use crate::broker::members::test_support::director_new_placement;
     use crate::broker::members::test_support::register;
-    use crate::db::test_support::initialized_file_conn;
+    use crate::db::test_support::initialized_memory_conn;
     use crate::multiplexer::layout::ColumnSide;
 
-    fn row_count(conn: &Connection, table: &str) -> i64 {
-        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-            row.get(0)
-        })
-        .unwrap()
+    fn assert_empty_registry(conn: &Connection, case: &str) {
+        for table in ["fleets", "members", "member_placements"] {
+            let count: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 0, "{case}: {table}");
+        }
     }
 
     #[test]
@@ -282,25 +260,23 @@ mod tests {
             "BEFORE INSERT ON member_placements",
             "BEFORE UPDATE OF director_member_id ON fleets",
         ] {
-            let dir = tempfile::tempdir().unwrap();
-            let mut conn = initialized_file_conn(&dir);
+            let mut conn = initialized_memory_conn();
             conn.execute_batch(&format!("CREATE TRIGGER fail_registration {trigger} BEGIN SELECT RAISE(ABORT, 'registration failure'); END;")).unwrap();
-            let calls = std::cell::Cell::new(0);
-            let error = create_fleet_with(&mut conn, "alpha", |fleet_id| {
+            let mut calls = 0;
+            let error = register_fleet(&mut conn, "alpha", |_, fleet_id| {
                 assert_eq!(fleet_id, 1);
-                calls.set(calls.get() + 1);
+                calls += 1;
                 Ok(director_new_placement("%0"))
             })
             .unwrap_err();
             assert!(error.message().contains("registration failure"), "{error}");
             assert_eq!(
-                calls.get(),
-                usize::from(trigger != "BEFORE INSERT ON fleets")
+                calls,
+                usize::from(trigger != "BEFORE INSERT ON fleets"),
+                "{trigger}"
             );
             assert!(conn.is_autocommit());
-            for table in ["fleets", "members", "member_placements"] {
-                assert_eq!(row_count(&conn, table), 0, "{trigger}: {table}");
-            }
+            assert_empty_registry(&conn, trigger);
             conn.execute_batch("DROP TRIGGER fail_registration")
                 .unwrap();
             let (fleet, director) = create_fleet_fixture(&mut conn, "alpha");
@@ -320,18 +296,17 @@ mod tests {
 
     #[test]
     fn placement_factory_receives_the_allocated_id_once_and_preserves_existing_names() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut conn = initialized_file_conn(&dir);
+        let mut conn = initialized_memory_conn();
         let (legacy, _) = create_fleet_fixture(&mut conn, "legacy");
-        let seen = std::cell::RefCell::new(Vec::new());
-        let created = create_fleet_with(&mut conn, "alpha", |fleet_id| {
-            seen.borrow_mut().push(fleet_id);
+        let mut seen = Vec::new();
+        let created = register_fleet(&mut conn, "alpha", |_, fleet_id| {
+            seen.push(fleet_id);
             let mut placement = director_new_placement("%5");
             placement.pane.as_mut().unwrap().mux_window_name = format!("cafleet-{fleet_id}-0");
             Ok(placement)
         })
         .unwrap();
-        assert_eq!(*seen.borrow(), [2]);
+        assert_eq!(seen, [2]);
         assert_eq!(created.fleet_id, 2);
         assert_eq!(created.director.name, "Director");
         assert_eq!(
@@ -354,50 +329,42 @@ mod tests {
 
     #[test]
     fn placement_factory_failure_rolls_back_registration_and_allows_id_reuse() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut conn = initialized_file_conn(&dir);
-        let calls = std::cell::Cell::new(0);
-        let error = create_fleet_with(&mut conn, "alpha", |fleet_id| {
+        let mut conn = initialized_memory_conn();
+        let mut calls = 0;
+        let error = register_fleet(&mut conn, "alpha", |_, fleet_id| {
             assert_eq!(fleet_id, 1);
-            calls.set(calls.get() + 1);
+            calls += 1;
             Err(CafleetError::App("placement factory failure".into()))
         })
         .unwrap_err();
-        assert_eq!(calls.get(), 1);
+        assert_eq!(calls, 1);
         assert!(error.message().contains("placement factory failure"));
         assert!(conn.is_autocommit());
-        for table in ["fleets", "members", "member_placements"] {
-            assert_eq!(row_count(&conn, table), 0);
-        }
+        assert_empty_registry(&conn, "factory failure");
         assert_eq!(create_fleet_fixture(&mut conn, "retry").0, 1);
     }
 
     #[test]
-    fn both_registration_entry_points_assert_the_director_placement_contract() {
-        for factory in [false, true] {
-            for invalid in 0..3 {
-                let dir = tempfile::tempdir().unwrap();
-                let mut conn = initialized_file_conn(&dir);
-                let mut placement = director_new_placement("%0");
-                match invalid {
-                    0 => placement.pane = None,
-                    1 => placement.window_ordinal = 1,
-                    2 => placement.column_side = ColumnSide::Right,
-                    _ => unreachable!(),
-                }
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if factory {
-                        create_fleet_with(&mut conn, "alpha", |_| Ok(placement))
-                    } else {
-                        create_fleet(&mut conn, "alpha", &placement)
-                    }
-                }));
-                assert!(result.is_err(), "factory={factory}, invalid={invalid}");
-                assert!(conn.is_autocommit());
-                for table in ["fleets", "members", "member_placements"] {
-                    assert_eq!(row_count(&conn, table), 0);
-                }
-            }
+    fn registration_asserts_the_director_placement_contract() {
+        let mut missing_pane = director_new_placement("%0");
+        missing_pane.pane = None;
+        let mut overflow = director_new_placement("%0");
+        overflow.window_ordinal = 1;
+        let mut right = director_new_placement("%0");
+        right.column_side = ColumnSide::Right;
+        let cases = [
+            ("missing pane", missing_pane),
+            ("overflow window", overflow),
+            ("right column", right),
+        ];
+        for (name, placement) in cases {
+            let mut conn = initialized_memory_conn();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                register_fleet(&mut conn, "alpha", |_, _| Ok(placement))
+            }));
+            assert!(result.is_err(), "{name}");
+            assert!(conn.is_autocommit(), "{name}");
+            assert_empty_registry(&conn, name);
         }
     }
 
@@ -405,8 +372,7 @@ mod tests {
     fn transaction_acquisition_failure_keeps_the_placement_factory_uninvoked() {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
 
-        let dir = tempfile::tempdir().unwrap();
-        let mut conn = initialized_file_conn(&dir);
+        let mut conn = initialized_memory_conn();
         conn.authorizer(Some(|context: AuthContext<'_>| {
             if matches!(
                 context.action,
@@ -420,7 +386,7 @@ mod tests {
             }
         }))
         .unwrap();
-        let result = create_fleet_with(&mut conn, "alpha", |_| {
+        let result = register_fleet(&mut conn, "alpha", |_, _| {
             panic!("a transaction is acquired before invoking the placement factory")
         });
         conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
@@ -428,17 +394,14 @@ mod tests {
         let error = result.unwrap_err();
         assert!(error.message().contains("not authorized"), "{error}");
         assert!(conn.is_autocommit());
-        for table in ["fleets", "members", "member_placements"] {
-            assert_eq!(row_count(&conn, table), 0);
-        }
+        assert_empty_registry(&conn, "begin denied");
     }
 
     #[test]
     fn placement_failure_and_rollback_failure_both_remain_visible() {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
 
-        let dir = tempfile::tempdir().unwrap();
-        let mut conn = initialized_file_conn(&dir);
+        let mut conn = initialized_memory_conn();
         conn.authorizer(Some(|context: AuthContext<'_>| {
             if matches!(
                 context.action,
@@ -452,7 +415,7 @@ mod tests {
             }
         }))
         .unwrap();
-        let result = create_fleet_with(&mut conn, "alpha", |_| {
+        let result = register_fleet(&mut conn, "alpha", |_, _| {
             Err(CafleetError::App("placement factory failure".into()))
         });
         let transaction_open = !conn.is_autocommit();
@@ -468,9 +431,7 @@ mod tests {
         );
         assert!(error.message().contains("not authorized"), "{error}");
         assert!(transaction_open);
-        for table in ["fleets", "members", "member_placements"] {
-            assert_eq!(row_count(&conn, table), 0);
-        }
+        assert_empty_registry(&conn, "rollback denied");
     }
 
     #[test]
@@ -479,8 +440,7 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let dir = tempfile::tempdir().unwrap();
-        let mut conn = initialized_file_conn(&dir);
+        let mut conn = initialized_memory_conn();
         let commits = Arc::new(AtomicUsize::new(0));
         let observed = Arc::clone(&commits);
         conn.commit_hook(Some(move || {
@@ -502,7 +462,7 @@ mod tests {
             }
         }))
         .unwrap();
-        let result = create_fleet_with(&mut conn, "alpha", |_| Ok(director_new_placement("%0")));
+        let result = register_fleet(&mut conn, "alpha", |_, _| Ok(director_new_placement("%0")));
         conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
             .unwrap();
         conn.commit_hook(None::<fn() -> bool>).unwrap();
@@ -510,9 +470,7 @@ mod tests {
         assert!(error.message().contains("prohibited"), "{error}");
         assert_eq!(commits.load(Ordering::SeqCst), 0);
         assert!(conn.is_autocommit());
-        for table in ["fleets", "members", "member_placements"] {
-            assert_eq!(row_count(&conn, table), 0);
-        }
+        assert_empty_registry(&conn, "readback denied");
     }
 
     #[test]
@@ -521,8 +479,7 @@ mod tests {
         use std::sync::{Arc, Mutex};
 
         for deny_rollback in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let mut conn = initialized_file_conn(&dir);
+            let mut conn = initialized_memory_conn();
             let attempts = Arc::new(Mutex::new(Vec::new()));
             let observed = Arc::clone(&attempts);
             conn.authorizer(Some(move |context: AuthContext<'_>| match context.action {
@@ -546,7 +503,7 @@ mod tests {
             }))
             .unwrap();
             let result =
-                create_fleet_with(&mut conn, "alpha", |_| Ok(director_new_placement("%0")));
+                register_fleet(&mut conn, "alpha", |_, _| Ok(director_new_placement("%0")));
             let transaction_open = !conn.is_autocommit();
             conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
                 .unwrap();
@@ -571,31 +528,25 @@ mod tests {
                     "{diagnostic}"
                 );
             }
-            for table in ["fleets", "members", "member_placements"] {
-                assert_eq!(row_count(&conn, table), 0);
-            }
+            assert_empty_registry(&conn, &format!("deny_rollback={deny_rollback}"));
         }
     }
 
     #[test]
     fn a_failed_commit_with_an_ended_transaction_reports_an_unconfirmed_outcome() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut conn = initialized_file_conn(&dir);
+        let mut conn = initialized_memory_conn();
         conn.commit_hook(Some(|| true)).unwrap();
-        let result = create_fleet_with(&mut conn, "alpha", |_| Ok(director_new_placement("%0")));
+        let result = register_fleet(&mut conn, "alpha", |_, _| Ok(director_new_placement("%0")));
         conn.commit_hook(None::<fn() -> bool>).unwrap();
         let error = result.unwrap_err();
         assert!(error.message().contains("unconfirmed"), "{error}");
         assert!(conn.is_autocommit());
-        for table in ["fleets", "members", "member_placements"] {
-            assert_eq!(row_count(&conn, table), 0);
-        }
+        assert_empty_registry(&conn, "commit hook");
     }
 
     #[test]
     fn fleet_listing_uses_time_then_id_and_counts_only_active_members() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut conn = initialized_file_conn(&dir);
+        let mut conn = initialized_memory_conn();
         let (first, _) = create_fleet_fixture(&mut conn, "first");
         let (second, _) = create_fleet_fixture(&mut conn, "second");
         let (third, _) = create_fleet_fixture(&mut conn, "third");
@@ -629,8 +580,7 @@ mod tests {
 
     #[test]
     fn require_live_fleet_refuses_a_deleted_fleet_or_an_inactive_root_director() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut conn = initialized_file_conn(&dir);
+        let mut conn = initialized_memory_conn();
         let (fleet, director) = create_fleet_fixture(&mut conn, "alpha");
         assert_eq!(require_live_fleet(&conn, fleet).unwrap().fleet_id, fleet);
         for (damage, expected) in [
@@ -657,8 +607,7 @@ mod tests {
 
     #[test]
     fn director_placement_reads_the_recorded_director_pane_and_server() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut conn = initialized_file_conn(&dir);
+        let mut conn = initialized_memory_conn();
         let (fleet, _) = create_fleet_fixture(&mut conn, "alpha");
         register(&mut conn, fleet, "worker", Some("%5"));
         let expected = director_new_placement("%0");
@@ -695,8 +644,7 @@ mod tests {
 
     #[test]
     fn bootstrap_records_the_director_window_as_ordinal_zero_left_and_starts_the_ordinal_at_zero() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut conn = initialized_file_conn(&dir);
+        let mut conn = initialized_memory_conn();
         let director = NewPlacement::director(
             "herdr".into(),
             "w4".into(),
@@ -712,7 +660,7 @@ mod tests {
             (director.window_ordinal, director.column_side),
             (0, ColumnSide::Left)
         );
-        let fleet = create_fleet(&mut conn, "alpha", &director).unwrap();
+        let fleet = register_fleet(&mut conn, "alpha", |_, _| Ok(director)).unwrap();
         let placement = &fleet.director.placement;
         assert_eq!(
             (

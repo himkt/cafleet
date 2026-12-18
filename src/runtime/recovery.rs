@@ -344,24 +344,22 @@ fn recover(
     #[cfg(test)]
     host.checkpoint(RecoveryBoundary::BeforeTakeover, &run, until)?;
     let process = host.current_process()?;
-    let recheck = |conn: &Connection| -> Result<()> {
+    let recheck = |conn: &Connection| {
         check_pane()?;
-        check_snapshot(conn, &run, pinned.as_ref()).map(|_| ())
+        check_snapshot(conn, &run, pinned.as_ref())
     };
     if path_failure.is_some() {
-        return reconcile_missing_runtime(
-            conn,
-            &run,
-            pinned.as_ref(),
-            &process,
-            until,
-            recheck,
-            &*host.clock(),
-        );
+        return reconcile_missing_runtime(conn, &process, until, recheck, &*host.clock());
     }
     let lock = lock.expect("verified ordinary recovery lock");
-    let current =
-        lock.transfer_to_reconciler_checked(conn, &run, process, until, recheck, &*host.clock())?;
+    let current = lock.transfer_to_reconciler_checked(
+        conn,
+        &run,
+        process,
+        until,
+        |conn| recheck(conn).map(drop),
+        &*host.clock(),
+    )?;
     if current.is_settled() {
         return completion(current, RecoveryOutcome::Recovered);
     }
@@ -437,17 +435,14 @@ fn delivery_result_transition(
 
 fn reconcile_missing_runtime(
     conn: &mut Connection,
-    expected: &RunRecord,
-    pinned: Option<&Placement>,
     process: &ProcessIdentity,
     until: Instant,
-    check: impl FnOnce(&Connection) -> Result<()>,
+    check: impl FnOnce(&Connection) -> Result<RunRecord>,
     clock: &dyn crate::time::Clock,
 ) -> Result<RecoveryCompletion> {
     with_database_deadline(conn, until, |conn| {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        check(&tx)?;
-        let current = check_snapshot(&tx, expected, pinned)?;
+        let current = check(&tx)?;
         if current.is_settled() {
             check_deadline(clock.now(), until)?;
             tx.commit()?;
@@ -745,7 +740,6 @@ fn perform(
 #[cfg(test)]
 mod tests {
     use rusqlite::Connection;
-    use serde_json::Value;
     use serde_json::json;
 
     use crate::broker::runtime as storage;
@@ -1192,13 +1186,58 @@ mod tests {
         }
 
         #[test]
-        fn runner_recovery_missing_path_revalidates_epoch_after_obtaining_the_actual_write_lock() {
+        fn runner_recovery_missing_path_expiry_after_takeover_rolls_back_the_transaction() {
+            use crate::time::Clock;
+
+            let mut case = Case::new();
+            persist_opening(&mut case);
+            missing_lock(&mut case);
+            let before = rows(&case.fixture.conn);
+            let mut host = new_host();
+            let clock = host.virtual_clock.clone().expect("a virtual host");
+            let deadline = host.deadline;
+            case.fixture
+                .conn
+                .update_hook(Some(move |_, _: &str, table: &str, _| {
+                    if table == "member_runs" && clock.now() < deadline {
+                        clock.advance(deadline.duration_since(clock.now()));
+                    }
+                }))
+                .unwrap();
+            let result = case.recover(&mut host);
+            assert!(matches!(result, Err(CafleetError::DeadlineExceeded)));
+            assert_eq!(host.clock.now(), deadline);
+            assert_eq!(rows(&case.fixture.conn), before);
+        }
+
+        #[test]
+        fn runner_recovery_missing_path_revalidates_epoch_and_placement_after_the_write_lock() {
+            type Change = (&'static str, fn(&Connection, &RunRecord));
+            let changes: [Change; 2] = [
+                ("epoch", |conn, run| bump_epoch(conn, run.run_id)),
+                ("placement", |conn, run| {
+                    assert_eq!(
+                        conn.execute(
+                            "UPDATE member_placements SET mux_session=mux_session || '-changed'
+                             WHERE member_id=?1",
+                            [run.member_id],
+                        )
+                        .unwrap(),
+                        1
+                    );
+                }),
+            ];
+            for (name, change) in changes {
+                assert_takeover_refused(name, change);
+            }
+        }
+
+        fn assert_takeover_refused(name: &str, change: fn(&Connection, &RunRecord)) {
             use std::sync::mpsc;
             let mut case = Case::new();
             persist_opening(&mut case);
             missing_lock(&mut case);
             let original = case.fixture.run.clone();
-            let run_id = original.run_id;
             let path = case.fixture.conn.path().unwrap().to_owned();
             let (start_tx, start_rx) = mpsc::sync_channel(1);
             let (held_tx, held_rx) = mpsc::sync_channel(1);
@@ -1215,37 +1254,34 @@ mod tests {
                 }
                 Ok(())
             }));
-            std::thread::scope(|scope| {
+            let expected = std::thread::scope(|scope| {
                 let writer = scope.spawn(move || {
                     start_rx.recv_timeout(Duration::from_secs(1)).unwrap();
                     let writer = Connection::open(path).unwrap();
                     writer.execute_batch("BEGIN IMMEDIATE").unwrap();
-                    bump_epoch(&writer, run_id);
+                    change(&writer, &original);
+                    let expected = rows(&writer);
                     held_tx.send(()).unwrap();
                     std::thread::sleep(Duration::from_millis(80));
                     writer.execute_batch("COMMIT").unwrap();
+                    expected
                 });
-                let result = case.recover(&mut host);
-                writer.join().unwrap();
-                assert!(result.is_err());
+                let error = case.recover(&mut host).unwrap_err();
+                assert_eq!(
+                    error.message(),
+                    "runtime ownership or placement changed during recovery",
+                    "{name}"
+                );
+                writer.join().unwrap()
             });
-            let current = storage::get_run(&case.fixture.conn, original.run_id).unwrap();
-            assert_eq!(current.owner_epoch, original.owner_epoch + 1);
-            assert_eq!(current.owner_kind, original.owner_kind);
-            assert_eq!(current.status, original.status);
-            assert_eq!(
-                current.cleanup_diagnostics_json,
-                original.cleanup_diagnostics_json
-            );
-            assert_eq!(events(&case).len(), 1);
+            assert_eq!(rows(&case.fixture.conn), expected, "{name}");
         }
     }
-
-    use std::io::Write;
 
     use std::sync::Arc;
 
     mod descriptor {
+        use crate::runtime::artifacts::test_support::mutate_descriptor_identity;
         use crate::runtime::recovery::test_support::descriptor::*;
         use crate::runtime::recovery::tests::*;
         #[test]
@@ -1322,32 +1358,29 @@ mod tests {
         }
 
         #[test]
-        fn runner_recovery_invalid_descriptor_identity_epoch_shape_or_permissions_fails_privately()
-        {
-            for damage in ["nonce", "symlink"] {
+        fn runner_recovery_refuses_a_foreign_nonce_or_symlink_privately() {
+            let cases = ["nonce", "symlink"];
+            for damage in cases {
                 let mut case = described_run();
-                let mut value: Value = serde_json::from_slice(&owned_bytes(&case)).unwrap();
+                let path = case.artifacts.paths.descriptor.clone();
                 if damage == "nonce" {
-                    value["launch_nonce"] = json!("b".repeat(64));
-                }
-                let bytes = serde_json::to_vec(&value).unwrap();
-                let mut file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .truncate(true)
-                    .open(&case.artifacts.paths.descriptor)
-                    .unwrap();
-                file.write_all(&bytes).unwrap();
-                file.sync_all().unwrap();
-                if damage == "symlink" {
+                    mutate_descriptor_identity(&path, |id| id.launch_nonce = "b".repeat(64));
+                } else {
                     let retained = case.artifacts.paths.run_dir.join("invalid-target.json");
-                    std::fs::rename(&case.artifacts.paths.descriptor, &retained).unwrap();
-                    std::os::unix::fs::symlink(&retained, &case.artifacts.paths.descriptor)
-                        .unwrap();
+                    std::fs::rename(&path, &retained).unwrap();
+                    std::os::unix::fs::symlink(&retained, &path).unwrap();
                 }
-                let before = identity(&case.artifacts.paths.descriptor);
+                let before = identity(&path);
                 let result = recover_released(&mut case);
+                if damage == "nonce" {
+                    assert_eq!(
+                        result.as_ref().expect_err(damage).message(),
+                        "launch descriptor identity mismatch",
+                        "{damage}"
+                    );
+                }
                 incomplete(&case, result);
-                assert_eq!(identity(&case.artifacts.paths.descriptor), before);
+                assert_eq!(identity(&path), before, "{damage}");
             }
         }
 
@@ -1961,39 +1994,42 @@ mod tests {
         }
         #[test]
         fn runner_recovery_positive_pid_lock_or_strict_health_independently_keeps_the_owner_live() {
-            for witness in ["pid", "lock", "health"] {
+            let cases = [
+                ("pid", Evidence::Alive, false, false),
+                ("lock", Evidence::Terminated, true, false),
+                ("health", Evidence::Terminated, false, true),
+            ];
+            for (witness, process, held, matching_health) in cases {
                 let mut case = Case::new();
                 persist_opening(&mut case);
-                if witness != "lock" {
+                if !held {
                     missing_lock(&mut case);
                 }
                 let before = rows(&case.fixture.conn);
                 let mut host = new_host();
-                host.process = if witness == "pid" {
-                    Evidence::Alive
-                } else {
-                    Evidence::Unknown
-                };
-                host.matching_health = witness == "health";
-                let result = recover_member_with_host(
+                host.process = process;
+                host.matching_health = matching_health;
+                let report = recover_member_with_host(
                     &mut case.fixture.conn,
                     &case.settings,
                     case.fixture.run.member_id,
                     host.deadline,
                     &mut host,
+                )
+                .expect(witness);
+                assert_eq!(
+                    report.outcome,
+                    RecoveryOutcome::LiveOrUnreachable,
+                    "{witness}"
                 );
-                if let Ok(report) = result {
-                    assert!(
-                        matches!(report.outcome, RecoveryOutcome::LiveOrUnreachable),
-                        "{witness}"
-                    );
-                }
                 assert_eq!(rows(&case.fixture.conn), before, "{witness}");
                 assert!(
-                    !host
-                        .calls
-                        .iter()
-                        .any(|name| name == "after_takeover" || name == "cleanup")
+                    !host.calls.iter().any(|name| matches!(
+                        name.as_str(),
+                        "before_takeover" | "after_takeover" | "cleanup"
+                    )),
+                    "{witness}: {:?}",
+                    host.calls
                 );
             }
         }

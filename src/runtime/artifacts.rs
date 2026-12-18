@@ -1293,6 +1293,7 @@ mod tests {
     #[derive(Clone, Copy, Debug)]
     enum Damage {
         Malformed,
+        UnknownField,
         Nonce,
         Epoch,
         Run,
@@ -1303,6 +1304,7 @@ mod tests {
 
     const DESCRIPTOR_DAMAGES: &[(&str, Damage)] = &[
         ("malformed JSON", Damage::Malformed),
+        ("an unknown root field", Damage::UnknownField),
         ("a different launch nonce", Damage::Nonce),
         ("a different owner epoch", Damage::Epoch),
         ("a different run", Damage::Run),
@@ -1311,29 +1313,35 @@ mod tests {
         ("a symlink to the moved descriptor", Damage::Symlink),
     ];
 
-    fn damage_descriptor(fixture: &Fixture, artifacts: &RunArtifacts, damage: Damage) {
+    fn damage_descriptor(artifacts: &RunArtifacts, damage: Damage) {
+        use super::test_support::mutate_descriptor_identity;
+
         let path = &artifacts.paths.descriptor;
-        let mut value: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         match damage {
-            Damage::Malformed => return std::fs::write(path, b"{").unwrap(),
+            Damage::Malformed => std::fs::write(path, b"{").unwrap(),
+            Damage::UnknownField => {
+                let mut value: Value =
+                    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                value["unexpected"] = json!(true);
+                std::fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+            }
             Damage::WorldReadable => {
-                return std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))
-                    .unwrap();
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
             }
             Damage::Symlink => {
                 let moved = artifacts.paths.run_dir.join("moved-descriptor");
                 std::fs::rename(path, &moved).unwrap();
-                return symlink(&moved, path).unwrap();
+                symlink(&moved, path).unwrap();
             }
-            Damage::Nonce => value["launch_nonce"] = json!("b".repeat(64)),
-            Damage::Epoch => value["owner_epoch"] = json!(fixture.run.owner_epoch + 1),
-            Damage::Run => value["run_id"] = json!(fixture.run.run_id + 1),
-            Damage::Database => {
-                value["database_identity_json"]["instance_id"] = json!("0".repeat(32))
+            Damage::Nonce => {
+                mutate_descriptor_identity(path, |id| id.launch_nonce = "b".repeat(64))
             }
+            Damage::Epoch => mutate_descriptor_identity(path, |id| id.owner_epoch += 1),
+            Damage::Run => mutate_descriptor_identity(path, |id| id.run_id += 1),
+            Damage::Database => mutate_descriptor_identity(path, |id| {
+                id.database_identity_json["instance_id"] = json!("0".repeat(32))
+            }),
         }
-        std::fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
     }
 
     #[test]
@@ -1344,11 +1352,19 @@ mod tests {
             artifacts
                 .write_descriptor(&LaunchDescriptor::new(&fixture.run, fixture.spec()).unwrap())
                 .unwrap();
-            damage_descriptor(&fixture, &artifacts, damage);
-            assert!(
-                load_descriptor(&fixture.conn, &artifacts.paths.descriptor).is_err(),
-                "{name}"
-            );
+            damage_descriptor(&artifacts, damage);
+            let error =
+                load_descriptor(&fixture.conn, &artifacts.paths.descriptor).expect_err(name);
+            let expected = match damage {
+                Damage::Malformed | Damage::UnknownField => "malformed launch descriptor",
+                Damage::Nonce | Damage::Epoch | Damage::Database => {
+                    "launch descriptor identity mismatch"
+                }
+                Damage::Run => &format!("Run {} not found", fixture.run.run_id + 1),
+                Damage::WorldReadable => "runtime artifact ownership or permissions mismatch",
+                Damage::Symlink => continue,
+            };
+            assert_eq!(error.message(), expected, "{name}");
         }
     }
 
@@ -1697,6 +1713,7 @@ mod tests {
 
     mod recovery_descriptor {
         use crate::error::CafleetError;
+        use crate::runtime::artifacts::test_support::mutate_descriptor_identity;
         use crate::runtime::artifacts::*;
         use crate::runtime::recovery::test_support::Case;
         use crate::runtime::recovery::test_support::TestResult;
@@ -1841,17 +1858,24 @@ mod tests {
 
         #[test]
         fn recovery_descriptor_pin_refuses_an_invalid_descriptor_privately() {
-            for damage in ["size", "json", "member", "permissions", "symlink"] {
+            let cases = [
+                "size",
+                "json",
+                "member",
+                "zero epoch",
+                "future epoch",
+                "permissions",
+                "symlink",
+            ];
+            for damage in cases {
                 let mut case = described_run();
                 let path = case.artifacts.paths.descriptor.clone();
-                let mut value: Value = serde_json::from_slice(&owned_bytes(&case)).unwrap();
                 match damage {
                     "size" => overwrite(&path, &vec![b' '; 1024 * 1024 + 1]),
                     "json" => overwrite(&path, b"{"),
-                    "member" => {
-                        value["member_id"] = json!(case.fixture.run.member_id + 1);
-                        overwrite(&path, &serde_json::to_vec(&value).unwrap());
-                    }
+                    "member" => mutate_descriptor_identity(&path, |id| id.member_id += 1),
+                    "zero epoch" => mutate_descriptor_identity(&path, |id| id.owner_epoch = 0),
+                    "future epoch" => mutate_descriptor_identity(&path, |id| id.owner_epoch += 1),
                     "permissions" => {
                         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
                             .unwrap();
@@ -1869,6 +1893,13 @@ mod tests {
                     Ok(_) => panic!("an invalid descriptor is refused at pin: {damage}"),
                 };
                 secret_free(&error.message());
+                if matches!(damage, "member" | "zero epoch" | "future epoch") {
+                    assert_eq!(
+                        error.message(),
+                        "launch descriptor identity mismatch",
+                        "{damage}"
+                    );
+                }
                 assert_eq!(identity(&path), before, "{damage}");
             }
         }
@@ -1877,9 +1908,20 @@ mod tests {
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use super::{Path, RefCell, Result};
+    use super::{ControlIdentity, LaunchDescriptor, Path, RefCell, Result};
     use std::thread::LocalKey;
     use tempfile::TempDir;
+
+    pub(crate) fn mutate_descriptor_identity(
+        path: &Path,
+        mutate: impl FnOnce(&mut ControlIdentity),
+    ) {
+        let mut descriptor = LaunchDescriptor::parse(&std::fs::read(path).unwrap()).unwrap();
+        mutate(&mut descriptor.identity);
+        std::fs::write(path, serde_json::to_vec(&descriptor).unwrap()).unwrap();
+        let decoded = LaunchDescriptor::parse(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(decoded.identity, descriptor.identity);
+    }
 
     type ArtifactHook = RefCell<Option<Box<dyn FnOnce(&Path) -> Result<()>>>>;
 

@@ -25,7 +25,7 @@ For command authority and procedures, see [Member](SKILL.md#member) and the [Dir
 | `message poll` | Read and consume incoming deliveries | `MEMBER_ID` | yes |
 | `message show` | Read one message | `MESSAGE_ID` | yes |
 
-`cafleet --version` prints `cafleet <version>` and exits 0. `cafleet help COMMAND…` equals `cafleet COMMAND… --help`; `cafleet` alone, or a group such as `cafleet fleet` without its subcommand, prints help to stderr and exits 2. A flag given twice on one command (`--json --json`) is a parse error, exit 2; `--opt=value` equals `--opt value`.
+`cafleet --version` prints `cafleet <version>` and exits 0. `cafleet help COMMAND…` equals `cafleet COMMAND… --help`; `cafleet` alone, or a group such as `cafleet fleet` without its subcommand, prints help to stderr and exits 2. Repeating a singleton option at one level (`--json --json`) exits 2. `--opt=value` equals `--opt value`.
 
 ## Positional subject ids
 
@@ -155,14 +155,14 @@ Each failure exits 1; only a member that cannot be ended leaves earlier members 
 
 ## Push notifications
 
-Read the tag after the first ` | ` following the sender header. Apply [Receive](SKILL.md#receive) to that tag.
+[Receive](SKILL.md#receive) covers both tags.
 
 ```text
 [cafleet #ID from #SENDER] resume your work if something was running | body: BODY
 [cafleet #ID from #SENDER] resume your work if something was running | fetch: cafleet message show ID --json
 ```
 
-The first form carries the complete rendered body. Newlines display as `⏎`, tabs as `␉`, other C0/DEL controls as `\xNN` and trailing whitespace as visible escapes. If the body exceeds the framing or visible editor limits, CAFleet tries the fetch notice. If neither fits, delivery waits. Add your [database option](SKILL.md#ids) to `show` when applicable.
+The first form carries the complete rendered body. Newlines display as `⏎`, tabs as `␉`, other C0/DEL controls as `\xNN` and trailing whitespace as visible escapes. If the body exceeds the framing or visible editor limits, CAFleet tries the fetch notice. If neither fits, delivery waits.
 
 ### Director previews
 
@@ -170,27 +170,9 @@ The [launched](#launch) Director checks for pending messages oldest first every 
 
 ### Automatic submission
 
-Both roles require a verified empty chat editor. Drafts, dialogs, unverified editors and pending human input hold delivery. CAFleet presses Enter only for its own unchanged text after a quiet second with stable cursor and geometry. Resizing and pointer activity restart the interval. Edits or manual submission cancel automatic submission. Only a proven zero-byte Enter allows one retry. Clear or submit retained drafts manually. The next message waits for the editor to clear. Use `show` to recover sent text even if submission failed.
+Both roles require a verified empty chat editor. Drafts, dialogs, unverified editors and pending human input hold delivery. CAFleet presses Enter only for its own unchanged text after a quiet second with stable cursor and geometry. Resizing and pointer activity restart the interval. Edits or manual submission cancel automatic submission. Only a proven zero-byte Enter allows one retry. Clear or submit retained drafts manually.
 
-### Wrapped delivery methods
-
-A measured profile plan types prompt, exec and previews without Escape. A verified-composer run requires an empty composer. Open or candidate interactions (`permission_request`, `question`, `unknown_interaction`), earlier queued input and drafts defer generated input with zero bytes. A draft queues prompt and exec under `composer_busy` and holds previews. Non-fitting input waits under `composer_too_small`, or `composer_geometry_unavailable` without measured geometry. A working member with an empty composer receives input queued natively behind its turn. Interrupt through [Member Press](director.md#member-press).
-
-For explicit prompt and exec requests without a plan or profile, fallback `submission_plan_unavailable` sends Escape, the literal (`! ` prefix for exec), then Enter. Escape can interrupt work or dismiss undetected prompts, and input can merge with drafts. Inspect before dispatch. Bracketed paste requires a declared plan and an enabled child. Plain framing applies the profile limit. Oversized prompt or exec is refused before writing, or settles `not_submitted/plain_limit_exceeded` when queued.
-
-### Runner queue
-
-A successful immediate prompt or exec reports `delivery.status=submitted` in the command output and durable receipt. Its `deferred_at` and `defer_reason` are null. Read the outcome from the command output or [input show](#input-show-and-input-reconcile). An immediate success emits no `input_delivery_result` event. A stopped immediate staged write reports `uncertain` and emits that event.
-
-A queued prompt or exec reports `delivery.status=queued` and returns the ID of a durable `ready` receipt with `deferred_at` and `defer_reason` set. The queue drains before new previews. A staged preview finishes first. The Director receives one `input_delivery_result` event for the queued input's first `submitted`, `not_submitted` or `uncertain` outcome.
-
-Zero-byte reasons are `pane_input_busy,storage_unavailable,observer_unavailable,delivery_budget_exhausted,composer_too_small,composer_geometry_unavailable,plain_limit_exceeded,target_inactive,target_changed,runner_stopped,runner_lost`. A native suggestion can count as empty. For explicit input, `literal_mismatch` proves a difference. `composer_clipped` or `composer_unreadable` indicates incomplete evidence. See [Automatic submission](#automatic-submission) for preview timing. `submit_unconfirmed` records a written key without release evidence.
-
-An uncertain prompt or exec blocks the queue and previews until [reconciled](#input-show-and-input-reconcile). Queued explicit input waiting 3 minutes raises [`input_delivery_stalled`](#runtime-events), excluding time too small for the input or below the backend's pane minimum.
-
-### Held delivery
-
-Unhealthy observation, unavailable ownership or storage, uncertain reachability and pending or changed placement hold prompt and exec with zero bytes and keep previews pending.
+A staged preview finishes first. [Explicit input](#delivery-reporting) drains before new previews. Holds keep previews pending, and uncertain input blocks both until reconciliation.
 
 ## Member commands
 
@@ -263,7 +245,7 @@ Text output is `Member deleted.`, `  member_id: <member-id>` and `  pane_id:   <
 
 `cafleet member exec MEMBER_ID --from-member-id DIRECTOR_ID (COMMAND | --file PATH) [--json]` accepts UTF-8 stdin as `--file -` and strips at most one final LF/CRLF from a file or stdin body. A blank line or any C0/DEL control gives `command must be one non-empty line without control characters.`, exit 2. A one-line script invocation can carry multiline work. The runner submits `! ` plus the command. The host owns cwd, environment, permissions, output and exit. JSON fields are `member_id,pane_id,coding_agent,command,dispatched,input_id,delivery`, with `dispatched=false` when queued. Follow [Director-side dispatch](director.md#director-side-dispatch) after native completion.
 
-Both commands exit 0 on submission or queue acceptance. Refusals exit 1 and can add context such as `run_id=R input_id=N operation_key="…"`. An uncertain exec reports `input_id=INPUT_ID`. Inspect the pane and receipt before retrying, and reconcile uncertain input.
+See [Delivery reporting](#delivery-reporting) for prompt and exec outcomes and [Director recovery](director.md#reconcile-generated-input) before retrying.
 
 | Condition | Prompt error | Exec error |
 |---|---|---|
@@ -321,25 +303,44 @@ Member show appends, after `child_start_identity`:
 | `observation_error` | The probe failure message when `failed`, otherwise null |
 | `diagnostics` | The run's latest 5 runner diagnostics, newest first, each `source,message,first_at,last_at,count` |
 
-`eligibility` is `composer_empty` or `hold:<reason>` (`candidate`, `interaction`, `unknown`, `geometry`, `observer_unavailable`, `gap`); `hold:geometry` is an unrecognized screen in a pane below the backend's minimum size. `geometry` is null without profile geometry, otherwise ordered `rows,columns,min_rows,min_columns,below_minimum` for the live pane; `below_minimum` clears when the pane grows. `degraded` true means the runner cannot store its events, named by `writer_diagnostic`, and holds generated input. The text runtime line appends ` observation=STATE` (the eligibility; `pending` without an observation, `unavailable` when failed, `-` when skipped), then ` degraded` when degraded and ` geometry=ROWSxCOLUMNS below_minimum` when below the minimum: `Runtime: run=37 mode=auto status=running coverage=tested observation=hold:gap degraded`.
+`eligibility` is `composer_empty` or `hold:<reason>` (`candidate`, `interaction`, `unknown`, `geometry`, `observer_unavailable`, `gap`); `hold:geometry` is an unrecognized screen in a pane below the backend's minimum size. `geometry` is null without profile geometry, otherwise ordered `rows,columns,min_rows,min_columns,below_minimum` for the live pane; `below_minimum` clears when the pane grows. `degraded` holds generated input for an observer fault, open gap or writer error. Only a writer error sets `writer_diagnostic`. Pending transitions alone can also cause `hold:gap`. The text runtime line appends ` observation=STATE` (the eligibility; `pending` without an observation, `unavailable` when failed, `-` when skipped), then ` degraded` when degraded and ` geometry=ROWSxCOLUMNS below_minimum` when below the minimum: `Runtime: run=37 mode=auto status=running coverage=tested observation=hold:gap degraded`.
 
 ### Delivery reporting
 
-`delivery` contains `status,method,reason`; method is `profile`, `fallback` or null before selection. Held and `uncertain` prompt or exec exit 1, `uncertain` requiring reconciliation; `not_submitted` records cancellation or an evidence-based reconciliation.
+Prompt and exec report `delivery` with `status,method,reason`. A measured `profile` plan avoids Escape. Without a plan, `fallback` (`submission_plan_unavailable`) sends Escape, the literal (exec includes `! `) and Enter. Escape can interrupt work or dismiss a form, and text can merge with drafts. [Inspect before dispatch](director.md#director-side-dispatch). The method is null before selection.
 
-Queue reasons are `interaction_open,interaction_candidate,composer_busy,composer_too_small,composer_geometry_unavailable,earlier_input,delivery_budget_exhausted`; the fallback reason is `submission_plan_unavailable`. Queued text output ends with `The member's runner will retry it after the blocking work ends; run cafleet input show INPUT_ID --json for its result.` Later results appear in receipts and events, leaving the original command output unchanged.
+Verified composers require an empty editor. A native suggestion can count as empty. A busy agent with an empty editor can queue submitted text natively behind its turn. Use [Member Press](director.md#member-press) to interrupt. Bracketed paste requires a declared plan and an enabled child. Above the profile's plain limit without paste, the runner refuses before writing or cancels queued work with `plain_limit_exceeded`.
+
+| Status | Outcome | Exit |
+|---|---|---|
+| `submitted` | Immediate success appears only in output and [receipt](#input-show-and-input-reconcile), with null `deferred_at,defer_reason` | 0 |
+| `queued` | Durable `ready` receipt with both deferral fields set, zero bytes | 0 |
+| `held` | Zero bytes and no queue acceptance for unavailable observation, ownership or storage, uncertain reachability or pending or changed placement | 1 |
+| `uncertain` | Possible write requiring [reconciliation](director.md#reconcile-generated-input) | 1 |
+| `not_submitted` | Cancellation or evidence-based reconciliation | Later result |
+
+Refusals exit 1 and can add `run_id=R input_id=N operation_key="…"`. An uncertain exec reports `input_id=INPUT_ID`. Queued text ends with `The member's runner will retry it after the blocking work ends; run cafleet input show INPUT_ID --json for its result.`
+
+Queue reasons are `interaction_open,interaction_candidate,composer_busy,composer_too_small,composer_geometry_unavailable,earlier_input,delivery_budget_exhausted`. Zero-byte reasons include `pane_input_busy,storage_unavailable,observer_unavailable,delivery_budget_exhausted,composer_too_small,composer_geometry_unavailable,plain_limit_exceeded,target_inactive,target_changed,runner_stopped,runner_lost`.
+
+The Director receives one [`input_delivery_result`](#runtime-events) for the first deferred `submitted`, `not_submitted` or `uncertain` outcome and for a stopped immediate staged write (`uncertain`). Later results leave the original output unchanged.
 
 ### Runtime events
 
-Event notifications carry the full event JSON to the Director; verify with `event show`. Kinds: `coverage_unknown,interaction_opened,interaction_closed,input_delivery_result,input_delivery_stalled,runner_degraded,runner_lost,runner_exited`.
+Event notifications carry the full event JSON to the [Director](director.md#runtime-events). Event kinds are `coverage_unknown,interaction_opened,interaction_closed,input_delivery_result,input_delivery_stalled,runner_degraded,runner_lost,runner_exited`.
 
-Identity fields are `event_id,run_id,event_seq,member_id,fleet_id,director_member_id`; context includes `kind,interaction_id,classification,observed_at,source,decision_outcome,evidence`, plus closure `close_reason` or lifecycle `cause`. `director_action` contains `kind,instruction,inspect_argv`; every permission request carries `review_permission_request` and every question `interaction_opened` carries `review_question`, each with its `permission inspect` argv. For a non-default database, every `inspect_argv` ends with `--database-url URL`. Run the argv as given. Events without a listed action carry null.
+Identity fields are `event_id,run_id,event_seq,member_id,fleet_id,director_member_id`; context includes `kind,interaction_id,classification,observed_at,source,decision_outcome,evidence`, plus closure `close_reason` or lifecycle `cause`. `director_action` contains `kind,instruction,inspect_argv`; every permission request carries `review_permission_request` and every question `interaction_opened` carries `review_question`, each with its `permission inspect` argv. For a non-default database, every `inspect_argv` ends with `--database-url URL`. Events without a listed action carry null.
 
 Evidence contains `backend,native_version,rule_id,screen_seq,evidence_digest` and no screen text; read the operation and choices from `member capture`. Payloads are bounded at 16 KiB.
 
 Delivery results contain `input_id,delivery,stage`, source `runner_lifecycle`, null `director_action` and `cause={"kind":STOP_CAUSE}` when a stop cause is recorded. Stages are `zero_bytes,partial,submitted,unknown`; a prefix short of the submit key is `partial`.
 
-`input_delivery_stalled` reports a queued prompt or exec that waited 3 minutes without an attempt, or input held behind an `uncertain` input. It carries ordered `input_id,blocked_by_input_id,waiting_since`, exactly one ID set. For the default database, its action is `review_stalled_delivery` with `inspect_argv` `["cafleet","member","capture","MEMBER_ID","--json"]` (clear or submit a composer draft), or, when blocked, `reconcile_uncertain_input` with `["cafleet","input","show","BLOCKER_ID","--json"]`.
+`input_delivery_stalled` carries `input_id,blocked_by_input_id,waiting_since` with exactly one ID set. Each wait has its own 3-minute timer.
+
+| Set ID | Wait | Action and default-database `inspect_argv` |
+|---|---|---|
+| `input_id` | Queue head without an attempt. An interaction or candidate, uncertain blocker, undersized pane or `composer_too_small` resets the timer. | `review_stalled_delivery` — `["cafleet","member","capture","MEMBER_ID","--json"]` |
+| `blocked_by_input_id` | Nonempty queue behind the same lowest uncertain input. A different blocker starts a fresh wait. | `reconcile_uncertain_input` — `["cafleet","input","show","BLOCKER_ID","--json"]` |
 
 A `runner_degraded` event with cause `{"kind":"event_rejected","rejected_kind":KIND,"rejected_observed_at":TIMESTAMP,"error":MESSAGE}` replaces an event the runner could not store; a rejected `interaction_opened` leaves the request visible only on the member's pane. Repeated delivery records and stalled heads no longer `ready` are archived (`archive_reason` `duplicate_delivery` or `head_not_ready`) without an inbox message. [Director recovery](director.md#reconcile-generated-input) owns the procedure.
 
@@ -359,6 +360,9 @@ Kinds are `prompt,exec`; states `ready,in_progress,accepted,uncertain,settled`, 
 |---|---|
 | `interaction_open` | An interaction appeared mid-write |
 | `interaction_candidate` | A candidate interaction appeared mid-write |
+| `literal_mismatch` | Editor differs from staged text before Enter, stage `partial` |
+| `composer_clipped` | Only part of the literal is visible before Enter, stage `partial` |
+| `composer_unreadable` | Indeterminate comparison before Enter, stage `partial` |
 | `submit_unconfirmed` | Submission stayed unconfirmed; stage `submitted` |
 | `deadline_expired` | Time ran out before the submit key |
 | `short_write` | A prefix stopped inside a scalar or paste marker, or an answer wrote short |
@@ -379,7 +383,7 @@ Visibility is `visible,obscured,not_visible,unknown`; capability `tested,unknown
 
 `cafleet permission respond INTERACTION_ID --event-id EVENT_ID --from-member-id DIRECTOR_ID --expected-run-id RUN_ID --expected-owner-epoch EPOCH --request-token TOKEN (--decision allow|deny | --choice CHOICE_ID) [--json]`
 
-Pass `--decision` for a permission request or `--choice` with an inspected `supported_choices` id for a question; both, neither, or a choice id outside 1–64 bytes of lowercase hyphen-separated words exits 2, as do non-positive IDs. Resolve the mode independently of member policy; other or unknown modes require user permission. Native and managed rules remain authoritative.
+Pass `--decision` for a permission request or `--choice` with an inspected `supported_choices` id for a question; both, neither, or a choice id outside 1–64 bytes of lowercase hyphen-separated words exits 2, as do non-positive IDs. Follow [Director authorization](director.md#consume-observed-interactions).
 
 The runner accepts one answer per episode: after its first byte, a later respond returns `rejected/zero_bytes` with `an answer was already sent for this episode`; a zero-byte refusal leaves the episode answerable.
 
@@ -393,7 +397,7 @@ A wrong-kind answer is a zero-byte `rejected` response (exit 1): `choice answers
 
 ## `setup` and `doctor`
 
-`cafleet setup [--coding-agent AGENT...]` initializes the version's database, then installs embedded skills, presets and extensions offline for each named backend, defaulting to every backend in registry order. The first failure exits 1: `failed to install skills into <skills_dir>: <error>`, `failed to install preset into <target>: <error>`, `failed to install extension into <target>: <error>` or a config-path error.
+`cafleet setup [--coding-agent AGENT...]` initializes the version's database, then installs embedded skills, presets and extensions offline in registry order. Each repeatable `--coding-agent` takes one or more names. Setup installs each selected backend once, defaulting to all. The first failure exits 1: `failed to install skills into <skills_dir>: <error>`, `failed to install preset into <target>: <error>`, `failed to install extension into <target>: <error>` or a config-path error.
 
 Setup installs Codex `<codex home>/rules/cafleet.rules`, allowing every `cafleet` command; the OpenCode `cafleet` and `cafleet-ask` presets (shell rules for member `message send`, `message poll` and `message show`, `"cafleet": "deny"` tool permission) and plugin `<preset base>/plugins/cafleet.ts` with its `cafleet.executable` record. The plugin runs the CAFleet executable named in that record. Setup runs no backend command. Claude prints a skills line, Codex adds a preset line, and OpenCode prints preset and extension lines.
 
@@ -412,13 +416,15 @@ When `database` is `ok`, one `member.<member_id>.runtime` row follows per active
 
 `<hint>` is ``inspect with `cafleet member show <member_id> --json`; if it does not recover, run `cafleet member delete <member_id>` and create a replacement member``. When the caller supplied `--database-url`, including an explicit default URL, both commands include that option with its value quoted as one shell argument.
 
-A `member.<member_id>.geometry` row follows each runtime row from the same probe. Each active fleet has a `fleet.<fleet_id>.director.delivery` row. A live launch reports `ok` for ready, `info` for an ordinary hold and `warn` for unavailable delivery or a missing or stale sample. Manual poll mode reports `info`. Its `fleet.<fleet_id>.director.geometry` row uses the fresh dimensions and minima sampled by that launch.
+Each runtime row has a `member.<member_id>.geometry` row from the same probe. Each active fleet has a `fleet.<fleet_id>.director.delivery` row. Manual polling gives only `info` with the poll command. Otherwise delivery is `ok` when ready, `info` when held and `warn` when unavailable or missing a fresh sample, followed by `fleet.<fleet_id>.director.geometry`.
 
-| Situation | Status | Member detail | Director detail |
-|---|---|---|---|
-| No geometry | `info` | `run=<run_id> geometry=unavailable` when skipped, failed or unavailable | `director=<member_id> geometry=unavailable` when fresh dimensions or minima are unavailable |
-| Below the minimum | `warn` | `run=<run_id> rows=<r> columns=<c> below the <backend> minimum <min_rows>x<min_columns>; previews shorten or hold until the pane grows` | `director=<member_id> rows=<r> columns=<c> below the <backend> minimum <min_rows>x<min_columns>; Director previews shorten or hold until the pane grows` |
-| Otherwise | `ok` | `run=<run_id> rows=<r> columns=<c>` | `director=<member_id> rows=<r> columns=<c>` |
+Geometry detail starts with `run=<run_id>` for members or `director=<member_id>` for Directors.
+
+| Situation | Status | Remaining detail |
+|---|---|---|
+| No geometry | `info` | `geometry=unavailable` for members. Directors append `: process unavailable` or `: no fresh size and minimum`. |
+| Below minimum | `warn` | `rows=<r> columns=<c> below the <backend> minimum <min_rows>x<min_columns>; previews shorten or hold until the pane grows`. Directors use `Director previews`. |
+| Otherwise | `ok` | `rows=<r> columns=<c>` |
 
 `multiplexer` reports `ok` `<backend> server=<server>`; the following `multiplexer.caller_pane` reports the [`fleet create` pane verification without `--pane`](#fleet-commands).
 

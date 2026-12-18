@@ -265,9 +265,7 @@ pub(super) fn register_pending_run(
     with_database_deadline(conn, deadline, |conn| {
         ensure_same_database(conn, &settings.database_identity_json)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let fleet = broker::fleets::require_live_fleet(&tx, member.fleet_id)?;
-        let director = fleet.director_member_id;
-        let registered = broker::members::register_member_rows(
+        let (registered, director_member_id) = broker::members::register_member_rows(
             &tx,
             member.fleet_id,
             &member.name,
@@ -297,7 +295,7 @@ pub(super) fn register_pending_run(
             &NewRun {
                 member_id: registered.member_id,
                 fleet_id: member.fleet_id,
-                director_member_id: director,
+                director_member_id,
                 backend: member.placement.coding_agent.clone(),
                 database_identity_json: settings.database_identity_json.clone(),
                 launch_nonce: settings.launch_nonce.clone(),
@@ -516,7 +514,7 @@ pub(crate) fn create_registered(
         armed: true,
         clock: host.clock(),
     };
-    let (mut artifacts, spawn) = match prepare(guard.conn, &pending) {
+    let (artifacts, spawn) = match prepare(guard.conn, &pending) {
         Ok(value) => value,
         Err(cause) => {
             return Err(guard.rollback(
@@ -531,8 +529,8 @@ pub(crate) fn create_registered(
         &mut guard,
         pending,
         &member.window_name,
-        &mut artifacts,
-        &spawn,
+        &artifacts,
+        spawn,
         host,
         deadline,
     )
@@ -542,8 +540,8 @@ fn launch_registered(
     guard: &mut PendingGuard<'_>,
     pending: PendingRegistration,
     window_name: &str,
-    artifacts: &mut RunArtifacts,
-    spawn: &SpawnSpec,
+    artifacts: &RunArtifacts,
+    spawn: SpawnSpec,
     host: &mut impl LaunchHost,
     deadline: Instant,
 ) -> Result<LaunchOutcome> {
@@ -557,7 +555,7 @@ fn launch_registered(
             "prepared artifacts belong to a different pending run",
         )?;
         validate_run_paths(guard.conn, &run)?;
-        let descriptor = LaunchDescriptor::new(&run, spawn.clone())?;
+        let descriptor = LaunchDescriptor::new(&run, spawn)?;
         if artifacts.paths.descriptor.try_exists().map_err(io_error)? {
             let existing = load_descriptor(guard.conn, &artifacts.paths.descriptor)?;
             ensure(
@@ -1744,44 +1742,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn runner_creation_allocates_member_and_run_in_one_transaction_or_rolls_both_back() {
-        let mut fixture = Fixture::new();
-        let (member, settings) = inputs(&fixture);
-        let before = fixture
-            .conn
-            .query_row("SELECT COUNT(*) FROM members", [], |row| {
-                row.get::<_, i64>(0)
-            })
-            .unwrap();
-        fixture.conn.execute_batch("CREATE TRIGGER fail_pending_run BEFORE INSERT ON member_runs BEGIN SELECT RAISE(ABORT,'pending run insert failure'); END").unwrap();
-        assert!(
-            register_pending_run(
-                &mut fixture.conn,
-                &member,
-                &settings,
-                Instant::now() + Duration::from_secs(10)
-            )
-            .is_err()
-        );
-        assert_eq!(
-            fixture
-                .conn
-                .query_row("SELECT COUNT(*) FROM members", [], |row| row
-                    .get::<_, i64>(0))
-                .unwrap(),
-            before
-        );
-        assert_eq!(
-            fixture
-                .conn
-                .query_row("SELECT COUNT(*) FROM member_runs", [], |row| row
-                    .get::<_, i64>(0))
-                .unwrap(),
-            1
-        );
-    }
-
     struct VersionCase {
         name: &'static str,
         native: Option<&'static str>,
@@ -2324,21 +2284,22 @@ mod tests {
         let (mut fixture, mut host, deadline) = launch_case();
         let (member, settings) = inputs(&fixture);
         let mut spec = fixture.spec();
-        let template =
-            "member={member_id}; database={database_url}; literal={{member_id}}; '$x' `text` 世界";
+        let template = "member={member_id}{member_id}; database={database_url}; literal={{member_id}}; '$x' `text` 世界";
+        let database_url = "sqlite:///{member_id}/{{x}}.db";
+        let prompt = crate::cli::member::SpawnPrompt::parse(
+            template,
+            member.fleet_id,
+            fixture.run.director_member_id,
+            "codex",
+            database_url,
+        )
+        .unwrap();
         let outcome = create_registered(
             &mut fixture.conn,
             &member,
             &settings,
             |conn, pending| {
-                let assignment = crate::cli::member::substitute_spawn_placeholders(
-                    template,
-                    pending.run.fleet_id,
-                    pending.member.member_id,
-                    pending.run.director_member_id,
-                    "codex",
-                    "sqlite:///fixture.db",
-                )?;
+                let assignment = prompt.render(pending.member.member_id);
                 spec.argv = vec!["/fixture/codex".into(), assignment];
                 Ok((
                     RunArtifacts::create_with_deadline(conn, pending.run.run_id, deadline)?,
@@ -2354,17 +2315,13 @@ mod tests {
             [
                 "/fixture/codex".to_owned(),
                 format!(
-                    "member={}; database=sqlite:///fixture.db; literal={{member_id}}; '$x' `text` 世界",
-                    outcome.member.member_id
+                    "member={id}{id}; database={database_url}; literal={{member_id}}; '$x' `text` 世界",
+                    id = outcome.member.member_id
                 )
             ]
         );
         assert!(!host.argv.iter().any(|arg| arg.contains("literal=")));
     }
-
-    use crate::runtime::lifecycle::test_support::FAST_SUM;
-    use crate::runtime::lifecycle::test_support::SLOW_SUM;
-    use crate::runtime::lifecycle::test_support::sum;
 
     use crate::runtime::test_support::Fixture;
     use std::collections::BTreeSet;
@@ -2672,245 +2629,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn runner_database_deadline_bounds_a_locked_write_and_restores_the_busy_timeout() {
-        let mut fixture = Fixture::new();
-        fixture
-            .conn
-            .execute_batch("CREATE TABLE deadline_fixture(value INTEGER)")
-            .unwrap();
-        fixture
-            .conn
-            .busy_timeout(Duration::from_millis(137))
-            .unwrap();
-        let other =
-            crate::db::connect(&format!("sqlite:///{}", fixture.conn.path().unwrap())).unwrap();
-        other.execute_batch("BEGIN IMMEDIATE").unwrap();
-        let start = Instant::now();
-        let result = with_database_deadline(
-            &mut fixture.conn,
-            start + Duration::from_millis(80),
-            |conn| {
-                conn.execute("INSERT INTO deadline_fixture VALUES(1)", [])
-                    .map(|_| ())
-                    .map_err(|error| CafleetError::App(error.to_string()))
-            },
-        );
-        assert!(result.is_err());
-        assert!(start.elapsed() < Duration::from_millis(750));
-        assert_eq!(
-            fixture
-                .conn
-                .query_row("PRAGMA busy_timeout", [], |row| row.get::<_, i64>(0))
-                .unwrap(),
-            137
-        );
-        other.execute_batch("ROLLBACK").unwrap();
-        fixture
-            .conn
-            .execute("INSERT INTO deadline_fixture VALUES(2)", [])
-            .unwrap();
-    }
-
-    #[test]
-    fn runner_database_deadline_cancels_a_long_statement_and_removes_its_progress_handler() {
-        let mut fixture = Fixture::new();
-        let start = Instant::now();
-        let result = with_database_deadline(
-            &mut fixture.conn,
-            start + Duration::from_millis(80),
-            |conn| {
-                conn.query_row(SLOW_SUM, [], |row| row.get::<_, i64>(0))
-                    .map_err(CafleetError::from)
-            },
-        );
-        let error = result.expect_err("the deadline cancels the long statement");
-        assert!(
-            error.transient_storage(),
-            "a statement cut off by its deadline is transient: {error:?}"
-        );
-        assert!(start.elapsed() < Duration::from_millis(750));
-        assert_eq!(sum(&fixture.conn, FAST_SUM).unwrap(), 50005000);
-        assert_eq!(
-            fixture
-                .conn
-                .query_row("PRAGMA busy_timeout", [], |row| row.get::<_, i64>(0))
-                .unwrap(),
-            5000
-        );
-    }
-
-    #[test]
-    fn runner_database_deadline_preserves_an_already_expired_shared_budget() {
-        let mut fixture = Fixture::new();
-        let mut invoked = false;
-        let result = with_database_deadline(
-            &mut fixture.conn,
-            Instant::now() - Duration::from_secs(1),
-            |_| {
-                invoked = true;
-                Ok(())
-            },
-        );
-        assert!(result.is_err());
-        assert!(!invoked);
-    }
-
-    #[derive(Debug, PartialEq)]
-    struct DeadlinePanic(u32);
-
-    fn progress_checked_sum(conn: &Connection) -> Result<i64, CafleetError> {
-        sum(conn, FAST_SUM)
-    }
-
-    #[test]
-    fn runner_database_deadline_review_unwind_preserves_the_panic_and_restores_connection_reuse() {
-        let mut fixture = Fixture::new();
-        fixture
-            .conn
-            .busy_timeout(Duration::from_millis(137))
-            .unwrap();
-        let until = Instant::now() + Duration::from_millis(40);
-        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            with_database_deadline(&mut fixture.conn, until, |_| -> Result<(), CafleetError> {
-                std::panic::panic_any(DeadlinePanic(194));
-            })
-        }));
-        let payload = match unwound {
-            Err(payload) => payload,
-            Ok(_) => panic!("the original operation panic must propagate"),
-        };
-        assert_eq!(
-            payload.downcast_ref::<DeadlinePanic>(),
-            Some(&DeadlinePanic(194))
-        );
-        std::thread::sleep(
-            until.saturating_duration_since(Instant::now()) + Duration::from_millis(20),
-        );
-        assert_eq!(progress_checked_sum(&fixture.conn).unwrap(), 50005000);
-        assert_eq!(
-            fixture
-                .conn
-                .query_row("PRAGMA busy_timeout", [], |row| row.get::<_, i64>(0))
-                .unwrap(),
-            137
-        );
-    }
-
-    #[test]
-    fn runner_database_deadline_review_operation_error_stops_its_watchdog_and_restores_reuse() {
-        let mut fixture = Fixture::new();
-        fixture
-            .conn
-            .busy_timeout(Duration::from_millis(173))
-            .unwrap();
-        let until = Instant::now() + Duration::from_millis(100);
-        let started = Instant::now();
-        let error =
-            with_database_deadline(&mut fixture.conn, until, |_| -> Result<(), CafleetError> {
-                Err(CafleetError::Usage(
-                    "fixture deadline operation error".into(),
-                ))
-            })
-            .unwrap_err();
-        assert_eq!(error.exit_code(), 2);
-        assert_eq!(error.message(), "fixture deadline operation error");
-        assert!(started.elapsed() < Duration::from_millis(750));
-        std::thread::sleep(
-            until.saturating_duration_since(Instant::now()) + Duration::from_millis(20),
-        );
-        assert_eq!(progress_checked_sum(&fixture.conn).unwrap(), 50005000);
-        assert_eq!(
-            fixture
-                .conn
-                .query_row("PRAGMA busy_timeout", [], |row| row.get::<_, i64>(0))
-                .unwrap(),
-            173
-        );
-    }
-
-    #[test]
-    fn runner_database_deadline_review_nested_later_deadline_keeps_the_earliest_outer_budget() {
-        let mut fixture = Fixture::new();
-        let started = Instant::now();
-        let outer_until = started + Duration::from_millis(100);
-        let result = with_database_deadline(&mut fixture.conn, outer_until, |conn| {
-            with_database_deadline(conn, started + Duration::from_secs(1), |conn| {
-                sum(conn, SLOW_SUM)
-            })
-        });
-        assert!(result.is_err());
-        assert!(started.elapsed() >= Duration::from_millis(70));
-        assert!(started.elapsed() < Duration::from_millis(750));
-        assert_eq!(progress_checked_sum(&fixture.conn).unwrap(), 50005000);
-    }
-
-    #[derive(Clone, Copy)]
-    enum InnerOutcome {
-        Success,
-        Panic,
-    }
-
-    const INNER_OUTCOMES: &[(&str, InnerOutcome)] = &[
-        ("an inner scope that succeeds", InnerOutcome::Success),
-        ("an inner scope that unwinds", InnerOutcome::Panic),
-    ];
-
-    #[test]
-    fn runner_database_deadline_review_a_retired_inner_scope_restores_the_live_outer_scope() {
-        for &(name, outcome) in INNER_OUTCOMES {
-            assert_retired_inner_scope_preserves_outer(name, outcome);
-        }
-    }
-
-    /// The inner scope retires with `outcome`; the outer scope still cancels its slow query.
-    fn assert_retired_inner_scope_preserves_outer(name: &str, outcome: InnerOutcome) {
-        let mut fixture = Fixture::new();
-        let started = Instant::now();
-        let outer_until = started + Duration::from_millis(400);
-        let result = with_database_deadline(&mut fixture.conn, outer_until, |conn| {
-            let inner_until = Instant::now() + Duration::from_millis(40);
-            match outcome {
-                InnerOutcome::Success => {
-                    let inner = with_database_deadline(conn, inner_until, |_| Ok(7));
-                    assert_eq!(inner.unwrap(), 7, "{name}");
-                }
-                InnerOutcome::Panic => {
-                    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        with_database_deadline(conn, inner_until, |_| -> Result<(), CafleetError> {
-                            std::panic::panic_any(DeadlinePanic(195));
-                        })
-                    }));
-                    let payload = match unwound {
-                        Err(payload) => payload,
-                        Ok(_) => panic!("the inner operation panic must propagate"),
-                    };
-                    assert_eq!(
-                        payload.downcast_ref::<DeadlinePanic>(),
-                        Some(&DeadlinePanic(195)),
-                        "{name}"
-                    );
-                }
-            }
-            std::thread::sleep(
-                inner_until.saturating_duration_since(Instant::now()) + Duration::from_millis(20),
-            );
-            assert_eq!(progress_checked_sum(conn)?, 50005000);
-            sum(conn, SLOW_SUM)
-        });
-        assert!(result.is_err(), "{name}");
-        assert!(
-            started.elapsed() >= Duration::from_millis(350),
-            "{name}: {result:?}"
-        );
-        assert!(started.elapsed() < Duration::from_millis(1250), "{name}");
-        assert_eq!(
-            progress_checked_sum(&fixture.conn).unwrap(),
-            50005000,
-            "{name}"
-        );
-    }
-
     mod window_layout {
         use crate::multiplexer::layout::ColumnSide;
         use crate::runtime::lifecycle::tests::*;
@@ -2923,15 +2641,6 @@ mod tests {
                     [fixture.run.fleet_id],
                     |row| row.get(0),
                 )
-                .unwrap()
-        }
-
-        fn count(fixture: &Fixture, table: &str) -> i64 {
-            fixture
-                .conn
-                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-                    row.get(0)
-                })
                 .unwrap()
         }
 
@@ -3119,50 +2828,59 @@ mod tests {
         }
 
         #[test]
-        fn a_window_ordinal_changed_under_the_lock_rolls_the_registration_back() {
-            let mut fixture = Fixture::new();
-            let fleet = fixture.run.fleet_id;
-            fixture
-                .conn
-                .execute(
-                    "UPDATE fleets SET last_window_ordinal=2 WHERE fleet_id=?1",
-                    [fleet],
+        fn registration_rolls_back_the_member_placement_ordinal_and_run_on_failure() {
+            use crate::db::test_support::table_snapshot;
+
+            type Member = fn(&Fixture) -> (PendingMemberSpec, RunSettings);
+            type Case = (&'static str, Member, &'static str, fn(i64, i64) -> String);
+            let cases: [Case; 3] = [
+                (
+                    "failed run insert",
+                    inputs,
+                    "CREATE TRIGGER fail_pending_run BEFORE INSERT ON member_runs
+                     BEGIN SELECT RAISE(ABORT,'pending run insert failure'); END",
+                    |_, _| "database error: pending run insert failure".into(),
+                ),
+                (
+                    "changed ordinal",
+                    overflow_member,
+                    "UPDATE fleets SET last_window_ordinal=2",
+                    |fleet, _| {
+                        format!("fleet {fleet} window ordinal changed under the layout lock")
+                    },
+                ),
+                (
+                    "inactive Director",
+                    overflow_member,
+                    "CREATE TRIGGER deactivate AFTER UPDATE OF last_window_ordinal ON fleets
+                     BEGIN
+                       UPDATE members SET status='deregistered'
+                       WHERE member_id=NEW.director_member_id;
+                     END",
+                    |fleet, director| {
+                        format!("fleet {fleet}'s root Director (member {director}) is not active.")
+                    },
+                ),
+            ];
+            for (name, make_member, setup, expected) in cases {
+                let mut fixture = Fixture::new();
+                let (member, settings) = make_member(&fixture);
+                let expected = expected(member.fleet_id, fixture.run.director_member_id);
+                fixture.conn.execute_batch(setup).unwrap();
+                let before = table_snapshot(&fixture.conn, |_| true);
+                let clock = crate::runtime::test_support::virtual_clock();
+                let error = register_pending_run(
+                    &mut fixture.conn,
+                    &member,
+                    &settings,
+                    clock.now() + Duration::from_secs(2),
                 )
-                .unwrap();
-            let (members, runs) = (count(&fixture, "members"), count(&fixture, "member_runs"));
-            let (member, settings) = overflow_member(&fixture);
-            let error = register_pending_run(
-                &mut fixture.conn,
-                &member,
-                &settings,
-                Instant::now() + Duration::from_secs(10),
-            )
-            .err()
-            .expect("a changed ordinal fails registration");
-            assert_eq!(
-                error.message(),
-                format!("fleet {fleet} window ordinal changed under the layout lock")
-            );
-            assert_eq!(error.exit_code(), 1);
-            assert_eq!(count(&fixture, "members"), members);
-            assert_eq!(count(&fixture, "member_runs"), runs);
-            assert_eq!(last_window_ordinal(&fixture), 2);
+                .err()
+                .expect(name);
+                assert_eq!(error.message(), expected, "{name}");
+                assert_eq!(error.exit_code(), 1, "{name}");
+                assert_eq!(table_snapshot(&fixture.conn, |_| true), before, "{name}");
+            }
         }
-    }
-}
-
-#[cfg(test)]
-pub(crate) mod test_support {
-    use crate::error::CafleetError;
-    use rusqlite::Connection;
-
-    /// A recursive sum that runs far past any test deadline unless the scope cancels it.
-    pub(crate) const SLOW_SUM: &str = "WITH RECURSIVE counter(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM counter WHERE x<1000000000) SELECT sum(x) FROM counter";
-    /// A recursive sum that crosses several progress-handler checks and totals 50005000.
-    pub(crate) const FAST_SUM: &str = "WITH RECURSIVE counter(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM counter WHERE x<10000) SELECT sum(x) FROM counter";
-
-    pub(crate) fn sum(conn: &Connection, sql: &str) -> Result<i64, CafleetError> {
-        conn.query_row(sql, [], |row| row.get(0))
-            .map_err(|cause| CafleetError::App(cause.to_string()))
     }
 }

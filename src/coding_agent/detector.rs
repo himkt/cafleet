@@ -433,12 +433,13 @@ fn panel_clips(screen: &ScreenSnapshot, separator: char) -> BTreeMap<u16, u16> {
     }
 }
 /// The unclipped logical lines and, per declared separator glyph, the clipped ones.
-struct ScreenLines {
+struct ScreenLines<'a> {
+    profile: &'a Profile,
     full: Vec<LogicalLine>,
-    clipped: BTreeMap<char, Vec<LogicalLine>>,
+    clipped: BTreeMap<char, Option<Vec<LogicalLine>>>,
 }
-impl ScreenLines {
-    fn new(screen: &ScreenSnapshot, profile: &Profile) -> Result<Self> {
+impl<'a> ScreenLines<'a> {
+    fn new(screen: &ScreenSnapshot, profile: &'a Profile) -> Result<Self> {
         let mut clipped = BTreeMap::new();
         for separator in profile
             .rules
@@ -446,22 +447,25 @@ impl ScreenLines {
             .filter_map(|rule| rule.region.panel_separator)
         {
             if let std::collections::btree_map::Entry::Vacant(entry) = clipped.entry(separator) {
-                entry.insert(clipped_logical_lines(
-                    screen,
-                    &panel_clips(screen, separator),
-                )?);
+                let clips = panel_clips(screen, separator);
+                entry.insert(if clips.is_empty() {
+                    None
+                } else {
+                    Some(clipped_logical_lines(screen, &clips)?)
+                });
             }
         }
         Ok(Self {
+            profile,
             full: clipped_logical_lines(screen, &BTreeMap::new())?,
             clipped,
         })
     }
     fn of(&self, rule: &Rule) -> &[LogicalLine] {
-        match rule.region.panel_separator {
-            Some(separator) => &self.clipped[&separator],
-            None => &self.full,
-        }
+        rule.region
+            .panel_separator
+            .and_then(|separator| self.clipped[&separator].as_deref())
+            .unwrap_or(&self.full)
     }
 }
 struct Matched<'a> {
@@ -2027,6 +2031,7 @@ impl Detector {
         screen: &ScreenSnapshot,
         context: ComposerContext<'_>,
     ) -> Result<ComposerInspection> {
+        let lines = self.screen_lines(screen)?;
         let locator = match context.source {
             ComposerSource::Member => match self.backend {
                 CodingAgent::Claude => DirectorComposerLocator::ClaudeFrame,
@@ -2036,7 +2041,7 @@ impl Detector {
             ComposerSource::Director(delivery) => delivery.composer_locator(),
         };
         let mut inspection = ComposerInspection {
-            observation: self.observe_where(screen, |_, rule| {
+            observation: self.observe_lines(screen, lines.as_ref(), |_, rule| {
                 rule.continuation.is_some() || matches!(rule.kind, ObservationKind::Interaction(_))
             })?,
             editor: None,
@@ -2054,9 +2059,10 @@ impl Detector {
             inspection.guard = ComposerGuard::Interaction;
             inspection.reason = None;
         }
-        let Some(profile) = &self.profile else {
+        let Some(lines) = &lines else {
             return Ok(inspection);
         };
+        let profile = lines.profile;
         let Some(spec) = &profile.composer_text else {
             return Ok(inspection);
         };
@@ -2206,7 +2212,7 @@ impl Detector {
                 || (layout.is_synthetic()
                     && matches!(rows.at(editable.top), "Synthetic state" | ">")));
         let idle = (bare_clear || suggestion)
-            .then(|| self.observe_where(screen, |_, rule| idle_selected(rule)))
+            .then(|| self.observe_lines(screen, Some(lines), |_, rule| idle_selected(rule)))
             .transpose()?
             .filter(|idle| {
                 idle.kind == ObservationKind::ComposerEmpty
@@ -2353,6 +2359,18 @@ impl Detector {
         }
         inspection.editor = Some(editor);
         Ok(inspection)
+    }
+
+    pub(crate) fn answer_plans(&self, request: &str) -> Vec<AnswerPlan> {
+        self.profile
+            .as_ref()
+            .expect("a matched request has a selected profile")
+            .answer_plans(request)
+    }
+
+    pub(crate) fn composer_minimum(&self) -> Option<(u16, u16)> {
+        let geometry = self.profile.as_ref()?.composer_geometry.as_ref()?;
+        Some((geometry.min_rows, geometry.min_columns))
     }
 
     /// Matches every plan whose request `observed` (this detector's observation of `screen`)
@@ -2544,9 +2562,23 @@ impl Detector {
                 || composer_rules.contains(&rule.id)
         })
     }
+    fn screen_lines(&self, screen: &ScreenSnapshot) -> Result<Option<ScreenLines<'_>>> {
+        self.profile
+            .as_ref()
+            .map(|profile| ScreenLines::new(screen, profile))
+            .transpose()
+    }
     fn observe_where(
         &self,
         screen: &ScreenSnapshot,
+        selected: impl Fn(&Profile, &Rule) -> bool,
+    ) -> Result<ScreenObservation> {
+        self.observe_lines(screen, self.screen_lines(screen)?.as_ref(), selected)
+    }
+    fn observe_lines(
+        &self,
+        screen: &ScreenSnapshot,
+        lines: Option<&ScreenLines<'_>>,
         selected: impl Fn(&Profile, &Rule) -> bool,
     ) -> Result<ScreenObservation> {
         let mut observation = ScreenObservation {
@@ -2560,10 +2592,10 @@ impl Detector {
             output_seq: screen.screen_seq,
             continues_rule_id: None,
         };
-        let Some(profile) = &self.profile else {
+        let Some(lines) = lines else {
             return Ok(observation);
         };
-        let lines = ScreenLines::new(screen, profile)?;
+        let profile = lines.profile;
         let mut matched = profile
             .rules
             .iter()
@@ -2642,7 +2674,6 @@ impl Detector {
 #[cfg(test)]
 pub(crate) mod test_support {
     use crate::coding_agent::catalog::test_support::VERSION;
-    use crate::coding_agent::catalog::test_support::bundled_fixture;
     use crate::coding_agent::catalog::test_support::bundled_fixture_value;
     use crate::coding_agent::catalog::test_support::simple_definition;
     use crate::coding_agent::catalog::test_support::synthetic_definitions;
@@ -2688,7 +2719,7 @@ pub(crate) mod test_support {
     }
 
     pub(crate) fn bundled_screen(id: &str) -> String {
-        bundled_fixture(id)
+        crate::digest::canonical_json(bundled_fixture_value(id))
     }
 
     pub(crate) fn observe_bundled(
@@ -2778,14 +2809,8 @@ pub(crate) mod test_support {
         assert!(primary.fingerprint == alternate.fingerprint, "{case}");
     }
 
-    pub(crate) fn replay_native_fixture(
-        fixture: &str,
-        change: impl FnOnce(&mut Vec<String>),
-        alternate: bool,
-        cursor: Option<(u16, u16)>,
-    ) -> ScreenSnapshot {
-        let screen: Value = serde_json::from_str(fixture).unwrap();
-        replay_fixture_value(&screen, change, alternate, cursor)
+    pub(crate) fn replay_captured_value(screen: &Value) -> ScreenSnapshot {
+        replay_fixture_value(screen, |_| {}, fixture_alternate(screen), None)
     }
 
     pub(crate) fn replay_fixture_value(
@@ -2824,7 +2849,7 @@ pub(crate) mod test_support {
         }
     }
 
-    fn fixture_bytes(
+    pub(crate) fn fixture_bytes(
         screen: &Value,
         change: impl FnOnce(&mut Vec<String>),
         alternate: bool,
@@ -5191,7 +5216,7 @@ mod tests {
         change: impl FnOnce(&mut Vec<String>),
         alternate: bool,
     ) -> ScreenSnapshot {
-        replay_native_fixture(&bundled_screen(READ_OUTSIDE), change, alternate, None)
+        replay_fixture_value(bundled_fixture_value(READ_OUTSIDE), change, alternate, None)
     }
 
     #[test]
@@ -5239,21 +5264,17 @@ mod tests {
     fn bundled_claude_read_outside_dialog_outside_a_live_region_or_on_the_idle_composer_is_no_request()
      {
         let permission = ObservationKind::Interaction(InteractionClass::PermissionRequest);
-        let dialog: Vec<String> = serde_json::from_str::<Value>(&bundled_screen(READ_OUTSIDE))
-            .unwrap()["lines"]
+        let dialog = &bundled_fixture_value(READ_OUTSIDE)["lines"]
             .as_array()
-            .unwrap()[16..=33]
-            .iter()
-            .map(|line| line.as_str().unwrap().to_owned())
-            .collect();
+            .unwrap()[16..=33];
         let quoted = observe_bundled(
             CodingAgent::Claude,
             "2.1.337",
-            &replay_native_fixture(
-                &bundled_screen(AUTO_IDLE),
+            &replay_fixture_value(
+                bundled_fixture_value(AUTO_IDLE),
                 |lines| {
                     for (offset, row) in dialog.iter().enumerate() {
-                        lines[12 + offset] = row.clone();
+                        lines[12 + offset] = row.as_str().unwrap().to_owned();
                     }
                 },
                 true,
@@ -5268,7 +5289,12 @@ mod tests {
         let cursor_outside = observe_bundled(
             CodingAgent::Claude,
             "2.1.309",
-            &replay_native_fixture(&bundled_screen(READ_OUTSIDE), |_| {}, true, Some((2, 0))),
+            &replay_fixture_value(
+                bundled_fixture_value(READ_OUTSIDE),
+                |_| {},
+                true,
+                Some((2, 0)),
+            ),
         );
         assert_ne!(
             cursor_outside.rule_id, READ_OUTSIDE_RULE,
@@ -5353,8 +5379,8 @@ mod tests {
     const CLAUDE_VERSION: &str = "2.1.302";
 
     fn native_screen(change: impl FnOnce(&mut Vec<String>), alternate: bool) -> ScreenSnapshot {
-        replay_native_fixture(
-            &bundled_screen("claude-2.1.302-default-permission-1"),
+        replay_fixture_value(
+            bundled_fixture_value("claude-2.1.302-default-permission-1"),
             change,
             alternate,
             None,
@@ -5440,8 +5466,8 @@ mod tests {
     const WRAPPED_COMMAND: &str = "/tmp/cafleet-194/claude-wrap-cells-001/permission-probe allow";
 
     fn wrapped_screen(change: impl FnOnce(&mut Vec<String>), alternate: bool) -> ScreenSnapshot {
-        replay_native_fixture(
-            &bundled_screen("claude-2.1.302-wrapped-permission-1"),
+        replay_fixture_value(
+            bundled_fixture_value("claude-2.1.302-wrapped-permission-1"),
             change,
             alternate,
             None,
@@ -5803,8 +5829,8 @@ mod tests {
 
     #[test]
     fn bundled_claude_detects_the_native_boxed_form_and_reports_its_displayed_gutter_rows() {
-        let screen = replay_native_fixture(
-            &bundled_screen("claude-2.1.302-boxed-permission-1"),
+        let screen = replay_fixture_value(
+            bundled_fixture_value("claude-2.1.302-boxed-permission-1"),
             |_| {},
             true,
             None,
@@ -5830,8 +5856,8 @@ mod tests {
         let cleared = observe_bundled(
             CodingAgent::Claude,
             CLAUDE_VERSION,
-            &replay_native_fixture(
-                &bundled_screen("claude-2.1.302-boxed-permission-1"),
+            &replay_fixture_value(
+                bundled_fixture_value("claude-2.1.302-boxed-permission-1"),
                 |lines| lines[33].clear(),
                 true,
                 None,
@@ -5846,8 +5872,8 @@ mod tests {
 
     #[test]
     fn bundled_claude_detects_the_native_single_row_box_and_keeps_its_gutter() {
-        let screen = replay_native_fixture(
-            &bundled_screen("claude-2.1.302-boxed-single-row-permission-1"),
+        let screen = replay_fixture_value(
+            bundled_fixture_value("claude-2.1.302-boxed-single-row-permission-1"),
             |_| {},
             true,
             None,
@@ -5901,8 +5927,8 @@ mod tests {
         let outside = observe_bundled(
             CodingAgent::Claude,
             CLAUDE_VERSION,
-            &replay_native_fixture(
-                &bundled_screen("claude-2.1.302-wrapped-permission-1"),
+            &replay_fixture_value(
+                bundled_fixture_value("claude-2.1.302-wrapped-permission-1"),
                 |_| {},
                 true,
                 Some((12, 0)),
@@ -5940,8 +5966,8 @@ mod tests {
         change: impl FnOnce(&mut Vec<String>),
         cursor: Option<(u16, u16)>,
     ) -> ScreenSnapshot {
-        replay_native_fixture(
-            &bundled_screen("codex-0.163.0-on-request-permission-1"),
+        replay_fixture_value(
+            bundled_fixture_value("codex-0.163.0-on-request-permission-1"),
             change,
             true,
             cursor,
@@ -5951,10 +5977,9 @@ mod tests {
     // Writing the full-width cursor row last leaves the terminal in its pending-wrap state, which an
     // absolute cursor move cannot reach.
     fn replay_with_pending_wrap(
-        fixture: &str,
+        screen: &Value,
         change: impl FnOnce(&mut Vec<String>),
     ) -> ScreenSnapshot {
-        let screen: Value = serde_json::from_str(fixture).unwrap();
         let row = usize::try_from(screen["cursor_row"].as_u64().unwrap()).unwrap();
         let mut lines: Vec<String> = screen["lines"]
             .as_array()
@@ -6031,7 +6056,7 @@ mod tests {
     fn bundled_codex_detection_counts_a_pending_wrap_cursor_on_the_full_width_closing_row_as_inside()
      {
         let screen = replay_with_pending_wrap(
-            &bundled_screen("codex-0.163.0-on-request-permission-1"),
+            bundled_fixture_value("codex-0.163.0-on-request-permission-1"),
             |_| {},
         );
         assert_eq!(
@@ -6051,8 +6076,8 @@ mod tests {
                     .fingerprint
         );
         for fixture in [
-            &bundled_screen("codex-0.163.0-allow-pre-stage-1"),
-            &bundled_screen("codex-0.163.0-deny-pre-stage-1"),
+            bundled_fixture_value("codex-0.163.0-allow-pre-stage-1"),
+            bundled_fixture_value("codex-0.163.0-deny-pre-stage-1"),
         ] {
             let pre_stage = observe_bundled(
                 CodingAgent::Codex,
@@ -6072,8 +6097,8 @@ mod tests {
         let primary = observe_bundled(
             CodingAgent::Codex,
             CODEX_VERSION,
-            &replay_native_fixture(
-                &bundled_screen("codex-0.163.0-on-request-permission-1"),
+            &replay_fixture_value(
+                bundled_fixture_value("codex-0.163.0-on-request-permission-1"),
                 |_| {},
                 false,
                 None,
@@ -6147,18 +6172,18 @@ mod tests {
         );
         for (fixture, operation) in [
             (
-                &bundled_screen("codex-0.163.0-allow-pre-stage-1"),
+                bundled_fixture_value("codex-0.163.0-allow-pre-stage-1"),
                 "/tmp/cafleet-194/codex-ans-allow-001/permission-probe allow",
             ),
             (
-                &bundled_screen("codex-0.163.0-deny-pre-stage-1"),
+                bundled_fixture_value("codex-0.163.0-deny-pre-stage-1"),
                 "/tmp/cafleet-194/codex-ans-deny-001/permission-probe deny",
             ),
         ] {
             let pre_stage = observe_bundled(
                 CodingAgent::Codex,
                 CODEX_VERSION,
-                &replay_native_fixture(fixture, |_| {}, true, None),
+                &replay_fixture_value(fixture, |_| {}, true, None),
             );
             assert_eq!(
                 pre_stage.kind,
@@ -6266,8 +6291,8 @@ mod tests {
                 let plan = ProfileCatalog::bundled()
                     .answer_plan(forms.backend, forms.rule, &AnswerKey::Decision(decision))
                     .expect("measured bundled answer plan");
-                let fixture = bundled_screen(id);
-                let screen = replay_native_fixture(&fixture, |_| {}, true, None);
+                let fixture = bundled_fixture_value(id);
+                let screen = replay_fixture_value(fixture, |_| {}, true, None);
                 let matched = answer(&screen, &plan).expect("pre-stage form matches its plan");
                 assert_eq!(
                     matched.choices(),
@@ -6282,8 +6307,8 @@ mod tests {
                     "{id}"
                 );
                 let (choice_two, focused_choice_two) = forms.second_choice;
-                let moved = replay_native_fixture(
-                    &fixture,
+                let moved = replay_fixture_value(
+                    fixture,
                     |lines| {
                         lines[forms.focus_row] =
                             lines[forms.focus_row].replacen(forms.glyph, " ", 1);
@@ -6301,8 +6326,8 @@ mod tests {
                     matched.focus(),
                     "{id}: token binding sees the focus move"
                 );
-                let unfocused = replay_native_fixture(
-                    &fixture,
+                let unfocused = replay_fixture_value(
+                    fixture,
                     |lines| {
                         lines[forms.focus_row] =
                             lines[forms.focus_row].replacen(forms.glyph, " ", 1)
@@ -6361,8 +6386,8 @@ mod tests {
             let detector = bundled_detector(composer.backend, composer.version);
             let observe = |id: &str| {
                 detector
-                    .observe(&replay_native_fixture(
-                        &bundled_screen(id),
+                    .observe(&replay_fixture_value(
+                        bundled_fixture_value(id),
                         |_| {},
                         true,
                         None,
@@ -6430,8 +6455,8 @@ mod tests {
             let observe =
                 |change: &dyn Fn(&mut Vec<String>), alternate: bool, cursor: Option<(u16, u16)>| {
                     detector
-                        .observe(&replay_native_fixture(
-                            &bundled_screen(composer.idle),
+                        .observe(&replay_fixture_value(
+                            bundled_fixture_value(composer.idle),
                             change,
                             alternate,
                             cursor,
@@ -6784,7 +6809,7 @@ mod tests {
         /// The fixture's screen with plain `typed` text after the prompt marker, the cursor
         /// left on the marker's end as after Home.
         fn typed_after_the_marker(id: &str, typed: &str) -> ScreenSnapshot {
-            let mut screen: Value = serde_json::from_str(&bundled_screen(id)).unwrap();
+            let mut screen = bundled_fixture_value(id).clone();
             screen.as_object_mut().unwrap().remove("cell_styles");
             let row = usize::try_from(screen["cursor_row"].as_u64().unwrap()).unwrap();
             let col = usize::try_from(screen["cursor_col"].as_u64().unwrap()).unwrap();
@@ -6795,13 +6820,7 @@ mod tests {
                 .take(col)
                 .collect();
             screen["lines"][row] = json!(format!("{marker}{typed}"));
-            let alternate = crate::coding_agent::detector::test_support::fixture_alternate(&screen);
-            replay_native_fixture(
-                &crate::digest::canonical_json(&screen),
-                |_| {},
-                alternate,
-                None,
-            )
+            replay_captured_value(&screen)
         }
 
         #[test]
@@ -6990,21 +7009,8 @@ mod tests {
             change: impl FnOnce(&mut Vec<String>),
             cursor: Option<(u16, u16)>,
         ) -> ScreenObservation {
-            let fixture = bundled_screen(id);
-            let document: Value = serde_json::from_str(&fixture).unwrap();
-            let screen = replay_native_fixture(
-                &fixture,
-                change,
-                crate::coding_agent::detector::test_support::fixture_alternate(&document),
-                cursor,
-            );
-            Detector::new(
-                ProfileCatalog::bundled(),
-                CodingAgent::Claude,
-                Some("2.1.312"),
-            )
-            .observe(&screen)
-            .unwrap()
+            let screen = replay_as_captured(id, change, cursor);
+            observe_bundled(CodingAgent::Claude, "2.1.312", &screen)
         }
         fn unchanged(id: &str) -> ScreenObservation {
             replay(id, |_| {}, None)

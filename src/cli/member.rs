@@ -490,8 +490,14 @@ pub(crate) fn create_with_layout_wait(
         .expect("canonical database path");
     let prompt_database_url =
         spawn_database_url(canonical_path, &crate::config::default_database_url()?)?;
-    let cites_database_url = prompt_cites_database_url(&prompt_body)?;
-    if prompt_database_url != DEFAULT_DATABASE && !cites_database_url {
+    let prompt = SpawnPrompt::parse(
+        &prompt_body,
+        fleet_id,
+        director_id,
+        agent_name,
+        &prompt_database_url,
+    )?;
+    if prompt_database_url != DEFAULT_DATABASE && !prompt.cites_database_url() {
         return Err(CafleetError::App(
             "the fleet database is not the default; the spawn prompt must include {database_url} so the member passes --database-url".into(),
         ));
@@ -565,14 +571,7 @@ pub(crate) fn create_with_layout_wait(
         |conn, pending| {
             let artifacts =
                 runner::RunArtifacts::create_with_deadline(conn, pending.run.run_id, deadline)?;
-            let prompt = substitute_spawn_placeholders(
-                &prompt_body,
-                fleet_id,
-                pending.member.member_id,
-                director_id,
-                agent_name,
-                &prompt_database_url,
-            )?;
+            let prompt = prompt.render(pending.member.member_id);
             let argv = backend.launch_argv(
                 &executable,
                 &prompt,
@@ -584,7 +583,7 @@ pub(crate) fn create_with_layout_wait(
             let spawn = runner::SpawnSpec {
                 argv,
                 cwd,
-                environment: forwarded_config.clone().into_iter().collect(),
+                environment: forwarded_config.into_iter().collect(),
                 size,
             };
             Ok((artifacts, spawn))
@@ -641,7 +640,7 @@ fn lock_member_deletion(
             };
             Ok((member, targets))
         },
-        |conn, snapshot, _guards| {
+        |conn, snapshot| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let current = crate::broker::members::active_member(&tx, member_id)?;
             if !crate::cli::fleet::member_deletion_matches(snapshot, &current) {
@@ -1121,9 +1120,10 @@ fn capture(
         member_id,
         pane_id,
         lines,
-        snapshot: CaptureSnapshot::from_raw(&raw, ansi, Timestamp::now()),
+        raw,
+        ansi,
     };
-    write_member_capture(&mut std::io::stdout(), &capture, json)
+    write_member_capture(&mut std::io::stdout(), capture, json, Timestamp::now)
 }
 
 const DEFAULT_DATABASE: &str = "default";
@@ -1137,137 +1137,125 @@ fn spawn_database_url(canonical_path: &str, default_url: &str) -> Result<String,
 
 const BRACE_HINT: &str = "Double literal braces ({{, }}) to keep them as text.";
 
-const SPAWN_PLACEHOLDERS: [&str; 5] = [
-    "fleet_id",
-    "member_id",
-    "director_member_id",
-    "coding_agent",
-    "database_url",
-];
-
-/// The spawn-placeholder mini-formatter used by `member create`:
-/// Python brace grammar — `{{` / `}}` escapes, the five placeholders, and the
-/// unknown-vs-malformed usage-error taxonomy (both exit 2).
-pub(crate) fn substitute_spawn_placeholders(
-    body: &str,
-    fleet_id: i64,
-    member_id: i64,
-    director_member_id: i64,
-    coding_agent: &str,
-    database_url: &str,
-) -> Result<String, CafleetError> {
-    render_spawn_placeholders(body, |key| match key {
-        "fleet_id" => fleet_id.to_string(),
-        "member_id" => member_id.to_string(),
-        "director_member_id" => director_member_id.to_string(),
-        "coding_agent" => coding_agent.to_owned(),
-        "database_url" => database_url.to_owned(),
-        other => unreachable!("{other} is a spawn placeholder"),
-    })
+pub(crate) struct SpawnPrompt {
+    text: String,
+    member_offsets: Vec<usize>,
+    cites_database_url: bool,
 }
 
-fn prompt_cites_database_url(body: &str) -> Result<bool, CafleetError> {
-    let mut cited = false;
-    render_spawn_placeholders(body, |key| {
-        cited |= key == "database_url";
-        String::new()
-    })?;
-    Ok(cited)
-}
-
-fn render_spawn_placeholders(
-    body: &str,
-    mut value: impl FnMut(&str) -> String,
-) -> Result<String, CafleetError> {
-    let mut out = String::with_capacity(body.len());
-    let mut chars = body.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '{' => {
-                if chars.peek() == Some(&'{') {
-                    chars.next();
-                    out.push('{');
-                    continue;
+impl SpawnPrompt {
+    pub(crate) fn parse(
+        mut body: &str,
+        fleet_id: i64,
+        director_member_id: i64,
+        coding_agent: &str,
+        database_url: &str,
+    ) -> Result<Self, CafleetError> {
+        let mut text = String::with_capacity(body.len());
+        let mut member_offsets = Vec::new();
+        let mut cites_database_url = false;
+        while let Some(index) = body.find(['{', '}']) {
+            text.push_str(&body[..index]);
+            let brace = &body[index..=index];
+            body = &body[index + 1..];
+            if let Some(rest) = body.strip_prefix(brace) {
+                text.push_str(brace);
+                body = rest;
+                continue;
+            }
+            if brace == "}" {
+                return Err(malformed("single '}' encountered outside a placeholder"));
+            }
+            let end = body
+                .find(['{', '}'])
+                .ok_or_else(|| malformed("expected '}' before end of string"))?;
+            if body.as_bytes()[end] == b'{' {
+                return Err(malformed("unexpected '{' in placeholder name"));
+            }
+            match &body[..end] {
+                "fleet_id" => text.push_str(&fleet_id.to_string()),
+                "member_id" => member_offsets.push(text.len()),
+                "director_member_id" => text.push_str(&director_member_id.to_string()),
+                "coding_agent" => text.push_str(coding_agent),
+                "database_url" => {
+                    cites_database_url = true;
+                    text.push_str(database_url);
                 }
-                let mut key = String::new();
-                loop {
-                    match chars.next() {
-                        Some('}') => break,
-                        Some('{') => {
-                            return Err(malformed("unexpected '{' in placeholder name"));
-                        }
-                        Some(k) => key.push(k),
-                        None => return Err(malformed("expected '}' before end of string")),
-                    }
-                }
-                if !SPAWN_PLACEHOLDERS.contains(&key.as_str()) {
+                key => {
                     return Err(CafleetError::Usage(format!(
                         "Unknown placeholder '{key}' in custom prompt. Supported \
                          placeholders: {{fleet_id}}, {{member_id}}, \
                          {{director_member_id}}, {{coding_agent}}, {{database_url}}. {BRACE_HINT}"
                     )));
                 }
-                out.push_str(&value(&key));
             }
-            '}' => {
-                if chars.peek() == Some(&'}') {
-                    chars.next();
-                    out.push('}');
-                } else {
-                    return Err(malformed("single '}' encountered outside a placeholder"));
-                }
-            }
-            other => out.push(other),
+            body = &body[end + 1..];
         }
+        text.push_str(body);
+        Ok(Self {
+            text,
+            member_offsets,
+            cites_database_url,
+        })
     }
-    Ok(out)
+
+    fn cites_database_url(&self) -> bool {
+        self.cites_database_url
+    }
+
+    pub(crate) fn render(self, member_id: i64) -> String {
+        if self.member_offsets.is_empty() {
+            return self.text;
+        }
+        let id = member_id.to_string();
+        let mut out = String::with_capacity(self.text.len() + self.member_offsets.len() * id.len());
+        let mut start = 0;
+        for offset in self.member_offsets {
+            out.push_str(&self.text[start..offset]);
+            out.push_str(&id);
+            start = offset;
+        }
+        out.push_str(&self.text[start..]);
+        out
+    }
 }
 
 fn malformed(detail: &str) -> CafleetError {
     CafleetError::Usage(format!("Malformed custom prompt: {detail}. {BRACE_HINT}"))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CaptureSnapshot {
-    pub(crate) content: String,
-    pub(crate) captured_at: String,
-    pub(crate) content_sha256: String,
-}
-impl CaptureSnapshot {
-    pub(crate) fn from_raw(raw: &str, ansi: bool, now: Timestamp) -> Self {
-        let content = if ansi {
-            raw.to_owned()
-        } else {
-            output::strip_ansi(raw)
-        };
-        let content_sha256 = crate::digest::sha256_hex(content.as_bytes());
-        Self {
-            content,
-            captured_at: time::format_utc(now),
-            content_sha256,
-        }
-    }
+struct MemberCapture {
+    member_id: i64,
+    pane_id: String,
+    lines: i64,
+    raw: String,
+    ansi: bool,
 }
 
-pub(crate) struct MemberCapture {
-    pub(crate) member_id: i64,
-    pub(crate) pane_id: String,
-    pub(crate) lines: i64,
-    pub(crate) snapshot: CaptureSnapshot,
-}
-pub(crate) fn write_member_capture(
+fn write_member_capture(
     out: &mut dyn Write,
-    capture: &MemberCapture,
+    capture: MemberCapture,
     json: bool,
+    now: impl FnOnce() -> Timestamp,
 ) -> Result<(), CafleetError> {
-    let result = if json {
-        writeln!(
-            out,
-            "{}",
-            output::format_json(&crate::output::json::member_capture(capture))
-        )
+    let captured_at = json.then(now);
+    let content = if capture.ansi {
+        capture.raw
     } else {
-        out.write_all(capture.snapshot.content.as_bytes())
+        output::strip_ansi(&capture.raw)
+    };
+    let result = if let Some(timestamp) = captured_at {
+        let value = output::json::member_capture(
+            capture.member_id,
+            &capture.pane_id,
+            capture.lines,
+            &content,
+            &time::format_utc(timestamp),
+            &crate::digest::sha256_hex(content.as_bytes()),
+        );
+        writeln!(out, "{}", output::format_json(&value))
+    } else {
+        out.write_all(content.as_bytes())
     };
     crate::cli::output_result(result)
 }
@@ -1293,8 +1281,6 @@ mod tests {
             let settings = Settings::for_database(std::path::Path::new(conn.path().unwrap()));
             let (fleet, director) = create_fleet_fixture(&mut conn, "member-busy");
             let worker = register(&mut conn, fleet, "worker", Some("%9"));
-            crate::broker::members::test_support::publish_placement_pane(&mut conn, worker, "%9")
-                .unwrap();
             let identity = storage::database_identity(&conn).unwrap();
             let process = ProcessIdentity::current().unwrap();
             let spec = NewRun {
@@ -1399,8 +1385,6 @@ mod tests {
             let settings = Settings::for_database(std::path::Path::new(conn.path().unwrap()));
             let (fleet, director) = create_fleet_fixture(&mut conn, "member-recovery");
             let worker = register(&mut conn, fleet, "worker", Some("%9"));
-            crate::broker::members::test_support::publish_placement_pane(&mut conn, worker, "%9")
-                .unwrap();
             let identity = storage::database_identity(&conn).unwrap();
             let process = ProcessIdentity::current().unwrap();
             let spec = NewRun {
@@ -1437,9 +1421,10 @@ mod tests {
             let run_id = run.run_id;
             let expected_epoch = owner.owner_epoch;
             let mutation = scenario.clone();
+            let terminal = scenario == "terminal";
             let runner = Rc::new(CloseRunner {
                 calls: Cell::new(0),
-                failure: None,
+                restore: Box::new(move || assert!(terminal)),
                 check: Box::new(move || {
                     assert!(
                         PaneLock::try_acquire(&database_url, &placement)
@@ -2378,12 +2363,12 @@ mod tests {
         );
     }
 
-    fn fixture() -> (tempfile::TempDir, Connection, Settings, i64, i64, i64) {
+    fn fixture(pane: Option<&str>) -> (tempfile::TempDir, Connection, Settings, i64, i64, i64) {
         let dir = tempfile::tempdir().unwrap();
         let mut conn = initialized_file_conn(&dir);
         let settings = Settings::for_database(std::path::Path::new(conn.path().unwrap()));
         let (fleet, director) = create_fleet_fixture(&mut conn, "deletion");
-        let worker = register(&mut conn, fleet, "worker", None);
+        let worker = register(&mut conn, fleet, "worker", pane);
         (dir, conn, settings, fleet, director, worker)
     }
 
@@ -2392,7 +2377,7 @@ mod tests {
     struct CloseRunner {
         check: Box<dyn Fn()>,
         calls: Cell<usize>,
-        failure: Option<&'static str>,
+        restore: Box<dyn Fn()>,
     }
 
     impl CommandRunner for CloseRunner {
@@ -2419,17 +2404,13 @@ mod tests {
                 "#{pane_id}|#{pane_left}",
             ];
             if argv == restoration {
+                (self.restore)();
                 return Ok("%0|0\n".into());
             }
             assert_eq!(argv, &["tmux", "-S", CLOSE_SOCKET, "kill-pane", "-t", "%9"]);
             self.calls.set(self.calls.get() + 1);
             (self.check)();
-            match self.failure {
-                Some(cause) => Err(RunError::Failed {
-                    stderr: cause.into(),
-                }),
-                None => Ok(String::new()),
-            }
+            Ok(String::new())
         }
     }
 
@@ -2440,7 +2421,7 @@ mod tests {
         use rusqlite::hooks::Authorization;
         use rusqlite::hooks::TransactionOperation;
         for expire_after_close in [false, true] {
-            let (_dir, mut conn, settings, fleet, director, worker) = fixture();
+            let (_dir, mut conn, settings, fleet, director, worker) = fixture(None);
             let path = conn.path().unwrap().to_owned();
             let mut published = false;
             conn.authorizer(Some(move |context: AuthContext<'_>| {
@@ -2464,14 +2445,28 @@ mod tests {
                 Authorization::Allow
             }))
             .unwrap();
-            let deadline = Deadline::until(Instant::now() + Duration::from_millis(500));
+            let deadline = if expire_after_close {
+                Deadline::until(Instant::now() + Duration::from_millis(500))
+            } else {
+                Deadline::new()
+            };
             let mut locked = lock_member_deletion(&mut conn, &settings, worker, deadline).unwrap();
             let placement = locked.snapshot.placement.clone();
             assert_eq!(placement.mux_pane_id.as_deref(), Some("%9"));
             let url = settings.database_url.clone();
+            let reader = crate::db::connect(&url).unwrap();
+            let restored = Rc::new(Cell::new(false));
+            let observed = restored.clone();
             let runner = Rc::new(CloseRunner {
                 calls: Cell::new(0),
-                failure: None,
+                restore: Box::new(move || {
+                    assert!(!observed.replace(true), "one restoration per close");
+                    assert!(
+                        broker::get_member(&reader, worker, fleet)
+                            .unwrap()
+                            .is_none()
+                    );
+                }),
                 check: Box::new(move || {
                     assert!(PaneLock::try_acquire(&url, &placement).unwrap().is_none());
                     crate::db::connect(&url)
@@ -2483,12 +2478,13 @@ mod tests {
                     }
                 }),
             });
-            let mux = TmuxMultiplexer::for_server(runner.clone(), CLOSE_SOCKET).bounded(deadline);
+            let mux = TmuxMultiplexer::for_server(runner.clone(), CLOSE_SOCKET);
             assert_eq!(
-                close_member(&mut conn, &settings, worker, &mut locked, &*mux, deadline).unwrap(),
+                close_member(&mut conn, &settings, worker, &mut locked, &mux, deadline).unwrap(),
                 "%9 (killed)"
             );
             assert_eq!(runner.calls.get(), 1);
+            assert_eq!(restored.get(), !expire_after_close);
             assert!(broker::get_member(&conn, worker, fleet).unwrap().is_none());
             assert!(
                 broker::get_member(&conn, director, fleet)
@@ -2512,9 +2508,7 @@ mod tests {
 
     #[test]
     fn irreversible_close_preserves_the_registry_error_and_releases_ownership_on_return() {
-        let (_dir, mut conn, settings, fleet, _, worker) = fixture();
-        crate::broker::members::test_support::publish_placement_pane(&mut conn, worker, "%9")
-            .unwrap();
+        let (_dir, mut conn, settings, fleet, _, worker) = fixture(Some("%9"));
         conn.execute_batch(
             "CREATE TRIGGER reject_deregister BEFORE UPDATE OF status ON members
              BEGIN SELECT RAISE(ABORT, 'deregister blocked'); END;",
@@ -2524,7 +2518,7 @@ mod tests {
         let mut locked = lock_member_deletion(&mut conn, &settings, worker, deadline).unwrap();
         let runner = Rc::new(CloseRunner {
             calls: Cell::new(0),
-            failure: None,
+            restore: Box::new(|| panic!("restoration requires committed deregistration")),
             check: Box::new(|| {}),
         });
         let mux = TmuxMultiplexer::for_server(runner.clone(), CLOSE_SOCKET).bounded(deadline);
@@ -2541,7 +2535,7 @@ mod tests {
 
     #[test]
     fn root_targets_and_invalid_native_input_fail_before_multiplexer_effects() {
-        let (_dir, mut conn, settings, _, director, worker) = fixture();
+        let (_dir, mut conn, settings, _, director, worker) = fixture(None);
         assert!(
             prompt(
                 &mut conn,
@@ -2586,7 +2580,7 @@ mod tests {
 
     #[test]
     fn backend_inheritance_and_explicit_selection_preserve_required_stored_values() {
-        let (_dir, conn, _, fleet, director, _) = fixture();
+        let (_dir, conn, _, fleet, director, _) = fixture(None);
         assert_eq!(
             resolve_coding_agent(&conn, fleet, director, None).unwrap(),
             CodingAgent::Claude
@@ -3081,15 +3075,15 @@ mod tests {
                 pane_log_excludes: &["split-window"],
             },
             ChildCase {
-                name: "a malformed prompt precedes the database_url citation check",
+                name: "escaped database_url is literal on a non-default database",
                 director_placement: true,
                 backend: "claude",
-                prompt: "assignment }",
+                prompt: "assignment {{database_url}}",
                 executables: &[("tmux", LOGGING_WORKING_TMUX), ("claude", CLAUDE_VERSION)],
                 stderr: Stderr::Exact(
-                    "Error: Malformed custom prompt: single '}' encountered outside a placeholder. Double literal braces ({{, }}) to keep them as text.\n",
+                    "Error: the fleet database is not the default; the spawn prompt must include {database_url} so the member passes --database-url\n",
                 ),
-                exit_code: 2,
+                exit_code: 1,
                 pane_log_contains: &["#{window_height}"],
                 pane_log_excludes: &["split-window"],
             },
@@ -3191,31 +3185,31 @@ mod tests {
 
     #[test]
     fn spawn_placeholders_substitute_and_unescape() {
-        for (body, expected) in [
+        let cases = [
             (
                 "FLEET ID: {fleet_id}\nYOUR MEMBER ID: {member_id}\n\
                  DIRECTOR MEMBER ID: {director_member_id}\nCODING AGENT: {coding_agent}\n\
                  DATABASE URL: {database_url}",
                 "FLEET ID: 3\nYOUR MEMBER ID: 14\nDIRECTOR MEMBER ID: 11\nCODING AGENT: claude\nDATABASE URL: default",
             ),
+            ("雪{member_id}{member_id}🌱{{{member_id}}}", "雪1414🌱{14}"),
             ("plain prompt, no braces", "plain prompt, no braces"),
             ("keep {{fleet_id}} literal", "keep {fleet_id} literal"),
             ("{{x}} and {fleet_id}", "{x} and 3"),
-        ] {
-            assert_eq!(
-                substitute_spawn_placeholders(body, 3, 14, 11, "claude", "default").unwrap(),
-                expected,
-                "{body}"
-            );
+        ];
+        for (body, expected) in cases {
+            let prompt = SpawnPrompt::parse(body, 3, 11, "claude", "default")
+                .unwrap_or_else(|error| panic!("{body}: {error}"));
+            assert_eq!(prompt.render(14), expected, "{body}");
         }
     }
 
     #[test]
     fn spawn_placeholder_errors_are_usage_errors() {
         let hint = "Double literal braces ({{, }}) to keep them as text.";
-        for (body, expected) in [
+        let cases = [
             (
-                "hello {foo}",
+                "hello {foo} }",
                 format!(
                     "Unknown placeholder 'foo' in custom prompt. \
                      Supported placeholders: {{fleet_id}}, {{member_id}}, {{director_member_id}}, \
@@ -3233,58 +3227,79 @@ mod tests {
                 ),
             ),
             (
-                "start {fleet_id and never close",
+                "{database_url} {member_id}{",
                 format!("Malformed custom prompt: expected '}}' before end of string. {hint}"),
             ),
-        ] {
-            let failure = substitute_spawn_placeholders(body, 1, 2, 3, "claude", "default")
-                .expect_err("an invalid placeholder expression is refused");
+        ];
+        for (body, expected) in cases {
+            let Err(failure) = SpawnPrompt::parse(body, 1, 3, "claude", "default") else {
+                panic!("{body}: expected a usage error");
+            };
             assert!(
                 matches!(&failure, CafleetError::Usage(message) if *message == expected),
                 "{body}: {}",
                 failure.message()
             );
-            assert_eq!(failure.exit_code(), 2);
+            assert_eq!(failure.exit_code(), 2, "{body}");
         }
     }
 
     use std::io;
-    const WHEN: &str = "2026-09-06T01:02:03.000007+00:00";
-    const PLAIN_HASH: &str = "526a35d455e79594452b17d2378d09d811ce0fb0ece884ac1198c3fc619c10f4";
-    fn now() -> jiff::Timestamp {
-        "2026-09-06T01:02:03.000007999Z".parse().unwrap()
-    }
-    fn capture() -> MemberCapture {
+    const RAW: &str = "old\r\x1b[31m雪\x1b[0m\nold\r緑";
+
+    fn capture(ansi: bool) -> MemberCapture {
         MemberCapture {
             member_id: 7,
             pane_id: "%9".into(),
             lines: 12,
-            snapshot: CaptureSnapshot::from_raw("雪\n緑", false, now()),
+            raw: RAW.into(),
+            ansi,
         }
     }
-    #[test]
-    fn snapshot_strips_csi_and_cr_rewrites_before_hashing_utf8() {
-        let snapshot = CaptureSnapshot::from_raw("old\r\x1b[31m雪\x1b[0m\nold\r緑", false, now());
-        assert_eq!(
-            snapshot,
-            CaptureSnapshot {
-                content: "雪\n緑".into(),
-                captured_at: WHEN.into(),
-                content_sha256: PLAIN_HASH.into()
-            }
-        );
+
+    fn now() -> jiff::Timestamp {
+        "2026-09-06T01:02:03.000007999Z".parse().unwrap()
     }
+
     #[test]
-    fn snapshot_ansi_preserves_every_raw_byte_and_hashes_that_content() {
-        let raw = "old\r\x1b[31m雪\x1b[0m\nold\r緑";
-        let snapshot = CaptureSnapshot::from_raw(raw, true, now());
-        assert_eq!(snapshot.content, raw);
-        assert_eq!(snapshot.captured_at, WHEN);
-        assert_eq!(
-            snapshot.content_sha256,
-            "b9bd2b04f3d96774f4916e31055b70707a34e21a07fb96125c9214df2b1ad191"
-        );
+    fn member_capture_text_writes_exact_content_without_adding_a_newline() {
+        let mut out = Vec::new();
+        write_member_capture(&mut out, capture(false), false, || {
+            panic!("text capture sampled the clock")
+        })
+        .unwrap();
+        assert_eq!(out, "雪\n緑".as_bytes());
     }
+
+    #[test]
+    fn member_capture_json_hashes_the_selected_bytes_and_stamps_the_read_time() {
+        let cases = [
+            (
+                "redraw",
+                false,
+                "雪\n緑",
+                "526a35d455e79594452b17d2378d09d811ce0fb0ece884ac1198c3fc619c10f4",
+            ),
+            (
+                "ansi",
+                true,
+                RAW,
+                "b9bd2b04f3d96774f4916e31055b70707a34e21a07fb96125c9214df2b1ad191",
+            ),
+        ];
+        for (name, ansi, content, digest) in cases {
+            let mut out = Vec::new();
+            write_member_capture(&mut out, capture(ansi), true, now)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let content = serde_json::to_string(content).unwrap();
+            let expected = format!(
+                "{{\"member_id\":7,\"pane_id\":\"%9\",\"lines\":12,\"content\":{content},\
+                 \"captured_at\":\"2026-09-06T01:02:03.000007+00:00\",\"content_sha256\":\"{digest}\"}}\n"
+            );
+            assert_eq!(out, expected.as_bytes(), "{name}");
+        }
+    }
+
     #[test]
     fn output_failures_propagate_from_member_capture() {
         struct Fail;
@@ -3296,12 +3311,13 @@ mod tests {
                 Ok(())
             }
         }
-        for json in [false, true] {
-            assert!(
-                write_member_capture(&mut Fail, &capture(), json)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("output unavailable")
+        let cases = [("text", false), ("json", true)];
+        for (name, json) in cases {
+            let error = write_member_capture(&mut Fail, capture(false), json, now).unwrap_err();
+            assert_eq!(
+                error.message(),
+                "failed to write output: output unavailable",
+                "{name}"
             );
         }
     }
@@ -3788,7 +3804,7 @@ mod tests {
             let mut locked = lock_member_deletion(&mut conn, &settings, worker, deadline).unwrap();
             let runner = Rc::new(CloseRunner {
                 calls: Cell::new(0),
-                failure: None,
+                restore: Box::new(|| panic!("restoration requires a successful close")),
                 check: Box::new(|| {}),
             });
             let mux = TmuxMultiplexer::for_server(runner.clone(), CLOSE_SOCKET).bounded(deadline);

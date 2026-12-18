@@ -155,16 +155,18 @@ pub(crate) fn register_member_rows(
     name: &str,
     description: &str,
     placement: &NewPlacement,
-) -> Result<RegisteredMember, CafleetError> {
+) -> Result<(RegisteredMember, i64), CafleetError> {
+    let director_member_id =
+        crate::broker::fleets::require_live_fleet(conn, fleet_id)?.director_member_id;
     let now = now_stamp();
-    crate::broker::fleets::require_live_fleet(conn, fleet_id)?;
     let member_id = insert_member_row(conn, fleet_id, name, description, &now)?;
     insert_placement_row(conn, member_id, placement, &now)?;
-    Ok(RegisteredMember {
+    let member = RegisteredMember {
         member_id,
         name: name.into(),
         registered_at: now,
-    })
+    };
+    Ok((member, director_member_id))
 }
 
 pub(super) fn insert_member_row(
@@ -387,6 +389,7 @@ pub(crate) fn active_member(
 pub(crate) mod test_support {
     use crate::broker::members::*;
     use rusqlite::TransactionBehavior;
+
     pub(crate) fn register_member(
         conn: &mut Connection,
         fleet_id: i64,
@@ -395,10 +398,11 @@ pub(crate) mod test_support {
         placement: &NewPlacement,
     ) -> Result<RegisteredMember, CafleetError> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let member = register_member_rows(&tx, fleet_id, name, description, placement)?;
+        let (member, _) = register_member_rows(&tx, fleet_id, name, description, placement)?;
         tx.commit()?;
         Ok(member)
     }
+
     pub(crate) fn deregister_member(
         conn: &mut Connection,
         member_id: i64,
@@ -408,34 +412,6 @@ pub(crate) mod test_support {
         tx.commit()?;
         Ok(changed)
     }
-    pub(crate) fn publish_placement_pane(
-        conn: &mut Connection,
-        member_id: i64,
-        pane_id: &str,
-    ) -> Result<Option<Placement>, CafleetError> {
-        conn.execute(
-            "UPDATE member_placements SET mux_pane_id=?1,
-                mux_window_id=COALESCE(mux_window_id, ?3),
-                mux_window_name=COALESCE(mux_window_name, ?4)
-             WHERE member_id=?2",
-            params![pane_id, member_id, TEST_WINDOW_ID, TEST_WINDOW_NAME],
-        )?;
-        conn.query_row(
-            &format!(
-                "SELECT {} FROM member_placements p WHERE p.member_id=?1",
-                crate::broker::PLACEMENT_COLUMNS
-            ),
-            [member_id],
-            |row| Placement::from_row(row, 0),
-        )
-        .optional()
-        .map_err(crate::error::CafleetError::from)
-    }
-    use rusqlite::Connection;
-
-    use crate::broker::members::NewPlacement;
-    use crate::broker::members::PlacementPane;
-    use crate::multiplexer::layout::ColumnSide;
 
     pub(crate) const TEST_WINDOW_ID: &str = "@1";
     pub(crate) const TEST_WINDOW_NAME: &str = "main";
@@ -473,17 +449,6 @@ pub(crate) mod test_support {
         )
     }
 
-    /// A pending placement in the given slot.
-    pub(crate) fn slot_placement(window_ordinal: i64, column_side: ColumnSide) -> NewPlacement {
-        NewPlacement {
-            window_ordinal,
-            column_side,
-            ..placement(None)
-        }
-    }
-
-    /// Registers a pending member in the given slot and, when `concrete` is given, publishes
-    /// its `(window_id, window_name, pane_id)`.
     pub(crate) fn register_in_slot(
         conn: &mut Connection,
         fleet: i64,
@@ -492,27 +457,19 @@ pub(crate) mod test_support {
         column_side: ColumnSide,
         concrete: Option<(&str, &str, &str)>,
     ) -> i64 {
-        let member = register_member(
-            conn,
-            fleet,
-            name,
-            "assignment",
-            &slot_placement(window_ordinal, column_side),
-        )
-        .unwrap()
-        .member_id;
-        if let Some((window_id, window_name, pane_id)) = concrete {
-            assert_eq!(
-                conn.execute(
-                    "UPDATE member_placements SET mux_pane_id=?1, mux_window_id=?2, mux_window_name=?3
-                     WHERE member_id=?4 AND mux_pane_id IS NULL",
-                    params![pane_id, window_id, window_name, member],
-                )
-                .unwrap(),
-                1
-            );
-        }
-        member
+        let placement = NewPlacement {
+            window_ordinal,
+            column_side,
+            pane: concrete.map(|(window_id, window_name, pane_id)| PlacementPane {
+                mux_window_id: window_id.into(),
+                mux_window_name: window_name.into(),
+                mux_pane_id: pane_id.into(),
+            }),
+            ..placement(None)
+        };
+        register_member(conn, fleet, name, "assignment", &placement)
+            .unwrap()
+            .member_id
     }
 
     pub(crate) fn register(
@@ -521,15 +478,9 @@ pub(crate) mod test_support {
         name: &str,
         pane: Option<&str>,
     ) -> i64 {
-        crate::broker::members::test_support::register_member(
-            conn,
-            fleet,
-            name,
-            "assignment",
-            &placement(pane),
-        )
-        .unwrap()
-        .member_id
+        register_member(conn, fleet, name, "assignment", &placement(pane))
+            .unwrap()
+            .member_id
     }
 }
 
@@ -543,12 +494,50 @@ mod tests {
     use crate::broker::members::test_support::register;
     use crate::broker::members::test_support::register_member;
     use crate::broker::members::*;
-    use crate::db::test_support::initialized_file_conn;
+    use crate::db::test_support::initialized_memory_conn;
 
     #[test]
-    fn registration_and_placement_updates_preserve_required_fields_and_valid_absence() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut conn = initialized_file_conn(&dir);
+    fn corrupt_director_status_returns_the_domain_variant_from_a_live_typed_read() {
+        let mut conn = initialized_memory_conn();
+        let (fleet, director) = create_fleet_fixture(&mut conn, "typed-records");
+        conn.execute_batch("PRAGMA ignore_check_constraints=ON")
+            .unwrap();
+        conn.execute(
+            "UPDATE members SET status='corrupt-status' WHERE member_id=?1",
+            [director],
+        )
+        .unwrap();
+        assert!(matches!(
+            get_member(&conn, director, fleet),
+            Err(CafleetError::InvalidStoredValue { field, value })
+                if field == "members.status" && value == "corrupt-status"
+        ));
+    }
+
+    #[test]
+    fn invalid_required_string_storage_returns_sql_conversion_failures() {
+        let cases = [
+            (
+                "member name",
+                "UPDATE members SET name=X'00' WHERE member_id=?1",
+            ),
+            (
+                "placement session",
+                "UPDATE member_placements SET mux_session=X'00' WHERE member_id=?1",
+            ),
+        ];
+        for (name, damage) in cases {
+            let mut conn = initialized_memory_conn();
+            let (fleet, director) = create_fleet_fixture(&mut conn, "typed-records");
+            assert_eq!(conn.execute(damage, [director]).unwrap(), 1, "{name}");
+            assert!(get_member(&conn, director, fleet).is_err(), "{name}");
+            assert!(list_members(&conn, fleet).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn registration_preserves_required_fields_and_pending_placement() {
+        let mut conn = initialized_memory_conn();
         let (fleet, _) = create_fleet_fixture(&mut conn, "alpha");
         let registered = register_member(
             &mut conn,
@@ -571,8 +560,7 @@ mod tests {
 
     #[test]
     fn registration_rolls_back_member_and_identifier_when_placement_fails() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut conn = initialized_file_conn(&dir);
+        let mut conn = initialized_memory_conn();
         let (fleet, director) = create_fleet_fixture(&mut conn, "alpha");
         conn.execute_batch("CREATE TRIGGER fail_placement BEFORE INSERT ON member_placements BEGIN SELECT RAISE(ABORT, 'placement failure'); END").unwrap();
         assert!(
@@ -588,8 +576,7 @@ mod tests {
 
     #[test]
     fn live_fleet_and_director_checks_guard_member_registration() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut conn = initialized_file_conn(&dir);
+        let mut conn = initialized_memory_conn();
         assert!(register_member(&mut conn, 999, "x", "assignment", &placement(None)).is_err());
         let (fleet, director) = create_fleet_fixture(&mut conn, "alpha");
         assert!(deregister_member(&mut conn, director).is_err());
@@ -601,8 +588,7 @@ mod tests {
 
     #[test]
     fn deregistration_is_fleet_scoped_and_keeps_history() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut conn = initialized_file_conn(&dir);
+        let mut conn = initialized_memory_conn();
         let (fleet, director) = create_fleet_fixture(&mut conn, "alpha");
         let (other, _) = create_fleet_fixture(&mut conn, "other");
         let worker = register(&mut conn, fleet, "worker", Some("%2"));
@@ -637,8 +623,7 @@ mod tests {
 
     #[test]
     fn roster_preserves_all_placement_states_and_activity() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut conn = initialized_file_conn(&dir);
+        let mut conn = initialized_memory_conn();
         let (fleet, director) = create_fleet_fixture(&mut conn, "activity");
         let worker = register(&mut conn, fleet, "worker", Some("%2"));
         let pending = register(&mut conn, fleet, "pending", None);
@@ -694,8 +679,7 @@ mod tests {
 
     #[test]
     fn roster_counts_self_sends_in_both_directions_and_only_polls_as_consumption() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut conn = initialized_file_conn(&dir);
+        let mut conn = initialized_memory_conn();
         let (fleet, director) = create_fleet_fixture(&mut conn, "delivery-activity");
         let worker = register(&mut conn, fleet, "worker", Some("%2"));
         let own = broker::send_message(&mut conn, worker, worker, "self").unwrap();
@@ -828,8 +812,7 @@ mod tests {
 
     #[test]
     fn roster_uses_sql_text_order_and_keeps_legacy_timestamp_bytes() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut conn = initialized_file_conn(&dir);
+        let mut conn = initialized_memory_conn();
         let (fleet, director) = create_fleet_fixture(&mut conn, "timestamp order");
         let worker = register(&mut conn, fleet, "worker", Some("%2"));
         let cases = [
@@ -870,7 +853,7 @@ mod tests {
         use crate::broker::members::test_support::deregister_member;
         use crate::broker::members::test_support::register_in_slot;
         use crate::broker::members::*;
-        use crate::db::test_support::initialized_file_conn;
+        use crate::db::test_support::initialized_memory_conn;
         use crate::multiplexer::layout::ColumnSide;
 
         /// `(ordinal, window ID, window name, left panes, right panes)`.
@@ -901,8 +884,7 @@ mod tests {
 
         #[test]
         fn occupancy_groups_concrete_placements_by_ordinal_and_side_in_registry_order() {
-            let dir = tempfile::tempdir().unwrap();
-            let mut conn = initialized_file_conn(&dir);
+            let mut conn = initialized_memory_conn();
             let (fleet, _) = create_fleet_fixture(&mut conn, "layout");
             for (name, ordinal, side, concrete) in [
                 ("a", 0, ColumnSide::Right, ("@1", "main", "%2")),
@@ -927,8 +909,7 @@ mod tests {
 
         #[test]
         fn occupancy_excludes_the_director_pending_deregistered_and_other_fleet_rows() {
-            let dir = tempfile::tempdir().unwrap();
-            let mut conn = initialized_file_conn(&dir);
+            let mut conn = initialized_memory_conn();
             let (fleet, _) = create_fleet_fixture(&mut conn, "layout");
             let (other, _) = create_fleet_fixture(&mut conn, "other");
             assert!(concrete_occupancy(&conn, fleet).unwrap().is_empty());
@@ -967,8 +948,7 @@ mod tests {
 
         #[test]
         fn window_members_lists_every_active_member_of_one_ordinal_ascending() {
-            let dir = tempfile::tempdir().unwrap();
-            let mut conn = initialized_file_conn(&dir);
+            let mut conn = initialized_memory_conn();
             let (fleet, director) = create_fleet_fixture(&mut conn, "layout");
             let (other, _) = create_fleet_fixture(&mut conn, "other");
             let window = ("@7", "cafleet-1-1");
@@ -1027,8 +1007,7 @@ mod tests {
 
         #[test]
         fn a_stored_column_side_outside_left_and_right_fails_decoding() {
-            let dir = tempfile::tempdir().unwrap();
-            let mut conn = initialized_file_conn(&dir);
+            let mut conn = initialized_memory_conn();
             let (fleet, _) = create_fleet_fixture(&mut conn, "layout");
             let worker = register_in_slot(
                 &mut conn,
@@ -1064,8 +1043,7 @@ mod tests {
 
         #[test]
         fn member_reads_decode_the_recorded_slot_and_window() {
-            let dir = tempfile::tempdir().unwrap();
-            let mut conn = initialized_file_conn(&dir);
+            let mut conn = initialized_memory_conn();
             let (fleet, director) = create_fleet_fixture(&mut conn, "layout");
             let pending = register_in_slot(&mut conn, fleet, "pending", 2, ColumnSide::Left, None);
             let placed = register_in_slot(

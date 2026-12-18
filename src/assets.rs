@@ -124,16 +124,13 @@ pub(crate) fn install_agent(
         paths.skills_dir.display()
     ))?;
     for (source, target) in &paths.presets {
-        let fail = |error: std::io::Error| {
+        let bytes = preset(source).expect("embedded preset exists");
+        replace_owned_file(target, bytes).map_err(|error| {
             CafleetError::App(format!(
                 "failed to install preset into {}: {error}",
                 target.display()
             ))
-        };
-        let bytes = preset(source).expect("embedded preset exists");
-        std::fs::create_dir_all(target.parent().expect("preset has a parent")).map_err(fail)?;
-        remove_existing_target(target).map_err(fail)?;
-        std::fs::write(target, bytes).map_err(fail)?;
+        })?;
         report(format!(
             "{}: installed preset (v{version}) -> {}",
             agent.name(),
@@ -152,6 +149,12 @@ pub(crate) fn install_agent(
     Ok(())
 }
 
+fn replace_owned_file(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    std::fs::create_dir_all(target.parent().expect("owned file has a parent"))?;
+    remove_existing_target(target)?;
+    std::fs::write(target, bytes)
+}
+
 fn extension_failure(target: &Path, cause: impl std::fmt::Display) -> CafleetError {
     CafleetError::App(format!(
         "failed to install extension into {}: {cause}",
@@ -164,11 +167,7 @@ fn install_file_extension(extension: &FileExtension) -> Result<Vec<PathBuf>, Caf
     let mut installed = Vec::new();
     for (relative, bytes) in embedded_extension(extension.prefix) {
         let target = extension.dir.join(relative);
-        let fail = |error: std::io::Error| extension_failure(&target, error);
-        std::fs::create_dir_all(target.parent().expect("extension file has a parent"))
-            .map_err(fail)?;
-        remove_existing_target(&target).map_err(fail)?;
-        std::fs::write(&target, bytes).map_err(fail)?;
+        replace_owned_file(&target, bytes).map_err(|error| extension_failure(&target, error))?;
         installed.push(target);
     }
     write_executable_record(&extension.dir.join(extension.record))?;
@@ -350,10 +349,12 @@ mod tests {
             let extensions = extension_targets(*agent, &custom);
             std::fs::create_dir_all(&skills_dir).unwrap();
             symlink(&external, skills_dir.join("cafleet")).unwrap();
+            let record = extension_record(*agent, &custom);
             let owned_targets = presets
                 .iter()
                 .map(|(_, target)| target)
-                .chain(extensions.iter().map(|(_, target)| target));
+                .chain(extensions.iter().map(|(_, target)| target))
+                .chain(record.iter());
             for target in owned_targets {
                 std::fs::create_dir_all(target.parent().unwrap()).unwrap();
                 symlink(external.join("keep"), target).unwrap();
@@ -372,8 +373,8 @@ mod tests {
                     );
                 }
                 assert_embedded_extensions(&extensions);
-                if let Some(record) = extension_record(*agent, &custom) {
-                    assert_executable_record(&record);
+                if let Some(record) = &record {
+                    assert_executable_record(record);
                 }
                 assert_eq!(
                     std::fs::read(external.join("keep")).unwrap(),
@@ -417,9 +418,11 @@ mod tests {
 
     const OPENCODE_GOAL_SCENARIOS: &str = r#"
 import assert from "node:assert/strict"
+import { writeFileSync } from "node:fs"
 import { registerHooks } from "node:module"
 import test from "node:test"
-import { pathToFileURL } from "node:url"
+import { setImmediate } from "node:timers/promises"
+import { fileURLToPath, pathToFileURL } from "node:url"
 
 registerHooks({
   resolve(specifier, context, next) {
@@ -429,7 +432,17 @@ registerHooks({
     return next(specifier, context)
   },
 })
-const { default: plugin } = await import(pathToFileURL(process.argv[1]).href)
+const installed = pathToFileURL(process.argv[1])
+const verifier = new URL("./verify", installed)
+writeFileSync(verifier, `#!/bin/sh
+case "$# $*" in
+  "4 member show 17 --json") echo '{"kind":"director"}' ;;
+  "4 member show 18 --json") echo '{"kind":"member"}' ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 })
+writeFileSync(new URL("./cafleet.executable", installed), fileURLToPath(verifier) + "\n")
+const { default: plugin } = await import(installed.href)
 
 async function host(storage = new Map()) {
   const sessionID = "goal-session"
@@ -438,7 +451,9 @@ async function host(storage = new Map()) {
   const items = []
   const attempts = []
   const faults = {}
+  const tools = new Map()
   let command, contextHook
+  let next = Promise.withResolvers()
 
   function inject(key) {
     if (Object.hasOwn(faults, key)) {
@@ -450,7 +465,8 @@ async function host(storage = new Map()) {
 
   await plugin.setup({
     command: { transform: install => install({ add: value => { command = value } }) },
-    tool: { transform: install => install({ add() {} }) },
+    tool: { transform: install => install({ add: tool => tools.set(tool.name, tool) }) },
+    permission: { assert: () => inject("permission") },
     storage: {
       get(key) {
         if (key === goalKey) inject("read")
@@ -484,11 +500,30 @@ async function host(storage = new Map()) {
         contextHook = handle
       },
     },
-    event: { subscribe: () => (async function* () {})() },
+    event: { async *subscribe({ types }) {
+      while (true) {
+        const { event, done } = await next.promise
+        next = Promise.withResolvers()
+        assert.ok(types.includes(event.type), event.type)
+        yield event
+        done()
+      }
+    } },
   })
 
   return {
     storage, entries, items, attempts, faults,
+    async tool(name, input = {}) {
+      const context = { sessionID, agent: "agent", messageID: "message", id: "call" }
+      const result = await tools.get(name).execute({ director_id: 17, ...input }, context)
+      return JSON.parse(result.content)
+    },
+    emit(type, data = {}) {
+      const { promise, resolve } = Promise.withResolvers()
+      next.resolve({ event: { type, data: { sessionID, ...data } }, done: resolve })
+      return promise
+    },
+    deliver() { return this.emit("session.inbox.delivered", { inboxID: items.at(-1).id }) },
     command: text => command.execute({ sessionID, prompt: { text } }),
     goal: () => storage.get(goalKey),
     async inContext(item) {
@@ -588,6 +623,89 @@ for (const status of ["absent", "paused"]) {
     ])
   })
 }
+
+test("native denial and a member identity both prevent goal access", async () => {
+  const h = await host()
+  h.faults.read = Error("unauthorized read")
+  h.faults.permission = Error("permission denied")
+  await assert.rejects(h.tool("cafleet_goal_status"), /permission denied/)
+  const refusal = await h.tool("cafleet_goal_complete", { director_id: 18, summary: "done" })
+  assert.deepEqual(refusal, { ok: false, error: "cafleet tools run only in a Director session: " })
+})
+
+test("a rejected tool leaves the next command ahead of a concurrent event", async t => {
+  const h = await host()
+  await h.command("objective")
+  const active = h.goal()
+  const blocked = Promise.withResolvers()
+  const failure = Error("status read failed")
+  let pause
+  const reads = t.mock.method(h.storage, "get")
+  reads.mock.mockImplementationOnce(() => {
+    pause = h.command("pause")
+    throw failure
+  })
+  reads.mock.mockImplementationOnce(() => blocked.promise, 1)
+  await assert.rejects(h.tool("cafleet_goal_status"), error => error === failure)
+  const event = h.emit("session.execution.succeeded")
+  await setImmediate()
+  blocked.resolve(active)
+  await Promise.all([pause, event])
+  assert.equal(h.goal().status, "paused")
+  assert.equal(h.items.length, 1)
+})
+
+test("successful progress clears the idle streak and completion advances the goal generation", async () => {
+  const h = await host()
+  await h.command("objective")
+  await h.deliver()
+  h.faults.put = Error("instruction failed")
+  await assert.rejects(h.tool("cafleet_goal_progress", { note: "step" }), /instruction failed/)
+  await h.emit("session.execution.succeeded")
+  assert.equal(h.goal().idle_streak, 1)
+  await h.deliver()
+  await h.tool("cafleet_goal_progress", { note: "step" })
+  await h.emit("session.execution.succeeded")
+  const active = h.goal()
+  assert.equal(active.idle_streak, 0)
+  assert.deepEqual(await h.tool("cafleet_goal_complete", { summary: "done" }), { ok: true })
+  assert.deepEqual(await h.tool("cafleet_goal_status"), {
+    ...active, status: "complete", generation: active.generation + 1,
+  })
+})
+
+test("a user interrupt pauses the goal and clears the delivered turn", async () => {
+  const h = await host()
+  await h.command("objective")
+  await h.deliver()
+  await h.emit("session.execution.interrupted", { reason: "user" })
+  assert.equal(h.goal().status, "paused")
+  await h.command("resume")
+  await h.emit("session.execution.succeeded")
+  assert.equal(h.goal().idle_streak, 0)
+})
+
+const idleReason = "no progress in 3 consecutive continuation turns"
+const limits = [
+  ["idle", 3, 3, idleReason],
+  ["total", 50, 0, "reached 50 continuations"],
+  ["idle before total", 50, 3, idleReason],
+]
+for (const [name, issued, idle, reason] of limits) {
+  test(`the ${name} limit pauses exactly at the boundary`, async () => {
+    const h = await host()
+    await h.command("objective")
+    for (let turn = 1; turn <= issued; turn++) {
+      if (turn > issued - idle) await h.deliver()
+      await h.emit("session.execution.succeeded")
+    }
+    assert.equal(h.goal().status, "paused")
+    assert.equal(h.goal().continuations, issued)
+    const notice = h.items.at(-1)
+    assert.equal(notice.text, `[cafleet goal] paused: ${reason}; the operator resumes it with /cafleet-goal resume`)
+    assert.equal(notice.resume, false)
+  })
+}
 "#;
 
     #[test]
@@ -675,50 +793,51 @@ for (const status of ["absent", "paused"]) {
     }
 
     #[test]
-    fn opencode_extension_failure_fails_installation() {
-        let home = tempfile::tempdir().unwrap();
-        let base = home.path().join("preset-base");
-        std::fs::create_dir_all(&base).unwrap();
-        std::fs::write(base.join("plugins"), "blocked parent").unwrap();
-        let paths = agent_paths(
-            &|name| Ok((name == "OPENCODE_CONFIG_DIR").then(|| base.display().to_string())),
-            home.path(),
-            CodingAgent::Opencode,
-        )
-        .unwrap();
-        let mut output = Vec::new();
-        let failure = install_agent(CodingAgent::Opencode, &paths, &mut output)
-            .expect_err("a blocked extension target fails installation");
-        assert_eq!(failure.exit_code(), 1);
-        assert!(
-            failure.message().starts_with(&format!(
-                "failed to install extension into {}: ",
-                base.join("plugins")
-                    .join(embedded_extension(OPENCODE_EXTENSION_PREFIX)[0].0)
-                    .display()
-            )),
-            "{}",
-            failure.message()
-        );
-        let lines = output_lines(output);
-        assert_eq!(
-            lines[1..],
-            [
-                format!(
-                    "opencode: installed preset (v{VERSION}) -> {}",
-                    base.join("agents/cafleet.md").display()
-                ),
-                format!(
-                    "opencode: installed preset (v{VERSION}) -> {}",
-                    base.join("agents/cafleet-ask.md").display()
-                ),
-            ],
-            "no extension line for a failed extension"
-        );
-        assert_eq!(
-            std::fs::read(base.join("plugins")).unwrap(),
-            b"blocked parent"
-        );
+    fn opencode_extension_failure_reports_only_completed_installation_steps() {
+        let cases = [("blocked plugin parent", false), ("record write", true)];
+        for (case, fail_record) in cases {
+            let home = tempfile::tempdir().unwrap();
+            let base = home.path().join(".config/opencode");
+            let agent = CodingAgent::Opencode;
+            let mut paths = agent_paths(&|_| Ok(None), home.path(), agent).unwrap();
+            let plugins = base.join("plugins");
+            let targets = extension_targets(agent, &base);
+            let failed_target = if fail_record {
+                let extension = paths.extension.as_mut().unwrap();
+                extension.record = "missing/cafleet.executable";
+                plugins.join(extension.record)
+            } else {
+                std::fs::create_dir_all(&base).unwrap();
+                std::fs::write(&plugins, "blocked parent").unwrap();
+                targets[0].1.clone()
+            };
+            let mut output = Vec::new();
+            let failure = install_agent(agent, &paths, &mut output).expect_err(case);
+            assert_eq!(failure.exit_code(), 1, "{case}");
+            assert!(
+                failure.message().starts_with(&format!(
+                    "failed to install extension into {}: ",
+                    failed_target.display()
+                )),
+                "{case}: {}",
+                failure.message()
+            );
+            let presets = expected_presets(agent, &base)
+                .into_iter()
+                .map(|(_, target)| {
+                    format!(
+                        "opencode: installed preset (v{VERSION}) -> {}",
+                        target.display()
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(output_lines(output)[1..], presets, "{case}");
+            if fail_record {
+                assert_embedded_extensions(&targets);
+            } else {
+                assert_eq!(std::fs::read(plugins).unwrap(), b"blocked parent", "{case}");
+            }
+        }
     }
 
     #[test]

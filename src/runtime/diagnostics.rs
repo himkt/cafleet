@@ -33,8 +33,12 @@ impl Buffer {
                     .count
                     .checked_add(entry.count)
                     .expect("runner diagnostic count overflow");
-                held.first_at = held.first_at.clone().min(entry.first_at);
-                held.last_at = held.last_at.clone().max(entry.last_at);
+                if entry.first_at < held.first_at {
+                    held.first_at = entry.first_at;
+                }
+                if entry.last_at > held.last_at {
+                    held.last_at = entry.last_at;
+                }
             }
             None => self.entries.push_back(entry),
         }
@@ -86,7 +90,7 @@ impl RunnerDiagnostics {
     /// Returns drained entries that a transient flush failure kept, ahead of newer records.
     pub(crate) fn restore(&self, entries: Vec<RunnerDiagnosticEntry>, dropped: u64) {
         let mut buffer = self.buffer();
-        let newer: Vec<_> = buffer.entries.drain(..).collect();
+        let newer = std::mem::take(&mut buffer.entries);
         for entry in entries.into_iter().chain(newer) {
             buffer.merge(entry);
         }
@@ -125,33 +129,10 @@ impl RunnerDiagnostics {
 
 #[cfg(test)]
 mod tests {
-    use crate::broker::runtime::RunnerDiagnosticEntry;
     use crate::broker::runtime::RunnerDiagnosticSource;
+    use crate::broker::runtime::test_support::diagnostics::at;
+    use crate::broker::runtime::test_support::diagnostics::entry;
     use crate::runtime::diagnostics::*;
-
-    fn at(second: u32) -> String {
-        format!(
-            "2026-11-21T12:{:02}:{:02}.000000+00:00",
-            second / 60,
-            second % 60
-        )
-    }
-
-    fn entry(
-        source: RunnerDiagnosticSource,
-        message: &str,
-        first: u32,
-        last: u32,
-        count: i64,
-    ) -> RunnerDiagnosticEntry {
-        RunnerDiagnosticEntry {
-            source,
-            message: message.into(),
-            first_at: at(first),
-            last_at: at(last),
-            count,
-        }
-    }
 
     #[test]
     fn delivery_diagnostics_reach_redirected_stderr_and_stay_off_the_terminal() {
@@ -221,7 +202,7 @@ mod tests {
     }
 
     #[test]
-    fn drain_returns_entries_oldest_first_and_clears_the_buffer() {
+    fn drain_clears_the_buffer_and_restore_merges_repeats_before_eviction() {
         let diagnostics = RunnerDiagnostics::default();
         for index in 0..=33 {
             diagnostics.record(
@@ -243,6 +224,15 @@ mod tests {
         );
         assert_eq!(diagnostics.snapshot(), (Vec::new(), 0));
         assert_eq!(diagnostics.drain(), (Vec::new(), 0));
+
+        let source = RunnerDiagnosticSource::PreviewSweep;
+        diagnostics.record(source, "new", &at(34));
+        diagnostics.record(source, "label: sweep 02", &at(35));
+        diagnostics.record(source, "label: sweep 03", &at(1));
+        diagnostics.restore(entries, dropped);
+        let (restored, dropped) = diagnostics.drain();
+        assert_eq!(dropped, 4);
+        assert_eq!(restored[0], entry(source, "label: sweep 03", 1, 3, 2));
     }
 
     #[test]

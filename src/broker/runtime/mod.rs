@@ -751,12 +751,6 @@ pub(crate) struct DeliveryProjection {
     pub(crate) method: Option<DeliveryMethod>,
     pub(crate) reason: Option<String>,
 }
-impl DeliveryProjection {
-    pub(crate) fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({"status":self.status.as_str(),
-            "method":self.method.map(DeliveryMethod::as_str),"reason":self.reason})
-    }
-}
 
 stored_enum!(values PermissionDecision, "response.decision", { Allow => "allow", Deny => "deny" });
 
@@ -802,6 +796,35 @@ pub(crate) mod test_support {
 
     pub(crate) const NOW: &str = "2026-10-26T10:00:00.000000+00:00";
     pub(crate) const SECRET: &str = "fixture-secret-194-unique";
+
+    pub(crate) mod diagnostics {
+        use crate::broker::runtime::RunnerDiagnosticEntry;
+        use crate::broker::runtime::RunnerDiagnosticSource;
+
+        pub(crate) fn at(second: u32) -> String {
+            format!(
+                "2026-11-21T12:{:02}:{:02}.000000+00:00",
+                second / 60,
+                second % 60
+            )
+        }
+
+        pub(crate) fn entry(
+            source: RunnerDiagnosticSource,
+            message: &str,
+            first: u32,
+            last: u32,
+            count: i64,
+        ) -> RunnerDiagnosticEntry {
+            RunnerDiagnosticEntry {
+                source,
+                message: message.into(),
+                first_at: at(first),
+                last_at: at(last),
+                count,
+            }
+        }
+    }
 
     pub(crate) fn create_run(
         conn: &mut Connection,
@@ -1165,7 +1188,7 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_or_missing_required_storage_fails_its_typed_reader() {
+    fn corrupt_run_fields_fail_the_typed_run_reader() {
         const CASES: &[(&str, &str, &str)] = &[
             (
                 "status",
@@ -1177,22 +1200,31 @@ mod tests {
                 "PRAGMA ignore_check_constraints=ON; UPDATE member_runs SET database_identity_json='[]'",
                 "database_identity_json",
             ),
-            (
-                "instance identity",
-                "DELETE FROM runtime_database_identity",
-                "",
-            ),
         ];
         for &(name, corruption, field) in CASES {
             let fixture = Fixture::new();
             fixture.conn.execute_batch(corruption).unwrap();
-            let error = if field.is_empty() {
-                storage::database_identity(&fixture.conn).unwrap_err()
-            } else {
-                storage::get_run(&fixture.conn, fixture.run.run_id).unwrap_err()
-            };
+            let error = storage::get_run(&fixture.conn, fixture.run.run_id).unwrap_err();
             assert!(error.message().contains(field), "{name}: {error:?}");
         }
+    }
+
+    #[test]
+    fn database_identity_reports_a_missing_instance_row() {
+        let fixture = Fixture::new();
+        assert_eq!(
+            fixture
+                .conn
+                .execute("DELETE FROM runtime_database_identity", [])
+                .unwrap(),
+            1
+        );
+        let error = storage::database_identity(&fixture.conn).unwrap_err();
+        let expected = format!("database error: {}", rusqlite::Error::QueryReturnedNoRows);
+        assert!(
+            matches!(&error, CafleetError::App(message) if message == &expected),
+            "{error:?}"
+        );
     }
 
     #[test]
@@ -1397,33 +1429,11 @@ mod tests {
     }
 
     mod runner_diagnostics {
+        use crate::broker::runtime::test_support::diagnostics::at;
+        use crate::broker::runtime::test_support::diagnostics::entry;
         use crate::broker::runtime::tests::*;
 
         type Row = (String, String, String, String, i64);
-
-        fn at(second: u32) -> String {
-            format!(
-                "2026-11-21T12:{:02}:{:02}.000000+00:00",
-                second / 60,
-                second % 60
-            )
-        }
-
-        fn entry(
-            source: RunnerDiagnosticSource,
-            message: &str,
-            first: u32,
-            last: u32,
-            count: i64,
-        ) -> RunnerDiagnosticEntry {
-            RunnerDiagnosticEntry {
-                source,
-                message: message.into(),
-                first_at: at(first),
-                last_at: at(last),
-                count,
-            }
-        }
 
         const WRITE_AT: u32 = 30;
 

@@ -7,7 +7,7 @@ Develop changes through reviewed designs and the bundled CAFleet workflows, runn
 | Entry | Responsibility |
 |---|---|
 | `src/` | Rust CLI, typed synchronous SQLite broker and multiplexer/process adapters. The root build embeds the `assets/` tree and compiles the SQL from [SPEC §8](https://github.com/himkt/cafleet/blob/main/SPEC.md#8-database-schema). |
-| `assets/` | Data files: `assets/skills/` installed agent-facing skills, roles and references; `assets/presets/` backend permission/configuration assets; `assets/extensions/` one directory per backend whose plugin or extension `cafleet setup` installs, for Director goals and, where the backend has no native per-tool approval, the Director question tool and the member gate; `assets/profiles/` one runner-profile file per backend with its native screen fixtures. The binary embeds every file |
+| `assets/` | The binary embeds installed skills and references in `assets/skills/`, permission presets in `assets/presets/`, Director goal tools in `assets/extensions/` and runner profiles with native screen fixtures in `assets/profiles/`. |
 | `docs/` | Independent operator documentation and its Node/pnpm site tooling |
 | `design-docs/` | Numbered design documents and local evidence |
 
@@ -157,7 +157,7 @@ Delivery acceptance covers every bundled backend on each registered multiplexer,
 | Case | Required evidence |
 |---|---|
 | Complete profile reuse | Detection, both composer operations and each available semantic answer resolve the same profile and retain actual run/capture identities |
-| Native operation plans | Prompt preview and direct prompt create a native user turn; native exec runs a harmless marker command and exposes its result, with literal-to-submit timing recorded |
+| Native operation plans | A message preview and a direct prompt each create a native user turn. Native exec runs a harmless marker command and exposes its result. |
 | Fallback operation | Missing-plan and no-profile cases show the rule-5 fallback sequence of [SPEC Delivery method and interaction priority](https://github.com/himkt/cafleet/blob/main/SPEC.md#delivery-method-and-interaction-priority) and explicit fallback results |
 | Busy composer | A busy composer with an executable plan follows rule 4 (`composer_busy` with zero bytes and profile drain once empty, previews pending) without any Escape; a working member with an empty composer row receives profile delivery |
 | Interaction deferral | Permission and question remain open with no Escape/literal bytes; answering on the original native surface yields closure, the queued prompt first and then the pending preview, without another send |
@@ -166,16 +166,18 @@ Delivery acceptance covers every bundled backend on each registered multiplexer,
 | Deferred failure and liveness | After closure with a busy pane lock and no further output/commands, the runner timer either delivers when the lock frees or publishes not submitted at the deadline; temporary storage/observer failure and terminal-commit recovery preserve FIFO/result visibility |
 | Schema and reporting | Fresh-schema initialization, canonical digest validation, referential integrity, sequence preservation, self-send/no-pane output and durable reason/state projection for ordinary and history receipts |
 
-Composer-submit acceptance uses the installed evidence versions on both tmux and herdr for every bundled backend. Each record verifies versions from the capturing server's pane and records commands, screen fixtures and timings:
+Run each submission probe separately for every bundled backend on both tmux and herdr using the installed evidence versions. Verify versions from the capturing server's pane. Record commands, screen fixtures, literal and submit bytes, and timing. Identify the actual stage at each intervention.
 
-| Case | Required result |
+| Operation and probe | Required result |
 |---|---|
-| Pointer at 0.3 s | Hover, wheel and click during the settle or between literal chunks leave the write running and it submits; permission tokens/stages are revoked |
-| Keyboard `x` at 0.3 s | The write continues and the mixed literal is submitted; post-submit verification records the outcome |
-| Plain threshold | Codex previews of 1007 and 1037 bytes submit using measured framing or a fetch notice |
-| Positive short writes | An interrupted preview stops typing and remains pollable. Complete a known open paste frame before forwarding human input |
-| Ineffective submit key | Post-submit verification ends as `uncertain/submit_unconfirmed`, stage `submitted` |
-| FIFO stop | After an uncertain prompt or exec, neither a queued exec nor a sweep preview writes a byte until `input reconcile` settles it, on runs with and without composer verification |
+| Prompt and exec separately, pointer at 0.3 s | Hover, wheel and click during settle or between chunks leave the write running. Verify submission for unchanged text and revocation of any permission token. |
+| Verified prompt and exec separately, type `x` at 0.3 s | A visible edit that persists through the pre-submit check withholds Enter. Verify `uncertain` with `literal_mismatch` at stage `partial`. |
+| Verified prompt and exec separately, key racing the final check | A key arriving between the last check and Enter can join submission. Record the submitted text and post-submit result. |
+| Verified prompt and exec separately, ineffective submit key | Post-submit verification ends as `uncertain/submit_unconfirmed` at stage `submitted`. |
+| Uncertain prompt or exec, with and without composer verification | A queued exec and a message preview both wait without writing until `input reconcile` settles the receipt. |
+| Staged message, pointer or keyboard at 0.3 s | Mouse motion restarts the quiet interval. Editing the staged text cancels automatic Enter and leaves the message `sent`. |
+| Message write boundaries | Zero bytes leave the message `queued`, a short or uncertain write yields `manual_only`, and a complete write becomes `sent` before Enter. Finish a known open paste frame before forwarding human input. |
+| Codex messages at 1007 and 1037 bytes | Check measured framing or a fetch notice and verify submission with sufficient pane space. |
 
 Unit coverage replays each unsubmitted-literal fixture through post-submit verification and obtains `submit_unconfirmed`, and exercises interaction stops, close-stage failures, schema constraints and projection/recovery actions. Measurements establish submitted native input separately from model consumption, permission decisions and command completion.
 

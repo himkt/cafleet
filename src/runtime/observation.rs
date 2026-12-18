@@ -46,9 +46,6 @@ pub(crate) enum ObservationOperation {
 #[cfg(test)]
 pub(crate) trait ObservationHooks: Send + Sync {
     fn before(&self, site: ObservationPhase, operation: ObservationOperation) -> Result<()>;
-    fn order_shutdown_parsing_after_native_exit(&self, _deadline: Instant) -> bool {
-        false
-    }
 }
 stored_enum!(ObservationFailure, "observation.diagnostic", {
     Parser => "parser_unavailable",
@@ -83,6 +80,7 @@ struct PendingExit {
 pub(crate) struct ObservationController {
     run: RunRecord,
     detector: Detector,
+    composer_minimum: Option<(u16, u16)>,
     tracker: EpisodeTracker,
     next_event_seq: i64,
     pending: Option<PendingEpisodeUpdate>,
@@ -102,7 +100,6 @@ pub(crate) struct ObservationController {
     exit_recorded: Option<ChildExit>,
     last_time: Option<Instant>,
     last_output: Option<u64>,
-    catalog: ProfileCatalog,
     request_generation: u64,
     request_generation_failed: bool,
     current_request: Option<ObservedRequest>,
@@ -225,9 +222,11 @@ impl ObservationController {
             catalog.detection_coverage(backend) == run.coverage,
             "observer coverage mismatch",
         )?;
+        let detector = Detector::new(catalog, backend, run.native_version.as_deref());
         Ok(Self {
             run: run.clone(),
-            detector: Detector::new(catalog, backend, run.native_version.as_deref()),
+            composer_minimum: detector.composer_minimum(),
+            detector,
             tracker: EpisodeTracker::new(run.run_id)?,
             next_event_seq: 1,
             pending: None,
@@ -246,7 +245,6 @@ impl ObservationController {
             exit_recorded: None,
             last_time: None,
             last_output: None,
-            catalog: catalog.clone(),
             request_generation: 0,
             request_generation_failed: false,
             current_request: None,
@@ -359,9 +357,7 @@ impl ObservationController {
             let Some((episode_seq, classification)) = self.tracker.active_episode() else {
                 return Ok(None);
             };
-            let backend = crate::coding_agent::coding_agent(&self.run.backend)
-                .expect("validated observer backend");
-            let plans = self.catalog.answer_plans(backend, &observed.rule_id);
+            let plans = self.detector.answer_plans(&observed.rule_id);
             if plans.is_empty() && classification == storage::InteractionClass::Question {
                 unplanned_question_episode = Some(episode_seq);
             }
@@ -995,9 +991,7 @@ impl ObservationController {
     /// The latest observed pane size against the profile's minimum, or `None` before the
     /// child's first screen or for a profile without composer geometry.
     fn pane_geometry(&self) -> Option<PaneGeometry> {
-        let backend = crate::coding_agent::coding_agent(&self.run.backend)
-            .expect("an observed run records a known backend");
-        let (min_rows, min_columns) = self.catalog.composer_minimum(backend)?;
+        let (min_rows, min_columns) = self.composer_minimum?;
         let (rows, columns) = self.pane_size.filter(|_| self.started)?;
         Some(PaneGeometry {
             rows,
@@ -1120,7 +1114,6 @@ pub(crate) mod native_capture {
     pub(crate) use crate::runtime::observation::native_capture::verification::run_native_capture_verification_with_export_hooks;
     pub(crate) use crate::runtime::observation::native_capture::verification::tests::runner_collector_resize_child_path;
     use crate::runtime::observation::*;
-    use regex::Regex;
     use serde_json::json;
     use std::sync::Arc;
     use std::sync::Mutex;
@@ -1240,64 +1233,12 @@ pub(crate) mod native_capture {
         OwnerExit,
         Cancelled,
     }
-    pub(crate) trait NativeCapturePatternCompiler: Send + Sync {
-        fn compile(&self, pattern: &str, max_compiled_bytes: usize) -> Result<Regex>;
-    }
-    pub(crate) struct BoundedCapturePatternCompiler;
-    impl NativeCapturePatternCompiler for BoundedCapturePatternCompiler {
-        fn compile(&self, pattern: &str, max_compiled_bytes: usize) -> Result<Regex> {
-            ensure(
-                max_compiled_bytes > 0
-                    && max_compiled_bytes
-                        <= NativeCaptureLimits::default().max_compiled_regex_bytes,
-                "capture compiled pattern limit outside bounds",
-            )?;
-            regex::RegexBuilder::new(pattern)
-                .size_limit(max_compiled_bytes)
-                .build()
-                .map_err(|_| error("invalid bounded capture pattern"))
-        }
-    }
     pub(crate) struct NativeCapturePolicy {
-        metadata: bool,
-        patterns: Vec<Regex>,
-        sensitive: Vec<String>,
         masks: Vec<CaptureMask>,
         catalog: ProfileCatalog,
     }
     impl NativeCapturePolicy {
-        fn apply_limits(&mut self, limits: &NativeCaptureLimits) -> Result<()> {
-            ensure(
-                self.patterns.len() <= limits.max_patterns,
-                "capture pattern count exceeds selected limit",
-            )?;
-            let mut total = 0usize;
-            for pattern in &self.patterns {
-                total = capture_size(&[total, pattern.as_str().len()])?;
-                ensure(
-                    pattern.as_str().len() <= limits.max_pattern_bytes
-                        && total <= limits.max_total_pattern_bytes,
-                    "capture pattern exceeds selected limit",
-                )?;
-            }
-            for pattern in &mut self.patterns {
-                *pattern = BoundedCapturePatternCompiler
-                    .compile(pattern.as_str(), limits.max_compiled_regex_bytes)?;
-            }
-            Ok(())
-        }
         pub(crate) fn from_launch(masks: &[CaptureMask], catalog: &ProfileCatalog) -> Result<Self> {
-            Self::from_launch_with_compiler(masks, catalog, &BoundedCapturePatternCompiler)
-        }
-        pub(crate) fn from_launch_with_compiler(
-            masks: &[CaptureMask],
-            catalog: &ProfileCatalog,
-            compiler: &dyn NativeCapturePatternCompiler,
-        ) -> Result<Self> {
-            let defaults = NativeCaptureLimits::default();
-            let metadata = false;
-            let raw_patterns: Vec<&str> = Vec::new();
-            let sensitive: Vec<String> = Vec::new();
             for mask in masks {
                 let r = mask.region;
                 ensure(
@@ -1310,14 +1251,7 @@ pub(crate) mod native_capture {
                     "invalid capture mask geometry",
                 )?;
             }
-            let patterns = raw_patterns
-                .into_iter()
-                .map(|pattern| compiler.compile(pattern, defaults.max_compiled_regex_bytes))
-                .collect::<Result<Vec<_>>>()?;
             Ok(Self {
-                metadata,
-                patterns,
-                sensitive,
                 masks: masks.to_vec(),
                 catalog: catalog.clone(),
             })
@@ -1472,11 +1406,10 @@ pub(crate) mod native_capture {
     }
     pub(crate) fn native_capture_channel(
         run: &RunRecord,
-        mut policy: NativeCapturePolicy,
+        policy: NativeCapturePolicy,
         limits: NativeCaptureLimits,
     ) -> Result<(NativeCapturePort, NativeCaptureReceiver)> {
         limits.validate()?;
-        policy.apply_limits(&limits)?;
         ensure(
             run.run_id > 0
                 && run.owner_epoch > 0
@@ -1733,7 +1666,7 @@ pub(crate) mod native_capture {
                 schema_version: 1,
                 capture_id: request.capture_id.clone(),
                 source: self.source.as_ref().expect("finalized source").clone(),
-                policy: json!({"mode":if self.policy.metadata{"metadata"}else{"redacted"},"policy_id":"launch_event_evidence","masks":self.policy.masks}),
+                policy: json!({"mode":"redacted","policy_id":"launch_event_evidence","masks":self.policy.masks}),
                 limits: self.limits.clone(),
                 status,
                 samples: std::mem::take(&mut self.samples),
@@ -1847,6 +1780,7 @@ pub(crate) mod native_capture {
                 return Ok(None);
             }
             let mut source_bytes = 0usize;
+            let mut line_feeds = 0usize;
             for row in 0..screen.rows {
                 capture_deadline(clock, deadline)?;
                 for col in 0..screen.cols {
@@ -1862,11 +1796,15 @@ pub(crate) mod native_capture {
                         })
                         .ok_or_else(|| error("capture text size overflow"))?;
                 }
+                if !screen.screen.row_wrapped(row) {
+                    line_feeds = capture_size(&[line_feeds, 1])?;
+                }
             }
             let rows = usize::from(screen.rows);
             let scratch = capture_size(&[
                 source_bytes,
                 rows,
+                // The capture budget reserves one field span per row even for a streaming scan.
                 rows.checked_mul(std::mem::size_of::<(usize, usize, u16, u16)>())
                     .ok_or_else(|| error("capture field allocation overflow"))?,
                 cells,
@@ -1892,96 +1830,36 @@ pub(crate) mod native_capture {
                 return Ok(None);
             }
             capture_deadline(clock, deadline)?;
-            let observation = self
-                .detector
+            self.detector
                 .as_ref()
                 .expect("prepared capture detector")
                 .observe(screen)?;
-            let sensitive = observation.raw_evidence["sensitive"].as_bool() == Some(true)
-                || self.policy.sensitive.contains(&observation.rule_id);
-            let layout = self.policy.masks.iter().any(|mask| {
-                (mask.screen == CaptureScreen::Either
-                    || (mask.screen == CaptureScreen::Alternate) == runner_screen_mode(screen))
-                    && (mask.rows != screen.rows || mask.cols != screen.cols)
+            let applies = |mask: &CaptureMask| {
+                mask.screen == CaptureScreen::Either
+                    || (mask.screen == CaptureScreen::Alternate) == runner_screen_mode(screen)
+            };
+            let layout_mismatch = self.policy.masks.iter().any(|mask| {
+                applies(mask) && (mask.rows != screen.rows || mask.cols != screen.cols)
             });
-            let metadata = self.policy.metadata || sensitive || layout;
-            let mut unavailable = Vec::with_capacity(if metadata { 1 } else { rows });
+            let mut unavailable = Vec::with_capacity(if layout_mismatch { 1 } else { rows });
             let mut grid = None;
-            if metadata {
+            if layout_mismatch {
                 unavailable.push(UnavailableRegion {
                     top: 0,
                     left: 0,
                     bottom: screen.rows,
                     right: screen.cols,
-                    reason: if layout {
-                        "layout_mismatch"
-                    } else if sensitive {
-                        "sensitive_form"
-                    } else {
-                        "metadata_policy"
-                    },
+                    reason: "layout_mismatch",
                 });
             } else {
-                let mut text = String::with_capacity(source_bytes + usize::from(screen.rows));
-                let mut fields =
-                    Vec::<(usize, usize, u16, u16)>::with_capacity(usize::from(screen.rows));
-                let mut top = 0;
-                let mut beginning = 0;
-                for row in 0..screen.rows {
-                    capture_deadline(clock, deadline)?;
-                    for col in 0..screen.cols {
-                        let cell = screen
-                            .screen
-                            .cell(row, col)
-                            .expect("validated capture grid");
-                        if !cell.is_wide_continuation() {
-                            if cell.has_contents() {
-                                text.push_str(cell.contents())
-                            } else {
-                                text.push(' ')
-                            }
-                        }
-                    }
-                    if !screen.screen.row_wrapped(row) {
-                        fields.push((beginning, text.len(), top, row + 1));
-                        text.push('\n');
-                        beginning = text.len();
-                        top = row + 1;
-                    }
-                }
-                if top < screen.rows {
-                    fields.push((beginning, text.len(), top, screen.rows));
-                }
-                if text.len() > limits.max_source_bytes
-                    || capture_size(&[text.len(), screen.title.len()])?
-                        .checked_mul(self.policy.patterns.len())
-                        .is_none_or(|size| size > limits.max_pattern_input_bytes)
-                {
+                capture_deadline(clock, deadline)?;
+                if capture_size(&[source_bytes, line_feeds])? > limits.max_source_bytes {
                     return Ok(None);
                 }
                 let mut masked = vec![false; cells];
-                for pattern in &self.policy.patterns {
-                    capture_deadline(clock, deadline)?;
-                    for found in pattern.find_iter(&text) {
-                        capture_deadline(clock, deadline)?;
-                        for &(begin, end, top, bottom) in &fields {
-                            if found.start() <= end && found.end() > begin {
-                                for row in top..bottom {
-                                    capture_deadline(clock, deadline)?;
-                                    for col in 0..screen.cols {
-                                        masked[usize::from(row) * usize::from(screen.cols)
-                                            + usize::from(col)] = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
                 for mask in &self.policy.masks {
                     capture_deadline(clock, deadline)?;
-                    if mask.screen == CaptureScreen::Either
-                        || (mask.screen == CaptureScreen::Alternate) == runner_screen_mode(screen)
-                    {
+                    if applies(mask) {
                         for row in mask.region.top..mask.region.bottom {
                             capture_deadline(clock, deadline)?;
                             for col in mask.region.left..mask.region.right {
@@ -2076,20 +1954,7 @@ pub(crate) mod native_capture {
                 }
                 grid = Some(rows);
             }
-            let mut title = None;
-            if !metadata {
-                let mut masked = false;
-                for pattern in &self.policy.patterns {
-                    capture_deadline(clock, deadline)?;
-                    if pattern.is_match(&screen.title) {
-                        masked = true;
-                        break;
-                    }
-                }
-                if !masked {
-                    title = Some(screen.title.clone());
-                }
-            }
+            let title = (!layout_mismatch).then(|| screen.title.clone());
             let origin = self.origin.as_ref().expect("capture origin");
             let end = ObservationMoment::sample(clock);
             let elapsed = |at: Instant| -> Result<u64> {
@@ -2114,7 +1979,11 @@ pub(crate) mod native_capture {
                 cursor_col,
                 alternate_screen: runner_screen_mode(screen),
                 title,
-                projection: if metadata { "metadata" } else { "redacted" },
+                projection: if layout_mismatch {
+                    "metadata"
+                } else {
+                    "redacted"
+                },
                 unavailable_regions: unavailable,
                 grid,
             };
@@ -2130,7 +1999,7 @@ pub(crate) mod native_capture {
         })
     }
     fn capture_deadline(clock: &dyn crate::time::Clock, until: Instant) -> Result<()> {
-        check_deadline(ObservationMoment::sample(clock).monotonic, until)
+        check_deadline(clock.now(), until)
     }
     fn color(color: vt100::Color) -> ProjectedColor {
         match color {
@@ -2233,6 +2102,139 @@ pub(crate) mod native_capture {
         use crate::runtime::observation::native_capture::*;
         use crate::runtime::service::test_support::*;
 
+        mod projection {
+            use crate::broker::runtime::test_support::Fixture;
+            use crate::coding_agent::CodingAgent;
+            use crate::coding_agent::catalog::test_support::composer_catalog;
+            use crate::runtime::observation::native_capture::*;
+            use crate::runtime::observation::test_support::controller::fixture_clock;
+            use crate::time::Clock;
+            use crate::time::test_support::TestClock;
+            use std::mem::size_of;
+            use std::sync::LazyLock;
+
+            const CELL_BYTES: usize = "A界BC   ".len();
+
+            fn mask(left: u16) -> CaptureMask {
+                CaptureMask {
+                    screen: CaptureScreen::Primary,
+                    rows: 2,
+                    cols: 4,
+                    region: CaptureRegion {
+                        top: 0,
+                        bottom: 1,
+                        left,
+                        right: left + 1,
+                    },
+                    reason: CaptureMaskReason::ReviewedPrivacy,
+                }
+            }
+
+            fn recorder(masks: &[CaptureMask]) -> (NativeCapturePort, ScreenSnapshot, TestClock) {
+                static RUN: LazyLock<RunRecord> = LazyLock::new(|| Fixture::new().run);
+                static CATALOG: LazyLock<ProfileCatalog> =
+                    LazyLock::new(|| composer_catalog(Some("0d"), None));
+                let clock = fixture_clock();
+                let policy = NativeCapturePolicy::from_launch(masks, &CATALOG).unwrap();
+                let (mut port, _) =
+                    native_capture_channel(&RUN, policy, Default::default()).unwrap();
+                port.detector = Some(Detector::new(&CATALOG, CodingAgent::Codex, None));
+                port.origin = Some(ObservationMoment::sample(&clock));
+                let mut terminal = TerminalState::new(TerminalSize { rows: 2, cols: 4 }).unwrap();
+                terminal.feed("\x1b]2;private\x07A界BC".as_bytes()).unwrap();
+                (port, terminal.snapshot(), clock)
+            }
+
+            fn project(
+                port: &NativeCapturePort,
+                screen: &ScreenSnapshot,
+                clock: &TestClock,
+            ) -> Result<Option<(NativeCaptureSample, usize)>> {
+                port.project(
+                    screen,
+                    CaptureTrigger::Timer,
+                    &ObservationMoment::sample(clock),
+                    clock,
+                    clock.now() + Duration::from_secs(1),
+                )
+            }
+
+            #[test]
+            fn masking_either_half_hides_the_whole_wide_cell() {
+                let cases = [("leading", 1), ("continuation", 2)];
+                for (name, left) in cases {
+                    let (port, screen, clock) = recorder(&[mask(left)]);
+                    let (sample, _) = project(&port, &screen, &clock).unwrap().unwrap();
+                    assert_eq!(sample.title.as_deref(), Some("private"), "{name}");
+                    let grid = sample.grid.unwrap();
+                    assert_eq!(grid[0].row_wrapped, None, "{name}");
+                    let cells = &grid[0].cells;
+                    assert_eq!(cells[0].contents.as_deref(), Some("A"), "{name}");
+                    assert_eq!(cells[3].contents.as_deref(), Some("B"), "{name}");
+                    for cell in &cells[1..3] {
+                        assert_eq!(cell.availability, "masked", "{name}");
+                        assert_eq!(cell.contents, None, "{name}");
+                        assert_eq!(cell.wide, None, "{name}");
+                        assert_eq!(cell.wide_continuation, None, "{name}");
+                    }
+                }
+            }
+
+            #[test]
+            fn incompatible_masks_prevent_grid_and_title_disclosure() {
+                assert!(matches!(
+                    NativeCapturePolicy::from_launch(&[mask(4)], ProfileCatalog::bundled()),
+                    Err(CafleetError::App(message)) if message == "invalid capture mask geometry"
+                ));
+                let (mut port, screen, clock) = recorder(&[CaptureMask { rows: 3, ..mask(1) }]);
+                port.limits.max_source_bytes = CELL_BYTES;
+                let (sample, _) = project(&port, &screen, &clock).unwrap().unwrap();
+                assert!(sample.grid.is_none());
+                assert!(sample.title.is_none());
+                assert_eq!(sample.unavailable_regions[0].reason, "layout_mismatch");
+                port.limits.max_source_bytes -= 1;
+                assert!(project(&port, &screen, &clock).unwrap().is_none());
+            }
+
+            #[test]
+            fn grid_budgets_count_only_unwrapped_line_feeds_and_accumulate_heap_usage() {
+                let (mut port, screen, clock) = recorder(&[]);
+                let (_, heap) = project(&port, &screen, &clock).unwrap().unwrap();
+                port.projected_bytes = heap;
+                port.limits.max_projected_heap_bytes = 2 * heap;
+                port.limits.max_scratch_bytes =
+                    CELL_BYTES + 2 + 2 * size_of::<(usize, usize, u16, u16)>() + 8;
+                port.limits.max_source_bytes = CELL_BYTES + 1;
+                let (sample, projected) = project(&port, &screen, &clock).unwrap().unwrap();
+                assert_eq!(sample.grid.unwrap()[0].row_wrapped, Some(true));
+                assert_eq!(projected, 2 * heap);
+                port.limits.max_projected_heap_bytes -= 1;
+                assert!(project(&port, &screen, &clock).unwrap().is_none());
+                port.limits.max_projected_heap_bytes += 1;
+                port.limits.max_scratch_bytes -= 1;
+                assert!(project(&port, &screen, &clock).unwrap().is_none());
+                port.limits.max_scratch_bytes += 1;
+                port.limits.max_source_bytes -= 1;
+                assert!(project(&port, &screen, &clock).unwrap().is_none());
+            }
+
+            #[test]
+            fn deadline_and_detector_failures_precede_the_grid_newline_limit() {
+                let (mut port, mut screen, clock) = recorder(&[]);
+                port.limits.max_source_bytes = CELL_BYTES;
+                screen.covered_rows.end += 1;
+                let start = ObservationMoment::sample(&clock);
+                assert!(matches!(
+                    port.project(&screen, CaptureTrigger::Timer, &start, &clock, clock.now()),
+                    Err(CafleetError::DeadlineExceeded)
+                ));
+                assert!(matches!(
+                    project(&port, &screen, &clock),
+                    Err(CafleetError::App(message)) if message == "screen cell geometry mismatch"
+                ));
+            }
+        }
+
         mod service_capture {
             use crate::runtime::observation::native_capture::tests::*;
             use crate::runtime::service::test_support::observation_services::capture;
@@ -2261,6 +2263,7 @@ pub(crate) mod native_capture {
                 assert_eq!(manifest["artifact_sha256"], sha256_hex(&artifact));
                 let result: Value = serde_json::from_slice(&artifact).unwrap();
                 assert_eq!(result["status"], "complete");
+                assert_eq!(result["policy"]["mode"], "redacted");
                 assert_eq!(result["samples"].as_array().unwrap().len(), 2);
                 assert_eq!(result["source"]["producer"]["kind"], "synthetic");
                 assert_eq!(
@@ -6640,20 +6643,21 @@ pub(crate) mod native_capture {
             let mut conn = crate::db::connect(&case.database_url)?;
             with_database_deadline(&mut conn, case_until, |conn| {
                 crate::db::initialize(conn, &case.database_url)?;
-                let fleet = crate::broker::fleets::create_fleet(
+                let director = crate::broker::NewPlacement::director(
+                    "tmux".into(),
+                    context.session.clone(),
+                    case.director_backend.clone(),
+                    server.clone(),
+                    crate::broker::members::PlacementPane {
+                        mux_window_id: context.window_id.clone(),
+                        mux_window_name: window_name.clone(),
+                        mux_pane_id: context.pane_id.clone(),
+                    },
+                );
+                let fleet = crate::broker::fleets::register_fleet(
                     conn,
-                    format!("native-{}", approved.id).as_str(),
-                    &crate::broker::NewPlacement::director(
-                        "tmux".into(),
-                        context.session.clone(),
-                        case.director_backend.clone(),
-                        server.clone(),
-                        crate::broker::members::PlacementPane {
-                            mux_window_id: context.window_id.clone(),
-                            mux_window_name: window_name.clone(),
-                            mux_pane_id: context.pane_id.clone(),
-                        },
-                    ),
+                    &format!("native-{}", approved.id),
+                    |_, _| Ok(director),
                 )?;
                 let policy = approved.backend.resolve_policy(approved.requested_mode())?;
                 let detection = ProfileCatalog::bundled().detection_coverage(approved.backend);
@@ -7693,7 +7697,6 @@ mod tests {
     use crate::coding_agent::CodingAgent;
     use crate::coding_agent::catalog::test_support::synthetic_definitions as definitions;
     use crate::coding_agent::catalog::test_support::*;
-    use crate::coding_agent::catalog::*;
     use crate::coding_agent::detector::test_support::*;
     use crate::runtime::observation::test_support::*;
     use crate::runtime::observation::*;
@@ -8933,18 +8936,24 @@ mod tests {
             command: [&str; 2],
             trailer_col: usize,
         ) -> Vec<u8> {
-            use crate::coding_agent::detector::test_support::bundled_screen;
-            use crate::coding_agent::detector::test_support::native_fixture_bytes;
-            let mut screen: serde_json::Value = serde_json::from_str(&bundled_screen(id)).unwrap();
+            use crate::coding_agent::catalog::test_support::bundled_fixture_value;
+            use crate::coding_agent::detector::test_support::{fixture_alternate, fixture_bytes};
+
+            let screen = bundled_fixture_value(id);
             let cols = usize::try_from(screen["cols"].as_u64().unwrap()).unwrap();
-            for (offset, text) in command.iter().enumerate() {
-                let row = &mut screen["lines"][first_row + offset];
-                *row = serde_json::json!(format!(
-                    "{text:<trailer_col$}█{}",
-                    " ".repeat(cols - trailer_col - 1)
-                ));
-            }
-            native_fixture_bytes(&screen.to_string())
+            fixture_bytes(
+                screen,
+                |lines| {
+                    for (offset, text) in command.iter().enumerate() {
+                        lines[first_row + offset] = format!(
+                            "{text:<trailer_col$}█{}",
+                            " ".repeat(cols - trailer_col - 1)
+                        );
+                    }
+                },
+                fixture_alternate(screen),
+                None,
+            )
         }
 
         #[test]
@@ -9444,6 +9453,16 @@ mod tests {
                 assert_eq!(health.writer_diagnostic, None, "{health:?}");
                 assert_eq!(health.gap_open_since, None, "{health:?}");
                 health.validate().unwrap();
+                assert_eq!(case.drain(deadline()), (0, 0));
+                assert!(!case.controller.has_pending());
+                assert_eq!(case.controller.gap_count(), 1);
+                assert_eq!(case.controller.unsaved_gap_count(), 1);
+                let events = case.events();
+                assert_eq!(events.len(), 3);
+                assert_eq!(
+                    events.last().unwrap().event.kind,
+                    RuntimeEventKind::RunnerExited
+                );
             }
 
             #[test]
@@ -9617,10 +9636,17 @@ mod tests {
             let mut writer = start(&fixture, hooks);
             let clock = fixture_clock();
             let mut controller =
-                ObservationController::new(&fixture.fixture.run, &catalog()).unwrap();
+                ObservationController::new(&fixture.fixture.run, ProfileCatalog::bundled())
+                    .unwrap();
             let screen = TerminalState::new(TerminalSize { rows: 24, cols: 80 })
                 .unwrap()
                 .snapshot();
+            let small = TerminalState::new(TerminalSize { rows: 1, cols: 2 })
+                .unwrap()
+                .snapshot();
+            controller.poll(&small, &writer, &clock).unwrap();
+            assert_eq!(controller.health(&writer).geometry, None);
+            assert!(!controller.diagnostics.pending());
             assert!(
                 controller
                     .started(&fixture.fixture.run, &screen, &writer, &clock)
@@ -9643,6 +9669,12 @@ mod tests {
                     .started(&fixture.fixture.run, &screen, &writer, &clock)
                     .is_err()
             );
+            controller.poll(&screen, &writer, &clock).unwrap();
+            controller.poll(&small, &writer, &clock).unwrap();
+            controller.poll(&small, &writer, &clock).unwrap();
+            let (entries, _) = controller.diagnostics.drain();
+            assert_eq!(entries[0].count, 1);
+            assert!(entries[0].message.contains("below the codex minimum"));
             writer.finish(deadline());
         }
 
@@ -9997,9 +10029,16 @@ mod tests {
         }
     }
 
+    fn observe_claude_fixture(version: &str, id: &str) -> ScreenObservation {
+        observe_bundled(
+            CodingAgent::Claude,
+            version,
+            &replay_as_captured(id, |_| {}, None),
+        )
+    }
+
     mod bundled_claude_auto_tracker {
         use crate::runtime::observation::tests::*;
-        use serde_json::Value;
 
         const CLAUDE_VERSION: &str = "2.1.302";
 
@@ -10007,36 +10046,10 @@ mod tests {
         const TIP_ALLOW_PRE_STAGE: &str = "claude-2.1.302-access-allow-pre-stage-1";
         const TIP_ALLOW_RUNNING: &str = "claude-2.1.302-access-allow-running-1";
 
-        fn replay(id: &str, alternate: bool) -> ScreenSnapshot {
-            replay_native_fixture(&bundled_fixture(id), |_| {}, alternate, None)
-        }
-
-        fn screen(id: &str) -> ScreenSnapshot {
-            let document: Value = serde_json::from_str(&bundled_fixture(id)).unwrap();
-            replay(
-                id,
-                crate::coding_agent::detector::test_support::fixture_alternate(&document),
-            )
-        }
-
-        fn detector(catalog: &ProfileCatalog) -> Detector {
-            Detector::new(catalog, CodingAgent::Claude, Some(CLAUDE_VERSION))
-        }
-
-        fn observe(id: &str) -> ScreenObservation {
-            detector(ProfileCatalog::bundled())
-                .observe(&screen(id))
-                .unwrap()
-        }
-
-        fn replay_run() -> Run {
-            Run::new(observe)
-        }
-
         #[test]
         fn tracker_opens_one_permission_episode_for_the_tip_form_and_closes_it_once_the_command_runs()
          {
-            let mut run = replay_run();
+            let mut run = Run::new(|id| observe_claude_fixture(CLAUDE_VERSION, id));
             let form = run.episode(TIP_FORM, 0, 300);
             assert_eq!(form.len(), 1, "{form:?}");
             assert_eq!(form[0].kind, RuntimeEventKind::InteractionOpened);
@@ -10058,20 +10071,16 @@ mod tests {
 
         #[test]
         fn tracker_keeps_the_claude_request_open_until_the_editor_boundaries_return() {
-            use crate::coding_agent::detector::test_support::replay_as_captured;
-
             const WARM: &str = "claude-2.1.337-composer-259-tmux-member-warm-120";
             const CUT: &str = "missing closing border";
             let mut run = Run::new(|id| {
                 if id == CUT {
                     let screen = replay_as_captured(WARM, |lines| lines[37].clear(), None);
-                    let observed = detector(ProfileCatalog::bundled())
-                        .observe(&screen)
-                        .unwrap();
+                    let observed = observe_bundled(CodingAgent::Claude, CLAUDE_VERSION, &screen);
                     assert!(!observed.verified_noninteraction);
                     observed
                 } else {
-                    observe(id)
+                    observe_claude_fixture(CLAUDE_VERSION, id)
                 }
             });
             let opened = run.episode(TIP_FORM, 0, 300);
@@ -10088,7 +10097,6 @@ mod tests {
 
     mod bundled_claude_2_1_312_tracker {
         use crate::runtime::observation::tests::*;
-        use serde_json::Value;
 
         const DIALOG_A: &str = "claude-auto-default-nudge";
         const NOTICE: &str = "claude-question-pending-notice";
@@ -10098,26 +10106,8 @@ mod tests {
             "claude-2.1.312-read-file-batched-allow-post-stage-1",
         ];
 
-        fn observe(id: &str) -> ScreenObservation {
-            let fixture = bundled_fixture(id);
-            let document: Value = serde_json::from_str(&fixture).unwrap();
-            let screen = replay_native_fixture(
-                &fixture,
-                |_| {},
-                crate::coding_agent::detector::test_support::fixture_alternate(&document),
-                None,
-            );
-            Detector::new(
-                ProfileCatalog::bundled(),
-                CodingAgent::Claude,
-                Some("2.1.312"),
-            )
-            .observe(&screen)
-            .unwrap()
-        }
-
         fn replay_run() -> Run {
-            Run::new(observe)
+            Run::new(|id| observe_claude_fixture("2.1.312", id))
         }
 
         #[test]
@@ -10207,31 +10197,12 @@ mod tests {
 
     mod bundled_claude_ask_user_question_tracker {
         use crate::runtime::observation::tests::*;
-        use serde_json::Value;
 
         const FORM_RULE: &str = "claude-ask-user-question";
         const REVIEW_RULE: &str = "claude-ask-user-question-review";
 
-        fn observe(id: &str) -> ScreenObservation {
-            let fixture = bundled_fixture(id);
-            let document: Value = serde_json::from_str(&fixture).unwrap();
-            let screen = replay_native_fixture(
-                &fixture,
-                |_| {},
-                crate::coding_agent::detector::test_support::fixture_alternate(&document),
-                None,
-            );
-            Detector::new(
-                ProfileCatalog::bundled(),
-                CodingAgent::Claude,
-                Some("2.1.322"),
-            )
-            .observe(&screen)
-            .unwrap()
-        }
-
         fn replay_run() -> Run {
-            Run::new(observe)
+            Run::new(|id| observe_claude_fixture("2.1.322", id))
         }
 
         #[test]

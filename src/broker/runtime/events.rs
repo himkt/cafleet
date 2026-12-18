@@ -13,16 +13,17 @@ pub(crate) fn metadata_evidence(raw: &Value) -> Result<Value, CafleetError> {
     let raw = raw
         .as_object()
         .ok_or_else(|| invalid("evidence", "object required"))?;
-    let mut fields = Map::new();
+    let mut fields = Map::with_capacity(EVIDENCE_FIELDS.len() + 1);
     for key in EVIDENCE_FIELDS {
         let value = raw
             .get(key)
             .ok_or_else(|| invalid(key, "required evidence field"))?;
         fields.insert(key.into(), value.clone());
     }
+    validate_identity_fields(&fields)?;
     let mut evidence = Value::Object(fields);
-    evidence["evidence_digest"] = json!(evidence_digest(&evidence));
-    validate_evidence(&evidence)?;
+    let canonical = crate::digest::canonical_json_in_place(&mut evidence);
+    evidence["evidence_digest"] = Value::String(crate::digest::sha256_hex(canonical.as_bytes()));
     Ok(evidence)
 }
 
@@ -38,15 +39,6 @@ pub(crate) fn run_evidence(
     }))
 }
 
-fn evidence_digest(value: &Value) -> String {
-    let mut value = value.clone();
-    value
-        .as_object_mut()
-        .expect("evidence is an object")
-        .remove("evidence_digest");
-    crate::digest::sha256_hex(crate::digest::canonical_json(&value).as_bytes())
-}
-
 pub(crate) fn validate_evidence(value: &Value) -> Result<(), CafleetError> {
     let object = value
         .as_object()
@@ -60,6 +52,15 @@ pub(crate) fn validate_evidence(value: &Value) -> Result<(), CafleetError> {
         "evidence_json",
         "metadata evidence has exactly its identity fields and digest",
     )?;
+    let expected = metadata_evidence(value)?;
+    require(
+        object["evidence_digest"] == expected["evidence_digest"],
+        "evidence_digest",
+        "evidence digest mismatch",
+    )
+}
+
+fn validate_identity_fields(object: &Map<String, Value>) -> Result<(), CafleetError> {
     for field in ["backend", "rule_id"] {
         require(
             object[field]
@@ -81,11 +82,6 @@ pub(crate) fn validate_evidence(value: &Value) -> Result<(), CafleetError> {
         object["screen_seq"].as_u64().is_some(),
         "screen_seq",
         "nonnegative sequence required",
-    )?;
-    require(
-        object["evidence_digest"].as_str() == Some(evidence_digest(value).as_str()),
-        "evidence_digest",
-        "evidence digest mismatch",
     )
 }
 
@@ -906,7 +902,7 @@ fn payload(
                 payload["waiting_since"] = json!(waiting_since);
             }
             (None, Some(delivery)) => {
-                payload["delivery"] = delivery.to_json();
+                payload["delivery"] = json!(delivery);
                 payload["stage"] = fields.stage.clone();
             }
             _ => {
@@ -1179,6 +1175,13 @@ mod tests {
 
     const REVIEW_INSTRUCTION: &str = "Verify this event and the current request. Evaluate the operation and its risk. In the Director session's effective auto mode, decide allow or deny; otherwise obtain the user's permission. Submit the selected answer through the request-bound CAFleet response command, or give that complete command to the user. Inspect the native result and continuation afterward.";
     const MULTI_ROW_SENTENCE: &str = "The operation is shown as its displayed rows, where a row break may be a wrap or a line break in the command, so confirm the command against the excerpt before deciding.";
+
+    #[test]
+    fn metadata_rejects_negative_screen_sequences() {
+        let mut raw = raw_evidence(SECRET);
+        raw["screen_seq"] = json!(-1);
+        assert!(storage::metadata_evidence(&raw).is_err());
+    }
 
     fn run_database_url(run: &RunRecord) -> String {
         let path = run.database_identity_json["canonical_path"]
@@ -1481,6 +1484,10 @@ mod tests {
         }
         assert_eq!(payload["decision_outcome"], "unknown");
         assert_eq!(payload["source"], "runner_screen");
+        assert_eq!(
+            payload["evidence"]["evidence_digest"],
+            "caf206a6862b6350e3f5043024efc403d5b35246bfd688feacc4a59eadbead29"
+        );
         let consumed = crate::broker::poll_messages(&reader, fixture.director).unwrap();
         assert_eq!(
             consumed,
@@ -1901,6 +1908,7 @@ mod tests {
         for damage in [
             "UPDATE messages SET text='{}'",
             "UPDATE member_runtime_events SET payload_json='{\"run_id\":404}'",
+            "UPDATE member_interactions SET evidence_json=json_set(evidence_json,'$.screen_seq',121)",
         ] {
             let mut fixture = Fixture::new();
             let owner = fixture.activate();
@@ -1916,11 +1924,18 @@ mod tests {
     fn transition_outside_reserved_sequences_or_with_invalid_payload_is_rejected_atomically() {
         let mut fixture = Fixture::new();
         let owner = fixture.activate();
-        for invalid in ["unreserved", "missing-evidence"] {
+        for invalid in [
+            "unreserved",
+            "missing-evidence",
+            "private-field",
+            "bad-digest",
+        ] {
             let mut transition = opening(owner.run_id, 1, 1, metadata());
             match invalid {
                 "unreserved" => transition.event_seq = 257,
                 "missing-evidence" => transition.evidence_json = json!({}),
+                "private-field" => transition.evidence_json["operation"] = json!(SECRET),
+                "bad-digest" => transition.evidence_json["evidence_digest"] = json!("0".repeat(64)),
                 _ => unreachable!(),
             }
             let before = durable_state(&fixture.conn);
@@ -2113,6 +2128,7 @@ mod tests {
             MissingExitCause,
             MalformedExitCause,
             ScreenCause,
+            ScreenEvidence,
         }
         const CASES: &[(&str, Tamper)] = &[
             (
@@ -2125,12 +2141,16 @@ mod tests {
                 Tamper::MalformedExitCause,
             ),
             ("a screen event with a lifecycle cause", Tamper::ScreenCause),
+            (
+                "changed evidence with its original digest",
+                Tamper::ScreenEvidence,
+            ),
         ];
         for &(name, tamper) in CASES {
             let mut fixture = Fixture::new();
             let owner = fixture.activate();
             let event = match tamper {
-                Tamper::ScreenCause => fixture.open(&owner),
+                Tamper::ScreenCause | Tamper::ScreenEvidence => fixture.open(&owner),
                 Tamper::LifecycleEpisode => {
                     fixture.open(&owner);
                     storage::persist_transition(
@@ -2192,6 +2212,7 @@ mod tests {
                     payload["cause"] =
                         json!({"kind":"native_exit","exit_code":7,"exit_signal":null});
                 }
+                Tamper::ScreenEvidence => payload["evidence"]["screen_seq"] = json!(121),
             }
             replace_public_payload(&mut fixture.conn, &event, payload);
             assert!(

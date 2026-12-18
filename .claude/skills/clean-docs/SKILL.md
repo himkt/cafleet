@@ -40,21 +40,15 @@ process through the spine below. When a request names families from more than
 one workflow, the Director asks the user which single workflow to run via
 `{decision_surface}`.
 
-| When the user wants to… | Run |
-|---|---|
-| Clean up historical narration / historical residue; remove deprecation notes, "this replaces X" / "renamed from Y" / "previously … now …" prose; drop design-number provenance citations; remove historical sentinel framing while preserving current absence tests | [Residue](#residue) |
-| Run an affirmative-writing sweep; fix prohibition-only rule sections; pair prohibitions with affirmatives; remove meaningless fallbacks; make code fail fast | [Affirmative](#affirmative) |
-| Simplify the docs / comments; tighten verbose prose; de-duplicate documentation; remove redundant comments | [Simplification](#simplification) |
-
 ### Class-to-workflow split
 
 Each candidate belongs to exactly one workflow, selected by its fix:
 
 | Workflow | Owns | Fix character |
 |---|---|---|
-| **residue** | (a) sentinel framing, (b) narration/citation/trajectory, (c) keep + known-benign | Remove historical framing; preserve current absence tests and reword narration to present tense. Strictly zero behavior change. |
-| **affirmative** | **P1** prohibition-pile, **P2** unpaired prohibition (including negatively-phrased instructions rewritable in affirmative voice), **P4** meaningless fallback / swallowed error | Changes prohibition structure, voice, or code behavior. Approved P4 rows are the sole permitted behavior change (invariant 1). |
-| **simplification** | **P3** redundant prose, **P5** verbose phrasing | Deletes redundancy or reduces words with voice and behavior unchanged; P5 uses the 30%+ word-reduction baseline. |
+| [Residue](#residue) | (a) sentinel framing, (b) narration/citation/trajectory, (c) keep + known-benign | Remove historical framing; preserve current absence tests and reword narration to present tense. Strictly zero behavior change. |
+| [Affirmative](#affirmative) | **P1** prohibition-pile, **P2** unpaired prohibition (including negatively-phrased instructions rewritable in affirmative voice), **P4** meaningless fallback / swallowed error | Changes prohibition structure, voice, or code behavior. Approved P4 rows are the sole permitted behavior change (invariant 1). |
+| [Simplification](#simplification) | **P3** redundant prose, **P5** verbose phrasing | Deletes redundancy or reduces words with voice and behavior unchanged; P5 uses the 30%+ word-reduction baseline. |
 
 A fix that changes prohibition structure, voice or code behavior belongs to
 affirmative even when also verbose; the affirmative rewrite subsumes the
@@ -86,41 +80,28 @@ historical record.
 | source code | comments, docstrings, affirmative-workflow P4 fallback sites | flags, options, columns, code paths, log/user-facing/error strings |
 | tests | comments, docstrings, sentinel framing | all logic, assertions, fixtures, parametrizations, names |
 
-## Team shape
-
-| Role | Responsibility |
-|---|---|
-| **Director** | Resolve task-scoped `${BASE}`; register the current Director atomically and handle previews under Director wake; assign disjoint whole-file slices; merge partials and hold application behind reviewer approval. Relay approval, apply denied writes through full-file staging, verify, report observations and close owned members before deregistering the fleet. |
-| **scanner** | Scan its slice, propose actions, record observations and write its partial artifact under `${BASE}`. After relayed approval, apply its slice's approved rows exactly as written, verify the diff and route denied writes. |
-| **reviewer** | Validate the merged artifact before repository edits using the selected workflow's checks. After application, perform its workflow verification. |
-
-**Disjoint file ownership is the concurrency contract:** one scanner owns every
-edit to a file, regardless of class. Parallel application therefore needs no
-worktrees. A useful default partition is docs+root files / skills+`.claude` /
-source / tests; merge or split slices to fit the tree while retaining whole-file
-ownership.
-
 ## Coordination
 
 Use the [design-document coordination protocol](../../../assets/skills/cafleet-design-doc/SKILL.md#coordination-protocol) with these extensions.
 
-- Add the `scanner` role for `COMMENT(scanner)` markers.
-- The whole-run pointer denotes the canonical artifact: `inventory` for
-  residue, `findings` for affirmative and simplification. Scanners report
-  `complete (<run pointer>)`; the review gate is `approved (<run pointer>)` or
-  `blocked (<run pointer>)`. Route individual rows with `<file>:<line>` pointers.
+- Scanners send `complete (<run pointer>)` for the partial artifact and after
+  verification. Use the workflow's reporting format below. Keep post-apply
+  summaries within 80 codepoints and leave file lists to the Director's Git checks.
+- Reviewers send `approved (<run pointer>)` only after all checks pass.
+  For unresolved issues, tag the offending row with `COMMENT(reviewer)` and
+  send `blocked (<run pointer>)`. Follow the workflow's post-apply reporting rules.
+- Use the [workflow pointer](#workflow-parameter-table) for the merged artifact
+  and `<file>:<line>` for individual rows. Scanners mark blockers with
+  `COMMENT(scanner)` and send `blocked (<file>:<line>)`.
 
 ## Per-run process
 
 1. **Resolve `${BASE}`** per [BASE convention](#base-convention).
-2. **Bootstrap** — run `cafleet doctor`, then
-   `cafleet fleet create --name <name> --coding-agent <backend> --json`; retain
-   the returned literal IDs, then follow
-   [Director wake](../../../assets/skills/cafleet/director.md#director-wake).
-3. **Spawn workers** — scanners for disjoint slices using the other-member
-   defaults, plus a reviewer using `--model {reviewer_model}` and supported
-   reviewer effort. Render prompts per [Spawn deltas](#spawn-deltas) at
-   `${BASE}/.prompts/<role>-<UTC-compact>.md`.
+2. **Bootstrap** through the [Spawn Protocol](../../../assets/skills/cafleet/director.md#spawn-protocol).
+   Follow [Director wake](../../../assets/skills/cafleet/director.md#director-wake) through teardown.
+3. **Spawn** scanners and a reviewer using [Spawn deltas](#spawn-deltas)
+   and their respective model and effort defaults. Partition tracked files
+   into disjoint slices. One scanner owns all edits to each file across classes.
 4. **Scan** — each scanner follows its workflow's scan mechanics over its slice
    and writes a partial artifact with a separate Observations section.
 5. **Merge + review** — the Director merges partials into the canonical
@@ -129,8 +110,9 @@ Use the [design-document coordination protocol](../../../assets/skills/cafleet-d
 6. **Apply** — the Director relays approval; scanners apply only their slice's
    approved rows exactly as written, including reviewer REVISE wording. Use
    full-file staging for a denied write.
-7. **Verify** — pass the repository's Rust validation tasks
-   (`.claude/rules/commands.md`) and the selected workflow verification below.
+7. **Verify** the applied diff. Each scanner checks its own rows. The Director
+   requests post-apply review and ensures the [Rust validation tasks](../../rules/commands.md)
+   and selected workflow checks pass.
 8. **Report + teardown** — report the applied set and escalated observations,
    commit only when the user asks, close owned ordinary members, verify the
    root-only roster and deregister the fleet.
@@ -178,20 +160,30 @@ and `.apply/` for staged harness-denied writes.
 
 Render each member prompt from the
 [canonical spawn skeleton](../../../assets/skills/cafleet/director.md#canonical-spawn-prompt-skeleton)
-with the verified role file and heading below. Each assigned section links to the shared member rules. Render each
-IMPORTANT item as a separate prompt line, verbatim with `<run pointer>`
-substituted.
+for team `clean-docs <workflow>`. Verify the absolute [roles.md](roles.md)
+path and exact heading. Use `for the broker primitives and command routing through the Director`
+as the cafleet-load purpose. For EXTRA SKILL LOADS supply `clean-docs` (absolute manifest path, shared rules and selected workflow).
+Start CONTEXT LINES with `WORKFLOW: [INSERT workflow]` and append each
+role's context on separate lines.
 
 | Slot | Scanner | Reviewer |
 |---|---|---|
-| ROLE TITLE / TEAM | `a scanner` / `clean-docs <workflow>` | `the reviewer` / `clean-docs <workflow>` |
-| Role file | Absolute path to `roles.md` | Absolute path to `roles.md` |
-| Role heading | `Scanner` | `Reviewer` |
-| cafleet-load purpose | `for the broker primitives and command routing through the Director` | `for the broker primitives and command routing through the Director` |
-| EXTRA SKILL LOADS | `clean-docs` (absolute manifest path, shared rules and selected workflow) | `clean-docs` (absolute manifest path, shared rules and selected workflow) |
-| CONTEXT LINES | `WORKFLOW: [INSERT workflow]`, `YOUR SLICE: [INSERT the slice's path list]`, `OUTPUT FILE: [INSERT partial-artifact path]` | `WORKFLOW: [INSERT workflow]`, `MERGED ARTIFACT: [INSERT merged-artifact path]` |
-| IMPORTANT / ROLE-CONSTRAINT LINES (verbatim) | `IMPORTANT: Follow the CAFleet member Bash protocol (.claude/rules/commands.md § Bash tool) and the host's Bash hygiene rule for all Bash commands.`, `IMPORTANT: If blocked, send a message to the Director immediately instead of assuming.`, `IMPORTANT: Do NOT edit any repository file until the Director relays the reviewer's approved (<run pointer>). The scan phase is read + propose only.`, `IMPORTANT: Do NOT commit code or run git write operations — the Director handles all git.`, `Use the CAFleet receive rules and act on messages from the Director.` | `IMPORTANT: Follow the CAFleet member Bash protocol (.claude/rules/commands.md § Bash tool) and the host's Bash hygiene rule for all Bash commands.`, `IMPORTANT: If blocked, send a message to the Director immediately instead of assuming.`, `IMPORTANT: Do NOT edit any repository file; your writes are verdict annotations in the run artifact.`, `IMPORTANT: Do NOT commit code or run git write operations — the Director handles all git.`, `Use the CAFleet receive rules and act on messages from the Director.` |
-| start cue (verbatim) | `Begin the scan of your slice.` | `Wait for ready (<run pointer>) from the Director.` |
+| ROLE TITLE | `a scanner` | `the reviewer` |
+| ROLE HEADING | `Scanner` | `Reviewer` |
+| Remaining context | `YOUR SLICE: [INSERT the slice's path list]`, `OUTPUT FILE: [INSERT partial-artifact path]` | `MERGED ARTIFACT: [INSERT merged-artifact path]` |
+| WRITE LIMIT | `IMPORTANT: Do NOT edit any repository file until the Director relays the reviewer's approved (<run pointer>). The scan phase is read + propose only.` | `IMPORTANT: Do NOT edit any repository file; your writes are verdict annotations in the run artifact.` |
+| START CUE | `Begin the scan of your slice.` | `Wait for ready (<run pointer>) from the Director.` |
+
+Render IMPORTANT / ROLE-CONSTRAINT LINES in this order. Copy each line
+and the start cue verbatim after filling `‹WRITE LIMIT›` and `<run pointer>`.
+
+```text
+IMPORTANT: Follow the CAFleet member Bash protocol (.claude/rules/commands.md § Bash tool) and the host's Bash hygiene rule for all Bash commands.
+IMPORTANT: If blocked, send a message to the Director immediately instead of assuming.
+‹WRITE LIMIT›
+IMPORTANT: Do NOT commit code or run git write operations — the Director handles all git.
+Use the CAFleet receive rules and act on messages from the Director.
+```
 
 ## Residue
 
@@ -240,14 +232,16 @@ Keep present-tense false positives unchanged:
 
 ### Sweep pattern catalog
 
-Sweep tracked files only; the tracked tree selects membership and includes
-newly tracked surfaces automatically. Exclude the [exempt set](#scope-and-exempt-set)
-from every pass with this pathspec. Extend the lockfile exclusions for every
-other lockfile in the slice; the research exclusion covers tracked research
-files too:
+For both the initial sweep and every recheck, skip empty slices. From the
+repository root, pass one quoted `:(top,literal)` pathspec per assigned tracked
+file before the [exclusions](#scope-and-exempt-set). Replace the example paths
+with the slice's repository-relative file names. Split long lists into disjoint
+nonempty batches and repeat all patterns and exclusions for each batch.
+Extend the exclusions for any other lockfiles in the slice.
 
 ```
 git grep -nIiP -e '<pattern>' -- \
+  ':(top,literal)README.md' ':(top,literal)SPEC.md' \
   ':(exclude)design-docs/**' ':(exclude)researches/**' \
   ':(exclude)*.lock' ':(exclude)**/*.lock' \
   ':(exclude)pnpm-lock.yaml' ':(exclude)**/pnpm-lock.yaml' \
@@ -300,9 +294,10 @@ catalog hit as action, KEEP or exempt.
 
 Mark a failed check at its inventory `<file>:<line>` and reply
 `blocked (inventory)`, or route the fix with `ready (<file>:<line>)`. After
-application, re-run every pass or review the scanners' re-sweep results and
-inspect the diff: **zero unaccounted matches** remain; every hit is KEEP-listed,
-known-benign or exempt. Confirm that edits remove only historical framing and
+application, repeat the [slice sweeps](#sweep-pattern-catalog) or review
+the scanners' re-sweep results. Inspect the diff and confirm that **zero
+unaccounted matches** remain. Every hit is KEEP-listed, known-benign or exempt.
+Confirm that edits remove only historical framing and
 narration, preserve behavior and live coverage, and introduce no new narration.
 
 ## Affirmative

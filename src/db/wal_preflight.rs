@@ -170,7 +170,7 @@ fn read_schema(
         conn.execute_batch("BEGIN")?;
         let probe = conn.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0));
         match probe {
-            Ok(_) => classify_schema(conn).map(Some),
+            Ok(_) => super::classify_readable_schema(conn).map(Some),
             Err(error) if super::is_not_a_database(&error) => {
                 Ok(Some(Classification::Incompatible))
             }

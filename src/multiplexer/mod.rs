@@ -425,25 +425,22 @@ impl CommandRunner for DeadlineRunner {
 
 /// The capture over-fetch margin: both backends fetch `lines + 1000` so a blank
 /// tail deeper than the requested window still leaves drawn lines to keep.
-pub(crate) const CAPTURE_OVER_FETCH_LINES: i64 = 1000;
+const CAPTURE_OVER_FETCH_LINES: i64 = 1000;
 
-/// Split the fetched
-/// buffer on `\n` only (so `\r` survives for the CLI-side defrag), drop the
-/// trailing run of visually-blank lines (whitespace-only after per-line CSI
-/// stripping — the emptiness check only; kept lines keep their bytes), and
-/// keep the last `lines` remaining lines — a small window shows the pane's
-/// drawn bottom, not the blank area under the cursor.
-pub(crate) fn capture_window(raw: &str, lines: i64) -> String {
-    let mut parts: Vec<&str> = raw.split('\n').collect();
-    while parts
-        .last()
-        .is_some_and(|line| crate::output::is_visually_blank(line))
-    {
-        parts.pop();
+fn capture_window(mut raw: String, lines: i64) -> String {
+    let mut end = raw.len();
+    for row in raw.rsplit('\n') {
+        if !crate::output::is_visually_blank(row) {
+            break;
+        }
+        end = end.saturating_sub(row.len() + 1);
     }
+    raw.truncate(end);
     let keep = usize::try_from(lines).expect("lines is positive");
-    let start = parts.len().saturating_sub(keep);
-    parts[start..].join("\n")
+    if let Some((index, _)) = raw.rmatch_indices('\n').nth(keep - 1) {
+        raw.drain(..=index);
+    }
+    raw
 }
 
 pub(crate) trait Multiplexer {
@@ -492,13 +489,17 @@ pub(crate) trait Multiplexer {
         command: &[String],
     ) -> Result<SpawnedPane, MultiplexerError>;
 
-    fn capture_pane(&self, target_pane_id: &str, lines: i64) -> Result<String, MultiplexerError>;
+    fn capture_pane(&self, target_pane_id: &str, lines: i64) -> Result<String, MultiplexerError> {
+        check_capture_lines(lines)?;
+        let raw = self.read_pane(target_pane_id, lines + CAPTURE_OVER_FETCH_LINES)?;
+        Ok(capture_window(raw, lines))
+    }
 
-    /// Closes the pane and records `window_id` for the next [`Multiplexer::restore_after_close`].
-    fn close_pane(&self, target_pane_id: &str, window_id: &str) -> Result<(), MultiplexerError>;
+    fn read_pane(&self, pane_id: &str, fetch_depth: i64) -> Result<String, MultiplexerError>;
 
-    /// Equalizes every column of the window the most recent `close_pane` recorded.
-    fn restore_after_close(&self) -> Result<(), MultiplexerError>;
+    fn close_pane(&self, target_pane_id: &str) -> Result<(), MultiplexerError>;
+
+    fn restore_after_close(&self, window_id: &str) -> Result<(), MultiplexerError>;
 
     fn name(&self) -> &'static str {
         self.core().name
@@ -523,8 +524,8 @@ pub(crate) trait Multiplexer {
 
     /// Closes the pane, then restores `window_id` best effort.
     fn kill_pane(&self, target_pane_id: &str, window_id: &str) -> Result<(), MultiplexerError> {
-        self.close_pane(target_pane_id, window_id)?;
-        let _ = self.restore_after_close();
+        self.close_pane(target_pane_id)?;
+        let _ = self.restore_after_close(window_id);
         Ok(())
     }
 }
@@ -1371,8 +1372,8 @@ mod tests {
     }
 
     #[test]
-    fn capture_window_drops_only_the_visually_blank_tail_then_keeps_the_last_lines() {
-        for (raw, lines, expected) in [
+    fn capture_window_keeps_the_last_rows_after_dropping_the_visually_blank_tail() {
+        let cases = [
             ("l1\nl2\nl3\nx\rY\n", 2, "l3\nx\rY"),
             ("drawn1\ndrawn2\n\n\n\n\n\n\n", 2, "drawn1\ndrawn2"),
             (
@@ -1394,8 +1395,14 @@ mod tests {
             ("one\ntwo\nthree\n\n\n", 2, "two\nthree"),
             ("raw\nbuffer\n\n \n", 20, "raw\nbuffer"),
             ("\n \n\n", 2, ""),
-        ] {
-            assert_eq!(capture_window(raw, lines), expected, "{raw:?} {lines}");
+            ("a\nb\n雪", 1, "雪"),
+        ];
+        for (raw, lines, expected) in cases {
+            assert_eq!(
+                capture_window(raw.into(), lines),
+                expected,
+                "{raw:?} {lines}"
+            );
         }
     }
 
@@ -1404,8 +1411,8 @@ mod tests {
         let runner = test_support::FakeRunner::without_binaries();
         let mux = HerdrMultiplexer::for_server(runner.clone(), HERDR_SESSION)
             .bounded(crate::time::Deadline::until(std::time::Instant::now()));
-        assert!(mux.close_pane("w1:p2", "w1:t1").is_err());
-        mux.restore_after_close().unwrap();
+        assert!(mux.close_pane("w1:p2").is_err());
+        assert!(mux.restore_after_close("w1:t1").is_err());
         assert!(runner.events().is_empty());
     }
 

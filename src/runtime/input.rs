@@ -25,7 +25,7 @@ use crate::db::bounded_by_inherited;
 use crate::db::with_database_budget;
 use crate::error::CafleetError;
 use crate::pane_lock::PaneLock;
-use crate::runtime::preview::{Delivery, MessagePty};
+use crate::runtime::preview::{Delivery, MessagePty, Preview};
 use crate::runtime::*;
 use crate::time::Deadline;
 use rusqlite::Connection;
@@ -227,61 +227,6 @@ pub(crate) struct PendingFinalization {
     reason: &'static str,
 }
 
-/// What a runner attempt delivers; only prompt and exec attempts reserve a durable receipt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AttemptKind {
-    Prompt,
-    Exec,
-    Answer,
-}
-
-impl AttemptKind {
-    fn receipt(kind: storage::InputKind) -> Self {
-        match kind {
-            storage::InputKind::Prompt => Self::Prompt,
-            storage::InputKind::Exec => Self::Exec,
-        }
-    }
-
-    fn receipt_kind(self) -> Option<storage::InputKind> {
-        match self {
-            Self::Prompt => Some(storage::InputKind::Prompt),
-            Self::Exec => Some(storage::InputKind::Exec),
-            Self::Answer => None,
-        }
-    }
-}
-
-/// An attempt's identity in runner memory.
-#[derive(Debug, Clone)]
-pub(crate) struct AttemptRequest {
-    operation_key: String,
-    kind: AttemptKind,
-    payload_digest: String,
-}
-
-impl AttemptRequest {
-    fn receipt(input: &storage::NewInput) -> Self {
-        Self {
-            operation_key: input.operation_key.clone(),
-            kind: AttemptKind::receipt(input.kind),
-            payload_digest: input.payload_digest.clone(),
-        }
-    }
-
-    /// The durable receipt request of a prompt or exec attempt.
-    fn new_input(&self) -> storage::NewInput {
-        storage::NewInput {
-            operation_key: self.operation_key.clone(),
-            kind: self
-                .kind
-                .receipt_kind()
-                .expect("only prompt and exec attempts reserve a receipt"),
-            payload_digest: self.payload_digest.clone(),
-        }
-    }
-}
-
 /// Runner-owned ordinary input accepted with a durable ready receipt; its literal stays in
 /// memory only.
 #[derive(Clone)]
@@ -354,15 +299,40 @@ pub(super) fn inspection_association(
     run: &RunRecord,
     input: &PermissionInspectInput,
 ) -> Result<storage::RuntimeEventView> {
+    validate_inspection_identity(run, input)?;
+    let view = storage::get_event(conn, input.event_id)?;
+    validate_current_event(conn, run, input, &view)?;
+    Ok(view)
+}
+
+pub(super) fn validate_inspection_association(
+    conn: &Connection,
+    run: &RunRecord,
+    input: &PermissionInspectInput,
+    view: &storage::RuntimeEventView,
+) -> Result<()> {
+    validate_inspection_identity(run, input)?;
+    validate_current_event(conn, run, input, view)
+}
+
+fn validate_inspection_identity(run: &RunRecord, input: &PermissionInspectInput) -> Result<()> {
     ensure(
         input.event_id > 0
             && input.interaction_id > 0
             && input.director_member_id == run.director_member_id,
         "permission inspection identity mismatch",
-    )?;
-    let view = storage::get_event(conn, input.event_id)?;
+    )
+}
+
+fn validate_current_event(
+    conn: &Connection,
+    run: &RunRecord,
+    input: &PermissionInspectInput,
+    view: &storage::RuntimeEventView,
+) -> Result<()> {
     ensure(
-        view.event.run_id == run.run_id
+        view.event.event_id == input.event_id
+            && view.event.run_id == run.run_id
             && view.event.interaction_id == Some(input.interaction_id)
             && view.event.kind == storage::RuntimeEventKind::InteractionOpened
             && view.event.notification_state == storage::NotificationState::Inbox
@@ -387,8 +357,7 @@ pub(super) fn inspection_association(
         "permission Director is inactive",
     )?;
     let live: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM fleets WHERE fleet_id=?1 AND director_member_id=?2 AND deleted_at IS NULL)", rusqlite::params![run.fleet_id, run.director_member_id], |r| r.get(0))?;
-    ensure(live, "permission fleet/Director changed")?;
-    Ok(view)
+    ensure(live, "permission fleet/Director changed")
 }
 
 /// The operation-centred facts an inspected interaction lacks; a question lacks none of them.
@@ -482,6 +451,22 @@ enum RetainedSelection {
     },
 }
 
+impl RetainedSelection {
+    fn remaining<'a>(&self, stage: &'a [u8]) -> Result<&'a [u8]> {
+        match self {
+            Self::Composer {
+                offset,
+                closing: false,
+                ..
+            } => stage
+                .get(*offset..)
+                .filter(|bytes| !bytes.is_empty())
+                .ok_or_else(|| error("composer offset outside selected stage")),
+            Self::Composer { closing: true, .. } | Self::Permission { .. } => Ok(stage),
+        }
+    }
+}
+
 enum PendingReservation {
     Unreserved,
     Installed(AttemptKey),
@@ -503,7 +488,6 @@ impl PendingDelivery {
 
 struct PendingInput {
     reservation: PendingReservation,
-    request: AttemptRequest,
     bytes: Arc<[u8]>,
     delivery: PendingDelivery,
     deadline: Instant,
@@ -511,6 +495,7 @@ struct PendingInput {
 }
 
 struct ComposerDelivery {
+    request: storage::NewInput,
     method: storage::DeliveryMethod,
     reason: Option<&'static str>,
     stages: Arc<[Arc<[u8]>]>,
@@ -744,7 +729,7 @@ enum GuardPermit {
 }
 
 pub(crate) struct InputGuard<'a> {
-    retained: Option<&'a mut RetainedInput>,
+    retained: &'a mut RetainedInput,
     proof: Option<DrainedInput>,
     deadline: Instant,
     permit: GuardPermit,
@@ -760,10 +745,7 @@ impl InputGuard<'_> {
         bytes: &[u8],
         deadline: Instant,
     ) -> Result<Instant> {
-        let retained = self
-            .retained
-            .as_mut()
-            .ok_or_else(|| error("native writer is absent"))?;
+        let retained = &*self.retained;
         ensure(
             self.permit == GuardPermit::Fresh,
             "input write permit is consumed",
@@ -771,8 +753,9 @@ impl InputGuard<'_> {
         self.permit = GuardPermit::Rejected;
         self.deadline = self.deadline.min(deadline);
         check_deadline(self.clock.now(), self.deadline)?;
+        let selected = retained.selection.remaining(&retained.bytes)?;
         ensure(
-            bytes == retained.bytes.as_ref(),
+            std::ptr::eq(bytes, selected) || bytes == selected,
             "input bytes do not match the selected stage",
         )?;
         ensure(
@@ -802,7 +785,7 @@ impl InputGuard<'_> {
                 ensure(
                     stages
                         .get(*next_stage)
-                        .is_some_and(|stage| stage.get(*offset..) == Some(bytes)),
+                        .is_some_and(|stage| Arc::ptr_eq(stage, &retained.bytes)),
                     "composer stage selection changed",
                 )?;
                 if *method == storage::DeliveryMethod::Profile && *next_stage == 0 && *offset == 0 {
@@ -842,16 +825,13 @@ impl InputGuard<'_> {
         result: &io::Result<usize>,
         offered: usize,
     ) -> Result<()> {
-        let retained = self
-            .retained
-            .as_mut()
-            .ok_or_else(|| error("native writer is absent"))?;
+        let retained = &mut *self.retained;
         ensure(
             self.permit == GuardPermit::IoPossible,
             "input result requires its possible-I/O attempt",
         )?;
         ensure(
-            offered == retained.bytes.len(),
+            offered == retained.selection.remaining(&retained.bytes)?.len(),
             "input offered count does not match its selected stage",
         )?;
         match result {
@@ -923,7 +903,6 @@ impl InputGuard<'_> {
                         *offset = offset
                             .checked_add(*count)
                             .ok_or_else(|| error("composer offset exhausted"))?;
-                        retained.bytes = Arc::from(&stages[*next_stage][*offset..]);
                     }
                 }
             }
@@ -942,14 +921,12 @@ impl InputGuard<'_> {
 
 impl Drop for InputGuard<'_> {
     fn drop(&mut self) {
-        if let Some(retained) = self.retained.as_mut() {
-            if self.permit == GuardPermit::IoPossible
-                && retained.stage == SubmissionStage::ZeroBytes
-            {
-                retained.stage = SubmissionStage::Unknown;
-            }
-            retained.leased = false;
+        if self.permit == GuardPermit::IoPossible
+            && self.retained.stage == SubmissionStage::ZeroBytes
+        {
+            self.retained.stage = SubmissionStage::Unknown;
         }
+        self.retained.leased = false;
     }
 }
 
@@ -1587,16 +1564,8 @@ impl InputCoordinator {
                 "input receipt cache is at capacity",
             )?;
             let bytes = Arc::from(selected_answer_stage(&selection.plan, 0)?.bytes());
-            let answer = crate::digest::canonical_json(
-                &serde_json::to_value(input).expect("a permission answer serializes"),
-            );
             self.pending = Some(PendingInput {
                 reservation: PendingReservation::Unreserved,
-                request: AttemptRequest {
-                    operation_key: format!("answer:{}:{}", self.run.run_id, input.interaction_id),
-                    kind: AttemptKind::Answer,
-                    payload_digest: crate::digest::sha256_hex(answer.as_bytes()),
-                },
                 bytes,
                 delivery: PendingDelivery::Permission(selection),
                 deadline,
@@ -1683,18 +1652,18 @@ impl InputCoordinator {
                 ..InputContext::default()
             };
         };
-        match pending.permission() {
-            Some(selection) => InputContext {
+        match &pending.delivery {
+            PendingDelivery::Permission(selection) => InputContext {
                 run_id: Some(self.run.run_id),
                 interaction_id: Some(selection.request.interaction_id),
                 input_id: None,
                 operation_key: None,
             },
-            None => InputContext {
+            PendingDelivery::Composer(composer) => InputContext {
                 run_id: Some(self.run.run_id),
                 interaction_id: None,
                 input_id: pending.receipt_id(),
-                operation_key: Some(pending.request.operation_key.clone()),
+                operation_key: Some(composer.request.operation_key.clone()),
             },
         }
     }
@@ -2115,33 +2084,32 @@ impl InputCoordinator {
             let unresolved_deferred =
                 with_database_deadline(conn, deadline, |conn| self.unresolved_ordinary(conn))?;
             let status = observation.status();
-            let defer_reason = match ordinary_blocker(&status) {
+            let admission = match ordinary_blocker(&status) {
                 Some(OrdinaryBlocker::ObserverUnavailable) => {
                     return Ok(Some(InputControlReply::Submission(SubmissionResult::held(
                         "observer_unavailable",
                     ))));
                 }
-                Some(OrdinaryBlocker::Interaction) => Some(interaction_cause(&status).as_str()),
+                Some(OrdinaryBlocker::Interaction) => Err(interaction_cause(&status).as_str()),
                 None if self.marker.busy()
                     || self.pending.is_some()
                     || !self.queue.is_empty()
                     || self.finalization.is_some()
                     || unresolved_deferred =>
                 {
-                    Some("earlier_input")
+                    Err("earlier_input")
                 }
                 None => {
                     let selection = self.select_delivery(
                         observation,
                         ComposerInput {
                             operation: composer_operation,
-
                             literal: &input.literal,
                         },
                     )?;
                     match selection {
-                        DeliveryChoice::Waiting => Some("composer_busy"),
-                        DeliveryChoice::NoFit(reason) => Some(reason),
+                        DeliveryChoice::Waiting => Err("composer_busy"),
+                        DeliveryChoice::NoFit(reason) => Err(reason),
                         DeliveryChoice::PlainLimit(cause) => {
                             return Ok(Some(InputControlReply::Submission(
                                 SubmissionResult::rejected_before_write(cause),
@@ -2156,9 +2124,9 @@ impl InputCoordinator {
                                         selection.stages.len(),
                                     )? =>
                         {
-                            Some("delivery_budget_exhausted")
+                            Err("delivery_budget_exhausted")
                         }
-                        DeliveryChoice::Ready(_) => None,
+                        DeliveryChoice::Ready(selection) => Ok(selection),
                     }
                 }
             };
@@ -2167,38 +2135,41 @@ impl InputCoordinator {
                 kind: input.input_kind,
                 payload_digest: digest,
             };
-            if let Some(defer_reason) = defer_reason {
-                let reservation = with_database_deadline(conn, deadline, |conn| {
-                    self.validate_live(conn)?;
-                    storage::reserve_input_with_provenance(
-                        conn,
-                        &self.run.owner(),
-                        &new_input,
-                        storage::NewReservation {
-                            selection: None,
-                            defer_reason: Some(defer_reason),
-                        },
-                    )
-                })?;
-                let operation = match reservation {
-                    storage::InputReservation::Inserted(operation) => {
-                        self.queue.push_back(QueuedInput {
-                            receipt: operation.clone(),
-                            stalled: false,
-                            literal: input.literal,
-                            operation: composer_operation,
-                            attempt_deadline: None,
-                            obstacle: "delivery_budget_exhausted",
-                            head_since: None,
-                            too_small: defer_reason == "composer_too_small",
-                        });
-                        operation
-                    }
-                    storage::InputReservation::Existing(operation) => operation,
-                };
-                known_input_id = Some(operation.input_id);
-                return Ok(Some(InputControlReply::Submission(self.result(&operation))));
-            }
+            let selection = match admission {
+                Ok(selection) => selection,
+                Err(defer_reason) => {
+                    let reservation = with_database_deadline(conn, deadline, |conn| {
+                        self.validate_live(conn)?;
+                        storage::reserve_input_with_provenance(
+                            conn,
+                            &self.run.owner(),
+                            &new_input,
+                            storage::NewReservation {
+                                selection: None,
+                                defer_reason: Some(defer_reason),
+                            },
+                        )
+                    })?;
+                    let operation = match reservation {
+                        storage::InputReservation::Inserted(operation) => {
+                            self.queue.push_back(QueuedInput {
+                                receipt: operation.clone(),
+                                stalled: false,
+                                literal: input.literal,
+                                operation: composer_operation,
+                                attempt_deadline: None,
+                                obstacle: "delivery_budget_exhausted",
+                                head_since: None,
+                                too_small: defer_reason == "composer_too_small",
+                            });
+                            operation
+                        }
+                        storage::InputReservation::Existing(operation) => operation,
+                    };
+                    known_input_id = Some(operation.input_id);
+                    return Ok(Some(InputControlReply::Submission(self.result(&operation))));
+                }
+            };
             ensure(
                 self.operations.len() < RECEIPT_CACHE_CAPACITY,
                 "input receipt cache is at capacity",
@@ -2209,31 +2180,12 @@ impl InputCoordinator {
                 reason,
                 stages,
                 require_visible_literal,
-            } = match self.select_delivery(
-                observation,
-                ComposerInput {
-                    operation: composer_operation,
-
-                    literal: &input.literal,
-                },
-            )? {
-                DeliveryChoice::Ready(selection) => selection,
-                DeliveryChoice::PlainLimit(cause) => {
-                    return Ok(Some(InputControlReply::Submission(
-                        SubmissionResult::rejected_before_write(cause),
-                    )));
-                }
-                DeliveryChoice::Waiting | DeliveryChoice::NoFit(_) => {
-                    return Err(error(
-                        "a busy or unfitting composer queues the input before selection",
-                    ));
-                }
-            };
+            } = selection;
             self.pending = Some(PendingInput {
                 reservation: PendingReservation::Unreserved,
-                request: AttemptRequest::receipt(&new_input),
                 bytes: stages[0].clone(),
                 delivery: PendingDelivery::Composer(Box::new(ComposerDelivery {
+                    request: new_input,
                     method,
                     reason,
                     stages,
@@ -2383,23 +2335,11 @@ impl InputCoordinator {
             self.marker.observe(clock.now(), transport, &screen, None);
             return Ok(());
         }
-        let expected = self.marker.expected().map(|text| [text]);
-        let inspection = self.composer_reader.inspect_composer(
-            &screen,
-            ComposerContext {
-                source: ComposerSource::Member,
-                phase: if expected.is_some() {
-                    ComposerPhase::PreSubmit
-                } else {
-                    ComposerPhase::Admission
-                },
-                operation: ComposerOperation::Prompt,
-                fit_cols: screen.cols,
-                expected: expected.as_ref().map(|chunks| ExpectedComposer {
-                    chunks,
-                    require_visible_literal: true,
-                }),
-            },
+        let preview = Preview::inspect(
+            &self.composer_reader,
+            ComposerSource::Member,
+            screen,
+            self.marker.expected(),
         )?;
         let plan = self
             .services
@@ -2430,7 +2370,7 @@ impl InputCoordinator {
                 pty,
                 clock: clock.as_ref(),
             },
-            &inspection,
+            &preview,
             |literal| plan.plain_literal_allowed(literal),
             |tx| {
                 Self::validate_run_binding(tx, &self.run, &self.placement, &self.lock)?;
@@ -2714,26 +2654,21 @@ impl InputCoordinator {
         if (self.queue.is_empty() && !active_zero) || self.finalization.is_some() {
             return Ok(());
         }
-        let entries: Vec<i64> = self
-            .queue
-            .iter()
-            .map(|queued| queued.receipt.input_id)
-            .collect();
         let read = with_database_deadline(
             conn,
             self.services.clock.now() + DEFERRED_FINALIZATION,
             |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
-                let mut sweep = Vec::with_capacity(entries.len());
-                for input_id in &entries {
-                    sweep.push((*input_id, storage::get_input(&tx, *input_id)?.state));
-                }
+                let changed = storage::first_changed_queued_input(
+                    &tx,
+                    self.queue.iter().map(|queued| queued.receipt.input_id),
+                )?;
                 let target = self.deferred_target(&tx)?;
                 tx.commit()?;
-                Ok((sweep, target))
+                Ok((changed, target))
             },
         );
-        let (sweep, target) = match read {
+        let (changed, target) = match read {
             Ok(read) => read,
             Err(cause) if cause.transient_storage() => {
                 self.watch_head(observation);
@@ -2741,10 +2676,7 @@ impl InputCoordinator {
             }
             Err(cause) => return Err(cause),
         };
-        if let Some((input_id, state)) = sweep
-            .iter()
-            .find(|(_, state)| *state != storage::InputState::Ready)
-        {
+        if let Some((input_id, state)) = changed {
             self.input_fenced = true;
             self.deferred_failed = true;
             return Err(error(format!(
@@ -3117,13 +3049,13 @@ impl InputCoordinator {
         );
         self.pending = Some(PendingInput {
             reservation: PendingReservation::Installed(key),
-            request: AttemptRequest {
-                operation_key: head.receipt.operation_key.clone(),
-                kind: AttemptKind::receipt(head.receipt.kind),
-                payload_digest: head.receipt.payload_digest.clone(),
-            },
             bytes: stages[0].clone(),
             delivery: PendingDelivery::Composer(Box::new(ComposerDelivery {
+                request: storage::NewInput {
+                    operation_key: head.receipt.operation_key.clone(),
+                    kind: head.receipt.kind,
+                    payload_digest: head.receipt.payload_digest.clone(),
+                },
                 method,
                 reason,
                 stages,
@@ -3478,7 +3410,7 @@ impl InputCoordinator {
                     storage::reserve_input_with_provenance(
                         conn,
                         &self.run.owner(),
-                        &pending.request.new_input(),
+                        &composer.request,
                         storage::NewReservation {
                             selection: None,
                             defer_reason: Some(defer_reason),
@@ -3681,17 +3613,21 @@ impl InputCoordinator {
                 current == retained.operation && current.state() == storage::InputState::InProgress,
                 "input reservation changed before write",
             )?;
-            if let AttemptRecord::Receipt(stored) = &current {
-                ensure(
-                    stored.run_id == self.run.run_id
-                        && stored.operation_key == operation.request.operation_key
-                        && stored.payload_digest == operation.request.payload_digest
-                        && AttemptKind::receipt(stored.kind) == operation.request.kind,
-                    "input reservation changed before write",
-                )?;
-            }
-            if let Some(selection) = &operation.permission() {
-                self.validate_permission_association(&tx, selection)?;
+            match (&current, &operation.delivery) {
+                (AttemptRecord::Receipt(stored), PendingDelivery::Composer(composer)) => {
+                    let request = &composer.request;
+                    ensure(
+                        stored.run_id == self.run.run_id
+                            && stored.operation_key == request.operation_key
+                            && stored.payload_digest == request.payload_digest
+                            && stored.kind == request.kind,
+                        "input reservation changed before write",
+                    )?;
+                }
+                (AttemptRecord::PermissionAnswer, PendingDelivery::Permission(selection)) => {
+                    self.validate_permission_association(&tx, selection)?;
+                }
+                _ => return Err(error("input reservation changed before write")),
             }
             check_deadline(self.services.clock.now(), effective)?;
             tx.rollback().map_err(crate::error::CafleetError::from)
@@ -3817,7 +3753,7 @@ impl InputCoordinator {
         retained.attempt_available = false;
         retained.leased = true;
         Ok(Some(InputGuard {
-            retained: Some(retained),
+            retained,
             proof: Some(proof),
             deferred: self
                 .pending
@@ -4182,7 +4118,7 @@ impl InputCoordinator {
                     storage::reserve_input_with_provenance(
                         conn,
                         &self.run.owner(),
-                        &pending.request.new_input(),
+                        &composer.request,
                         reservation,
                     )
                 })?;
@@ -4480,7 +4416,7 @@ impl InputCoordinator {
             return Err(error("paste cleanup requires ordinary input"));
         };
         *closing = true;
-        retained.bytes = Arc::from(PASTE_CLOSE);
+        retained.bytes = pending.bytes.clone();
         retained.attempt_available = false;
         Ok(())
     }
@@ -4592,7 +4528,7 @@ impl InputCoordinator {
                 return Ok(None);
             }
         }
-        let bytes = self
+        let stage = self
             .pending
             .as_ref()
             .expect("armed pending input")
@@ -4607,17 +4543,10 @@ impl InputCoordinator {
             Err(CafleetError::DeadlineExceeded) if boundary.is_some() => return Ok(None),
             Err(cause) => return Err(cause),
         };
-        let before_stage = guard
-            .retained
-            .as_ref()
-            .expect("write guard retains its input")
-            .stage;
-        let before_count = guard
-            .retained
-            .as_ref()
-            .expect("write guard retains its input")
-            .written_bytes;
-        let write = transport.write_programmatic(pty, &bytes, &mut guard, write_deadline);
+        let before_stage = guard.retained.stage;
+        let before_count = guard.retained.written_bytes;
+        let bytes = guard.retained.selection.remaining(&stage)?;
+        let write = transport.write_programmatic(pty, bytes, &mut guard, write_deadline);
         if guard.deferred && matches!(write, Err(CafleetError::DeadlineExceeded)) {
             return Ok(None);
         }
@@ -4691,14 +4620,7 @@ impl InputCoordinator {
             composer.started = true;
         }
         if matches!(&write, Ok(ProgrammaticWrite::Partial { .. })) && literal_stage {
-            let next_bytes = self
-                .operations
-                .get(&id)
-                .expect("partial receipt remains")
-                .bytes
-                .clone();
             let pending = self.pending.as_mut().expect("partial literal remains");
-            pending.bytes = next_bytes;
             pending.phase = InputPhase::AwaitBeforeWrite;
             return Ok(None);
         }
@@ -5160,7 +5082,7 @@ impl InputCoordinator {
             .is_some();
         let mut guard = InputGuard {
             deferred,
-            retained: Some(retained),
+            retained,
             proof: None,
             deadline: effective,
             permit: GuardPermit::Fresh,
@@ -7083,7 +7005,9 @@ mod tests {
                         );
                         assert_eq!(host.transport.human_generation(), keyboard);
                         assert_eq!(host.transport.pointer_generation(), pointer);
+                        host.pty.fail_next = Some(io::ErrorKind::Interrupted);
                         until_written(host, 2000);
+                        assert_eq!(host.pty.offers[1], literal.as_bytes()[1000..]);
                         assert_eq!(host.pty.written, literal.as_bytes()[..2000]);
                         assert!(
                             host.coordinator
@@ -7095,6 +7019,7 @@ mod tests {
                                 .settle_until
                                 .is_none()
                         );
+                        host.pty.fail_next = Some(io::ErrorKind::WouldBlock);
                         let reply = finish(host, true);
                         assert_eq!(reply.status, SubmissionStatus::Accepted);
                         assert_eq!(host.pty.written, program(&literal, false));
@@ -7163,19 +7088,28 @@ mod tests {
             }
 
             #[test]
-            fn bracketed_framing_is_selected_only_while_mode_2004_is_enabled() {
-                for enabled in [false, true] {
+            fn bracketed_framing_follows_mode_changes_before_the_first_write() {
+                let cases = [("enable paste", true), ("disable paste", false)];
+                for (name, enabled) in cases {
                     with_catalog_host(
                         configured("bracketed_paste", Value::Null),
                         program(LITERAL, enabled),
                         |host| {
-                            if enabled {
+                            if !enabled {
                                 enable_paste(host);
                             }
                             start(host, "prompt:mode-selection", LITERAL);
+                            assert!(turn(host).is_none(), "{name}");
+                            let id = host.hooks.input_id();
+                            if enabled {
+                                enable_paste(host);
+                            } else {
+                                host.show([b"\x1b[?2004l".as_slice(), SCREEN].concat());
+                            }
                             let reply = finish(host, true);
-                            assert_eq!(reply.status, SubmissionStatus::Accepted);
-                            assert_eq!(host.pty.written, program(LITERAL, enabled));
+                            assert_eq!(reply.status, SubmissionStatus::Accepted, "{name}");
+                            assert_eq!(reply.input_id, Some(id), "{name}");
+                            assert_eq!(host.pty.written, program(LITERAL, enabled), "{name}");
                         },
                     );
                 }
@@ -7497,6 +7431,8 @@ mod tests {
                     until_written(host, LITERAL.len());
                     host.pty.short = Some(1);
                     let reply = finish(host, false);
+                    assert_eq!(reply.stage, SubmissionStage::Partial);
+                    assert_eq!(host.pty.written, [LITERAL.as_bytes(), b"k"].concat());
                     assert_eq!(reply.status, SubmissionStatus::Uncertain);
                     assert_eq!(
                         stored(host, &reply).stop_cause,
@@ -8769,28 +8705,28 @@ mod tests {
 
             #[test]
             fn queue_repeated_key_returns_its_queued_result_and_a_conflicting_digest_fails() {
+                use crate::runtime::input::tests::permission_inspection_contracts::input_rows;
+
                 with_permission_host(Duration::from_secs(5), |host| {
                     form(host);
-                    let id = queued(host, host.request("prompt:repeat"), "interaction_open");
-                    assert_eq!(
-                        queued(host, host.request("prompt:repeat"), "interaction_open"),
-                        id
-                    );
-                    let mut conflicting = host.request("prompt:repeat");
+                    let key = "prompt:repeat";
+                    let id = queued(host, host.request(key), "interaction_open");
+                    assert_eq!(queued(host, host.request(key), "interaction_open"), id);
+                    let mut conflicting = host.request(key);
                     let InputControlOperation::SubmitPrompt(input) = &mut conflicting.operation
                     else {
                         panic!("prompt request")
                     };
                     input.literal = "different literal".into();
-                    assert!(host.handle(conflicting).is_err());
-                    let count: i64 = host
-                        .fixture
-                        .conn
-                        .query_row("SELECT COUNT(*) FROM member_input_operations", [], |row| {
-                            row.get(0)
-                        })
-                        .unwrap();
-                    assert_eq!(count, 1);
+                    let Err(failure) = host.handle(conflicting) else {
+                        panic!("a conflicting digest must be rejected");
+                    };
+                    assert_eq!(
+                        failure.source.message(),
+                        "conflicting input operation key reuse"
+                    );
+                    assert_eq!(failure.context.input_id, Some(id));
+                    assert_eq!(input_rows(host), 1);
                 });
             }
 
@@ -9017,36 +8953,76 @@ mod tests {
             }
 
             #[test]
-            fn housekeeping_fails_loudly_and_fences_input_when_a_queued_receipt_changed_outside_the_runner_queue()
-             {
+            fn housekeeping_validates_the_whole_queue_before_fencing_on_the_first_change() {
+                use crate::broker::members::test_support::register;
+                use crate::broker::runtime::test_support::Fixture;
+                use crate::broker::runtime::test_support::create_run;
+
                 with_permission_host(Duration::from_secs(20), |host| {
                     form(host);
-                    let id = queued(host, host.request("prompt:changed"), "interaction_open");
-                    let owner = host.fixture.run.owner();
-                    storage::settle_zero_byte_deferred(
-                        &mut host.fixture.conn,
-                        &owner,
-                        id,
-                        storage::InputState::Ready,
-                        "target_inactive",
+                    queued(host, host.request("prompt:ready"), "interaction_open");
+                    let first = queued(host, host.request("prompt:first"), "interaction_open");
+                    let second = queued(host, host.request("prompt:second"), "interaction_open");
+                    let tail = queued(host, host.request("prompt:tail"), "interaction_open");
+                    let run = &host.fixture.run;
+                    let conn = &mut host.fixture.conn;
+                    let member = register(conn, run.fleet_id, "other", Some("%3"));
+                    let mut spec =
+                        Fixture::spec(conn, run.fleet_id, run.director_member_id, member);
+                    spec.launch_nonce = "b".repeat(64);
+                    let foreign = create_run(conn, &spec).unwrap();
+                    conn.execute(
+                        "UPDATE member_input_operations SET run_id=?1 WHERE input_id=?2",
+                        [foreign.run_id, tail],
                     )
                     .unwrap();
-                    let failure = host
-                        .coordinator
-                        .queue_housekeeping(&mut host.fixture.conn, &host.controller)
-                        .expect_err(
-                            "a queued receipt settled outside the runner is an invariant violation",
-                        );
-                    let expected =
-                        format!("queued input {id} changed to settled outside the runner queue");
-                    assert!(
-                        format!("{failure:?}").contains(&expected),
-                        "{failure:?} names {expected}"
+                    housekeep(host);
+                    for id in [first, second] {
+                        storage::settle_zero_byte_deferred(
+                            &mut host.fixture.conn,
+                            &host.fixture.run.owner(),
+                            id,
+                            storage::InputState::Ready,
+                            "target_inactive",
+                        )
+                        .unwrap();
+                    }
+                    let failure = |host: &mut Host| {
+                        host.coordinator
+                            .queue_housekeeping(&mut host.fixture.conn, &host.controller)
+                            .unwrap_err()
+                    };
+                    let cases = [
+                        (
+                            "UPDATE member_input_operations SET delivery_method='profile' WHERE input_id=?1",
+                            tail,
+                            "invalid stored value for member_input_operations.delivery_method: \
+                             a queued input has no selected method",
+                        ),
+                        (
+                            "UPDATE member_runs SET permission_argv_json='[0]' WHERE run_id=?1",
+                            foreign.run_id,
+                            "invalid stored value for member_runs.permission_argv_json: \
+                             string arguments required",
+                        ),
+                        (
+                            "DELETE FROM member_input_operations WHERE input_id=?1",
+                            tail,
+                            &format!("Input {tail} not found"),
+                        ),
+                    ];
+                    for (damage, id, expected) in cases {
+                        host.fixture.conn.execute(damage, [id]).unwrap();
+                        assert_eq!(failure(host).message(), expected, "{damage}");
+                        assert!(!host.coordinator.input_fenced, "{damage}");
+                    }
+                    host.coordinator.queue.pop_back().unwrap();
+                    assert_eq!(
+                        failure(host).message(),
+                        format!("queued input {first} changed to settled outside the runner queue")
                     );
-                    assert!(
-                        host.coordinator.input_fenced,
-                        "the violation fences ordinary input permanently"
-                    );
+                    assert!(host.coordinator.input_fenced);
+                    assert!(host.coordinator.deferred_failed());
                 });
             }
 
@@ -9487,25 +9463,8 @@ mod tests {
                 with_permission_host(Duration::from_secs(5), |host| {
                     form(host);
                     let id = queued(host, host.request("prompt:shutdown"), "interaction_open");
-                    host.coordinator.finish_pending_attempt();
-                    let settled = host.coordinator.fence(host.until).unwrap();
-                    assert_eq!(settled, vec![id]);
+                    assert_eq!(host.coordinator.fence(host.until).unwrap(), vec![id]);
                     assert_not_submitted(host, id, "runner_stopped");
-                    for input_id in settled {
-                        host.controller.publish_delivery_result(
-                            storage::input_delivery_result_cause(
-                                input_id,
-                                SubmissionStage::ZeroBytes.as_str(),
-                                None,
-                            ),
-                        );
-                    }
-                    host.drain();
-                    assert_eq!(
-                        result_events(host, id),
-                        1,
-                        "the shutdown settlement publishes its deferred result"
-                    );
                     assert!(host.pty.offers.is_empty());
                     close(host);
                     for _ in 0..10 {
@@ -9516,7 +9475,6 @@ mod tests {
                         host.pty.offers.is_empty(),
                         "a stopped queue is never replayed"
                     );
-                    assert_eq!(result_events(host, id), 1, "the result is published once");
                 });
             }
 
@@ -9524,26 +9482,17 @@ mod tests {
             fn queue_head_settles_target_changed_for_a_moved_placement_and_target_inactive_for_a_deregistered_member()
              {
                 with_permission_host(Duration::from_secs(60), |host| {
-                    form(host);
-                    let id = queued(host, host.request("prompt:moved"), "interaction_open");
-                    host.fixture
-                        .conn
-                        .execute(
-                            "UPDATE member_placements SET mux_session='foreign-session' WHERE member_id=?1",
-                            [host.fixture.run.member_id],
-                        )
-                        .unwrap();
-                    close(host);
+                    let id = queued_for_a_moved_target(host);
                     turns_until(host, |host| settled(host, id));
+                    assert_not_submitted(host, id, "target_changed");
                     assert!(host.pty.offers.is_empty(), "{:?}", host.pty.offers);
-                    let input = row(host, id);
-                    assert_eq!(
-                        input.disposition,
-                        Some(storage::InputDisposition::NotSubmitted)
-                    );
-                    assert_eq!(input.delivery_reason.as_deref(), Some("target_changed"));
                 });
                 with_permission_host(Duration::from_secs(60), |host| {
+                    form(host);
+                    let id = queued(host, host.request("prompt:inactive"), "interaction_open");
+                    close(host);
+                    turns_until(host, |host| host.coordinator.active_deferred().is_some());
+                    assert!(host.coordinator.queue.is_empty());
                     host.fixture
                         .conn
                         .execute(
@@ -9551,12 +9500,9 @@ mod tests {
                             [host.fixture.run.member_id],
                         )
                         .unwrap();
-                    assert_eq!(
-                        host.coordinator
-                            .deferred_target(&host.fixture.conn)
-                            .unwrap(),
-                        Some("target_inactive")
-                    );
+                    housekeep(host);
+                    assert_not_submitted(host, id, "target_inactive");
+                    assert!(host.pty.offers.is_empty());
                 });
             }
 
@@ -9747,25 +9693,6 @@ mod tests {
                 });
             }
 
-            /// Applies the runner's orderly shutdown order: settle and publish the fenced results.
-            fn shut_down(host: &mut Host) -> Vec<i64> {
-                host.coordinator.finish_pending_attempt();
-                let settled = host.coordinator.fence(host.until).unwrap();
-                for (input_id, stage, cause) in storage::unpublished_delivery_results(
-                    &host.fixture.conn,
-                    host.fixture.run.run_id,
-                )
-                .unwrap()
-                {
-                    host.controller
-                        .publish_delivery_result(storage::input_delivery_result_cause(
-                            input_id, stage, cause,
-                        ));
-                }
-                host.drain();
-                settled
-            }
-
             #[test]
             fn queue_orderly_shutdown_settles_an_active_deferred_attempt_by_its_written_bytes() {
                 for written in [false, true] {
@@ -9785,7 +9712,7 @@ mod tests {
                             assert!(host.pty.offers.is_empty());
                         }
                         assert_eq!(row(host, id).state, storage::InputState::InProgress);
-                        assert_eq!(shut_down(host), vec![id], "written={written}");
+                        assert_eq!(host.coordinator.fence(host.until).unwrap(), vec![id]);
                         let input = row(host, id);
                         if written {
                             assert_eq!(input.state, storage::InputState::Uncertain);
@@ -9794,15 +9721,9 @@ mod tests {
                                 Some(storage::StopCause::RunnerStopped),
                                 "fence records runner_stopped for a written deferred attempt"
                             );
-                            assert_eq!(
-                                result_cause(host, id),
-                                Some(serde_json::json!({"kind": "runner_stopped"}))
-                            );
                         } else {
                             assert_not_submitted(host, id, "runner_stopped");
-                            assert_eq!(result_cause(host, id), None);
                         }
-                        assert_eq!(result_events(host, id), 1, "written={written}");
                     });
                 }
             }
@@ -11260,9 +11181,10 @@ mod tests {
                         .pending
                         .as_ref()
                         .expect("actual pending writer");
+                    let request = &pending.composer().expect("ordinary pending input").request;
                     (
-                        pending.request.operation_key.clone(),
-                        pending.request.payload_digest.clone(),
+                        request.operation_key.clone(),
+                        request.payload_digest.clone(),
                         pending.bytes.to_vec(),
                         pending.deadline,
                         pending.phase,
@@ -11734,6 +11656,26 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
         use std::sync::atomic::Ordering;
         use std::time::Duration;
+
+        #[test]
+        fn inspection_association_binds_the_loaded_view_to_the_requested_event_id() {
+            let mut fixture = storage::test_support::Fixture::new();
+            let owner = fixture.activate();
+            let opened = fixture.open(&owner);
+            let mut input = PermissionInspectInput {
+                event_id: opened.event_id,
+                interaction_id: opened.interaction_id.unwrap(),
+                director_member_id: fixture.director,
+            };
+            let view = inspection_association(&fixture.conn, &fixture.run, &input).unwrap();
+            input.event_id += 1;
+            let error = validate_inspection_association(&fixture.conn, &fixture.run, &input, &view)
+                .unwrap_err();
+            assert_eq!(
+                error.message(),
+                "permission inspection current event/interaction/message mismatch"
+            );
+        }
 
         struct Tokens {
             calls: Arc<AtomicUsize>,
@@ -12374,13 +12316,10 @@ mod tests {
         use crate::broker::runtime::PermissionDecision;
         use crate::coding_agent::catalog::AnswerKey;
         use crate::coding_agent::catalog::test_support::inspection_fixture_definition;
-        use crate::runtime::ByteInput;
         use crate::runtime::PermissionInspection;
         use crate::runtime::PermissionRespondInput;
         use crate::runtime::PermissionResponseResult;
-        use crate::runtime::TerminalSize;
         use crate::runtime::input::tests::ordinary_prompt::support::Host;
-        use crate::runtime::input::tests::ordinary_prompt::support::Pty;
         use crate::runtime::input::tests::permission_inspection_contracts::form;
         use crate::runtime::input::tests::permission_inspection_contracts::input_rows;
         use crate::runtime::input::tests::permission_inspection_contracts::inspect;
@@ -12857,56 +12796,10 @@ mod tests {
             assert_eq!(h.pty.offers, vec![b"y".to_vec()]);
         }
 
-        struct StageIo<'a> {
-            inner: &'a mut Pty,
-            fault: Option<io::ErrorKind>,
-        }
-        impl ByteInput for StageIo<'_> {
-            fn try_read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-                self.inner.try_read(bytes)
-            }
-        }
-        impl PtyIo for StageIo<'_> {
-            fn try_write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                if let Some(kind) = self.fault.take() {
-                    assert!(!bytes.is_empty());
-                    self.inner.offers.push(bytes.to_vec());
-                    return Err(kind.into());
-                }
-                self.inner.try_write(bytes)
-            }
-            fn resize(&mut self, size: TerminalSize) -> Result<()> {
-                self.inner.resize(size)
-            }
-            fn close(&mut self) -> Result<()> {
-                self.inner.close()
-            }
-        }
-        fn pending_syscall(h: &mut Host, kind: io::ErrorKind) {
-            h.drain();
-            let mut io = StageIo {
-                inner: &mut h.pty,
-                fault: Some(kind),
-            };
-            let result = h.coordinator.advance(
-                &mut h.fixture.conn,
-                &mut h.transport,
-                &mut h.human,
-                &mut io,
-                &h.controller,
-                h.until,
-            );
-            assert!(
-                io.fault.is_none(),
-                "real selected-stage PtyIo call consumes this fault"
-            );
-            assert!(result.unwrap().is_none());
-        }
-
         #[test]
         fn permission_response_later_pending_preserves_partial_and_retries_only_untouched_stage() {
             with_inspection(|h, _, _| {
-                let (_, _, id) = admitted(h);
+                let (_, input, id) = admitted(h);
                 first_stage(h, id);
                 let original = h.coordinator.pending.as_ref().unwrap().deadline;
                 for (index, kind) in [io::ErrorKind::WouldBlock, io::ErrorKind::Interrupted]
@@ -12914,7 +12807,10 @@ mod tests {
                     .enumerate()
                 {
                     arm_stage(h, index + 2);
-                    pending_syscall(h, kind);
+                    h.drain();
+                    h.pty.fail_next = Some(kind);
+                    assert!(h.advance().is_none());
+                    assert!(h.pty.fail_next.is_none());
                     let point = h.coordinator.retained_checkpoint(id).unwrap();
                     assert_eq!(
                         (point.stage, point.written_bytes),
@@ -12929,9 +12825,16 @@ mod tests {
                         "consumed guard requires a new real drain"
                     );
                 }
+                let context = h.coordinator.input_context();
+                assert_eq!(context.interaction_id, Some(input.interaction_id));
+                assert_eq!(context.input_id, None);
+                assert_eq!(context.operation_key, None);
                 arm_stage(h, 4);
                 h.drain();
                 let result = response(h.advance().expect("last untouched stage completes"));
+                assert_eq!(result.interaction_id, input.interaction_id);
+                assert_eq!(result.submission.delivery, None);
+                assert_eq!(input_rows(h), 0);
                 assert_eq!(
                     (result.submission.status, result.submission.stage),
                     (SubmissionStatus::Accepted, SubmissionStage::Submitted)
@@ -13017,6 +12920,7 @@ mod tests {
                     (SubmissionStatus::Uncertain, SubmissionStage::Partial, None)
                 );
                 assert_eq!(h.pty.offers, vec![b"y".to_vec(), b"ok".to_vec()]);
+                assert_eq!(result.submission.reason.as_deref(), Some("short_write"));
                 assert!(h.try_advance().unwrap().is_none());
                 assert_eq!(h.pty.offers.len(), 2);
             });
@@ -13355,33 +13259,8 @@ mod tests {
                     h.drain();
                     let answered = response(h.advance().expect("the first answer completes"));
                     assert_eq!(answered.submission.status, SubmissionStatus::Accepted);
-                    let offers = h.pty.offers.clone();
-                    let second = keyed_command(h, &inspected, choice("later"));
-                    let mut replies = Vec::new();
-                    match h.respond(&second) {
-                        Err(_) => {}
-                        Ok(Some(reply)) => replies.push(response(reply)),
-                        Ok(None) => {
-                            for _ in 0..16 {
-                                h.drain();
-                                match h.try_advance() {
-                                    Err(_) => break,
-                                    Ok(Some(reply)) => {
-                                        replies.push(response(reply));
-                                        break;
-                                    }
-                                    Ok(None) => {}
-                                }
-                            }
-                        }
-                    }
-                    assert!(
-                        replies
-                            .iter()
-                            .all(|reply| reply.submission.status != SubmissionStatus::Accepted),
-                        "the episode accepts one answer"
-                    );
-                    assert_eq!(h.pty.offers, offers, "the second answer writes no byte");
+                    assert_eq!(h.pty.offers, [b"3".to_vec()]);
+                    rejected(h, &first, "an answer was already sent for this episode");
                 });
             }
 
@@ -13421,10 +13300,11 @@ mod tests {
 
             fn rejected(h: &mut Host, input: &PermissionRespondInput, reason: &str) {
                 let before = input_rows(h);
+                let offers = h.pty.offers.clone();
                 let result = response(
                     h.respond(input)
                         .unwrap()
-                        .expect("an answer-kind mismatch replies at once"),
+                        .expect("a rejected answer replies at once"),
                 );
                 assert_eq!(
                     (
@@ -13437,7 +13317,7 @@ mod tests {
                 assert_eq!(result.submission.reason.as_deref(), Some(reason));
                 assert_eq!(result.key, input.key);
                 assert_eq!(input_rows(h), before, "a rejection reserves nothing");
-                assert!(h.pty.offers.is_empty(), "a rejection writes no byte");
+                assert_eq!(h.pty.offers, offers, "a rejection writes no byte");
             }
 
             #[test]

@@ -51,7 +51,7 @@ pub(crate) fn input_operation(row: &crate::broker::runtime::InputOperation) -> V
         "kind":row.kind.as_str(),"payload_digest":row.payload_digest,"state":row.state.as_str(),
         "created_at":row.created_at,"updated_at":row.updated_at,
         "disposition":row.disposition.map(|disposition| disposition.as_str()),"evidence_ref":row.evidence_ref,
-        "delivery":row.delivery().to_json(),"deferred_at":row.deferred_at,"defer_reason":row.defer_reason,
+        "delivery":row.delivery(),"deferred_at":row.deferred_at,"defer_reason":row.defer_reason,
         "stop_cause":row.stop_cause.map(|cause| cause.as_str())}})
 }
 
@@ -86,7 +86,7 @@ pub(crate) fn member_prompt(
     delivery: &crate::broker::runtime::DeliveryProjection,
 ) -> Value {
     json!({"member_id":member_id,"pane_id":pane_id,"text":text,"input_id":input_id,
-        "delivery":delivery.to_json()})
+        "delivery":delivery})
 }
 
 pub(crate) fn member_exec(
@@ -99,13 +99,19 @@ pub(crate) fn member_exec(
 ) -> Value {
     json!({"member_id":member_id,"pane_id":pane_id,"coding_agent":coding_agent,"command":command,
         "dispatched":delivery.status == crate::broker::runtime::DeliveryStatus::Submitted,
-        "input_id":input_id,"delivery":delivery.to_json()})
+        "input_id":input_id,"delivery":delivery})
 }
 
-pub(crate) fn member_capture(capture: &crate::cli::MemberCapture) -> Value {
-    let snapshot = &capture.snapshot;
-    json!({"member_id":capture.member_id,"pane_id":capture.pane_id,"lines":capture.lines,
-        "content":snapshot.content,"captured_at":snapshot.captured_at,"content_sha256":snapshot.content_sha256})
+pub(crate) fn member_capture(
+    member_id: i64,
+    pane_id: &str,
+    lines: i64,
+    content: &str,
+    captured_at: &str,
+    content_sha256: &str,
+) -> Value {
+    json!({"member_id":member_id,"pane_id":pane_id,"lines":lines,
+        "content":content,"captured_at":captured_at,"content_sha256":content_sha256})
 }
 
 pub(crate) fn fleet(row: &FleetRecord) -> Value {
@@ -133,21 +139,11 @@ pub(crate) fn deleted_fleet(row: &DeletedFleet) -> Value {
 }
 
 pub(crate) fn permission_response_result(row: &crate::runtime::PermissionResponseResult) -> Value {
-    json!({"response":{"status":row.submission.status.as_str(),"member_id":row.member_id,
-        "run_id":row.run_id,"owner_epoch":row.owner_epoch,"interaction_id":row.interaction_id,"event_id":row.event_id,
-        "decision":row.key.decision(),"choice":row.key.choice(),"stage":row.submission.stage.as_str(),
-        "output_seq":row.submission.output_seq,"reason":row.submission.reason}})
+    json!({"response":row})
 }
 
 pub(crate) fn permission_inspection(row: &crate::runtime::PermissionInspection) -> Value {
-    json!({"request":{"event_id":row.event_id,"message_id":row.message_id,"member_id":row.member_id,"fleet_id":row.fleet_id,
-        "director_member_id":row.director_member_id,"run_id":row.run_id,"owner_epoch":row.owner_epoch,
-        "interaction_id":row.interaction_id,"episode_seq":row.episode_seq,"classification":row.classification,
-        "visibility":row.visibility,"backend":row.backend,"native_version":row.native_version,
-        "answer_rule_id":row.answer_rule_id,"answer_capability":row.answer_capability,
-        "capability_reason":row.capability_reason,"supported_decisions":row.supported_decisions,
-        "supported_choices":row.supported_choices,"request_token":row.request_token,
-        "output_seq":row.output_seq,"evidence":row.evidence,"missing_evidence":row.missing_evidence}})
+    json!({"request":row})
 }
 
 #[cfg(test)]
@@ -204,7 +200,6 @@ mod tests {
         use crate::broker::runtime::DeliveryProjection;
         use crate::broker::runtime::DeliveryStatus;
         use crate::broker::runtime::test_support::assert_key_order;
-        use serde_json::Value;
         use serde_json::json;
 
         fn projection(
@@ -219,8 +214,9 @@ mod tests {
             }
         }
 
-        fn cases() -> [(bool, Option<i64>, DeliveryProjection, Value); 6] {
-            [
+        #[test]
+        fn prompt_and_exec_outcomes_append_delivery_and_dispatch_only_on_submission() {
+            let cases = [
                 (
                     true,
                     Some(5),
@@ -253,24 +249,8 @@ mod tests {
                     ),
                     json!({"status":"uncertain","method":"fallback","reason":"submission_plan_unavailable"}),
                 ),
-                (
-                    false,
-                    None,
-                    projection(DeliveryStatus::NotApplicable, None, Some("director_stdout")),
-                    json!({"status":"not_applicable","method":null,"reason":"director_stdout"}),
-                ),
-                (
-                    false,
-                    None,
-                    projection(DeliveryStatus::NotApplicable, None, Some("self_send")),
-                    json!({"status":"not_applicable","method":null,"reason":"self_send"}),
-                ),
-            ]
-        }
-
-        #[test]
-        fn prompt_and_exec_outcomes_append_delivery_and_dispatch_only_on_submission() {
-            for (_, input_id, delivery, expected) in cases().into_iter().take(4) {
+            ];
+            for (dispatched, input_id, delivery, expected) in cases {
                 let prompt =
                     crate::output::json::member_prompt(7, "%2", "do it", input_id, &delivery);
                 assert_key_order(
@@ -279,7 +259,8 @@ mod tests {
                 );
                 assert_eq!(
                     prompt,
-                    json!({"member_id":7,"pane_id":"%2","text":"do it","input_id":input_id,"delivery":expected})
+                    json!({"member_id":7,"pane_id":"%2","text":"do it","input_id":input_id,"delivery":expected}),
+                    "{expected}"
                 );
                 let exec = crate::output::json::member_exec(
                     7, "%2", "codex", "ls -l", input_id, &delivery,
@@ -297,11 +278,14 @@ mod tests {
                     ],
                 );
                 assert_eq!(
-                    exec["dispatched"],
-                    delivery.status == DeliveryStatus::Submitted,
+                    exec,
+                    json!({"member_id":7,"pane_id":"%2","coding_agent":"codex","command":"ls -l",
+                        "dispatched":dispatched,"input_id":input_id,"delivery":expected}),
                     "{expected}"
                 );
-                assert_eq!(exec["delivery"], expected);
+                for output in [&prompt, &exec] {
+                    assert_key_order(&output["delivery"], &["status", "method", "reason"]);
+                }
             }
         }
     }

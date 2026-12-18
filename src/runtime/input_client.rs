@@ -789,33 +789,29 @@ pub(super) fn validate_respond(input: &PermissionRespondInput) -> Result<()> {
     validate_request_token(&input.request_token)
 }
 fn selected_run(conn: &Connection, run_id: i64) -> Result<RunRecord> {
-    selected_run_reporting(conn, run_id, "member_runs.database_identity_json")
-}
-fn selected_run_reporting(conn: &Connection, run_id: i64, field: &str) -> Result<RunRecord> {
     let identity = storage::database_identity(conn)?;
     let run = storage::get_run(conn, run_id)?;
     if identity != run.database_identity_json {
         return Err(CafleetError::InvalidStoredValue {
-            field: field.into(),
+            field: "member_runs.database_identity_json".into(),
             value: "selected database identity mismatch".into(),
         });
     }
     Ok(run)
 }
-fn association(
+fn response_association(
     conn: &Connection,
     run: &RunRecord,
-    interaction_id: i64,
-    event_id: i64,
-    director: i64,
-) -> Result<()> {
-    let view = storage::get_event(conn, event_id)?;
+    input: &PermissionRespondInput,
+) -> Result<RuntimeEventView> {
+    let view = storage::get_event(conn, input.event_id)?;
     ensure(
-        view.event.run_id == run.run_id
-            && view.event.interaction_id == Some(interaction_id)
+        view.event.event_id == input.event_id
+            && view.event.run_id == run.run_id
+            && view.event.interaction_id == Some(input.interaction_id)
             && view.event.kind == RuntimeEventKind::InteractionOpened
             && view.event.notification_state == NotificationState::Inbox
-            && director == run.director_member_id
+            && input.director_member_id == run.director_member_id
             && view.interaction.as_ref().is_some_and(|value| {
                 matches!(
                     value.classification,
@@ -823,7 +819,8 @@ fn association(
                 )
             }),
         "permission run/event/interaction/Director association mismatch",
-    )
+    )?;
+    Ok(view)
 }
 
 fn response_context(input: &PermissionRespondInput) -> InputContext {
@@ -844,19 +841,17 @@ fn prepare_response(
     with_database_budget(conn, deadline, |conn| {
         let tx = conn.transaction()?;
         let run = selected_run(&tx, input.expected_run_id)?;
-        association(
-            &tx,
-            &run,
-            input.interaction_id,
-            input.event_id,
-            input.director_member_id,
-        )?;
+        let original = response_association(&tx, &run, input)?;
         ensure(
             input.expected_owner_epoch == run.owner_epoch,
             "permission owner epoch changed",
         )?;
-        let original =
-            crate::runtime::input::inspection_association(&tx, &run, &input.inspection())?;
+        crate::runtime::input::validate_inspection_association(
+            &tx,
+            &run,
+            &input.inspection(),
+            &original,
+        )?;
         deadline.remaining_at(clock.now())?;
         tx.commit()?;
         Ok((run, original))
@@ -930,13 +925,7 @@ pub(crate) fn respond_permission_with_host(
             let tx = conn.transaction()?;
             held.validate_binding(&settings.database_url, &placement)?;
             validate_submission_target(&tx, settings, &run, &placement)?;
-            association(
-                &tx,
-                &run,
-                input.interaction_id,
-                input.event_id,
-                input.director_member_id,
-            )?;
+            response_association(&tx, &run, input)?;
             deadline.remaining_at(clock.now())?;
             tx.commit().map_err(crate::error::CafleetError::from)
         })?;
@@ -990,15 +979,11 @@ fn inspect_permission_with_host(
                 CafleetError::App(format!("Interaction {} not found", input.interaction_id))
             })?;
             let view = storage::get_event(&tx, input.event_id)?;
-            let run = selected_run_reporting(
-                &tx,
-                view.event.run_id,
-                "member_runs.database_identity_json",
-            )?;
+            let run = selected_run(&tx, view.event.run_id)?;
             context.run_id = Some(run.run_id);
             let placement = permission_placement(&tx, &run)?;
             validate_submission_target(&tx, settings, &run, &placement)?;
-            let view = crate::runtime::input::inspection_association(&tx, &run, input)?;
+            crate::runtime::input::validate_inspection_association(&tx, &run, input, &view)?;
             deadline.remaining_at(clock.now())?;
             tx.commit()?;
             Ok((run, placement, view))
@@ -1802,16 +1787,20 @@ mod tests {
             assert_ne!(before, after);
             assert_eq!(after, replacement_sender);
         }));
-        assert!(
-            inspect_permission_with_host(
-                &mut fixture.fixture.conn,
-                &settings,
-                &request,
-                Deadline::until(outer),
-                &mut changed
-            )
-            .is_err()
-        );
+        let Err(failure) = inspect_permission_with_host(
+            &mut fixture.fixture.conn,
+            &settings,
+            &request,
+            Deadline::until(outer),
+            &mut changed,
+        ) else {
+            panic!("inspection accepted a replacement sender")
+        };
+        assert!(matches!(
+            failure.source,
+            CafleetError::InvalidStoredValue { field, value }
+                if field == "message_id" && value == "event/message association mismatch"
+        ));
         assert_eq!(
             changed.calls,
             [1, 1, 0],
@@ -1858,6 +1847,7 @@ mod tests {
 
     enum ReplyMode {
         Live,
+        ClosingAnswer,
         UnknownId,
         Disconnected,
     }
@@ -2010,6 +2000,36 @@ mod tests {
                     InputState::Settled,
                     "Retire follows the committed durable reread"
                 );
+            }
+            if matches!(self.reply, ReplyMode::ClosingAnswer) {
+                let InputControlOperation::PermissionRespond(input) = &request.operation else {
+                    panic!("closing answer requires a permission response")
+                };
+                let mut conn = crate::db::connect(&self.settings.database_url)?;
+                storage::persist_transition(
+                    &mut conn,
+                    &run.owner(),
+                    &storage::test_support::closure(run.run_id, 2, 1),
+                    PersistenceMode::Live,
+                )?;
+                return Ok(InputControlReply::PermissionResponse(
+                    PermissionResponseResult {
+                        member_id: run.member_id,
+                        run_id: run.run_id,
+                        owner_epoch: run.owner_epoch,
+                        event_id: input.event_id,
+                        interaction_id: input.interaction_id,
+                        key: input.key.clone(),
+                        submission: SubmissionResult {
+                            status: SubmissionStatus::Accepted,
+                            stage: SubmissionStage::Submitted,
+                            input_id: None,
+                            output_seq: Some(1),
+                            reason: None,
+                            delivery: None,
+                        },
+                    },
+                ));
             }
             if matches!(self.reply, ReplyMode::UnknownId) {
                 return Ok(InputControlReply::Submission(SubmissionResult {
@@ -3454,9 +3474,11 @@ mod tests {
     }
 
     mod permission_history {
+        use crate::coding_agent::catalog::AnswerKey;
         use crate::config::Settings;
         use crate::error::CafleetError;
         use crate::runtime::input_client::test_support::*;
+        use crate::runtime::input_client::tests::*;
         use crate::time::Deadline;
         use rusqlite::Connection;
         use std::time::Duration;
@@ -3509,9 +3531,8 @@ mod tests {
             }
 
             #[test]
-            fn permission_inspect_reports_a_missing_interaction_before_event_run_or_identity_checks()
-             {
-                let case = Case::new();
+            fn permission_inspect_checks_interaction_first_and_response_checks_run_first() {
+                let mut case = Case::new();
                 let (event_id, interaction_id) = opened(&case);
                 let director = case.fixture.run.director_member_id;
                 let missing = interaction_id + 1000;
@@ -3528,6 +3549,63 @@ mod tests {
                     );
                     assert_eq!(error.exit_code(), 1);
                 }
+
+                let run = &case.fixture.run;
+                let mut input = PermissionRespondInput {
+                    event_id: event_id + 1000,
+                    interaction_id: missing,
+                    director_member_id: director,
+                    expected_run_id: run.run_id + 1000,
+                    expected_owner_epoch: run.owner_epoch + 1,
+                    request_token: "a".repeat(64),
+                    key: AnswerKey::Decision(PermissionDecision::Deny),
+                };
+                let clock = crate::time::test_support::TestClock::starting_at(Instant::now());
+                let refusal = |conn: &mut Connection, input: &PermissionRespondInput| {
+                    prepare_response(conn, input, Deadline::new(), &clock)
+                        .unwrap_err()
+                        .message()
+                        .into_owned()
+                };
+                assert_eq!(
+                    refusal(&mut conn, &input),
+                    format!("Run {} not found", input.expected_run_id)
+                );
+                input.expected_run_id = run.run_id;
+                assert_eq!(
+                    refusal(&mut conn, &input),
+                    "invalid stored value for member_runs.database_identity_json: selected database identity mismatch"
+                );
+                input.event_id = event_id;
+                assert_eq!(
+                    refusal(&mut case.fixture.conn, &input),
+                    "permission run/event/interaction/Director association mismatch"
+                );
+                input.interaction_id = interaction_id;
+                assert_eq!(
+                    refusal(&mut case.fixture.conn, &input),
+                    "permission owner epoch changed"
+                );
+                input.expected_owner_epoch = run.owner_epoch;
+                let placement = member_placement(&case.fixture.conn, run);
+                let deadline = Deadline::new();
+                let mut host = SocketHost::new(&case.settings, &placement, deadline.instant());
+                host.reply = ReplyMode::ClosingAnswer;
+                host.health_reply = Some(serde_json::json!({
+                    "identity": ControlIdentity::from_run(run),
+                    "runner": ProcessIdentity::current().unwrap(),
+                    "child": null,
+                    "output_seq": 1,
+                }));
+                let reply = respond_permission_with_host(
+                    &mut case.fixture.conn,
+                    &case.settings,
+                    &input,
+                    deadline,
+                    &mut host,
+                )
+                .unwrap();
+                assert_eq!(reply.submission.status, SubmissionStatus::Accepted);
             }
 
             #[test]

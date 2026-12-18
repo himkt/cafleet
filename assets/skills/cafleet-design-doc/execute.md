@@ -4,6 +4,8 @@
 
 Own correctness against the specification, arbitration, Git operations, user communication and lifecycle under the [Director guide](../cafleet/director.md). Preserve host permissions, user scope, prior decisions and stop requests. Assign bounded paths, shared interfaces, checks and evidence destinations. Disclose member replacements and their handoffs.
 
+For every execute commit recover file details with `git status`, `git diff --stat <base>..HEAD`, `git log <base>..HEAD --name-only` and `git diff <base>..HEAD -- <pattern>`.
+
 ### Prepare the work
 
 1. Start from an approved design. Use the explicit document, the named task folder's `design-doc.md` or the sole Approved design under the design-doc root. Ask the user when several match and report an error when none do. Resolve [BASE](guidelines.md#task-scope-resolution) before writes.
@@ -16,20 +18,15 @@ Code work uses a [Programmer](#programmer) for source and a [Tester](#tester) fo
 
 ### Spawn delta
 
-Read the selected roles and follow the [Spawn protocol](../cafleet/director.md#spawn-protocol). Use the [canonical spawn skeleton](../cafleet/director.md#canonical-spawn-prompt-skeleton). Set ROLE TITLE to `the <Role>` and TEAM NAME to `design document execution`. Set the absolute role path to the installed `cafleet-design-doc/execute.md` and ROLE HEADING to the exact role heading listed below.
-
-Set CAFleet load purpose to `for communication with the Director` and EXTRA SKILL LOADS to `- cafleet-design-doc — [INSERT absolute cafleet-design-doc/SKILL.md path]`. Pass BASE when available, owned paths and checks. Begin context with `DESIGN DOCUMENT: [INSERT absolute design-doc path]` and render each remaining labeled input on its own line and the start cue verbatim.
+Apply [Dispatch](SKILL.md#dispatch) with TEAM NAME `design document execution` and role file `cafleet-design-doc/execute.md`. Pass BASE when available, owned paths and checks. Begin context with `DESIGN DOCUMENT: [INSERT absolute design-doc path]`.
 
 Before verification, authorize a hidden evidence file beneath writable BASE and pass its absolute path to the Verifier and fresh Reviewer. Without writable BASE, use the [broker evidence handoff](SKILL.md#payload-exemptions).
 
 | Role | Further context lines | Start cue |
 |---|---|---|
-| Programmer | `TEAM COMPOSITION: [INSERT composition and owned paths]` | `Read the design document and wait for the Director to assign your first step.` |
-| Tester | `TEAM COMPOSITION: [INSERT composition and owned paths]` | `Read the design document and wait for the Director to assign your first step.` |
+| Programmer or Tester | `TEAM COMPOSITION: [INSERT composition and owned paths]` | `Read the design document and wait for the Director to assign your first step.` |
 | Verifier | `EVIDENCE DESTINATION: [INSERT authorized absolute path or broker handoff]` | `Read the design document, perform tool discovery and send your tool inventory to the Director.` |
 | Reviewer | `BASE BRANCH: [INSERT base branch name]` and `VERIFICATION EVIDENCE: [INSERT absolute path or message ID and sanitized content]` | `Wait for the Director's ready (doc) to start the review.` |
-
-Render each applicable constraint verbatim on its own line, in the order shown:
 
 | Applies to | Constraint |
 |---|---|
@@ -39,7 +36,6 @@ Render each applicable constraint verbatim on its own line, in the order shown:
 | Reviewer | `IMPORTANT: Your only edits are COMMENT(reviewer) markers; do NOT edit code or commit.` |
 | Programmer, Tester and Verifier | `IMPORTANT: If blocked, send a message to the Director immediately instead of assuming.` |
 | All roles | `IMPORTANT: For every Bash command, follow the member Bash protocol in the cafleet skill (its SKILL.md Member section, including Reconsider, then route), which you load at startup.` |
-| All roles | `Use the CAFleet receive rules and act on messages from the Director.` |
 
 ### Per-step TDD cycle
 
@@ -122,8 +118,7 @@ On `ready (doc)` or `ready (<step pointer>)`, read the criteria, relevant implem
 
 Follow [member startup](SKILL.md#member-startup). Work from fresh context. On `ready (doc)`, read the design, the full `git diff <base-branch>...HEAD` with `BASE BRANCH` from your prompt, and the supplied `VERIFICATION EVIDENCE` path or sanitized content and message ID. Trace each required criterion to its command, result and observation. Verify claims with host validation and other read-only checks.
 
-Review specification and task compliance, code quality under host rules and test adequacy against regressions. Your only edits are [tagged reviewer markers](SKILL.md#commentrole-marker), at source lines for code findings or design headings for specification findings. State what should change in each marker.
+Review specification and task compliance, code quality under host rules and test adequacy against regressions. Limit edits to markers at source lines for code findings or design headings for specification findings. Report each pass using [Reviewer outcomes](SKILL.md#reviewer-outcomes).
 
-- Send `complete (doc) — N issues` after placing N markers or `approved (doc)` when substantive issues are resolved. Treat style preferences as nonblocking.
 - If review cannot proceed, such as with an empty diff or ambiguous base, write a doc-top `COMMENT(reviewer)` and send `blocked (doc)`.
 - Re-review when the Director routes committed fixes with `ready (doc)`. For disputed findings routed with `ready (<pointer>)`, act on the Director's arbitration marker and reply `addressed (<pointer>)`.

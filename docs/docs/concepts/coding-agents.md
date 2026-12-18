@@ -13,35 +13,35 @@ Plain `cafleet setup` installs assets for every supported backend in one run, an
 - `cafleet fleet create --coding-agent` names the actual Director backend. In a [launched Director](director.md) it must match the verified session. Direct sessions may need [explicit placement](members.md#director-pane-verification).
 - `cafleet member create --coding-agent` selects the spawned backend and is recorded as placement metadata; when omitted, the member inherits the spawning Director's placement backend.
 
-Run the root Director on a backend whose Director verdict is `yes` and members on backends whose Member verdict is `yes`; a backend whose Director verdict is `no` runs only as a member. [Role eligibility](https://github.com/himkt/cafleet/blob/main/SPEC.md#role-eligibility) records each backend's verdicts with their evidence.
+Check [Role eligibility](https://github.com/himkt/cafleet/blob/main/SPEC.md#role-eligibility) for the current verdicts and goal mechanisms. Choose a backend marked `yes` for each role.
 
 ## Director requirements
 
-A Director backend provides goal lifecycle controls through native features or a CAFleet extension. For automatic previews the installed frontend and exact version must match its bundled Director PTY profile at launch. [Role eligibility](https://github.com/himkt/cafleet/blob/main/SPEC.md#role-eligibility) records the checked versions. Direct sessions and unverified versions use [manual polling](director.md#manual-polling).
+[Launch and register](director.md#launch-and-register) with the frontend and exact native version declared by the bundled `director_pty` profile for automatic previews. Other sessions use [manual polling](director.md#manual-polling).
 
-| Backend | Native mode under `cafleet launch` | A preview during a running turn | Goal |
-|---|---|---|---|
-| `claude` | Interactive Claude Code | Waits for the end of the turn | Native `/goal` |
-| `codex` | Codex with `--no-daemon` | Joins the running turn without interrupting it | Native `/goal` |
-| `opencode` | OpenCode 2.2.0 or later as `opencode mini --standalone` from the project directory, with the default agent | Waits for the end of the turn | The CAFleet plugin's `/cafleet-goal` command |
+| Backend | Preview during a running turn | Goal |
+|---|---|---|
+| `claude` | Waits for the turn to end | Native `/goal` |
+| `codex` | Joins the turn without interrupting it | Native `/goal` |
+| `opencode` | Waits for the turn to end | [CAFleet plugin](#opencode-configuration) command `/cafleet-goal` |
 
-CAFleet reads the active chat editor from the owned terminal. It stages previews using bracketed paste for Codex and plain text for Claude Code and OpenCode. A dialog or unrecognized layout holds delivery. See [Automatic submission](director.md#automatic-submission) for the checks before Enter.
-
-CAFleet chooses a [body or fetch notice](members.md#pane-size) using the current pane dimensions. A hidden herdr tab keeps its last visible size. Check `cafleet doctor` for geometry warnings and [Receive results](../mixed-backend-team.md#receive-results) for retrieval.
-
-The shared OpenCode background service passes no client environment to plugins, so it is not a supported Director launch.
-
-For OpenCode, `cafleet setup` installs the CAFleet plugin beside the skills and presets and records the `cafleet` executable it runs; `cafleet doctor` checks that the plugin matches the CLI's embedded copy. The plugin tools take the Director's ID and run only for a root Director. The OpenCode member presets deny these tools.
+CAFleet stages previews using bracketed paste for Codex and plain text for Claude Code and OpenCode. Dialogs and unrecognized layouts hold [automatic submission](director.md#automatic-submission).
 
 ## Launch modes
 
-New members run through the CAFleet PTY runner with declared detection coverage. Claude and Codex default to an `auto` mode, where native automatic review or a fixed policy decides requests. OpenCode defaults to a `manual` mode. For example, its `cafleet-ask` preset opens a native form when a command needs a decision.
+[Choose a native policy](members.md#choose-a-native-policy) from `cafleet member create --help`. In `auto` modes a reviewer or fixed policy decides, though a reviewer may escalate. In `manual` modes the backend prompts for operations its rules leave undecided. Native and managed rules apply throughout.
 
-Run `cafleet member create --help` for the installed backend choices and defaults. The [SPEC launch policy and capability registry](https://github.com/himkt/cafleet/blob/main/SPEC.md#launch-policy-and-capability-registry) maps each mode to its class. To configure approvals, follow the [backend configuration](#backend-configuration) for your host.
+| Backend | Default mode | Class | Member behavior |
+|---|---|---|---|
+| `claude` | `auto` | `auto` | [Claude Code](#claude-code-configuration) can still prompt for outside reads. |
+| `codex` | `approve-for-me` | `auto` | Each member uses `--no-daemon` so commands see its own pane. |
+| `opencode` | `cafleet-ask` | `manual` | The [preset](#opencode-configuration) controls shell access. |
 
-Every Codex member runs with `--no-daemon`, as its own Codex session outside the shared background server, so its commands always see the member's own pane.
+See [launch policy](https://github.com/himkt/cafleet/blob/main/SPEC.md#launch-policy-and-capability-registry) for every mode and [spawn arguments](https://github.com/himkt/cafleet/blob/main/SPEC.md#per-backend-spawn-argv-exact-token-by-token) for sandbox boundaries.
 
-The Director handles an approval prompt the member's bundled runner profile recognizes as a [runtime event](members.md#consume-a-runtime-event); an unrecognized one, such as in a pane narrower than the profile's captured layouts, is answered manually on the member's native surface. A Member-eligible backend's profile recognizes every approval prompt its default mode can show outside its recorded layout limits ([Role requirements](https://github.com/himkt/cafleet/blob/main/SPEC.md#role-requirements)). Each backend's launch configuration supplies broker access, subject to native and managed rules. [Choose a native policy](members.md#choose-a-native-policy) covers mode selection and profile coverage; the [spawn argv contract](https://github.com/himkt/cafleet/blob/main/SPEC.md#per-backend-spawn-argv-exact-token-by-token) specifies child arguments, defaults and sandbox boundaries.
+[Member eligibility](https://github.com/himkt/cafleet/blob/main/SPEC.md#role-requirements) requires automatic detection and request-bound allow and deny for every default-mode approval form within documented layouts. The Director handles recognized forms as [runtime events](members.md#consume-a-runtime-event). Answer clipped or unrecognized forms in the member pane.
+
+The same member profile applies across native versions, even if the version probe fails. Detection, answering and composer support are independent. With `coverage=unknown` from a missing profile, use manual input and check [prompt and command fallback](members.md#explicit-prompts-and-commands).
 
 ## cafleet usage from a member pane
 
@@ -71,7 +71,7 @@ Evidence of insufficient capability can trigger a replacement with a strictly st
 
 ## Backend differences
 
-The backends differ in reasoning effort, pane titles and sandbox isolation, as the [backend capabilities table](https://github.com/himkt/cafleet/blob/main/SPEC.md#backend-capabilities) compares. herdr labels every member pane with its member ID and name and tmux titles it, though an agent may retitle a tmux pane; `cafleet member list` shows each member's `window` and `pane_id`.
+Compare [backend capabilities](https://github.com/himkt/cafleet/blob/main/SPEC.md#backend-capabilities) for reasoning effort and sandbox isolation. See [Pane layout](members.md#pane-layout) to identify members by pane title or label.
 
 The backend's measured framing and plain-input limit determine which [preview forms](members.md#pane-size) are eligible. The [bundled profile contract](https://github.com/himkt/cafleet/blob/main/SPEC.md#bundled-profiles-and-native-screen-fixtures) owns the measured values.
 
@@ -113,9 +113,16 @@ A claude member needs no broker allow rule: cafleet passes `Bash(cafleet message
 | The classifier blocks a Director `cafleet` command | Auto mode judged the action outside the request | Add an allow pattern for that subcommand |
 | `defaultMode: "auto"` has no effect | It is set in a project or local settings file, or auto mode is unavailable for the organization or model | Move it to `~/.claude/settings.json`; when auto mode is unavailable, use the other-modes profile |
 
-Claude Code can show two auto-mode dialogs in a member pane after a turn: `Make auto mode your default permission mode?` when your `~/.claude/settings.json` pins a non-`auto` `defaultMode`, and `Teach auto mode about your environment?` in auto mode. The runner holds input behind each and sends the Director a question event. The Director dismisses the first with `No, keep …` and the second with `Not now`, asking you before `Don't show again`; each answer changes only that dialog's flag in the member's Claude configuration. CAFleet never sends the `Yes` choices; answer them in the member pane if you want them.
+Claude can prompt for outside reads even in auto mode until `.claude.json` records `hasSeenAutoModeOutsideReadPrompt` as `true`. Manual forms include file access outside working directories and a three-choice Bash prompt when auto mode is unavailable.
 
-When a claude member asks a question with its AskUserQuestion tool, the runner holds input behind the form and sends the Director a question event that lists no choice. The Director relays the question to you, and you answer it in the member pane.
+After a turn, the runner holds input for Claude's auto-mode dialogs and sends a [question event](members.md#consume-a-runtime-event). Only a Director in verified auto mode dismisses them automatically. In other or unknown modes the Director asks for your choice.
+
+| Dialog | Verified auto dismissal |
+|---|---|
+| `Make auto mode your default permission mode?` when settings pin another mode | `No, keep …` |
+| `Teach auto mode about your environment?` | `Not now` |
+
+Each dismissal affects only that dialog's flag. `Don't show again` requires your permission. Choose `Yes` or answer an `AskUserQuestion` form directly in the member pane.
 
 ### Codex configuration
 
@@ -140,7 +147,11 @@ configures the Director; `--permission-mode` selects member policy.
 
 ### OpenCode configuration
 
-`cafleet setup` installs both agent presets into `~/.config/opencode/agents/` and the CAFleet plugin as `~/.config/opencode/plugins/cafleet.ts`, with a `cafleet.executable` file naming the `cafleet` it runs; rerun setup after moving or upgrading the CLI. Both presets allow only the member's broker message commands. The default `cafleet-ask` opens a native permission form for the Director to answer for every other shell command, and `cafleet` denies it without a prompt. Keep member panes wide enough that each form and its command show in full, or expect to answer some forms on the member's pane. A broker `message send --file` naming a `.env` file copies its contents into a message despite the presets' `.env` file-tool denials. Neither preset is an OS-level sandbox: keep every loaded OpenCode configuration free of MCP servers, submit one shell command per invocation, and use the `codex` backend for kernel-enforced isolation.
+`cafleet setup` installs agent presets in `~/.config/opencode/agents/` and the plugin at `~/.config/opencode/plugins/cafleet.ts`. It records the CLI path in `cafleet.executable`. Rerun setup after moving or upgrading the CLI and check the plugin with `cafleet doctor`. Goal tools require the root Director's ID and are denied by the member presets.
+
+Both presets allow member broker commands. For other shell commands `cafleet-ask` prompts and `cafleet` denies without prompting. Keep panes wide enough to display the entire form and command.
+
+A broker `message send --file` can copy a `.env` file despite file-tool denials. Keep MCP servers out of loaded configurations, submit one shell command per invocation and use Codex for kernel-enforced isolation.
 
 While a goal is active the plugin continues the session turn by turn, pausing the goal after three continuation turns without reported progress or after 50 continuations; `/cafleet-goal resume` restarts it with a fresh continuation budget.
 

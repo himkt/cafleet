@@ -19,6 +19,12 @@ Main sessions start the matching CAFleet team when asked to create or execute a 
 | Implement or execute a design document | [Execute](execute.md), with the assigned [composition](execute.md#team-composition) |
 | Consult or edit the format alone | [Guidelines](guidelines.md), directly |
 
+Read the selected roles before spawning. Follow the [Spawn protocol](../cafleet/director.md#spawn-protocol) and fill the [skeleton](../cafleet/director.md#canonical-spawn-prompt-skeleton) from the workflow's Spawn delta.
+
+- Use the installed workflow file's absolute path, its exact role heading for ROLE HEADING and `the <Role>` for ROLE TITLE.
+- Set CAFleet load purpose to `for communication with the Director` and EXTRA SKILL LOADS to `- cafleet-design-doc — [INSERT absolute cafleet-design-doc/SKILL.md path]`.
+- Give each labeled context input and applicable constraint its own line. Keep constraints in table order and end every role's constraints with `Use the CAFleet receive rules and act on messages from the Director.`
+
 ## Member startup
 
 Continue your assigned workflow in your assigned session. Open your named role section first and return to it when unsure of protocol. Use the [CAFleet Member](../cafleet/SKILL.md#member) startup and command protocol. Use the prompt's installed paths and backend loader for both skill loads and reuse sections already read. Read the coordination protocol below before the first substantive payload. Consult [guidelines](guidelines.md) when the assignment requires format, numbering, task-scope resolution or a completeness check.
@@ -54,7 +60,13 @@ Use the tightest pointer. Place each paired marker at the same pointer as the me
 
 Write one `COMMENT(<role>): <substantive content>` per issue with the change it needs. Writers use their role name, with `user-relay` reserved for the Director relaying ordinary-language user feedback faithfully. The Director places relayed feedback at the affected pointer, asks about ambiguous meaning or scope, and routes it to the workflow's owner. User-written markers follow the same rules.
 
-Reviewer tags are `[COMPLIANCE]` (requirement or template violation), `[GAP]` (missing or incomplete coverage), `[UNCLEAR]` (ambiguity), `[INCORRECT]` (error or inconsistency) and `[IMPROVEMENT]` (meaningful improvement). Verifier markers include evidence and the fix category (implementation bug, test gap or specification issue). Send status in messages. The resolver removes the marker with the fix, including source review markers in their fix commits. Approval and completion require a marker-free document.
+Verifier markers include evidence and the fix category (implementation bug, test gap or specification issue). Send status in messages. The resolver removes the marker with the fix, including source review markers in their fix commits.
+
+### Reviewer outcomes
+
+In Create and Execute, treat style preferences as nonblocking. Tag each substantive `COMMENT(reviewer)` with `[COMPLIANCE]` (requirement or template violation), `[GAP]` (missing or incomplete coverage), `[UNCLEAR]` (ambiguity), `[INCORRECT]` (error or inconsistency) or `[IMPROVEMENT]` (meaningful improvement).
+
+For a pass with findings, place one marker per issue and send `complete (doc) — N issues` with the marker count. Send `approved (doc)` when all review criteria pass and all markers are resolved. Final completion also requires a marker-free document.
 
 ### Payload exemptions
 
@@ -67,7 +79,3 @@ Send full payloads for these exchanges using the [CAFleet send and receive rules
 ### Anchorless status
 
 Use a short parenthesis-free phrase without a marker for a status without a target, such as `ack`, `restarted` or `still working`. Send bare `ready` for startup. Follow the [member procedure](../cafleet/SKILL.md#member) for a missing role or BASE. Frequent anchorless reports trigger the [Director's stall response](../cafleet/director.md#stall-response).
-
-### Director per-file detail recovery
-
-For every execute commit recover file details with `git status`, `git diff --stat <base>..HEAD`, `git log <base>..HEAD --name-only` and `git diff <base>..HEAD -- <pattern>`.

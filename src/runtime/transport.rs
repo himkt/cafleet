@@ -65,6 +65,9 @@ pub(crate) trait Display {
 }
 pub(crate) trait ScreenObserver {
     fn observe(&mut self, screen: &ScreenSnapshot) -> Result<()>;
+    fn observe_step(&mut self, snapshot: impl FnOnce() -> ScreenSnapshot) -> Result<()> {
+        self.observe(&snapshot())
+    }
     fn input_health(&self) -> ObservationHealth;
     fn parser_failure(&mut self) -> Result<()>;
 }
@@ -272,7 +275,7 @@ impl Transport {
     ) -> std::result::Result<(), TerminalObservationError> {
         let observed = if bytes.is_empty() {
             observer
-                .observe(&self.terminal.snapshot())
+                .observe_step(|| self.terminal.snapshot())
                 .map_err(|cause| TerminalObservationError::Observer { cause, consumed: 0 })
         } else {
             self.terminal.feed_observed_classified(bytes, observer)
@@ -688,15 +691,6 @@ impl Transport {
     pub(super) fn set_observation_phase(&mut self, phase: ObservationPhase) {
         self.observation_phase = phase;
     }
-    #[cfg(test)]
-    pub(super) fn order_shutdown_parsing_after_native_exit(
-        &self,
-        deadline: std::time::Instant,
-    ) -> bool {
-        self.observation_hooks
-            .as_ref()
-            .is_some_and(|hooks| hooks.order_shutdown_parsing_after_native_exit(deadline))
-    }
     pub(crate) fn pending_input_bytes(&self) -> usize {
         self.input.len()
     }
@@ -742,11 +736,20 @@ struct DeadlineObserver<'a, O> {
     deadline: Instant,
     clock: &'a dyn crate::time::Clock,
 }
+impl<O> DeadlineObserver<'_, O> {
+    fn bounded(&mut self, observe: impl FnOnce(&mut O) -> Result<()>) -> Result<()> {
+        check_deadline(self.clock.now(), self.deadline)?;
+        observe(self.inner)?;
+        check_deadline(self.clock.now(), self.deadline)
+    }
+}
 impl<O: ScreenObserver> ScreenObserver for DeadlineObserver<'_, O> {
     fn observe(&mut self, screen: &ScreenSnapshot) -> Result<()> {
-        check_deadline(self.clock.now(), self.deadline)?;
-        self.inner.observe(screen)?;
-        check_deadline(self.clock.now(), self.deadline)
+        self.bounded(|inner| inner.observe(screen))
+    }
+
+    fn observe_step(&mut self, snapshot: impl FnOnce() -> ScreenSnapshot) -> Result<()> {
+        self.bounded(|inner| inner.observe_step(snapshot))
     }
 
     fn input_health(&self) -> ObservationHealth {
@@ -754,9 +757,7 @@ impl<O: ScreenObserver> ScreenObserver for DeadlineObserver<'_, O> {
     }
 
     fn parser_failure(&mut self) -> Result<()> {
-        check_deadline(self.clock.now(), self.deadline)?;
-        self.inner.parser_failure()?;
-        check_deadline(self.clock.now(), self.deadline)
+        self.bounded(ScreenObserver::parser_failure)
     }
 }
 
@@ -1460,7 +1461,7 @@ impl TerminalState {
         self.feed(&bytes[range])
             .map_err(TerminalObservationError::Parser)?;
         observer
-            .observe(&self.snapshot())
+            .observe_step(|| self.snapshot())
             .map_err(|cause| TerminalObservationError::Observer { cause, consumed })
     }
     pub(crate) fn resize(&mut self, size: TerminalSize) -> Result<()> {
@@ -1928,24 +1929,15 @@ mod tests {
         terminal
             .feed_observed(b"candidate request\x1b[2J\x1b[Hcomposer", &mut observer)
             .unwrap();
-        let candidate = observer
-            .screens
-            .iter()
-            .position(|(_, screen)| screen.contains("candidate request"))
-            .unwrap();
-        let composer = observer
-            .screens
-            .iter()
-            .rposition(|(_, screen)| {
-                screen.contains("composer") && !screen.contains("candidate request")
-            })
-            .unwrap();
-        assert!(candidate < composer);
-        assert!(
-            observer
-                .screens
-                .windows(2)
-                .all(|pair| pair[1].0 > pair[0].0)
+        assert_eq!(
+            observer.screens,
+            [
+                (17, "candidate request".to_owned()),
+                (18, "candidate request".to_owned()),
+                (21, String::new()),
+                (22, String::new()),
+                (32, "composer".to_owned()),
+            ]
         );
     }
 

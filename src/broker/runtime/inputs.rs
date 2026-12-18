@@ -3,6 +3,7 @@ use crate::time::now_stamp;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 use rusqlite::params;
+use std::collections::HashSet;
 
 fn map_input(row: &rusqlite::Row<'_>) -> rusqlite::Result<InputOperation> {
     Ok(InputOperation {
@@ -100,21 +101,33 @@ fn delivery_projection(input: &InputOperation) -> Result<DeliveryProjection, Caf
 fn validate_input(
     conn: &Connection,
     input: InputOperation,
+    validated_run: Option<&RunRecord>,
 ) -> Result<InputOperation, CafleetError> {
-    get_run(conn, input.run_id)?;
+    if validated_run.is_none_or(|run| run.run_id != input.run_id) {
+        get_run(conn, input.run_id)?;
+    }
+    validate_input_fields(&input)?;
+    Ok(input)
+}
+
+fn validate_input_fields(input: &InputOperation) -> Result<(), CafleetError> {
     require(
         input.stop_cause.is_none()
             || matches!(input.state, InputState::Uncertain | InputState::Settled),
         "member_input_operations.stop_cause",
         "a stop cause requires an uncertain or settled input",
     )?;
-    delivery_projection(&input)?;
-    Ok(input)
+    delivery_projection(input)?;
+    Ok(())
 }
 
 pub(crate) fn input_payload_digest(run_id: i64, input: &crate::runtime::SubmitInput) -> String {
-    let payload = json!({"run_id":run_id,"kind":input.input_kind.as_str(),"literal":input.literal});
-    crate::digest::sha256_hex(crate::digest::canonical_json(&payload).as_bytes())
+    let mut payload = json!({
+        "run_id": run_id,
+        "kind": input.input_kind.as_str(),
+        "literal": input.literal,
+    });
+    crate::digest::sha256_hex(crate::digest::canonical_json_in_place(&mut payload).as_bytes())
 }
 
 /// How a new ordinary receipt is reserved: the delivery selected before its first byte, or a
@@ -383,22 +396,59 @@ fn settle_zero_byte_deferred_in_transaction(
     )
 }
 
-pub(crate) fn get_input(conn: &Connection, input_id: i64) -> Result<InputOperation, CafleetError> {
-    let input = conn
-        .query_row(
-            "SELECT * FROM member_input_operations WHERE input_id=?1",
-            [input_id],
-            map_input,
-        )
+const INPUT_BY_ID: &str = "SELECT * FROM member_input_operations WHERE input_id=?1";
+
+fn read_input(
+    statement: &mut rusqlite::Statement<'_>,
+    input_id: i64,
+) -> Result<InputOperation, CafleetError> {
+    statement
+        .query_row([input_id], map_input)
         .optional()?
-        .ok_or_else(|| CafleetError::App(format!("Input {input_id} not found")))?;
-    validate_input(conn, input)
+        .ok_or_else(|| CafleetError::App(format!("Input {input_id} not found")))
+}
+
+pub(crate) fn get_input(conn: &Connection, input_id: i64) -> Result<InputOperation, CafleetError> {
+    let input = read_input(&mut conn.prepare(INPUT_BY_ID)?, input_id)?;
+    validate_input(conn, input, None)
+}
+
+pub(crate) fn first_changed_queued_input(
+    tx: &rusqlite::Transaction<'_>,
+    input_ids: impl ExactSizeIterator<Item = i64>,
+) -> Result<Option<(i64, InputState)>, CafleetError> {
+    if input_ids.len() == 0 {
+        return Ok(None);
+    }
+    let mut statement = tx.prepare(INPUT_BY_ID)?;
+    let mut parents = HashSet::new();
+    let mut first_changed = None;
+    for input_id in input_ids {
+        let input = read_input(&mut statement, input_id)?;
+        if parents.insert(input.run_id) {
+            get_run(tx, input.run_id)?;
+        }
+        validate_input_fields(&input)?;
+        if first_changed.is_none() && input.state != InputState::Ready {
+            first_changed = Some((input_id, input.state));
+        }
+    }
+    Ok(first_changed)
 }
 
 pub(crate) fn find_input(
     conn: &Connection,
     run_id: i64,
     key: &str,
+) -> Result<Option<InputOperation>, CafleetError> {
+    find_input_by_key(conn, run_id, key, None)
+}
+
+fn find_input_by_key(
+    conn: &Connection,
+    run_id: i64,
+    key: &str,
+    validated_run: Option<&RunRecord>,
 ) -> Result<Option<InputOperation>, CafleetError> {
     let input = conn
         .query_row(
@@ -407,7 +457,9 @@ pub(crate) fn find_input(
             map_input,
         )
         .optional()?;
-    input.map(|input| validate_input(conn, input)).transpose()
+    input
+        .map(|input| validate_input(conn, input, validated_run))
+        .transpose()
 }
 
 pub(crate) fn first_uncertain_ordinary_input(
@@ -436,7 +488,7 @@ pub(crate) fn reserve_input_with_provenance(
     nonblank(&new.operation_key, "operation_key")?;
     hex(&new.payload_digest, 64, "payload_digest")?;
     owned_transaction(conn, owner, |conn, run| {
-        if let Some(input) = find_input(conn, run.run_id, &new.operation_key)? {
+        if let Some(input) = find_input_by_key(conn, run.run_id, &new.operation_key, Some(run))? {
             require(
                 input.payload_digest == new.payload_digest && input.kind == new.kind,
                 "operation_key",
@@ -477,7 +529,8 @@ fn owned_input(
     run: &RunRecord,
     input_id: i64,
 ) -> Result<InputOperation, CafleetError> {
-    let input = get_input(conn, input_id)?;
+    let input = read_input(&mut conn.prepare(INPUT_BY_ID)?, input_id)?;
+    let input = validate_input(conn, input, Some(run))?;
     require(
         input.run_id == run.run_id,
         "input_id",
@@ -666,6 +719,23 @@ mod tests {
     use crate::broker::runtime as storage;
     use crate::broker::runtime::test_support::*;
     use crate::broker::runtime::*;
+
+    fn second_owner(fixture: &mut Fixture) -> RunOwner {
+        use crate::broker::members::test_support::register;
+
+        let member = register(&mut fixture.conn, fixture.fleet, "other", Some("%3"));
+        let mut spec = Fixture::spec(&fixture.conn, fixture.fleet, fixture.director, member);
+        spec.launch_nonce = "b".repeat(64);
+        spec.runtime_path = spec.runtime_path.replace("/fixture/", "/other/");
+        let other = create_run(&mut fixture.conn, &spec).unwrap();
+        fixture.conn.execute(
+            "UPDATE member_runs SET status='running',owner_kind='runner',owner_epoch=2 WHERE run_id=?1",
+            [other.run_id],
+        ).unwrap();
+        storage::get_run(&fixture.conn, other.run_id)
+            .unwrap()
+            .owner()
+    }
 
     #[test]
     fn input_payload_digest_hashes_the_key_sorted_payload() {
@@ -1012,20 +1082,59 @@ mod tests {
                 Accepted,
                 AlreadyUncertain,
                 SupersededOwner,
+                Foreign,
+                ForeignParent,
+                ForeignProjection,
+                OwnedProjection,
+                ParentRollback,
             }
+            const BAD_PROJECTION: &str = "a ready input has no selected method";
             const CASES: &[(Refused, &str)] = &[
                 (Refused::PlainStateTransition, "invalid input transition"),
                 (Refused::Ready, "input state changed"),
                 (Refused::Accepted, "input state changed"),
                 (Refused::AlreadyUncertain, "input state changed"),
-                (Refused::SupersededOwner, ""),
+                (Refused::SupersededOwner, "stale ownership token"),
+                (Refused::Foreign, "input belongs to another run"),
+                (Refused::ForeignParent, "string arguments required"),
+                (Refused::ForeignProjection, BAD_PROJECTION),
+                (Refused::OwnedProjection, BAD_PROJECTION),
+                (Refused::ParentRollback, "string arguments required"),
             ];
             for &(case, message) in CASES {
                 let mut fixture = Fixture::new();
-                let owner = fixture.activate();
+                let mut owner = fixture.activate();
                 let input = fixture.input(&owner, "prompt:refused", InputKind::Prompt);
                 match case {
-                    Refused::PlainStateTransition | Refused::SupersededOwner => {}
+                    Refused::PlainStateTransition => {}
+                    Refused::SupersededOwner => {
+                        fixture.activate_next_epoch();
+                    }
+                    Refused::Foreign => owner = second_owner(&mut fixture),
+                    Refused::ForeignParent
+                    | Refused::ForeignProjection
+                    | Refused::OwnedProjection => {
+                        if !matches!(case, Refused::OwnedProjection) {
+                            owner = second_owner(&mut fixture);
+                        }
+                        fixture.conn.execute(
+                            "UPDATE member_input_operations SET state='ready' WHERE input_id=?1",
+                            [input.input_id],
+                        ).unwrap();
+                        if matches!(case, Refused::ForeignParent) {
+                            fixture.conn.execute(
+                                "UPDATE member_runs SET permission_argv_json='[0]' WHERE run_id=?1",
+                                [input.run_id],
+                            ).unwrap();
+                        }
+                    }
+                    Refused::ParentRollback => {
+                        fixture.conn.execute_batch(
+                            "CREATE TRIGGER corrupt_parent AFTER UPDATE ON member_input_operations BEGIN
+                                UPDATE member_runs SET permission_argv_json='[0]' WHERE run_id=NEW.run_id;
+                             END",
+                        ).unwrap();
+                    }
                     Refused::Ready => {
                         storage::requeue_zero_byte_immediate(
                             &mut fixture.conn,
@@ -1055,9 +1164,6 @@ mod tests {
                         .unwrap();
                     }
                 }
-                if matches!(case, Refused::SupersededOwner) {
-                    fixture.activate_next_epoch();
-                }
                 let before = durable_state(&fixture.conn);
                 let result = if matches!(case, Refused::PlainStateTransition) {
                     storage::record_input_state(
@@ -1077,18 +1183,17 @@ mod tests {
                 };
                 let error = result.expect_err(&format!("{case:?}"));
                 assert!(
-                    error.message().contains(message),
-                    "{case:?}: {}",
-                    error.message()
+                    matches!(&error, CafleetError::InvalidStoredValue { value, .. } if value == message),
+                    "{case:?}: {error:?}"
                 );
                 assert_eq!(durable_state(&fixture.conn), before, "{case:?}");
-                let stored = storage::get_input(&fixture.conn, input.input_id).unwrap();
+                let stored = || storage::get_input(&fixture.conn, input.input_id).unwrap();
                 match case {
                     Refused::PlainStateTransition => {
-                        assert_eq!(stored.state, InputState::InProgress, "{case:?}")
+                        assert_eq!(stored().state, InputState::InProgress, "{case:?}")
                     }
                     Refused::AlreadyUncertain => assert_eq!(
-                        stored.stop_cause,
+                        stored().stop_cause,
                         Some(StopCause::WriteFailed),
                         "a repeated transition keeps the first recorded cause"
                     ),
@@ -1099,22 +1204,9 @@ mod tests {
 
         #[test]
         fn result_replay_selects_only_the_unpublished_receipt_in_each_run() {
-            use crate::broker::members::test_support::register;
-
             let mut fixture = Fixture::new();
             let owner = fixture.activate();
-            let member = register(&mut fixture.conn, fixture.fleet, "other", Some("%3"));
-            let mut spec = Fixture::spec(&fixture.conn, fixture.fleet, fixture.director, member);
-            spec.launch_nonce = "b".repeat(64);
-            spec.runtime_path = spec.runtime_path.replace("/fixture/", "/other/");
-            let other = create_run(&mut fixture.conn, &spec).unwrap();
-            fixture.conn.execute(
-                "UPDATE member_runs SET status='running',owner_kind='runner',owner_epoch=2 WHERE run_id=?1",
-                [other.run_id],
-            ).unwrap();
-            let other = storage::get_run(&fixture.conn, other.run_id)
-                .unwrap()
-                .owner();
+            let other = second_owner(&mut fixture);
             let mut stopped = |owner: &RunOwner, key: &str| {
                 let input = fixture.input(owner, key, InputKind::Prompt);
                 storage::record_input_uncertain(
@@ -1365,8 +1457,8 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{assignment}: {error}"));
             let stored = storage::get_input(&fixture.conn, input.input_id)
                 .unwrap_or_else(|error| panic!("{assignment}: {}", error.message()));
-            let projected = stored.delivery();
-            assert_eq!(projected.to_json(), delivery, "{assignment}");
+            let projected = serde_json::to_value(stored.delivery()).unwrap();
+            assert_eq!(projected, delivery, "{assignment}");
             assert_eq!(stored.deferred_at.is_none(), !deferred, "{assignment}");
             assert_eq!(stored.defer_reason.is_none(), !deferred, "{assignment}");
         }
