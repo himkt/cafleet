@@ -372,6 +372,15 @@ pub(crate) enum LiteralFraming {
     BracketedPaste,
 }
 
+impl LiteralFraming {
+    fn markers(self) -> (&'static [u8], &'static [u8]) {
+        match self {
+            Self::Plain => (b"", b""),
+            Self::BracketedPaste => (b"\x1b[200~", b"\x1b[201~"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum LiteralUnit {
@@ -2840,11 +2849,9 @@ impl ComposerPlan {
     pub(crate) const MAX_PAYLOAD_BYTES: usize = 65536;
 
     pub(crate) fn max_literal_bytes(&self, framing: LiteralFraming) -> usize {
-        let markers = match framing {
-            LiteralFraming::Plain => 0,
-            LiteralFraming::BracketedPaste => 12,
-        };
-        Self::MAX_PAYLOAD_BYTES - self.operation.prefix().len() - self.submit.len() - markers
+        let (open, close) = framing.markers();
+        let overhead = self.operation.prefix().len() + open.len() + close.len() + self.submit.len();
+        Self::MAX_PAYLOAD_BYTES - overhead
     }
 
     pub(crate) fn submit(&self) -> &[u8] {
@@ -2894,18 +2901,32 @@ impl ComposerPlan {
         )
     }
 
-    fn encode(&self, literal: &str) -> std::result::Result<Vec<u8>, CafleetError> {
-        let prefix = self.operation.prefix();
+    pub(crate) fn literal_stage(
+        &self,
+        literal: &str,
+        framing: LiteralFraming,
+    ) -> std::result::Result<Vec<u8>, CafleetError> {
+        let too_large = || CafleetError::App("native composer payload exceeds 65536 bytes".into());
         if literal.len() > self.max_literal_bytes(LiteralFraming::Plain) {
-            return Err(CafleetError::App(
-                "native composer payload exceeds 65536 bytes".into(),
-            ));
+            return Err(too_large());
         }
-        let size = prefix.len() + literal.len() + self.submit.len();
-        let mut bytes = Vec::with_capacity(size);
+        if framing == LiteralFraming::BracketedPaste {
+            if self.literal_framing() != LiteralFraming::BracketedPaste {
+                return Err(CafleetError::App(
+                    "native composer plan requires plain literal framing".into(),
+                ));
+            }
+            if literal.len() > self.max_literal_bytes(framing) {
+                return Err(too_large());
+            }
+        }
+        let prefix = self.operation.prefix();
+        let (open, close) = framing.markers();
+        let mut bytes = Vec::with_capacity(prefix.len() + open.len() + literal.len() + close.len());
         bytes.extend_from_slice(prefix);
+        bytes.extend_from_slice(open);
         bytes.extend_from_slice(literal.as_bytes());
-        bytes.extend_from_slice(&self.submit);
+        bytes.extend_from_slice(close);
         Ok(bytes)
     }
 
@@ -2914,25 +2935,7 @@ impl ComposerPlan {
         literal: &str,
         framing: LiteralFraming,
     ) -> std::result::Result<[Vec<u8>; 2], CafleetError> {
-        let mut encoded = self.encode(literal)?;
-        if framing == LiteralFraming::BracketedPaste {
-            if self.literal_framing() != LiteralFraming::BracketedPaste {
-                return Err(CafleetError::App(
-                    "native composer plan requires plain literal framing".into(),
-                ));
-            }
-            if literal.len() > self.max_literal_bytes(framing) {
-                return Err(CafleetError::App(
-                    "native composer payload exceeds 65536 bytes".into(),
-                ));
-            }
-            let submit_offset = encoded.len() - self.submit.len();
-            encoded.splice(submit_offset..submit_offset, b"\x1b[201~".iter().copied());
-            let prefix_offset = self.operation.prefix().len();
-            encoded.splice(prefix_offset..prefix_offset, b"\x1b[200~".iter().copied());
-        }
-        let submit = encoded.split_off(encoded.len() - self.submit.len());
-        Ok([encoded, submit])
+        Ok([self.literal_stage(literal, framing)?, self.submit.clone()])
     }
 }
 

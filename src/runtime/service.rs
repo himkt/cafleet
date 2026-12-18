@@ -154,22 +154,6 @@ impl NativeIo<'_> {
             )
         })
     }
-    /// Records a native exit after `before_exit` has queued every deferred result, so the
-    /// results precede `runner_exited`.
-    fn observe_exit(
-        &mut self,
-        native_exit: &mut Option<ChildExit>,
-        before_exit: impl FnOnce(&ObservationController) -> Result<()>,
-    ) -> Result<Option<ShutdownDeadlines>> {
-        let Some(exit) = self.pty.try_wait()? else {
-            return Ok(None);
-        };
-        *native_exit = Some(exit);
-        before_exit(self.controller)?;
-        self.controller
-            .child_exited(exit, &self.transport.snapshot(), self.writer, self.clock)?;
-        Ok(Some(self.shutdown_deadlines()))
-    }
 }
 
 fn input_deadline(
@@ -722,31 +706,14 @@ pub(crate) fn run_service(
         }
     };
     if let Some(coordinator) = coordinator.as_mut() {
-        let fenced = coordinator.fence(deadlines.storage_deadline());
-        coordinator.finish_pending_attempt();
-        let unpublished = with_database_deadline(&mut conn, deadlines.storage_deadline(), |conn| {
-            storage::unpublished_delivery_results(conn, run.run_id)
-        });
-        if let Ok(unpublished) = &unpublished {
-            for &(input_id, stage, cause) in unpublished {
-                controller.publish_delivery_result(storage::input_delivery_result_cause(
-                    input_id, stage, cause,
-                ));
-            }
-        }
-        for (step, result) in [
-            ("input fence", fenced.map(|_| ())),
-            ("result publication", unpublished.map(|_| ())),
-        ] {
-            if let Err(cause) = result {
-                let message = format!("{step}: {}", cause.message());
-                if let Some(prior) = &mut failure {
-                    prior.push_str(&format!("; {message}"));
-                } else {
-                    failure = Some(message);
-                }
-            }
-        }
+        finish_stopped_inputs(
+            coordinator,
+            &mut conn,
+            run.run_id,
+            &controller,
+            deadlines.storage_deadline(),
+            &mut failure,
+        );
     }
     let deadlines = pty.begin_shutdown(deadlines);
     let mut live = LiveShutdown {
@@ -1211,17 +1178,16 @@ impl RunnerLoop<'_> {
         if progress.outer_eof {
             return Ok(ControlFlow::Break(self.shutdown_deadlines()));
         }
-        if let Some(deadlines) = self.observe_exit()? {
-            return Ok(ControlFlow::Break(deadlines));
-        }
         let mut io = LoopIo {
-            native: &mut self.native,
+            native,
             terminate: self.terminate,
             resize: self.resize,
             native_exit: &mut self.native_exit,
             run_id: self.run.run_id,
         };
-        let coordinator = started(&mut self.coordinator);
+        if let Some(deadlines) = io.observe_exit(coordinator, self.conn)? {
+            return Ok(ControlFlow::Break(deadlines));
+        }
         match self
             .turns
             .turn(coordinator, self.conn, &self.run, &mut io)?
@@ -1239,16 +1205,6 @@ impl RunnerLoop<'_> {
             }
         }
         Ok(ControlFlow::Continue(progress))
-    }
-
-    fn observe_exit(&mut self) -> Result<Option<ShutdownDeadlines>> {
-        let coordinator = started(&mut self.coordinator);
-        let (conn, run_id) = (&mut *self.conn, self.run.run_id);
-        let clock = self.native.clock;
-        self.native
-            .observe_exit(&mut self.native_exit, |controller| {
-                publish_stopped_results(coordinator, conn, run_id, controller, clock)
-            })
     }
 }
 
@@ -1623,15 +1579,28 @@ impl InputTurnIo for LoopIo<'_, '_> {
         coordinator: &mut InputCoordinator,
         conn: &mut Connection,
     ) -> Result<Option<ShutdownDeadlines>> {
-        let (clock, run_id) = (self.native.clock, self.run_id);
-        self.native.observe_exit(self.native_exit, |controller| {
-            publish_stopped_results(coordinator, conn, run_id, controller, clock)
-        })
+        let native = &mut *self.native;
+        let Some(exit) = native.pty.try_wait()? else {
+            return Ok(None);
+        };
+        *self.native_exit = Some(exit);
+        publish_stopped_results(
+            coordinator,
+            conn,
+            self.run_id,
+            native.controller,
+            native.clock,
+        )?;
+        native.controller.child_exited(
+            exit,
+            &native.transport.snapshot(),
+            native.writer,
+            native.clock,
+        )?;
+        Ok(Some(native.shutdown_deadlines()))
     }
 }
 
-/// Fences ordinary input after the native exit and queues every durable deferred result that
-/// has no event yet.
 fn publish_stopped_results(
     coordinator: &mut InputCoordinator,
     conn: &mut Connection,
@@ -1641,6 +1610,42 @@ fn publish_stopped_results(
 ) -> Result<()> {
     let deadline = clock.now() + Duration::from_secs(1);
     coordinator.fence(deadline)?;
+    enqueue_stopped_results(conn, run_id, controller, deadline)
+}
+
+fn finish_stopped_inputs(
+    coordinator: &mut InputCoordinator,
+    conn: &mut Connection,
+    run_id: i64,
+    controller: &ObservationController,
+    deadline: Instant,
+    failure: &mut Option<String>,
+) {
+    let fenced = coordinator.fence(deadline);
+    coordinator.finish_pending_attempt();
+    let published = enqueue_stopped_results(conn, run_id, controller, deadline);
+    for (step, result) in [
+        ("input fence", fenced.map(|_| ())),
+        ("result publication", published),
+    ] {
+        if let Err(cause) = result {
+            let message = format!("{step}: {}", cause.message());
+            if let Some(prior) = failure {
+                prior.push_str("; ");
+                prior.push_str(&message);
+            } else {
+                *failure = Some(message);
+            }
+        }
+    }
+}
+
+fn enqueue_stopped_results(
+    conn: &mut Connection,
+    run_id: i64,
+    controller: &ObservationController,
+    deadline: Instant,
+) -> Result<()> {
     let unpublished = with_database_deadline(conn, deadline, |conn| {
         storage::unpublished_delivery_results(conn, run_id)
     })?;

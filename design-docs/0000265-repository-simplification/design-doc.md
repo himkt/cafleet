@@ -1,7 +1,7 @@
 # Repository simplification
 
 **Status**: In Progress
-**Progress**: 39/44 tasks complete
+**Progress**: 42/44 tasks complete
 **Last Updated**: 2026-12-18
 
 ## Overview
@@ -149,9 +149,9 @@ Repeat with bundled SQLite, the complete §8 schema, foreign keys and file-backe
 
 ### Step 13: Simplify staged writes and shutdown
 
-- [ ] Give `ComposerPlan` a literal encoder that reserves the exact buffer and accounts for submit bytes even on previews. Keep prefix outside paste markers and preserve refusal order. Build fetch text only after body selection fails. Retain a ready selection across the database-only admission check. Refresh eligibility, fit and framing on later zero-byte turns. Test mode switches, boundary sizes, fallback and blocked delivery. <!-- completed: -->
-- [ ] In `InputGuard`, retain one immutable literal buffer and advance a checked offset. Bind each fresh permit and result to the actual suffix and offered length. This removes up to `N(N−1)/2` copied bytes for N one-byte writes. Verify byte identity, interruption, would-block, UTF-8 splits, paste cleanup, terminal short submit and answer writes, uncertain outcomes and reconciliation. <!-- completed: -->
-- [ ] Keep receipt identity on composer attempts and use interaction identity for answers. Preserve private plans, duplicate exclusion and revalidation at every stage. In `src/runtime/service.rs`, share stopped-result lookup and publication. Native exit records status and stops on fence failure. Orderly cleanup attempts publication and aggregates errors. Drive both with actual receipts, asserting exactly-once results before exit and original deadlines. <!-- completed: -->
+- [x] Give `ComposerPlan` a literal encoder that reserves the exact buffer and accounts for submit bytes even on previews. Keep prefix outside paste markers and preserve refusal order. Build fetch text only after body selection fails. Retain a ready selection across the database-only admission check. Refresh eligibility, fit and framing on later zero-byte turns. Test mode switches, boundary sizes, fallback and blocked delivery. <!-- completed: 2026-12-18T22:30 -->
+- [x] In `InputGuard`, retain one immutable literal buffer and advance a checked offset. Bind each fresh permit and result to the actual suffix and offered length. This removes up to `N(N−1)/2` copied bytes for N one-byte writes. Verify byte identity, interruption, would-block, UTF-8 splits, paste cleanup, terminal short submit and answer writes, uncertain outcomes and reconciliation. <!-- completed: 2026-12-18T22:30 -->
+- [x] Keep receipt identity on composer attempts and use interaction identity for answers. Preserve private plans, duplicate exclusion and revalidation at every stage. In `src/runtime/service.rs`, share stopped-result lookup and publication. Native exit records status and stops on fence failure. Orderly cleanup attempts publication and aggregates errors. Drive both with actual receipts, asserting exactly-once results before exit and original deadlines. <!-- completed: 2026-12-18T22:30 -->
 
 ### Step 14: Narrow build work
 
@@ -199,3 +199,17 @@ The control selection passed 156 tests, including strict request routing, exact 
 Compared traces from the new tests before and after changing production code. Counts exclude transaction delimiters. Pinned current initialization fell from six statements to four including the readability probe. WAL preflight uses the same classification after its own probe. The WAL comparison checked classification and source bytes, including absent shared memory. Independent autocommit checks remain.
 
 Each pre-write registration check and each missing-path takeover lookup fell from two reads to one. For inspection and response, event loads across preparation, lock, health and exchange went from `[2,1,1,1]` to `[1,1,1,1]`. The owned update went from three parent loads to two including the post-write validation. Three queued receipts took six run loads before and four or five after for one or two parents, including three separate target reads. Tests checked the independent blocker, target-only sweep and retry, later-row corruption, foreign parents and trigger rollback. The focused identity, permission and queue selections passed 31, 57 and 49 tests respectively.
+
+### Step 12
+
+The Director relay built 226 and 229 intermediate snapshots in the ANSI tick and bounded drain. Both now build zero, with identical output and final sequence 1,184 after resize. Admission and staged draft each fell from two frames to one for the Director and from three to two for a member including the independent poll. The transient form still produced five snapshots at sequences 17, 18, 21, 22 and 32. The transport and delivery selection passed 124 tests.
+
+Claude idle inspection built four line sets per frame on each fixture. The new counts were one without a panel, two for aligned columns and one for inconsistent separators. Accepted transitions preserved all 64 timestamp allocations and an interior diagnostic repeat preserved both timestamps. The writer and diagnostics selection passed all 32 tests in three runs. The counters measure work and allocation identity, with no latency claim.
+
+### Step 13
+
+For a five-byte UTF-8 literal the test PTY observed offers at offsets 0, 1, 1, 2, 2, 3 and 4, including interrupted and would-block retries. Six of seven offers previously used copied suffixes. All now address the original allocation. The 169 input tests passed before and after the change. Framing checks included the submit budget, paste mode changes before the first write and blocked previews. The shutdown selection passed 25 tests, including two live exits that emitted one result before the exit event and preserved status 0 or 143. Injected failures retained the separate native and orderly policies and deadlines.
+
+### Step 14
+
+Ran 15 offline checks against each variant. Disposable builds used the same cached dependencies and release optimization level 0 for behavior checks. Additions and removals updated every generated table, nested hidden entries stayed out and the 11,649 SQL bytes matched §8. A profile-only edit rebuilt the binary without running the candidate build script. Expanded jobs, caches and Linux flags matched. Real tar with stub executables produced six archives with matching names, paths and modes. A simulated second upload exiting 42 blocked publication under the dependency model. No hosted jobs, cross-compilation or live releases were run.

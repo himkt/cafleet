@@ -57,7 +57,7 @@ fn header(message: &MessageRecord) -> String {
     )
 }
 
-pub(super) fn select_literal(
+fn select_literal(
     message: &MessageRecord,
     inspection: &ComposerInspection,
     plan: &ComposerPlan,
@@ -69,16 +69,18 @@ pub(super) fn select_literal(
     };
     let head = header(message);
     let body = fold_body(&message.text).map(|body| format!("{head} | body: {body}"));
-    let fetch = format!(
-        "{head} | fetch: cafleet message show {} --json",
-        message.message_id,
-    );
-    for literal in body.into_iter().chain([fetch]) {
+    let fetch = std::iter::once_with(|| {
+        format!(
+            "{head} | fetch: cafleet message show {} --json",
+            message.message_id,
+        )
+    });
+    for literal in body.into_iter().chain(fetch) {
         if literal.len() <= plan.max_literal_bytes(framing)
             && (framing != LiteralFraming::Plain || plain_allowed(&literal))
             && live.fits_visible(&literal, framing, Headroom::Zero)
         {
-            let [bytes, _] = plan.stages(&literal, framing)?;
+            let bytes = plan.literal_stage(&literal, framing)?;
             return Ok(Some((literal, bytes)));
         }
     }
