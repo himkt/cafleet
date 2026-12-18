@@ -265,9 +265,7 @@ pub(super) fn register_pending_run(
     with_database_deadline(conn, deadline, |conn| {
         ensure_same_database(conn, &settings.database_identity_json)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let fleet = broker::fleets::require_live_fleet(&tx, member.fleet_id)?;
-        let director = fleet.director_member_id;
-        let registered = broker::members::register_member_rows(
+        let (registered, director_member_id) = broker::members::register_member_rows(
             &tx,
             member.fleet_id,
             &member.name,
@@ -297,7 +295,7 @@ pub(super) fn register_pending_run(
             &NewRun {
                 member_id: registered.member_id,
                 fleet_id: member.fleet_id,
-                director_member_id: director,
+                director_member_id,
                 backend: member.placement.coding_agent.clone(),
                 database_identity_json: settings.database_identity_json.clone(),
                 launch_nonce: settings.launch_nonce.clone(),

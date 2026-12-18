@@ -155,16 +155,18 @@ pub(crate) fn register_member_rows(
     name: &str,
     description: &str,
     placement: &NewPlacement,
-) -> Result<RegisteredMember, CafleetError> {
+) -> Result<(RegisteredMember, i64), CafleetError> {
+    let director_member_id =
+        crate::broker::fleets::require_live_fleet(conn, fleet_id)?.director_member_id;
     let now = now_stamp();
-    crate::broker::fleets::require_live_fleet(conn, fleet_id)?;
     let member_id = insert_member_row(conn, fleet_id, name, description, &now)?;
     insert_placement_row(conn, member_id, placement, &now)?;
-    Ok(RegisteredMember {
+    let member = RegisteredMember {
         member_id,
         name: name.into(),
         registered_at: now,
-    })
+    };
+    Ok((member, director_member_id))
 }
 
 pub(super) fn insert_member_row(

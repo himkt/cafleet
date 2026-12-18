@@ -123,23 +123,26 @@ impl SchemaState {
     }
 }
 
-fn is_empty_file(conn: &Connection) -> Result<bool, CafleetError> {
-    let identity: i64 = conn.query_row("PRAGMA application_id", [], |row| row.get(0))?;
-    let populated: bool = conn.query_row(
+fn application_id(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row("PRAGMA application_id", [], |row| row.get(0))
+}
+
+fn has_user_tables(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%')",
         [],
         |row| row.get(0),
-    )?;
-    Ok(identity == 0 && !populated)
+    )
 }
 
-fn records_running_version(conn: &Connection) -> Result<bool, CafleetError> {
+fn records_running_version(conn: &Connection, identity: i64) -> Result<bool, CafleetError> {
+    // Reading sqlite_master surfaces malformed schemas even for a foreign application ID.
     let has_version_table: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='cafleet_database')",
         [],
         |row| row.get(0),
     )?;
-    if !has_version_table {
+    if identity != APPLICATION_ID || !has_version_table {
         return Ok(false);
     }
     let recorded: Option<String> = conn
@@ -171,15 +174,28 @@ fn is_not_a_database(error: &rusqlite::Error) -> bool {
 
 fn classify_schema(conn: &Connection) -> Result<Classification, CafleetError> {
     match conn.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0)) {
-        Ok(_) => {}
-        Err(error) if is_not_a_database(&error) => return Ok(Classification::Incompatible),
-        Err(error) => return Err(error.into()),
+        Ok(_) => classify_readable_schema(conn),
+        Err(error) if is_not_a_database(&error) => Ok(Classification::Incompatible),
+        Err(error) => Err(error.into()),
     }
-    if is_empty_file(conn)? {
-        return Ok(Classification::Missing);
+}
+
+fn classify_readable_schema(conn: &Connection) -> Result<Classification, CafleetError> {
+    let mut identity = application_id(conn)?;
+    let live = conn.is_autocommit();
+    if live || identity == 0 {
+        let populated = has_user_tables(conn)?;
+        if identity == 0 && !populated {
+            return Ok(Classification::Missing);
+        }
+        if live {
+            identity = application_id(conn)?;
+        }
+        if identity != APPLICATION_ID {
+            return Ok(Classification::Incompatible);
+        }
     }
-    let identity: i64 = conn.query_row("PRAGMA application_id", [], |row| row.get(0))?;
-    if identity != crate::db::APPLICATION_ID || !records_running_version(conn)? {
+    if !records_running_version(conn, identity)? {
         return Ok(Classification::Incompatible);
     }
     Ok(Classification::Current)

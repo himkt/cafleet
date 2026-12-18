@@ -344,24 +344,22 @@ fn recover(
     #[cfg(test)]
     host.checkpoint(RecoveryBoundary::BeforeTakeover, &run, until)?;
     let process = host.current_process()?;
-    let recheck = |conn: &Connection| -> Result<()> {
+    let recheck = |conn: &Connection| {
         check_pane()?;
-        check_snapshot(conn, &run, pinned.as_ref()).map(|_| ())
+        check_snapshot(conn, &run, pinned.as_ref())
     };
     if path_failure.is_some() {
-        return reconcile_missing_runtime(
-            conn,
-            &run,
-            pinned.as_ref(),
-            &process,
-            until,
-            recheck,
-            &*host.clock(),
-        );
+        return reconcile_missing_runtime(conn, &process, until, recheck, &*host.clock());
     }
     let lock = lock.expect("verified ordinary recovery lock");
-    let current =
-        lock.transfer_to_reconciler_checked(conn, &run, process, until, recheck, &*host.clock())?;
+    let current = lock.transfer_to_reconciler_checked(
+        conn,
+        &run,
+        process,
+        until,
+        |conn| recheck(conn).map(drop),
+        &*host.clock(),
+    )?;
     if current.is_settled() {
         return completion(current, RecoveryOutcome::Recovered);
     }
@@ -437,17 +435,14 @@ fn delivery_result_transition(
 
 fn reconcile_missing_runtime(
     conn: &mut Connection,
-    expected: &RunRecord,
-    pinned: Option<&Placement>,
     process: &ProcessIdentity,
     until: Instant,
-    check: impl FnOnce(&Connection) -> Result<()>,
+    check: impl FnOnce(&Connection) -> Result<RunRecord>,
     clock: &dyn crate::time::Clock,
 ) -> Result<RecoveryCompletion> {
     with_database_deadline(conn, until, |conn| {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        check(&tx)?;
-        let current = check_snapshot(&tx, expected, pinned)?;
+        let current = check(&tx)?;
         if current.is_settled() {
             check_deadline(clock.now(), until)?;
             tx.commit()?;

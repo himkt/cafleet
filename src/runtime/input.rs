@@ -354,15 +354,40 @@ pub(super) fn inspection_association(
     run: &RunRecord,
     input: &PermissionInspectInput,
 ) -> Result<storage::RuntimeEventView> {
+    validate_inspection_identity(run, input)?;
+    let view = storage::get_event(conn, input.event_id)?;
+    validate_current_event(conn, run, input, &view)?;
+    Ok(view)
+}
+
+pub(super) fn validate_inspection_association(
+    conn: &Connection,
+    run: &RunRecord,
+    input: &PermissionInspectInput,
+    view: &storage::RuntimeEventView,
+) -> Result<()> {
+    validate_inspection_identity(run, input)?;
+    validate_current_event(conn, run, input, view)
+}
+
+fn validate_inspection_identity(run: &RunRecord, input: &PermissionInspectInput) -> Result<()> {
     ensure(
         input.event_id > 0
             && input.interaction_id > 0
             && input.director_member_id == run.director_member_id,
         "permission inspection identity mismatch",
-    )?;
-    let view = storage::get_event(conn, input.event_id)?;
+    )
+}
+
+fn validate_current_event(
+    conn: &Connection,
+    run: &RunRecord,
+    input: &PermissionInspectInput,
+    view: &storage::RuntimeEventView,
+) -> Result<()> {
     ensure(
-        view.event.run_id == run.run_id
+        view.event.event_id == input.event_id
+            && view.event.run_id == run.run_id
             && view.event.interaction_id == Some(input.interaction_id)
             && view.event.kind == storage::RuntimeEventKind::InteractionOpened
             && view.event.notification_state == storage::NotificationState::Inbox
@@ -387,8 +412,7 @@ pub(super) fn inspection_association(
         "permission Director is inactive",
     )?;
     let live: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM fleets WHERE fleet_id=?1 AND director_member_id=?2 AND deleted_at IS NULL)", rusqlite::params![run.fleet_id, run.director_member_id], |r| r.get(0))?;
-    ensure(live, "permission fleet/Director changed")?;
-    Ok(view)
+    ensure(live, "permission fleet/Director changed")
 }
 
 /// The operation-centred facts an inspected interaction lacks; a question lacks none of them.
@@ -2714,26 +2738,21 @@ impl InputCoordinator {
         if (self.queue.is_empty() && !active_zero) || self.finalization.is_some() {
             return Ok(());
         }
-        let entries: Vec<i64> = self
-            .queue
-            .iter()
-            .map(|queued| queued.receipt.input_id)
-            .collect();
         let read = with_database_deadline(
             conn,
             self.services.clock.now() + DEFERRED_FINALIZATION,
             |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
-                let mut sweep = Vec::with_capacity(entries.len());
-                for input_id in &entries {
-                    sweep.push((*input_id, storage::get_input(&tx, *input_id)?.state));
-                }
+                let changed = storage::first_changed_queued_input(
+                    &tx,
+                    self.queue.iter().map(|queued| queued.receipt.input_id),
+                )?;
                 let target = self.deferred_target(&tx)?;
                 tx.commit()?;
-                Ok((sweep, target))
+                Ok((changed, target))
             },
         );
-        let (sweep, target) = match read {
+        let (changed, target) = match read {
             Ok(read) => read,
             Err(cause) if cause.transient_storage() => {
                 self.watch_head(observation);
@@ -2741,10 +2760,7 @@ impl InputCoordinator {
             }
             Err(cause) => return Err(cause),
         };
-        if let Some((input_id, state)) = sweep
-            .iter()
-            .find(|(_, state)| *state != storage::InputState::Ready)
-        {
+        if let Some((input_id, state)) = changed {
             self.input_fenced = true;
             self.deferred_failed = true;
             return Err(error(format!(

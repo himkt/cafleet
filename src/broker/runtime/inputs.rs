@@ -3,6 +3,7 @@ use crate::time::now_stamp;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 use rusqlite::params;
+use std::collections::HashSet;
 
 fn map_input(row: &rusqlite::Row<'_>) -> rusqlite::Result<InputOperation> {
     Ok(InputOperation {
@@ -100,16 +101,24 @@ fn delivery_projection(input: &InputOperation) -> Result<DeliveryProjection, Caf
 fn validate_input(
     conn: &Connection,
     input: InputOperation,
+    validated_run: Option<&RunRecord>,
 ) -> Result<InputOperation, CafleetError> {
-    get_run(conn, input.run_id)?;
+    if validated_run.is_none_or(|run| run.run_id != input.run_id) {
+        get_run(conn, input.run_id)?;
+    }
+    validate_input_fields(&input)?;
+    Ok(input)
+}
+
+fn validate_input_fields(input: &InputOperation) -> Result<(), CafleetError> {
     require(
         input.stop_cause.is_none()
             || matches!(input.state, InputState::Uncertain | InputState::Settled),
         "member_input_operations.stop_cause",
         "a stop cause requires an uncertain or settled input",
     )?;
-    delivery_projection(&input)?;
-    Ok(input)
+    delivery_projection(input)?;
+    Ok(())
 }
 
 pub(crate) fn input_payload_digest(run_id: i64, input: &crate::runtime::SubmitInput) -> String {
@@ -387,22 +396,59 @@ fn settle_zero_byte_deferred_in_transaction(
     )
 }
 
-pub(crate) fn get_input(conn: &Connection, input_id: i64) -> Result<InputOperation, CafleetError> {
-    let input = conn
-        .query_row(
-            "SELECT * FROM member_input_operations WHERE input_id=?1",
-            [input_id],
-            map_input,
-        )
+const INPUT_BY_ID: &str = "SELECT * FROM member_input_operations WHERE input_id=?1";
+
+fn read_input(
+    statement: &mut rusqlite::Statement<'_>,
+    input_id: i64,
+) -> Result<InputOperation, CafleetError> {
+    statement
+        .query_row([input_id], map_input)
         .optional()?
-        .ok_or_else(|| CafleetError::App(format!("Input {input_id} not found")))?;
-    validate_input(conn, input)
+        .ok_or_else(|| CafleetError::App(format!("Input {input_id} not found")))
+}
+
+pub(crate) fn get_input(conn: &Connection, input_id: i64) -> Result<InputOperation, CafleetError> {
+    let input = read_input(&mut conn.prepare(INPUT_BY_ID)?, input_id)?;
+    validate_input(conn, input, None)
+}
+
+pub(crate) fn first_changed_queued_input(
+    tx: &rusqlite::Transaction<'_>,
+    input_ids: impl ExactSizeIterator<Item = i64>,
+) -> Result<Option<(i64, InputState)>, CafleetError> {
+    if input_ids.len() == 0 {
+        return Ok(None);
+    }
+    let mut statement = tx.prepare(INPUT_BY_ID)?;
+    let mut parents = HashSet::new();
+    let mut first_changed = None;
+    for input_id in input_ids {
+        let input = read_input(&mut statement, input_id)?;
+        if parents.insert(input.run_id) {
+            get_run(tx, input.run_id)?;
+        }
+        validate_input_fields(&input)?;
+        if first_changed.is_none() && input.state != InputState::Ready {
+            first_changed = Some((input_id, input.state));
+        }
+    }
+    Ok(first_changed)
 }
 
 pub(crate) fn find_input(
     conn: &Connection,
     run_id: i64,
     key: &str,
+) -> Result<Option<InputOperation>, CafleetError> {
+    find_input_by_key(conn, run_id, key, None)
+}
+
+fn find_input_by_key(
+    conn: &Connection,
+    run_id: i64,
+    key: &str,
+    validated_run: Option<&RunRecord>,
 ) -> Result<Option<InputOperation>, CafleetError> {
     let input = conn
         .query_row(
@@ -411,7 +457,9 @@ pub(crate) fn find_input(
             map_input,
         )
         .optional()?;
-    input.map(|input| validate_input(conn, input)).transpose()
+    input
+        .map(|input| validate_input(conn, input, validated_run))
+        .transpose()
 }
 
 pub(crate) fn first_uncertain_ordinary_input(
@@ -440,7 +488,7 @@ pub(crate) fn reserve_input_with_provenance(
     nonblank(&new.operation_key, "operation_key")?;
     hex(&new.payload_digest, 64, "payload_digest")?;
     owned_transaction(conn, owner, |conn, run| {
-        if let Some(input) = find_input(conn, run.run_id, &new.operation_key)? {
+        if let Some(input) = find_input_by_key(conn, run.run_id, &new.operation_key, Some(run))? {
             require(
                 input.payload_digest == new.payload_digest && input.kind == new.kind,
                 "operation_key",
@@ -481,7 +529,8 @@ fn owned_input(
     run: &RunRecord,
     input_id: i64,
 ) -> Result<InputOperation, CafleetError> {
-    let input = get_input(conn, input_id)?;
+    let input = read_input(&mut conn.prepare(INPUT_BY_ID)?, input_id)?;
+    let input = validate_input(conn, input, Some(run))?;
     require(
         input.run_id == run.run_id,
         "input_id",

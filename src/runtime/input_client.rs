@@ -789,33 +789,29 @@ pub(super) fn validate_respond(input: &PermissionRespondInput) -> Result<()> {
     validate_request_token(&input.request_token)
 }
 fn selected_run(conn: &Connection, run_id: i64) -> Result<RunRecord> {
-    selected_run_reporting(conn, run_id, "member_runs.database_identity_json")
-}
-fn selected_run_reporting(conn: &Connection, run_id: i64, field: &str) -> Result<RunRecord> {
     let identity = storage::database_identity(conn)?;
     let run = storage::get_run(conn, run_id)?;
     if identity != run.database_identity_json {
         return Err(CafleetError::InvalidStoredValue {
-            field: field.into(),
+            field: "member_runs.database_identity_json".into(),
             value: "selected database identity mismatch".into(),
         });
     }
     Ok(run)
 }
-fn association(
+fn response_association(
     conn: &Connection,
     run: &RunRecord,
-    interaction_id: i64,
-    event_id: i64,
-    director: i64,
-) -> Result<()> {
-    let view = storage::get_event(conn, event_id)?;
+    input: &PermissionRespondInput,
+) -> Result<RuntimeEventView> {
+    let view = storage::get_event(conn, input.event_id)?;
     ensure(
-        view.event.run_id == run.run_id
-            && view.event.interaction_id == Some(interaction_id)
+        view.event.event_id == input.event_id
+            && view.event.run_id == run.run_id
+            && view.event.interaction_id == Some(input.interaction_id)
             && view.event.kind == RuntimeEventKind::InteractionOpened
             && view.event.notification_state == NotificationState::Inbox
-            && director == run.director_member_id
+            && input.director_member_id == run.director_member_id
             && view.interaction.as_ref().is_some_and(|value| {
                 matches!(
                     value.classification,
@@ -823,7 +819,8 @@ fn association(
                 )
             }),
         "permission run/event/interaction/Director association mismatch",
-    )
+    )?;
+    Ok(view)
 }
 
 fn response_context(input: &PermissionRespondInput) -> InputContext {
@@ -844,19 +841,17 @@ fn prepare_response(
     with_database_budget(conn, deadline, |conn| {
         let tx = conn.transaction()?;
         let run = selected_run(&tx, input.expected_run_id)?;
-        association(
-            &tx,
-            &run,
-            input.interaction_id,
-            input.event_id,
-            input.director_member_id,
-        )?;
+        let original = response_association(&tx, &run, input)?;
         ensure(
             input.expected_owner_epoch == run.owner_epoch,
             "permission owner epoch changed",
         )?;
-        let original =
-            crate::runtime::input::inspection_association(&tx, &run, &input.inspection())?;
+        crate::runtime::input::validate_inspection_association(
+            &tx,
+            &run,
+            &input.inspection(),
+            &original,
+        )?;
         deadline.remaining_at(clock.now())?;
         tx.commit()?;
         Ok((run, original))
@@ -930,13 +925,7 @@ pub(crate) fn respond_permission_with_host(
             let tx = conn.transaction()?;
             held.validate_binding(&settings.database_url, &placement)?;
             validate_submission_target(&tx, settings, &run, &placement)?;
-            association(
-                &tx,
-                &run,
-                input.interaction_id,
-                input.event_id,
-                input.director_member_id,
-            )?;
+            response_association(&tx, &run, input)?;
             deadline.remaining_at(clock.now())?;
             tx.commit().map_err(crate::error::CafleetError::from)
         })?;
@@ -990,15 +979,11 @@ fn inspect_permission_with_host(
                 CafleetError::App(format!("Interaction {} not found", input.interaction_id))
             })?;
             let view = storage::get_event(&tx, input.event_id)?;
-            let run = selected_run_reporting(
-                &tx,
-                view.event.run_id,
-                "member_runs.database_identity_json",
-            )?;
+            let run = selected_run(&tx, view.event.run_id)?;
             context.run_id = Some(run.run_id);
             let placement = permission_placement(&tx, &run)?;
             validate_submission_target(&tx, settings, &run, &placement)?;
-            let view = crate::runtime::input::inspection_association(&tx, &run, input)?;
+            crate::runtime::input::validate_inspection_association(&tx, &run, input, &view)?;
             deadline.remaining_at(clock.now())?;
             tx.commit()?;
             Ok((run, placement, view))
