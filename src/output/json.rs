@@ -204,7 +204,6 @@ mod tests {
         use crate::broker::runtime::DeliveryProjection;
         use crate::broker::runtime::DeliveryStatus;
         use crate::broker::runtime::test_support::assert_key_order;
-        use serde_json::Value;
         use serde_json::json;
 
         fn projection(
@@ -219,8 +218,9 @@ mod tests {
             }
         }
 
-        fn cases() -> [(bool, Option<i64>, DeliveryProjection, Value); 6] {
-            [
+        #[test]
+        fn prompt_and_exec_outcomes_append_delivery_and_dispatch_only_on_submission() {
+            let cases = [
                 (
                     true,
                     Some(5),
@@ -253,24 +253,8 @@ mod tests {
                     ),
                     json!({"status":"uncertain","method":"fallback","reason":"submission_plan_unavailable"}),
                 ),
-                (
-                    false,
-                    None,
-                    projection(DeliveryStatus::NotApplicable, None, Some("director_stdout")),
-                    json!({"status":"not_applicable","method":null,"reason":"director_stdout"}),
-                ),
-                (
-                    false,
-                    None,
-                    projection(DeliveryStatus::NotApplicable, None, Some("self_send")),
-                    json!({"status":"not_applicable","method":null,"reason":"self_send"}),
-                ),
-            ]
-        }
-
-        #[test]
-        fn prompt_and_exec_outcomes_append_delivery_and_dispatch_only_on_submission() {
-            for (_, input_id, delivery, expected) in cases().into_iter().take(4) {
+            ];
+            for (dispatched, input_id, delivery, expected) in cases {
                 let prompt =
                     crate::output::json::member_prompt(7, "%2", "do it", input_id, &delivery);
                 assert_key_order(
@@ -279,7 +263,8 @@ mod tests {
                 );
                 assert_eq!(
                     prompt,
-                    json!({"member_id":7,"pane_id":"%2","text":"do it","input_id":input_id,"delivery":expected})
+                    json!({"member_id":7,"pane_id":"%2","text":"do it","input_id":input_id,"delivery":expected}),
+                    "{expected}"
                 );
                 let exec = crate::output::json::member_exec(
                     7, "%2", "codex", "ls -l", input_id, &delivery,
@@ -297,11 +282,14 @@ mod tests {
                     ],
                 );
                 assert_eq!(
-                    exec["dispatched"],
-                    delivery.status == DeliveryStatus::Submitted,
+                    exec,
+                    json!({"member_id":7,"pane_id":"%2","coding_agent":"codex","command":"ls -l",
+                        "dispatched":dispatched,"input_id":input_id,"delivery":expected}),
                     "{expected}"
                 );
-                assert_eq!(exec["delivery"], expected);
+                for output in [&prompt, &exec] {
+                    assert_key_order(&output["delivery"], &["status", "method", "reason"]);
+                }
             }
         }
     }

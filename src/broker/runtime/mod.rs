@@ -1165,7 +1165,7 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_or_missing_required_storage_fails_its_typed_reader() {
+    fn corrupt_run_fields_fail_the_typed_run_reader() {
         const CASES: &[(&str, &str, &str)] = &[
             (
                 "status",
@@ -1177,22 +1177,31 @@ mod tests {
                 "PRAGMA ignore_check_constraints=ON; UPDATE member_runs SET database_identity_json='[]'",
                 "database_identity_json",
             ),
-            (
-                "instance identity",
-                "DELETE FROM runtime_database_identity",
-                "",
-            ),
         ];
         for &(name, corruption, field) in CASES {
             let fixture = Fixture::new();
             fixture.conn.execute_batch(corruption).unwrap();
-            let error = if field.is_empty() {
-                storage::database_identity(&fixture.conn).unwrap_err()
-            } else {
-                storage::get_run(&fixture.conn, fixture.run.run_id).unwrap_err()
-            };
+            let error = storage::get_run(&fixture.conn, fixture.run.run_id).unwrap_err();
             assert!(error.message().contains(field), "{name}: {error:?}");
         }
+    }
+
+    #[test]
+    fn database_identity_reports_a_missing_instance_row() {
+        let fixture = Fixture::new();
+        assert_eq!(
+            fixture
+                .conn
+                .execute("DELETE FROM runtime_database_identity", [])
+                .unwrap(),
+            1
+        );
+        let error = storage::database_identity(&fixture.conn).unwrap_err();
+        let expected = format!("database error: {}", rusqlite::Error::QueryReturnedNoRows);
+        assert!(
+            matches!(&error, CafleetError::App(message) if message == &expected),
+            "{error:?}"
+        );
     }
 
     #[test]

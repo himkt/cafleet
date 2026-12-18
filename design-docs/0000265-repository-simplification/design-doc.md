@@ -1,7 +1,7 @@
 # Repository simplification
 
 **Status**: In Progress
-**Progress**: 13/44 tasks complete
+**Progress**: 16/44 tasks complete
 **Last Updated**: 2026-12-18
 
 ## Overview
@@ -104,9 +104,9 @@ Repeat with bundled SQLite, the complete §8 schema, foreign keys and file-backe
 
 ### Step 6: Repair weak regression tests
 
-- [ ] In `src/runtime/{artifacts,recovery}.rs`, mutate the nested `LaunchDescriptor.identity` in the six cases currently adding unknown root keys. Require successful typed decoding, then the specific identity mismatch or missing run. Retain separate unknown-field, epoch, historical-owner and secret checks. Isolate each liveness witness with the other two absent. Use `Evidence::Alive` for the PID case and `Evidence::Terminated` for the lock and matching-health cases. Require successful recovery with `LiveOrUnreachable`, unchanged rows and no takeover or cleanup in every case. <!-- completed: -->
-- [ ] In `src/broker/messaging.rs`, tie timestamps and fail the lower ID after a higher-ID update, proving full rollback. In broker runtime tests replace empty error matches with missing-row and stale-token checks. Require the duplicate-answer rejection in `src/runtime/input.rs` to have the expected reason, zero bytes and unchanged offers. <!-- completed: -->
-- [ ] In `src/coding_agent/catalog.rs`, start from a valid synthetic composer and remove only the empty observation to reach the intended refusal. Use the complete `expected_literal` directly for geometry fit. Exercise an exact-width exec fixture where adding a second prefix would wrap. In `src/output/json.rs` iterate every applicable delivery case and assert literal dispatch expectations and key order. Keep decoder coverage independent of producible statuses. <!-- completed: -->
+- [x] In `src/runtime/{artifacts,recovery}.rs`, mutate the nested `LaunchDescriptor.identity` in the six cases currently adding unknown root keys. Require successful typed decoding, then the specific identity mismatch or missing run. Retain separate unknown-field, epoch, historical-owner and secret checks. Isolate each liveness witness with the other two absent. Use `Evidence::Alive` for the PID case and `Evidence::Terminated` for the lock and matching-health cases. Require successful recovery with `LiveOrUnreachable`, unchanged rows and no takeover or cleanup in every case. <!-- completed: 2026-12-18T21:52 -->
+- [x] In `src/broker/messaging.rs`, tie timestamps and fail the lower ID after a higher-ID update, proving full rollback. In broker runtime tests replace empty error matches with missing-row and stale-token checks. Require the duplicate-answer rejection in `src/runtime/input.rs` to have the expected reason, zero bytes and unchanged offers. <!-- completed: 2026-12-18T21:52 -->
+- [x] In `src/coding_agent/catalog.rs`, start from a valid synthetic composer and remove only the empty observation to reach the intended refusal. Use the complete `expected_literal` directly for geometry fit. Exercise an exact-width exec fixture where adding a second prefix would wrap. In `src/output/json.rs` iterate every applicable delivery case and assert literal dispatch expectations and key order. Keep decoder coverage independent of producible statuses. <!-- completed: 2026-12-18T21:52 -->
 
 ### Step 7: Share fixture work
 
@@ -162,3 +162,22 @@ Repeat with bundled SQLite, the complete §8 schema, foreign keys and file-backe
 
 - [ ] Run the SQLite and profile comparisons independently under the controls above, using isolated test-only instrumentation for the bundled engine and `mise //:build` for release comparisons. Report results, limitations and a recommendation for each. Exclude prototype code, indexes and generated projections from the change. <!-- completed: -->
 - [ ] Recheck all success criteria and removed references in living files. Run `mise //:test`, `mise //:lint` and `mise //docs:build` after the focused checks. Use `mise //docs:install` for a fresh site environment. Compare installed-tree walkthroughs in an isolated home, preserving the active fleet's runtime and assets. Record remaining decisions separately from the reviewed simplifications. <!-- completed: -->
+
+## Verification record
+
+### Steps 1–5
+
+Compared with `35ee2fdd`, using UTF-8 bytes summed over the same tracked paths.
+
+| Surface | Before | After | Saved |
+|---|---:|---:|---:|
+| SPEC | 514,389 | 508,459 | 5,930 |
+| Site Markdown | 93,814 | 86,655 | 7,159 |
+| Bundled skill Markdown | 151,740 | 147,954 | 3,786 |
+| Development rules and local skills | 71,273 | 64,298 | 6,975 |
+| README | 2,923 | 2,923 | 0 |
+| OpenCode presets | 4,305 | 2,044 | 2,261 |
+
+Compared the SQL, ordered vectors, numbered headings, model catalogs and preset frontmatter directly. Checked message recovery, permission handling and setup against the CLI and focused tests. Walked the installed instructions across loaders, database choices and role prompts. Split reviewer scans returned the same 218 distinct matches as a single scan.
+
+With the pinned site tools, a disposable broken page link failed the production build. Compared identical content before and after delegating layout to Rspress. Headless Chrome reported matching hero, video and footer rectangles at widths 390, 999, 1000, 1001 and 1440 px. Checked rendered Markdown, literal table pipes, route targets and fragments.

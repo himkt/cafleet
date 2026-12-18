@@ -4606,21 +4606,15 @@ pub(crate) mod test_support {
                         EvidenceMultiplexer::Tmux => crate::multiplexer::MuxBackend::Tmux,
                         EvidenceMultiplexer::Herdr => crate::multiplexer::MuxBackend::Herdr,
                     };
-                    let Some(literal) = literals.iter().find(|literal| {
+                    let Some(pre_submit) = literals.iter().find(|literal| {
                         literal.operation == record.operation && literal.multiplexer == multiplexer
                     }) else {
                         continue;
                     };
                     let framing = literal_framing(file, record.operation)?;
-                    let rendered = format!(
-                        "{}{}",
-                        String::from_utf8(record.operation.prefix().to_vec())
-                            .expect("an operation prefix is UTF-8"),
-                        literal.literal
-                    );
                     let fitted = live
                         .geometry
-                        .fit_rows(&rendered, live.cols, framing)
+                        .fit_rows(&pre_submit.literal, live.cols, framing)
                         .map(|rows| u64::try_from(rows).expect("fitted rows fit in u64"))
                         .ok_or_else(|| {
                             invalid(format!("geometry fixture {id} has no text columns"))
@@ -5970,23 +5964,16 @@ mod tests {
 
         #[test]
         fn bundled_guard_requires_an_empty_composer_rule_for_executable_plans() {
-            let mut value = bundled_files();
-            let profile = bundled_composer_profile(&mut value);
-            let ids = profile["capabilities"]["composer"]["rule_ids"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|id| id.as_str().unwrap().to_owned())
-                .collect::<Vec<_>>();
-            for rule in profile["rules"].as_array_mut().unwrap() {
-                if ids
-                    .iter()
-                    .any(|id| rule["id"].as_str() == Some(id.as_str()))
-                {
-                    rule["observation"] = json!("composer_visible");
-                }
-            }
-            assert!(validate_provenance(&value).is_err());
+            let mut value =
+                with_synthetic_composer_evidence(&definition(Some("0d"), Some("0d"))).unwrap();
+            validate_provenance(&value).unwrap();
+
+            value["codex"]["profile"]["capabilities"]["composer"]["rule_ids"] =
+                json!([SYNTHETIC_TEXT_RULE]);
+            assert_eq!(
+                validate_provenance(&value).unwrap_err().message(),
+                "invalid native profile: executable composer plans require empty-composer observation"
+            );
         }
 
         #[test]
@@ -13270,6 +13257,19 @@ mod tests {
                     name,
                 );
             }
+        }
+
+        #[test]
+        fn exec_geometry_counts_the_operation_prefix_once_at_exact_width() {
+            let literal = format!("! {}", "a".repeat(76));
+            let mut evidence = [unsubmitted(&literal), geometry(78, 1)];
+            for record in &mut evidence {
+                record["operation"] = json!("exec");
+            }
+            accepted(
+                &with_screen(painted(&[&format!("> {literal}")], json!(evidence))),
+                "the complete exec literal fills one 78-column row",
+            );
         }
 
         #[test]

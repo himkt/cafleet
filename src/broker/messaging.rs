@@ -271,15 +271,23 @@ mod tests {
         let mut conn = initialized_file_conn(&dir);
         let (fleet, director) = create_fleet_fixture(&mut conn, "rollback");
         let worker = register(&mut conn, fleet, "worker", Some("%2"));
-        let first = send_message(&mut conn, director, worker, "first").unwrap();
+        let mut first = send_message(&mut conn, director, worker, "first").unwrap();
         let second = send_message(&mut conn, director, worker, "second").unwrap();
-        conn.execute_batch(
-            "CREATE TRIGGER reject_second_consumption BEFORE UPDATE OF status_state ON messages
-             WHEN NEW.message_id=2
-             BEGIN SELECT RAISE(ABORT, 'injected consumption failure'); END;",
+        assert!(first.message_id < second.message_id);
+        first.status_timestamp.clone_from(&second.status_timestamp);
+        conn.execute(
+            "UPDATE messages SET status_timestamp=?1 WHERE message_id=?2",
+            params![first.status_timestamp, first.message_id],
         )
         .unwrap();
-        assert_eq!(second.message_id, 2);
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER reject_second_consumption BEFORE UPDATE OF status_state ON messages
+             WHEN NEW.message_id={} AND NEW.status_state='completed'
+              AND EXISTS (SELECT 1 FROM messages WHERE message_id={} AND status_state='completed')
+             BEGIN SELECT RAISE(ABORT, 'injected consumption failure'); END;",
+            first.message_id, second.message_id,
+        ))
+        .unwrap();
         let error = poll_messages(&conn, worker).unwrap_err();
         assert!(
             error.message().contains("injected consumption failure"),
@@ -290,11 +298,15 @@ mod tests {
             "the failed poll releases its transaction"
         );
         for message in [&first, &second] {
-            assert_eq!(status_state(&conn, message.message_id), "queued");
+            assert_eq!(get_message(&conn, message.message_id).unwrap(), *message);
         }
         conn.execute_batch("DROP TRIGGER reject_second_consumption")
             .unwrap();
-        assert_eq!(poll_messages(&conn, worker).unwrap().len(), 2);
+        let retried = poll_messages(&conn, worker).unwrap();
+        assert_eq!(
+            retried.iter().map(|row| row.message_id).collect::<Vec<_>>(),
+            [second.message_id, first.message_id]
+        );
     }
 
     #[test]

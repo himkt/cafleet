@@ -13355,33 +13355,8 @@ mod tests {
                     h.drain();
                     let answered = response(h.advance().expect("the first answer completes"));
                     assert_eq!(answered.submission.status, SubmissionStatus::Accepted);
-                    let offers = h.pty.offers.clone();
-                    let second = keyed_command(h, &inspected, choice("later"));
-                    let mut replies = Vec::new();
-                    match h.respond(&second) {
-                        Err(_) => {}
-                        Ok(Some(reply)) => replies.push(response(reply)),
-                        Ok(None) => {
-                            for _ in 0..16 {
-                                h.drain();
-                                match h.try_advance() {
-                                    Err(_) => break,
-                                    Ok(Some(reply)) => {
-                                        replies.push(response(reply));
-                                        break;
-                                    }
-                                    Ok(None) => {}
-                                }
-                            }
-                        }
-                    }
-                    assert!(
-                        replies
-                            .iter()
-                            .all(|reply| reply.submission.status != SubmissionStatus::Accepted),
-                        "the episode accepts one answer"
-                    );
-                    assert_eq!(h.pty.offers, offers, "the second answer writes no byte");
+                    assert_eq!(h.pty.offers, [b"3".to_vec()]);
+                    rejected(h, &first, "an answer was already sent for this episode");
                 });
             }
 
@@ -13421,10 +13396,11 @@ mod tests {
 
             fn rejected(h: &mut Host, input: &PermissionRespondInput, reason: &str) {
                 let before = input_rows(h);
+                let offers = h.pty.offers.clone();
                 let result = response(
                     h.respond(input)
                         .unwrap()
-                        .expect("an answer-kind mismatch replies at once"),
+                        .expect("a rejected answer replies at once"),
                 );
                 assert_eq!(
                     (
@@ -13437,7 +13413,7 @@ mod tests {
                 assert_eq!(result.submission.reason.as_deref(), Some(reason));
                 assert_eq!(result.key, input.key);
                 assert_eq!(input_rows(h), before, "a rejection reserves nothing");
-                assert!(h.pty.offers.is_empty(), "a rejection writes no byte");
+                assert_eq!(h.pty.offers, offers, "a rejection writes no byte");
             }
 
             #[test]

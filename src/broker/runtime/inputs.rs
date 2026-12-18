@@ -1018,7 +1018,7 @@ mod tests {
                 (Refused::Ready, "input state changed"),
                 (Refused::Accepted, "input state changed"),
                 (Refused::AlreadyUncertain, "input state changed"),
-                (Refused::SupersededOwner, ""),
+                (Refused::SupersededOwner, "stale ownership token"),
             ];
             for &(case, message) in CASES {
                 let mut fixture = Fixture::new();
@@ -1077,9 +1077,8 @@ mod tests {
                 };
                 let error = result.expect_err(&format!("{case:?}"));
                 assert!(
-                    error.message().contains(message),
-                    "{case:?}: {}",
-                    error.message()
+                    matches!(&error, CafleetError::InvalidStoredValue { value, .. } if value == message),
+                    "{case:?}: {error:?}"
                 );
                 assert_eq!(durable_state(&fixture.conn), before, "{case:?}");
                 let stored = storage::get_input(&fixture.conn, input.input_id).unwrap();

@@ -745,7 +745,6 @@ fn perform(
 #[cfg(test)]
 mod tests {
     use rusqlite::Connection;
-    use serde_json::Value;
     use serde_json::json;
 
     use crate::broker::runtime as storage;
@@ -1241,11 +1240,10 @@ mod tests {
         }
     }
 
-    use std::io::Write;
-
     use std::sync::Arc;
 
     mod descriptor {
+        use crate::runtime::artifacts::test_support::mutate_descriptor_identity;
         use crate::runtime::recovery::test_support::descriptor::*;
         use crate::runtime::recovery::tests::*;
         #[test]
@@ -1322,32 +1320,29 @@ mod tests {
         }
 
         #[test]
-        fn runner_recovery_invalid_descriptor_identity_epoch_shape_or_permissions_fails_privately()
-        {
-            for damage in ["nonce", "symlink"] {
+        fn runner_recovery_refuses_a_foreign_nonce_or_symlink_privately() {
+            let cases = ["nonce", "symlink"];
+            for damage in cases {
                 let mut case = described_run();
-                let mut value: Value = serde_json::from_slice(&owned_bytes(&case)).unwrap();
+                let path = case.artifacts.paths.descriptor.clone();
                 if damage == "nonce" {
-                    value["launch_nonce"] = json!("b".repeat(64));
-                }
-                let bytes = serde_json::to_vec(&value).unwrap();
-                let mut file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .truncate(true)
-                    .open(&case.artifacts.paths.descriptor)
-                    .unwrap();
-                file.write_all(&bytes).unwrap();
-                file.sync_all().unwrap();
-                if damage == "symlink" {
+                    mutate_descriptor_identity(&path, |id| id.launch_nonce = "b".repeat(64));
+                } else {
                     let retained = case.artifacts.paths.run_dir.join("invalid-target.json");
-                    std::fs::rename(&case.artifacts.paths.descriptor, &retained).unwrap();
-                    std::os::unix::fs::symlink(&retained, &case.artifacts.paths.descriptor)
-                        .unwrap();
+                    std::fs::rename(&path, &retained).unwrap();
+                    std::os::unix::fs::symlink(&retained, &path).unwrap();
                 }
-                let before = identity(&case.artifacts.paths.descriptor);
+                let before = identity(&path);
                 let result = recover_released(&mut case);
+                if damage == "nonce" {
+                    assert_eq!(
+                        result.as_ref().expect_err(damage).message(),
+                        "launch descriptor identity mismatch",
+                        "{damage}"
+                    );
+                }
                 incomplete(&case, result);
-                assert_eq!(identity(&case.artifacts.paths.descriptor), before);
+                assert_eq!(identity(&path), before, "{damage}");
             }
         }
 
@@ -1961,39 +1956,42 @@ mod tests {
         }
         #[test]
         fn runner_recovery_positive_pid_lock_or_strict_health_independently_keeps_the_owner_live() {
-            for witness in ["pid", "lock", "health"] {
+            let cases = [
+                ("pid", Evidence::Alive, false, false),
+                ("lock", Evidence::Terminated, true, false),
+                ("health", Evidence::Terminated, false, true),
+            ];
+            for (witness, process, held, matching_health) in cases {
                 let mut case = Case::new();
                 persist_opening(&mut case);
-                if witness != "lock" {
+                if !held {
                     missing_lock(&mut case);
                 }
                 let before = rows(&case.fixture.conn);
                 let mut host = new_host();
-                host.process = if witness == "pid" {
-                    Evidence::Alive
-                } else {
-                    Evidence::Unknown
-                };
-                host.matching_health = witness == "health";
-                let result = recover_member_with_host(
+                host.process = process;
+                host.matching_health = matching_health;
+                let report = recover_member_with_host(
                     &mut case.fixture.conn,
                     &case.settings,
                     case.fixture.run.member_id,
                     host.deadline,
                     &mut host,
+                )
+                .expect(witness);
+                assert_eq!(
+                    report.outcome,
+                    RecoveryOutcome::LiveOrUnreachable,
+                    "{witness}"
                 );
-                if let Ok(report) = result {
-                    assert!(
-                        matches!(report.outcome, RecoveryOutcome::LiveOrUnreachable),
-                        "{witness}"
-                    );
-                }
                 assert_eq!(rows(&case.fixture.conn), before, "{witness}");
                 assert!(
-                    !host
-                        .calls
-                        .iter()
-                        .any(|name| name == "after_takeover" || name == "cleanup")
+                    !host.calls.iter().any(|name| matches!(
+                        name.as_str(),
+                        "before_takeover" | "after_takeover" | "cleanup"
+                    )),
+                    "{witness}: {:?}",
+                    host.calls
                 );
             }
         }
