@@ -1449,7 +1449,7 @@ pub(crate) mod test_support {
         decoder
             .feed_admitted(bytes, Instant::now())?
             .into_iter()
-            .map(|frame| decode_lifecycle_control_body(frame.body()))
+            .map(|frame| decode_control_body(frame.body()))
             .collect()
     }
 
@@ -1594,7 +1594,7 @@ mod tests {
                 assert_eq!(frames.len(), 1, "split {cut}");
                 assert_eq!(frames[0].body(), body, "split {cut}");
                 assert_eq!(
-                    decode_lifecycle_control_body(frames[0].body()).unwrap(),
+                    decode_control_body(frames[0].body()).unwrap(),
                     value,
                     "split {cut}"
                 );
@@ -1839,10 +1839,7 @@ mod tests {
             assert_eq!(frames.len(), 3);
             for observed in frames {
                 assert_eq!(observed.admitted_at(), t);
-                assert_eq!(
-                    decode_lifecycle_control_body(observed.body()).unwrap(),
-                    value
-                );
+                assert_eq!(decode_control_body(observed.body()).unwrap(), value);
             }
             decoder.finish().unwrap();
             value["result"] = json!("x".repeat(65537 - overhead));
