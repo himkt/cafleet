@@ -2914,21 +2914,6 @@ pub(crate) mod test_support {
         }
         /// Waits until the runner observes a non-degraded screen with no open interaction and
         /// no pending observation work, which also holds on a run without composer verification.
-        pub(crate) fn input_service_settled(fixture: &mut ServiceFixture, until: Instant) {
-            loop {
-                assert!(Instant::now() < until);
-                let health = fixture.health();
-                if health.observation.as_ref().is_some_and(|observation| {
-                    !observation.degraded
-                        && observation.eligibility
-                            != InputEligibility::Hold(GateReason::Interaction)
-                        && observation.pending_count == 0
-                }) {
-                    return;
-                }
-                pause(until);
-            }
-        }
         fn composer_ready(fixture: &mut ServiceFixture, until: Instant) {
             input_service_composer(fixture, until);
         }
@@ -2956,26 +2941,6 @@ pub(crate) mod test_support {
             body: impl FnOnce(&mut ServiceFixture, Instant),
         ) {
             with_configured_input_service(true, exit_code, body);
-        }
-
-        /// A sweeping input service whose catalog `configure_catalog` adjusts first.
-        pub(crate) fn with_sweeping_input_service_catalog(
-            lifetime: Duration,
-            detecting: bool,
-            configure_catalog: impl FnOnce(&mut Value),
-            body: impl FnOnce(&mut ServiceFixture, Instant),
-        ) {
-            with_input_service_lifetime(
-                lifetime,
-                detecting,
-                0,
-                |config| {
-                    config["preview_sweep"] = json!(true);
-                    configure_catalog(&mut config["catalog"]);
-                },
-                input_service_settled,
-                body,
-            );
         }
 
         fn with_configured_input_service(
@@ -3383,10 +3348,7 @@ pub(crate) mod test_support {
                 input_stage_settle_override: value.get("input_stage_settle_ms").map(|settle| {
                     Duration::from_millis(settle.as_u64().expect("input settle in milliseconds"))
                 }),
-                preview_sweep: match value.get("preview_sweep") {
-                    None => false,
-                    Some(enabled) => enabled.as_bool().expect("preview_sweep is a boolean"),
-                },
+                preview_sweep: false,
             };
             crate::runtime::service::run_service(settings, descriptor, services)
         }
@@ -3810,8 +3772,6 @@ pub(crate) mod test_support {
             Reconcile(&'static str),
             /// The Director sends the member a message with this body.
             Message(&'static str),
-            /// The Director sends the member a message the member has already consumed.
-            Consumed(&'static str),
             /// Another writer takes the member's pane input lock.
             HoldPane,
             ReleasePane,
@@ -4070,9 +4030,6 @@ pub(crate) mod test_support {
             fn controller(&self) -> &ObservationController {
                 self.controller
             }
-            fn transport(&self) -> &Transport {
-                self.transport
-            }
             fn quiesce(
                 &mut self,
                 coordinator: &mut InputCoordinator,
@@ -4111,6 +4068,27 @@ pub(crate) mod test_support {
                         deadline,
                     )
                     .map_err(CafleetError::from);
+                self.child.programmatic = false;
+                advanced
+            }
+            fn advance_message(
+                &mut self,
+                coordinator: &mut InputCoordinator,
+                conn: &mut rusqlite::Connection,
+                allow_stage: bool,
+                deadline: Instant,
+            ) -> Result<()> {
+                self.child.programmatic = true;
+                let advanced = coordinator.advance_message(
+                    conn,
+                    self.transport,
+                    self.human,
+                    self.child,
+                    self.controller,
+                    allow_stage,
+                    deadline,
+                    || false,
+                );
                 self.child.programmatic = false;
                 advanced
             }
@@ -4159,12 +4137,8 @@ pub(crate) mod test_support {
         pub(crate) enum Paint {
             /// The whole text in its composer row above `State end`.
             Whole,
-            /// Its first twenty scalars on the last screen row, which closes the composer.
-            Clipped,
             /// Other text in a whole composer.
             Contradicting,
-            /// Plain output with no composer.
-            Unrelated,
             /// The empty composer.
             Empty,
         }
@@ -4180,16 +4154,11 @@ pub(crate) mod test_support {
                         .into_bytes()
                 }
                 Paint::Whole => synthetic_composer_echo(typed),
-                Paint::Clipped => {
-                    let shown = typed.chars().take(20).collect::<String>();
-                    format!("\x1b[2J\x1b[24;1H{}", synthetic_composer_line(&shown)).into_bytes()
-                }
                 Paint::Contradicting => format!(
                     "\x1b[2J\x1b[23;1H{}\r\nState end",
                     synthetic_composer_line("an unrelated draft")
                 )
                 .into_bytes(),
-                Paint::Unrelated => b"\x1b[2J\x1b[1;1Hunrelated output".to_vec(),
                 Paint::Empty => SYNTHETIC_EMPTY.to_vec(),
             }
         }
@@ -4228,10 +4197,12 @@ pub(crate) mod test_support {
                 )
             }
 
-            pub(crate) fn preview_runner(paint: Paint) -> Self {
+            pub(crate) fn message_runner(paint: Paint) -> Self {
                 let mut runner = Self::synthetic_with(Rc::new(Cell::new(paint)), |composer| {
                     composer["submission"]["prompt"]["plain_literal_limit"] =
                         serde_json::json!({"unit":"bytes","max":128});
+                    composer["geometry"]["text_window"] =
+                        serde_json::json!({"fraction":0,"offset":0,"min":2});
                 });
                 runner
                     .transport
@@ -4495,16 +4466,6 @@ pub(crate) mod test_support {
                     }
                     Step::Message(body) => {
                         self.send(body);
-                    }
-                    Step::Consumed(body) => {
-                        let message = self.send(body);
-                        self.fixture
-                            .conn
-                            .execute(
-                                "UPDATE messages SET status_state='completed' WHERE message_id=?1",
-                                [message.message_id],
-                            )
-                            .unwrap();
                     }
                     Step::HoldPane => {
                         assert!(self.held_pane.is_none(), "one held pane lock");
@@ -5599,241 +5560,6 @@ mod tests {
         }
     }
 
-    mod preview_sweep {
-        use crate::broker::MessageRecord;
-        use crate::runtime::service::SweepBackoff;
-        use crate::runtime::service::test_support::input_service::*;
-        use crate::runtime::service::tests::*;
-
-        #[test]
-        fn the_run_wide_backoff_starts_at_one_second_doubles_to_thirty_and_resets() {
-            let mut backoff = SweepBackoff::default();
-            assert_eq!(backoff.delay(), Duration::ZERO);
-            let mut delays = Vec::new();
-            for _ in 0..8 {
-                backoff.transient();
-                delays.push(backoff.delay().as_secs());
-            }
-            assert_eq!(delays, [1, 2, 4, 8, 16, 30, 30, 30]);
-            backoff.reset();
-            assert_eq!(backoff.delay(), Duration::ZERO);
-            backoff.transient();
-            assert_eq!(backoff.delay(), Duration::from_secs(1));
-        }
-
-        #[test]
-        fn the_sweep_interval_is_one_second() {
-            assert_eq!(
-                crate::runtime::service::PREVIEW_SWEEP_INTERVAL,
-                Duration::from_secs(1)
-            );
-        }
-
-        /// Longer than two sweep intervals, so a sweep that could deliver would have done so.
-        const SWEEP_WINDOW: Duration = Duration::from_millis(2500);
-
-        fn send(fixture: &mut ServiceFixture, body: &str) -> MessageRecord {
-            let run = &fixture.fixture.run;
-            let (director, member) = (run.director_member_id, run.member_id);
-            crate::broker::send_message(&mut fixture.fixture.conn, director, member, body).unwrap()
-        }
-
-        fn fallback_line(message: &MessageRecord) -> String {
-            crate::runtime::preview::fallback_preview_line(
-                &crate::runtime::preview::canonical_preview_line(message),
-            )
-        }
-
-        fn notified_at(fixture: &ServiceFixture, message_id: i64) -> Option<String> {
-            fixture
-                .fixture
-                .conn
-                .query_row(
-                    "SELECT notified_at FROM messages WHERE message_id=?1",
-                    [message_id],
-                    |row| row.get(0),
-                )
-                .unwrap()
-        }
-
-        fn lines(fixture: &ServiceFixture) -> Vec<String> {
-            input_service_records(fixture)
-                .iter()
-                .map(|record| record["line"].as_str().unwrap().to_owned())
-                .collect()
-        }
-
-        fn wait_for(until: Instant, what: &str, mut done: impl FnMut() -> bool) {
-            while !done() {
-                assert!(Instant::now() < until, "{what}");
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
-
-        /// Types `barrier` and waits for its journal line, which also carries any literal the
-        /// native child still holds unsubmitted; the child then restores the empty composer.
-        fn clear_with_barrier(fixture: &mut ServiceFixture, until: Instant) {
-            manual(fixture, b"barrier\r", until);
-            wait_for(until, "the barrier line is journaled", || {
-                lines(fixture)
-                    .iter()
-                    .any(|typed| typed.ends_with("barrier"))
-            });
-            input_service_settled(fixture, until);
-        }
-
-        fn submit(
-            fixture: &ServiceFixture,
-            key: &str,
-            literal: &str,
-            kind: InputKind,
-            until: Instant,
-        ) -> (SubmissionResult, Value) {
-            let value = request(fixture, key, literal, kind, until);
-            let reply = exchange(fixture, &value, until);
-            assert!(reply.get("error").is_none(), "{reply}");
-            let result = serde_json::from_value(reply["result"]["submission"].clone()).unwrap();
-            (result, reply)
-        }
-
-        fn reconcile(fixture: &ServiceFixture, input_id: i64, until: Instant) {
-            let value = json!({"protocol_version":1,"kind":"receipt",
-                "identity":fixture.prepared.as_ref().unwrap(),"expires_at_mono_ns":expiration(until),
-                "action":"reconcile","input_id":input_id,"expected_state":"uncertain",
-                "disposition":"submitted","evidence_ref":"audit:pane-shows-the-input"});
-            let reply = exchange(fixture, &value, until);
-            assert!(reply.get("error").is_none(), "{reply}");
-        }
-
-        fn without_composer_verification(catalog: &mut Value) {
-            catalog["codex"]["profile"]["capabilities"]["composer"] = Value::Null;
-        }
-
-        #[test]
-        fn an_unverified_run_stamps_an_uncertain_preview_before_publishing_it_and_never_retypes_it()
-        {
-            use crate::runtime::service::test_support::scenario::{Runner, Step};
-
-            const BODY: &str = FORM_MID_WRITE;
-            let mut runner = Runner::unverified(Some(FORM_MID_WRITE));
-            runner
-                .fixture
-                .conn
-                .execute_batch(
-                    "CREATE TRIGGER require_preview_stamp BEFORE UPDATE OF payload_json ON member_runtime_events
-                 WHEN NEW.kind = 'input_delivery_result' AND (
-                     SELECT notified_at FROM messages
-                     WHERE message_id = json_extract(NEW.payload_json, '$.message_id')
-                 ) IS NULL
-                 BEGIN SELECT RAISE(ABORT, 'preview result requires an existing stamp'); END;",
-                )
-                .unwrap();
-            runner.settle();
-            runner.step(Step::Message(BODY));
-            runner.run_for(SWEEP_WINDOW);
-            assert!(
-                runner.notified(BODY),
-                "the stamp precedes the published result"
-            );
-            assert_eq!(
-                runner.status(BODY),
-                ("input_required".into(), false),
-                "a run without composer verification never consumes"
-            );
-            let results = runner.payloads("input_delivery_result");
-            assert_eq!(results.len(), 1);
-            assert_eq!(results[0]["message_id"], runner.message(BODY).message_id);
-            assert_eq!(results[0]["input_id"], Value::Null);
-            assert_eq!(results[0]["delivery"]["status"], "uncertain");
-            runner.clear_synthetic_screen();
-            runner.run_for(SWEEP_WINDOW);
-            assert_eq!(
-                runner.typed(&crate::runtime::preview::fallback_preview_line(
-                    &runner.preview_line(BODY)
-                )),
-                1
-            );
-            assert_eq!(runner.typings(BODY), 1);
-            assert_eq!(runner.payloads("input_delivery_result"), results);
-            runner.finish();
-        }
-
-        /// Stops a prompt mid-write with a detected form, clears the form, then checks that
-        /// neither a queued exec nor a sweep preview writes a byte until the prompt is
-        /// reconciled.
-        fn uncertain_prompt_stops_the_fifo_and_the_sweep(
-            fixture: &mut ServiceFixture,
-            until: Instant,
-        ) {
-            let (stopped, stopped_reply) = submit(
-                fixture,
-                "prompt:stopped-mid-write",
-                &format!("stopped prompt {FORM_MID_WRITE}"),
-                InputKind::Prompt,
-                until.min(Instant::now() + Duration::from_secs(10)),
-            );
-            assert_eq!(
-                stopped.status,
-                SubmissionStatus::Uncertain,
-                "{stopped_reply}"
-            );
-            clear_with_barrier(fixture, until);
-            let (queued, queued_reply) = submit(
-                fixture,
-                "exec:behind-the-uncertain-prompt",
-                "printf behind",
-                InputKind::Exec,
-                until.min(Instant::now() + Duration::from_secs(10)),
-            );
-            assert_eq!(queued.status, SubmissionStatus::Queued, "{queued_reply}");
-            let message = send(fixture, "preview behind the uncertain prompt");
-            std::thread::sleep(SWEEP_WINDOW);
-            let before = lines(fixture);
-            assert_eq!(
-                before.len(),
-                1,
-                "only the stopped prompt's line: {before:?}"
-            );
-            assert_eq!(notified_at(fixture, message.message_id), None);
-            reconcile(
-                fixture,
-                stopped.input_id.expect("the stopped prompt has a receipt"),
-                until,
-            );
-            wait_for(until, "the queued exec and the preview drain", || {
-                let typed = lines(fixture);
-                typed.iter().any(|typed| typed.ends_with("printf behind"))
-                    && typed
-                        .iter()
-                        .any(|typed| typed.contains(&fallback_line(&message)))
-            });
-            let typed = lines(fixture);
-            let exec = typed
-                .iter()
-                .position(|typed| typed.ends_with("printf behind"))
-                .unwrap();
-            let preview = typed
-                .iter()
-                .position(|typed| typed.contains(&fallback_line(&message)))
-                .unwrap();
-            assert!(
-                exec < preview,
-                "the FIFO drains before the sweep: {typed:?}"
-            );
-        }
-
-        #[test]
-        fn an_uncertain_prompt_stops_queued_input_and_the_sweep_until_reconciled_on_an_unverified_run()
-         {
-            with_sweeping_input_service_catalog(
-                Duration::from_secs(40),
-                true,
-                without_composer_verification,
-                uncertain_prompt_stops_the_fifo_and_the_sweep,
-            );
-        }
-    }
-
     mod observation_contract {
         use crate::runtime::service::test_support::observation_services::count;
         use crate::runtime::service::test_support::observation_services::health;
@@ -6204,11 +5930,24 @@ mod tests {
 
         const BODY: &str = "first message";
         const NEXT: &str = "next message";
+        const LONG: &str = "日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語\nsecond line \x1b \"quoted\"";
+
+        fn fetch_line(message: &crate::broker::MessageRecord) -> String {
+            format!(
+                "[cafleet #{} from #{}] resume your work if something was running | fetch: cafleet message show {} --json",
+                message.message_id, message.from_member_id, message.message_id
+            )
+        }
 
         fn staged(paint: Paint) -> Runner {
-            let mut runner = Runner::preview_runner(paint);
+            let mut runner = Runner::message_runner(paint);
             runner.step(Step::Message(BODY));
-            runner.run_for(Duration::from_millis(400));
+            for _ in 0..1000 {
+                runner.turn();
+                if runner.message_status(BODY) == Sent {
+                    break;
+                }
+            }
             assert_eq!(runner.child.written, runner.message_line(BODY).as_bytes());
             assert_eq!(runner.message_status(BODY), Sent);
             runner
@@ -6226,7 +5965,11 @@ mod tests {
             runner.run_for(Duration::from_millis(900));
             assert_eq!(runner.child.written, runner.message_line(BODY).as_bytes());
             runner.run_for(Duration::from_secs(4));
-            let expected = format!("{}\r{}\r", runner.message_line(BODY), runner.message_line(NEXT));
+            let expected = format!(
+                "{}\r{}\r",
+                runner.message_line(BODY),
+                runner.message_line(NEXT)
+            );
             assert_eq!(runner.child.written, expected.as_bytes());
             assert_eq!(runner.message(BODY), first);
             assert_eq!(runner.message_status(NEXT), Sent);
@@ -6235,18 +5978,14 @@ mod tests {
 
         #[test]
         fn an_overflow_notice_retrieves_the_exact_sent_body() {
-            use crate::cli::test_support::CAPTURED_OUTPUT;
+            use crate::cli::test_support::{CAPTURED_OUTPUT, run_cli};
 
-            const LONG: &str = "日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語\nsecond line \x1b \"quoted\"";
-            let mut runner = Runner::preview_runner(Paint::Whole);
+            let mut runner = Runner::message_runner(Paint::Whole);
             runner.step(Step::Message(LONG));
             runner.run_for(Duration::from_secs(4));
 
             let message = runner.message(LONG);
-            let expected = format!(
-                "[cafleet #{} from #{}] resume your work if something was running | fetch: cafleet message show {} --json\r",
-                message.message_id, message.from_member_id, message.message_id
-            );
+            let expected = format!("{}\r", fetch_line(&message));
             assert_eq!(runner.child.written, expected.as_bytes());
             assert_eq!(message.status, Sent);
             let url = format!("sqlite:///{}", runner.fixture.conn.path().unwrap());
@@ -6254,10 +5993,7 @@ mod tests {
             CAPTURED_OUTPUT.with(|output| {
                 assert!(output.replace(Some(String::new())).is_none());
             });
-            let result = crate::cli::run_args(
-                ["cafleet", "--database-url", &url, "message", "show", &id, "--json"]
-                    .map(std::ffi::OsString::from),
-            );
+            let result = run_cli(&["--database-url", &url, "message", "show", &id, "--json"]);
             let output = CAPTURED_OUTPUT.with(|output| output.take().unwrap());
             result.unwrap();
             let fetched: serde_json::Value = serde_json::from_str(&output).unwrap();
@@ -6267,7 +6003,7 @@ mod tests {
 
         #[test]
         fn a_poll_before_the_pane_becomes_available_prevents_literal_injection() {
-            let mut runner = Runner::preview_runner(Paint::Whole);
+            let mut runner = Runner::message_runner(Paint::Whole);
             runner.step(Step::HoldPane);
             runner.step(Step::Message(BODY));
             runner.run_for(Duration::from_secs(1));
@@ -6282,9 +6018,76 @@ mod tests {
         }
 
         #[test]
+        fn the_literal_owns_the_write_transaction_until_its_sent_record_commits() {
+            use std::cell::Cell;
+            use std::rc::Rc;
+
+            let mut runner = Runner::message_runner(Paint::Whole);
+            let url = format!("sqlite:///{}", runner.fixture.conn.path().unwrap());
+            let poller = crate::db::connect(&url).unwrap();
+            poller.busy_timeout(Duration::ZERO).unwrap();
+            let member = runner.fixture.run.member_id;
+            let competed = Rc::new(Cell::new(false));
+            let signal = competed.clone();
+            runner.child.before_next_write = Some(Box::new(move || {
+                let poll = crate::broker::poll_messages(&poller, member);
+                assert!(
+                    poll.is_err(),
+                    "poll acquires no writer during the literal: {poll:?}"
+                );
+                signal.set(true);
+                Ok(())
+            }));
+            runner.step(Step::Message(BODY));
+            runner.run_for(Duration::from_secs(3));
+            assert!(competed.get());
+            assert_eq!(runner.message_status(BODY), Sent);
+            assert!(runner.poll().is_empty());
+        }
+
+        #[test]
+        fn an_unverified_composer_leaves_the_body_for_manual_recovery() {
+            let mut runner = Runner::unverified(None);
+            runner.step(Step::Message(BODY));
+            runner.run_for(Duration::from_secs(3));
+            assert!(runner.child.written.is_empty());
+            assert_eq!(runner.message_status(BODY), Queued);
+            let recovered = runner.poll();
+            assert_eq!(recovered.len(), 1);
+            assert_eq!(recovered[0].text, BODY);
+        }
+
+        #[test]
+        fn message_delivery_waits_until_the_notice_fits_the_visible_geometry() {
+            use crate::runtime::TerminalSize;
+
+            let mut runner = Runner::message_runner(Paint::Whole);
+            let resize = |runner: &mut Runner, cols| {
+                runner
+                    .transport
+                    .resize(&mut runner.child, TerminalSize { rows: 24, cols })
+                    .unwrap();
+                runner.clear_synthetic_screen();
+            };
+            resize(&mut runner, 30);
+            runner.step(Step::Message(LONG));
+            runner.run_for(Duration::from_secs(2));
+            assert!(runner.child.written.is_empty());
+            assert_eq!(runner.message_status(LONG), Queued);
+            resize(&mut runner, 160);
+            runner.run_for(Duration::from_secs(3));
+            let message = runner.message(LONG);
+            assert_eq!(
+                runner.child.written,
+                format!("{}\r", fetch_line(&message)).as_bytes()
+            );
+            assert_eq!(message.status, Sent);
+        }
+
+        #[test]
         fn a_zero_byte_literal_keeps_the_head_queued_and_a_short_literal_is_recoverable() {
             for (limit, status) in [(0, Queued), (20, ManualOnly)] {
-                let mut runner = Runner::preview_runner(Paint::Whole);
+                let mut runner = Runner::message_runner(Paint::Whole);
                 runner.child.write_limit = Some(limit);
                 runner.step(Step::Message(BODY));
                 runner.run_for(Duration::from_secs(3));
@@ -6323,6 +6126,23 @@ mod tests {
         }
 
         #[test]
+        fn a_manual_submit_releases_an_unseen_message_without_a_second_enter() {
+            let mut runner = staged(Paint::Empty);
+            let literal = runner.message_line(BODY);
+            runner.step(Step::Type(b"\r"));
+            runner.run_for(Duration::from_secs(2));
+            assert_eq!(runner.child.written, format!("{literal}\r").as_bytes());
+            assert_eq!(runner.message_status(BODY), Sent);
+            runner.set_paint(Paint::Whole);
+            runner.step(Step::Message(NEXT));
+            runner.run_for(Duration::from_secs(4));
+            assert_eq!(
+                runner.child.written,
+                format!("{literal}\r{}\r", runner.message_line(NEXT)).as_bytes()
+            );
+        }
+
+        #[test]
         fn later_explicit_input_yields_to_the_staged_messages_enter() {
             let mut runner = staged(Paint::Empty);
             let literal = runner.message_line(BODY);
@@ -6348,10 +6168,21 @@ mod tests {
             use std::rc::Rc;
 
             for (name, limit) in [("split opener", 2), ("failed close", 12)] {
-                let mut runner = Runner::synthetic_with(Rc::new(Cell::new(Paint::Whole)), |composer| {
-                    composer["submission"]["prompt"]["literal_framing"] = "bracketed_paste".into();
-                });
-                runner.transport.resize(&mut runner.child, TerminalSize { rows: 24, cols: 160 }).unwrap();
+                let mut runner =
+                    Runner::synthetic_with(Rc::new(Cell::new(Paint::Whole)), |composer| {
+                        composer["submission"]["prompt"]["literal_framing"] =
+                            "bracketed_paste".into();
+                    });
+                runner
+                    .transport
+                    .resize(
+                        &mut runner.child,
+                        TerminalSize {
+                            rows: 24,
+                            cols: 160,
+                        },
+                    )
+                    .unwrap();
                 runner.clear_synthetic_screen();
                 runner.child.draw(b"\x1b[?2004h".to_vec());
                 runner.settle();
@@ -6368,7 +6199,32 @@ mod tests {
         }
 
         #[test]
-        fn a_zero_byte_enter_gets_one_retry_after_fresh_verification_and_quiet() {
+        fn an_unrecorded_literal_fences_further_message_writes_on_that_pty() {
+            let mut runner = Runner::message_runner(Paint::Whole);
+            runner
+                .fixture
+                .conn
+                .execute_batch(
+                    "CREATE TRIGGER fail_sent_record BEFORE UPDATE ON messages
+                 WHEN NEW.status_state='sent'
+                 BEGIN SELECT RAISE(ABORT, 'cannot record sent'); END;",
+                )
+                .unwrap();
+            runner.step(Step::Message(BODY));
+            runner.run_for(Duration::from_secs(3));
+            let literal = runner.message_line(BODY);
+            assert_eq!(runner.child.written, literal.as_bytes());
+            assert_eq!(runner.message_status(BODY), Queued);
+            assert_eq!(runner.poll()[0].text, BODY);
+            runner.repaint(Paint::Empty);
+            runner.step(Step::Message(NEXT));
+            runner.run_for(Duration::from_secs(4));
+            assert_eq!(runner.child.written, literal.as_bytes());
+            assert_eq!(runner.message_status(NEXT), Queued);
+        }
+
+        #[test]
+        fn a_zero_byte_enter_gets_one_retry_after_another_quiet_second_without_repainting() {
             let mut runner = staged(Paint::Empty);
             runner.repaint(Paint::Whole);
             let attempted = std::rc::Rc::new(std::cell::Cell::new(false));
@@ -6377,14 +6233,28 @@ mod tests {
                 signal.set(true);
                 Err(std::io::ErrorKind::WouldBlock.into())
             }));
-            runner.run_for(Duration::from_millis(1500));
-            assert!(attempted.get());
+            for _ in 0..120 {
+                runner.clock.advance(Duration::from_millis(25));
+                runner.turn();
+                if attempted.get() {
+                    break;
+                }
+            }
+            assert!(
+                attempted.get(),
+                "the exact draft reaches Enter at {:?} with eligibility {:?} and screen {:?}",
+                runner.clock.elapsed(),
+                runner.eligibility(),
+                runner.transport.snapshot().screen.contents()
+            );
             assert!(!runner.child.written.ends_with(b"\r"));
-            runner.repaint(Paint::Whole);
-            runner.run_for(Duration::from_millis(800));
+            runner.run_for(Duration::from_millis(600));
             assert!(!runner.child.written.ends_with(b"\r"));
             runner.run_for(Duration::from_secs(2));
-            assert_eq!(runner.child.written, format!("{}\r", runner.message_line(BODY)).as_bytes());
+            assert_eq!(
+                runner.child.written,
+                format!("{}\r", runner.message_line(BODY)).as_bytes()
+            );
             assert_eq!(runner.message_status(BODY), Sent);
         }
     }
@@ -6896,7 +6766,7 @@ mod tests {
                         assert_result(&runner, "submitted", None);
                     }
                     expected.extend(prompt_program("following"));
-                    expected.extend(prompt_program(&runner.preview_line("behind the receipts")));
+                    expected.extend(prompt_program(&runner.message_line("behind the receipts")));
                     assert_eq!(runner.child.written, expected, "{change:?}");
                 }
             }
@@ -7302,34 +7172,6 @@ mod tests {
         }
 
         #[test]
-        fn the_sweep_types_each_pending_preview_once_oldest_first_and_stamps_it() {
-            const SWEEP: Scenario = Scenario {
-                name: "oldest first",
-                screen: IDLE,
-                redraw: Some(IDLE),
-                interrupt: None,
-                steps: &[
-                    Step::Consumed("consumed before any sweep"),
-                    Step::Message("first swept preview"),
-                    Step::Message("second swept preview"),
-                    Step::Run(Duration::from_secs(6)),
-                ],
-                events: &[],
-            };
-            let mut runner = SWEEP.run();
-            let first = runner.preview_line("first swept preview");
-            let second = runner.preview_line("second swept preview");
-            assert_eq!(runner.typed(&first), 1);
-            assert_eq!(runner.typed(&second), 1);
-            assert!(runner.typed_at(&first) < runner.typed_at(&second));
-            assert!(runner.notified("first swept preview"));
-            assert!(runner.notified("second swept preview"));
-            assert_eq!(runner.typed("consumed before any sweep"), 0);
-            assert!(!runner.notified("consumed before any sweep"));
-            assert_eq!(runner.finish(), (0, 0));
-        }
-
-        #[test]
         fn an_obstacle_defers_the_sweep_with_zero_bytes_until_it_clears() {
             const CASES: &[Scenario] = &[
                 Scenario {
@@ -7362,272 +7204,95 @@ mod tests {
                 let name = scenario.name;
                 let mut runner = scenario.run();
                 assert!(runner.child.written.is_empty(), "{name}");
-                assert!(!runner.notified("blocked preview"), "{name}");
+                assert_eq!(
+                    runner.message_status("blocked preview"),
+                    crate::broker::MessageStatus::Queued,
+                    "{name}"
+                );
                 match runner.held_pane {
                     Some(_) => runner.step(Step::ReleasePane),
                     None => runner.step(Step::Screen(IDLE)),
                 }
                 runner.step(Step::Run(Duration::from_secs(10)));
-                let line = runner.preview_line("blocked preview");
+                let line = runner.message_line("blocked preview");
                 assert_eq!(runner.typed(&line), 1, "{name}");
-                assert!(runner.notified("blocked preview"), "{name}");
+                assert_eq!(
+                    runner.message_status("blocked preview"),
+                    crate::broker::MessageStatus::Sent,
+                    "{name}"
+                );
                 assert_eq!(runner.finish(), (0, 0), "{name}");
             }
         }
 
         #[test]
-        fn a_retried_head_waits_out_the_run_wide_backoff_and_precedes_a_newer_message() {
-            const RETRY: Scenario = Scenario {
-                name: "retried head",
+        fn a_dialog_blocks_staging_and_restarts_the_quiet_interval_for_enter() {
+            use crate::broker::MessageStatus::{Queued, Sent};
+            use crate::runtime::TerminalSize;
+
+            const BODY: &str = "wait for the dialog";
+            let mut runner = Runner::new(IDLE, Some(IDLE));
+            runner.step(Step::Screen(APPROVAL));
+            runner.run_for(Duration::from_millis(500));
+            runner.step(Step::Message(BODY));
+            runner.run_for(Duration::from_secs(2));
+            assert!(runner.child.written.is_empty());
+            assert_eq!(runner.message_status(BODY), Queued);
+
+            runner.step(Step::Screen(IDLE));
+            runner.run_for(Duration::from_millis(500));
+            let literal = runner.message_line(BODY);
+            let staged = runner.child.written.clone();
+            assert!(staged.ends_with(literal.as_bytes()) || staged.ends_with(b"\x1b[201~"));
+            assert_eq!(runner.message_status(BODY), Sent);
+            runner.step(Step::Screen(APPROVAL));
+            runner.run_for(Duration::from_secs(3));
+            assert_eq!(runner.child.written, staged);
+
+            let screen = runner.transport.snapshot();
+            runner.child.draw(codex_composer_frame(
+                TerminalSize {
+                    rows: screen.rows,
+                    cols: screen.cols,
+                },
+                &literal,
+            ));
+            runner.run_for(Duration::from_millis(850));
+            assert_eq!(runner.child.written, staged);
+            runner.run_for(Duration::from_secs(3));
+            assert_eq!(runner.child.written, [staged.as_slice(), b"\r"].concat());
+        }
+
+        #[test]
+        fn a_prompt_queued_behind_a_dialog_has_priority_over_an_unstaged_message() {
+            const HELD: Scenario = Scenario {
+                name: "queued prompt before an unstaged message",
                 screen: IDLE,
                 redraw: Some(IDLE),
                 interrupt: None,
                 steps: &[
-                    Step::HoldPane,
-                    Step::Message("head behind a busy pane"),
-                    Step::Message("newer message"),
-                    Step::Run(SWEEP_WINDOW),
-                    Step::ReleasePane,
-                ],
-                events: &[],
-            };
-            let mut runner = RETRY.run();
-            let released = runner.clock.now();
-            let backoff = runner
-                .sweep_backoff_until()
-                .expect("a pane_input_busy hold arms the run-wide backoff");
-            assert!(
-                backoff >= released,
-                "the backoff outlasts the release: {:?}",
-                backoff.duration_since(released)
-            );
-            runner.step(Step::Run(
-                backoff
-                    .duration_since(released)
-                    .saturating_sub(Duration::from_millis(10)),
-            ));
-            assert!(
-                runner.child.written.is_empty(),
-                "no preview byte is written while the backoff is armed"
-            );
-            runner.step(Step::Run(Duration::from_secs(10)));
-            let head = runner.preview_line("head behind a busy pane");
-            let newer = runner.preview_line("newer message");
-            assert_eq!(runner.typed(&head), 1);
-            assert_eq!(runner.typed(&newer), 1);
-            assert!(runner.typed_at(&head) < runner.typed_at(&newer));
-            assert!(
-                runner.payloads("input_delivery_result").is_empty(),
-                "a held and retried preview publishes no delivery result"
-            );
-            assert_eq!(runner.finish(), (0, 0));
-        }
-
-        #[test]
-        fn a_control_prompt_queues_behind_an_in_flight_sweep_or_an_open_interaction() {
-            const CASES: &[Scenario] = &[
-                Scenario {
-                    name: "a prompt arriving during a sweep attempt queues behind it",
-                    screen: IDLE,
-                    redraw: Some(IDLE),
-                    interrupt: None,
-                    steps: &[
-                        Step::Message("ahead of the prompt"),
-                        Step::Run(Duration::from_millis(1250)),
-                        Step::Prompt {
-                            key: "prompt:queued",
-                            literal: "queued control prompt",
-                        },
-                    ],
-                    events: &[],
-                },
-                Scenario {
-                    name: "a prompt queued behind a form is written before the sweep",
-                    screen: IDLE,
-                    redraw: Some(IDLE),
-                    interrupt: None,
-                    steps: &[
-                        Step::Screen(APPROVAL),
-                        Step::Run(Duration::from_secs(1)),
-                        Step::Prompt {
-                            key: "prompt:queued",
-                            literal: "queued control prompt",
-                        },
-                        Step::Message("behind the prompt"),
-                        Step::Run(SWEEP_WINDOW),
-                    ],
-                    events: &["interaction_opened"],
-                },
-            ];
-            for (index, scenario) in CASES.iter().enumerate() {
-                let name = scenario.name;
-                let mut runner = scenario.run();
-                let reply = runner.replies.last().expect("the prompt replies");
-                assert_eq!(submission(reply).status, SubmissionStatus::Queued, "{name}");
-                assert_eq!(runner.typed("queued control prompt"), 0, "{name}");
-                if index == 1 {
-                    runner.step(Step::Screen(IDLE));
-                }
-                runner.step(Step::Run(Duration::from_secs(5)));
-                assert_eq!(runner.typed("queued control prompt"), 1, "{name}");
-                let (first, second) = if index == 0 {
-                    (
-                        runner.preview_line("ahead of the prompt"),
-                        "queued control prompt".to_owned(),
-                    )
-                } else {
-                    (
-                        "queued control prompt".to_owned(),
-                        runner.preview_line("behind the prompt"),
-                    )
-                };
-                assert_eq!(runner.typed(&first), 1, "{name}");
-                assert_eq!(runner.typed(&second), 1, "{name}");
-                assert!(runner.typed_at(&first) < runner.typed_at(&second), "{name}");
-                runner.finish();
-            }
-        }
-
-        #[test]
-        fn preview_result_replay_at_native_exit_publishes_the_queued_receipt_once() {
-            const REPLAY: Scenario = Scenario {
-                name: "queued prompt while a preview is hidden by an interaction",
-                screen: IDLE,
-                redraw: Some(IDLE),
-                interrupt: Some(MID_WRITE),
-                steps: &[
-                    Step::Message("interrupted preview FORM_MID_WRITE"),
-                    Step::Run(Duration::from_secs(3)),
+                    Step::Screen(APPROVAL),
+                    Step::Run(Duration::from_secs(1)),
                     Step::Prompt {
-                        key: "prompt:stopped",
-                        literal: "queued at exit",
+                        key: "prompt:queued",
+                        literal: "queued control prompt",
                     },
+                    Step::Message("behind the prompt"),
+                    Step::Run(SWEEP_WINDOW),
                 ],
                 events: &["interaction_opened"],
             };
-            let mut runner = REPLAY.run();
-            let [Ok(InputControlReply::Submission(reply))] = runner.replies.as_slice() else {
-                panic!("expected a single prompt receipt");
-            };
-            assert_eq!(reply.status, SubmissionStatus::Queued);
-            let input_id = reply.input_id.unwrap();
-            for _ in 0..2 {
-                crate::runtime::service::publish_stopped_results(
-                    &mut runner.coordinator,
-                    &mut runner.fixture.conn,
-                    runner.fixture.run.run_id,
-                    &runner.controller,
-                    runner.clock.as_ref(),
-                )
-                .unwrap();
-                runner.settle();
-                crate::broker::runtime::test_support::assert_one_inbox_result(
-                    &runner.fixture.conn,
-                    &runner.fixture.run,
-                    input_id,
-                );
-            }
-        }
-
-        #[test]
-        fn an_uncertain_preview_publishes_one_receipt_free_result_and_stays_for_poll() {
-            const UNCERTAIN: Scenario = Scenario {
-                name: "uncertain preview",
-                screen: IDLE,
-                redraw: Some(IDLE),
-                interrupt: Some(MID_WRITE),
-                steps: &[
-                    Step::Message("retried preview FORM_MID_WRITE"),
-                    Step::Run(Duration::from_secs(3)),
-                    Step::Type(b"x"),
-                    Step::Run(Duration::from_secs(2)),
-                ],
-                events: &["interaction_opened", "input_delivery_result"],
-            };
-            let mut runner = UNCERTAIN.run();
-            let body = "retried preview FORM_MID_WRITE";
-            let line = runner.preview_line(body);
-            let message_id = runner.message(body).message_id;
-            let results: Vec<_> = runner
-                .payloads("input_delivery_result")
-                .into_iter()
-                .filter(|result| result["message_id"] == message_id)
-                .collect();
-            assert_eq!(results.len(), 1, "{results:?}");
-            assert_eq!(results[0]["input_id"], serde_json::Value::Null);
-            assert_eq!(results[0]["delivery"]["status"], "uncertain");
-            assert_eq!(results[0]["director_action"], serde_json::Value::Null);
-            assert!(runner.notified(body));
-            runner.step(Step::Screen(IDLE));
-            runner.step(Step::Run(Duration::from_secs(5)));
-            assert_eq!(runner.typed(&line), 1, "the stopped literal");
-            assert_eq!(
-                runner.typed(&crate::runtime::preview::pointer_preview_line(
-                    &runner.message(body)
-                )),
-                0,
-                "a possibly written preview remains for poll"
-            );
-            assert!(runner.notified(body));
-            assert_eq!(
-                runner
-                    .payloads("input_delivery_result")
-                    .iter()
-                    .filter(|result| result["message_id"] == message_id)
-                    .count(),
-                1,
-                "only the original attempt publishes a result"
-            );
-            runner.finish();
-        }
-
-        #[test]
-        fn a_preview_behind_a_non_empty_composer_publishes_one_stall_event_at_the_stall_bound() {
-            const BOUND: Duration = Duration::from_secs(2);
-            const STALLED: Scenario = Scenario {
-                name: "stalled preview",
-                screen: IDLE,
-                redraw: Some(IDLE),
-                interrupt: None,
-                steps: &[
-                    Step::Screen(DRAFT),
-                    Step::Run(Duration::from_millis(100)),
-                    Step::Message("stalled behind a human draft"),
-                    Step::Run(Duration::from_secs(1)),
-                ],
-                events: &[],
-            };
-            let mut runner = STALLED.run_with(|runner| runner.coordinator.set_stall_bound(BOUND));
-            assert!(runner.payloads("input_delivery_stalled").is_empty());
-            runner.step(Step::Run(BOUND + SWEEP_WINDOW));
-            let stalls = runner.payloads("input_delivery_stalled");
-            assert_eq!(
-                stalls.len(),
-                1,
-                "published once per run and message: {stalls:?}"
-            );
-            let stall = &stalls[0];
-            assert_eq!(
-                stall["message_id"],
-                runner.message("stalled behind a human draft").message_id
-            );
-            assert_eq!(
-                stall["blocked_by_input_id"],
-                serde_json::Value::Null,
-                "{stall}"
-            );
-            assert!(stall["waiting_since"].as_str().is_some(), "{stall}");
-            assert!(
-                stall["director_action"]["instruction"]
-                    .as_str()
-                    .is_some_and(|instruction| !instruction.trim().is_empty()),
-                "one instruction: {stall}"
-            );
+            let mut runner = HELD.run();
+            let reply = runner.replies.last().expect("the prompt replies");
+            assert_eq!(submission(reply).status, SubmissionStatus::Queued);
             assert!(runner.child.written.is_empty());
             runner.step(Step::Screen(IDLE));
-            runner.step(Step::Run(Duration::from_secs(5)));
-            assert!(runner.notified("stalled behind a human draft"));
-            assert_eq!(runner.payloads("input_delivery_stalled").len(), 1);
+            runner.run_for(Duration::from_secs(5));
+            let prompt = "queued control prompt";
+            let message = runner.message_line("behind the prompt");
+            assert_eq!(runner.typed(prompt), 1);
+            assert_eq!(runner.typed(&message), 1);
+            assert!(runner.typed_at(prompt) < runner.typed_at(&message));
             runner.finish();
         }
 
@@ -7766,9 +7431,12 @@ mod tests {
                 SubmissionStatus::Queued
             );
             assert_eq!(runner.typed("printf behind"), 0);
-            let line = runner.preview_line("preview behind the uncertain prompt");
+            let line = runner.message_line("preview behind the uncertain prompt");
             assert_eq!(runner.typed(&line), 0);
-            assert!(!runner.notified("preview behind the uncertain prompt"));
+            assert_eq!(
+                runner.message_status("preview behind the uncertain prompt"),
+                crate::broker::MessageStatus::Queued
+            );
             runner.step(Step::Reconcile("prompt:stopped-mid-write"));
             runner.step(Step::Run(Duration::from_secs(10)));
             assert_eq!(runner.typed("printf behind"), 1);
@@ -7832,7 +7500,7 @@ mod tests {
             };
             let mut runner = REJECTED.run();
             let body = "preview held by the rejected form";
-            let line = runner.preview_line(body);
+            let line = runner.message_line(body);
             let rejected: Vec<_> = runner
                 .payloads("runner_degraded")
                 .into_iter()
@@ -7847,7 +7515,10 @@ mod tests {
             assert_eq!(status.gap_count, 0, "{status:?}");
             assert_eq!(runner.controller.status().gap_count, 0);
             assert_eq!(runner.typed(&line), 1, "the held preview is typed once");
-            assert!(runner.notified(body));
+            assert_eq!(
+                runner.message_status(body),
+                crate::broker::MessageStatus::Sent
+            );
             runner.finish();
         }
     }

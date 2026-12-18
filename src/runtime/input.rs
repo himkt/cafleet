@@ -7734,10 +7734,6 @@ mod tests {
                     .into_bytes()
             }
 
-            fn opencode_verification_screen(contents: &[&str], cursor_col: usize) -> Vec<u8> {
-                opencode_verification_screen_with_width(120, contents, cursor_col)
-            }
-
             fn staged_native_editor(
                 backend: CodingAgent,
                 size: TerminalSize,
@@ -7764,435 +7760,6 @@ mod tests {
                             size, literal,
                         )
                     }
-                }
-            }
-
-            fn with_opencode_composer(body: impl FnOnce(&mut Host)) {
-                use crate::coding_agent::detector::test_support::{
-                    bundled_screen, native_fixture_bytes,
-                };
-
-                with_profile_host(
-                    ProfileCatalog::bundled().clone(),
-                    Vec::new(),
-                    HostProfile {
-                        backend: CodingAgent::Opencode,
-                        native_version: Some("2.4.5"),
-                        size: TerminalSize {
-                            rows: 40,
-                            cols: 120,
-                        },
-                        screen: native_fixture_bytes(&bundled_screen(
-                            "opencode-2.4.5-composer-259-tmux-member-clear-120",
-                        )),
-                        ..HostProfile::metadata()
-                    },
-                    |host| {
-                        host.confirm_submissions = false;
-                        body(host);
-                    },
-                );
-            }
-
-            #[test]
-            fn opencode_full_preview_consumption_requires_the_editor_to_release_the_literal() {
-                use crate::broker::{MessageStatus, get_message, messaging::poll_messages};
-                use crate::runtime::preview::canonical_preview_line;
-
-                #[derive(Clone, Copy, Debug)]
-                enum AfterSubmit {
-                    Clear,
-                    ClearAfterPoll,
-                    ClearAfterResize,
-                    Retained(usize),
-                    TransientClear,
-                    ClearAtExpiry,
-                }
-                let cases = [
-                    AfterSubmit::Clear,
-                    AfterSubmit::ClearAfterPoll,
-                    AfterSubmit::ClearAfterResize,
-                    AfterSubmit::Retained(0),
-                    AfterSubmit::Retained(1),
-                    AfterSubmit::Retained(2),
-                    AfterSubmit::TransientClear,
-                    AfterSubmit::ClearAtExpiry,
-                ];
-                for case in cases {
-                    let name = format!("{case:?}");
-                    let idle = opencode_verification_screen(&[""], 3);
-                    with_opencode_composer(|host| {
-                        let run = host.fixture.run.clone();
-                        let body = "a full preview for OpenCode";
-                        let message = crate::broker::send_message(
-                            &mut host.fixture.conn,
-                            run.director_member_id,
-                            run.member_id,
-                            body,
-                        )
-                        .unwrap();
-                        let id = message.message_id;
-                        let literal = canonical_preview_line(&message);
-                        let program = [literal.as_bytes(), b"\r"].concat();
-                        host.pty.expect_program(program.clone());
-                        assert!(
-                            host.coordinator
-                                .handle_preview(
-                                    &mut host.fixture.conn,
-                                    &message,
-                                    &host.controller,
-                                    host.until,
-                                )
-                                .unwrap()
-                                .is_none(),
-                            "{name}: stages a verified preview"
-                        );
-                        until_written(host, literal.len());
-                        let end = literal.chars().count() + 3;
-                        host.show(opencode_verification_screen(&[&literal], end));
-                        until_written(host, program.len());
-
-                        let poll_timestamp = if matches!(case, AfterSubmit::ClearAfterPoll) {
-                            let polled = poll_messages(&host.fixture.conn, run.member_id).unwrap();
-                            assert_eq!(polled.len(), 1, "{name}");
-                            assert_eq!(polled[0].message_id, id, "{name}");
-                            assert_eq!(polled[0].text, body, "{name}");
-                            Some(polled[0].status_timestamp.clone())
-                        } else {
-                            None
-                        };
-                        match case {
-                            AfterSubmit::Clear | AfterSubmit::ClearAfterPoll => {
-                                host.show(idle.clone());
-                            }
-                            AfterSubmit::ClearAfterResize => {
-                                for rows in [20, 40, 40] {
-                                    host.transport
-                                        .resize(&mut host.pty, TerminalSize { rows, cols: 120 })
-                                        .unwrap();
-                                    assert!(
-                                        turn(host).is_none(),
-                                        "{name}: resize to {rows} without child bytes is not submit evidence"
-                                    );
-                                    assert_eq!(
-                                        get_message(&host.fixture.conn, id).unwrap().status,
-                                        MessageStatus::InputRequired,
-                                        "{name}: resize to {rows} leaves the message pending"
-                                    );
-                                }
-                                host.show(idle.clone());
-                            }
-                            AfterSubmit::Retained(blank_rows) => {
-                                let mut contents = vec![literal.as_str()];
-                                contents.extend(std::iter::repeat_n("", blank_rows));
-                                let cursor_col = if blank_rows == 0 { end } else { 3 };
-                                host.show(opencode_verification_screen(&contents, cursor_col));
-                            }
-                            AfterSubmit::TransientClear => {
-                                host.show(idle.clone());
-                                assert!(
-                                    turn(host).is_none(),
-                                    "{name}: the first clear is provisional"
-                                );
-                                host.clock.advance(Duration::from_millis(20));
-                                host.show(opencode_verification_screen(&[&literal, ""], 3));
-                            }
-                            AfterSubmit::ClearAtExpiry => {
-                                let until = host.clock.now() + POST_SUBMIT_VERIFICATION;
-                                host.clock
-                                    .advance(POST_SUBMIT_VERIFICATION - Duration::from_millis(100));
-                                host.show(idle.clone());
-                                assert!(
-                                    turn(host).is_none(),
-                                    "{name}: the first clear is provisional"
-                                );
-                                host.clock
-                                    .advance(until.saturating_duration_since(host.clock.now()));
-                                host.show(idle.clone());
-                            }
-                        }
-
-                        let confirmed = matches!(
-                            case,
-                            AfterSubmit::Clear
-                                | AfterSubmit::ClearAfterPoll
-                                | AfterSubmit::ClearAfterResize
-                        );
-                        let redraw_interval = Duration::from_millis(50);
-                        let mut next_redraw = host.clock.now() + redraw_interval;
-                        let reply = (0..150)
-                            .find_map(|_| {
-                                let reply = turn(host);
-                                if reply.is_none() {
-                                    host.clock.advance(WAIT_STEP);
-                                    if confirmed && host.clock.now() >= next_redraw {
-                                        host.child_output(&idle);
-                                        next_redraw = host.clock.now() + redraw_interval;
-                                    }
-                                }
-                                reply
-                            })
-                            .unwrap_or_else(|| panic!("{name}: verification settles"));
-                        assert_eq!(reply.stage, SubmissionStage::Submitted, "{name}");
-                        assert_eq!(reply.input_id, None, "{name}");
-                        assert_eq!(host.pty.written, program, "{name}");
-                        assert_eq!(
-                            host.pty.offers,
-                            [literal.into_bytes(), b"\r".to_vec()],
-                            "{name}: one literal and one Enter"
-                        );
-                        host.drain();
-                        let (typings, notified): (i64, Option<String>) = host
-                                .fixture
-                                .conn
-                                .query_row(
-                                    "SELECT preview_typings, notified_at FROM messages WHERE message_id=?1",
-                                    [id],
-                                    |row| Ok((row.get(0)?, row.get(1)?)),
-                                )
-                                .unwrap();
-                        assert_eq!(typings, 1, "{name}");
-                        let stored = get_message(&host.fixture.conn, id).unwrap();
-                        let events: Vec<String> = host.fixture.conn.prepare(
-                                "SELECT payload_json FROM member_runtime_events WHERE run_id=?1 AND kind='input_delivery_result' AND json_extract(payload_json,'$.message_id')=?2",
-                            ).unwrap().query_map([run.run_id, id], |row| row.get(0))
-                                .unwrap().collect::<rusqlite::Result<_>>().unwrap();
-                        if !confirmed {
-                            assert_eq!(reply.status, SubmissionStatus::Uncertain, "{name}");
-                            assert_eq!(stored.status, MessageStatus::InputRequired, "{name}");
-                            assert!(notified.is_some(), "{name}");
-                            assert_eq!(events.len(), 1, "{name}");
-                            let event: serde_json::Value =
-                                serde_json::from_str(&events[0]).unwrap();
-                            assert_eq!(event["input_id"], serde_json::Value::Null, "{name}");
-                            assert_eq!(event["stage"], "submitted", "{name}");
-                            assert_eq!(event["cause"]["kind"], "submit_unconfirmed", "{name}");
-                            let polled = poll_messages(&host.fixture.conn, run.member_id).unwrap();
-                            assert_eq!(polled.len(), 1, "{name}");
-                            assert_eq!(polled[0].message_id, id, "{name}");
-                            assert_eq!(polled[0].text, body, "{name}");
-                        } else {
-                            assert_eq!(reply.status, SubmissionStatus::Accepted, "{name}");
-                            assert_eq!(stored.status, MessageStatus::Completed, "{name}");
-                            if let Some(polled) = poll_timestamp {
-                                assert_eq!(stored.status_timestamp, polled, "{name}");
-                                assert!(notified.is_none(), "{name}");
-                            } else {
-                                assert_eq!(notified, Some(stored.status_timestamp), "{name}");
-                            }
-                            assert!(events.is_empty(), "{name}");
-                        }
-                        assert!(
-                            poll_messages(&host.fixture.conn, run.member_id)
-                                .unwrap()
-                                .is_empty(),
-                            "{name}: a subsequent poll returns nothing"
-                        );
-                    });
-                }
-            }
-
-            #[test]
-            fn claude_sweep_preview_confirms_only_its_exact_native_queue_echo() {
-                use crate::runtime::preview::cue_preview_line;
-
-                let size = TerminalSize { rows: 9, cols: 89 };
-                with_profile_host(
-                    ProfileCatalog::bundled().clone(),
-                    Vec::new(),
-                    HostProfile {
-                        backend: CodingAgent::Claude,
-                        size,
-                        screen: staged_native_editor(CodingAgent::Claude, size, ""),
-                        ..HostProfile::metadata()
-                    },
-                    |host| {
-                        host.confirm_submissions = false;
-                        let run = &host.fixture.run;
-                        let message = crate::broker::send_message(
-                            &mut host.fixture.conn,
-                            run.director_member_id,
-                            run.member_id,
-                            "a preview for a busy Claude member",
-                        )
-                        .unwrap();
-                        let literal = cue_preview_line(&message);
-                        let program = [literal.as_bytes(), b"\r"].concat();
-                        host.pty.expect_program(program.clone());
-                        assert!(
-                            host.coordinator
-                                .handle_preview(
-                                    &mut host.fixture.conn,
-                                    &message,
-                                    &host.controller,
-                                    host.until
-                                )
-                                .unwrap()
-                                .is_none()
-                        );
-                        until_written(host, literal.len());
-                        host.show(staged_native_editor(CodingAgent::Claude, size, &literal));
-                        until_written(host, program.len());
-                        assert_eq!(host.pty.written, program);
-
-                        let border = "─".repeat(usize::from(size.cols));
-                        let queued = |echo: &str| {
-                            format!("\x1b[2J\x1b[3;1H\x1b[38;5;246m❯ {echo}\r\n  ⎿  Queued · ctrl+enter to send now\x1b[6;1H\x1b[38;5;244m{border}\x1b[0m\r\n\x1b[38;5;246m❯\u{a0}\x1b[0m\r\n\x1b[38;5;244m{border}\x1b[0m\r\n  ⏵⏵ auto mode on\x1b[7;3H").into_bytes()
-                        };
-                        for (name, screen) in [
-                            (
-                                "another queued preview",
-                                queued("[cafleet msg 99] unrelated"),
-                            ),
-                            (
-                                "the same ID with different text",
-                                queued(&format!("{literal} edited")),
-                            ),
-                            (
-                                "the retained draft",
-                                staged_native_editor(CodingAgent::Claude, size, &literal),
-                            ),
-                        ] {
-                            host.show(screen);
-                            assert!(
-                                turn(host).is_none(),
-                                "{name}: the sweep remains unconfirmed"
-                            );
-                        }
-                        let (first, rest) = literal.rsplit_once(' ').unwrap();
-                        host.show(queued(&format!("{first}\r\n  {rest}")));
-                        assert_eq!(
-                            host.controller.status().eligibility,
-                            InputEligibility::Hold(GateReason::Unknown)
-                        );
-                        let reply = native_verification_reply(host);
-                        assert_eq!(reply.status, SubmissionStatus::Accepted);
-                        assert_eq!(reply.stage, SubmissionStage::Submitted);
-                        let notified: bool = host
-                            .fixture
-                            .conn
-                            .query_row(
-                                "SELECT notified_at IS NOT NULL FROM messages WHERE message_id=?1",
-                                [message.message_id],
-                                |row| row.get(0),
-                            )
-                            .unwrap();
-                        assert!(notified, "the accepted queue echo stamps the preview");
-                    },
-                );
-            }
-
-            /// The compact preview with the longest stored excerpt whose literal `fits`.
-            fn longest_compact(
-                message: &crate::broker::MessageRecord,
-                fits: impl Fn(&str) -> bool,
-            ) -> String {
-                (1..=message.text.chars().count())
-                    .rev()
-                    .map(|prefix| crate::runtime::preview::compact_preview_line(message, prefix))
-                    .find(|literal| fits(literal))
-                    .expect("a one-scalar excerpt fits")
-            }
-
-            #[test]
-            fn collapsed_previews_hold_enter_and_the_unverified_fallback_uses_its_own_plan() {
-                use crate::runtime::preview::{canonical_preview_line, fallback_preview_line};
-                type Line = fn(&crate::broker::MessageRecord) -> String;
-                /// The case name, its catalog, the message body, the typed line and the bytes
-                /// framing it before and after.
-                type Case = (
-                    &'static str,
-                    ProfileCatalog,
-                    String,
-                    Line,
-                    &'static [u8],
-                    &'static [u8],
-                );
-                let cases: [Case; 4] = [
-                    (
-                        "a preview that fits the pane types its full form",
-                        catalog(),
-                        "w".repeat(1700),
-                        canonical_preview_line,
-                        b"",
-                        b"~",
-                    ),
-                    (
-                        "a preview over the plain limit types its longest compact form within it",
-                        configured("plain", json!({"unit":"bytes","max":1024})),
-                        "あ".repeat(3000),
-                        |message| longest_compact(message, |literal| literal.len() <= 1024),
-                        b"",
-                        b"~",
-                    ),
-                    (
-                        "a preview taller than the 24x80 pane types its longest compact form",
-                        catalog(),
-                        "w".repeat(2500),
-                        |message| {
-                            longest_compact(message, |literal| literal.chars().count() <= 24 * 80)
-                        },
-                        b"",
-                        b"~",
-                    ),
-                    (
-                        "a run without a submission plan types the fallback line with its dismissal clause",
-                        catalog().without_submission(
-                            crate::coding_agent::CodingAgent::Codex,
-                            crate::coding_agent::ComposerOperation::Prompt,
-                        ),
-                        "fallback preview body".into(),
-                        |message| fallback_preview_line(&canonical_preview_line(message)),
-                        b"\x1b",
-                        b"\r",
-                    ),
-                ];
-                for (name, catalog, body, line, prefix, submit) in cases {
-                    with_catalog_host(catalog, Vec::new(), |host| {
-                        let program = |message: &crate::broker::MessageRecord| {
-                            [prefix, line(message).as_bytes(), submit].concat()
-                        };
-                        let run = host.fixture.run.clone();
-                        let message = crate::broker::send_message(
-                            &mut host.fixture.conn,
-                            run.director_member_id,
-                            run.member_id,
-                            &body,
-                        )
-                        .unwrap();
-                        let mut expected = program(&message);
-                        host.pty.expect_program(expected.clone());
-                        assert!(
-                            host.coordinator
-                                .handle_preview(
-                                    &mut host.fixture.conn,
-                                    &message,
-                                    &host.controller,
-                                    host.until
-                                )
-                                .unwrap()
-                                .is_none()
-                        );
-                        if prefix.is_empty() {
-                            expected.truncate(expected.len() - submit.len());
-                            until_written(host, expected.len());
-                            for _ in 0..3 {
-                                assert!(turn(host).is_none());
-                                host.clock.advance(Duration::from_secs(1));
-                            }
-                        } else {
-                            assert_eq!(
-                                finish(host, true).status,
-                                SubmissionStatus::Accepted,
-                                "{name}"
-                            );
-                        }
-                        assert_eq!(
-                            String::from_utf8_lossy(&host.pty.written),
-                            String::from_utf8_lossy(&expected),
-                            "{name}"
-                        );
-                    });
                 }
             }
 
@@ -8279,14 +7846,6 @@ mod tests {
                         turn(host).is_none(),
                         "the literal reaches its checkpoint before replying"
                     );
-                    if host
-                        .coordinator
-                        .pending
-                        .as_ref()
-                        .is_some_and(|p| p.phase == InputPhase::Marked)
-                    {
-                        host.clock.advance(WAIT_STEP);
-                    }
                 }
                 panic!("the actual writer reaches its checkpoint within bounded turns");
             }
@@ -8495,87 +8054,6 @@ mod tests {
                         },
                     );
                 }
-            }
-
-            #[test]
-            fn a_bundled_codex_preview_above_1024_bytes_is_pasted_whole_at_its_full_rung() {
-                use crate::coding_agent::catalog::LiteralFraming;
-                use crate::coding_agent::detector::test_support::{
-                    bundled_screen, native_fixture_bytes,
-                };
-                use crate::runtime::preview::Rung;
-                use crate::runtime::preview::canonical_preview_line;
-                use crate::runtime::preview::select_rung;
-
-                let size = TerminalSize {
-                    rows: 40,
-                    cols: 120,
-                };
-                with_profile_host(
-                    ProfileCatalog::bundled().clone(),
-                    Vec::new(),
-                    HostProfile {
-                        backend: CodingAgent::Codex,
-                        native_version: Some("0.177.3"),
-                        size,
-                        screen: native_fixture_bytes(&bundled_screen(
-                            "codex-0.177.3-composer-259-tmux-member-clear-120",
-                        )),
-                        ..HostProfile::metadata()
-                    },
-                    |host| {
-                        enable_paste(host);
-                        host.confirm_submissions = false;
-                        let run = host.fixture.run.clone();
-                        let message = crate::broker::send_message(
-                            &mut host.fixture.conn,
-                            run.director_member_id,
-                            run.member_id,
-                            "lorem ipsum ".repeat(87).trim_end(),
-                        )
-                        .unwrap();
-                        let full = canonical_preview_line(&message);
-                        assert!(
-                            full.is_ascii() && full.len() > 1024 && full.len() < 1200,
-                            "the full rung is about 1100 bytes of ASCII: {}",
-                            full.len()
-                        );
-                        assert_eq!(
-                            select_rung(
-                                &message,
-                                host.controller.live_composer(),
-                                LiteralFraming::BracketedPaste,
-                                &|_| true,
-                            ),
-                            RungSelection::Selected {
-                                rung: Rung::Full,
-                                literal: full.clone(),
-                            },
-                            "the live composer fits the full rung"
-                        );
-                        let program = [OPEN, full.as_bytes(), CLOSE, b"\r"].concat();
-                        host.pty.expect_program(program.clone());
-                        let until = host.until;
-                        assert!(
-                            host.coordinator
-                                .handle_preview(
-                                    &mut host.fixture.conn,
-                                    &message,
-                                    &host.controller,
-                                    until
-                                )
-                                .unwrap()
-                                .is_none()
-                        );
-                        until_written(host, program.len() - 1);
-                        host.show(staged_native_editor(CodingAgent::Codex, size, &full));
-                        until_written(host, program.len());
-                        assert_eq!(
-                            String::from_utf8_lossy(&host.pty.written),
-                            String::from_utf8_lossy(&program)
-                        );
-                    },
-                );
             }
 
             #[test]
@@ -9388,88 +8866,6 @@ mod tests {
                                 "exec={exec}: the queued head waits behind the mismatch"
                             );
                             assert_eq!(host.pty.written, written, "exec={exec}");
-                        });
-                    }
-                }
-
-                /// The cause kind of the preview's receipt-free delivery result, once the event
-                /// writer has persisted it.
-                fn result_cause(host: &mut Host, message_id: i64) -> Option<String> {
-                    host.drain();
-                    let payloads: Vec<Value> = host
-                        .fixture
-                        .conn
-                        .prepare(
-                            "SELECT payload_json FROM member_runtime_events WHERE run_id=?1 AND kind='input_delivery_result'",
-                        )
-                        .unwrap()
-                        .query_map([host.fixture.run.run_id], |row| row.get::<_, String>(0))
-                        .unwrap()
-                        .map(|text| serde_json::from_str(&text.unwrap()).unwrap())
-                        .collect();
-                    let result = payloads
-                        .iter()
-                        .find(|payload| payload["message_id"] == message_id)
-                        .unwrap_or_else(|| {
-                            panic!("a delivery result names message {message_id}: {payloads:?}")
-                        });
-                    result["cause"]["kind"].as_str().map(str::to_owned)
-                }
-
-                fn preview(
-                    host: &mut Host,
-                    message: &crate::broker::MessageRecord,
-                ) -> Option<InputControlReply> {
-                    let until = host.until;
-                    host.coordinator
-                        .handle_preview(&mut host.fixture.conn, message, &host.controller, until)
-                        .unwrap()
-                }
-
-                #[test]
-                fn an_edited_preview_remains_available_for_poll_after_a_clear() {
-                    type Clear = fn(&mut Host);
-                    let cases: [(&str, Clear); 2] = [
-                        ("the user clears the composer", |_| {}),
-                        ("a member press clears the composer", |host| {
-                            host.type_human(b"\x15");
-                        }),
-                    ];
-                    for (name, clear) in cases {
-                        with_host(|host| {
-                            host.confirm_submissions = false;
-                            let run = host.fixture.run.clone();
-                            let message = crate::broker::send_message(
-                                &mut host.fixture.conn,
-                                run.director_member_id,
-                                run.member_id,
-                                "retyped after a mismatch",
-                            )
-                            .unwrap();
-                            let line = crate::runtime::preview::canonical_preview_line(&message);
-                            let program = [line.as_bytes(), b"~"].concat();
-                            host.pty.expect_program(program.clone());
-                            assert!(preview(host, &message).is_none(), "{name}");
-                            until_written(host, line.len());
-                            host.type_human(b"x");
-                            let reply = reply_after(host);
-                            assert_eq!(reply.status, SubmissionStatus::Uncertain, "{name}");
-                            assert_eq!(reply.stage, SubmissionStage::Partial, "{name}");
-                            assert!(host.pty.program.is_empty(), "{name}: no submit key");
-                            assert_eq!(
-                                result_cause(host, message.message_id).as_deref(),
-                                Some("literal_mismatch"),
-                                "{name}"
-                            );
-                            clear(host);
-                            host.pty.clear_composer();
-                            host.show(SCREEN.to_vec());
-                            let polled =
-                                crate::broker::poll_messages(&host.fixture.conn, run.member_id)
-                                    .unwrap();
-                            assert_eq!(polled.len(), 1);
-                            assert_eq!(polled[0].message_id, message.message_id);
-                            assert!(host.pty.program.is_empty(), "{name}");
                         });
                     }
                 }
@@ -10767,17 +10163,6 @@ mod tests {
                     .unwrap();
                 }
 
-                fn pending_preview(host: &mut Host, body: &str) -> i64 {
-                    crate::broker::messaging::insert_message_validated(
-                        &host.fixture.conn,
-                        host.fixture.run.director_member_id,
-                        host.fixture.run.member_id,
-                        body,
-                    )
-                    .unwrap()
-                    .message_id
-                }
-
                 fn blocked_rows(host: &Host, blocker: i64) -> Vec<(Value, String, Option<String>)> {
                     host.fixture
                         .conn
@@ -10837,7 +10222,6 @@ mod tests {
                     let rows = blocked_rows(host, blocker);
                     let (payload, _, _) = rows.last().unwrap();
                     assert_eq!(payload["input_id"], Value::Null, "{payload}");
-                    assert_eq!(payload["message_id"], Value::Null, "{payload}");
                     assert_eq!(payload["blocked_by_input_id"], blocker, "{payload}");
                     let waited = host.clock.now().duration_since(since);
                     assert_eq!(
@@ -10906,24 +10290,6 @@ mod tests {
                             stalled_payloads(host, head).is_empty(),
                             "a blocked head publishes no review_stalled_delivery"
                         );
-                    });
-                }
-
-                #[test]
-                fn a_pending_preview_behind_an_uncertain_input_publishes_one_blocked_record() {
-                    with_permission_host(Duration::from_secs(20), |host| {
-                        let blocker = uncertain_blocker(host, "prompt:uncertain-blocker");
-                        pending_preview(host, "preview behind the uncertain prompt");
-                        housekeep(host);
-                        assert_eq!(
-                            host.coordinator
-                                .blocked_wait
-                                .as_ref()
-                                .expect("a pending preview starts the blocked wait")
-                                .blocker_input_id,
-                            blocker
-                        );
-                        assert_blocked_once(host, blocker, 1);
                     });
                 }
 
@@ -11542,10 +10908,8 @@ mod tests {
         }
 
         mod geometry_hold {
-            use crate::broker::runtime::RunnerDiagnosticSource;
             use crate::runtime::TerminalSize;
             use crate::runtime::input::tests::ordinary_prompt::composer_busy::hold_turns;
-            use crate::runtime::input::tests::ordinary_prompt::composer_reliability::finish;
             use crate::runtime::input::tests::ordinary_prompt::deferred_queue::housekeep;
             use crate::runtime::input::tests::ordinary_prompt::deferred_queue::queued;
             use crate::runtime::input::tests::ordinary_prompt::deferred_queue::row;
@@ -11564,8 +10928,7 @@ mod tests {
                 prompt_plan_catalog(&definition)
             }
 
-            /// Ten text columns and, at 24 rows, one visible text row: the literal and every
-            /// preview rung need two, which a 27-row pane gives.
+            /// Ten text columns and, at 24 rows, one visible text row. The prompt needs two rows.
             fn narrow() -> ProfileCatalog {
                 composer_catalog(|composer| {
                     composer["geometry"]["margin_columns"] = json!(70);
@@ -11597,102 +10960,6 @@ mod tests {
                     .resize(&mut host.pty, TerminalSize { rows, cols: 80 })
                     .unwrap();
                 host.show(screen.to_vec());
-            }
-
-            /// A typed draft in the synthetic composer, which holds it as a non-empty composer.
-            fn draft() -> Vec<u8> {
-                format!(
-                    "\x1b[2J\x1b[23;1H{}\r\nState end",
-                    crate::coding_agent::catalog::test_support::synthetic_composer_line("draft")
-                )
-                .into_bytes()
-            }
-
-            fn message(host: &mut Host, body: &str) -> crate::broker::MessageRecord {
-                let run = host.fixture.run.clone();
-                crate::broker::send_message(
-                    &mut host.fixture.conn,
-                    run.director_member_id,
-                    run.member_id,
-                    body,
-                )
-                .unwrap()
-            }
-
-            fn preview(
-                host: &mut Host,
-                message: &crate::broker::MessageRecord,
-            ) -> Option<InputControlReply> {
-                let until = host.until;
-                host.coordinator
-                    .handle_preview(&mut host.fixture.conn, message, &host.controller, until)
-                    .unwrap()
-            }
-
-            /// The reason the sweep holds `message` for, with zero bytes written.
-            fn held(host: &mut Host, message: &crate::broker::MessageRecord) -> String {
-                let reply = submitted(preview(host, message).expect("a held preview replies"));
-                assert_eq!(reply.status, SubmissionStatus::Held, "{:?}", reply.reason);
-                assert!(
-                    host.pty.offers.is_empty(),
-                    "zero bytes: {:?}",
-                    host.pty.offers
-                );
-                reply.reason.expect("a hold names its reason")
-            }
-
-            fn preview_stalls(host: &mut Host, message_id: i64) -> usize {
-                host.drain();
-                let count: i64 = host
-                    .fixture
-                    .conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM member_runtime_events WHERE run_id=?1 AND kind='input_delivery_stalled' AND json_extract(payload_json,'$.message_id')=?2",
-                        rusqlite::params![host.fixture.run.run_id, message_id],
-                        |row| row.get(0),
-                    )
-                    .unwrap();
-                usize::try_from(count).unwrap()
-            }
-
-            /// The total count of preview-sweep diagnostics reading `message`, buffered or
-            /// flushed.
-            fn sweep_diagnostic_count(host: &Host, message: &str) -> i64 {
-                let buffered: i64 = host
-                    .coordinator
-                    .diagnostics
-                    .snapshot()
-                    .0
-                    .into_iter()
-                    .filter(|entry| {
-                        entry.source == RunnerDiagnosticSource::PreviewSweep
-                            && entry.message == message
-                    })
-                    .map(|entry| entry.count)
-                    .sum();
-                let flushed: i64 = host
-                    .fixture
-                    .conn
-                    .query_row(
-                        "SELECT COALESCE(SUM(count),0) FROM member_runner_diagnostics WHERE run_id=?1 AND source='preview_sweep' AND message=?2",
-                        rusqlite::params![host.fixture.run.run_id, message],
-                        |row| row.get(0),
-                    )
-                    .unwrap();
-                buffered + flushed
-            }
-
-            /// Repeats the hold past the stall bound.
-            fn hold_past_the_stall_bound(
-                host: &mut Host,
-                message: &crate::broker::MessageRecord,
-                reason: &str,
-            ) {
-                for _ in 0..3 {
-                    assert_eq!(held(host, message), reason);
-                    host.clock.advance(STALL_BOUND);
-                }
-                assert_eq!(held(host, message), reason);
             }
 
             #[test]
@@ -11735,103 +11002,6 @@ mod tests {
                         assert_eq!(host.controller.status().eligibility, eligibility, "{name}");
                     });
                 }
-            }
-
-            #[test]
-            fn a_preview_that_fits_no_rung_holds_without_stalling_and_a_grow_delivers_it() {
-                with_geometry_host(narrow(), |host| {
-                    let message = message(host, "held until the pane grows");
-                    hold_past_the_stall_bound(host, &message, "composer_too_small");
-                    assert_eq!(preview_stalls(host, message.message_id), 0, "no stall wait");
-                    assert_eq!(
-                        sweep_diagnostic_count(
-                            host,
-                            &format!(
-                                "preview delivery: message {} held: composer_too_small",
-                                message.message_id
-                            ),
-                        ),
-                        1,
-                        "one diagnostic per continuous hold"
-                    );
-                    resize(host, 27, SCREEN);
-                    let program = [
-                        crate::runtime::preview::minimal_preview_line(&message).as_bytes(),
-                        b"~",
-                    ]
-                    .concat();
-                    host.pty.expect_program(program.clone());
-                    let reply = match preview(host, &message) {
-                        Some(reply) => submitted(reply),
-                        None => finish(host, true),
-                    };
-                    assert_eq!(reply.status, SubmissionStatus::Accepted);
-                    assert_eq!(
-                        host.pty.written, program,
-                        "the grow delivers the minimal rung"
-                    );
-                });
-            }
-
-            #[test]
-            fn an_unmatched_screen_below_the_minimum_holds_a_preview_without_stalling() {
-                with_geometry_host(tall_minimum(), |host| {
-                    host.show(UNRELATED.to_vec());
-                    let message = message(host, "held behind a short unmatched pane");
-                    for _ in 0..3 {
-                        let _ = held(host, &message);
-                        host.clock.advance(STALL_BOUND);
-                    }
-                    assert_eq!(preview_stalls(host, message.message_id), 0);
-                });
-            }
-
-            #[test]
-            fn a_draft_below_the_minimum_starts_its_stall_wait_only_after_a_grow() {
-                with_geometry_host(tall_minimum(), |host| {
-                    host.show(draft());
-                    let message = message(host, "held behind a draft");
-                    hold_past_the_stall_bound(host, &message, "composer_busy");
-                    assert_eq!(
-                        preview_stalls(host, message.message_id),
-                        0,
-                        "a below-minimum pane suspends the wait"
-                    );
-                    resize(host, 30, &draft());
-                    assert_eq!(held(host, &message), "composer_busy");
-                    host.clock.advance(STALL_BOUND / 2);
-                    assert_eq!(held(host, &message), "composer_busy");
-                    assert_eq!(
-                        preview_stalls(host, message.message_id),
-                        0,
-                        "the wait starts fresh at the grow"
-                    );
-                    host.clock.advance(STALL_BOUND);
-                    assert_eq!(held(host, &message), "composer_busy");
-                    assert_eq!(preview_stalls(host, message.message_id), 1);
-                });
-            }
-
-            #[test]
-            fn an_unsupported_layout_keeps_a_preview_pending_and_records_one_stall() {
-                with_geometry_host(catalog(), |host| {
-                    host.show(UNRELATED.to_vec());
-                    let message = message(host, "held by an undescribed screen");
-                    let mux = host.placement().backend;
-                    let diagnostic = format!(
-                        "composer message={} role=member backend=codex mux={mux} phase=admission stage=zero_bytes layout=unknown cursor=known before=unknown after=unsupported_layout framing=unknown settle_ms=1000 cause=composer_busy",
-                        message.message_id
-                    );
-                    assert_eq!(held(host, &message), "composer_busy");
-                    assert_eq!(sweep_diagnostic_count(host, &diagnostic), 0);
-                    hold_past_the_stall_bound(host, &message, "composer_busy");
-                    assert_eq!(
-                        preview_stalls(host, message.message_id),
-                        1,
-                        "an unsupported layout at normal size uses the stall timer"
-                    );
-                    assert_eq!(sweep_diagnostic_count(host, &diagnostic), 1);
-                });
             }
 
             #[test]
@@ -13880,12 +13050,21 @@ mod tests {
                 assert_eq!(input_rows(h), before);
                 assert_eq!(h.hooks.points.lock().unwrap().len(), hooks);
                 assert!(h.pty.offers.is_empty());
-                let (evidence,body,notified):(String,String,Option<String>) = h.fixture.conn.query_row("SELECT i.evidence_json,m.text,m.notified_at FROM member_interactions i JOIN messages m ON m.message_id=?1 WHERE i.interaction_id=?2",rusqlite::params![ids.2,ids.1],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
-                for stored in [evidence, body] {
+                let evidence: String = h
+                    .fixture
+                    .conn
+                    .query_row(
+                        "SELECT evidence_json FROM member_interactions WHERE interaction_id=?1",
+                        [ids.1],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                let message = crate::broker::get_message(&h.fixture.conn, ids.2).unwrap();
+                assert_eq!(message.status, crate::broker::MessageStatus::Queued);
+                for stored in [evidence, message.text] {
                     assert!(!stored.contains(&first));
                     assert!(!stored.contains("PRIVATE_INSPECTION_OPERATION"));
                 }
-                assert!(notified.is_none());
             });
         }
 
@@ -15808,7 +14987,7 @@ mod tests {
                     (
                         AttemptKey::Receipt(input_id),
                         RetainedInput {
-                            operation: AttemptRecord::Receipt(operation),
+                            operation: AttemptRecord::from(operation),
                             bytes: real.bytes.clone(),
                             selection: RetainedSelection::Composer {
                                 method: *method,

@@ -1178,7 +1178,7 @@ mod tests {
         }
 
         #[test]
-        fn preview_result_replay_selects_only_the_unpublished_receipt_in_each_run() {
+        fn result_replay_selects_only_the_unpublished_receipt_in_each_run() {
             use crate::broker::members::test_support::register;
 
             let mut fixture = Fixture::new();
@@ -1209,11 +1209,10 @@ mod tests {
             let published = stopped(&owner, "prompt:published");
             let missing = stopped(&owner, "prompt:missing");
             let foreign = stopped(&other, "prompt:foreign");
-            persist_preview_result(&mut fixture.conn, &fixture.run, 1);
             persist_result(
                 &mut fixture.conn,
                 &fixture.run,
-                2,
+                1,
                 storage::input_delivery_result_cause(
                     published,
                     "unknown",
@@ -1545,208 +1544,5 @@ mod tests {
             None,
             "another run's inputs are never its blocker"
         );
-    }
-
-    mod preview_consumption {
-        use crate::broker::runtime::test_support::*;
-        use crate::broker::runtime::*;
-
-        #[derive(Debug, Clone, PartialEq, Eq)]
-        struct Row {
-            notified_at: Option<String>,
-            status_state: String,
-            status_timestamp: String,
-        }
-
-        fn row(fixture: &Fixture, message_id: i64) -> Row {
-            fixture
-                .conn
-                .query_row(
-                    "SELECT notified_at, status_state, status_timestamp FROM messages WHERE message_id=?1",
-                    [message_id],
-                    |row| {
-                        Ok(Row {
-                            notified_at: row.get(0)?,
-                            status_state: row.get(1)?,
-                            status_timestamp: row.get(2)?,
-                        })
-                    },
-                )
-                .unwrap()
-        }
-
-        #[derive(Clone, Copy)]
-        enum Prior {
-            Pending,
-            PolledByRecipient,
-            AlreadyNotified,
-        }
-
-        #[derive(Clone, Copy)]
-        enum Recipient {
-            Member,
-            Director,
-        }
-
-        const CASES: [(&str, Prior, PreviewStamp); 6] = [
-            ("pending, notify", Prior::Pending, PreviewStamp::Notify),
-            ("pending, consume", Prior::Pending, PreviewStamp::Consume),
-            (
-                "polled, notify",
-                Prior::PolledByRecipient,
-                PreviewStamp::Notify,
-            ),
-            (
-                "polled, consume",
-                Prior::PolledByRecipient,
-                PreviewStamp::Consume,
-            ),
-            (
-                "notified, notify",
-                Prior::AlreadyNotified,
-                PreviewStamp::Notify,
-            ),
-            (
-                "notified, consume",
-                Prior::AlreadyNotified,
-                PreviewStamp::Consume,
-            ),
-        ];
-
-        fn prepare(fixture: &mut Fixture, recipient: Recipient, prior: Prior) -> (i64, i64) {
-            let (from, to) = match recipient {
-                Recipient::Member => (fixture.director, fixture.member),
-                Recipient::Director => (fixture.member, fixture.director),
-            };
-            let message = crate::broker::send_message(&mut fixture.conn, from, to, "body")
-                .unwrap()
-                .message_id;
-            match prior {
-                Prior::Pending => {}
-                Prior::PolledByRecipient => {
-                    crate::broker::messaging::poll_messages(&fixture.conn, to).unwrap();
-                }
-                Prior::AlreadyNotified => {
-                    fixture
-                        .conn
-                        .execute(
-                            "UPDATE messages SET notified_at='2026-01-01T00:00:00.000000+00:00' WHERE message_id=?1",
-                            [message],
-                        )
-                        .unwrap();
-                }
-            }
-            (message, to)
-        }
-
-        fn stamp(
-            fixture: &mut Fixture,
-            owner: &RunOwner,
-            recipient: Recipient,
-            message: i64,
-            stamp: PreviewStamp,
-        ) {
-            match recipient {
-                Recipient::Member => {
-                    stamp_preview(&mut fixture.conn, owner, message, 0, stamp).unwrap();
-                }
-                Recipient::Director => {
-                    stamp_pending_preview(&fixture.conn, message, 0, stamp).unwrap();
-                }
-            }
-        }
-
-        fn expected(before: &Row, after: &Row, prior: Prior, stamp: PreviewStamp) -> Row {
-            let stamped = after.notified_at.clone();
-            match (prior, stamp) {
-                (Prior::AlreadyNotified | Prior::PolledByRecipient, _) => before.clone(),
-                (Prior::Pending, PreviewStamp::Notify) => Row {
-                    notified_at: stamped,
-                    ..before.clone()
-                },
-                (Prior::Pending, PreviewStamp::Consume) => Row {
-                    status_state: "completed".into(),
-                    status_timestamp: stamped.clone().expect("the stamp records notified_at"),
-                    notified_at: stamped,
-                },
-            }
-        }
-
-        #[test]
-        fn a_preview_stamp_consumes_only_a_pending_message_under_consume() {
-            for recipient in [Recipient::Member, Recipient::Director] {
-                for (name, prior, preview_stamp) in CASES {
-                    let mut fixture = Fixture::new();
-                    let owner = fixture.activate();
-                    let (message, _) = prepare(&mut fixture, recipient, prior);
-                    let before = row(&fixture, message);
-                    stamp(&mut fixture, &owner, recipient, message, preview_stamp);
-                    let after = row(&fixture, message);
-                    assert_eq!(
-                        after,
-                        expected(&before, &after, prior, preview_stamp),
-                        "{name}"
-                    );
-                    assert_eq!(
-                        after.notified_at.is_some(),
-                        !matches!(prior, Prior::PolledByRecipient),
-                        "{name}"
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn a_consumed_preview_is_absent_from_the_recipients_next_poll() {
-            let mut fixture = Fixture::new();
-            let owner = fixture.activate();
-            let (message, to) = prepare(&mut fixture, Recipient::Member, Prior::Pending);
-            stamp(
-                &mut fixture,
-                &owner,
-                Recipient::Member,
-                message,
-                PreviewStamp::Consume,
-            );
-            assert!(
-                crate::broker::messaging::poll_messages(&fixture.conn, to)
-                    .unwrap()
-                    .is_empty()
-            );
-        }
-
-        #[test]
-        fn only_the_current_owned_pending_typing_can_settle() {
-            let mut fixture = Fixture::new();
-            let owner = fixture.activate();
-            let (message, _) = prepare(&mut fixture, Recipient::Member, Prior::Pending);
-            assert_eq!(
-                count_preview_typing(&fixture.conn, message).unwrap(),
-                Some(1)
-            );
-            assert_eq!(count_preview_typing(&fixture.conn, message).unwrap(), None);
-            assert!(
-                !stamp_preview(&mut fixture.conn, &owner, message, 0, PreviewStamp::Consume)
-                    .unwrap()
-            );
-            assert_eq!(row(&fixture, message).notified_at, None);
-            let (other, _) = prepare(&mut fixture, Recipient::Director, Prior::Pending);
-            assert!(
-                stamp_preview(&mut fixture.conn, &owner, other, 0, PreviewStamp::Consume).is_err()
-            );
-            release_preview_typing(&fixture.conn, message, 1).unwrap();
-            assert_eq!(
-                count_preview_typing(&fixture.conn, message).unwrap(),
-                Some(1)
-            );
-            assert!(
-                stamp_preview(&mut fixture.conn, &owner, message, 1, PreviewStamp::Notify).unwrap()
-            );
-            assert!(
-                !stamp_preview(&mut fixture.conn, &owner, message, 1, PreviewStamp::Consume)
-                    .unwrap()
-            );
-            assert_eq!(row(&fixture, message).status_state, "input_required");
-        }
     }
 }

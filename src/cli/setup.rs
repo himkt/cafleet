@@ -1022,8 +1022,7 @@ mod tests {
                             state,
                             reason,
                             message_id,
-                            uncertainty: message_id.map(|id| (reason, id)),
-                            submit_attempts: 0,
+                            uncertain_message_id: message_id,
                         },
                     )
                     .unwrap()
@@ -1039,7 +1038,7 @@ mod tests {
             assert_eq!(unavailable[1].status, CheckStatus::Info);
             publish(
                 "held",
-                "uncertain",
+                "waiting_for_clear",
                 Some(TerminalSize { rows: 10, cols: 80 }),
                 Some(message.message_id),
             );
@@ -1050,7 +1049,11 @@ mod tests {
             let now = Timestamp::now();
             let ready = checks(now);
             assert_eq!(ready[0].status, CheckStatus::Ok);
-            assert!(ready[0].detail.contains("cause=uncertain"));
+            assert!(
+                ready[0]
+                    .detail
+                    .contains(&format!("last_uncertain={}", message.message_id))
+            );
             assert!(!ready[0].detail.contains("private"));
             assert_eq!(ready[1].status, CheckStatus::Ok);
             let copy = dir.path().join("selected database.db");

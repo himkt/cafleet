@@ -727,7 +727,10 @@ mod tests {
         let activity = &rows[1];
         assert_eq!(activity.last_sent.as_deref(), Some(self_created));
         assert_eq!(activity.last_recv.as_deref(), Some(self_created));
-        assert_eq!(activity.last_consumed, Some(polled[0].status_timestamp.clone()));
+        assert_eq!(
+            activity.last_consumed,
+            Some(polled[0].status_timestamp.clone())
+        );
         assert!((0..=5).contains(&activity.idle.unwrap()));
     }
 

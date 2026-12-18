@@ -340,37 +340,45 @@ mod tests {
         let poller = second_connection(&conn);
         poller.busy_timeout(std::time::Duration::ZERO).unwrap();
 
-        for (disposition, recoverable) in [("sent", false), ("manual_only", true)] {
-            let message = send_message(&mut conn, director, worker, disposition).unwrap();
+        for (disposition, recoverable) in [
+            (MessageStatus::Sent, false),
+            (MessageStatus::ManualOnly, true),
+        ] {
+            let message = send_message(&mut conn, director, worker, disposition.as_str()).unwrap();
             let tx = conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .unwrap();
             assert_eq!(
                 oldest_queued_message(&tx, worker).unwrap(),
                 Some(message.clone()),
-                "{disposition}"
+                "{disposition:?}"
             );
-            tx.execute(
-                "UPDATE messages SET status_state=?2, status_timestamp=?3 WHERE message_id=?1",
-                params![message.message_id, disposition, "2026-01-01T00:00:02+00:00"],
+            record_message_write(
+                &tx,
+                message.message_id,
+                disposition,
+                "2026-01-01T00:00:02+00:00",
             )
             .unwrap();
-            assert!(poll_messages(&poller, worker).is_err(), "{disposition}");
+            assert!(poll_messages(&poller, worker).is_err(), "{disposition:?}");
             tx.commit().unwrap();
             let records = poll_messages(&poller, worker).unwrap();
             if recoverable {
-                assert_eq!(records.len(), 1, "{disposition}");
+                assert_eq!(records.len(), 1, "{disposition:?}");
                 assert_eq!(
                     records[0],
                     consumed(&message, &records[0].status_timestamp),
-                    "{disposition}"
+                    "{disposition:?}"
                 );
             } else {
-                assert!(records.is_empty(), "{disposition}");
+                assert!(records.is_empty(), "{disposition:?}");
                 let record = get_message(&poller, message.message_id).unwrap();
-                assert_eq!(record.status, MessageStatus::Sent, "{disposition}");
-                assert_eq!(record.status_timestamp, "2026-01-01T00:00:02+00:00", "{disposition}");
-                assert_eq!(record.text, message.text, "{disposition}");
+                assert_eq!(record.status, MessageStatus::Sent, "{disposition:?}");
+                assert_eq!(
+                    record.status_timestamp, "2026-01-01T00:00:02+00:00",
+                    "{disposition:?}"
+                );
+                assert_eq!(record.text, message.text, "{disposition:?}");
             }
         }
     }
@@ -539,11 +547,16 @@ mod tests {
         let mut conn = initialized_file_conn(&dir);
         let (_, director) = create_fleet_fixture(&mut conn, "corrupt");
         let message = send_message(&mut conn, director, director, "body").unwrap();
-        conn.execute(
-            "UPDATE messages SET status_state='corrupt' WHERE message_id=?1",
-            [message.message_id],
-        )
-        .unwrap();
+        let corrupt_status = |conn: &Connection| {
+            conn.execute(
+                "UPDATE messages SET status_state='corrupt' WHERE message_id=?1",
+                [message.message_id],
+            )
+        };
+        assert!(corrupt_status(&conn).is_err());
+        conn.pragma_update(None, "ignore_check_constraints", true)
+            .unwrap();
+        corrupt_status(&conn).unwrap();
         assert!(
             matches!(get_message(&conn, message.message_id), Err(CafleetError::InvalidStoredValue { field, value }) if field == "messages.status_state" && value == "corrupt")
         );
@@ -553,6 +566,8 @@ mod tests {
             [message.message_id],
         )
         .unwrap();
+        conn.pragma_update(None, "ignore_check_constraints", false)
+            .unwrap();
         assert!(get_message(&conn, message.message_id).is_err());
         assert!(poll_messages(&conn, director).is_err());
         assert_eq!(status_state(&conn, message.message_id), "manual_only");

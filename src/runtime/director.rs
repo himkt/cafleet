@@ -871,10 +871,11 @@ fn confirmed(before: &ComposerInspection, after: &ComposerInspection, empty: boo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::broker::members::test_support::{deregister_member, placement, register_member};
+    use crate::broker;
+    use crate::broker::members::test_support::{placement, register_member};
     use crate::db::test_support::initialized_file_conn;
     use crate::runtime::director_session::test_support::Launch;
-    use crate::runtime::service::test_support::scenario::codex_composer_frame;
+    use crate::runtime::service::test_support::scenario::{codex_composer_frame, screen_bytes};
     use crate::runtime::test_support::virtual_clock;
     use crate::runtime::transport::test_support::{FakeDisplay, FakeInput, FakePty};
 
@@ -1032,117 +1033,268 @@ mod tests {
                 assert!(io.pty.written.is_empty(), "{version} {text}");
             }
             assert_eq!(
-                storage::preview_typings(&conn, message.message_id).unwrap(),
-                0
-            );
-            assert_eq!(
                 broker::poll_messages(&conn, to).unwrap()[0].message_id,
                 message.message_id
             );
         }
     }
 
-    #[test]
-    fn director_submits_once_after_delayed_render_with_or_without_poll() {
-        for (poll, short) in [(false, false), (true, false), (false, true)] {
-            let dir = tempfile::tempdir().unwrap();
-            let mut conn = initialized_file_conn(&dir);
-            let settings =
-                Settings::new(Some(format!("sqlite:///{}", conn.path().unwrap()))).unwrap();
-            let launch = Launch::new(&conn);
-            let binding = launch.bind(&mut conn);
-            let to = binding.director_id;
-            let worker = register_member(
-                &mut conn,
-                binding.fleet_id,
-                "worker",
-                "assignment",
-                &placement(None),
-            )
-            .unwrap()
-            .member_id;
-            let body = if short {
-                "x".repeat(4001)
-            } else {
-                "hello".to_string()
-            };
-            let message = broker::send_message(&mut conn, worker, to, &body).unwrap();
-            let id = message.message_id;
-            let clock = virtual_clock();
-            let size = TerminalSize {
-                rows: 40,
-                cols: 120,
-            };
-            let mut io = Relay::new(
-                size,
-                clock.clone(),
-                FakeInput::default(),
-                FakePty::new(b"\x1b[?2004h", 32),
-                FakeDisplay::default(),
-            )
-            .unwrap();
-            let mut director = Director::new(
-                &launch.session,
-                &settings,
-                CodingAgent::Codex,
-                Some("0.177.3"),
-                clock.now(),
-            );
-            if poll {
-                director.binding = Some(binding.clone());
-                let typing = storage::count_preview_typing(&conn, id).unwrap().unwrap();
-                director.unwritten = Some((id, typing));
-                conn.busy_timeout(Duration::ZERO).unwrap();
-                let mut other = Connection::open(conn.path().unwrap()).unwrap();
-                let lock = other
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .unwrap();
-                let error = director.turn(&mut io, &mut conn, clock.now()).unwrap_err();
-                assert!(error.transient_storage());
-                assert!(io.pty.written.is_empty());
-                lock.rollback().unwrap();
-                clock.advance(SWEEP);
+    const SIZE: TerminalSize = TerminalSize {
+        rows: 40,
+        cols: 120,
+    };
+    type TestRelay = Relay<FakeInput, FakePty, FakeDisplay>;
+
+    struct DeliveryFixture {
+        conn: Connection,
+        io: TestRelay,
+        clock: Arc<crate::time::test_support::TestClock>,
+        from: i64,
+        to: i64,
+    }
+
+    impl DeliveryFixture {
+        fn step(
+            &mut self,
+            director: &mut Director<'_>,
+            text: Option<&str>,
+            millis: u64,
+        ) -> Result<()> {
+            self.clock.advance(Duration::from_millis(millis));
+            if let Some(text) = text {
+                self.io
+                    .pty
+                    .output
+                    .chunks
+                    .push_back(codex_composer_frame(SIZE, text));
             }
-            let mut turn = |conn: &mut Connection, text: Option<&str>, ms| {
-                clock.advance(Duration::from_millis(ms));
-                if let Some(text) = text {
-                    io.pty
-                        .output
-                        .chunks
-                        .push_back(codex_composer_frame(size, text));
-                }
-                io.tick().unwrap();
-                director.turn(&mut io, conn, clock.now()).unwrap();
-                io.pty.written.clone()
-            };
-            let literal = preview::canonical_preview_line(&message);
-            let mut written = format!("\x1b[200~{literal}\x1b[201~").into_bytes();
-            assert_eq!(turn(&mut conn, Some(""), 0), written);
-            if poll {
-                assert_eq!(broker::poll_messages(&conn, to).unwrap()[0].message_id, id);
-            }
-            let next = broker::send_message(&mut conn, worker, to, "next").unwrap();
-            deregister_member(&mut conn, worker).unwrap();
-            assert_eq!(turn(&mut conn, None, 121000), written);
-            assert_eq!(turn(&mut conn, Some(&literal[..16]), 10), written);
-            assert_eq!(turn(&mut conn, None, 2000), written);
-            assert_eq!(turn(&mut conn, Some(&literal), 50), written);
-            written.push(b'\r');
-            assert_eq!(turn(&mut conn, None, 1000), written);
-            assert_eq!(turn(&mut conn, None, 1100), written);
-            assert_eq!(turn(&mut conn, Some(""), 50), written);
-            assert_eq!(turn(&mut conn, None, 50), written);
-            let delivered: (String, bool) = conn
-                .query_row(
-                    "SELECT status_state,notified_at IS NOT NULL FROM messages WHERE message_id=?1",
-                    [id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .unwrap();
-            let status = if short { "input_required" } else { "completed" };
-            assert_eq!(delivered, (status.into(), !poll));
-            assert!(turn(&mut conn, None, 300).len() > written.len());
-            assert_eq!(storage::preview_typings(&conn, next.message_id).unwrap(), 1);
+            self.io.tick()?;
+            director.turn(&mut self.io, &mut self.conn, self.clock.now())
         }
+
+        fn send(&mut self, body: &str) -> crate::broker::MessageRecord {
+            broker::send_message(&mut self.conn, self.from, self.to, body).unwrap()
+        }
+
+        fn read(&self, message: &crate::broker::MessageRecord) -> crate::broker::MessageRecord {
+            broker::get_message(&self.conn, message.message_id).unwrap()
+        }
+
+        fn literal(&self, message: &crate::broker::MessageRecord, kind_and_body: &str) -> String {
+            format!(
+                "[cafleet #{} from #{}] resume your work if something was running | {kind_and_body}",
+                message.message_id, self.from,
+            )
+        }
+    }
+
+    fn with_delivery(test: impl FnOnce(&mut DeliveryFixture, &mut Director<'_>)) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = initialized_file_conn(&dir);
+        let settings = Settings::new(Some(format!("sqlite:///{}", conn.path().unwrap()))).unwrap();
+        let launch = Launch::new(&conn);
+        let binding = launch.bind(&mut conn);
+        let from = register_member(
+            &mut conn,
+            binding.fleet_id,
+            "worker",
+            "assignment",
+            &placement(None),
+        )
+        .unwrap()
+        .member_id;
+        let clock = virtual_clock();
+        let io = Relay::new(
+            SIZE,
+            clock.clone(),
+            FakeInput::default(),
+            FakePty::new(b"\x1b[?2004h", 32),
+            FakeDisplay::default(),
+        )
+        .unwrap();
+        let mut director = Director::new(
+            &launch.session,
+            &settings,
+            CodingAgent::Codex,
+            Some("0.177.3"),
+            clock.now(),
+        );
+        let mut fixture = DeliveryFixture {
+            conn,
+            io,
+            clock,
+            from,
+            to: binding.director_id,
+        };
+        test(&mut fixture, &mut director);
+    }
+
+    #[test]
+    fn director_marks_the_literal_sent_before_enter_and_preserves_fifo_during_delayed_render() {
+        use crate::broker::MessageStatus::{Queued, Sent};
+
+        with_delivery(|fixture, director| {
+            let first = fixture.send("first message");
+            let next = fixture.send("next message");
+            let literal = fixture.literal(&first, "body: first message");
+            let mut written = format!("\x1b[200~{literal}\x1b[201~").into_bytes();
+            fixture.step(director, Some(""), 0).unwrap();
+            assert_eq!(fixture.io.pty.written, written);
+            let staged = fixture.read(&first);
+            assert_eq!(staged.status, Sent);
+            assert_eq!(staged.status_timestamp, fixture.clock.wall_stamp());
+            assert_eq!(fixture.read(&next).status, Queued);
+            fixture.step(director, Some(""), 2000).unwrap();
+            assert_eq!(fixture.io.pty.written, written);
+            fixture.step(director, Some(&literal), 100).unwrap();
+            fixture.step(director, None, 900).unwrap();
+            assert_eq!(fixture.io.pty.written, written);
+            fixture.step(director, None, 150).unwrap();
+            written.push(b'\r');
+            assert_eq!(fixture.io.pty.written, written);
+            assert_eq!(fixture.read(&first), staged);
+            fixture.step(director, Some(""), 300).unwrap();
+            fixture.step(director, None, 300).unwrap();
+            let second_literal = fixture.literal(&next, "body: next message");
+            written.extend_from_slice(format!("\x1b[200~{second_literal}\x1b[201~").as_bytes());
+            assert_eq!(fixture.io.pty.written, written);
+            assert_eq!(fixture.read(&next).status, Sent);
+            assert!(
+                broker::poll_messages(&fixture.conn, fixture.to)
+                    .unwrap()
+                    .is_empty()
+            );
+        });
+    }
+
+    #[test]
+    fn director_leaves_zero_byte_writes_queued_and_recovers_a_poll_winner() {
+        use crate::broker::MessageStatus::{Completed, Queued};
+
+        with_delivery(|fixture, director| {
+            let message = fixture.send("poll wins");
+            fixture.io.pty.blocked = true;
+            fixture.step(director, Some(""), 0).unwrap();
+            assert!(fixture.io.pty.written.is_empty());
+            assert_eq!(fixture.read(&message).status, Queued);
+            let polled = broker::poll_messages(&fixture.conn, fixture.to).unwrap();
+            assert_eq!(polled[0].status, Completed);
+            fixture.io.pty.blocked = false;
+            fixture.step(director, None, 2000).unwrap();
+            assert!(fixture.io.pty.written.is_empty());
+            assert_eq!(fixture.read(&message), polled[0]);
+        });
+    }
+
+    #[test]
+    fn director_commits_a_short_write_before_paste_cleanup() {
+        use crate::broker::MessageStatus::ManualOnly;
+
+        for (name, limit, fail_close) in [
+            ("split opener", 2, false),
+            ("open paste", 14, false),
+            ("failed close", 14, true),
+        ] {
+            with_delivery(|fixture, director| {
+                let message = fixture.send("recover this intact");
+                let literal = fixture.literal(&message, "body: recover this intact");
+                let framed = format!("\x1b[200~{literal}\x1b[201~");
+                fixture.io.pty.max_write = limit;
+                fixture.io.pty.zero_after = fail_close.then_some(limit);
+                let result = fixture.step(director, Some(""), 0);
+                if limit < 6 || fail_close {
+                    assert!(result.is_err(), "{name}");
+                    assert_eq!(fixture.io.pty.written, framed.as_bytes()[..limit], "{name}");
+                } else {
+                    result.unwrap();
+                    let expected = [&framed.as_bytes()[..limit], b"\x1b[201~"].concat();
+                    assert_eq!(fixture.io.pty.written, expected, "{name}");
+                    fixture.step(director, None, 2000).unwrap();
+                    assert_eq!(fixture.io.pty.written, expected, "{name}");
+                }
+                assert_eq!(fixture.read(&message).status, ManualOnly, "{name}");
+                let recovery = broker::poll_messages(&fixture.conn, fixture.to).unwrap();
+                assert_eq!(recovery.len(), 1, "{name}");
+                assert_eq!(recovery[0].text, message.text, "{name}");
+            });
+        }
+    }
+
+    #[test]
+    fn director_uses_the_fetch_form_for_an_oversized_body() {
+        use crate::broker::MessageStatus::Sent;
+
+        with_delivery(|fixture, director| {
+            let body = format!("{}\nend\x1b", "日本語 ".repeat(2000));
+            let message = fixture.send(&body);
+            let literal = fixture.literal(
+                &message,
+                &format!("fetch: cafleet message show {} --json", message.message_id),
+            );
+            fixture.step(director, Some(""), 0).unwrap();
+            assert_eq!(
+                fixture.io.pty.written,
+                format!("\x1b[200~{literal}\x1b[201~").as_bytes()
+            );
+            let sent = fixture.read(&message);
+            assert_eq!(sent.status, Sent);
+            assert_eq!(sent.text, body);
+        });
+    }
+
+    #[test]
+    fn director_cancels_enter_when_the_draft_is_edited() {
+        use crate::broker::MessageStatus::{Queued, Sent};
+
+        with_delivery(|fixture, director| {
+            let first = fixture.send("editable message");
+            let next = fixture.send("waits behind the edit");
+            let literal = fixture.literal(&first, "body: editable message");
+            fixture.step(director, Some(""), 0).unwrap();
+            let before = fixture.io.pty.written.clone();
+            fixture.step(director, Some(&literal), 100).unwrap();
+            fixture.io.input.chunks.push_back(b"x".to_vec());
+            fixture.step(director, None, 100).unwrap();
+            fixture
+                .step(director, Some(&format!("{literal}x")), 1100)
+                .unwrap();
+            fixture.step(director, None, 3000).unwrap();
+            assert_eq!(fixture.io.pty.written, [before.as_slice(), b"x"].concat());
+            assert_eq!(fixture.read(&first).status, Sent);
+            assert_eq!(fixture.read(&next).status, Queued);
+        });
+    }
+
+    #[test]
+    fn director_starts_a_new_quiet_interval_after_a_dialog_releases_the_exact_draft() {
+        use crate::broker::MessageStatus::Sent;
+
+        with_delivery(|fixture, director| {
+            let message = fixture.send("wait through the dialog");
+            let literal = fixture.literal(&message, "body: wait through the dialog");
+            fixture.step(director, Some(""), 0).unwrap();
+            let staged = fixture.io.pty.written.clone();
+            assert_eq!(staged, format!("\x1b[200~{literal}\x1b[201~").as_bytes());
+            fixture.step(director, Some(&literal), 100).unwrap();
+            fixture.step(director, None, 700).unwrap();
+            assert_eq!(fixture.io.pty.written, staged);
+
+            fixture
+                .io
+                .pty
+                .output
+                .chunks
+                .push_back(screen_bytes("codex-0.167.0-allow-pre-stage-tmux-120-1"));
+            fixture.step(director, None, 100).unwrap();
+            fixture.step(director, None, 2000).unwrap();
+            assert_eq!(fixture.io.pty.written, staged);
+            assert_eq!(fixture.read(&message).status, Sent);
+
+            fixture.step(director, Some(&literal), 100).unwrap();
+            fixture.step(director, None, 900).unwrap();
+            assert_eq!(fixture.io.pty.written, staged);
+            fixture.step(director, None, 150).unwrap();
+            assert_eq!(fixture.io.pty.written, [staged.as_slice(), b"\r"].concat());
+        });
     }
 }

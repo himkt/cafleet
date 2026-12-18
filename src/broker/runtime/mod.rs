@@ -1023,27 +1023,6 @@ pub(crate) mod test_support {
         assert!(inserted);
     }
 
-    pub(crate) fn persist_preview_result(conn: &mut Connection, run: &RunRecord, seq: i64) {
-        let preview = crate::broker::send_message(
-            conn,
-            run.director_member_id,
-            run.member_id,
-            "preview before replay",
-        )
-        .unwrap();
-        persist_result(
-            conn,
-            run,
-            seq,
-            storage::preview_delivery_result_cause(
-                preview.message_id,
-                DeliveryMethod::Profile,
-                "unknown",
-                StopCause::WriteFailed,
-            ),
-        );
-    }
-
     pub(crate) fn assert_one_inbox_result(conn: &Connection, run: &RunRecord, input_id: i64) {
         let ids: Vec<i64> = conn.prepare(
             "SELECT event_id FROM member_runtime_events WHERE run_id=?1 AND kind='input_delivery_result' AND json_extract(payload_json,'$.input_id')=?2",

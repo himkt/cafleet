@@ -2350,7 +2350,7 @@ mod tests {
                 kind: RuntimeEventKind::InputDeliveryStalled,
                 cause_json: Some(json!({
                     "kind":"input_delivery_stalled", "input_id":head,
-                    "message_id":null, "blocked_by_input_id":null, "waiting_since":NOW,
+                    "blocked_by_input_id":null, "waiting_since":NOW,
                 })),
                 ..native_exit(owner.run_id, 1)
             }
@@ -2360,20 +2360,13 @@ mod tests {
             fixture: &mut Fixture,
             owner: &RunOwner,
             head: i64,
-        ) -> [(&'static str, &'static str, RuntimeEventRecord); 5] {
+        ) -> [(&'static str, &'static str, RuntimeEventRecord); 4] {
             let permission = fixture.open(owner);
             storage::persist_transition(
                 &mut fixture.conn,
                 owner,
                 &closure(owner.run_id, 2, 1),
                 PersistenceMode::Live,
-            )
-            .unwrap();
-            let preview = crate::broker::messaging::insert_message_validated(
-                &fixture.conn,
-                fixture.director,
-                fixture.member,
-                "stalled preview",
             )
             .unwrap();
             let blocker = uncertain_blocker(fixture, owner, "prompt:blocker");
@@ -2395,25 +2388,12 @@ mod tests {
                     },
                 ),
                 (
-                    "stalled preview",
-                    "review_stalled_delivery",
-                    ObservedTransition {
-                        event_seq: 5,
-                        cause_json: Some(json!({
-                            "kind":"input_delivery_stalled", "input_id":null,
-                            "message_id":preview.message_id, "blocked_by_input_id":null,
-                            "waiting_since":NOW,
-                        })),
-                        ..stalled_transition(owner, head)
-                    },
-                ),
-                (
                     "stalled blocker",
                     "reconcile_uncertain_input",
-                    blocked_transition(owner, 6, json!(blocker)),
+                    blocked_transition(owner, 5, json!(blocker)),
                 ),
             ];
-            let [question, head, preview, blocker] = cases.map(|(name, kind, transition)| {
+            let [question, head, blocker] = cases.map(|(name, kind, transition)| {
                 let (event, inserted) = storage::persist_transition(
                     &mut fixture.conn,
                     owner,
@@ -2432,7 +2412,6 @@ mod tests {
                 ),
                 question,
                 head,
-                preview,
                 blocker,
             ]
         }
@@ -2615,12 +2594,7 @@ mod tests {
                 "{name}: no inbox message"
             );
             let record = transition.cause_json.as_ref().unwrap();
-            for key in [
-                "input_id",
-                "message_id",
-                "blocked_by_input_id",
-                "waiting_since",
-            ] {
+            for key in ["input_id", "blocked_by_input_id", "waiting_since"] {
                 assert_eq!(event.payload_json[key], record[key], "{name}: {key}");
             }
             let view = storage::get_event(&fixture.reopen(), event.event_id)
@@ -2729,11 +2703,9 @@ mod tests {
         enum Waiter {
             Head,
             HeadNoLongerReady,
-            Preview,
             Blocked,
             PromptResult,
             PromptResultAfterSettlement,
-            PreviewResult,
         }
 
         fn uncertain_blocker(fixture: &mut Fixture, owner: &RunOwner, key: &str) -> i64 {
@@ -2763,10 +2735,6 @@ mod tests {
                 waiter: Waiter::HeadNoLongerReady,
             },
             DuplicateCase {
-                name: "a repeated preview record",
-                waiter: Waiter::Preview,
-            },
-            DuplicateCase {
                 name: "a repeated blocked record for the same blocker",
                 waiter: Waiter::Blocked,
             },
@@ -2777,10 +2745,6 @@ mod tests {
             DuplicateCase {
                 name: "a repeated prompt result after the input settles",
                 waiter: Waiter::PromptResultAfterSettlement,
-            },
-            DuplicateCase {
-                name: "a repeated preview result",
-                waiter: Waiter::PreviewResult,
             },
         ];
 
@@ -2795,7 +2759,7 @@ mod tests {
                 event_seq,
                 kind: RuntimeEventKind::InputDeliveryStalled,
                 cause_json: Some(json!({
-                    "kind":"input_delivery_stalled", "input_id":null, "message_id":null,
+                    "kind":"input_delivery_stalled", "input_id":null,
                     "blocked_by_input_id":blocker, "waiting_since":NOW,
                 })),
                 ..native_exit(owner.run_id, event_seq)
@@ -2840,19 +2804,13 @@ mod tests {
                     .map(String::as_str)
                     .collect();
                 let position = |key: &str| keys.iter().position(|candidate| *candidate == key);
-                let ordered = [
-                    "input_id",
-                    "message_id",
-                    "blocked_by_input_id",
-                    "waiting_since",
-                ]
-                .map(|key| position(key).unwrap_or_else(|| panic!("{key} in {keys:?}")));
+                let ordered = ["input_id", "blocked_by_input_id", "waiting_since"]
+                    .map(|key| position(key).unwrap_or_else(|| panic!("{key} in {keys:?}")));
                 assert!(
                     ordered.windows(2).all(|pair| pair[1] == pair[0] + 1),
                     "{blocker_state}: the stalled keys are appended in order: {keys:?}"
                 );
                 assert_eq!(payload["input_id"], Value::Null, "{blocker_state}");
-                assert_eq!(payload["message_id"], Value::Null, "{blocker_state}");
                 assert_eq!(payload["blocked_by_input_id"], blocker, "{blocker_state}");
                 assert_eq!(payload["waiting_since"], NOW, "{blocker_state}");
                 let argv = [
@@ -2932,7 +2890,7 @@ mod tests {
         }
 
         #[test]
-        fn stalled_record_validation_requires_five_keys_and_exactly_one_named_waiter() {
+        fn stalled_record_validation_requires_exactly_one_named_waiter_and_its_contract_keys() {
             type Forge = fn(&mut Value, i64, i64);
             let cases: &[(&str, Forge)] = &[
                 ("a missing blocked_by_input_id key", |record, _, _| {
@@ -2949,11 +2907,6 @@ mod tests {
                 }),
                 ("a head and a blocker", |record, _, blocker| {
                     record["blocked_by_input_id"] = json!(blocker)
-                }),
-                ("a preview and a blocker", |record, _, blocker| {
-                    record["input_id"] = json!(null);
-                    record["message_id"] = json!(1);
-                    record["blocked_by_input_id"] = json!(blocker);
                 }),
                 ("a non-positive blocker", |record, _, _| {
                     record["input_id"] = json!(null);
@@ -3032,33 +2985,22 @@ mod tests {
             for case in DUPLICATE_CASES {
                 let name = case.name;
                 let (mut fixture, owner, head) = stalled_fixture();
-                let stalled =
-                    |input_id: Value, message_id: Value, blocked_by: Value| ObservedTransition {
-                        cause_json: Some(json!({
-                            "kind":"input_delivery_stalled", "input_id":input_id,
-                            "message_id":message_id, "blocked_by_input_id":blocked_by,
-                            "waiting_since":NOW,
-                        })),
-                        ..stalled_transition(&owner, head.input_id)
-                    };
+                let stalled = |input_id: Value, blocked_by: Value| ObservedTransition {
+                    cause_json: Some(json!({
+                        "kind":"input_delivery_stalled", "input_id":input_id,
+                        "blocked_by_input_id":blocked_by,
+                        "waiting_since":NOW,
+                    })),
+                    ..stalled_transition(&owner, head.input_id)
+                };
                 let mut settled_result = None;
                 let first = match case.waiter {
                     Waiter::Head | Waiter::HeadNoLongerReady => {
-                        stalled(json!(head.input_id), Value::Null, Value::Null)
-                    }
-                    Waiter::Preview => {
-                        let preview = crate::broker::messaging::insert_message_validated(
-                            &fixture.conn,
-                            fixture.director,
-                            fixture.member,
-                            "stalled preview",
-                        )
-                        .unwrap();
-                        stalled(Value::Null, json!(preview.message_id), Value::Null)
+                        stalled(json!(head.input_id), Value::Null)
                     }
                     Waiter::Blocked => {
                         let blocker = uncertain_blocker(&mut fixture, &owner, "prompt:blocker");
-                        stalled(Value::Null, Value::Null, json!(blocker))
+                        stalled(Value::Null, json!(blocker))
                     }
                     Waiter::PromptResult | Waiter::PromptResultAfterSettlement => {
                         let input = immediate_uncertain(&mut fixture, &owner);
@@ -3066,25 +3008,6 @@ mod tests {
                             settled_result = Some(input.input_id);
                         }
                         stopped_result(&owner, input.input_id)
-                    }
-                    Waiter::PreviewResult => {
-                        let preview = crate::broker::messaging::insert_message_validated(
-                            &fixture.conn,
-                            fixture.director,
-                            fixture.member,
-                            "uncertain preview",
-                        )
-                        .unwrap();
-                        ObservedTransition {
-                            kind: RuntimeEventKind::InputDeliveryResult,
-                            cause_json: Some(storage::preview_delivery_result_cause(
-                                preview.message_id,
-                                DeliveryMethod::Profile,
-                                "unknown",
-                                StopCause::WriteFailed,
-                            )),
-                            ..native_exit(owner.run_id, 1)
-                        }
                     }
                 };
                 let (published, inserted) = storage::persist_transition(
@@ -3283,19 +3206,12 @@ mod tests {
 
         const SUBMITTED: &str = r#"{"status":"submitted","method":"profile","reason":null}"#;
 
-        fn envelope(
-            base: &Value,
-            input_id: i64,
-            message_id: Value,
-            delivery: Value,
-            stage: &str,
-        ) -> Value {
+        fn envelope(base: &Value, input_id: i64, delivery: Value, stage: &str) -> Value {
             let mut object = base.as_object().unwrap().clone();
             object.remove("cause");
             object.remove("director_action");
             object.insert("kind".into(), json!("input_delivery_result"));
             object.insert("input_id".into(), json!(input_id));
-            object.insert("message_id".into(), message_id);
             object.insert("delivery".into(), delivery);
             object.insert("stage".into(), json!(stage));
             object.insert("director_action".into(), Value::Null);
@@ -3335,7 +3251,6 @@ mod tests {
             let payload = envelope(
                 &event.payload_json,
                 input.input_id,
-                Value::Null,
                 serde_json::from_str(SUBMITTED).unwrap(),
                 "submitted",
             );
@@ -3364,14 +3279,8 @@ mod tests {
                 .map(String::as_str)
                 .collect::<Vec<_>>();
             assert_eq!(
-                keys[keys.len() - 5..],
-                [
-                    "input_id",
-                    "message_id",
-                    "delivery",
-                    "stage",
-                    "director_action"
-                ]
+                keys[keys.len() - 4..],
+                ["input_id", "delivery", "stage", "director_action"]
             );
             assert_key_order(&read["delivery"], &["status", "method", "reason"]);
         }
@@ -3386,7 +3295,6 @@ mod tests {
                     envelope(
                         &payload,
                         input_id,
-                        Value::Null,
                         json!({"status":"not_submitted","method":null,"reason":"runner_stopped"}),
                         "submitted",
                     ),
@@ -3396,17 +3304,6 @@ mod tests {
                     envelope(
                         &payload,
                         input_id + 1000,
-                        Value::Null,
-                        serde_json::from_str(SUBMITTED).unwrap(),
-                        "submitted",
-                    ),
-                ),
-                (
-                    "explicit input names a message",
-                    envelope(
-                        &payload,
-                        input_id,
-                        json!(event.message_id.unwrap()),
                         serde_json::from_str(SUBMITTED).unwrap(),
                         "submitted",
                     ),
@@ -3416,7 +3313,6 @@ mod tests {
                     envelope(
                         &payload,
                         input_id,
-                        Value::Null,
                         serde_json::from_str(SUBMITTED).unwrap(),
                         "done",
                     ),
@@ -3471,7 +3367,6 @@ mod tests {
             let mut payload = envelope(
                 &base,
                 input_id,
-                Value::Null,
                 serde_json::from_str(UNCERTAIN).unwrap(),
                 "unknown",
             );

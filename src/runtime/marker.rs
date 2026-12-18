@@ -244,61 +244,107 @@ pub(super) fn close_paste(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::transport::test_support::{FakeDisplay, FakeInput, FakePty, Observer};
     use crate::runtime::{TerminalSize, TransportLimits, test_support::virtual_clock};
     use crate::time::Clock;
+    use std::sync::Arc;
+
+    const LITERAL: &str =
+        "[cafleet #42 from #2] resume your work if something was running | body: hello";
+
+    struct Editor {
+        clock: Arc<crate::time::test_support::TestClock>,
+        io: Transport,
+        marker: Marker,
+    }
+
+    impl Editor {
+        fn new() -> Self {
+            let clock = virtual_clock();
+            let io = Transport::new(
+                TerminalSize { rows: 20, cols: 80 },
+                TransportLimits {
+                    input_bytes: 1024,
+                    display_bytes: 1024,
+                    bytes_per_tick: 128,
+                },
+                clock.clone(),
+            )
+            .unwrap();
+            Self {
+                clock,
+                io,
+                marker: Marker::new(),
+            }
+        }
+
+        fn paint(&mut self) {
+            self.io
+                .tick(
+                    &mut FakeInput::default(),
+                    &mut FakePty::new(b"\x1b[2J\x1b[H", 128),
+                    &mut FakeDisplay::default(),
+                    &mut Observer::default(),
+                )
+                .unwrap();
+        }
+
+        fn observe(&mut self, text: Option<&str>, millis: u64) -> bool {
+            self.clock.advance(Duration::from_millis(millis));
+            self.marker
+                .observe(self.clock.now(), &self.io, &self.io.snapshot(), text)
+        }
+    }
 
     #[test]
-    fn marked_drafts_wait_for_quiet_and_rearm_only_after_release() {
-        let clock = virtual_clock();
-        let io = Transport::new(
-            TerminalSize { rows: 20, cols: 80 },
-            TransportLimits {
-                input_bytes: 1024,
-                display_bytes: 1024,
-                bytes_per_tick: 128,
-            },
-            clock.clone(),
-        )
-        .unwrap();
-        let screen = io.snapshot();
-        let literal = "[cafleet #1 from #2] hello";
-        for (text, eligible) in [
-            (literal, true),
-            ("[cafleet #1]", true),
-            ("[cafleet #example", true),
-            (" [cafleet #1]", false),
-            ("> [cafleet #1]", false),
-            ("[CAFLEET #1]", false),
-        ] {
-            let mut marker = Marker::new();
-            let tick = |m: &mut Marker, text| m.observe(clock.now(), &io, &screen, Some(text));
-            assert!(!tick(&mut marker, text));
-            assert!(!tick(&mut marker, ""));
-            assert!(!tick(&mut marker, text));
-            clock.advance(QUIET);
-            assert_eq!(tick(&mut marker, text), eligible, "{text}");
+    fn marker_requires_a_staged_draft_fresh_output_and_a_quiet_chat_editor() {
+        let mut editor = Editor::new();
+        editor.paint();
+        assert!(!editor.observe(Some(LITERAL), 2000));
+        assert!(!editor.marker.busy());
+        editor.marker.stage(42, LITERAL, &editor.io);
+        assert!(!editor.observe(Some(LITERAL), 2000));
+        editor.paint();
+        assert!(!editor.observe(Some(LITERAL), 0));
+        assert!(!editor.observe(None, 900));
+        assert!(!editor.observe(Some(LITERAL), 5000));
+        assert!(!editor.observe(Some(LITERAL), 999));
+        assert!(editor.observe(Some(LITERAL), 1));
+    }
+
+    #[test]
+    fn marker_keeps_an_unseen_draft_occupied_and_disarms_on_edit() {
+        let mut editor = Editor::new();
+        editor.marker.stage(42, LITERAL, &editor.io);
+        for _ in 0..2 {
+            editor.paint();
+            assert!(!editor.observe(Some(""), 2000));
+            assert!(editor.marker.busy());
         }
-        let mut m = Marker::new();
-        m.stage(literal, &io);
-        let see = |m: &mut Marker, text| m.observe(clock.now(), &io, &screen, Some(text));
-        for text in ["", "", "[cafleet #1", "[cafleet #1", literal] {
-            clock.advance(Duration::from_secs(121));
-            assert!(!see(&mut m, text));
-            assert!(m.busy());
-        }
-        clock.advance(QUIET);
-        assert!(see(&mut m, literal));
-        m.attempt(clock.now(), true);
-        assert!(!see(&mut m, literal));
-        clock.advance(QUIET);
-        assert!(see(&mut m, literal));
-        m.attempt(clock.now(), false);
-        clock.advance(QUIET);
-        assert!(!see(&mut m, "[cafleet #1 from #2] hello\n"));
-        assert!(m.blocked());
-        assert!(!see(&mut m, ""));
-        clock.advance(CLEAR);
-        assert!(!see(&mut m, ""));
-        assert!(!m.busy());
+        editor.paint();
+        assert!(!editor.observe(Some(&format!("{LITERAL} edited")), 0));
+        assert!(!editor.observe(Some(LITERAL), 5000));
+        assert!(editor.marker.busy());
+        editor.paint();
+        assert!(!editor.observe(Some(""), 0));
+        assert!(!editor.marker.busy());
+    }
+
+    #[test]
+    fn marker_allows_one_zero_byte_enter_retry_after_another_quiet_second() {
+        let mut editor = Editor::new();
+        editor.marker.stage(42, LITERAL, &editor.io);
+        editor.paint();
+        assert!(!editor.observe(Some(LITERAL), 0));
+        assert!(editor.observe(Some(LITERAL), 1000));
+        editor.marker.attempt(&editor.io, true);
+        assert!(!editor.observe(Some(LITERAL), 0));
+        assert!(!editor.observe(Some(LITERAL), 999));
+        assert!(editor.observe(Some(LITERAL), 1));
+        editor.marker.attempt(&editor.io, true);
+        editor.paint();
+        assert!(!editor.observe(Some(LITERAL), 2000));
+        assert!(!editor.observe(Some(LITERAL), 2000));
+        assert!(editor.marker.busy());
     }
 }

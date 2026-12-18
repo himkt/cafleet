@@ -416,6 +416,14 @@ pub(crate) mod test_support {
     use clap::Parser;
     use clap::error::ErrorKind;
 
+    pub(crate) fn run_cli(args: &[&str]) -> crate::error::Result<()> {
+        super::run_args(
+            std::iter::once("cafleet")
+                .chain(args.iter().copied())
+                .map(std::ffi::OsString::from),
+        )
+    }
+
     pub(super) fn parse_cli(args: &[&str]) -> Result<Command, clap::Error> {
         CliArgs::try_parse_from(std::iter::once("cafleet").chain(args.iter().copied()))
             .map(|cli| cli.command)
