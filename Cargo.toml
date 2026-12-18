@@ -12,6 +12,7 @@ clap = { version = "4", features = ["derive"] }
 nix = { version = "0.32", features = ["signal", "fs", "poll", "term", "process", "user", "socket"] }
 portable-pty = "0.9"
 filedescriptor = "0.8"
+jiff = { version = "1.1.1", default-features = false, features = ["std"] }
 vt100 = "0.18.1"
 rustix = { version = "1", features = ["termios", "time"] }
 signal-hook = "0.4"

@@ -1,7 +1,7 @@
 # Migrate CAFleet wall-clock time to Jiff
 
 **Status**: In Progress
-**Progress**: 0/11 tasks complete
+**Progress**: 1/11 tasks complete
 **Last Updated**: 2026-12-18
 
 ## Overview
@@ -85,7 +85,7 @@ Run `mise //:verify-release-link <target>` separately for every `target` in the 
 
 ### Step 1: Add Jiff
 
-- [ ] Add Jiff 1.1.1 with `std` only and resolve it in the lockfile. <!-- completed: -->
+- [x] Add Jiff 1.1.1 with `std` only and resolve it in the lockfile. <!-- completed: 2026-12-18T09:15 -->
 
 ### Step 2: Migrate callers and fixtures
 
