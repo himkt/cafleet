@@ -350,10 +350,12 @@ mod tests {
             let extensions = extension_targets(*agent, &custom);
             std::fs::create_dir_all(&skills_dir).unwrap();
             symlink(&external, skills_dir.join("cafleet")).unwrap();
+            let record = extension_record(*agent, &custom);
             let owned_targets = presets
                 .iter()
                 .map(|(_, target)| target)
-                .chain(extensions.iter().map(|(_, target)| target));
+                .chain(extensions.iter().map(|(_, target)| target))
+                .chain(record.iter());
             for target in owned_targets {
                 std::fs::create_dir_all(target.parent().unwrap()).unwrap();
                 symlink(external.join("keep"), target).unwrap();
@@ -372,8 +374,8 @@ mod tests {
                     );
                 }
                 assert_embedded_extensions(&extensions);
-                if let Some(record) = extension_record(*agent, &custom) {
-                    assert_executable_record(&record);
+                if let Some(record) = &record {
+                    assert_executable_record(record);
                 }
                 assert_eq!(
                     std::fs::read(external.join("keep")).unwrap(),
@@ -675,50 +677,66 @@ for (const status of ["absent", "paused"]) {
     }
 
     #[test]
-    fn opencode_extension_failure_fails_installation() {
-        let home = tempfile::tempdir().unwrap();
-        let base = home.path().join("preset-base");
-        std::fs::create_dir_all(&base).unwrap();
-        std::fs::write(base.join("plugins"), "blocked parent").unwrap();
-        let paths = agent_paths(
-            &|name| Ok((name == "OPENCODE_CONFIG_DIR").then(|| base.display().to_string())),
-            home.path(),
-            CodingAgent::Opencode,
-        )
-        .unwrap();
-        let mut output = Vec::new();
-        let failure = install_agent(CodingAgent::Opencode, &paths, &mut output)
-            .expect_err("a blocked extension target fails installation");
-        assert_eq!(failure.exit_code(), 1);
-        assert!(
-            failure.message().starts_with(&format!(
-                "failed to install extension into {}: ",
-                base.join("plugins")
-                    .join(embedded_extension(OPENCODE_EXTENSION_PREFIX)[0].0)
-                    .display()
-            )),
-            "{}",
-            failure.message()
-        );
-        let lines = output_lines(output);
-        assert_eq!(
-            lines[1..],
-            [
-                format!(
-                    "opencode: installed preset (v{VERSION}) -> {}",
-                    base.join("agents/cafleet.md").display()
-                ),
-                format!(
-                    "opencode: installed preset (v{VERSION}) -> {}",
-                    base.join("agents/cafleet-ask.md").display()
-                ),
-            ],
-            "no extension line for a failed extension"
-        );
-        assert_eq!(
-            std::fs::read(base.join("plugins")).unwrap(),
-            b"blocked parent"
-        );
+    fn opencode_extension_failure_reports_only_completed_installation_steps() {
+        let cases = [("blocked plugin parent", false), ("record write", true)];
+        for (case, fail_record) in cases {
+            let home = tempfile::tempdir().unwrap();
+            let base = home.path().join("preset-base");
+            let mut paths = agent_paths(
+                &|name| Ok((name == "OPENCODE_CONFIG_DIR").then(|| base.display().to_string())),
+                home.path(),
+                CodingAgent::Opencode,
+            )
+            .unwrap();
+            let plugins = base.join("plugins");
+            let targets = extension_targets(CodingAgent::Opencode, &base);
+            let failed_target = if fail_record {
+                let extension = paths.extension.as_mut().unwrap();
+                extension.record = "missing/cafleet.executable";
+                plugins.join(extension.record)
+            } else {
+                std::fs::create_dir_all(&base).unwrap();
+                std::fs::write(&plugins, "blocked parent").unwrap();
+                targets[0].1.clone()
+            };
+            let mut output = Vec::new();
+            let failure =
+                install_agent(CodingAgent::Opencode, &paths, &mut output).expect_err(case);
+            assert_eq!(failure.exit_code(), 1, "{case}");
+            assert!(
+                failure.message().starts_with(&format!(
+                    "failed to install extension into {}: ",
+                    failed_target.display()
+                )),
+                "{case}: {}",
+                failure.message()
+            );
+            let lines = output_lines(output);
+            assert!(
+                lines[0].starts_with("opencode: installed ")
+                    && lines[0].ends_with(&format!(
+                        "-> {}",
+                        home.path().join(".config/opencode/skills").display()
+                    )),
+                "{case}: {lines:?}"
+            );
+            let presets = expected_presets(CodingAgent::Opencode, &base)
+                .into_iter()
+                .map(|(_, target)| {
+                    format!(
+                        "opencode: installed preset (v{VERSION}) -> {}",
+                        target.display()
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(lines[1..], presets, "{case}");
+            if fail_record {
+                assert!(!failed_target.try_exists().unwrap(), "{case}");
+                assert_embedded_extensions(&targets);
+            } else {
+                assert_eq!(std::fs::read(plugins).unwrap(), b"blocked parent", "{case}");
+            }
+        }
     }
 
     #[test]

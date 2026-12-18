@@ -1873,16 +1873,125 @@ mod tests {
             .expect("every diagnostic has its stable name")
     }
 
-    fn checks_for(probe: &FakeProbe, home: &Path) -> Vec<Check> {
-        let backends = resolve_backends(probe, &Ok(home.to_path_buf()));
-        agent_checks(&backends)
+    fn checks_for(probe: &dyn SpawnProbe) -> Vec<Check> {
+        agent_checks(&resolve_backends(probe))
+    }
+
+    #[test]
+    fn doctor_renders_every_status_in_text_and_json_and_fails_only_for_errors() {
+        let cases = [
+            (CheckStatus::Ok, "ok", false),
+            (CheckStatus::Info, "info", false),
+            (CheckStatus::Warn, "warn", false),
+            (CheckStatus::Error, "error", true),
+        ];
+        for (status, name, fails) in cases {
+            let report = Report {
+                checks: vec![Check::new("probe", status, "detail")],
+            };
+            assert_eq!(report.has_errors(), fails, "{name}");
+            assert_eq!(
+                render(&report, Mode::Text),
+                format!("{name} probe: detail"),
+                "{name}"
+            );
+            assert_eq!(
+                render(&report, Mode::Json),
+                format!(r#"[{{"name":"probe","status":"{name}","detail":"detail"}}]"#),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn doctor_reads_home_once_and_discovers_executables_even_when_home_fails() {
+        use std::cell::{Cell, RefCell};
+
+        struct Reads {
+            home: Result<PathBuf, CafleetError>,
+            homes: Cell<usize>,
+            variables: RefCell<Vec<String>>,
+            binaries: RefCell<Vec<String>>,
+        }
+
+        impl SpawnProbe for Reads {
+            fn home_dir(&self) -> Result<PathBuf, CafleetError> {
+                self.homes.set(self.homes.get() + 1);
+                self.home.clone()
+            }
+
+            fn env_var(&self, name: &str) -> Result<Option<String>, CafleetError> {
+                self.variables.borrow_mut().push(name.into());
+                Ok(None)
+            }
+
+            fn resolve_binary(&self, name: &str) -> Option<PathBuf> {
+                self.binaries.borrow_mut().push(name.into());
+                Some(Path::new("/fixture/bin").join(name))
+            }
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let cases = [
+            ("available", Ok(home.path().to_path_buf())),
+            ("missing", Err(CafleetError::App("HOME missing".into()))),
+        ];
+        for (case, result) in cases {
+            let probe = Reads {
+                home: result,
+                homes: Cell::new(0),
+                variables: RefCell::default(),
+                binaries: RefCell::default(),
+            };
+            let checks = checks_for(&probe);
+            assert_eq!(probe.homes.get(), 1, "{case}");
+            let agents = CodingAgent::all();
+            assert_eq!(
+                probe.binaries.into_inner(),
+                agents.iter().map(|agent| agent.name()).collect::<Vec<_>>(),
+                "{case}"
+            );
+            let variables = probe.variables.into_inner();
+            if probe.home.is_ok() {
+                assert_eq!(
+                    variables,
+                    agents
+                        .iter()
+                        .map(|agent| agent.config_variable())
+                        .collect::<Vec<_>>(),
+                    "{case}"
+                );
+            } else {
+                assert!(variables.is_empty(), "{case}");
+                for agent in agents {
+                    let name = agent.name();
+                    for suffix in ["configuration", "executable", "skills"] {
+                        find(&checks, &format!("{name}.{suffix}"));
+                    }
+                }
+                for row in checks {
+                    let (status, detail) = if row.name.ends_with(".configuration") {
+                        (CheckStatus::Error, "HOME missing".to_owned())
+                    } else if let Some(agent) = row.name.strip_suffix(".executable") {
+                        (CheckStatus::Ok, format!("{agent} is on PATH"))
+                    } else {
+                        (
+                            CheckStatus::Info,
+                            "unavailable: configuration failed: HOME missing".to_owned(),
+                        )
+                    };
+                    assert_eq!(row.status, status, "{case} {}", row.name);
+                    assert_eq!(row.detail, detail, "{case} {}", row.name);
+                }
+            }
+        }
     }
 
     #[test]
     fn doctor_checks_backends_in_registry_order() {
         let home = tempfile::tempdir().unwrap();
         let probe = probe(home.path(), false, None);
-        let checks = checks_for(&probe, home.path());
+        let checks = checks_for(&probe);
         let agents = checks
             .iter()
             .filter_map(|check| check.name.strip_suffix(".configuration"))
@@ -1900,7 +2009,7 @@ mod tests {
         let probe = probe(home.path(), true, None);
         let skills = home.path().join(".claude/skills");
         let row = || {
-            let checks = checks_for(&probe, home.path());
+            let checks = checks_for(&probe);
             let row = find(&checks, "claude.skills");
             (row.status, row.detail.clone())
         };
@@ -1935,25 +2044,36 @@ mod tests {
     fn independent_failures_keep_executable_discovery_and_mark_dependent_checks_unavailable() {
         let home = tempfile::tempdir().unwrap();
         let probe = probe(home.path(), false, Some("OPENCODE_CONFIG_DIR"));
-        let checks = checks_for(&probe, home.path());
+        let checks = checks_for(&probe);
+        let cause = "OPENCODE_CONFIG_DIR must be an absolute path (got 'relative')";
+        let configuration = find(&checks, "opencode.configuration");
+        assert_eq!(configuration.status, CheckStatus::Error);
+        assert_eq!(configuration.detail, cause);
+        let executable = find(&checks, "opencode.executable");
+        assert_eq!(executable.status, CheckStatus::Info);
         assert_eq!(
-            find(&checks, "opencode.configuration").status,
-            CheckStatus::Error
+            executable.detail,
+            "opencode is optional and absent from PATH"
         );
-        assert_eq!(
-            find(&checks, "opencode.executable").status,
-            CheckStatus::Info
-        );
-        for name in [
+        let cases = [
             "opencode.preset.cafleet",
             "opencode.preset",
+            "opencode.extension",
             "opencode.skills",
-            "claude.skills",
-            "codex.skills",
-        ] {
+        ];
+        for name in cases {
             let check = find(&checks, name);
-            assert_eq!(check.status, CheckStatus::Info);
-            assert!(check.detail.starts_with("unavailable:"));
+            assert_eq!(check.status, CheckStatus::Info, "{name}");
+            assert_eq!(
+                check.detail,
+                format!("unavailable: configuration failed: {cause}"),
+                "{name}"
+            );
+        }
+        for name in ["claude.skills", "codex.skills"] {
+            let check = find(&checks, name);
+            assert_eq!(check.status, CheckStatus::Info, "{name}");
+            assert_eq!(check.detail, "unavailable: executable is absent", "{name}");
         }
         assert_eq!(
             find(&checks, "claude.configuration").status,
@@ -1985,7 +2105,7 @@ mod tests {
                 }
             }
             let probe = probe(home.path(), true, None);
-            let checks = checks_for(&probe, home.path());
+            let checks = checks_for(&probe);
             let names = checks
                 .iter()
                 .map(|check| check.name.as_str())
@@ -2130,7 +2250,7 @@ mod tests {
             let plugin = plugins.join("cafleet.ts");
             let record = plugins.join("cafleet.executable");
             mutate(&plugin, &record);
-            let checks = checks_for(&probe, home.path());
+            let checks = checks_for(&probe);
             assert_extension_check(
                 find(&checks, "opencode.extension"),
                 state,
@@ -2147,12 +2267,12 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let absent = probe(home.path(), false, None);
         install_for_probe(&absent, CodingAgent::Opencode);
-        let check = find(&checks_for(&absent, home.path()), "opencode.extension")
+        let check = find(&checks_for(&absent), "opencode.extension")
             .detail
             .clone();
         assert_eq!(check, "unavailable: executable is absent");
         let invalid = probe(home.path(), true, Some("OPENCODE_CONFIG_DIR"));
-        let checks = checks_for(&invalid, home.path());
+        let checks = checks_for(&invalid);
         let check = find(&checks, "opencode.extension");
         assert_eq!(check.status, CheckStatus::Info);
         assert!(
@@ -2300,12 +2420,10 @@ mod tests {
             fn report(&self) -> Report {
                 let settings = Settings::for_database(&self.database);
                 let probe = self.probe();
-                let home = Ok(self.home.path().to_path_buf());
                 gather(&DoctorInputs {
                     caller: &self.caller,
                     settings: &settings,
                     probe: &probe,
-                    home: &home,
                 })
             }
 
@@ -2926,6 +3044,82 @@ mod tests {
         }
 
         #[test]
+        fn doctor_keeps_member_order_when_parallel_probes_answer_in_reverse() {
+            use crate::runtime::{
+                CONTROL_PROTOCOL_VERSION, LifecycleRequest, RuntimePaths, encode_control_frame,
+            };
+            use nix::poll::{PollFd, PollFlags, poll};
+            use std::io::{Read, Write};
+            use std::os::fd::AsFd;
+            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::net::UnixListener;
+
+            let mut scenario = Scenario::new();
+            let mut conn = scenario.connect();
+            let (fleet, director) =
+                crate::broker::fleets::test_support::create_fleet_fixture(&mut conn, "doctor");
+            let runs = [
+                member_with_run(&mut conn, fleet, director, "first", 'a', "running"),
+                member_with_run(&mut conn, fleet, director, "second", 'b', "degraded"),
+            ];
+            let listeners = runs.map(|(_, id)| {
+                let run = crate::broker::runtime::get_run(&conn, id).unwrap();
+                let paths = RuntimePaths::for_run(&run.database_identity_json, id).unwrap();
+                std::fs::create_dir_all(paths.run_dir).unwrap();
+                let socket = paths.control_socket;
+                let listener = UnixListener::bind(&socket).unwrap();
+                std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+                let health = encode_control_frame(&json!(LifecycleRequest::health(&run))).unwrap();
+                (listener, health)
+            });
+            let replies = std::thread::spawn(move || {
+                let requests = listeners.map(|(listener, health)| {
+                    let mut ready = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
+                    assert_eq!(poll(&mut ready, 2000u16).unwrap(), 1);
+                    let (mut stream, _) = listener.accept().unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut request = vec![0; health.len()];
+                    stream.read_exact(&mut request).unwrap();
+                    assert_eq!(request, health);
+                    stream
+                });
+                for ((member, _), mut stream) in runs.into_iter().zip(requests).rev() {
+                    let reply = encode_control_frame(&json!({
+                        "protocol_version": CONTROL_PROTOCOL_VERSION,
+                        "error": format!("reply {member}"),
+                    }))
+                    .unwrap();
+                    stream.write_all(&reply).unwrap();
+                    assert_eq!(stream.read(&mut [0]).unwrap(), 0, "member {member}");
+                }
+            });
+            let views = scenario.views();
+            replies.join().unwrap();
+            views.assert_exit(1);
+            let rows = views
+                .text
+                .iter()
+                .filter(|row| row_name(row).starts_with("member."))
+                .collect::<Vec<_>>();
+            assert_eq!(rows.len(), 4, "{rows:?}");
+            for ((member, run), pair) in runs.into_iter().zip(rows.chunks_exact(2)) {
+                assert!(
+                    pair[0].starts_with(&format!(
+                        "error member.{member}.runtime: run={run} health probe failed: runner control: reply {member};"
+                    )),
+                    "{pair:?}"
+                );
+                assert_eq!(
+                    pair[1],
+                    &format!("info member.{member}.geometry: run={run} geometry=unavailable"),
+                    "member {member}"
+                );
+            }
+        }
+
+        #[test]
         fn doctor_prints_an_ok_member_row_from_a_live_runner_probe() {
             crate::runtime::service::test_support::input_service::with_input_service(
                 |fixture, _| {
@@ -2957,6 +3151,13 @@ mod tests {
                         .path("opencode")
                         .join("plugins/cafleet.ts")
                         .display()
+                )
+            );
+            assert_eq!(
+                named_row(&views.text, "opencode.skills"),
+                format!(
+                    "ok opencode.skills: {}",
+                    scenario.path(".config/opencode/skills").display()
                 )
             );
             assert_eq!(

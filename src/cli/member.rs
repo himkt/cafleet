@@ -3019,7 +3019,7 @@ mod tests {
             pane_log_excludes: &'static [&'static str],
         }
 
-        const CHILD_CASES: [ChildCase; 5] = [
+        const CHILD_CASES: [ChildCase; 7] = [
             ChildCase {
                 name: "the Director placement precedes backend availability",
                 director_placement: false,
@@ -3082,6 +3082,32 @@ mod tests {
                 executables: &[("tmux", LOGGING_WORKING_TMUX), ("claude", CLAUDE_VERSION)],
                 stderr: Stderr::Exact(
                     "Error: Malformed custom prompt: single '}' encountered outside a placeholder. Double literal braces ({{, }}) to keep them as text.\n",
+                ),
+                exit_code: 2,
+                pane_log_contains: &["#{window_height}"],
+                pane_log_excludes: &["split-window"],
+            },
+            ChildCase {
+                name: "escaped database_url is literal on a non-default database",
+                director_placement: true,
+                backend: "claude",
+                prompt: "assignment {{database_url}}",
+                executables: &[("tmux", LOGGING_WORKING_TMUX), ("claude", CLAUDE_VERSION)],
+                stderr: Stderr::Exact(
+                    "Error: the fleet database is not the default; the spawn prompt must include {database_url} so the member passes --database-url\n",
+                ),
+                exit_code: 1,
+                pane_log_contains: &["#{window_height}"],
+                pane_log_excludes: &["split-window"],
+            },
+            ChildCase {
+                name: "syntax after a database citation is checked before registration",
+                director_placement: true,
+                backend: "claude",
+                prompt: "{database_url} {member_id}{",
+                executables: &[("tmux", LOGGING_WORKING_TMUX), ("claude", CLAUDE_VERSION)],
+                stderr: Stderr::Exact(
+                    "Error: Malformed custom prompt: expected '}' before end of string. Double literal braces ({{, }}) to keep them as text.\n",
                 ),
                 exit_code: 2,
                 pane_log_contains: &["#{window_height}"],
@@ -3185,31 +3211,31 @@ mod tests {
 
     #[test]
     fn spawn_placeholders_substitute_and_unescape() {
-        for (body, expected) in [
+        let cases = [
             (
                 "FLEET ID: {fleet_id}\nYOUR MEMBER ID: {member_id}\n\
                  DIRECTOR MEMBER ID: {director_member_id}\nCODING AGENT: {coding_agent}\n\
                  DATABASE URL: {database_url}",
                 "FLEET ID: 3\nYOUR MEMBER ID: 14\nDIRECTOR MEMBER ID: 11\nCODING AGENT: claude\nDATABASE URL: default",
             ),
+            ("雪{member_id}{member_id}🌱{{{member_id}}}", "雪1414🌱{14}"),
             ("plain prompt, no braces", "plain prompt, no braces"),
             ("keep {{fleet_id}} literal", "keep {fleet_id} literal"),
             ("{{x}} and {fleet_id}", "{x} and 3"),
-        ] {
-            assert_eq!(
-                substitute_spawn_placeholders(body, 3, 14, 11, "claude", "default").unwrap(),
-                expected,
-                "{body}"
-            );
+        ];
+        for (body, expected) in cases {
+            let prompt = SpawnPrompt::parse(body, 3, 11, "claude", "default")
+                .unwrap_or_else(|error| panic!("{body}: {error}"));
+            assert_eq!(prompt.render(14), expected, "{body}");
         }
     }
 
     #[test]
     fn spawn_placeholder_errors_are_usage_errors() {
         let hint = "Double literal braces ({{, }}) to keep them as text.";
-        for (body, expected) in [
+        let cases = [
             (
-                "hello {foo}",
+                "hello {foo} }",
                 format!(
                     "Unknown placeholder 'foo' in custom prompt. \
                      Supported placeholders: {{fleet_id}}, {{member_id}}, {{director_member_id}}, \
@@ -3230,55 +3256,93 @@ mod tests {
                 "start {fleet_id and never close",
                 format!("Malformed custom prompt: expected '}}' before end of string. {hint}"),
             ),
-        ] {
-            let failure = substitute_spawn_placeholders(body, 1, 2, 3, "claude", "default")
-                .expect_err("an invalid placeholder expression is refused");
+        ];
+        for (body, expected) in cases {
+            let Err(failure) = SpawnPrompt::parse(body, 1, 3, "claude", "default") else {
+                panic!("{body}: expected a usage error");
+            };
             assert!(
                 matches!(&failure, CafleetError::Usage(message) if *message == expected),
                 "{body}: {}",
                 failure.message()
             );
-            assert_eq!(failure.exit_code(), 2);
+            assert_eq!(failure.exit_code(), 2, "{body}");
         }
     }
 
     use std::io;
-    const WHEN: &str = "2026-09-06T01:02:03.000007+00:00";
-    const PLAIN_HASH: &str = "526a35d455e79594452b17d2378d09d811ce0fb0ece884ac1198c3fc619c10f4";
-    fn now() -> jiff::Timestamp {
-        "2026-09-06T01:02:03.000007999Z".parse().unwrap()
-    }
-    fn capture() -> MemberCapture {
+    const RAW: &str = "old\r\x1b[31m雪\x1b[0m\nold\r緑";
+
+    fn capture(raw: &str, ansi: bool) -> MemberCapture {
         MemberCapture {
             member_id: 7,
             pane_id: "%9".into(),
             lines: 12,
-            snapshot: CaptureSnapshot::from_raw("雪\n緑", false, now()),
+            raw: raw.into(),
+            ansi,
         }
     }
-    #[test]
-    fn snapshot_strips_csi_and_cr_rewrites_before_hashing_utf8() {
-        let snapshot = CaptureSnapshot::from_raw("old\r\x1b[31m雪\x1b[0m\nold\r緑", false, now());
-        assert_eq!(
-            snapshot,
-            CaptureSnapshot {
-                content: "雪\n緑".into(),
-                captured_at: WHEN.into(),
-                content_sha256: PLAIN_HASH.into()
-            }
-        );
+
+    fn now() -> jiff::Timestamp {
+        "2026-09-06T01:02:03.000007999Z".parse().unwrap()
     }
+
     #[test]
-    fn snapshot_ansi_preserves_every_raw_byte_and_hashes_that_content() {
-        let raw = "old\r\x1b[31m雪\x1b[0m\nold\r緑";
-        let snapshot = CaptureSnapshot::from_raw(raw, true, now());
-        assert_eq!(snapshot.content, raw);
-        assert_eq!(snapshot.captured_at, WHEN);
-        assert_eq!(
-            snapshot.content_sha256,
-            "b9bd2b04f3d96774f4916e31055b70707a34e21a07fb96125c9214df2b1ad191"
-        );
+    fn member_capture_text_writes_exact_content_without_adding_a_newline() {
+        let cases = [
+            ("redraw", RAW, false, "雪\n緑"),
+            ("ansi", RAW, true, RAW),
+            ("empty", "", false, ""),
+            ("existing LF", "雪\n", true, "雪\n"),
+        ];
+        for (name, raw, ansi, expected) in cases {
+            let mut out = Vec::new();
+            write_member_capture(&mut out, capture(raw, ansi), false, || {
+                panic!("{name}: text capture sampled the clock")
+            })
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(out, expected.as_bytes(), "{name}");
+        }
     }
+
+    #[test]
+    fn member_capture_json_hashes_the_selected_bytes_and_stamps_the_read_time() {
+        let cases = [
+            (
+                "redraw",
+                RAW,
+                false,
+                "雪\n緑",
+                "526a35d455e79594452b17d2378d09d811ce0fb0ece884ac1198c3fc619c10f4",
+            ),
+            (
+                "ansi",
+                RAW,
+                true,
+                RAW,
+                "b9bd2b04f3d96774f4916e31055b70707a34e21a07fb96125c9214df2b1ad191",
+            ),
+            (
+                "empty",
+                "",
+                false,
+                "",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+        ];
+        for (name, raw, ansi, content, digest) in cases {
+            let mut out = Vec::new();
+            write_member_capture(&mut out, capture(raw, ansi), true, now)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let content = serde_json::to_string(content).unwrap();
+            let expected = format!(
+                "{{\"member_id\":7,\"pane_id\":\"%9\",\"lines\":12,\"content\":{content},\
+                 \"captured_at\":\"2026-09-06T01:02:03.000007+00:00\",\"content_sha256\":\"{digest}\"}}\n"
+            );
+            assert_eq!(out, expected.as_bytes(), "{name}");
+        }
+    }
+
     #[test]
     fn output_failures_propagate_from_member_capture() {
         struct Fail;
@@ -3290,12 +3354,14 @@ mod tests {
                 Ok(())
             }
         }
-        for json in [false, true] {
-            assert!(
-                write_member_capture(&mut Fail, &capture(), json)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("output unavailable")
+        let cases = [("text", false), ("json", true)];
+        for (name, json) in cases {
+            let error =
+                write_member_capture(&mut Fail, capture(RAW, false), json, now).unwrap_err();
+            assert_eq!(
+                error.message(),
+                "failed to write output: output unavailable",
+                "{name}"
             );
         }
     }

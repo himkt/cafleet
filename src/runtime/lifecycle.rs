@@ -2324,21 +2324,22 @@ mod tests {
         let (mut fixture, mut host, deadline) = launch_case();
         let (member, settings) = inputs(&fixture);
         let mut spec = fixture.spec();
-        let template =
-            "member={member_id}; database={database_url}; literal={{member_id}}; '$x' `text` 世界";
+        let template = "member={member_id}{member_id}; database={database_url}; literal={{member_id}}; '$x' `text` 世界";
+        let database_url = "sqlite:///{member_id}/{{x}}.db";
+        let prompt = crate::cli::member::SpawnPrompt::parse(
+            template,
+            member.fleet_id,
+            fixture.run.director_member_id,
+            "codex",
+            database_url,
+        )
+        .unwrap();
         let outcome = create_registered(
             &mut fixture.conn,
             &member,
             &settings,
             |conn, pending| {
-                let assignment = crate::cli::member::substitute_spawn_placeholders(
-                    template,
-                    pending.run.fleet_id,
-                    pending.member.member_id,
-                    pending.run.director_member_id,
-                    "codex",
-                    "sqlite:///fixture.db",
-                )?;
+                let assignment = prompt.render(pending.member.member_id);
                 spec.argv = vec!["/fixture/codex".into(), assignment];
                 Ok((
                     RunArtifacts::create_with_deadline(conn, pending.run.run_id, deadline)?,
@@ -2354,8 +2355,8 @@ mod tests {
             [
                 "/fixture/codex".to_owned(),
                 format!(
-                    "member={}; database=sqlite:///fixture.db; literal={{member_id}}; '$x' `text` 世界",
-                    outcome.member.member_id
+                    "member={id}{id}; database={database_url}; literal={{member_id}}; '$x' `text` 世界",
+                    id = outcome.member.member_id
                 )
             ]
         );

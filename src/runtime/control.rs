@@ -1572,30 +1572,6 @@ mod tests {
     use crate::runtime::control::test_support::independent_frame as frame;
     use crate::runtime::control::*;
 
-    #[test]
-    fn check_statuses_order_by_severity_and_render_their_wire_names() {
-        let mut statuses = [
-            CheckStatus::Error,
-            CheckStatus::Ok,
-            CheckStatus::Warn,
-            CheckStatus::Info,
-        ];
-        statuses.sort();
-        assert_eq!(
-            statuses,
-            [
-                CheckStatus::Ok,
-                CheckStatus::Info,
-                CheckStatus::Warn,
-                CheckStatus::Error
-            ]
-        );
-        assert_eq!(
-            statuses.map(CheckStatus::as_str),
-            ["ok", "info", "warn", "error"]
-        );
-    }
-
     mod input_frames_tests {
         use crate::runtime::control::tests::*;
         use std::time::Duration;
