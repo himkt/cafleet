@@ -37,30 +37,6 @@ pub(crate) fn require_fleet(conn: &Connection, fleet_id: i64) -> Result<FleetRec
         .ok_or_else(|| CafleetError::App(format!("fleet '{fleet_id}' not found.")))
 }
 
-/// Creates a fleet whose root Director occupies `director`, whose pane is required.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "database-only registration API for fixtures and native verification"
-    )
-)]
-pub(crate) fn create_fleet(
-    conn: &mut Connection,
-    name: &str,
-    director: &NewPlacement,
-) -> Result<CreatedFleet, CafleetError> {
-    create_fleet_with(conn, name, |_| Ok(director.clone()))
-}
-
-pub(crate) fn create_fleet_with(
-    conn: &mut Connection,
-    name: &str,
-    director: impl FnOnce(i64) -> Result<NewPlacement, CafleetError>,
-) -> Result<CreatedFleet, CafleetError> {
-    register_fleet(conn, name, |_, id| director(id))
-}
-
 pub(crate) fn register_fleet(
     conn: &mut Connection,
     name: &str,

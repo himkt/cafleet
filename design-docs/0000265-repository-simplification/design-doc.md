@@ -1,7 +1,7 @@
 # Repository simplification
 
 **Status**: In Progress
-**Progress**: 16/44 tasks complete
+**Progress**: 20/44 tasks complete
 **Last Updated**: 2026-12-18
 
 ## Overview
@@ -110,10 +110,10 @@ Repeat with bundled SQLite, the complete §8 schema, foreign keys and file-backe
 
 ### Step 7: Share fixture work
 
-- [ ] Borrow the strict cached profile tree in catalog, detector and observation tests. Clone only mutation targets. Use `replay_fixture_value` or `replay_as_captured` for parsed screens. Keep original-byte parsing, duplicate-key failures, independent expected observations, cursor and alternate-screen overrides, masks, style layers, wrap and painted-width checks. Compare full replay results and count deep clones on read-only paths. <!-- completed: -->
-- [ ] Use initialized in-memory connections for isolated schema and broker tests. Exercise `register_fleet` directly, replace test-only registration adapters and construct the intended placement before registration. Retain real reopen, WAL, competing connection and lock cases. Move deadline-only checks to `src/db.rs`, share held-reader support there, and use one typed run per doctor formatting test. Seed healthy homes with the installer, then mutate the tested path. Preserve independent installation path and byte assertions. <!-- completed: -->
-- [ ] Consolidate bounded child execution in `src/cli/mod.rs`, keeping caller timeouts and cleanup. Reuse catalog definitions in service scenarios and diagnostic constructors beside their types. Remove the unused `BufferedTail` hook and its trait forwarding after confirming no producer in the harness. Verify injected faults, real shutdown draining, queued results and post-exit loss accounting. <!-- completed: -->
-- [ ] In `src/runtime/observation.rs`, remove the test recorder’s unused pattern compiler, empty pattern and sensitive-rule lists and their branches from `NativeCapturePolicy` and `NativeCapturePort::project`. Keep mask validation and the fallible detector call. Replace text and field buffers with checked byte counts. Count one LF per unwrapped row only for the grid source limit. With a fixed clock, compare rectangular masks covering either half of a wide cell, grid and title withholding on layout mismatch, detector errors, wrapped rows at and over the byte limit, scratch and projected capacity, deadlines and serialized limits. <!-- completed: -->
+- [x] Borrow the strict cached profile tree in catalog, detector and observation tests. Clone only mutation targets. Use `replay_fixture_value` or `replay_as_captured` for parsed screens. Keep original-byte parsing, duplicate-key failures, independent expected observations, cursor and alternate-screen overrides, masks, style layers, wrap and painted-width checks. Compare full replay results and count deep clones on read-only paths. <!-- completed: 2026-12-18T22:00 -->
+- [x] Use initialized in-memory connections for isolated schema and broker tests. Exercise `register_fleet` directly, replace test-only registration adapters and construct the intended placement before registration. Retain real reopen, WAL, competing connection and lock cases. Move deadline-only checks to `src/db.rs`, share held-reader support there, and use one typed run per doctor formatting test. Seed healthy homes with the installer, then mutate the tested path. Preserve independent installation path and byte assertions. <!-- completed: 2026-12-18T22:00 -->
+- [x] Consolidate bounded child execution in `src/cli/mod.rs`, keeping caller timeouts and cleanup. Reuse catalog definitions in service scenarios and diagnostic constructors beside their types. Remove the unused `BufferedTail` hook and its trait forwarding after confirming no producer in the harness. Verify injected faults, real shutdown draining, queued results and post-exit loss accounting. <!-- completed: 2026-12-18T22:00 -->
+- [x] In `src/runtime/observation.rs`, remove the test recorder’s unused pattern compiler, empty pattern and sensitive-rule lists and their branches from `NativeCapturePolicy` and `NativeCapturePort::project`. Keep mask validation and the fallible detector call. Replace text and field buffers with checked byte counts. Count one LF per unwrapped row only for the grid source limit. With a fixed clock, compare rectangular masks covering either half of a wide cell, grid and title withholding on layout mismatch, detector errors, wrapped rows at and over the byte limit, scratch and projected capacity, deadlines and serialized limits. <!-- completed: 2026-12-18T22:00 -->
 
 ### Step 8: Simplify CLI and installation paths
 
