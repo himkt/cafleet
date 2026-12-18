@@ -1364,8 +1364,8 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{assignment}: {error}"));
             let stored = storage::get_input(&fixture.conn, input.input_id)
                 .unwrap_or_else(|error| panic!("{assignment}: {}", error.message()));
-            let projected = stored.delivery();
-            assert_eq!(projected.to_json(), delivery, "{assignment}");
+            let projected = serde_json::to_value(stored.delivery()).unwrap();
+            assert_eq!(projected, delivery, "{assignment}");
             assert_eq!(stored.deferred_at.is_none(), !deferred, "{assignment}");
             assert_eq!(stored.defer_reason.is_none(), !deferred, "{assignment}");
         }

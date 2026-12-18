@@ -416,6 +416,14 @@ pub(crate) mod test_support {
     use clap::Parser;
     use clap::error::ErrorKind;
 
+    pub(crate) fn capture_output<T>(command: impl FnOnce() -> T) -> (T, String) {
+        CAPTURED_OUTPUT.with(|output| {
+            assert!(output.replace(Some(String::new())).is_none());
+            let result = command();
+            (result, output.take().expect("output capture is active"))
+        })
+    }
+
     pub(crate) fn run_cli(args: &[&str]) -> crate::error::Result<()> {
         super::run_args(
             std::iter::once("cafleet")

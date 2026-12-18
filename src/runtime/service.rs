@@ -6168,7 +6168,10 @@ mod tests {
                     .collect::<Vec<_>>();
                 assert_eq!(results.len(), 1, "{results:?}");
                 assert_eq!(results[0]["stage"], stage);
-                assert_eq!(results[0]["delivery"], row.delivery().to_json());
+                assert_eq!(
+                    results[0]["delivery"],
+                    serde_json::to_value(row.delivery()).unwrap()
+                );
                 assert_eq!(results[0]["cause"]["kind"].as_str(), cause);
                 assert_eq!(row.stop_cause.map(|c| c.as_str()), cause);
             }

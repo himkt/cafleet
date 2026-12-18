@@ -2861,15 +2861,18 @@ mod tests {
     }
     #[track_caller]
     fn decoded(value: &Value) -> InputControlRequest {
-        decode_input_request(&bytes(value))
-            .unwrap_or_else(|error| panic!("{value} decodes: {error}"))
+        match decode_service_request(&bytes(value)) {
+            Ok(ServiceControlRequest::Input(request)) => *request,
+            Ok(ServiceControlRequest::Lifecycle(_)) => panic!("{value} must route to input"),
+            Err(error) => panic!("{value} decodes: {error}"),
+        }
     }
     /// The decoder accepts `good` and refuses `bad`; a failure names the caller's line and the
     /// refused case's bytes.
     #[track_caller]
     fn rejection(good: &Value, bad: &[u8]) -> CafleetError {
         decoded(good);
-        match decode_input_request(bad) {
+        match decode_service_request(bad) {
             Err(error) => error,
             Ok(_) => panic!(
                 "invalid original request rejects: {}",
@@ -3020,10 +3023,6 @@ mod tests {
                     assert_eq!(evidence_ref, "fixture:settlement");
                 }
             }
-            assert!(matches!(
-                decode_service_request(&bytes(&value)).unwrap(),
-                ServiceControlRequest::Input(_)
-            ));
         }
         let identity = case.request("submit_prompt", None)["identity"].clone();
         for (kind, field) in [
@@ -3048,14 +3047,78 @@ mod tests {
     }
 
     #[test]
-    fn request_input_then_lifecycle_duplicate_kind_cannot_escape_strict_routing() {
-        let case = Case::new();
-        let good = case.request("submit_prompt", None);
-        decoded(&good);
-        let mut legacy = good.clone();
-        legacy["kind"] = json!("health");
-        assert!(decode_service_request(&prefix(&legacy, r#""kind":"submit_prompt","#)).is_err());
-        assert!(decode_service_request(&prefix(&good, r#""kind":"health","#)).is_err());
+    fn request_routing_preserves_peer_visible_diagnostics() {
+        let malformed = "malformed control request object";
+        let duplicate = "malformed or duplicate control JSON fields";
+        let version = "control frame requires integer protocol_version 1";
+        let cases = [
+            ("null", "null", malformed),
+            ("array", "[]", malformed),
+            ("scalar", "1", malformed),
+            (
+                "truncated",
+                r#"{"kind":"submit_prompt","literal":"PRIVATE""#,
+                malformed,
+            ),
+            ("trailing data", r#"{"kind":"health"} null"#, malformed),
+            (
+                "malformed after duplicate",
+                r#"{"x":1,"x":2,"y":}"#,
+                malformed,
+            ),
+            (
+                "nested duplicate",
+                r#"{"a":[{"x":"PRIVATE","x":1}]}"#,
+                duplicate,
+            ),
+            (
+                "input version",
+                r#"{"kind":"receipt","protocol_version":1.0}"#,
+                version,
+            ),
+            (
+                "lifecycle version",
+                r#"{"kind":"health","protocol_version":2}"#,
+                version,
+            ),
+            ("absent version", r#"{"kind":"health"}"#, version),
+            (
+                "unknown kind",
+                r#"{"kind":"PRIVATE","protocol_version":1}"#,
+                "invalid lifecycle control fields",
+            ),
+            (
+                "incomplete input",
+                r#"{"kind":"receipt","protocol_version":1}"#,
+                "invalid control fields",
+            ),
+        ];
+        for (name, raw, expected) in cases {
+            match decode_service_request(raw.as_bytes()) {
+                Err(error) => assert_eq!(error.message(), expected, "{name}"),
+                Ok(_) => panic!("{name} must be refused"),
+            }
+        }
+    }
+
+    #[test]
+    fn request_duplicate_kind_is_rejected_before_routing_in_both_orders() {
+        let input = Case::new().request("submit_prompt", None);
+        let health = json!({"protocol_version":1,"kind":"health","identity":input["identity"]});
+        let cases = [
+            ("input first", prefix(&health, r#""kind":"submit_prompt","#)),
+            ("lifecycle first", prefix(&input, r#""kind":"health","#)),
+        ];
+        for (name, raw) in cases {
+            match decode_service_request(&raw) {
+                Err(error) => assert_eq!(
+                    error.message(),
+                    "malformed or duplicate control JSON fields",
+                    "{name}"
+                ),
+                Ok(_) => panic!("{name} must be refused"),
+            }
+        }
     }
     #[test]
     fn request_every_envelope_and_operation_field_rejects_raw_duplication() {
@@ -3063,9 +3126,12 @@ mod tests {
         for (kind, action) in OPERATIONS {
             let good = case.request(kind, action);
             for field in good.as_object().unwrap().keys() {
-                let raw = duplicate(&good, field);
-                rejection(&good, &raw);
-                assert!(decode_service_request(&raw).is_err(), "{kind} {field}");
+                let error = rejection(&good, &duplicate(&good, field));
+                assert_eq!(
+                    error.message(),
+                    "malformed or duplicate control JSON fields",
+                    "{kind} {field}"
+                );
             }
         }
     }
@@ -3638,7 +3704,7 @@ mod tests {
             );
             assert!(actual.missing_evidence.is_empty());
             let encoded = encode_input_reply(Ok(&InputControlReply::Inspection(actual))).unwrap();
-            assert_frame(&encoded, &good);
+            assert_eq!(encoded, frame(&bytes(&good)), "supported={supported}");
             assert_eq!(
                 serde_json::from_slice::<Value>(body(&encoded)).unwrap()["result"]["request"]
                     ["supported_choices"]
@@ -3709,7 +3775,7 @@ mod tests {
         assert_eq!(actual.key, AnswerKey::Choice("decline".into()));
         let encoded =
             encode_input_reply(Ok(&InputControlReply::PermissionResponse(actual))).unwrap();
-        assert_frame(&encoded, &good);
+        assert_eq!(encoded, frame(&bytes(&good)));
         for (field, value) in [
             ("choice", json!("later")),
             ("choice", Value::Null),
@@ -4073,17 +4139,6 @@ mod tests {
         }
     }
 
-    /// The keys of `result[field]` in wire order; `serde_json`'s `preserve_order` keeps them.
-    fn result_keys(encoded: &[u8], field: &str) -> Vec<String> {
-        let value: Value = serde_json::from_slice(body(encoded)).unwrap();
-        value["result"][field]
-            .as_object()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect()
-    }
-
     #[test]
     fn reply_encoding_matches_independent_shapes_public_order_and_body_cap() {
         let case = Case::new();
@@ -4125,13 +4180,9 @@ mod tests {
         for (name, request, expected) in cases {
             let actual = decoded_reply(&expected, &request);
             let encoded = encode_input_reply(Ok(&actual)).unwrap();
-            assert_frame(&encoded, &expected);
+            assert_eq!(encoded, frame(&bytes(&expected)), "{name}");
             if request["kind"] == "permission_inspect" {
                 assert!(matches!(actual, InputControlReply::Inspection(_)), "{name}");
-                assert_eq!(result_keys(&encoded, "request"),"event_id,message_id,member_id,fleet_id,director_member_id,run_id,owner_epoch,interaction_id,episode_seq,classification,visibility,backend,native_version,answer_rule_id,answer_capability,capability_reason,supported_decisions,supported_choices,request_token,output_seq,evidence,missing_evidence".split(',').collect::<Vec<_>>(), "{name}");
-            }
-            if request["kind"] == "permission_respond" {
-                assert_eq!(result_keys(&encoded, "response"),"status,member_id,run_id,owner_epoch,interaction_id,event_id,decision,choice,stage,output_seq,reason".split(',').collect::<Vec<_>>(), "{name}");
             }
         }
         let expected = json!({"protocol_version":1,"error":"fixture failure"});
@@ -4208,7 +4259,7 @@ mod tests {
         }
 
         fn reject_decode(good: &Value, bad: &Value, label: &str) {
-            match decode_input_request(&bytes(bad)) {
+            match decode_service_request(&bytes(bad)) {
                 Err(error) => private_error(&error, good),
                 Ok(_) => panic!("owning identity schema rejects decode case: {label}"),
             }
@@ -4307,7 +4358,7 @@ mod tests {
                 reverse_bounds,
                 lexical_absolute,
             ] {
-                let decoded = decode_input_request(&bytes(&value)).unwrap();
+                let decoded = decoded(&value);
                 assert_eq!(
                     decoded.identity.database_identity_json,
                     value["identity"]["database_identity_json"]
