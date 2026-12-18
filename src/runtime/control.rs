@@ -1330,25 +1330,6 @@ pub(crate) fn probe_health(
     let reply = request(run, LifecycleRequest::health(run), deadline, clock)?;
     HealthSnapshot::decode(reply, run)
 }
-/// A doctor row's status, ordered by severity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum CheckStatus {
-    Ok,
-    Info,
-    Warn,
-    Error,
-}
-
-impl CheckStatus {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Ok => "ok",
-            Self::Info => "info",
-            Self::Warn => "warn",
-            Self::Error => "error",
-        }
-    }
-}
 
 #[cfg(test)]
 pub(crate) mod test_support {

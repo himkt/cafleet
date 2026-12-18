@@ -124,16 +124,13 @@ pub(crate) fn install_agent(
         paths.skills_dir.display()
     ))?;
     for (source, target) in &paths.presets {
-        let fail = |error: std::io::Error| {
+        let bytes = preset(source).expect("embedded preset exists");
+        replace_owned_file(target, bytes).map_err(|error| {
             CafleetError::App(format!(
                 "failed to install preset into {}: {error}",
                 target.display()
             ))
-        };
-        let bytes = preset(source).expect("embedded preset exists");
-        std::fs::create_dir_all(target.parent().expect("preset has a parent")).map_err(fail)?;
-        remove_existing_target(target).map_err(fail)?;
-        std::fs::write(target, bytes).map_err(fail)?;
+        })?;
         report(format!(
             "{}: installed preset (v{version}) -> {}",
             agent.name(),
@@ -152,6 +149,12 @@ pub(crate) fn install_agent(
     Ok(())
 }
 
+fn replace_owned_file(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    std::fs::create_dir_all(target.parent().expect("owned file has a parent"))?;
+    remove_existing_target(target)?;
+    std::fs::write(target, bytes)
+}
+
 fn extension_failure(target: &Path, cause: impl std::fmt::Display) -> CafleetError {
     CafleetError::App(format!(
         "failed to install extension into {}: {cause}",
@@ -164,11 +167,7 @@ fn install_file_extension(extension: &FileExtension) -> Result<Vec<PathBuf>, Caf
     let mut installed = Vec::new();
     for (relative, bytes) in embedded_extension(extension.prefix) {
         let target = extension.dir.join(relative);
-        let fail = |error: std::io::Error| extension_failure(&target, error);
-        std::fs::create_dir_all(target.parent().expect("extension file has a parent"))
-            .map_err(fail)?;
-        remove_existing_target(&target).map_err(fail)?;
-        std::fs::write(&target, bytes).map_err(fail)?;
+        replace_owned_file(&target, bytes).map_err(|error| extension_failure(&target, error))?;
         installed.push(target);
     }
     write_executable_record(&extension.dir.join(extension.record))?;
