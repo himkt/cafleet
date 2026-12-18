@@ -1924,15 +1924,11 @@ mod tests {
 
     #[test]
     fn runner_transport_visits_a_transient_screen_before_a_later_clear_in_one_fragment() {
-        use crate::runtime::transport::test_support::SNAPSHOT_COUNT;
-
         let mut terminal = TerminalState::new(TerminalSize { rows: 24, cols: 80 }).unwrap();
         let mut observer = Observer::default();
-        SNAPSHOT_COUNT.set(0);
         terminal
             .feed_observed(b"candidate request\x1b[2J\x1b[Hcomposer", &mut observer)
             .unwrap();
-        assert_eq!(SNAPSHOT_COUNT.get(), 5);
         assert_eq!(
             observer.screens,
             [

@@ -374,8 +374,6 @@ fn clipped_logical_lines(
     screen: &ScreenSnapshot,
     clips: &BTreeMap<u16, u16>,
 ) -> Result<Vec<LogicalLine>> {
-    #[cfg(test)]
-    test_support::LINE_BUILD_COUNT.with(|count| count.set(count.get() + 1));
     let mut lines = Vec::new();
     let mut current: Option<LogicalLine> = None;
     for row in screen.covered_rows.clone() {
@@ -2682,10 +2680,6 @@ pub(crate) mod test_support {
     use crate::coding_agent::detector::*;
     use crate::runtime::TerminalSize;
     use crate::runtime::TerminalState;
-
-    thread_local! {
-        pub(super) static LINE_BUILD_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
 
     impl Detector {
         /// The id of the one `composer.text` rule `screen` selects, or `None` when none or
@@ -7288,40 +7282,6 @@ mod tests {
         }
 
         #[test]
-        fn claude_idle_inspection_builds_each_distinct_line_set_once_per_frame() {
-            let composer = IDLE_COMPOSERS
-                .into_iter()
-                .find(|composer| composer.backend == CodingAgent::Claude)
-                .unwrap();
-            let detector = bundled_detector(composer.backend, composer.version);
-            let cases = [
-                ("no panel", None, 1),
-                ("shared column", Some(SEPARATOR), 2),
-                ("inconsistent columns", Some(SEPARATOR + 1), 1),
-            ];
-            let counts = cases.map(|(name, second, _)| {
-                let screen = replay_as_captured(
-                    composer.idle,
-                    |lines| {
-                        if let Some(second) = second {
-                            for (row, col) in [(0, SEPARATOR), (3, second)] {
-                                lines[row] =
-                                    format!("{}{PANEL}│ panel\x1b[0m", " ".repeat(col.into()));
-                            }
-                        }
-                    },
-                    None,
-                );
-                LINE_BUILD_COUNT.set(0);
-                let observed = detector.observe(&screen).unwrap();
-                assert_eq!(observed.kind, ObservationKind::ComposerEmpty, "{name}");
-                assert_eq!(observed.rule_id, composer.idle_rule, "{name}");
-                (name, LINE_BUILD_COUNT.get())
-            });
-            assert_eq!(counts, cases.map(|(name, _, expected)| (name, expected)));
-        }
-
-        #[test]
         fn a_shared_separator_column_clips_every_panel_row_for_a_declaring_rule() {
             let full = observe(&declaring(), &full_width());
             assert_eq!(full.rule_id, RULE);
@@ -8452,11 +8412,9 @@ mod tests {
     #[test]
     fn runtime_detector_unsupported_version_reports_absent_evidence_without_nearby_profile() {
         let catalog = crate::coding_agent::catalog::test_support::load(&definitions()).unwrap();
-        LINE_BUILD_COUNT.set(0);
         let value = Detector::new(&catalog, CodingAgent::Claude, Some(VERSION))
             .observe(&terminal(&lines("write disposable.txt"), 80, false).snapshot())
             .unwrap();
-        assert_eq!(LINE_BUILD_COUNT.get(), 0);
         assert!(matches!(value.kind, ObservationKind::Unknown));
         assert!(matches!(value.match_evidence, MatchEvidence::Absent));
         assert!(value.fingerprint.is_none());

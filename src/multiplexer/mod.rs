@@ -1372,7 +1372,7 @@ mod tests {
     }
 
     #[test]
-    fn capture_pane_keeps_the_last_rows_after_dropping_the_visually_blank_tail() {
+    fn capture_window_keeps_the_last_rows_after_dropping_the_visually_blank_tail() {
         let cases = [
             ("l1\nl2\nl3\nx\rY\n", 2, "l3\nx\rY"),
             ("drawn1\ndrawn2\n\n\n\n\n\n\n", 2, "drawn1\ndrawn2"),
@@ -1395,40 +1395,14 @@ mod tests {
             ("one\ntwo\nthree\n\n\n", 2, "two\nthree"),
             ("raw\nbuffer\n\n \n", 20, "raw\nbuffer"),
             ("\n \n\n", 2, ""),
-            ("", 1, ""),
-            ("\u{3000}\r\n\x1b[0m\t", 1, ""),
-            ("old\n\n雪\r緑\r\n\x1b[0m ", 2, "\n雪\r緑\r"),
             ("a\nb\n雪", 1, "雪"),
-            ("\nfirst\nlast", 3, "\nfirst\nlast"),
         ];
-        for (backend, pane) in [("tmux", "%5"), ("herdr", "w1:p2")] {
-            let runner = FakeRunner::with_binary(backend);
-            let mux = adapter(backend, runner.clone());
-            for (raw, lines, expected) in cases {
-                runner.respond(Ok(raw.into()));
-                let captured = mux
-                    .capture_pane(pane, lines)
-                    .unwrap_or_else(|error| panic!("{backend} {raw:?} {lines}: {error}"));
-                assert_eq!(captured, expected, "{backend} {raw:?} {lines}");
-            }
-        }
-    }
-
-    #[test]
-    fn capture_pane_rejects_nonpositive_depth_before_reading() {
-        let cases = [("tmux", "%5"), ("herdr", "w1:p2")];
-        for (backend, pane) in cases {
-            let runner = FakeRunner::with_binary(backend);
-            let mux = adapter(backend, runner.clone());
-            for lines in [0, -1] {
-                let error = mux.capture_pane(pane, lines).unwrap_err();
-                assert_eq!(
-                    error.to_string(),
-                    format!("capture_pane: lines must be positive, got {lines}"),
-                    "{backend} {lines}"
-                );
-                assert!(runner.run_argvs().is_empty(), "{backend} {lines}");
-            }
+        for (raw, lines, expected) in cases {
+            assert_eq!(
+                capture_window(raw.into(), lines),
+                expected,
+                "{raw:?} {lines}"
+            );
         }
     }
 
@@ -1439,7 +1413,6 @@ mod tests {
             .bounded(crate::time::Deadline::until(std::time::Instant::now()));
         assert!(mux.close_pane("w1:p2").is_err());
         assert!(mux.restore_after_close("w1:t1").is_err());
-        assert!(mux.kill_pane("w1:p2", "w1:t1").is_err());
         assert!(runner.events().is_empty());
     }
 

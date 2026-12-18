@@ -663,14 +663,13 @@ mod tests {
                 Deadline::new(),
                 |_| {
                     Ok((
-                        placement.clone(),
+                        (),
                         vec![(member, placement.clone()), (member + 1, placement.clone())],
                     ))
                 },
-                |_, snapshot: &Placement| {
-                    assert_eq!(snapshot, &placement);
+                |_, _| {
                     assert!(
-                        PaneLock::try_acquire(&fixture.settings.database_url, snapshot)
+                        PaneLock::try_acquire(&fixture.settings.database_url, &placement)
                             .unwrap()
                             .is_none()
                     );

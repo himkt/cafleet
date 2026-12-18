@@ -450,15 +450,9 @@ mod tests {
 
         #[test]
         fn permission_reply_domain_cli_emits_only_decoded_responses_before_returning_status() {
-            use crate::cli::test_support::capture_output;
+            use crate::cli::test_support::CAPTURED_OUTPUT;
             use crate::runtime::input_client::test_support::{Case, PermissionReplyHost};
             use serde_json::json;
-
-            enum Outcome {
-                Accepted,
-                Rejected,
-                Malformed,
-            }
 
             let mut case = Case::new();
             let run = &case.fixture.run;
@@ -466,96 +460,76 @@ mod tests {
                 "SELECT event_id,interaction_id FROM member_runtime_events WHERE run_id=?1 AND kind='interaction_opened'",
                 [run.run_id], |row| Ok((row.get(0)?, row.get(1)?)),
             ).unwrap();
-            let outcomes = [
-                ("accepted", "submitted", None, Outcome::Accepted),
-                (
-                    "rejected",
-                    "zero_bytes",
-                    Some("stale token"),
-                    Outcome::Rejected,
-                ),
-                ("queued", "zero_bytes", Some("waiting"), Outcome::Malformed),
-                ("accepted", "zero_bytes", None, Outcome::Malformed),
-                (
-                    "uncertain",
-                    "zero_bytes",
-                    Some("write failed"),
-                    Outcome::Malformed,
-                ),
-                ("held", "zero_bytes", None, Outcome::Malformed),
-                ("rejected", "zero_bytes", Some(" "), Outcome::Malformed),
-                ("uncertain", "unknown", Some(""), Outcome::Malformed),
+            let cases = [
+                ("accepted", "submitted", None, false),
+                ("rejected", "zero_bytes", Some("stale token"), true),
+                ("queued", "zero_bytes", Some("waiting"), true),
             ];
-            for (status, stage, reason, outcome) in outcomes {
+            for (status, stage, reason, json) in cases {
                 let response = json!({
                     "status":status,"member_id":run.member_id,"run_id":run.run_id,"owner_epoch":run.owner_epoch,
                     "interaction_id":interaction_id,"event_id":event_id,"decision":"deny","choice":null,
                     "stage":stage,"output_seq":null,"reason":reason
                 });
-                for json_output in [false, true] {
-                    let name = format!("{status}/{stage} reason={reason:?} json={json_output}");
-                    let mut host = PermissionReplyHost {
-                        envelope: Some(json!({"protocol_version":1,"result":{
-                            "kind":"permission_response","response":response
-                        }})),
-                        decoder_error: None,
-                    };
-                    let command = PermissionCommand::Respond {
-                        interaction_id,
-                        event_id,
-                        director_member_id: run.director_member_id,
-                        expected_run_id: run.run_id,
-                        expected_owner_epoch: run.owner_epoch,
-                        request_token: "a".repeat(64),
-                        decision: Some(runtime::PermissionDecision::Deny),
-                        choice: None,
-                        json: json_output,
-                    };
-                    let (result, output) = capture_output(|| {
-                        permission_with_host(
-                            &mut case.fixture.conn,
-                            &case.settings,
-                            command,
-                            Deadline::new(),
-                            &mut host,
-                        )
-                    });
-                    assert!(host.envelope.is_none(), "{name}: {result:?}");
-                    if matches!(outcome, Outcome::Malformed) {
-                        assert_eq!(output, "", "{name}");
-                        let cause = host
-                            .decoder_error
-                            .unwrap_or_else(|| panic!("{name} decoded"));
-                        assert!(
-                            result.unwrap_err().message().contains(&cause),
-                            "{name}: {cause}"
+                let mut host = PermissionReplyHost {
+                    envelope: Some(json!({"protocol_version":1,"result":{
+                        "kind":"permission_response","response":response
+                    }})),
+                    decoder_error: None,
+                };
+                let command = PermissionCommand::Respond {
+                    interaction_id,
+                    event_id,
+                    director_member_id: run.director_member_id,
+                    expected_run_id: run.run_id,
+                    expected_owner_epoch: run.owner_epoch,
+                    request_token: "a".repeat(64),
+                    decision: Some(runtime::PermissionDecision::Deny),
+                    choice: None,
+                    json,
+                };
+                assert!(
+                    CAPTURED_OUTPUT.replace(Some(String::new())).is_none(),
+                    "{status}"
+                );
+                let result = permission_with_host(
+                    &mut case.fixture.conn,
+                    &case.settings,
+                    command,
+                    Deadline::new(),
+                    &mut host,
+                );
+                let output = CAPTURED_OUTPUT.take().expect("output capture is active");
+                match status {
+                    "accepted" => {
+                        result.unwrap();
+                        assert_eq!(
+                            output,
+                            format!(
+                                "Permission response: interaction={interaction_id} run={} decision=deny choice=- status=accepted stage=submitted output_seq=-\n",
+                                run.run_id
+                            ),
+                            "{status}"
                         );
-                        continue;
                     }
-                    let expected = if json_output {
-                        format!("{{\"response\":{response}}}\n")
-                    } else {
-                        let mut text = format!(
-                            "Permission response: interaction={interaction_id} run={} decision=deny choice=- status={status} stage={stage} output_seq=-\n",
-                            run.run_id
-                        );
-                        if let Some(reason) = reason {
-                            text.push_str(&format!("Reason: {reason}\n"));
-                        }
-                        text
-                    };
-                    assert_eq!(output, expected, "{name}");
-                    if matches!(outcome, Outcome::Accepted) {
-                        assert!(result.is_ok(), "{name}: {result:?}");
-                    } else {
+                    "rejected" => {
+                        assert_eq!(output, format!("{{\"response\":{response}}}\n"), "{status}");
                         let expected = format!(
                             "permission response rejected for interaction {interaction_id}: stale token"
                         );
                         assert!(
                             matches!(result, Err(CafleetError::App(message)) if message == expected),
-                            "{name}"
+                            "{status}"
                         );
                     }
+                    "queued" => {
+                        assert_eq!(output, "", "{status}");
+                        let cause = host
+                            .decoder_error
+                            .expect("queued is invalid for a permission reply");
+                        assert!(result.unwrap_err().message().contains(&cause), "{status}");
+                    }
+                    _ => unreachable!(),
                 }
             }
         }

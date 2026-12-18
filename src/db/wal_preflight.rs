@@ -410,31 +410,3 @@ impl<'a> DatabaseFile<'a> {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::db::test_support::{PriorVersionWal, wal_snapshot};
-
-    #[test]
-    fn missing_shm_reads_the_wal_only_version_without_changing_the_source() {
-        let original = PriorVersionWal::new();
-        let [(_, main), (_, wal), _] = wal_snapshot(&original.path);
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("missing-shm.db");
-        let wal_path = sidecar(&path, "-wal");
-        fs::write(&path, &main).unwrap();
-        fs::write(&wal_path, &wal).unwrap();
-        let source = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-        let result = classify(
-            &source,
-            path.to_str().unwrap(),
-            Deadline::inherited_or_new(),
-        );
-        assert_eq!(result.unwrap(), Some(Classification::Incompatible));
-        drop(source);
-        assert!(!sidecar(&path, "-shm").try_exists().unwrap());
-        assert!(fs::read(path).unwrap() == main);
-        assert!(fs::read(wal_path).unwrap() == wal);
-    }
-}

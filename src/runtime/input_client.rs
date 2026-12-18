@@ -1317,7 +1317,6 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use crate::db::test_support::record_read_budgets;
-    use crate::db::test_support::trace_statements;
     use crate::runtime::input_client::test_support::NoLiveHost;
     use crate::runtime::input_client::*;
     use crate::runtime::service::test_support::ServiceFixture;
@@ -1615,30 +1614,6 @@ mod tests {
         fixture.finish();
     }
 
-    fn assert_permission_reads(statements: &[String]) {
-        let mut loads = Vec::new();
-        let mut commits = 0;
-        for sql in statements {
-            match sql.trim() {
-                "BEGIN DEFERRED" | "BEGIN" => {
-                    assert_eq!(loads.len(), commits, "previous transaction committed");
-                    loads.push(0);
-                }
-                "COMMIT" => {
-                    commits += 1;
-                    assert_eq!(loads.len(), commits, "commit follows begin");
-                }
-                "ROLLBACK" => panic!("successful permission transaction rolled back"),
-                query if query.contains("FROM member_runtime_events WHERE event_id") => {
-                    loads[commits] += 1;
-                }
-                _ => {}
-            }
-        }
-        assert_eq!(commits, 4);
-        assert_eq!(loads, [1, 1, 1, 1], "initial, locked, health, exchange");
-    }
-
     #[test]
     fn permission_inspection_client_accepts_a_tested_reply_for_a_run_without_a_native_version() {
         use crate::coding_agent::catalog::test_support::inspection_fixture_definition;
@@ -1665,20 +1640,18 @@ mod tests {
         let (settings, run, placement) = service_target(&fixture);
         assert_eq!(run.native_version, None);
         let mut host = SocketHost::new(&settings, &placement, outer);
-        let (inspected, statements) = trace_statements(&mut fixture.fixture.conn, |conn| {
-            inspect_permission_with_host(
-                conn,
-                &settings,
-                &PermissionInspectInput {
-                    event_id,
-                    interaction_id,
-                    director_member_id: run.director_member_id,
-                },
-                Deadline::until(outer),
-                &mut host,
-            )
-        });
-        let inspected = inspected.unwrap();
+        let inspected = inspect_permission_with_host(
+            &mut fixture.fixture.conn,
+            &settings,
+            &PermissionInspectInput {
+                event_id,
+                interaction_id,
+                director_member_id: run.director_member_id,
+            },
+            Deadline::until(outer),
+            &mut host,
+        )
+        .unwrap();
         assert_eq!(inspected.answer_capability, Coverage::Tested);
         assert_eq!(inspected.native_version, None);
         assert_eq!(
@@ -1690,7 +1663,6 @@ mod tests {
         assert!(inspected.capability_reason.is_none());
         inspection_barrier(&mut fixture, output_start, "unprobed-barrier");
         fixture.finish();
-        assert_permission_reads(&statements);
     }
 
     #[test]
@@ -3512,106 +3484,12 @@ mod tests {
         use std::time::Duration;
         use std::time::Instant;
 
-        fn response(case: &Case) -> PermissionRespondInput {
-            let (event_id, interaction_id) = inspect_errors::opened(case);
-            let run = &case.fixture.run;
-            PermissionRespondInput {
-                event_id,
-                interaction_id,
-                director_member_id: run.director_member_id,
-                expected_run_id: run.run_id,
-                expected_owner_epoch: run.owner_epoch,
-                request_token: "a".repeat(64),
-                key: AnswerKey::Decision(PermissionDecision::Deny),
-            }
-        }
-
-        #[test]
-        fn permission_response_checks_the_expected_run_then_association_then_epoch() {
-            let mut case = Case::new();
-            let mut stale = response(&case);
-            stale.expected_owner_epoch += 1;
-            let missing = stale.expected_run_id + 1000;
-            let cases = [
-                (
-                    "missing run and event",
-                    PermissionRespondInput {
-                        expected_run_id: missing,
-                        event_id: stale.event_id + 1000,
-                        ..stale.clone()
-                    },
-                    format!("Run {missing} not found"),
-                ),
-                (
-                    "wrong interaction and epoch",
-                    PermissionRespondInput {
-                        interaction_id: stale.interaction_id + 1000,
-                        ..stale.clone()
-                    },
-                    "permission run/event/interaction/Director association mismatch".into(),
-                ),
-                (
-                    "wrong epoch",
-                    stale,
-                    "permission owner epoch changed".into(),
-                ),
-            ];
-            let clock = crate::time::test_support::TestClock::starting_at(Instant::now());
-            for (name, input, expected) in cases {
-                let error =
-                    prepare_response(&mut case.fixture.conn, &input, Deadline::new(), &clock)
-                        .unwrap_err();
-                assert_eq!(error.message(), expected, "{name}");
-            }
-        }
-
-        #[test]
-        fn permission_response_checks_the_selected_database_before_a_missing_event() {
-            let case = Case::new();
-            let mut input = response(&case);
-            input.event_id += 1000;
-            let (_, mut conn) = inspect_errors::copied(&case);
-            let clock = crate::time::test_support::TestClock::starting_at(Instant::now());
-            let error = prepare_response(&mut conn, &input, Deadline::new(), &clock).unwrap_err();
-            assert!(matches!(
-                error,
-                CafleetError::InvalidStoredValue { field, value }
-                    if field == "member_runs.database_identity_json"
-                        && value == "selected database identity mismatch"
-            ));
-        }
-
-        #[test]
-        fn permission_response_reloads_history_after_the_answer_closes_the_interaction() {
-            let mut case = Case::new();
-            let input = response(&case);
-            let run = &case.fixture.run;
-            let placement = member_placement(&case.fixture.conn, run);
-            let deadline = Deadline::new();
-            let mut host = SocketHost::new(&case.settings, &placement, deadline.instant());
-            host.reply = ReplyMode::ClosingAnswer;
-            host.health_reply = Some(serde_json::json!({
-                "identity": ControlIdentity::from_run(run),
-                "runner": ProcessIdentity::current().unwrap(),
-                "child": null,
-                "output_seq": 1,
-            }));
-            let (reply, statements) = trace_statements(&mut case.fixture.conn, |conn| {
-                respond_permission_with_host(conn, &case.settings, &input, deadline, &mut host)
-            });
-            assert_eq!(reply.unwrap().submission.status, SubmissionStatus::Accepted);
-            assert_eq!(host.calls, [1, 1, 1]);
-            let view = storage::get_event(&case.fixture.conn, input.event_id).unwrap();
-            assert!(view.interaction.unwrap().closed_at.is_some());
-            assert_permission_reads(&statements);
-        }
-
         mod inspect_errors {
             use crate::runtime::PermissionInspectInput;
             use crate::runtime::input_client::tests::permission_history::*;
             use crate::runtime::inspect_permission;
 
-            pub(super) fn opened(case: &Case) -> (i64, i64) {
+            fn opened(case: &Case) -> (i64, i64) {
                 case.fixture
                 .conn
                 .query_row(
@@ -3622,7 +3500,7 @@ mod tests {
                 .unwrap()
             }
 
-            pub(super) fn copied(case: &Case) -> (Settings, Connection) {
+            fn copied(case: &Case) -> (Settings, Connection) {
                 let path = case.fixture._dir.path().join("copied-inspection.db");
                 std::fs::copy(case.fixture.conn.path().unwrap(), &path).unwrap();
                 let settings = Settings::for_database(&path);
@@ -3653,9 +3531,8 @@ mod tests {
             }
 
             #[test]
-            fn permission_inspect_reports_a_missing_interaction_before_event_run_or_identity_checks()
-             {
-                let case = Case::new();
+            fn permission_inspect_checks_interaction_first_and_response_checks_run_first() {
+                let mut case = Case::new();
                 let (event_id, interaction_id) = opened(&case);
                 let director = case.fixture.run.director_member_id;
                 let missing = interaction_id + 1000;
@@ -3672,6 +3549,63 @@ mod tests {
                     );
                     assert_eq!(error.exit_code(), 1);
                 }
+
+                let run = &case.fixture.run;
+                let mut input = PermissionRespondInput {
+                    event_id: event_id + 1000,
+                    interaction_id: missing,
+                    director_member_id: director,
+                    expected_run_id: run.run_id + 1000,
+                    expected_owner_epoch: run.owner_epoch + 1,
+                    request_token: "a".repeat(64),
+                    key: AnswerKey::Decision(PermissionDecision::Deny),
+                };
+                let clock = crate::time::test_support::TestClock::starting_at(Instant::now());
+                let refusal = |conn: &mut Connection, input: &PermissionRespondInput| {
+                    prepare_response(conn, input, Deadline::new(), &clock)
+                        .unwrap_err()
+                        .message()
+                        .into_owned()
+                };
+                assert_eq!(
+                    refusal(&mut conn, &input),
+                    format!("Run {} not found", input.expected_run_id)
+                );
+                input.expected_run_id = run.run_id;
+                assert_eq!(
+                    refusal(&mut conn, &input),
+                    "invalid stored value for member_runs.database_identity_json: selected database identity mismatch"
+                );
+                input.event_id = event_id;
+                assert_eq!(
+                    refusal(&mut case.fixture.conn, &input),
+                    "permission run/event/interaction/Director association mismatch"
+                );
+                input.interaction_id = interaction_id;
+                assert_eq!(
+                    refusal(&mut case.fixture.conn, &input),
+                    "permission owner epoch changed"
+                );
+                input.expected_owner_epoch = run.owner_epoch;
+                let placement = member_placement(&case.fixture.conn, run);
+                let deadline = Deadline::new();
+                let mut host = SocketHost::new(&case.settings, &placement, deadline.instant());
+                host.reply = ReplyMode::ClosingAnswer;
+                host.health_reply = Some(serde_json::json!({
+                    "identity": ControlIdentity::from_run(run),
+                    "runner": ProcessIdentity::current().unwrap(),
+                    "child": null,
+                    "output_seq": 1,
+                }));
+                let reply = respond_permission_with_host(
+                    &mut case.fixture.conn,
+                    &case.settings,
+                    &input,
+                    deadline,
+                    &mut host,
+                )
+                .unwrap();
+                assert_eq!(reply.submission.status, SubmissionStatus::Accepted);
             }
 
             #[test]

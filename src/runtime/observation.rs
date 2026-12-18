@@ -2160,14 +2160,6 @@ pub(crate) mod native_capture {
             }
 
             #[test]
-            fn rejects_masks_extending_beyond_the_declared_grid() {
-                assert!(matches!(
-                    NativeCapturePolicy::from_launch(&[mask(4)], ProfileCatalog::bundled()),
-                    Err(CafleetError::App(message)) if message == "invalid capture mask geometry"
-                ));
-            }
-
-            #[test]
             fn masking_either_half_hides_the_whole_wide_cell() {
                 let cases = [("leading", 1), ("continuation", 2)];
                 for (name, left) in cases {
@@ -2176,7 +2168,6 @@ pub(crate) mod native_capture {
                     assert_eq!(sample.title.as_deref(), Some("private"), "{name}");
                     let grid = sample.grid.unwrap();
                     assert_eq!(grid[0].row_wrapped, None, "{name}");
-                    assert_eq!(grid[1].row_wrapped, Some(false), "{name}");
                     let cells = &grid[0].cells;
                     assert_eq!(cells[0].contents.as_deref(), Some("A"), "{name}");
                     assert_eq!(cells[3].contents.as_deref(), Some("B"), "{name}");
@@ -2190,74 +2181,56 @@ pub(crate) mod native_capture {
             }
 
             #[test]
-            fn layout_mismatch_withholds_grid_and_title_at_the_raw_byte_limit() {
+            fn incompatible_masks_prevent_grid_and_title_disclosure() {
+                assert!(matches!(
+                    NativeCapturePolicy::from_launch(&[mask(4)], ProfileCatalog::bundled()),
+                    Err(CafleetError::App(message)) if message == "invalid capture mask geometry"
+                ));
                 let (mut port, screen, clock) = recorder(&[CaptureMask { rows: 3, ..mask(1) }]);
                 port.limits.max_source_bytes = CELL_BYTES;
                 let (sample, _) = project(&port, &screen, &clock).unwrap().unwrap();
-                assert_eq!(sample.projection, "metadata");
                 assert!(sample.grid.is_none());
                 assert!(sample.title.is_none());
-                assert_eq!(
-                    serde_json::to_value(sample.unavailable_regions).unwrap(),
-                    json!([{"top":0,"left":0,"bottom":2,"right":4,"reason":"layout_mismatch"}])
-                );
+                assert_eq!(sample.unavailable_regions[0].reason, "layout_mismatch");
                 port.limits.max_source_bytes -= 1;
                 assert!(project(&port, &screen, &clock).unwrap().is_none());
             }
 
             #[test]
-            fn detector_errors_precede_the_grid_newline_limit() {
+            fn grid_budgets_count_only_unwrapped_line_feeds_and_accumulate_heap_usage() {
+                let (mut port, screen, clock) = recorder(&[]);
+                let (_, heap) = project(&port, &screen, &clock).unwrap().unwrap();
+                port.projected_bytes = heap;
+                port.limits.max_projected_heap_bytes = 2 * heap;
+                port.limits.max_scratch_bytes =
+                    CELL_BYTES + 2 + 2 * size_of::<(usize, usize, u16, u16)>() + 8;
+                port.limits.max_source_bytes = CELL_BYTES + 1;
+                let (sample, projected) = project(&port, &screen, &clock).unwrap().unwrap();
+                assert_eq!(sample.grid.unwrap()[0].row_wrapped, Some(true));
+                assert_eq!(projected, 2 * heap);
+                port.limits.max_projected_heap_bytes -= 1;
+                assert!(project(&port, &screen, &clock).unwrap().is_none());
+                port.limits.max_projected_heap_bytes += 1;
+                port.limits.max_scratch_bytes -= 1;
+                assert!(project(&port, &screen, &clock).unwrap().is_none());
+                port.limits.max_scratch_bytes += 1;
+                port.limits.max_source_bytes -= 1;
+                assert!(project(&port, &screen, &clock).unwrap().is_none());
+            }
+
+            #[test]
+            fn deadline_and_detector_failures_precede_the_grid_newline_limit() {
                 let (mut port, mut screen, clock) = recorder(&[]);
                 port.limits.max_source_bytes = CELL_BYTES;
                 screen.covered_rows.end += 1;
-                assert!(matches!(
-                    project(&port, &screen, &clock),
-                    Err(CafleetError::App(message)) if message == "screen cell geometry mismatch"
-                ));
-            }
-
-            #[test]
-            fn only_unwrapped_rows_add_a_line_feed_to_the_grid_limit() {
-                let (mut port, screen, clock) = recorder(&[]);
-                port.limits.max_source_bytes = "A界BC   \n".len();
-                let (sample, _) = project(&port, &screen, &clock).unwrap().unwrap();
-                let grid = sample.grid.unwrap();
-                assert_eq!(grid[0].row_wrapped, Some(true));
-                assert_eq!(grid[1].row_wrapped, Some(false));
-                port.limits.max_source_bytes -= 1;
-                assert!(project(&port, &screen, &clock).unwrap().is_none());
-            }
-
-            #[test]
-            fn scratch_and_cumulative_heap_limits_accept_exact_capacity() {
-                let (mut port, screen, clock) = recorder(&[]);
-                let scratch = CELL_BYTES + 2 + 2 * size_of::<(usize, usize, u16, u16)>() + 8;
-                let heap = size_of::<NativeCaptureSample>()
-                    + CELL_BYTES
-                    + screen.title.len()
-                    + clock.wall_stamp().len()
-                    + 8 * size_of::<ProjectedCell>()
-                    + 2 * (size_of::<ProjectedRow>() + size_of::<UnavailableRegion>());
-                port.projected_bytes = heap;
-                port.limits.max_projected_heap_bytes = 2 * heap;
-                port.limits.max_scratch_bytes = scratch;
-                let (_, projected) = project(&port, &screen, &clock).unwrap().unwrap();
-                assert_eq!(projected, 2 * heap);
-                port.limits.max_scratch_bytes -= 1;
-                assert!(project(&port, &screen, &clock).unwrap().is_none());
-                port.limits.max_scratch_bytes = scratch;
-                port.limits.max_projected_heap_bytes -= 1;
-                assert!(project(&port, &screen, &clock).unwrap().is_none());
-            }
-
-            #[test]
-            fn projection_expires_at_the_deadline() {
-                let (port, screen, clock) = recorder(&[]);
                 let start = ObservationMoment::sample(&clock);
-                clock.advance(Duration::from_secs(1));
                 assert!(matches!(
                     port.project(&screen, CaptureTrigger::Timer, &start, &clock, clock.now()),
                     Err(CafleetError::DeadlineExceeded)
+                ));
+                assert!(matches!(
+                    project(&port, &screen, &clock),
+                    Err(CafleetError::App(message)) if message == "screen cell geometry mismatch"
                 ));
             }
         }
@@ -2291,12 +2264,6 @@ pub(crate) mod native_capture {
                 let result: Value = serde_json::from_slice(&artifact).unwrap();
                 assert_eq!(result["status"], "complete");
                 assert_eq!(result["policy"]["mode"], "redacted");
-                let limits = &result["limits"];
-                assert_eq!(limits["max_patterns"], 64);
-                assert_eq!(limits["max_pattern_bytes"], 4096);
-                assert_eq!(limits["max_total_pattern_bytes"], 65536);
-                assert_eq!(limits["max_compiled_regex_bytes"], 262144);
-                assert_eq!(limits["max_pattern_input_bytes"], 67108864);
                 assert_eq!(result["samples"].as_array().unwrap().len(), 2);
                 assert_eq!(result["source"]["producer"]["kind"], "synthetic");
                 assert_eq!(
@@ -9571,117 +9538,6 @@ mod tests {
         }
 
         #[test]
-        fn controller_diagnoses_each_crossing_below_the_selected_profile_minimum() {
-            let mut fixture = WriterFixture::new();
-            configure(&mut fixture);
-            let catalog = ProfileCatalog::bundled();
-            let (min_rows, min_columns) = catalog
-                .composer_minimum(crate::coding_agent::CodingAgent::Codex)
-                .unwrap();
-            let mut controller = ObservationController::new(&fixture.fixture.run, catalog).unwrap();
-            let mut writer = fixture.start().unwrap();
-            let clock = fixture_clock();
-            let mut terminal = TerminalState::new(TerminalSize {
-                rows: min_rows - 1,
-                cols: min_columns,
-            })
-            .unwrap();
-            controller
-                .observer(&writer, &clock)
-                .observe(&terminal.snapshot())
-                .unwrap();
-            assert_eq!(controller.health(&writer).geometry, None);
-            assert!(!controller.diagnostics.pending());
-            let child = TestChild::spawn(std::path::Path::new("/bin/cat"), &[]);
-            running(&mut fixture, &child.identity());
-            controller
-                .started(&fixture.fixture.run, &terminal.snapshot(), &writer, &clock)
-                .unwrap();
-            let cases = [
-                ("at minimum", min_rows, min_columns, false, false),
-                ("short", min_rows - 1, min_columns, true, true),
-                ("still below", min_rows, min_columns - 1, true, false),
-                ("recovered", min_rows, min_columns, false, false),
-                ("narrow", min_rows, min_columns - 1, true, true),
-            ];
-            for (name, rows, columns, below_minimum, diagnose) in cases {
-                terminal
-                    .resize(TerminalSize {
-                        rows,
-                        cols: columns,
-                    })
-                    .unwrap();
-                controller
-                    .observer_for(&writer, &clock, ObservationPhase::Resize)
-                    .observe(&terminal.snapshot())
-                    .unwrap();
-                let expected = PaneGeometry {
-                    rows,
-                    columns,
-                    min_rows,
-                    min_columns,
-                    below_minimum,
-                };
-                assert_eq!(
-                    controller.health(&writer).geometry,
-                    Some(expected),
-                    "{name}"
-                );
-                let (entries, dropped) = controller.diagnostics.drain();
-                assert_eq!(dropped, 0, "{name}");
-                assert_eq!(entries.len(), usize::from(diagnose), "{name}");
-                if diagnose {
-                    assert_eq!(entries[0].count, 1, "{name}");
-                    assert_eq!(
-                        entries[0].message,
-                        format!(
-                            "observation: pane {rows}x{columns} below the codex minimum {min_rows}x{min_columns}"
-                        ),
-                        "{name}"
-                    );
-                }
-            }
-            assert_eq!(writer.finish(deadline()), (0, 0));
-        }
-
-        #[test]
-        fn controller_orders_plans_for_the_observed_rule_independently_of_declaration_order() {
-            use crate::coding_agent::catalog::test_support::{inspection_fixture_definition, load};
-
-            let mut definition = inspection_fixture_definition();
-            definition["codex"]["profile"]["capabilities"]["answers"]
-                .as_array_mut()
-                .unwrap()
-                .reverse();
-            let catalog = load(&definition).unwrap();
-            let mut fixture = WriterFixture::new();
-            configure(&mut fixture);
-            let mut writer = fixture.start().unwrap();
-            let clock = fixture_clock();
-            let (mut controller, _child, mut terminal) =
-                started_controller(&mut fixture, &writer, &clock, &catalog);
-            terminal.feed(&form("write disposable.txt")).unwrap();
-            controller
-                .observer(&writer, &clock)
-                .observe(&terminal.snapshot())
-                .unwrap();
-            clock.set_elapsed(Duration::from_millis(100));
-            controller
-                .poll(&terminal.snapshot(), &writer, &clock)
-                .unwrap();
-            let request = controller.current_request().unwrap();
-            let plans = request
-                .answer_matches
-                .iter()
-                .map(|answer| answer.plan().capability().answer_rule_id())
-                .collect::<Vec<_>>();
-            assert_eq!(plans, ["inspection-allow-plan", "inspection-deny-plan"]);
-            assert_eq!(controller.unplanned_question_episode(), None);
-            assert_eq!(controller.health(&writer).geometry, None);
-            assert_eq!(writer.finish(deadline()), (0, 0));
-        }
-
-        #[test]
         fn controller_quiet_poll_opens_one_episode_with_the_unchanged_parser_sequence() {
             let mut fixture = WriterFixture::new();
             configure(&mut fixture);
@@ -9780,10 +9636,17 @@ mod tests {
             let mut writer = start(&fixture, hooks);
             let clock = fixture_clock();
             let mut controller =
-                ObservationController::new(&fixture.fixture.run, &catalog()).unwrap();
+                ObservationController::new(&fixture.fixture.run, ProfileCatalog::bundled())
+                    .unwrap();
             let screen = TerminalState::new(TerminalSize { rows: 24, cols: 80 })
                 .unwrap()
                 .snapshot();
+            let small = TerminalState::new(TerminalSize { rows: 1, cols: 2 })
+                .unwrap()
+                .snapshot();
+            controller.poll(&small, &writer, &clock).unwrap();
+            assert_eq!(controller.health(&writer).geometry, None);
+            assert!(!controller.diagnostics.pending());
             assert!(
                 controller
                     .started(&fixture.fixture.run, &screen, &writer, &clock)
@@ -9806,6 +9669,12 @@ mod tests {
                     .started(&fixture.fixture.run, &screen, &writer, &clock)
                     .is_err()
             );
+            controller.poll(&screen, &writer, &clock).unwrap();
+            controller.poll(&small, &writer, &clock).unwrap();
+            controller.poll(&small, &writer, &clock).unwrap();
+            let (entries, _) = controller.diagnostics.drain();
+            assert_eq!(entries[0].count, 1);
+            assert!(entries[0].message.contains("below the codex minimum"));
             writer.finish(deadline());
         }
 

@@ -628,7 +628,7 @@ pub(crate) mod test_support {
 
     pub(crate) fn trace_statements<T>(
         conn: &mut Connection,
-        operation: impl FnOnce(&mut Connection) -> T,
+        operation: impl FnOnce(&Connection) -> T,
     ) -> (T, Vec<String>) {
         use rusqlite::trace::{TraceEvent, TraceEventCodes};
         let statements = Arc::new(Mutex::new(Vec::new()));
@@ -649,18 +649,6 @@ pub(crate) mod test_support {
             result,
             Arc::try_unwrap(statements).unwrap().into_inner().unwrap(),
         )
-    }
-
-    pub(crate) fn immediate_transaction<'a>(statements: &'a [String], end: &str) -> &'a [String] {
-        let mut boundaries = statements.iter().enumerate().filter(|(_, sql)| {
-            sql.starts_with("BEGIN") || matches!(sql.as_str(), "COMMIT" | "ROLLBACK")
-        });
-        let (first, begin) = boundaries.next().expect("transaction start");
-        let (last, finish) = boundaries.next().expect("transaction end");
-        assert_eq!(begin, "BEGIN IMMEDIATE", "{statements:?}");
-        assert_eq!(finish, end, "{statements:?}");
-        assert!(boundaries.next().is_none(), "{statements:?}");
-        &statements[first + 1..last]
     }
 
     pub(crate) fn table_rows(conn: &Connection, sql: &str) -> Vec<Vec<Value>> {
@@ -825,7 +813,7 @@ pub(crate) mod test_support {
         }
     }
 
-    pub(super) fn wal_snapshot(database: &Path) -> [(PathBuf, Vec<u8>); 3] {
+    fn wal_snapshot(database: &Path) -> [(PathBuf, Vec<u8>); 3] {
         ["", "-wal", "-shm"].map(|suffix| {
             let path = PathBuf::from(format!("{}{suffix}", database.display()));
             let bytes = std::fs::read(&path).unwrap();
@@ -838,7 +826,7 @@ pub(crate) mod test_support {
         _writer: Connection,
         _dir: TempDir,
         pub(crate) path: PathBuf,
-        before: [(PathBuf, Vec<u8>); 3],
+        pub(super) before: [(PathBuf, Vec<u8>); 3],
     }
 
     impl PriorVersionWal {
@@ -1142,7 +1130,7 @@ mod tests {
         OtherFileCase {
             name: "unrelated-table-only",
             initialized: false,
-            damage: "CREATE TABLE unrelated(value TEXT)",
+            damage: "CREATE TABLE sqlite(value TEXT)",
         },
         OtherFileCase {
             name: "foreign-identity-without-tables",
@@ -1942,53 +1930,22 @@ mod tests {
     }
 
     #[test]
-    fn current_initialization_reads_four_statements_under_the_write_lock() {
-        let mut conn = initialized_memory_conn();
-        let (result, trace) =
-            test_support::trace_statements(&mut conn, |conn| initialize(conn, IN_MEMORY_LABEL));
-        result.unwrap();
-        let reads = test_support::immediate_transaction(&trace, "ROLLBACK");
-        assert_eq!(reads.len(), 4, "{reads:?}");
-        assert_eq!(reads[0], "PRAGMA schema_version");
-        assert_eq!(reads[1], "PRAGMA application_id");
-        assert!(reads[2].contains("cafleet_database"), "{reads:?}");
-        assert!(reads[3].contains("cafleet_version"), "{reads:?}");
-    }
-
-    #[test]
-    fn live_autocommit_rechecks_identity_after_testing_emptiness() {
-        let mut conn = initialized_memory_conn();
-        let (state, trace) = test_support::trace_statements(&mut conn, |conn| {
-            classify_selected_schema(conn, IN_MEMORY_LABEL)
-        });
-        assert!(matches!(state, SchemaState::Current), "{state:?}");
-        assert_eq!(trace.len(), 6, "{trace:?}");
-        assert_eq!(trace[1], "PRAGMA application_id");
-        assert!(trace[2].contains("NOT LIKE 'sqlite_%'"), "{trace:?}");
-        assert_eq!(trace[3], "PRAGMA application_id");
-    }
-
-    #[test]
-    fn zero_identity_uses_only_tables_outside_the_sqlite_like_pattern() {
-        let cases = [
-            ("view", "CREATE VIEW v AS SELECT 1", Classification::Missing),
-            (
-                "wildcard",
-                "CREATE TABLE sqliteX(x)",
-                Classification::Missing,
-            ),
-            (
-                "short name",
-                "CREATE TABLE sqlite(x)",
-                Classification::Incompatible,
-            ),
-        ];
-        for (name, ddl, expected) in cases {
-            let mut conn = memory_conn();
-            conn.execute_batch(ddl).unwrap();
-            let tx = conn.transaction().unwrap();
-            assert_eq!(classify_schema(&tx).unwrap(), expected, "{name}");
-        }
+    fn missing_shm_reads_the_wal_only_version_without_changing_the_source() {
+        let fixture = test_support::PriorVersionWal::new();
+        let [(_, main), (_, wal), _] = &fixture.before;
+        let path = fixture.path.with_file_name("copy.db");
+        let wal_path = path.with_extension("db-wal");
+        std::fs::write(&path, main).unwrap();
+        std::fs::write(&wal_path, wal).unwrap();
+        let url = crate::config::Settings::for_database(&path).database_url;
+        let state = classify_existing_schema(&url, Deadline::inherited_or_new());
+        assert!(
+            matches!(state, SchemaState::Incompatible { .. }),
+            "{state:?}"
+        );
+        assert!(!path.with_extension("db-shm").try_exists().unwrap());
+        assert!(std::fs::read(path).unwrap() == *main);
+        assert!(std::fs::read(wal_path).unwrap() == *wal);
     }
 
     #[test]
@@ -2016,6 +1973,8 @@ mod tests {
     fn classification_distinguishes_missing_current_and_foreign_identity() {
         let mut conn = memory_conn();
         assert_eq!(classify_schema(&conn).unwrap(), Classification::Missing);
+        conn.execute_batch("CREATE VIEW v AS SELECT 1; CREATE TABLE sqliteX(x)")
+            .unwrap();
         crate::db::initialize(&mut conn, IN_MEMORY_LABEL).unwrap();
         assert_eq!(classify_schema(&conn).unwrap(), Classification::Current);
         conn.execute_batch("PRAGMA application_id=1").unwrap();

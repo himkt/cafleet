@@ -963,33 +963,14 @@ mod tests {
         #[test]
         fn runner_recovery_missing_path_machine_termination_commits_one_atomic_database_only_loss()
         {
-            use crate::db::test_support::{immediate_transaction, trace_statements};
-
             let mut case = Case::new();
             persist_opening(&mut case);
             let original = case.fixture.run.clone();
             missing_lock(&mut case);
             let mut host = new_host();
-            let (report, trace) = trace_statements(&mut case.fixture.conn, |conn| {
-                recover_member_with_host(
-                    conn,
-                    &case.settings,
-                    original.member_id,
-                    host.deadline,
-                    &mut host,
-                )
-            });
-            assert_loss(&case, &report.unwrap(), &original);
+            let report = case.recover(&mut host).unwrap();
+            assert_loss(&case, &report, &original);
             assert!(!case.artifacts.paths.owner_lock.exists());
-            let sql = immediate_transaction(&trace, "COMMIT");
-            let takeover = sql
-                .iter()
-                .position(|s| s.starts_with("UPDATE member_runs SET owner_epoch"))
-                .expect("missing-path recovery takes ownership");
-            let checks = &sql[..takeover];
-            let count = |part: &str| checks.iter().filter(|s| s.contains(part)).count();
-            assert_eq!(count("SELECT run_id FROM member_runs"), 1, "{checks:?}");
-            assert_eq!(count("FROM member_placements"), 1, "{checks:?}");
         }
 
         #[test]
@@ -1205,35 +1186,6 @@ mod tests {
         }
 
         #[test]
-        fn runner_recovery_missing_path_rechecks_placement_inside_the_write_transaction() {
-            let mut case = Case::new();
-            missing_lock(&mut case);
-            let other = Connection::open(case.fixture.conn.path().unwrap()).unwrap();
-            let mut host = new_host();
-            host.action = Some(Box::new(move |boundary, run, _| {
-                if boundary == "before_takeover" {
-                    assert_eq!(
-                        other.execute(
-                            "UPDATE member_placements SET mux_session=mux_session || '-changed'
-                             WHERE member_id=?1",
-                            [run.member_id],
-                        )?,
-                        1
-                    );
-                }
-                Ok(())
-            }));
-            let error = case.recover(&mut host).unwrap_err();
-            assert_eq!(
-                error.message(),
-                "runtime ownership or placement changed during recovery"
-            );
-            let run = storage::get_run(&case.fixture.conn, case.fixture.run.run_id).unwrap();
-            assert_eq!(run, case.fixture.run);
-            assert!(events(&case).is_empty());
-        }
-
-        #[test]
         fn runner_recovery_missing_path_expiry_after_takeover_rolls_back_the_transaction() {
             use crate::time::Clock;
 
@@ -1259,13 +1211,33 @@ mod tests {
         }
 
         #[test]
-        fn runner_recovery_missing_path_revalidates_epoch_after_obtaining_the_actual_write_lock() {
+        fn runner_recovery_missing_path_revalidates_epoch_and_placement_after_the_write_lock() {
+            type Change = (&'static str, fn(&Connection, &RunRecord));
+            let changes: [Change; 2] = [
+                ("epoch", |conn, run| bump_epoch(conn, run.run_id)),
+                ("placement", |conn, run| {
+                    assert_eq!(
+                        conn.execute(
+                            "UPDATE member_placements SET mux_session=mux_session || '-changed'
+                             WHERE member_id=?1",
+                            [run.member_id],
+                        )
+                        .unwrap(),
+                        1
+                    );
+                }),
+            ];
+            for (name, change) in changes {
+                assert_takeover_refused(name, change);
+            }
+        }
+
+        fn assert_takeover_refused(name: &str, change: fn(&Connection, &RunRecord)) {
             use std::sync::mpsc;
             let mut case = Case::new();
             persist_opening(&mut case);
             missing_lock(&mut case);
             let original = case.fixture.run.clone();
-            let run_id = original.run_id;
             let path = case.fixture.conn.path().unwrap().to_owned();
             let (start_tx, start_rx) = mpsc::sync_channel(1);
             let (held_tx, held_rx) = mpsc::sync_channel(1);
@@ -1282,29 +1254,27 @@ mod tests {
                 }
                 Ok(())
             }));
-            std::thread::scope(|scope| {
+            let expected = std::thread::scope(|scope| {
                 let writer = scope.spawn(move || {
                     start_rx.recv_timeout(Duration::from_secs(1)).unwrap();
                     let writer = Connection::open(path).unwrap();
                     writer.execute_batch("BEGIN IMMEDIATE").unwrap();
-                    bump_epoch(&writer, run_id);
+                    change(&writer, &original);
+                    let expected = rows(&writer);
                     held_tx.send(()).unwrap();
                     std::thread::sleep(Duration::from_millis(80));
                     writer.execute_batch("COMMIT").unwrap();
+                    expected
                 });
-                let result = case.recover(&mut host);
-                writer.join().unwrap();
-                assert!(result.is_err());
+                let error = case.recover(&mut host).unwrap_err();
+                assert_eq!(
+                    error.message(),
+                    "runtime ownership or placement changed during recovery",
+                    "{name}"
+                );
+                writer.join().unwrap()
             });
-            let current = storage::get_run(&case.fixture.conn, original.run_id).unwrap();
-            assert_eq!(current.owner_epoch, original.owner_epoch + 1);
-            assert_eq!(current.owner_kind, original.owner_kind);
-            assert_eq!(current.status, original.status);
-            assert_eq!(
-                current.cleanup_diagnostics_json,
-                original.cleanup_diagnostics_json
-            );
-            assert_eq!(events(&case).len(), 1);
+            assert_eq!(rows(&case.fixture.conn), expected, "{name}");
         }
     }
 

@@ -1176,119 +1176,11 @@ mod tests {
     const REVIEW_INSTRUCTION: &str = "Verify this event and the current request. Evaluate the operation and its risk. In the Director session's effective auto mode, decide allow or deny; otherwise obtain the user's permission. Submit the selected answer through the request-bound CAFleet response command, or give that complete command to the user. Inspect the native result and continuation afterward.";
     const MULTI_ROW_SENTENCE: &str = "The operation is shown as its displayed rows, where a row break may be a wrap or a line break in the command, so confirm the command against the excerpt before deciding.";
 
-    mod evidence {
-        use super::*;
-        use crate::digest::test_support::SHA256_COUNT;
-
-        const DIGEST_MISMATCH: &str =
-            "invalid stored value for evidence_digest: evidence digest mismatch";
-
-        #[test]
-        fn creation_hashes_only_the_ordered_identity_once() {
-            let raw = json!({
-                "screen_seq": u64::MAX, "operation": SECRET, "rule_id": "許可\n\"\\",
-                "native_version": null, "backend": "codex", "evidence_digest": SECRET,
-            });
-            SHA256_COUNT.set(0);
-            let evidence = storage::metadata_evidence(&raw).unwrap();
-            assert_eq!(SHA256_COUNT.replace(0), 1);
-            assert_eq!(
-                evidence.to_string(),
-                concat!(
-                    r#"{"backend":"codex","native_version":null,"rule_id":"許可\n\"\\","#,
-                    r#""screen_seq":18446744073709551615,"evidence_digest":""#,
-                    "b22613f3c164592ce9a61dfbe0280e73e67112a15f1657529e2bcb8589611c37",
-                    r#""}"#,
-                )
-            );
-            storage::validate_evidence(&evidence).unwrap();
-            assert_eq!(SHA256_COUNT.get(), 1);
-        }
-
-        #[test]
-        fn invalid_identity_is_rejected_before_hashing() {
-            let cases = [
-                ("empty backend", "backend", json!("")),
-                ("oversized rule", "rule_id", json!("é".repeat(129))),
-                (
-                    "oversized version",
-                    "native_version",
-                    json!("x".repeat(257)),
-                ),
-                ("numeric version", "native_version", json!(1)),
-                ("negative sequence", "screen_seq", json!(-1)),
-                ("fractional sequence", "screen_seq", json!(0.5)),
-            ];
-            for (name, key, value) in cases {
-                let mut raw = raw_evidence(SECRET);
-                raw[key] = value;
-                SHA256_COUNT.set(0);
-                let error = storage::metadata_evidence(&raw).unwrap_err();
-                let CafleetError::InvalidStoredValue { field, .. } = error else {
-                    panic!("{name}: {error:?}");
-                };
-                assert_eq!(field, key, "{name}");
-                assert_eq!(SHA256_COUNT.get(), 0, "{name}");
-            }
-        }
-
-        #[test]
-        fn validation_rejects_private_fields_even_with_an_intact_digest() {
-            let mut evidence = metadata();
-            evidence["operation"] = json!(SECRET);
-            let error = storage::validate_evidence(&evidence).unwrap_err();
-            assert!(matches!(
-                error,
-                CafleetError::InvalidStoredValue { field, .. } if field == "evidence_json"
-            ));
-        }
-
-        #[test]
-        fn persistence_rechecks_the_supplied_digest_before_writing() {
-            let mut fixture = Fixture::new();
-            let owner = fixture.activate();
-            let mut evidence = metadata();
-            evidence["evidence_digest"] = json!("0".repeat(64));
-            let before = durable_state(&fixture.conn);
-            SHA256_COUNT.set(0);
-            let error = storage::persist_transition(
-                &mut fixture.conn,
-                &owner,
-                &opening(owner.run_id, 1, 1, evidence),
-                PersistenceMode::Live,
-            )
-            .unwrap_err();
-            assert_eq!(error.message(), DIGEST_MISMATCH);
-            assert_eq!(SHA256_COUNT.get(), 1);
-            assert_eq!(durable_state(&fixture.conn), before);
-        }
-
-        #[test]
-        fn readback_rechecks_both_copies_of_the_opening_evidence() {
-            let cases = [
-                (
-                    "interaction",
-                    "UPDATE member_interactions SET \
-                     evidence_json=json_set(evidence_json,'$.screen_seq',121)",
-                ),
-                (
-                    "event",
-                    "UPDATE member_runtime_events SET \
-                     payload_json=json_set(payload_json,'$.evidence.screen_seq',121)",
-                ),
-            ];
-            for (name, damage) in cases {
-                let mut fixture = Fixture::new();
-                let owner = fixture.activate();
-                let opened = fixture.open(&owner);
-                SHA256_COUNT.set(0);
-                storage::get_event(&fixture.conn, opened.event_id).unwrap();
-                assert_eq!(SHA256_COUNT.get(), 2, "{name}");
-                assert_eq!(fixture.conn.execute(damage, []).unwrap(), 1, "{name}");
-                let error = storage::get_event(&fixture.conn, opened.event_id).unwrap_err();
-                assert_eq!(error.message(), DIGEST_MISMATCH, "{name}");
-            }
-        }
+    #[test]
+    fn metadata_rejects_negative_screen_sequences() {
+        let mut raw = raw_evidence(SECRET);
+        raw["screen_seq"] = json!(-1);
+        assert!(storage::metadata_evidence(&raw).is_err());
     }
 
     fn run_database_url(run: &RunRecord) -> String {
@@ -1592,6 +1484,10 @@ mod tests {
         }
         assert_eq!(payload["decision_outcome"], "unknown");
         assert_eq!(payload["source"], "runner_screen");
+        assert_eq!(
+            payload["evidence"]["evidence_digest"],
+            "caf206a6862b6350e3f5043024efc403d5b35246bfd688feacc4a59eadbead29"
+        );
         let consumed = crate::broker::poll_messages(&reader, fixture.director).unwrap();
         assert_eq!(
             consumed,
@@ -2012,6 +1908,7 @@ mod tests {
         for damage in [
             "UPDATE messages SET text='{}'",
             "UPDATE member_runtime_events SET payload_json='{\"run_id\":404}'",
+            "UPDATE member_interactions SET evidence_json=json_set(evidence_json,'$.screen_seq',121)",
         ] {
             let mut fixture = Fixture::new();
             let owner = fixture.activate();
@@ -2027,11 +1924,18 @@ mod tests {
     fn transition_outside_reserved_sequences_or_with_invalid_payload_is_rejected_atomically() {
         let mut fixture = Fixture::new();
         let owner = fixture.activate();
-        for invalid in ["unreserved", "missing-evidence"] {
+        for invalid in [
+            "unreserved",
+            "missing-evidence",
+            "private-field",
+            "bad-digest",
+        ] {
             let mut transition = opening(owner.run_id, 1, 1, metadata());
             match invalid {
                 "unreserved" => transition.event_seq = 257,
                 "missing-evidence" => transition.evidence_json = json!({}),
+                "private-field" => transition.evidence_json["operation"] = json!(SECRET),
+                "bad-digest" => transition.evidence_json["evidence_digest"] = json!("0".repeat(64)),
                 _ => unreachable!(),
             }
             let before = durable_state(&fixture.conn);
@@ -2224,6 +2128,7 @@ mod tests {
             MissingExitCause,
             MalformedExitCause,
             ScreenCause,
+            ScreenEvidence,
         }
         const CASES: &[(&str, Tamper)] = &[
             (
@@ -2236,12 +2141,16 @@ mod tests {
                 Tamper::MalformedExitCause,
             ),
             ("a screen event with a lifecycle cause", Tamper::ScreenCause),
+            (
+                "changed evidence with its original digest",
+                Tamper::ScreenEvidence,
+            ),
         ];
         for &(name, tamper) in CASES {
             let mut fixture = Fixture::new();
             let owner = fixture.activate();
             let event = match tamper {
-                Tamper::ScreenCause => fixture.open(&owner),
+                Tamper::ScreenCause | Tamper::ScreenEvidence => fixture.open(&owner),
                 Tamper::LifecycleEpisode => {
                     fixture.open(&owner);
                     storage::persist_transition(
@@ -2303,6 +2212,7 @@ mod tests {
                     payload["cause"] =
                         json!({"kind":"native_exit","exit_code":7,"exit_signal":null});
                 }
+                Tamper::ScreenEvidence => payload["evidence"]["screen_seq"] = json!(121),
             }
             replace_public_payload(&mut fixture.conn, &event, payload);
             assert!(

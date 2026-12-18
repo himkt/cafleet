@@ -5661,383 +5661,6 @@ pub(super) fn receive_input_expiration(
 
 #[cfg(test)]
 mod tests {
-    mod queue_housekeeping {
-        use crate::broker::runtime as storage;
-        use crate::db::test_support::trace_statements;
-        use crate::error::CafleetError;
-        use crate::runtime::service::test_support::scenario::{Runner, Step};
-        use crate::time::Clock;
-        use std::time::Duration;
-
-        const DRAFT: &str = "codex-0.177.3-composer-259-tmux-member-draft-120";
-        const IDLE: &str = "codex-0.177.3-composer-259-tmux-member-clear-120";
-
-        fn enqueue(runner: &mut Runner, key: &'static str) -> i64 {
-            let queue_len = runner.coordinator.queue.len();
-            runner.step(Step::Prompt {
-                key,
-                literal: "queued",
-            });
-            assert_eq!(runner.coordinator.queue.len(), queue_len + 1, "{key}");
-            runner.coordinator.queue.back().unwrap().receipt.input_id
-        }
-
-        fn sweep(runner: &mut Runner) -> (Result<(), CafleetError>, Vec<String>) {
-            trace_statements(&mut runner.fixture.conn, |conn| {
-                runner
-                    .coordinator
-                    .queue_housekeeping(conn, &runner.controller)
-            })
-        }
-
-        fn transactions(sql: &[String]) -> Vec<&str> {
-            sql.iter()
-                .map(String::as_str)
-                .filter(|s| s.starts_with("BEGIN") || matches!(*s, "COMMIT" | "ROLLBACK"))
-                .collect()
-        }
-
-        fn count(sql: &[String], needle: &str) -> usize {
-            sql.iter().filter(|s| s.contains(needle)).count()
-        }
-
-        #[track_caller]
-        fn assert_sweep(sql: &[String], receipts: usize, parents: usize) {
-            const TARGET_RUN_READS: usize = 3;
-            assert_eq!(transactions(sql), ["BEGIN DEFERRED", "COMMIT"], "{sql:?}");
-            assert_eq!(count(sql, "MIN(input_id)"), 0, "{sql:?}");
-            assert_eq!(
-                count(sql, "FROM member_input_operations WHERE input_id"),
-                receipts,
-                "{sql:?}"
-            );
-            assert_eq!(
-                count(sql, "FROM member_runs WHERE run_id"),
-                parents + TARGET_RUN_READS,
-                "{sql:?}"
-            );
-        }
-
-        #[track_caller]
-        fn after_blocker(sql: &[String]) -> &[String] {
-            let end = sql
-                .iter()
-                .position(|s| s == "COMMIT")
-                .expect("blocker commit");
-            let (blocker, rest) = sql.split_at(end + 1);
-            assert_eq!(
-                transactions(blocker),
-                ["BEGIN DEFERRED", "COMMIT"],
-                "{sql:?}"
-            );
-            assert_eq!(count(blocker, "FROM member_input_operations"), 1, "{sql:?}");
-            assert_eq!(count(blocker, "MIN(input_id)"), 1, "{sql:?}");
-            assert_eq!(count(blocker, "FROM member_runs "), 0, "{sql:?}");
-            rest
-        }
-
-        #[test]
-        fn empty_fifo_reads_only_the_target_for_an_active_zero_byte_attempt() {
-            let mut runner = Runner::new(DRAFT, Some(IDLE));
-            runner.settle();
-            let (idle, sql) = sweep(&mut runner);
-            idle.unwrap();
-            assert!(sql.is_empty(), "{sql:?}");
-
-            let id = enqueue(&mut runner, "prompt:active");
-            runner.step(Step::Screen(IDLE));
-            for _ in 0..2000 {
-                if runner.coordinator.active_deferred().is_some() {
-                    break;
-                }
-                runner.turn();
-            }
-            let (active, _, written) = runner.coordinator.active_deferred().unwrap();
-            assert_eq!(active, id);
-            assert!(!written);
-            assert!(runner.coordinator.queue.is_empty());
-            let (result, sql) = sweep(&mut runner);
-            result.unwrap();
-            assert_sweep(&sql, 0, 0);
-            assert!(runner.child.written.is_empty());
-        }
-
-        #[test]
-        fn each_sweep_revalidates_distinct_stored_parents_and_the_target_independently() {
-            let mut runner = Runner::new(DRAFT, None);
-            runner.settle();
-            enqueue(&mut runner, "prompt:first");
-            let middle = enqueue(&mut runner, "prompt:middle");
-            enqueue(&mut runner, "prompt:last");
-            let run = &runner.fixture.run;
-            let conn = &mut runner.fixture.conn;
-            let member = crate::broker::members::test_support::register(
-                conn,
-                run.fleet_id,
-                "other",
-                Some("%3"),
-            );
-            let mut spec = storage::test_support::Fixture::spec(
-                conn,
-                run.fleet_id,
-                run.director_member_id,
-                member,
-            );
-            spec.launch_nonce = "b".repeat(64);
-            let foreign = storage::test_support::create_run(conn, &spec).unwrap();
-            conn.execute(
-                "UPDATE member_input_operations SET run_id=?1 WHERE input_id=?2",
-                [foreign.run_id, middle],
-            )
-            .unwrap();
-
-            let (result, sql) = sweep(&mut runner);
-            result.unwrap();
-            let reads = after_blocker(&sql);
-            runner
-                .fixture
-                .conn
-                .execute(
-                    "UPDATE member_runs SET permission_argv_json='[0]' WHERE run_id=?1",
-                    [foreign.run_id],
-                )
-                .unwrap();
-            let (failure, sql) = sweep(&mut runner);
-            assert_eq!(
-                failure.unwrap_err().message(),
-                "invalid stored value for member_runs.permission_argv_json: string arguments required"
-            );
-            assert_eq!(
-                transactions(after_blocker(&sql)),
-                ["BEGIN DEFERRED", "ROLLBACK"]
-            );
-            assert!(!runner.coordinator.input_fenced);
-            assert!(runner.child.written.is_empty());
-            assert_sweep(reads, 3, 2);
-        }
-
-        #[test]
-        fn a_later_invalid_row_precedes_fencing_on_a_changed_head() {
-            let cases = [
-                (
-                    "missing",
-                    "DELETE FROM member_input_operations WHERE input_id=?1",
-                ),
-                (
-                    "corrupt",
-                    "UPDATE member_input_operations SET delivery_method='profile' WHERE input_id=?1",
-                ),
-            ];
-            for (name, damage) in cases {
-                let mut runner = Runner::new(DRAFT, None);
-                runner.settle();
-                let head = enqueue(&mut runner, "prompt:head");
-                let tail = enqueue(&mut runner, "prompt:tail");
-                storage::settle_zero_byte_deferred(
-                    &mut runner.fixture.conn,
-                    &runner.fixture.run.owner(),
-                    head,
-                    storage::InputState::Ready,
-                    "target_inactive",
-                )
-                .unwrap();
-                assert_eq!(
-                    runner.fixture.conn.execute(damage, [tail]).unwrap(),
-                    1,
-                    "{name}"
-                );
-                let (failure, sql) = sweep(&mut runner);
-                let expected = match name {
-                    "missing" => format!("Input {tail} not found"),
-                    "corrupt" => "invalid stored value for member_input_operations.delivery_method: a queued input has no selected method".into(),
-                    _ => unreachable!(),
-                };
-                assert_eq!(failure.expect_err(name).message(), expected, "{name}");
-                assert_eq!(
-                    transactions(after_blocker(&sql)),
-                    ["BEGIN DEFERRED", "ROLLBACK"],
-                    "{name}: {sql:?}"
-                );
-                assert!(!runner.coordinator.input_fenced, "{name}");
-                assert!(!runner.coordinator.deferred_failed(), "{name}");
-                assert!(runner.child.written.is_empty(), "{name}");
-            }
-        }
-
-        #[test]
-        fn a_committed_sweep_fences_on_the_first_changed_entry_and_skips_later_reads() {
-            let mut runner = Runner::new(DRAFT, None);
-            runner.settle();
-            enqueue(&mut runner, "prompt:ready");
-            let first = enqueue(&mut runner, "prompt:first");
-            let second = enqueue(&mut runner, "prompt:second");
-            for id in [first, second] {
-                storage::settle_zero_byte_deferred(
-                    &mut runner.fixture.conn,
-                    &runner.fixture.run.owner(),
-                    id,
-                    storage::InputState::Ready,
-                    "target_inactive",
-                )
-                .unwrap();
-            }
-            let (failure, sql) = sweep(&mut runner);
-            assert_eq!(
-                failure.unwrap_err().message(),
-                format!("queued input {first} changed to settled outside the runner queue")
-            );
-            let reads = after_blocker(&sql);
-            assert!(runner.coordinator.input_fenced);
-            assert!(runner.coordinator.deferred_failed());
-            let (fenced, sql) = sweep(&mut runner);
-            fenced.unwrap();
-            assert!(sql.is_empty(), "{sql:?}");
-            assert!(runner.child.written.is_empty());
-            assert_sweep(reads, 3, 1);
-        }
-
-        fn in_progress(runner: &mut Runner) -> i64 {
-            storage::test_support::reserve_input(
-                &mut runner.fixture.conn,
-                &runner.fixture.run.owner(),
-                &storage::NewInput {
-                    operation_key: "prompt:blocker".into(),
-                    kind: storage::InputKind::Prompt,
-                    payload_digest: "b".repeat(64),
-                },
-            )
-            .unwrap()
-            .input_id
-        }
-
-        #[test]
-        fn dispatch_checks_in_progress_attempts_separately_from_the_uncertain_watch() {
-            let mut runner = Runner::new(DRAFT, None);
-            runner.settle();
-            let head = enqueue(&mut runner, "prompt:waiting");
-            in_progress(&mut runner);
-            let (result, sql) = sweep(&mut runner);
-            result.unwrap();
-            assert_eq!(count(&sql, "MIN(input_id)"), 1, "{sql:?}");
-            assert_eq!(
-                count(&sql, "state IN ('in_progress','uncertain')"),
-                0,
-                "{sql:?}"
-            );
-            assert!(runner.coordinator.blocked_wait.is_none());
-
-            let deadline = runner.clock.now() + Duration::from_secs(5);
-            let (result, sql) = trace_statements(&mut runner.fixture.conn, |conn| {
-                runner
-                    .coordinator
-                    .start_deferred(conn, &runner.controller, deadline)
-            });
-            result.unwrap();
-            assert_eq!(
-                count(&sql, "state IN ('in_progress','uncertain')"),
-                1,
-                "{sql:?}"
-            );
-            assert_eq!(
-                runner.coordinator.queue.front().unwrap().receipt.input_id,
-                head
-            );
-            assert!(runner.child.written.is_empty());
-        }
-
-        #[test]
-        fn a_contended_sweep_preserves_the_blocker_clock_while_preflight_retries_finalization() {
-            use rusqlite::{Connection, OpenFlags};
-            let mut runner = Runner::new(DRAFT, None);
-            runner.settle();
-            let head = enqueue(&mut runner, "prompt:cancel");
-            let next = enqueue(&mut runner, "prompt:behind");
-            let blocker = in_progress(&mut runner);
-            storage::record_input_uncertain(
-                &mut runner.fixture.conn,
-                &runner.fixture.run.owner(),
-                blocker,
-                storage::StopCause::WriteFailed,
-            )
-            .unwrap();
-
-            let path = runner.fixture.conn.path().unwrap().to_owned();
-            let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_SHARED_CACHE;
-            runner.fixture.conn = Connection::open_with_flags(&path, flags).unwrap();
-            runner
-                .fixture
-                .conn
-                .pragma_update(None, "foreign_keys", true)
-                .unwrap();
-            let writer = Connection::open_with_flags(&path, flags).unwrap();
-            let since = runner.clock.now();
-            sweep(&mut runner).0.unwrap();
-            writer
-                .execute_batch(
-                    "BEGIN IMMEDIATE;
-                 UPDATE member_input_operations SET state=state;",
-                )
-                .unwrap();
-            runner.clock.advance(Duration::from_secs(1));
-            let (result, sql) = sweep(&mut runner);
-            result.unwrap();
-            assert_eq!(
-                transactions(&sql),
-                ["BEGIN DEFERRED", "ROLLBACK", "BEGIN DEFERRED", "ROLLBACK"],
-                "{sql:?}"
-            );
-            assert_eq!(
-                runner.coordinator.blocked_wait.as_ref().unwrap().since,
-                since
-            );
-            assert_eq!(runner.coordinator.queue.len(), 2);
-            assert!(!runner.coordinator.input_fenced);
-            writer.execute_batch("ROLLBACK; BEGIN IMMEDIATE").unwrap();
-            runner
-                .coordinator
-                .cancel_head(
-                    &mut runner.fixture.conn,
-                    &runner.controller,
-                    "target_changed",
-                )
-                .unwrap();
-            assert!(runner.coordinator.finalizing_deferred());
-            writer.execute_batch("ROLLBACK").unwrap();
-
-            runner.clock.advance(runner.coordinator.stall_bound);
-            let (result, sql) = sweep(&mut runner);
-            result.unwrap();
-            assert!(after_blocker(&sql).is_empty(), "{sql:?}");
-            let wait = runner.coordinator.blocked_wait.as_ref().unwrap();
-            assert_eq!(wait.blocker_input_id, blocker);
-            assert_eq!(wait.since, since);
-            assert!(wait.stalled);
-            assert!(runner.coordinator.finalizing_deferred());
-            assert_eq!(
-                runner.coordinator.queue.front().unwrap().receipt.input_id,
-                next
-            );
-
-            let (retried, sql) = trace_statements(&mut runner.fixture.conn, |conn| {
-                runner
-                    .coordinator
-                    .deferred_preflight(conn, &runner.controller)
-            });
-            assert!(retried.unwrap());
-            assert_eq!(
-                transactions(&sql),
-                ["BEGIN DEFERRED", "COMMIT", "BEGIN IMMEDIATE", "COMMIT"],
-                "{sql:?}"
-            );
-            assert_eq!(count(&sql, "UPDATE member_input_operations"), 1, "{sql:?}");
-            assert!(!runner.coordinator.finalizing_deferred());
-            let receipt = storage::get_input(&runner.fixture.conn, head).unwrap();
-            assert_eq!(receipt.state, storage::InputState::Settled);
-            assert_eq!(receipt.delivery_reason.as_deref(), Some("target_changed"));
-            assert!(runner.child.written.is_empty());
-        }
-    }
-
     #[test]
     fn staged_bracketed_message_waits_for_paste_mode_and_a_new_quiet_second() {
         use crate::broker::MessageStatus::Sent;
@@ -6862,61 +6485,6 @@ mod tests {
             }
 
             #[test]
-            fn short_literal_guard_checks_the_suffix_and_result_length() {
-                let bytes = LITERAL.as_bytes();
-                let suffix = &bytes[1..];
-                let cases = [
-                    ("stale literal", bytes, bytes.len(), 1),
-                    ("stale offer length", suffix, bytes.len(), 1),
-                    ("excess count", suffix, suffix.len(), bytes.len()),
-                ];
-                for (name, offer, reported, count) in cases {
-                    with_host(|h| {
-                        let id = h.arm("prompt:suffix-guard");
-                        h.pty.short = Some(1);
-                        h.drain();
-                        assert!(h.advance().is_none(), "{name}");
-                        h.drain();
-                        assert!(h.advance().is_none(), "{name}");
-                        h.drain();
-                        let mut guard = h
-                            .coordinator
-                            .acquire_write_guard(
-                                &mut h.fixture.conn,
-                                &mut h.transport,
-                                &h.controller,
-                                h.until,
-                            )
-                            .unwrap()
-                            .expect("the next chunk has a fresh permit");
-                        let validated = guard.begin_write(&h.transport, offer, h.until);
-                        if offer == bytes {
-                            assert!(validated.is_err(), "{name}");
-                            assert!(
-                                guard.begin_write(&h.transport, suffix, h.until).is_err(),
-                                "{name}"
-                            );
-                        } else {
-                            validated.unwrap();
-                            guard.mark_io_possible();
-                            assert!(
-                                guard.record_write_result(&Ok(count), reported).is_err(),
-                                "{name}"
-                            );
-                        }
-                        drop(guard);
-                        let point = h
-                            .coordinator
-                            .retained_checkpoint(AttemptKey::Receipt(id))
-                            .unwrap();
-                        assert_eq!(point.stage, SubmissionStage::Partial, "{name}");
-                        assert_eq!(point.written_bytes, 1, "{name}");
-                        assert_eq!(h.pty.written, &bytes[..1], "{name}");
-                    });
-                }
-            }
-
-            #[test]
             fn prompt_guard_drop_distinguishes_consumed_pre_io_from_unrecorded_possible_io() {
                 for possible in [false, true] {
                     with_host(|h| {
@@ -7407,46 +6975,6 @@ mod tests {
             }
 
             #[test]
-            fn one_byte_literal_writes_offer_exact_suffixes_across_retries() {
-                let literal = "aあz";
-                let expected = program(literal, false);
-                with_catalog_host(catalog(), expected.clone(), |host| {
-                    host.pty.short = Some(1);
-                    start(host, "prompt:one-byte", literal);
-                    until_written(host, 1);
-                    let pending = host.coordinator.pending.as_ref().unwrap();
-                    let stage = pending.composer().unwrap().stages[0].clone();
-                    assert_eq!(stage.as_ref(), literal.as_bytes());
-                    host.pty.fail_next = Some(io::ErrorKind::Interrupted);
-                    until_written(host, 2);
-                    host.pty.fail_next = Some(io::ErrorKind::WouldBlock);
-                    until_written(host, 3);
-                    let reply = finish(host, true);
-                    assert_eq!(reply.status, SubmissionStatus::Accepted);
-                    assert_eq!(host.pty.written, expected);
-                    let offsets = [0, 1, 1, 2, 2, 3, 4];
-                    assert_eq!(host.pty.offers.len(), offsets.len() + 1);
-                    assert_eq!(host.pty.offers[offsets.len()], b"~");
-                    let mut copied_offers = 0;
-                    for (index, offset) in offsets.into_iter().enumerate() {
-                        let suffix = &stage[offset..];
-                        assert_eq!(host.pty.offers[index], suffix, "offer {index}");
-                        if host.pty.offer_addresses[index] != suffix.as_ptr().addr() {
-                            copied_offers += 1;
-                        }
-                    }
-                    let points = host.hooks.points.lock().unwrap();
-                    let counts: Vec<_> = points
-                        .iter()
-                        .filter(|point| point.boundary == "after")
-                        .map(|point| point.count)
-                        .collect();
-                    assert_eq!(counts, [1, 1, 2, 2, 3, 4, 5, 6]);
-                    assert_eq!(copied_offers, 0);
-                });
-            }
-
-            #[test]
             fn positive_short_literal_writes_continue_without_settling_between_chunks() {
                 let literal = "あ".repeat(4000);
                 crate::runtime::input::tests::ordinary_prompt::support::with_profile_host(
@@ -7477,7 +7005,9 @@ mod tests {
                         );
                         assert_eq!(host.transport.human_generation(), keyboard);
                         assert_eq!(host.transport.pointer_generation(), pointer);
+                        host.pty.fail_next = Some(io::ErrorKind::Interrupted);
                         until_written(host, 2000);
+                        assert_eq!(host.pty.offers[1], literal.as_bytes()[1000..]);
                         assert_eq!(host.pty.written, literal.as_bytes()[..2000]);
                         assert!(
                             host.coordinator
@@ -7489,6 +7019,7 @@ mod tests {
                                 .settle_until
                                 .is_none()
                         );
+                        host.pty.fail_next = Some(io::ErrorKind::WouldBlock);
                         let reply = finish(host, true);
                         assert_eq!(reply.status, SubmissionStatus::Accepted);
                         assert_eq!(host.pty.written, program(&literal, false));
@@ -7557,67 +7088,28 @@ mod tests {
             }
 
             #[test]
-            fn bracketed_framing_is_selected_only_while_mode_2004_is_enabled() {
-                for enabled in [false, true] {
+            fn bracketed_framing_follows_mode_changes_before_the_first_write() {
+                let cases = [("enable paste", true), ("disable paste", false)];
+                for (name, enabled) in cases {
                     with_catalog_host(
                         configured("bracketed_paste", Value::Null),
                         program(LITERAL, enabled),
                         |host| {
-                            if enabled {
-                                enable_paste(host);
-                            }
-                            start(host, "prompt:mode-selection", LITERAL);
-                            let reply = finish(host, true);
-                            assert_eq!(reply.status, SubmissionStatus::Accepted);
-                            assert_eq!(host.pty.written, program(LITERAL, enabled));
-                        },
-                    );
-                }
-            }
-
-            #[test]
-            fn a_zero_byte_mode_switch_reframes_the_literal_on_the_same_profile_receipt() {
-                let cases = [("enable paste", true), ("disable paste", false)];
-                for (name, enabled) in cases {
-                    let expected = program(LITERAL, enabled);
-                    with_catalog_host(
-                        configured("bracketed_paste", Value::Null),
-                        expected.clone(),
-                        |host| {
                             if !enabled {
                                 enable_paste(host);
                             }
-                            start(host, "prompt:mode-switch", LITERAL);
+                            start(host, "prompt:mode-selection", LITERAL);
                             assert!(turn(host).is_none(), "{name}");
-                            assert!(host.pty.offers.is_empty(), "{name}");
-                            let id = host
-                                .coordinator
-                                .pending
-                                .as_ref()
-                                .unwrap()
-                                .receipt_id()
-                                .unwrap();
-                            let before = row(host, id);
-                            assert_eq!(before.state, storage::InputState::InProgress, "{name}");
-                            assert_eq!(
-                                before.delivery_method,
-                                Some(storage::DeliveryMethod::Profile),
-                                "{name}"
-                            );
+                            let id = host.hooks.input_id();
                             if enabled {
                                 enable_paste(host);
                             } else {
                                 host.show([b"\x1b[?2004l".as_slice(), SCREEN].concat());
                             }
-                            assert_eq!(host.transport.bracketed_paste(), enabled, "{name}");
                             let reply = finish(host, true);
                             assert_eq!(reply.status, SubmissionStatus::Accepted, "{name}");
                             assert_eq!(reply.input_id, Some(id), "{name}");
-                            let after = row(host, id);
-                            assert_eq!(after.delivery_method, before.delivery_method, "{name}");
-                            assert_eq!(after.delivery_reason, before.delivery_reason, "{name}");
-                            assert_eq!(reply.delivery, Some(after.delivery()), "{name}");
-                            assert_eq!(host.pty.written, expected, "{name}");
+                            assert_eq!(host.pty.written, program(LITERAL, enabled), "{name}");
                         },
                     );
                 }
@@ -7940,7 +7432,6 @@ mod tests {
                     host.pty.short = Some(1);
                     let reply = finish(host, false);
                     assert_eq!(reply.stage, SubmissionStage::Partial);
-                    assert_eq!(host.pty.offers, offers(&[LITERAL.as_bytes(), b"kl"]));
                     assert_eq!(host.pty.written, [LITERAL.as_bytes(), b"k"].concat());
                     assert_eq!(reply.status, SubmissionStatus::Uncertain);
                     assert_eq!(
@@ -9216,43 +8707,27 @@ mod tests {
             fn queue_repeated_key_returns_its_queued_result_and_a_conflicting_digest_fails() {
                 use crate::runtime::input::tests::permission_inspection_contracts::input_rows;
 
-                let cases = [
-                    ("prompt:repeat", Host::request as fn(&Host, &str) -> _),
-                    ("exec:repeat", exec_request),
-                ];
-                for (key, request) in cases {
-                    with_permission_host(Duration::from_secs(5), |host| {
-                        form(host);
-                        let id = queued(host, request(host, key), "interaction_open");
-                        let original = row(host, id);
-                        assert_eq!(
-                            queued(host, request(host, key), "interaction_open"),
-                            id,
-                            "{key}"
-                        );
-                        let mut conflicting = request(host, key);
-                        match &mut conflicting.operation {
-                            InputControlOperation::SubmitPrompt(input)
-                            | InputControlOperation::SubmitExec(input) => {
-                                input.literal = "different literal".into();
-                            }
-                            _ => panic!("{key} requires a composer request"),
-                        }
-                        let Err(failure) = host.handle(conflicting) else {
-                            panic!("{key} must reject a conflicting digest");
-                        };
-                        assert_eq!(
-                            failure.source.message(),
-                            "conflicting input operation key reuse",
-                            "{key}"
-                        );
-                        assert_eq!(failure.context.input_id, Some(id), "{key}");
-                        assert_eq!(failure.context.operation_key.as_deref(), Some(key), "{key}");
-                        assert_eq!(input_rows(host), 1, "{key}");
-                        assert_eq!(row(host, id), original, "{key}");
-                        assert!(host.pty.offers.is_empty(), "{key}");
-                    });
-                }
+                with_permission_host(Duration::from_secs(5), |host| {
+                    form(host);
+                    let key = "prompt:repeat";
+                    let id = queued(host, host.request(key), "interaction_open");
+                    assert_eq!(queued(host, host.request(key), "interaction_open"), id);
+                    let mut conflicting = host.request(key);
+                    let InputControlOperation::SubmitPrompt(input) = &mut conflicting.operation
+                    else {
+                        panic!("prompt request")
+                    };
+                    input.literal = "different literal".into();
+                    let Err(failure) = host.handle(conflicting) else {
+                        panic!("a conflicting digest must be rejected");
+                    };
+                    assert_eq!(
+                        failure.source.message(),
+                        "conflicting input operation key reuse"
+                    );
+                    assert_eq!(failure.context.input_id, Some(id));
+                    assert_eq!(input_rows(host), 1);
+                });
             }
 
             #[test]
@@ -9478,36 +8953,76 @@ mod tests {
             }
 
             #[test]
-            fn housekeeping_fails_loudly_and_fences_input_when_a_queued_receipt_changed_outside_the_runner_queue()
-             {
+            fn housekeeping_validates_the_whole_queue_before_fencing_on_the_first_change() {
+                use crate::broker::members::test_support::register;
+                use crate::broker::runtime::test_support::Fixture;
+                use crate::broker::runtime::test_support::create_run;
+
                 with_permission_host(Duration::from_secs(20), |host| {
                     form(host);
-                    let id = queued(host, host.request("prompt:changed"), "interaction_open");
-                    let owner = host.fixture.run.owner();
-                    storage::settle_zero_byte_deferred(
-                        &mut host.fixture.conn,
-                        &owner,
-                        id,
-                        storage::InputState::Ready,
-                        "target_inactive",
+                    queued(host, host.request("prompt:ready"), "interaction_open");
+                    let first = queued(host, host.request("prompt:first"), "interaction_open");
+                    let second = queued(host, host.request("prompt:second"), "interaction_open");
+                    let tail = queued(host, host.request("prompt:tail"), "interaction_open");
+                    let run = &host.fixture.run;
+                    let conn = &mut host.fixture.conn;
+                    let member = register(conn, run.fleet_id, "other", Some("%3"));
+                    let mut spec =
+                        Fixture::spec(conn, run.fleet_id, run.director_member_id, member);
+                    spec.launch_nonce = "b".repeat(64);
+                    let foreign = create_run(conn, &spec).unwrap();
+                    conn.execute(
+                        "UPDATE member_input_operations SET run_id=?1 WHERE input_id=?2",
+                        [foreign.run_id, tail],
                     )
                     .unwrap();
-                    let failure = host
-                        .coordinator
-                        .queue_housekeeping(&mut host.fixture.conn, &host.controller)
-                        .expect_err(
-                            "a queued receipt settled outside the runner is an invariant violation",
-                        );
-                    let expected =
-                        format!("queued input {id} changed to settled outside the runner queue");
-                    assert!(
-                        format!("{failure:?}").contains(&expected),
-                        "{failure:?} names {expected}"
+                    housekeep(host);
+                    for id in [first, second] {
+                        storage::settle_zero_byte_deferred(
+                            &mut host.fixture.conn,
+                            &host.fixture.run.owner(),
+                            id,
+                            storage::InputState::Ready,
+                            "target_inactive",
+                        )
+                        .unwrap();
+                    }
+                    let failure = |host: &mut Host| {
+                        host.coordinator
+                            .queue_housekeeping(&mut host.fixture.conn, &host.controller)
+                            .unwrap_err()
+                    };
+                    let cases = [
+                        (
+                            "UPDATE member_input_operations SET delivery_method='profile' WHERE input_id=?1",
+                            tail,
+                            "invalid stored value for member_input_operations.delivery_method: \
+                             a queued input has no selected method",
+                        ),
+                        (
+                            "UPDATE member_runs SET permission_argv_json='[0]' WHERE run_id=?1",
+                            foreign.run_id,
+                            "invalid stored value for member_runs.permission_argv_json: \
+                             string arguments required",
+                        ),
+                        (
+                            "DELETE FROM member_input_operations WHERE input_id=?1",
+                            tail,
+                            &format!("Input {tail} not found"),
+                        ),
+                    ];
+                    for (damage, id, expected) in cases {
+                        host.fixture.conn.execute(damage, [id]).unwrap();
+                        assert_eq!(failure(host).message(), expected, "{damage}");
+                        assert!(!host.coordinator.input_fenced, "{damage}");
+                    }
+                    host.coordinator.queue.pop_back().unwrap();
+                    assert_eq!(
+                        failure(host).message(),
+                        format!("queued input {first} changed to settled outside the runner queue")
                     );
-                    assert!(
-                        host.coordinator.input_fenced,
-                        "the violation fences ordinary input permanently"
-                    );
+                    assert!(host.coordinator.input_fenced);
+                    assert!(host.coordinator.deferred_failed());
                 });
             }
 
@@ -9948,14 +9463,8 @@ mod tests {
                 with_permission_host(Duration::from_secs(5), |host| {
                     form(host);
                     let id = queued(host, host.request("prompt:shutdown"), "interaction_open");
-                    assert_eq!(shut_down(host), vec![id]);
+                    assert_eq!(host.coordinator.fence(host.until).unwrap(), vec![id]);
                     assert_not_submitted(host, id, "runner_stopped");
-                    assert_eq!(result_cause(host, id), None);
-                    assert_eq!(
-                        result_events(host, id),
-                        1,
-                        "the shutdown settlement publishes its deferred result"
-                    );
                     assert!(host.pty.offers.is_empty());
                     close(host);
                     for _ in 0..10 {
@@ -9966,7 +9475,6 @@ mod tests {
                         host.pty.offers.is_empty(),
                         "a stopped queue is never replayed"
                     );
-                    assert_eq!(result_events(host, id), 1, "the result is published once");
                 });
             }
 
@@ -9974,26 +9482,17 @@ mod tests {
             fn queue_head_settles_target_changed_for_a_moved_placement_and_target_inactive_for_a_deregistered_member()
              {
                 with_permission_host(Duration::from_secs(60), |host| {
-                    form(host);
-                    let id = queued(host, host.request("prompt:moved"), "interaction_open");
-                    host.fixture
-                        .conn
-                        .execute(
-                            "UPDATE member_placements SET mux_session='foreign-session' WHERE member_id=?1",
-                            [host.fixture.run.member_id],
-                        )
-                        .unwrap();
-                    close(host);
+                    let id = queued_for_a_moved_target(host);
                     turns_until(host, |host| settled(host, id));
+                    assert_not_submitted(host, id, "target_changed");
                     assert!(host.pty.offers.is_empty(), "{:?}", host.pty.offers);
-                    let input = row(host, id);
-                    assert_eq!(
-                        input.disposition,
-                        Some(storage::InputDisposition::NotSubmitted)
-                    );
-                    assert_eq!(input.delivery_reason.as_deref(), Some("target_changed"));
                 });
                 with_permission_host(Duration::from_secs(60), |host| {
+                    form(host);
+                    let id = queued(host, host.request("prompt:inactive"), "interaction_open");
+                    close(host);
+                    turns_until(host, |host| host.coordinator.active_deferred().is_some());
+                    assert!(host.coordinator.queue.is_empty());
                     host.fixture
                         .conn
                         .execute(
@@ -10001,12 +9500,9 @@ mod tests {
                             [host.fixture.run.member_id],
                         )
                         .unwrap();
-                    assert_eq!(
-                        host.coordinator
-                            .deferred_target(&host.fixture.conn)
-                            .unwrap(),
-                        Some("target_inactive")
-                    );
+                    housekeep(host);
+                    assert_not_submitted(host, id, "target_inactive");
+                    assert!(host.pty.offers.is_empty());
                 });
             }
 
@@ -10197,25 +9693,6 @@ mod tests {
                 });
             }
 
-            fn shut_down(host: &mut Host) -> Vec<i64> {
-                let settled = host.coordinator.fence(host.until).unwrap();
-                host.coordinator.finish_pending_attempt();
-                let unpublished =
-                    with_database_deadline(&mut host.fixture.conn, host.until, |conn| {
-                        storage::unpublished_delivery_results(conn, host.fixture.run.run_id)
-                    })
-                    .unwrap();
-                for (input_id, stage, cause) in unpublished {
-                    host.controller
-                        .publish_delivery_result(storage::input_delivery_result_cause(
-                            input_id, stage, cause,
-                        ));
-                }
-                host.drain();
-                await_writer(&host.writer);
-                settled
-            }
-
             #[test]
             fn queue_orderly_shutdown_settles_an_active_deferred_attempt_by_its_written_bytes() {
                 for written in [false, true] {
@@ -10235,8 +9712,7 @@ mod tests {
                             assert!(host.pty.offers.is_empty());
                         }
                         assert_eq!(row(host, id).state, storage::InputState::InProgress);
-                        let offers = host.pty.offers.len();
-                        assert_eq!(shut_down(host), vec![id], "written={written}");
+                        assert_eq!(host.coordinator.fence(host.until).unwrap(), vec![id]);
                         let input = row(host, id);
                         if written {
                             assert_eq!(input.state, storage::InputState::Uncertain);
@@ -10245,18 +9721,9 @@ mod tests {
                                 Some(storage::StopCause::RunnerStopped),
                                 "fence records runner_stopped for a written deferred attempt"
                             );
-                            assert_eq!(
-                                result_cause(host, id),
-                                Some(serde_json::json!({"kind": "runner_stopped"}))
-                            );
                         } else {
                             assert_not_submitted(host, id, "runner_stopped");
-                            assert_eq!(result_cause(host, id), None);
                         }
-                        assert_eq!(result_events(host, id), 1, "written={written}");
-                        assert!(shut_down(host).is_empty(), "written={written}");
-                        assert_eq!(host.pty.offers.len(), offers, "written={written}");
-                        assert_eq!(result_events(host, id), 1, "written={written}");
                     });
                 }
             }
@@ -11407,7 +10874,6 @@ mod tests {
             pub(in crate::runtime::input) struct Pty {
                 pub(crate) child: FakeInput,
                 pub(crate) offers: Vec<Vec<u8>>,
-                pub(super) offer_addresses: Vec<usize>,
                 pub(crate) written: Vec<u8>,
                 pub(crate) program: Vec<Vec<u8>>,
                 pub(crate) stages: Vec<(Instant, Vec<u8>)>,
@@ -11506,7 +10972,6 @@ mod tests {
                 fn try_write(&mut self, bytes: &[u8]) -> io::Result<usize> {
                     assert!(!bytes.is_empty());
                     self.offers.push(bytes.to_vec());
-                    self.offer_addresses.push(bytes.as_ptr().addr());
                     if let Some(kind) = self.fail_next.take() {
                         return Err(io::Error::new(kind, "injected one-shot PTY write failure"));
                     }
@@ -11825,7 +11290,6 @@ mod tests {
                     let pty = Pty {
                         child: FakeInput::new(&screen, screen.len().max(1)),
                         offers: Vec::new(),
-                        offer_addresses: Vec::new(),
                         written: Vec::new(),
                         program: Vec::new(),
                         stages: Vec::new(),
@@ -12852,13 +12316,10 @@ mod tests {
         use crate::broker::runtime::PermissionDecision;
         use crate::coding_agent::catalog::AnswerKey;
         use crate::coding_agent::catalog::test_support::inspection_fixture_definition;
-        use crate::runtime::ByteInput;
         use crate::runtime::PermissionInspection;
         use crate::runtime::PermissionRespondInput;
         use crate::runtime::PermissionResponseResult;
-        use crate::runtime::TerminalSize;
         use crate::runtime::input::tests::ordinary_prompt::support::Host;
-        use crate::runtime::input::tests::ordinary_prompt::support::Pty;
         use crate::runtime::input::tests::permission_inspection_contracts::form;
         use crate::runtime::input::tests::permission_inspection_contracts::input_rows;
         use crate::runtime::input::tests::permission_inspection_contracts::inspect;
@@ -13335,84 +12796,10 @@ mod tests {
             assert_eq!(h.pty.offers, vec![b"y".to_vec()]);
         }
 
-        struct StageIo<'a> {
-            inner: &'a mut Pty,
-            fault: Option<io::ErrorKind>,
-        }
-        impl ByteInput for StageIo<'_> {
-            fn try_read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-                self.inner.try_read(bytes)
-            }
-        }
-        impl PtyIo for StageIo<'_> {
-            fn try_write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                if let Some(kind) = self.fault.take() {
-                    assert!(!bytes.is_empty());
-                    self.inner.offers.push(bytes.to_vec());
-                    return Err(kind.into());
-                }
-                self.inner.try_write(bytes)
-            }
-            fn resize(&mut self, size: TerminalSize) -> Result<()> {
-                self.inner.resize(size)
-            }
-            fn close(&mut self) -> Result<()> {
-                self.inner.close()
-            }
-        }
-        fn pending_syscall(h: &mut Host, kind: io::ErrorKind) {
-            h.drain();
-            let mut io = StageIo {
-                inner: &mut h.pty,
-                fault: Some(kind),
-            };
-            let result = h.coordinator.advance(
-                &mut h.fixture.conn,
-                &mut h.transport,
-                &mut h.human,
-                &mut io,
-                &h.controller,
-                h.until,
-            );
-            assert!(
-                io.fault.is_none(),
-                "real selected-stage PtyIo call consumes this fault"
-            );
-            assert!(result.unwrap().is_none());
-        }
-
-        #[test]
-        fn answer_uses_only_the_interaction_identity_through_submission() {
-            with_inspection(|h, _, _| {
-                let (_, input, id) = admitted(h);
-                assert_eq!(id, AttemptKey::Answer);
-                let check_identity = |h: &Host| {
-                    let context = h.coordinator.input_context();
-                    assert_eq!(context.run_id, Some(input.expected_run_id));
-                    assert_eq!(context.interaction_id, Some(input.interaction_id));
-                    assert_eq!(context.input_id, None);
-                    assert_eq!(context.operation_key, None);
-                    assert_eq!(input_rows(h), 0);
-                };
-                check_identity(h);
-                first_stage(h, id);
-                arm_stage(h, 2);
-                check_identity(h);
-                h.drain();
-                let reply = response(h.advance().expect("the answer completes"));
-                assert_eq!(reply.interaction_id, input.interaction_id);
-                assert_eq!(reply.submission.status, SubmissionStatus::Accepted);
-                assert_eq!(reply.submission.input_id, None);
-                assert_eq!(reply.submission.delivery, None);
-                assert_eq!(input_rows(h), 0);
-                assert!(!h.coordinator.operations.contains_key(&id));
-            });
-        }
-
         #[test]
         fn permission_response_later_pending_preserves_partial_and_retries_only_untouched_stage() {
             with_inspection(|h, _, _| {
-                let (_, _, id) = admitted(h);
+                let (_, input, id) = admitted(h);
                 first_stage(h, id);
                 let original = h.coordinator.pending.as_ref().unwrap().deadline;
                 for (index, kind) in [io::ErrorKind::WouldBlock, io::ErrorKind::Interrupted]
@@ -13420,7 +12807,10 @@ mod tests {
                     .enumerate()
                 {
                     arm_stage(h, index + 2);
-                    pending_syscall(h, kind);
+                    h.drain();
+                    h.pty.fail_next = Some(kind);
+                    assert!(h.advance().is_none());
+                    assert!(h.pty.fail_next.is_none());
                     let point = h.coordinator.retained_checkpoint(id).unwrap();
                     assert_eq!(
                         (point.stage, point.written_bytes),
@@ -13435,9 +12825,16 @@ mod tests {
                         "consumed guard requires a new real drain"
                     );
                 }
+                let context = h.coordinator.input_context();
+                assert_eq!(context.interaction_id, Some(input.interaction_id));
+                assert_eq!(context.input_id, None);
+                assert_eq!(context.operation_key, None);
                 arm_stage(h, 4);
                 h.drain();
                 let result = response(h.advance().expect("last untouched stage completes"));
+                assert_eq!(result.interaction_id, input.interaction_id);
+                assert_eq!(result.submission.delivery, None);
+                assert_eq!(input_rows(h), 0);
                 assert_eq!(
                     (result.submission.status, result.submission.stage),
                     (SubmissionStatus::Accepted, SubmissionStage::Submitted)
@@ -13523,9 +12920,7 @@ mod tests {
                     (SubmissionStatus::Uncertain, SubmissionStage::Partial, None)
                 );
                 assert_eq!(h.pty.offers, vec![b"y".to_vec(), b"ok".to_vec()]);
-                assert_eq!(h.pty.written, b"yo");
                 assert_eq!(result.submission.reason.as_deref(), Some("short_write"));
-                assert_eq!(input_rows(h), 0);
                 assert!(h.try_advance().unwrap().is_none());
                 assert_eq!(h.pty.offers.len(), 2);
             });

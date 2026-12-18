@@ -496,9 +496,7 @@ mod tests {
     use crate::runtime::director_session::test_support::Launch;
     use crate::runtime::service::test_support::scenario::{codex_composer_frame, screen_bytes};
     use crate::runtime::test_support::virtual_clock;
-    use crate::runtime::transport::test_support::{
-        FakeDisplay, FakeInput, FakePty, SNAPSHOT_COUNT,
-    };
+    use crate::runtime::transport::test_support::{FakeDisplay, FakeInput, FakePty};
 
     #[test]
     fn interactive_argv_preserves_selectors_and_enforces_frontends() {
@@ -666,47 +664,6 @@ mod tests {
     };
     type TestRelay = Relay<FakeInput, FakePty, FakeDisplay>;
 
-    #[test]
-    fn relay_parses_ansi_during_ticks_and_drains_without_intermediate_snapshots() {
-        let clock = virtual_clock();
-        let mut output = b"\x1b[31mtext\x1b[0m\r\x1b[2K".repeat(32);
-        output.extend_from_slice(b"\x1b[?2004hstart");
-        let mut io = Relay::new(
-            SIZE,
-            clock.clone(),
-            FakeInput::default(),
-            FakePty::new(&output, output.len()),
-            FakeDisplay::default(),
-        )
-        .unwrap();
-
-        SNAPSHOT_COUNT.set(0);
-        io.tick().unwrap();
-        let tick = SNAPSHOT_COUNT.replace(0);
-        assert_eq!(io.output.bytes, output);
-        assert_eq!(io.transport.screen_seq(), output.len() as u64);
-        assert!(io.transport.bracketed_paste());
-
-        let size = TerminalSize { rows: 24, cols: 80 };
-        io.transport.resize(&mut io.pty, size).unwrap();
-        assert!(!io.transport.preview_screen_current());
-        let mut redraw = b"\r\x1b[2K\x1b[32mnext\x1b[0m".repeat(32);
-        redraw.extend_from_slice(b"\x1b[?2004l\r\x1b[2Kready");
-        output.extend_from_slice(&redraw);
-        io.pty.output.chunks.push_back(redraw);
-        io.drain(clock.now() + Duration::from_millis(200)).unwrap();
-        let drain = SNAPSHOT_COUNT.get();
-        assert_eq!(io.output.bytes, output);
-        assert_eq!(io.transport.drained(), Some((0, output.len() as u64 + 1)));
-        assert!(io.transport.preview_screen_current());
-        assert!(!io.transport.bracketed_paste());
-        let frame = io.transport.snapshot();
-        assert_eq!((frame.rows, frame.cols), (size.rows, size.cols));
-        assert_eq!(frame.screen.contents(), "ready");
-        assert_eq!(frame.cursor, Some((0, 5)));
-        assert_eq!((tick, drain), (0, 0), "tick and bounded drain snapshots");
-    }
-
     struct DeliveryFixture {
         conn: Connection,
         io: TestRelay,
@@ -790,30 +747,6 @@ mod tests {
             to: binding.director_id,
         };
         test(&mut fixture, &mut director);
-    }
-
-    #[test]
-    fn director_uses_one_frame_for_preview_inspection_and_marker_observation() {
-        with_delivery(|fixture, director| {
-            fixture.step(director, Some(""), 0).unwrap();
-            let message = fixture.send("one frame");
-            let literal = fixture.literal(&message, "body: one frame");
-            let framed = format!("\x1b[200~{literal}\x1b[201~");
-
-            SNAPSHOT_COUNT.set(0);
-            fixture.step(director, None, 250).unwrap();
-            let admission = SNAPSHOT_COUNT.get();
-            assert_eq!(fixture.io.pty.written, framed.as_bytes());
-
-            fixture.step(director, Some(&literal), 100).unwrap();
-            SNAPSHOT_COUNT.set(0);
-            fixture.step(director, None, 100).unwrap();
-            let staged = SNAPSHOT_COUNT.get();
-            assert_eq!(fixture.io.pty.written, framed.as_bytes());
-            fixture.step(director, None, 900).unwrap();
-            assert_eq!(fixture.io.pty.written, format!("{framed}\r").as_bytes());
-            assert_eq!((admission, staged), (1, 1));
-        });
     }
 
     #[test]

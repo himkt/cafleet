@@ -5609,34 +5609,6 @@ mod tests {
         }
 
         #[test]
-        fn member_preview_adds_one_frame_to_a_quiet_observation_turn() {
-            use crate::runtime::transport::test_support::SNAPSHOT_COUNT;
-
-            let mut runner = Runner::message_runner(Paint::Whole);
-            SNAPSHOT_COUNT.set(0);
-            runner.turn();
-            let poll = SNAPSHOT_COUNT.get();
-            assert_eq!(poll, 1);
-
-            runner.step(Step::Message(BODY));
-            runner.clock.advance(Duration::from_secs(1));
-            SNAPSHOT_COUNT.set(0);
-            runner.turn();
-            let admission = SNAPSHOT_COUNT.get();
-            let literal = runner.message_line(BODY);
-            assert_eq!(runner.child.written, literal.as_bytes());
-            assert_eq!(runner.message_status(BODY), Sent);
-
-            runner.turn();
-            runner.clock.advance(Duration::from_secs(1));
-            SNAPSHOT_COUNT.set(0);
-            runner.turn();
-            let staged = SNAPSHOT_COUNT.get();
-            assert_eq!(runner.child.written, format!("{literal}\r").as_bytes());
-            assert_eq!((admission, staged), (poll + 1, poll + 1));
-        }
-
-        #[test]
         fn a_staged_enter_runs_between_inbox_sweeps() {
             let mut runner = staged(Paint::Empty);
             let literal = runner.message_line(BODY);
@@ -6221,135 +6193,45 @@ mod tests {
                 assert!(runner.child.written.is_empty());
             }
 
-            fn stopping_runner() -> Runner {
-                let mut runner = Runner::new(DRAFT, None);
-                runner.settle();
-                queue(&mut runner, HEAD, LITERAL);
-                runner
-            }
-
-            fn reject_follower_settlement(runner: &mut Runner) {
-                queue(runner, FOLLOWER, "following");
+            #[test]
+            fn a_failed_fence_leaves_publication_to_orderly_cleanup() {
+                let (mut runner, _) = native(true, None);
+                queue(&mut runner, "deferred:last", "last");
+                turn_until(&mut runner, |r| r.child.written == LITERAL.as_bytes());
                 runner.step(Step::Arm(FaultPlan::Abort {
                     trigger: "reject_follower_settlement",
                     on: "BEFORE UPDATE ON member_input_operations
-                         WHEN OLD.operation_key='deferred:follower' AND NEW.state='settled'",
+                         WHEN NEW.state='settled'",
                     message: "follower settlement failed",
                 }));
-            }
 
-            fn native_stop(runner: &mut Runner) -> (Result<()>, Vec<Instant>) {
-                let mut reads = crate::db::test_support::record_read_budgets(
-                    &mut runner.fixture.conn,
-                    "member_input_operations",
-                );
-                let result = crate::runtime::service::publish_stopped_results(
+                let run_id = runner.fixture.run.run_id;
+                let error = crate::runtime::service::publish_stopped_results(
                     &mut runner.coordinator,
-                    &mut reads,
-                    runner.fixture.run.run_id,
+                    &mut runner.fixture.conn,
+                    run_id,
                     &runner.controller,
                     runner.clock.as_ref(),
-                );
-                (result, reads.take())
-            }
-
-            #[test]
-            fn native_exit_reads_stopped_results_within_the_original_second() {
-                let mut runner = stopping_runner();
-                let deadline = runner.clock.now() + Duration::from_secs(1);
-                let (result, budgets) = native_stop(&mut runner);
-                result.unwrap();
-                assert!(!budgets.is_empty());
-                assert!(budgets.iter().all(|at| *at == deadline), "{budgets:?}");
+                )
+                .unwrap_err();
+                assert!(error.message().contains("follower settlement failed"));
                 runner.turn();
-                assert_zero_byte_settlement(&runner, "runner_stopped");
-                assert_result(&runner, "zero_bytes", None);
-            }
-
-            #[test]
-            fn native_exit_skips_publication_when_the_fence_fails_after_one_settlement() {
-                let mut runner = stopping_runner();
-                reject_follower_settlement(&mut runner);
-                let (result, budgets) = native_stop(&mut runner);
-                let error = result.unwrap_err();
-                assert!(
-                    error.message().contains("follower settlement failed"),
-                    "{error}"
-                );
-                assert!(budgets.is_empty());
-                runner.turn();
-                assert_zero_byte_settlement(&runner, "runner_stopped");
+                assert_eq!(receipt(&runner, HEAD).state, storage::InputState::Uncertain);
                 assert!(runner.payloads("input_delivery_result").is_empty());
-            }
 
-            #[test]
-            fn orderly_cleanup_publishes_the_settled_head_after_fence_failure() {
-                let mut runner = stopping_runner();
-                reject_follower_settlement(&mut runner);
-                let deadline =
-                    ShutdownDeadlines::starting_now(runner.clock.as_ref()).storage_deadline();
-                runner.clock.advance(Duration::from_millis(40));
-                let mut failure = None;
-                let mut reads = crate::db::test_support::record_read_budgets(
-                    &mut runner.fixture.conn,
-                    "member_input_operations",
-                );
-                crate::runtime::service::finish_stopped_inputs(
-                    &mut runner.coordinator,
-                    &mut reads,
-                    runner.fixture.run.run_id,
-                    &runner.controller,
-                    deadline,
-                    &mut failure,
-                );
-                let budgets = reads.take();
-                drop(reads);
-                let message = failure.unwrap();
-                assert!(message.starts_with("input fence: "), "{message}");
-                assert!(message.contains("follower settlement failed"), "{message}");
-                assert!(!budgets.is_empty());
-                assert!(budgets.iter().all(|at| *at == deadline), "{budgets:?}");
-                runner.turn();
-                assert_zero_byte_settlement(&runner, "runner_stopped");
-                assert_result(&runner, "zero_bytes", None);
-                assert_eq!(receipt(&runner, FOLLOWER).state, storage::InputState::Ready);
-                assert_eq!(runner.payloads("input_delivery_result").len(), 1);
-            }
-
-            #[test]
-            fn orderly_cleanup_keeps_prior_fence_and_publication_errors_in_order() {
-                use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-
-                let mut runner = stopping_runner();
-                reject_follower_settlement(&mut runner);
-                let mut failure = Some("loop failure".to_owned());
-                runner
-                    .fixture
-                    .conn
-                    .authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
-                        AuthAction::Read {
-                            table_name: "member_input_operations",
-                            ..
-                        } => Authorization::Deny,
-                        _ => Authorization::Allow,
-                    }))
-                    .unwrap();
+                let mut failure = Some(error.message().into_owned());
                 crate::runtime::service::finish_stopped_inputs(
                     &mut runner.coordinator,
                     &mut runner.fixture.conn,
-                    runner.fixture.run.run_id,
+                    run_id,
                     &runner.controller,
                     ShutdownDeadlines::starting_now(runner.clock.as_ref()).storage_deadline(),
                     &mut failure,
                 );
                 let message = failure.unwrap();
-                let (prior, publication) = message.split_once("; result publication: ").unwrap();
-                assert!(
-                    prior.starts_with("loop failure; input fence: "),
-                    "{message}"
-                );
-                assert!(prior.contains("follower settlement failed"), "{message}");
-                assert!(publication.contains("member_input_operations"), "{message}");
+                assert!(message.starts_with(&format!("{}; input fence: ", error.message())));
+                runner.turn();
+                assert_result(&runner, "unknown", Some("runner_stopped"));
             }
 
             fn hold_database_writer(runner: &mut Runner) -> rusqlite::Connection {

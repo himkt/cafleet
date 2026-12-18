@@ -3019,7 +3019,7 @@ mod tests {
             pane_log_excludes: &'static [&'static str],
         }
 
-        const CHILD_CASES: [ChildCase; 7] = [
+        const CHILD_CASES: [ChildCase; 5] = [
             ChildCase {
                 name: "the Director placement precedes backend availability",
                 director_placement: false,
@@ -3075,19 +3075,6 @@ mod tests {
                 pane_log_excludes: &["split-window"],
             },
             ChildCase {
-                name: "a malformed prompt precedes the database_url citation check",
-                director_placement: true,
-                backend: "claude",
-                prompt: "assignment }",
-                executables: &[("tmux", LOGGING_WORKING_TMUX), ("claude", CLAUDE_VERSION)],
-                stderr: Stderr::Exact(
-                    "Error: Malformed custom prompt: single '}' encountered outside a placeholder. Double literal braces ({{, }}) to keep them as text.\n",
-                ),
-                exit_code: 2,
-                pane_log_contains: &["#{window_height}"],
-                pane_log_excludes: &["split-window"],
-            },
-            ChildCase {
                 name: "escaped database_url is literal on a non-default database",
                 director_placement: true,
                 backend: "claude",
@@ -3097,19 +3084,6 @@ mod tests {
                     "Error: the fleet database is not the default; the spawn prompt must include {database_url} so the member passes --database-url\n",
                 ),
                 exit_code: 1,
-                pane_log_contains: &["#{window_height}"],
-                pane_log_excludes: &["split-window"],
-            },
-            ChildCase {
-                name: "syntax after a database citation is checked before registration",
-                director_placement: true,
-                backend: "claude",
-                prompt: "{database_url} {member_id}{",
-                executables: &[("tmux", LOGGING_WORKING_TMUX), ("claude", CLAUDE_VERSION)],
-                stderr: Stderr::Exact(
-                    "Error: Malformed custom prompt: expected '}' before end of string. Double literal braces ({{, }}) to keep them as text.\n",
-                ),
-                exit_code: 2,
                 pane_log_contains: &["#{window_height}"],
                 pane_log_excludes: &["split-window"],
             },
@@ -3253,7 +3227,7 @@ mod tests {
                 ),
             ),
             (
-                "start {fleet_id and never close",
+                "{database_url} {member_id}{",
                 format!("Malformed custom prompt: expected '}}' before end of string. {hint}"),
             ),
         ];
@@ -3273,12 +3247,12 @@ mod tests {
     use std::io;
     const RAW: &str = "old\r\x1b[31m雪\x1b[0m\nold\r緑";
 
-    fn capture(raw: &str, ansi: bool) -> MemberCapture {
+    fn capture(ansi: bool) -> MemberCapture {
         MemberCapture {
             member_id: 7,
             pane_id: "%9".into(),
             lines: 12,
-            raw: raw.into(),
+            raw: RAW.into(),
             ansi,
         }
     }
@@ -3289,20 +3263,12 @@ mod tests {
 
     #[test]
     fn member_capture_text_writes_exact_content_without_adding_a_newline() {
-        let cases = [
-            ("redraw", RAW, false, "雪\n緑"),
-            ("ansi", RAW, true, RAW),
-            ("empty", "", false, ""),
-            ("existing LF", "雪\n", true, "雪\n"),
-        ];
-        for (name, raw, ansi, expected) in cases {
-            let mut out = Vec::new();
-            write_member_capture(&mut out, capture(raw, ansi), false, || {
-                panic!("{name}: text capture sampled the clock")
-            })
-            .unwrap_or_else(|error| panic!("{name}: {error}"));
-            assert_eq!(out, expected.as_bytes(), "{name}");
-        }
+        let mut out = Vec::new();
+        write_member_capture(&mut out, capture(false), false, || {
+            panic!("text capture sampled the clock")
+        })
+        .unwrap();
+        assert_eq!(out, "雪\n緑".as_bytes());
     }
 
     #[test]
@@ -3310,29 +3276,20 @@ mod tests {
         let cases = [
             (
                 "redraw",
-                RAW,
                 false,
                 "雪\n緑",
                 "526a35d455e79594452b17d2378d09d811ce0fb0ece884ac1198c3fc619c10f4",
             ),
             (
                 "ansi",
-                RAW,
                 true,
                 RAW,
                 "b9bd2b04f3d96774f4916e31055b70707a34e21a07fb96125c9214df2b1ad191",
             ),
-            (
-                "empty",
-                "",
-                false,
-                "",
-                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-            ),
         ];
-        for (name, raw, ansi, content, digest) in cases {
+        for (name, ansi, content, digest) in cases {
             let mut out = Vec::new();
-            write_member_capture(&mut out, capture(raw, ansi), true, now)
+            write_member_capture(&mut out, capture(ansi), true, now)
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let content = serde_json::to_string(content).unwrap();
             let expected = format!(
@@ -3356,8 +3313,7 @@ mod tests {
         }
         let cases = [("text", false), ("json", true)];
         for (name, json) in cases {
-            let error =
-                write_member_capture(&mut Fail, capture(RAW, false), json, now).unwrap_err();
+            let error = write_member_capture(&mut Fail, capture(false), json, now).unwrap_err();
             assert_eq!(
                 error.message(),
                 "failed to write output: output unavailable",

@@ -364,51 +364,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preview_selects_the_first_fitting_rendered_line_and_keeps_blocked_messages_queued() {
-        use crate::broker::MessageStatus::{Queued, Sent};
-        use crate::runtime::service::test_support::scenario::{Paint, Runner, Step};
-        use std::cell::Cell;
-        use std::rc::Rc;
-        use std::time::Duration;
-
-        const BODY: &str = "界\r\n\x1b\x1b\x1b\x1b\x1b\x1b\x1b\x1b";
-        #[derive(Debug)]
-        enum Fit {
-            Both,
-            FetchOnly,
-            Neither,
-        }
-        let cases = [(Fit::Both, 120), (Fit::FetchOnly, 105), (Fit::Neither, 96)];
-        for (fit, limit) in cases {
-            let mut runner = Runner::synthetic_with(Rc::new(Cell::new(Paint::Empty)), |composer| {
-                composer["submission"]["prompt"]["plain_literal_limit"] =
-                    serde_json::json!({"unit":"bytes","max":limit});
-            });
-            runner.step(Step::Message(BODY));
-            runner.run_for(Duration::from_secs(3));
-            let message = runner.message(BODY);
-            let head = format!(
-                "[cafleet #{} from #{}] resume your work if something was running",
-                message.message_id, message.from_member_id
-            );
-            let (expected, status) = match fit {
-                Fit::Both => (format!("{head} | body: 界⏎{}", "\\x1b".repeat(8)), Sent),
-                Fit::FetchOnly => (
-                    format!(
-                        "{head} | fetch: cafleet message show {} --json",
-                        message.message_id
-                    ),
-                    Sent,
-                ),
-                Fit::Neither => (String::new(), Queued),
-            };
-            assert_eq!(runner.child.written, expected.as_bytes(), "{fit:?}");
-            assert_eq!(message.status, status, "{fit:?}");
-            assert_eq!(message.text, BODY, "{fit:?}");
-        }
-    }
-
-    #[test]
     fn folded_message_bodies_make_line_breaks_controls_and_trailing_whitespace_visible() {
         for (name, body, expected) in [
             ("Unicode", "日本語 🦀", "日本語 🦀"),

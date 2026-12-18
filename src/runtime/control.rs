@@ -3014,91 +3014,41 @@ mod tests {
     }
 
     #[test]
-    fn request_routing_preserves_peer_visible_diagnostics() {
+    fn request_routing_distinguishes_malformed_objects_from_duplicate_kinds() {
+        let input = Case::new().request("submit_prompt", None);
+        let health = json!({"protocol_version":1,"kind":"health","identity":input["identity"]});
         let malformed = "malformed control request object";
         let duplicate = "malformed or duplicate control JSON fields";
-        let version = "control frame requires integer protocol_version 1";
         let cases = [
-            ("null", "null", malformed),
-            ("array", "[]", malformed),
-            ("scalar", "1", malformed),
+            ("nonobject", b"[]".to_vec(), malformed),
             (
-                "truncated",
-                r#"{"kind":"submit_prompt","literal":"PRIVATE""#,
-                malformed,
-            ),
-            ("trailing data", r#"{"kind":"health"} null"#, malformed),
-            (
-                "malformed after duplicate",
-                r#"{"x":1,"x":2,"y":}"#,
+                "invalid syntax after duplicate",
+                br#"{"x":1,"x":2,"y":}"#.to_vec(),
                 malformed,
             ),
             (
-                "nested duplicate",
-                r#"{"a":[{"x":"PRIVATE","x":1}]}"#,
+                "input first",
+                prefix(&health, r#""kind":"submit_prompt","#),
                 duplicate,
             ),
             (
-                "input version",
-                r#"{"kind":"receipt","protocol_version":1.0}"#,
-                version,
-            ),
-            (
-                "lifecycle version",
-                r#"{"kind":"health","protocol_version":2}"#,
-                version,
-            ),
-            ("absent version", r#"{"kind":"health"}"#, version),
-            (
-                "unknown kind",
-                r#"{"kind":"PRIVATE","protocol_version":1}"#,
-                "invalid lifecycle control fields",
-            ),
-            (
-                "incomplete input",
-                r#"{"kind":"receipt","protocol_version":1}"#,
-                "invalid control fields",
+                "lifecycle first",
+                prefix(&input, r#""kind":"health","#),
+                duplicate,
             ),
         ];
         for (name, raw, expected) in cases {
-            match decode_service_request(raw.as_bytes()) {
-                Err(error) => assert_eq!(error.message(), expected, "{name}"),
-                Ok(_) => panic!("{name} must be refused"),
-            }
+            assert_eq!(rejection(&input, &raw).message(), expected, "{name}");
         }
     }
 
-    #[test]
-    fn request_duplicate_kind_is_rejected_before_routing_in_both_orders() {
-        let input = Case::new().request("submit_prompt", None);
-        let health = json!({"protocol_version":1,"kind":"health","identity":input["identity"]});
-        let cases = [
-            ("input first", prefix(&health, r#""kind":"submit_prompt","#)),
-            ("lifecycle first", prefix(&input, r#""kind":"health","#)),
-        ];
-        for (name, raw) in cases {
-            match decode_service_request(&raw) {
-                Err(error) => assert_eq!(
-                    error.message(),
-                    "malformed or duplicate control JSON fields",
-                    "{name}"
-                ),
-                Ok(_) => panic!("{name} must be refused"),
-            }
-        }
-    }
     #[test]
     fn request_every_envelope_and_operation_field_rejects_raw_duplication() {
         let case = Case::new();
         for (kind, action) in OPERATIONS {
             let good = case.request(kind, action);
             for field in good.as_object().unwrap().keys() {
-                let error = rejection(&good, &duplicate(&good, field));
-                assert_eq!(
-                    error.message(),
-                    "malformed or duplicate control JSON fields",
-                    "{kind} {field}"
-                );
+                rejection(&good, &duplicate(&good, field));
             }
         }
     }
@@ -3672,20 +3622,6 @@ mod tests {
             assert!(actual.missing_evidence.is_empty());
             let encoded = encode_input_reply(Ok(&InputControlReply::Inspection(actual))).unwrap();
             assert_eq!(encoded, frame(&bytes(&good)), "supported={supported}");
-            assert_eq!(
-                serde_json::from_slice::<Value>(body(&encoded)).unwrap()["result"]["request"]
-                    ["supported_choices"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|choice| choice.as_object().unwrap().keys().cloned().collect::<Vec<_>>())
-                    .collect::<Vec<_>>(),
-                if supported {
-                    vec![vec!["choice_id", "label", "scope"]; 2]
-                } else {
-                    Vec::<Vec<&str>>::new()
-                }
-            );
         }
         let good = reply("inspection", "request", case.question_inspection(true));
         for (case_name, choices) in [

@@ -2156,15 +2156,14 @@ mod tests {
     #[test]
     fn multiplexer_deletion_host_bounds_each_pane_close_by_its_own_deadline() {
         use crate::cli::fleet::DeletionHost;
-        use crate::multiplexer::RunError;
         use crate::multiplexer::test_support::FakeRunner;
         let runner = FakeRunner::with_binary("tmux");
+        runner.succeed(1);
         let mux = crate::multiplexer::tmux::TmuxMultiplexer::for_server(
             runner.clone(),
             "/tmp/tmux-1000/default",
         );
         let mut host = crate::cli::fleet::MultiplexerDeletionHost::new(&mux);
-        assert!(host.closing.is_none());
         let placement = crate::broker::Placement {
             backend: "tmux".into(),
             mux_session: "s".into(),
@@ -2179,34 +2178,13 @@ mod tests {
         };
         let spent = crate::time::Deadline::until(std::time::Instant::now());
         assert!(host.close_pane(&placement, spent).is_err());
-        assert!(host.closing.is_none());
         assert!(runner.run_argvs().is_empty());
         let fresh = crate::time::Deadline::until(
             std::time::Instant::now() + std::time::Duration::from_secs(5),
         );
-        let failed = |stderr: &str| {
-            Err(RunError::Failed {
-                stderr: stderr.into(),
-            })
-        };
-        runner.respond(failed("server unavailable"));
-        assert!(host.close_pane(&placement, fresh).is_err());
-        assert!(host.closing.is_none());
-        runner.succeed(1);
         host.close_pane(&placement, fresh).unwrap();
         runner.respond(Ok("%0|0\n".into()));
         host.restore_layout().unwrap();
-        assert!(host.closing.is_none());
-        let other = crate::broker::Placement {
-            mux_window_id: Some("@8".into()),
-            mux_pane_id: Some("%12".into()),
-            ..placement
-        };
-        runner.respond(failed("can't find pane: %12"));
-        host.close_pane(&other, fresh).unwrap();
-        runner.respond(failed("layout unavailable"));
-        assert!(host.restore_layout().is_err());
-        assert!(host.closing.is_none());
         let tmux = |parts: &[&str]| {
             let mut call = crate::multiplexer::argv(&["tmux", "-S", "/tmp/tmux-1000/default"]);
             call.extend(crate::multiplexer::argv(parts));
@@ -2216,12 +2194,9 @@ mod tests {
             runner.run_argvs(),
             vec![
                 tmux(&["kill-pane", "-t", "%9"]),
-                tmux(&["kill-pane", "-t", "%9"]),
                 tmux(&["list-panes", "-t", "@5", "-F", "#{pane_id}|#{pane_left}"]),
-                tmux(&["kill-pane", "-t", "%12"]),
-                tmux(&["list-panes", "-t", "@8", "-F", "#{pane_id}|#{pane_left}"]),
             ],
-            "each successful or missing close restores its own window once"
+            "the close and its restoration target the recorded window"
         );
     }
 

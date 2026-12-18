@@ -738,145 +738,6 @@ mod tests {
     }
 
     #[test]
-    fn owned_update_reuses_the_owner_until_the_write_then_reloads_both_rows() {
-        let mut fixture = Fixture::new();
-        let owner = fixture.activate();
-        let input = fixture.input(&owner, "prompt:owned", InputKind::Prompt);
-        let (result, statements) =
-            crate::db::test_support::trace_statements(&mut fixture.conn, |conn| {
-                record_input_state(
-                    conn,
-                    &owner,
-                    input.input_id,
-                    InputState::InProgress,
-                    InputState::Accepted,
-                )
-            });
-        assert_eq!(result.unwrap().state, InputState::Accepted);
-        let mut operations = Vec::new();
-        for sql in crate::db::test_support::immediate_transaction(&statements, "COMMIT") {
-            if sql.contains("FROM member_runs ") {
-                operations.push("run");
-            } else if sql.contains("FROM member_input_operations ") {
-                operations.push("receipt");
-            } else if sql.starts_with("UPDATE member_input_operations ") {
-                operations.push("update");
-            }
-        }
-        assert_eq!(
-            operations,
-            ["run", "receipt", "update", "receipt", "run"],
-            "{statements:?}"
-        );
-    }
-
-    #[test]
-    fn owned_update_validates_stored_parent_then_projection_then_ownership() {
-        let mut fixture = Fixture::new();
-        let owner = fixture.activate();
-        let other = second_owner(&mut fixture);
-        let foreign = fixture.input(&other, "prompt:foreign", InputKind::Prompt);
-        let local = fixture.input(&owner, "prompt:local", InputKind::Prompt);
-        let invalid_method = "member_input_operations.delivery_method";
-        let invalid_projection = "unknown stored delivery combination";
-        let cases = [
-            (
-                "invalid foreign parent",
-                foreign.input_id,
-                "[0]",
-                "fallback",
-                "member_runs.permission_argv_json",
-                "string arguments required",
-            ),
-            (
-                "invalid foreign projection",
-                foreign.input_id,
-                "[]",
-                "fallback",
-                invalid_method,
-                invalid_projection,
-            ),
-            (
-                "foreign ownership",
-                foreign.input_id,
-                "[]",
-                "profile",
-                "input_id",
-                "input belongs to another run",
-            ),
-            (
-                "invalid owned projection",
-                local.input_id,
-                "[]",
-                "fallback",
-                invalid_method,
-                invalid_projection,
-            ),
-        ];
-        for (name, id, argv, method, expected_field, expected_value) in cases {
-            fixture
-                .conn
-                .execute(
-                    "UPDATE member_runs SET permission_argv_json=?1 WHERE run_id=?2",
-                    params![argv, other.run_id],
-                )
-                .unwrap();
-            fixture
-                .conn
-                .execute(
-                    "UPDATE member_input_operations SET delivery_method=?1 WHERE input_id=?2",
-                    params![method, id],
-                )
-                .unwrap();
-            let before = durable_state(&fixture.conn);
-            let failure = record_input_state(
-                &mut fixture.conn,
-                &owner,
-                id,
-                InputState::InProgress,
-                InputState::Accepted,
-            )
-            .expect_err(name);
-            assert!(
-                matches!(&failure, CafleetError::InvalidStoredValue { field, value }
-                    if field == expected_field && value == expected_value),
-                "{name}: {failure}"
-            );
-            assert_eq!(durable_state(&fixture.conn), before, "{name}");
-        }
-    }
-
-    #[test]
-    fn corrupting_the_parent_after_an_input_update_rolls_back_both_rows() {
-        let mut fixture = Fixture::new();
-        let owner = fixture.activate();
-        let input = fixture.input(&owner, "prompt:trigger", InputKind::Prompt);
-        fixture
-            .conn
-            .execute_batch(
-                "CREATE TRIGGER corrupt_parent AFTER UPDATE ON member_input_operations BEGIN
-                UPDATE member_runs SET permission_argv_json='[0]' WHERE run_id=NEW.run_id;
-             END",
-            )
-            .unwrap();
-        let before = durable_state(&fixture.conn);
-        let failure = record_input_state(
-            &mut fixture.conn,
-            &owner,
-            input.input_id,
-            InputState::InProgress,
-            InputState::Accepted,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(&failure, CafleetError::InvalidStoredValue { field, value }
-                if field == "member_runs.permission_argv_json" && value == "string arguments required"),
-            "{failure}"
-        );
-        assert_eq!(durable_state(&fixture.reopen()), before);
-    }
-
-    #[test]
     fn input_payload_digest_hashes_the_key_sorted_payload() {
         use crate::runtime::SubmitInput;
         let literal = "say \"hi\" λ";
@@ -1221,20 +1082,59 @@ mod tests {
                 Accepted,
                 AlreadyUncertain,
                 SupersededOwner,
+                Foreign,
+                ForeignParent,
+                ForeignProjection,
+                OwnedProjection,
+                ParentRollback,
             }
+            const BAD_PROJECTION: &str = "a ready input has no selected method";
             const CASES: &[(Refused, &str)] = &[
                 (Refused::PlainStateTransition, "invalid input transition"),
                 (Refused::Ready, "input state changed"),
                 (Refused::Accepted, "input state changed"),
                 (Refused::AlreadyUncertain, "input state changed"),
                 (Refused::SupersededOwner, "stale ownership token"),
+                (Refused::Foreign, "input belongs to another run"),
+                (Refused::ForeignParent, "string arguments required"),
+                (Refused::ForeignProjection, BAD_PROJECTION),
+                (Refused::OwnedProjection, BAD_PROJECTION),
+                (Refused::ParentRollback, "string arguments required"),
             ];
             for &(case, message) in CASES {
                 let mut fixture = Fixture::new();
-                let owner = fixture.activate();
+                let mut owner = fixture.activate();
                 let input = fixture.input(&owner, "prompt:refused", InputKind::Prompt);
                 match case {
-                    Refused::PlainStateTransition | Refused::SupersededOwner => {}
+                    Refused::PlainStateTransition => {}
+                    Refused::SupersededOwner => {
+                        fixture.activate_next_epoch();
+                    }
+                    Refused::Foreign => owner = second_owner(&mut fixture),
+                    Refused::ForeignParent
+                    | Refused::ForeignProjection
+                    | Refused::OwnedProjection => {
+                        if !matches!(case, Refused::OwnedProjection) {
+                            owner = second_owner(&mut fixture);
+                        }
+                        fixture.conn.execute(
+                            "UPDATE member_input_operations SET state='ready' WHERE input_id=?1",
+                            [input.input_id],
+                        ).unwrap();
+                        if matches!(case, Refused::ForeignParent) {
+                            fixture.conn.execute(
+                                "UPDATE member_runs SET permission_argv_json='[0]' WHERE run_id=?1",
+                                [input.run_id],
+                            ).unwrap();
+                        }
+                    }
+                    Refused::ParentRollback => {
+                        fixture.conn.execute_batch(
+                            "CREATE TRIGGER corrupt_parent AFTER UPDATE ON member_input_operations BEGIN
+                                UPDATE member_runs SET permission_argv_json='[0]' WHERE run_id=NEW.run_id;
+                             END",
+                        ).unwrap();
+                    }
                     Refused::Ready => {
                         storage::requeue_zero_byte_immediate(
                             &mut fixture.conn,
@@ -1264,9 +1164,6 @@ mod tests {
                         .unwrap();
                     }
                 }
-                if matches!(case, Refused::SupersededOwner) {
-                    fixture.activate_next_epoch();
-                }
                 let before = durable_state(&fixture.conn);
                 let result = if matches!(case, Refused::PlainStateTransition) {
                     storage::record_input_state(
@@ -1290,13 +1187,13 @@ mod tests {
                     "{case:?}: {error:?}"
                 );
                 assert_eq!(durable_state(&fixture.conn), before, "{case:?}");
-                let stored = storage::get_input(&fixture.conn, input.input_id).unwrap();
+                let stored = || storage::get_input(&fixture.conn, input.input_id).unwrap();
                 match case {
                     Refused::PlainStateTransition => {
-                        assert_eq!(stored.state, InputState::InProgress, "{case:?}")
+                        assert_eq!(stored().state, InputState::InProgress, "{case:?}")
                     }
                     Refused::AlreadyUncertain => assert_eq!(
-                        stored.stop_cause,
+                        stored().stop_cause,
                         Some(StopCause::WriteFailed),
                         "a repeated transition keeps the first recorded cause"
                     ),
