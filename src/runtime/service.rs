@@ -11517,6 +11517,7 @@ mod tests {
             enum Paint {
                 Composer,
                 CodexGoal,
+                CodexPadded { suffix: &'static str, paired: bool },
                 ClaudeEffort,
                 ClaudeTranscript,
                 ClaudeAssistantLookalike,
@@ -11656,6 +11657,22 @@ mod tests {
 
                 fn codex(&self, rows: &mut [String], cols: usize, typed: &str) {
                     let height = rows.len();
+                    if let Paint::CodexPadded { suffix, paired } = self.paint {
+                        let bg = "\x1b[48;2;53;53;53m";
+                        let inset = format!("{bg}{:cols$}\x1b[0m", "");
+                        let pad = cols - 2 - unicode_width::UnicodeWidthStr::width(typed);
+                        rows[height - 5] = inset.clone();
+                        rows[height - 4] = format!(
+                            "{bg}\x1b[1m›\x1b[22m {typed}{suffix} \x1b[0m{bg}{}\x1b[0m",
+                            " ".repeat(pad - 1)
+                        );
+                        if paired {
+                            rows[height - 3] = inset;
+                        }
+                        rows[height - 2] = "  GPT-6 · ~/work · main · Context 35% used".into();
+                        rows[height - 1] = "  \x1b[1mtab\x1b[0m to queue message".into();
+                        return;
+                    }
                     if self.paint == Paint::ModelSelector {
                         let menu = [
                             "  \x1b[1mSelect Model and Effort\x1b[0m",
@@ -12008,6 +12025,34 @@ mod tests {
                     "{:?}",
                     run.director_diagnostics()
                 );
+            }
+
+            #[test]
+            fn codex_herdr_preview_distinguishes_inset_padding_from_an_extra_space() {
+                let cases = [
+                    ("matching background", "", true, true),
+                    ("distinct background", "\x1b[41m", true, false),
+                    ("underlined space", "\x1b[4m", true, false),
+                    ("unpainted lower inset", "", false, false),
+                ];
+                for (name, suffix, paired, submit) in cases {
+                    let mut run = native_run(CodingAgent::Codex);
+                    run.on_herdr(81, 146, 148);
+                    with_native(&run, |pane| {
+                        pane.on_type = Some(Paint::CodexPadded { suffix, paired });
+                    });
+                    let message = run.report("complete (doc) — 2 issues");
+                    let mut sweep = run.sweep(ProfileCatalog::bundled().clone());
+                    run.tick(&mut sweep);
+                    assert_written(&run, CodingAgent::Codex, &message, name);
+                    assert_eq!(
+                        run.pane.submits(),
+                        usize::from(submit),
+                        "{name}: {:?}",
+                        run.director_diagnostics()
+                    );
+                    assert_eq!(run.notified(message.message_id), submit, "{name}");
+                }
             }
 
             #[test]

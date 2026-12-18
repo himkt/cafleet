@@ -2,6 +2,7 @@ use crate::broker::runtime::Coverage;
 use crate::broker::runtime::InteractionClass;
 use crate::broker::runtime::PermissionDecision;
 use crate::coding_agent::CodingAgent;
+use crate::coding_agent::detector::ComposerLayout;
 use crate::coding_agent::detector::ObservationKind;
 use crate::coding_agent::detector::ScreenRegion;
 use crate::coding_agent::geometry::CollapsedPaste;
@@ -787,7 +788,7 @@ pub(super) struct EditorTextEvidence {
     pub(super) clipped: bool,
     pub(super) scrolled: bool,
     pub(super) mode: ComposerMode,
-    pub(super) wrap_cols: u16,
+    pub(super) layout: ComposerLayout,
 }
 
 #[derive(Debug, Clone)]
@@ -983,7 +984,13 @@ impl ComposerTextSpec {
         {
             return None;
         }
-        let width = geometry.text_columns(evidence.wrap_cols)?;
+        let (wrap_cols, inset_padding) =
+            if evidence.layout == ComposerLayout::CodexBlankInsets && screen.cursor.is_none() {
+                (screen.cols, Self::codex_inset_padding(screen, editable))
+            } else {
+                (screen.painted_cols, None)
+            };
+        let width = geometry.text_columns(wrap_cols)?;
         let painted_width = geometry
             .text_columns(screen.painted_cols)
             .map_or(width, |painted| painted.min(width));
@@ -1005,8 +1012,8 @@ impl ComposerTextSpec {
                     row,
                     prefix,
                     alternate_prefix,
-                    width - inset,
-                    painted_width - inset,
+                    (width - inset, painted_width - inset),
+                    inset_padding,
                 )
             })
             .collect::<Option<Vec<_>>>()?;
@@ -1072,14 +1079,34 @@ impl ComposerTextSpec {
         })
     }
 
+    fn codex_inset_padding(
+        screen: &ScreenSnapshot,
+        editable: ScreenRegion,
+    ) -> Option<&vt100::Cell> {
+        let top = editable.top.checked_sub(1)?;
+        let bottom = editable.bottom;
+        if !screen.covered_rows.contains(&top) || !screen.covered_rows.contains(&bottom) {
+            return None;
+        }
+        let sample = screen.screen.cell(top, 0)?;
+        let style = paint_style(sample);
+        let uniform = [top, bottom].into_iter().all(|row| {
+            (0..screen.painted_cols).all(|col| {
+                let cell = screen.screen.cell(row, col).expect("covered inset cell");
+                cell.contents() == " " && paint_style(cell) == style
+            })
+        });
+        (uniform && !sample.inverse()).then_some(sample)
+    }
+
     fn read_editor_row(
         rule: &Rule,
         screen: &ScreenSnapshot,
         row: u16,
         prefix: &Regex,
         alternate_prefix: Option<&Regex>,
-        width: usize,
-        painted_width: usize,
+        (width, painted_width): (usize, usize),
+        inset_padding: Option<&vt100::Cell>,
     ) -> Option<EditorRow> {
         let last_col = screen.painted_cols.checked_sub(1)?;
         let cell = |col| {
@@ -1141,7 +1168,9 @@ impl ComposerTextSpec {
                     && (!padding.has_contents()
                         || (col >= editable_end && padding.contents() == " " && !padding.inverse()))
             })
-            .map(|col| paint_style(suffix_cell(col)));
+            .map(suffix_cell)
+            .or(inset_padding)
+            .map(paint_style);
         let styled_end = (rendered_end..editable_end)
             .rev()
             .find(|&col| {
@@ -10744,7 +10773,7 @@ mod tests {
                         clipped: false,
                         scrolled: false,
                         mode,
-                        wrap_cols: screen.painted_cols,
+                        layout: ComposerLayout::Synthetic,
                     },
                 )
                 .expect("the synthetic editor has measured boundaries and matching row prefixes")

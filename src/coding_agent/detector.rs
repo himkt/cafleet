@@ -2670,13 +2670,7 @@ impl Detector {
                         clipped: editor.clipped,
                         scrolled: editor.scrolled,
                         mode: editor.mode,
-                        wrap_cols: if editor.layout == ComposerLayout::CodexBlankInsets
-                            && screen.cursor.is_none()
-                        {
-                            screen.cols
-                        } else {
-                            screen.painted_cols
-                        },
+                        layout: editor.layout,
                     },
                 )
             {

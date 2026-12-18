@@ -2,10 +2,20 @@ use crate::broker::runtime::RunnerDiagnosticEntry;
 use crate::broker::runtime::RunnerDiagnosticSource;
 use crate::broker::runtime::diagnostic_text;
 use std::collections::VecDeque;
+use std::io::IsTerminal;
 use std::sync::Arc;
 use std::sync::Mutex;
 
 const RUNNER_DIAGNOSTIC_BUFFER: usize = 32;
+
+fn echo_to_stderr(source: RunnerDiagnosticSource, terminal: bool) -> bool {
+    match source {
+        RunnerDiagnosticSource::DirectorDelivery | RunnerDiagnosticSource::PreviewSweep => {
+            !terminal
+        }
+        _ => true,
+    }
+}
 
 #[derive(Default)]
 struct Buffer {
@@ -53,10 +63,10 @@ impl RunnerDiagnostics {
         self.0.lock().expect("runner diagnostics buffer")
     }
 
-    /// Prints `message` to the runner's stderr and buffers it sanitized, merging a repeat of the
-    /// same source and message.
     pub(crate) fn record(&self, source: RunnerDiagnosticSource, message: &str, at: &str) {
-        eprintln!("member runtime: {message}");
+        if echo_to_stderr(source, std::io::stderr().is_terminal()) {
+            eprintln!("member runtime: {message}");
+        }
         let mut buffer = self.buffer();
         buffer.merge(RunnerDiagnosticEntry {
             source,
@@ -142,6 +152,19 @@ mod tests {
             first_at: at(first),
             last_at: at(last),
             count,
+        }
+    }
+
+    #[test]
+    fn delivery_diagnostics_reach_redirected_stderr_and_stay_off_the_terminal() {
+        let cases = [
+            (RunnerDiagnosticSource::DirectorDelivery, false),
+            (RunnerDiagnosticSource::PreviewSweep, false),
+            (RunnerDiagnosticSource::EventWriter, true),
+        ];
+        for (source, interactive) in cases {
+            assert_eq!(echo_to_stderr(source, true), interactive, "{source:?}");
+            assert!(echo_to_stderr(source, false), "{source:?}");
         }
     }
 
