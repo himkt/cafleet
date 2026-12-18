@@ -73,9 +73,9 @@ cafleet message poll 2 --json
 
 The Director records each message's sender, required action and artifact pointers before running another command. A confirmed full preview or a poll consumes the message. Polling after an earlier poll consumed the preview's message can return `[]`. Keep deferred questions and approvals in host-owned task state. For a missing wake or text left in the editor, follow [generated input recovery](concepts/members.md#deliver-generated-input). The [Director consumption](https://github.com/himkt/cafleet/blob/main/SPEC.md#director-consumption-and-continuation) contract owns the full procedure.
 
-Keep the Director's composer clear between turns. Delivery waits for a verified empty composer with no blocking interaction, and the oldest held message blocks newer ones. [Director requirements](concepts/coding-agents.md#director-requirements) explains how each backend takes a preview during a running turn.
+Keep the Director's composer clear between turns. The oldest held message blocks newer ones. After 10 minutes CAFleet can [append a preview to an unchanged draft and submit both](concepts/director.md#automatic-submission). [Director requirements](concepts/coding-agents.md#director-requirements) explains how each backend takes a preview during a running turn.
 
-Poll before deleting the fleet, when a reply is overdue and after context loss. If the Director session ends, use its original ID and database for [manual polling](concepts/director.md#manual-polling). Members and the inbox survive the session. A poll leaves any visible draft in place. Put `> ` before `[cafleet #` when quoting a preview to prevent automatic submission.
+Poll before deleting the fleet, when a reply is overdue and after context loss. If the Director session ends, use its original ID and database for [manual polling](concepts/director.md#manual-polling). Members and the inbox survive the session. A poll leaves any visible draft in place.
 
 ### Handle an observed permission request
 

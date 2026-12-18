@@ -175,11 +175,13 @@ A confirmed, unedited `full` preview in a verified composer consumes the message
 
 The [launched](#launch) Director checks for pending messages oldest first every 250 ms while bound, even with no active members. Supported versions use the profile selected at launch. Direct sessions and unverified versions use manual polling. Check `cafleet doctor` for delivery state, then follow [Director wake](director.md#director-wake).
 
+CAFleet writes a preview in a verified empty chat editor. If the same message waits behind a fully visible, unchanged Director draft for 10 minutes with the cursor at the end, CAFleet can append a space and the preview, then submit both together. Keep private notes outside the editor. Shell input and slash commands stay under manual control. Automatic Enter requires one quiet second and an exact match with the preview CAFleet wrote or the original draft plus the appended text. An edit holds submission while the text differs.
+
 ### Reserved preview prefix
 
-On a bound Director or member with a verified composer, CAFleet stages one preview at a time in a verified empty chat editor. Once the editor has been seen empty, any draft starting with the exact ASCII prefix `[cafleet #` can trigger Enter after one second of stable text, cursor and geometry. The whole draft can be submitted, including pasted text and edits. Put `> ` before the marker to quote it. Verify message IDs and event authority separately. Polling leaves visible drafts in place and a marked draft can still submit after poll.
+On an ordinary member with a verified composer, CAFleet stages one preview at a time in a verified empty chat editor. Once the editor has been seen empty, any draft starting with the exact ASCII prefix `[cafleet #` can trigger Enter after one second of stable text, cursor and geometry. The whole draft can be submitted, including pasted text and edits. Put `> ` before the marker to quote it. Verify message IDs and event authority separately. In either role, polling leaves visible drafts in place and an eligible preview can still submit after poll.
 
-Keyboard or pointer activity, resizing, an open dialog or an unreadable editor interrupt the quiet interval. A slow partial rendering waits for completion. A manual submit or a possibly accepted automatic key suppresses further automatic Enter for that draft. CAFleet retries Enter once after another quiet interval only when zero bytes were accepted. It leaves uncertain payloads for manual polling. Clear or submit a held draft to release the editor.
+Keyboard or pointer activity, resizing, an open dialog or an unreadable editor interrupt the quiet interval. Buttonless mouse movement restarts the interval even when the screen stays unchanged. A slow partial rendering waits for completion. A manual submit or a possibly accepted automatic key suppresses further automatic Enter for that draft. CAFleet retries Enter once after another quiet interval only when zero bytes were accepted. It leaves uncertain payloads for manual polling. Clear or submit a held draft to release the editor.
 
 ### Wrapped delivery methods
 

@@ -101,9 +101,9 @@ See [Director sessions](concepts/director.md#launch-and-register) for other
 agents, model selection, resume options and a separate database example.
 A direct session can create a fleet and receive replies by manual poll.
 
-Reserve `[cafleet #` at the start of chat input. Automatic delivery can
-[submit the whole draft](concepts/director.md#automatic-submission), even
-when pasted by hand. Start a quotation with `> ` instead.
+Keep private notes outside the Director's editor. A preview waiting behind
+an unchanged draft for 10 minutes can be appended and
+[submitted with the draft](concepts/director.md#automatic-submission).
 
 ## Simple example — invoke from a coding agent
 

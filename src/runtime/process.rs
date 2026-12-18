@@ -739,11 +739,11 @@ fn process_executable(pid: i64) -> Result<PathBuf> {
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-fn kernel_arguments(pid: i64) -> Result<Vec<String>> {
+fn kernel_arguments(process: &ProcessIdentity, parent: i64) -> Result<Vec<String>> {
     let mut mib = [
         nix::libc::CTL_KERN,
         nix::libc::KERN_PROCARGS2,
-        i32::try_from(pid).map_err(io_error)?,
+        i32::try_from(process.pid).map_err(io_error)?,
     ];
     // Darwin rejects a KERN_PROCARGS2 buffer larger than the system argument limit.
     // SAFETY: sysconf takes a constant selector and has no pointer arguments.
@@ -762,7 +762,18 @@ fn kernel_arguments(pid: i64) -> Result<Vec<String>> {
         )
     };
     if rc != 0 {
-        return Err(io_error(io::Error::last_os_error()));
+        return verified_login_arguments(
+            io::Error::last_os_error(),
+            process,
+            parent,
+            nix::unistd::geteuid().as_raw(),
+            || {
+                Ok((
+                    process_executable(process.pid)?,
+                    process_short_info(process.pid)?,
+                ))
+            },
+        );
     }
     let (count, body) = bytes[..length]
         .split_first_chunk::<4>()
@@ -781,6 +792,55 @@ fn kernel_arguments(pid: i64) -> Result<Vec<String>> {
             String::from_utf8(bytes.to_vec()).map_err(io_error)
         })
         .collect()
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn process_short_info(pid: i64) -> Result<nix::libc::proc_bsdshortinfo> {
+    let mut info = std::mem::MaybeUninit::<nix::libc::proc_bsdshortinfo>::uninit();
+    let size = i32::try_from(std::mem::size_of_val(&info)).map_err(io_error)?;
+    // SAFETY: the output buffer matches the requested flavor and has exactly `size` bytes.
+    let length = unsafe {
+        nix::libc::proc_pidinfo(
+            i32::try_from(pid).map_err(io_error)?,
+            nix::libc::PROC_PIDT_SHORTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if length <= 0 {
+        return Err(io_error(io::Error::last_os_error()));
+    }
+    ensure(length == size, "incomplete process credentials")?;
+    // SAFETY: proc_pidinfo filled the complete proc_bsdshortinfo record.
+    Ok(unsafe { info.assume_init() })
+}
+
+#[cfg(target_os = "macos")]
+fn verified_login_arguments(
+    cause: io::Error,
+    process: &ProcessIdentity,
+    parent: i64,
+    caller: u32,
+    inspect: impl FnOnce() -> Result<(PathBuf, nix::libc::proc_bsdshortinfo)>,
+) -> Result<Vec<String>> {
+    const SYSTEM_LOGIN: &str = "/usr/bin/login";
+    // Darwin also returns EINVAL when the target's effective UID differs from ours.
+    if cause.raw_os_error() != Some(nix::libc::EINVAL) || caller == 0 {
+        return Err(io_error(cause));
+    }
+    let (path, info) = inspect()?;
+    if path.as_os_str() == SYSTEM_LOGIN
+        && info.pbsi_uid == 0
+        && info.pbsi_ruid == caller
+        && i64::from(info.pbsi_pid) == process.pid
+        && i64::from(info.pbsi_ppid) == parent
+        && process.is_alive()?
+    {
+        return Ok(vec![SYSTEM_LOGIN.to_owned()]);
+    }
+    Err(io_error(cause))
 }
 
 fn launch_candidate(same: bool, path: &std::path::Path, argv: &[String]) -> Result<bool> {
@@ -841,7 +901,11 @@ impl ProcessTable for SystemProcessTable {
 
     #[cfg(not(target_os = "linux"))]
     fn entry(&self, pid: i64) -> Result<Option<ProcessEntry>> {
-        let output = std::process::Command::new("ps")
+        #[cfg(target_os = "macos")]
+        let Some(process) = ProcessIdentity::read(pid)? else {
+            return Ok(None);
+        };
+        let output = std::process::Command::new("/bin/ps")
             .args(["-o", "ppid=", "-o", "args=", "-p", &pid.to_string()])
             .stdin(std::process::Stdio::null())
             .output()
@@ -849,7 +913,7 @@ impl ProcessTable for SystemProcessTable {
         let entry = parse_ps_output(pid, &String::from_utf8_lossy(&output.stdout))?;
         #[cfg(target_os = "macos")]
         if let Some(mut entry) = entry {
-            entry.argv = kernel_arguments(pid)?;
+            entry.argv = kernel_arguments(&process, entry.parent)?;
             return Ok(Some(entry));
         }
         Ok(entry)
@@ -2233,6 +2297,65 @@ mod tests {
 
         mod system_table {
             use crate::runtime::process::tests::process_table_tests::*;
+
+            #[cfg(target_os = "macos")]
+            #[test]
+            fn only_the_callers_verified_system_login_can_recover_from_einval() {
+                use nix::libc::{EINVAL, EIO};
+
+                let process = ProcessIdentity::current().unwrap();
+                let stale = ProcessIdentity {
+                    start_identity: "stale".to_owned(),
+                    ..process.clone()
+                };
+                let mut info = process_short_info(process.pid).unwrap();
+                let parent = i64::from(nix::unistd::getppid().as_raw());
+                info.pbsi_uid = 0;
+                info.pbsi_ruid = 501;
+                let login = "/usr/bin/login";
+                let args = verified_login_arguments(
+                    io::Error::from_raw_os_error(EINVAL),
+                    &process,
+                    parent,
+                    501,
+                    || Ok((login.into(), info)),
+                )
+                .unwrap();
+                assert_eq!(args, argv(&[login]));
+                assert!(!launch_candidate(false, login.as_ref(), &args).unwrap());
+
+                let mut user = info;
+                user.pbsi_uid = 501;
+                let mut root = info;
+                root.pbsi_ruid = 0;
+                let mut other_pid = info;
+                other_pid.pbsi_pid += 1;
+                let other = "/opt/login";
+                let cases = [
+                    ("other error", EIO, &process, parent, 501, login, info),
+                    ("same name", EINVAL, &process, parent, 501, other, info),
+                    ("root caller", EINVAL, &process, parent, 0, login, root),
+                    ("other user", EINVAL, &process, parent, 502, login, info),
+                    ("effective uid", EINVAL, &process, parent, 501, login, user),
+                    ("other pid", EINVAL, &process, parent, 501, login, other_pid),
+                    ("reparented", EINVAL, &process, parent + 1, 501, login, info),
+                    ("reused pid", EINVAL, &stale, parent, 501, login, info),
+                ];
+                for (name, errno, identity, ppid, caller, path, record) in cases {
+                    let result = verified_login_arguments(
+                        io::Error::from_raw_os_error(errno),
+                        identity,
+                        ppid,
+                        caller,
+                        || Ok((path.into(), record)),
+                    );
+                    assert_eq!(
+                        result.unwrap_err().to_string(),
+                        io_error(io::Error::from_raw_os_error(errno)).to_string(),
+                        "{name}"
+                    );
+                }
+            }
 
             #[test]
             fn wrapper_discovery_requires_the_launching_executable_and_original_tokens() {

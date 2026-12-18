@@ -66,6 +66,7 @@ pub(crate) fn native_argv(agent: CodingAgent, args: &[String]) -> Result<Vec<Str
 const SWEEP: Duration = Duration::from_millis(250);
 const SAMPLE: Duration = Duration::from_secs(1);
 const VERIFY: Duration = Duration::from_secs(2);
+const DRAFT_WAIT: Duration = Duration::from_secs(10 * 60);
 
 pub(crate) fn run(
     settings: &Settings,
@@ -295,6 +296,7 @@ struct Director<'a> {
     detector: Detector,
     binding: Option<Binding>,
     marker: Marker,
+    held: Option<HeldDraft>,
     preview: Option<Preview>,
     unwritten: Option<(i64, u8)>,
     next_sweep: Instant,
@@ -304,13 +306,19 @@ struct Director<'a> {
     last_error: Option<(&'static str, i64)>,
 }
 
+struct HeldDraft {
+    message_id: i64,
+    text: String,
+    editor_input: u64,
+    resize: u64,
+    since: Instant,
+}
+
 struct Preview {
     id: i64,
-    literal: String,
     typing: u8,
     full: bool,
-    human: u64,
-    pointer: u64,
+    editor_input: u64,
     state: Delivery,
 }
 
@@ -341,7 +349,8 @@ impl<'a> Director<'a> {
             profile,
             detector: Detector::new(catalog, agent, version),
             binding: None,
-            marker: Marker::new(),
+            marker: Marker::director(),
+            held: None,
             preview: None,
             unwritten: None,
             next_sweep: now,
@@ -389,6 +398,7 @@ impl<'a> Director<'a> {
                     }
                     self.next_check = now + SWEEP;
                     self.reason = "storage_unavailable";
+                    self.held = None;
                     self.marker
                         .observe(now, &io.transport, &io.transport.snapshot(), None);
                 }
@@ -428,7 +438,8 @@ impl<'a> Director<'a> {
             tx.commit()?;
             if binding != self.binding {
                 self.binding = binding;
-                self.marker = Marker::new();
+                self.marker = Marker::director();
+                self.held = None;
                 self.preview = None;
                 self.unwritten = None;
                 self.last_error = None;
@@ -487,8 +498,8 @@ impl<'a> Director<'a> {
         profile: &DirectorPty,
     ) -> Result<ComposerInspection> {
         let mut chunks = [""];
-        let expected = self.preview.as_ref().map(|p| {
-            chunks[0] = &p.literal;
+        let expected = self.marker.expected().map(|literal| {
+            chunks[0] = literal;
             ExpectedComposer {
                 chunks: &chunks,
                 require_visible_literal: true,
@@ -496,8 +507,8 @@ impl<'a> Director<'a> {
         });
         let phase = match self.preview.as_ref().map(|p| &p.state) {
             Some(Delivery::Submitted { .. }) => ComposerPhase::Verify,
-            Some(_) => ComposerPhase::PreSubmit,
-            None => ComposerPhase::Admission,
+            _ if expected.is_some() => ComposerPhase::PreSubmit,
+            _ => ComposerPhase::Admission,
         };
         self.detector.inspect_composer(
             screen,
@@ -509,6 +520,51 @@ impl<'a> Director<'a> {
                 expected,
             },
         )
+    }
+
+    fn stage_candidate(
+        &mut self,
+        conn: &Connection,
+        binding: &Binding,
+        transport: &Transport,
+        draft: Option<&str>,
+        now: Instant,
+        sweep: bool,
+    ) -> Result<Option<i64>> {
+        let Some(text) = draft.filter(|_| !self.marker.busy() && self.preview.is_none()) else {
+            self.held = None;
+            return Ok(None);
+        };
+        let editor_input = transport.editor_input_generation();
+        let resize = transport.resize_generation();
+        if self.held.as_ref().is_some_and(|held| {
+            held.text != text || held.editor_input != editor_input || held.resize != resize
+        }) {
+            self.held = None;
+        }
+        if !sweep {
+            return Ok(None);
+        }
+        let Some(head) = broker::oldest_pending_preview(conn, binding.director_id)? else {
+            self.held = None;
+            return Ok(None);
+        };
+        if text.is_empty() {
+            return Ok(Some(head.message_id));
+        }
+        if let Some(held) = &self.held
+            && held.message_id == head.message_id
+        {
+            return Ok((now.duration_since(held.since) >= DRAFT_WAIT).then_some(head.message_id));
+        }
+        self.held = Some(HeldDraft {
+            message_id: head.message_id,
+            text: text.to_owned(),
+            editor_input,
+            resize,
+            since: now,
+        });
+        Ok(None)
     }
 
     fn drive(
@@ -537,6 +593,7 @@ impl<'a> Director<'a> {
         }
         let deadline = now + Duration::from_millis(200);
         let Some(proof) = io.drain(deadline)? else {
+            self.held = None;
             self.marker
                 .observe(now, &io.transport, &io.transport.snapshot(), None);
             self.reason = "draining";
@@ -555,7 +612,8 @@ impl<'a> Director<'a> {
         } else {
             None
         };
-        let ready = self.marker.observe(now, &io.transport, &screen, eligible);
+        let ready = self.marker.observe(now, &io.transport, &screen, eligible)
+            && inspection.comparison == CompareOutcome::Complete;
         self.reason = match eligible {
             Some("") if !self.marker.busy() => "ready",
             _ if !paste => "paste_disabled",
@@ -578,12 +636,11 @@ impl<'a> Director<'a> {
         {
             return Ok(());
         }
-        let can_stage = eligible == Some("")
-            && !self.marker.busy()
-            && self.preview.is_none()
-            && sweep
-            && broker::oldest_pending_preview(conn, binding.director_id)?.is_some();
-        if !ready && !can_stage {
+        let draft = eligible.filter(|s| {
+            s.is_empty() || (inspection.cursor_at_end && !s.trim_start().starts_with(['!', '/']))
+        });
+        let candidate = self.stage_candidate(conn, binding, &io.transport, draft, now, sweep)?;
+        if !ready && candidate.is_none() {
             return Ok(());
         }
         let Some(_lock) = PaneLock::try_acquire(&self.settings.database_url, &binding.placement)?
@@ -607,9 +664,7 @@ impl<'a> Director<'a> {
                 .attempt(now, matches!(result, ProgrammaticWrite::Pending));
             if let Some(p) = self.preview.as_mut() {
                 match result {
-                    ProgrammaticWrite::Complete { .. }
-                        if inspection.comparison == CompareOutcome::Complete =>
-                    {
+                    ProgrammaticWrite::Complete { .. } => {
                         p.state = Delivery::Submitted {
                             until: io.clock.now() + VERIFY,
                             before: Box::new(inspection),
@@ -635,6 +690,10 @@ impl<'a> Director<'a> {
             return Ok(());
         };
         let id = message.message_id;
+        if candidate != Some(id) {
+            self.held = None;
+            return Ok(());
+        }
         let previous = storage::preview_typings(&tx, id)?;
         if previous > 0 {
             storage::stamp_pending_preview(&tx, id, previous, storage::PreviewStamp::Notify)?;
@@ -643,19 +702,24 @@ impl<'a> Director<'a> {
             return Ok(());
         }
         let framing = profile.literal_framing();
-        let preview::RungSelection::Selected { rung, literal } =
-            preview::select_rung_with_visibility(
-                &message,
-                inspection.live_composer(),
-                framing,
-                true,
-                &|s| framing == LiteralFraming::BracketedPaste || profile.plain_literal_allowed(s),
-            )
-        else {
+        let draft = draft.expect("a staging candidate requires a verified editor");
+        let separator = if draft.is_empty() { "" } else { " " };
+        let prefix = format!("{draft}{separator}");
+        let preview::RungSelection::Selected { rung, literal } = preview::select_rung_after(
+            &message,
+            &prefix,
+            inspection.live_composer(),
+            framing,
+            true,
+            &|s| {
+                framing == LiteralFraming::BracketedPaste
+                    || profile.plain_literal_allowed(&format!("{separator}{s}"))
+            },
+        ) else {
             self.reason = "composer_too_small";
             return Ok(());
         };
-        let [bytes, _] = plan.stages(&literal, framing)?;
+        let [bytes, _] = plan.stages(&format!("{separator}{literal}"), framing)?;
         let Some(typing) = storage::count_preview_typing(&tx, id)? else {
             return Ok(());
         };
@@ -677,7 +741,8 @@ impl<'a> Director<'a> {
             }
             Some(outcome) => {
                 self.unwritten = None;
-                self.marker.stage(&literal, &io.transport);
+                self.held = None;
+                self.marker.stage_after(&prefix, &literal, &io.transport);
                 let mut state = Delivery::Staged;
                 if let ProgrammaticWrite::Partial { .. } = outcome {
                     self.marker.suppress();
@@ -687,10 +752,8 @@ impl<'a> Director<'a> {
                 self.preview = Some(Preview {
                     id,
                     typing,
-                    literal,
                     full: rung.consumes_on_delivery(),
-                    human: io.transport.human_generation(),
-                    pointer: io.transport.pointer_generation(),
+                    editor_input: io.transport.editor_input_generation(),
                     state,
                 });
                 if let ProgrammaticWrite::Partial { bytes: written } = outcome {
@@ -725,8 +788,7 @@ impl<'a> Director<'a> {
             self.preview = None;
             return Ok(());
         }
-        let manual =
-            transport.human_generation() != p.human || transport.pointer_generation() != p.pointer;
+        let manual = transport.editor_input_generation() != p.editor_input;
         match &p.state {
             Delivery::Settle(_) => {}
             _ if manual => {
@@ -920,8 +982,8 @@ mod tests {
     }
 
     #[test]
-    fn manual_marker_uses_only_a_verified_launch_and_leaves_self_sends_pollable() {
-        for (version, expected) in [("0.177.3", 1), ("0.177.4", 0)] {
+    fn manual_director_markers_stay_unsent_and_leave_self_sends_pollable() {
+        for version in ["0.177.3", "0.177.4"] {
             let dir = tempfile::tempdir().unwrap();
             let mut conn = initialized_file_conn(&dir);
             let settings =
@@ -967,11 +1029,8 @@ mod tests {
                     .push_back(codex_composer_frame(size, text));
                 io.tick().unwrap();
                 director.turn(&mut io, &mut conn, clock.now()).unwrap();
-                if text != "[cafleet #example" && text != "[cafleet #retained" {
-                    assert!(io.pty.written.is_empty());
-                }
+                assert!(io.pty.written.is_empty(), "{version} {text}");
             }
-            assert_eq!(io.pty.written, vec![b'\r'; expected]);
             assert_eq!(
                 storage::preview_typings(&conn, message.message_id).unwrap(),
                 0
