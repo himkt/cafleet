@@ -2880,15 +2880,15 @@ mod tests {
                             error.sqlite_error_code(),
                             Some(rusqlite::ErrorCode::DatabaseBusy)
                         );
-                        if index == 2 {
-                            if let Some(timeout) = timeout {
-                                assert!(
-                                    timeout
-                                        >= BUDGET.saturating_sub(
-                                            self.discovery_finished.get().unwrap().elapsed()
-                                        )
-                                );
-                            }
+                        if index == 2
+                            && let Some(timeout) = timeout
+                        {
+                            assert!(
+                                timeout
+                                    >= BUDGET.saturating_sub(
+                                        self.discovery_finished.get().unwrap().elapsed()
+                                    )
+                            );
                         }
                     }
                     if self.stall.is_none() && matches!(index, 1 | 2) {
