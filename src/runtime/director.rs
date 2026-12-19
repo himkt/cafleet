@@ -569,8 +569,7 @@ impl<'a> Director<'a> {
         let report = report?;
         pane.release()?;
         self.reason = match report.reason {
-            "storage_unavailable" => "storage_unavailable",
-            _ if self.marker.busy() => "waiting_for_clear",
+            "ready" | "composer_busy" if self.marker.busy() => "waiting_for_clear",
             reason => reason,
         };
         if let Some((id, diagnostic)) = report.diagnostic {
