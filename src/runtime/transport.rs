@@ -1,5 +1,6 @@
 use crate::runtime::input::InputGuard;
 use crate::runtime::*;
+use cafleet_terminal::input::{InputClassifier, InputKind, PasteBoundary, PasteState};
 use cafleet_terminal::screen::{ScreenModel, ScreenSnapshot as ModelSnapshot, ScreenView};
 use nix::sys::termios;
 use nix::sys::termios::SetArg;
@@ -116,7 +117,9 @@ pub(crate) struct Transport {
     editor_input_generation: u64,
     human_generation: u64,
     pointer_generation: u64,
-    replies: ReplyClassifier,
+    input_classifier: InputClassifier,
+    last_prefix_byte: Option<Instant>,
+    manual_submit: ManualSubmit,
     input_turn: u64,
     input_instance: Arc<()>,
     input_drain: Option<DrainedInput>,
@@ -229,7 +232,9 @@ impl Transport {
             editor_input_generation: 0,
             human_generation: 0,
             pointer_generation: 0,
-            replies: ReplyClassifier::default(),
+            input_classifier: InputClassifier::default(),
+            last_prefix_byte: None,
+            manual_submit: ManualSubmit::default(),
             input_turn: 0,
             input_instance: Arc::new(()),
             input_drain: None,
@@ -461,31 +466,78 @@ impl Transport {
     }
 
     fn retain_human(&mut self, bytes: Vec<u8>) {
-        let classified = self
-            .replies
-            .feed_with_submits(&bytes, self.clock.now(), |end, submit| {
-                let end = self
-                    .forwarded_input_bytes
-                    .checked_add(self.input.len() + end)
-                    .expect("submit byte offset fits usize");
-                self.pending_submits.push_back((end, submit));
-            });
-        self.manual_queued |= classified.affects_editor();
-        self.count_input(classified);
+        let now = self.clock.now();
+        let mut counts = InputCounts::default();
+        for (index, &byte) in bytes.iter().enumerate() {
+            let update = self.input_classifier.push(byte);
+            let paste_started = update.boundary == Some(PasteBoundary::Start);
+            if paste_started {
+                self.manual_submit.prefix.clear();
+            }
+            let Some(resolved) = update.resolved else {
+                continue;
+            };
+            match resolved.kind {
+                InputKind::Manual | InputKind::Paste => counts.human += resolved.bytes.len(),
+                InputKind::Pointer { motion_only } => {
+                    counts.pointer += resolved.bytes.len();
+                    counts.pointer_action |= !motion_only;
+                }
+                InputKind::Reply => {}
+            }
+            if resolved.kind == InputKind::Manual && !paste_started {
+                let previous = self.manual_submit.generation;
+                self.manual_submit.observe(resolved.bytes);
+                let submit = self.manual_submit.generation;
+                if submit != previous {
+                    let end = self
+                        .forwarded_input_bytes
+                        .checked_add(self.input.len() + index + 1)
+                        .expect("submit byte offset fits usize");
+                    self.pending_submits.push_back((end, submit));
+                }
+            }
+        }
+        self.last_prefix_byte = self.input_classifier.has_pending_prefix().then_some(now);
+        self.manual_queued |= counts.affects_editor();
+        self.count_input(counts);
         self.input.extend(bytes);
     }
+
     fn expire_reply_prefix(&mut self) {
-        let lone_escape = self.replies.unclassified == [ESC];
-        let classified = self.replies.expire(self.clock.now());
-        let expired_escape = lone_escape && classified.manual == 1;
-        self.count_input(classified);
-        if expired_escape && let Some(boundary) = self.escape_boundary {
-            self.manual_output_boundary = Some(boundary);
+        if self.last_prefix_byte.is_some_and(|last| {
+            self.clock.now().saturating_duration_since(last) >= REPLY_PREFIX_BOUND
+        }) {
+            self.flush_reply_prefix();
         }
     }
+
+    fn flush_reply_prefix(&mut self) {
+        self.last_prefix_byte = None;
+        let Some(bytes) = self.input_classifier.flush() else {
+            return;
+        };
+        self.manual_submit.observe(bytes);
+        let lone_escape = bytes == [ESC];
+        let human = bytes.len();
+        self.count_input(InputCounts {
+            human,
+            ..InputCounts::default()
+        });
+        if lone_escape {
+            if self.input.is_empty() {
+                self.manual_output_boundary = Some(
+                    self.escape_boundary
+                        .expect("a forwarded Escape has a screen boundary"),
+                );
+            } else {
+                self.manual_queued = true;
+            }
+        }
+    }
+
     fn close_outer(&mut self) {
-        let classified = self.replies.finish();
-        self.count_input(classified);
+        self.flush_reply_prefix();
         self.outer_eof = true;
     }
     pub(super) fn preview_screen_current(&self) -> bool {
@@ -517,7 +569,7 @@ impl Transport {
         self.terminal.resize_seq
     }
 
-    fn count_input(&mut self, classified: Classified) {
+    fn count_input(&mut self, classified: InputCounts) {
         if classified.affects_editor() {
             self.manual_output_boundary = Some(self.screen_seq());
             self.editor_input_generation = self
@@ -527,7 +579,7 @@ impl Transport {
         }
         self.human_generation = self
             .human_generation
-            .checked_add(u64::try_from(classified.manual).expect("manual byte count fits u64"))
+            .checked_add(u64::try_from(classified.human).expect("human byte count fits u64"))
             .expect("human input generation fits u64");
         self.pointer_generation = self
             .pointer_generation
@@ -545,11 +597,11 @@ impl Transport {
     pub(super) fn set_preview_submit(&mut self, key: &[u8]) {
         assert!(!key.is_empty());
         assert_eq!(self.human_generation, 0);
-        self.replies.submit.key = key.to_vec();
+        self.manual_submit.key = key.to_vec();
     }
 
     pub(super) fn manual_submit_generation(&self) -> u64 {
-        self.replies.submit.generation
+        self.manual_submit.generation
     }
 
     pub(super) fn verify_preview_chat(&self, sequence: u64, proof: &Arc<()>) {
@@ -564,25 +616,22 @@ impl Transport {
     pub(super) fn manual_input_pending(&self) -> bool {
         // A standalone Escape can close a native menu. Keep matching longer sequences
         // across pauses, but let the editor resume after the child has redrawn.
-        let escape_resolved = self.replies.paste_start_matched == 1
-            && self.replies.submit.prefix == [ESC]
+        let paste = self.input_classifier.paste_state();
+        let escape_resolved = paste == PasteState::Opening { matched: 1 }
+            && matches!(self.manual_submit.prefix.as_slice(), [] | [ESC])
             && self
                 .escape_boundary
                 .is_some_and(|seq| self.terminal.child_output_seq > seq);
         self.outer_eof
             || !self.input.is_empty()
-            || self.replies.pending()
-            || self.replies.paste_end_matched.is_some()
+            || self.input_classifier.has_pending_prefix()
+            || paste == PasteState::Active
             || (!escape_resolved
-                && (self.replies.paste_start_matched > 0 || !self.replies.submit.prefix.is_empty()))
+                && (paste != PasteState::Outside || !self.manual_submit.prefix.is_empty()))
     }
 
     pub(super) fn pointer_generation(&self) -> u64 {
         self.pointer_generation
-    }
-    #[cfg(test)]
-    pub(super) fn backdate_reply_prefix(&mut self, by: std::time::Duration) {
-        self.replies.backdate(by);
     }
     pub(super) fn take_input_drain(&mut self) -> Option<DrainedInput> {
         self.input_drain.take()
@@ -641,7 +690,7 @@ impl Transport {
         )?;
         ensure(
             self.observation_complete()
-                && !self.replies.pending()
+                && !self.input_classifier.has_pending_prefix()
                 && !self.outer_eof
                 && !self.child_eof
                 && self.input.is_empty()
@@ -977,7 +1026,7 @@ impl Transport {
                 && self.input.is_empty()
                 && self.display.len() < self.limits.display_bytes
             {
-                if self.replies.pending() {
+                if self.input_classifier.has_pending_prefix() {
                     return Ok(self.pending("terminal reply pending".into()));
                 }
                 if !self.observation_complete() {
@@ -1070,56 +1119,13 @@ impl Transport {
 }
 
 pub(crate) const REPLY_PREFIX_BOUND: Duration = Duration::from_millis(100);
-const CSI_PARAMETER_LIMIT: usize = 64;
-const STRING_BODY_LIMIT: usize = 4096;
-
 const ESC: u8 = 0x1b;
-const BEL: u8 = 0x07;
-const PASTE_START: &[u8] = b"\x1b[200~";
-const PASTE_END: &[u8] = b"\x1b[201~";
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StringKind {
-    Osc,
-    Dcs,
-    Apc,
-}
-
-#[derive(Default)]
-enum State {
-    #[default]
-    Ground,
-    Escape,
-    Csi {
-        parameters: Vec<u8>,
-        intermediate: bool,
-    },
-    X10 {
-        remaining: u8,
-    },
-    StringBody {
-        kind: StringKind,
-        length: usize,
-    },
-    StringEscape,
-}
 
 fn flush_nonblocking(display: &mut impl Display) -> Result<()> {
     match display.try_flush() {
         Err(cause) if cause.kind() != ErrorKind::WouldBlock => Err(io_error(cause)),
         _ => Ok(()),
     }
-}
-
-#[derive(Default)]
-pub(super) struct ReplyClassifier {
-    state: State,
-    pending: usize,
-    last_byte: Option<Instant>,
-    paste_start_matched: usize,
-    paste_end_matched: Option<usize>,
-    unclassified: Vec<u8>,
-    submit: ManualSubmit,
 }
 
 #[derive(Default)]
@@ -1158,313 +1164,15 @@ impl ManualSubmit {
 }
 
 #[derive(Default)]
-pub(super) struct Classified {
-    pub(super) manual: usize,
-    pub(super) pointer: usize,
+struct InputCounts {
+    human: usize,
+    pointer: usize,
     pointer_action: bool,
 }
 
-impl Classified {
-    fn add(&mut self, next: Self) {
-        self.manual += next.manual;
-        self.pointer += next.pointer;
-        self.pointer_action |= next.pointer_action;
-    }
-
+impl InputCounts {
     fn affects_editor(&self) -> bool {
-        self.manual > 0 || self.pointer_action
-    }
-
-    fn manual(count: usize) -> Self {
-        Self {
-            manual: count,
-            ..Self::default()
-        }
-    }
-
-    fn pointer(count: usize, motion_only: bool) -> Self {
-        Self {
-            manual: 0,
-            pointer: count,
-            pointer_action: !motion_only,
-        }
-    }
-}
-
-fn buttonless_motion(code: u8) -> bool {
-    const MODIFIERS: u8 = 4 | 8 | 16;
-    const MOTION: u8 = 32;
-    const NO_BUTTON: u8 = 3;
-    code & !MODIFIERS == (MOTION | NO_BUTTON)
-}
-
-impl ReplyClassifier {
-    #[cfg(test)]
-    pub(super) fn feed(&mut self, bytes: &[u8], now: Instant) -> Classified {
-        self.feed_with_submits(bytes, now, |_, _| {})
-    }
-
-    fn feed_with_submits(
-        &mut self,
-        bytes: &[u8],
-        now: Instant,
-        mut on_submit: impl FnMut(usize, u64),
-    ) -> Classified {
-        let mut total = Classified::default();
-        for (index, &byte) in bytes.iter().enumerate() {
-            let before = self.submit.generation;
-            total.add(self.classify(byte, now));
-            let submit = self.submit.generation;
-            if before != submit {
-                on_submit(index + 1, submit);
-            }
-        }
-        total
-    }
-
-    pub(super) fn expire(&mut self, now: Instant) -> Classified {
-        let manual = match self.last_byte {
-            Some(last) if now.saturating_duration_since(last) >= REPLY_PREFIX_BOUND => {
-                self.flush_manual()
-            }
-            _ => 0,
-        };
-        Classified::manual(manual)
-    }
-
-    pub(super) fn finish(&mut self) -> Classified {
-        Classified::manual(self.flush_manual())
-    }
-
-    fn flush_manual(&mut self) -> usize {
-        self.submit.observe(&self.unclassified);
-        self.unclassified.clear();
-        self.resolve_manual()
-    }
-
-    pub(super) fn pending(&self) -> bool {
-        self.pending > 0
-    }
-
-    fn classify(&mut self, byte: u8, now: Instant) -> Classified {
-        let classified = match self.paste_end_matched {
-            Some(matched) => {
-                self.advance_paste(matched, byte);
-                Classified::manual(1)
-            }
-            None => {
-                self.unclassified.push(byte);
-                let result = self.step(byte);
-                self.paste_start_matched =
-                    Self::delimiter_match(PASTE_START, self.paste_start_matched, byte);
-                if self.paste_start_matched == PASTE_START.len() {
-                    self.paste_start_matched = 0;
-                    self.paste_end_matched = Some(0);
-                    self.submit.prefix.clear();
-                } else if result.manual > 0 {
-                    self.submit.observe(&self.unclassified[..result.manual]);
-                }
-                if self.pending == 0 {
-                    self.unclassified.clear();
-                } else if result.manual > 0 {
-                    self.unclassified.drain(..result.manual);
-                }
-                result
-            }
-        };
-        self.last_byte = self.pending().then_some(now);
-        classified
-    }
-
-    fn delimiter_match(delimiter: &[u8], matched: usize, byte: u8) -> usize {
-        if byte == delimiter[matched] {
-            matched + 1
-        } else if byte == ESC {
-            1
-        } else {
-            0
-        }
-    }
-
-    fn advance_paste(&mut self, matched: usize, byte: u8) {
-        let matched = Self::delimiter_match(PASTE_END, matched, byte);
-        self.paste_end_matched = (matched < PASTE_END.len()).then_some(matched);
-    }
-
-    fn step(&mut self, byte: u8) -> Classified {
-        match std::mem::take(&mut self.state) {
-            State::Ground => self.ground(byte),
-            State::Escape => match byte {
-                b'[' => self.extend(State::Csi {
-                    parameters: Vec::new(),
-                    intermediate: false,
-                }),
-                b']' => self.open_string(StringKind::Osc),
-                b'P' => self.open_string(StringKind::Dcs),
-                b'_' => self.open_string(StringKind::Apc),
-                _ => self.invalid(byte),
-            },
-            State::Csi {
-                mut parameters,
-                intermediate,
-            } => match byte {
-                0x20..=0x3f if parameters.len() == CSI_PARAMETER_LIMIT => self.invalid(byte),
-                0x30..=0x3f if !intermediate => {
-                    parameters.push(byte);
-                    self.extend(State::Csi {
-                        parameters,
-                        intermediate,
-                    })
-                }
-                0x20..=0x2f => {
-                    parameters.push(byte);
-                    self.extend(State::Csi {
-                        parameters,
-                        intermediate: true,
-                    })
-                }
-                0x40..=0x7e => self.complete_csi(&parameters, byte),
-                _ => self.invalid(byte),
-            },
-            State::X10 { remaining } => match byte {
-                0x20..=0xff if remaining == 1 => {
-                    let code = self.unclassified[3] - 0x20;
-                    Classified::pointer(
-                        std::mem::take(&mut self.pending) + 1,
-                        buttonless_motion(code),
-                    )
-                }
-                0x20..=0xff => self.extend(State::X10 {
-                    remaining: remaining.checked_sub(1).expect("X10 payload remains"),
-                }),
-                _ => self.invalid(byte),
-            },
-            State::StringBody { kind, length } => match byte {
-                0x20..=0x7e | 0x80..=0xff if length == STRING_BODY_LIMIT => self.invalid(byte),
-                0x20..=0x7e | 0x80..=0xff => self.extend(State::StringBody {
-                    kind,
-                    length: length + 1,
-                }),
-                BEL if kind == StringKind::Osc => self.complete_reply(),
-                ESC => self.extend(State::StringEscape),
-                _ => self.invalid(byte),
-            },
-            State::StringEscape => match byte {
-                b'\\' => self.complete_reply(),
-                _ => self.invalid(byte),
-            },
-        }
-    }
-
-    fn ground(&mut self, byte: u8) -> Classified {
-        if byte == ESC {
-            self.state = State::Escape;
-            self.pending = 1;
-            Classified::default()
-        } else {
-            Classified::manual(1)
-        }
-    }
-
-    fn open_string(&mut self, kind: StringKind) -> Classified {
-        self.extend(State::StringBody { kind, length: 0 })
-    }
-
-    fn extend(&mut self, state: State) -> Classified {
-        self.state = state;
-        self.pending += 1;
-        Classified::default()
-    }
-
-    fn invalid(&mut self, byte: u8) -> Classified {
-        let manual = self.resolve_manual();
-        let mut classified = self.ground(byte);
-        classified.manual += manual;
-        classified
-    }
-
-    fn resolve_manual(&mut self) -> usize {
-        self.state = State::Ground;
-        self.last_byte = None;
-        std::mem::take(&mut self.pending)
-    }
-
-    fn complete_reply(&mut self) -> Classified {
-        self.pending = 0;
-        Classified::default()
-    }
-
-    fn complete_csi(&mut self, parameters: &[u8], final_byte: u8) -> Classified {
-        if parameters.is_empty() && final_byte == b'M' {
-            return self.extend(State::X10 { remaining: 3 });
-        }
-        let length = std::mem::take(&mut self.pending) + 1;
-        if matches!(final_byte, b'M' | b'm')
-            && let Some(list) = parameters.strip_prefix(b"<")
-            && parameter_count(list) == Some(3)
-        {
-            let code = list
-                .split(|&b| b == b';')
-                .next()
-                .expect("three SGR parameters");
-            let motion_only = final_byte == b'M'
-                && std::str::from_utf8(code)
-                    .expect("validated decimal SGR parameter")
-                    .parse::<u8>()
-                    .is_ok_and(buttonless_motion);
-            return Classified::pointer(length, motion_only);
-        }
-        if is_csi_reply(parameters, final_byte) {
-            return Classified::default();
-        }
-        Classified::manual(length)
-    }
-}
-
-fn is_csi_reply(parameters: &[u8], final_byte: u8) -> bool {
-    let (marker, rest) = match parameters.split_first() {
-        Some((&marker @ (b'?' | b'>'), rest)) => (Some(marker), rest),
-        _ => (None, parameters),
-    };
-    let split = rest
-        .iter()
-        .position(|byte| (0x20..=0x2f).contains(byte))
-        .unwrap_or(rest.len());
-    let (list, intermediates) = rest.split_at(split);
-    let arity = |min, max| parameter_count(list).is_some_and(|count| (min..=max).contains(&count));
-    match (marker, intermediates, final_byte) {
-        (None, b"", b'R') => arity(2, 2),
-        (Some(b'?'), b"", b'R') => arity(2, 3),
-        (None, b"", b'n') => list == b"0" || list == b"3",
-        (Some(b'?'), b"", b'n') => arity(1, 4),
-        (Some(b'?'), b"", b'c') => arity(1, 32),
-        (Some(b'>'), b"", b'c') => arity(1, 4),
-        (Some(b'?') | None, b"$", b'y') => arity(2, 2),
-        (None, b"", b't') => arity(1, 3),
-        (Some(b'?'), b"", b'u') => arity(1, 1),
-        (None, b"", b'I' | b'O') => list.is_empty(),
-        _ => false,
-    }
-}
-
-/// Counts `;`-joined digit parameters, or `None` when any parameter is empty
-/// or holds a non-digit byte.
-fn parameter_count(list: &[u8]) -> Option<usize> {
-    list.split(|&byte| byte == b';')
-        .map(|parameter| !parameter.is_empty() && parameter.iter().all(u8::is_ascii_digit))
-        .try_fold(0, |count, valid| valid.then_some(count + 1))
-}
-
-#[cfg(test)]
-impl ReplyClassifier {
-    pub(super) fn backdate(&mut self, by: Duration) {
-        let last = self
-            .last_byte
-            .expect("backdating requires a pending reply prefix");
-        self.last_byte = Some(
-            last.checked_sub(by)
-                .expect("backdated reply prefix instant is representable"),
-        );
+        self.human > 0 || self.pointer_action
     }
 }
 
@@ -2867,9 +2575,17 @@ mod tests {
                         clock.advance(REPLY_PREFIX_BOUND);
                         one_tick(&mut transport, &mut FakeInput::new(&[byte], 1), &mut pty);
                     }
-                    assert_eq!(transport.manual_submit_generation(), 0, "{input:?} at {split}");
+                    assert_eq!(
+                        transport.manual_submit_generation(),
+                        0,
+                        "{input:?} at {split}"
+                    );
                 } else {
-                    assert_eq!(transport.manual_submit_generation(), 1, "{input:?} at {split}");
+                    assert_eq!(
+                        transport.manual_submit_generation(),
+                        1,
+                        "{input:?} at {split}"
+                    );
                 }
                 assert!(!transport.manual_input_pending(), "{input:?} at {split}");
             }
@@ -4698,7 +4414,6 @@ mod tests {
 
     use std::time::Instant;
 
-
     const POINTER_REPORTS: &[&[u8]] = &[
         b"\x1b[<0;10;20M",
         b"\x1b[<0;10;20m",
@@ -4711,7 +4426,6 @@ mod tests {
 
     mod pointer {
         use crate::runtime::transport::tests::*;
-
 
         #[test]
         fn pointer_drain_forwards_reports_and_seals_both_generations() {
@@ -4901,7 +4615,6 @@ mod tests {
             assert_eq!(unread(&human), 0);
         }
     }
-
 
     use std::collections::VecDeque;
 

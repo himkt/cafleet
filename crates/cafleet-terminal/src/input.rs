@@ -1,3 +1,287 @@
+pub const PASTE_START: &[u8] = b"\x1b[200~";
+pub const PASTE_END: &[u8] = b"\x1b[201~";
+
+const ESC: u8 = 0x1b;
+const BEL: u8 = 0x07;
+const CSI_PARAMETER_LIMIT: usize = 64;
+const STRING_BODY_LIMIT: usize = 4096;
+const MAX_INPUT_BYTES: usize = 2 + STRING_BODY_LIMIT + 2;
+const X10_REPORT_BYTES: usize = 6;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InputKind {
+    Manual,
+    Paste,
+    Pointer { motion_only: bool },
+    Reply,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PasteBoundary {
+    Start,
+    End,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PasteState {
+    #[default]
+    Outside,
+    Opening {
+        matched: usize,
+    },
+    Active,
+}
+
+#[derive(Debug)]
+pub struct Resolved<'a> {
+    pub bytes: &'a [u8],
+    pub kind: InputKind,
+}
+
+#[derive(Debug)]
+pub struct InputUpdate<'a> {
+    pub resolved: Option<Resolved<'a>>,
+    pub boundary: Option<PasteBoundary>,
+}
+
+#[derive(Clone, Copy, Default)]
+enum State {
+    #[default]
+    Ground,
+    Escape,
+    Csi {
+        intermediate: bool,
+    },
+    X10,
+    StringBody {
+        bell_terminated: bool,
+    },
+    StringEscape,
+}
+
+enum Step {
+    Pending(State),
+    Complete(InputKind),
+    Invalid,
+}
+
+pub struct InputClassifier {
+    bytes: [u8; MAX_INPUT_BYTES],
+    length: usize,
+    state: State,
+    paste: PasteState,
+    closing_matched: usize,
+}
+
+impl Default for InputClassifier {
+    fn default() -> Self {
+        Self {
+            bytes: [0; MAX_INPUT_BYTES],
+            length: 0,
+            state: State::Ground,
+            paste: PasteState::Outside,
+            closing_matched: 0,
+        }
+    }
+}
+
+impl InputClassifier {
+    pub fn push(&mut self, byte: u8) -> InputUpdate<'_> {
+        let in_paste = self.paste == PasteState::Active;
+        let boundary = self.advance_paste(byte);
+        match self.state {
+            State::Ground => self.length = 0,
+            State::Escape => {
+                self.bytes[0] = ESC;
+                self.length = 1;
+            }
+            _ => {}
+        }
+        self.bytes[self.length] = byte;
+        self.length += 1;
+        let step = if in_paste {
+            Step::Complete(InputKind::Paste)
+        } else {
+            self.protocol_step(byte)
+        };
+        let (state, resolved) = match step {
+            Step::Pending(state) => (state, None),
+            Step::Complete(kind) => (State::Ground, Some((kind, self.length))),
+            Step::Invalid if byte == ESC => {
+                (State::Escape, Some((InputKind::Manual, self.length - 1)))
+            }
+            Step::Invalid => (State::Ground, Some((InputKind::Manual, self.length))),
+        };
+        self.state = state;
+        InputUpdate {
+            resolved: resolved.map(|(kind, end)| Resolved {
+                kind,
+                bytes: &self.bytes[..end],
+            }),
+            boundary,
+        }
+    }
+
+    pub fn flush(&mut self) -> Option<&[u8]> {
+        match std::mem::take(&mut self.state) {
+            State::Ground => None,
+            State::Escape => Some(b"\x1b"),
+            _ => Some(&self.bytes[..self.length]),
+        }
+    }
+
+    pub fn has_pending_prefix(&self) -> bool {
+        !matches!(self.state, State::Ground)
+    }
+
+    pub fn paste_state(&self) -> PasteState {
+        self.paste
+    }
+
+    fn advance_paste(&mut self, byte: u8) -> Option<PasteBoundary> {
+        if self.paste == PasteState::Active {
+            self.closing_matched = delimiter_match(PASTE_END, self.closing_matched, byte);
+            if self.closing_matched == PASTE_END.len() {
+                self.closing_matched = 0;
+                self.paste = PasteState::Outside;
+                return Some(PasteBoundary::End);
+            }
+            return None;
+        }
+        let matched = match self.paste {
+            PasteState::Opening { matched } => matched,
+            PasteState::Outside => 0,
+            PasteState::Active => unreachable!("active paste matches the closing delimiter"),
+        };
+        self.paste = match delimiter_match(PASTE_START, matched, byte) {
+            0 => PasteState::Outside,
+            count if count == PASTE_START.len() => PasteState::Active,
+            matched => PasteState::Opening { matched },
+        };
+        (self.paste == PasteState::Active).then_some(PasteBoundary::Start)
+    }
+
+    fn protocol_step(&self, byte: u8) -> Step {
+        match self.state {
+            State::Ground if byte == ESC => Step::Pending(State::Escape),
+            State::Ground => Step::Complete(InputKind::Manual),
+            State::Escape => match byte {
+                b'[' => Step::Pending(State::Csi {
+                    intermediate: false,
+                }),
+                b']' | b'P' | b'_' => Step::Pending(State::StringBody {
+                    bell_terminated: byte == b']',
+                }),
+                _ => Step::Invalid,
+            },
+            State::Csi { intermediate } => {
+                let parameters = &self.bytes[2..self.length - 1];
+                match byte {
+                    0x20..=0x3f if parameters.len() == CSI_PARAMETER_LIMIT => Step::Invalid,
+                    0x30..=0x3f if !intermediate => Step::Pending(self.state),
+                    0x20..=0x2f => Step::Pending(State::Csi { intermediate: true }),
+                    0x40..=0x7e => complete_csi(parameters, byte),
+                    _ => Step::Invalid,
+                }
+            }
+            State::X10 => match byte {
+                0x20..=0xff if self.length == X10_REPORT_BYTES => {
+                    Step::Complete(InputKind::Pointer {
+                        motion_only: buttonless_motion(self.bytes[3] - 0x20),
+                    })
+                }
+                0x20..=0xff => Step::Pending(State::X10),
+                _ => Step::Invalid,
+            },
+            State::StringBody { bell_terminated } => match byte {
+                0x20..=0x7e | 0x80..=0xff if self.length > 2 + STRING_BODY_LIMIT => Step::Invalid,
+                0x20..=0x7e | 0x80..=0xff => Step::Pending(self.state),
+                BEL if bell_terminated => Step::Complete(InputKind::Reply),
+                ESC => Step::Pending(State::StringEscape),
+                _ => Step::Invalid,
+            },
+            State::StringEscape if byte == b'\\' => Step::Complete(InputKind::Reply),
+            State::StringEscape => Step::Invalid,
+        }
+    }
+}
+
+fn delimiter_match(delimiter: &[u8], matched: usize, byte: u8) -> usize {
+    if byte == delimiter[matched] {
+        matched + 1
+    } else if byte == ESC {
+        1
+    } else {
+        0
+    }
+}
+
+fn complete_csi(parameters: &[u8], final_byte: u8) -> Step {
+    if parameters.is_empty() && final_byte == b'M' {
+        return Step::Pending(State::X10);
+    }
+    if matches!(final_byte, b'M' | b'm')
+        && let Some(list) = parameters.strip_prefix(b"<")
+        && parameter_count(list) == Some(3)
+    {
+        let code = list
+            .split(|&byte| byte == b';')
+            .next()
+            .expect("three SGR parameters");
+        let motion_only = final_byte == b'M'
+            && std::str::from_utf8(code)
+                .expect("validated decimal SGR parameter")
+                .parse::<u8>()
+                .is_ok_and(buttonless_motion);
+        return Step::Complete(InputKind::Pointer { motion_only });
+    }
+    if is_csi_reply(parameters, final_byte) {
+        return Step::Complete(InputKind::Reply);
+    }
+    Step::Complete(InputKind::Manual)
+}
+
+fn buttonless_motion(code: u8) -> bool {
+    const MODIFIERS: u8 = 4 | 8 | 16;
+    const MOTION: u8 = 32;
+    const NO_BUTTON: u8 = 3;
+    code & !MODIFIERS == (MOTION | NO_BUTTON)
+}
+
+fn is_csi_reply(parameters: &[u8], final_byte: u8) -> bool {
+    let (marker, rest) = match parameters.split_first() {
+        Some((&marker @ (b'?' | b'>'), rest)) => (Some(marker), rest),
+        _ => (None, parameters),
+    };
+    let split = rest
+        .iter()
+        .position(|byte| (0x20..=0x2f).contains(byte))
+        .unwrap_or(rest.len());
+    let (list, intermediates) = rest.split_at(split);
+    let arity = |min, max| parameter_count(list).is_some_and(|count| (min..=max).contains(&count));
+    match (marker, intermediates, final_byte) {
+        (None, b"", b'R') => arity(2, 2),
+        (Some(b'?'), b"", b'R') => arity(2, 3),
+        (None, b"", b'n') => list == b"0" || list == b"3",
+        (Some(b'?'), b"", b'n') => arity(1, 4),
+        (Some(b'?'), b"", b'c') => arity(1, 32),
+        (Some(b'>'), b"", b'c') => arity(1, 4),
+        (Some(b'?') | None, b"$", b'y') => arity(2, 2),
+        (None, b"", b't') => arity(1, 3),
+        (Some(b'?'), b"", b'u') => arity(1, 1),
+        (None, b"", b'I' | b'O') => list.is_empty(),
+        _ => false,
+    }
+}
+
+/// Counts `;`-joined digit parameters, or `None` when any parameter is empty
+/// or holds a non-digit byte.
+fn parameter_count(list: &[u8]) -> Option<usize> {
+    list.split(|&byte| byte == b';')
+        .map(|parameter| !parameter.is_empty() && parameter.iter().all(u8::is_ascii_digit))
+        .try_fold(0, |count, valid| valid.then_some(count + 1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{InputClassifier, InputKind, PASTE_END, PASTE_START, PasteBoundary, PasteState};

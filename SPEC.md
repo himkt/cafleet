@@ -2409,9 +2409,9 @@ Detection reads a snapshot as rows and logical lines:
 
 ##### Terminal reply classification
 
-The runner classifies every positive outer-terminal read for input accounting: classification forwards every byte unchanged and retains only parse state and pending counts. `human_generation` counts bytes resolved as keyboard/manual input; `pointer_generation` counts complete pointer-report bytes. Terminal replies advance neither counter, and tick pacing counts every byte read.
+The runner forwards each outer-terminal read unchanged and uses the shared input classifier for accounting. `human_generation` counts manual and pasted bytes. `pointer_generation` counts complete pointer-report bytes. Terminal replies advance neither counter, and tick pacing counts every byte read.
 
-Every byte resolves exactly once: as manual input, pointer input or a complete reply, with unresolved prefixes pending until completion or expiry. A sequence is a terminal reply only when it is complete and matches one allowlist row. Reply control prefixes are 7-bit; `ESC` is `0x1b`, `CSI` is `ESC [`, `ST` is `ESC \` and `BEL` is `0x07`, and spaces in the byte forms are for readability only. Two productions are shared by every row:
+Every byte resolves exactly once as manual input, paste, pointer input or a complete reply. Unresolved prefixes remain pending until completion or a flush. A sequence is a terminal reply only when it is complete and matches one allowlist row. Reply control prefixes are 7-bit; `ESC` is `0x1b`, `CSI` is `ESC [`, `ST` is `ESC \` and `BEL` is `0x07`, and spaces in the byte forms are for readability only. Two productions are shared by every row:
 
 - `Pd`: one or more ASCII digits (`0x30`–`0x39`).
 - `L(min,max)`: between `min` and `max` `Pd` values joined by single `;` bytes, with no empty parameter. `L(1,3)` matches `8`, `8;24` and `8;24;80`, and rejects the empty string, `8;` and `;24`.
@@ -2429,21 +2429,21 @@ Every byte resolves exactly once: as manual input, pointer input or a complete r
 | DCS reply | `ESC P` body `ST` | XTVERSION, XTGETTCAP, DECRQSS and tertiary device-attribute replies |
 | APC reply | `ESC _` body `ST` | Kitty graphics-protocol query responses, with the DCS termination rules |
 
-Outside a human bracketed paste, complete SGR reports `CSI < L(3,3) M` and `CSI < L(3,3) m`, and X10 reports `CSI M Cb Cx Cy` whose three trailing bytes are each `0x20`–`0xFF`, are pointer input. A parameterless/intermediateless CSI ending in `M` enters `x10` and consumes exactly three bytes; an invalid byte below `0x20` or expiry resolves pending bytes as manual input. Every other input counts as manual:
+Outside a human bracketed paste, complete SGR reports `CSI < L(3,3) M` and `CSI < L(3,3) m`, and X10 reports `CSI M Cb Cx Cy` whose three trailing bytes are each `0x20`–`0xFF`, are pointer input. A parameterless/intermediateless CSI ending in `M` enters `x10` and consumes exactly three bytes; an invalid byte below `0x20` or expiry resolves pending bytes as manual input. For X10, subtract `0x20` from `Cb` to obtain the button code. For SGR, use the first parameter when it fits in `u8` and the report ends in uppercase `M`. A code of 35 after clearing modifier bits 4, 8 and 16 marks buttonless motion. Manual input, pasted bytes and other pointer activity affect editor evidence.
 
 | Input | Classification |
 |---|---|
 | Printable text, UTF-8, C0 controls (Enter, Tab, Ctrl-keys), DEL | Manual immediately |
 | Any CSI outside the allowlist: arrow/function keys, `CSI L(1,2) ~`, kitty key events `CSI L(1,3) u` | Manual on its final byte |
 | Incomplete or malformed SGR/X10 reports | Manual on invalid continuation or pending-prefix expiry |
-| Bracketed paste `CSI 200 ~` … `CSI 201 ~`, including every byte between the markers | Manual, even when the pasted body contains allowlisted forms |
+| Bracketed paste `CSI 200 ~` … `CSI 201 ~` | The opener resolves as manual. The body and closer resolve as paste. |
 | SS3 `ESC O x` and Alt-modified `ESC x` for any `x` other than `[`, `]`, `P`, `_` | Manual once the second byte arrives |
 | SOS `ESC X` and PM `ESC ^` strings | Manual through the Alt-modified row; terminals send no SOS/PM replies |
 | 8-bit C1 bytes (`0x9b`, `0x9d`, `0x90`, `0x9f`) | Manual, as ordinary bytes in UTF-8 mode |
 | A CSI whose parameter and intermediate bytes exceed 64 | Manual at the byte that exceeds the limit |
 | An OSC, DCS or APC body that exceeds 4096 bytes | Manual at the byte that exceeds the limit, so a larger reply such as an OSC 52 clipboard read counts as manual |
 
-The classifier is in exactly one state: ground, escape (after `ESC`), CSI, x10, string body (OSC, DCS or APC), string escape (after `ESC` inside a body) or paste.
+Outside paste, the protocol parser uses a ground state and the prefix states below. The paste delimiter matcher tracks the opener independently of prefix parsing.
 
 | State | Valid continuation bytes | Completes on |
 |---|---|---|
@@ -2464,7 +2464,7 @@ Any byte that is not a valid continuation for the current state resolves every p
 | `ESC` inside a string body followed by any byte other than `\` | The pending bytes up to and including that `ESC` count as manual, and the following byte is classified again from ground |
 | An `ESC x` key where `x` is not a valid escape continuation | Both bytes count as manual |
 
-The paste state follows a manual `CSI 200 ~`: every byte counts as manual, and `CSI 201 ~` counts as manual and returns to ground. A sequence split across reads stays pending, within one tick or across ticks.
+Completing `CSI 200 ~` activates paste and resets the manual submit matcher. The submit matcher skips the opener resolution that completes the delimiter and every pasted byte. Completing `CSI 201 ~` resumes ordinary classification on the next byte. Delimiter progress survives a prefix flush, including when the delimiter is split across reads.
 
 | Consumer | Keyboard generation | Pointer generation |
 |---|---|---|
@@ -2479,8 +2479,8 @@ A pending prefix resolves as manual input once 100 milliseconds pass since its l
 
 - The runner resolves expired prefixes at the start of each tick's outer read and of every drain round, before reading, and advances `human_generation` by the resolved manual count.
 - While a prefix is pending, the transport is not quiescent: a drain is *pending* with blocker `terminal reply pending`, an earlier drain proof fails validation with `input transport is no longer quiescent`, and no programmatic stage, permission answer or deferred write proceeds.
-- Outer EOF resolves a pending prefix as manual before EOF is reported.
-- A lone Escape key is pending for at most 100 milliseconds and then counts as manual.
+- Outer EOF flushes a pending prefix before EOF is reported. A flush applies the manual bytes to accounting and submit matching without scheduling a forwarded submit.
+- A lone Escape key is pending for at most 100 milliseconds and then counts as manual. Its forwarded screen boundary lets preview resume once later child output proves a redraw.
 - The bound runs inside the deadline of the write attempt it delays (the runner's five-second ordinary-input attempt budget for a deferred write, or the invoking command's five-second deadline for a prompt, exec or permission answer), adding no deadline of its own.
 - Each new byte of a prefix restarts the bound; the 64-byte CSI and 4096-byte string body limits cap how long a continuously fed prefix stays pending.
 

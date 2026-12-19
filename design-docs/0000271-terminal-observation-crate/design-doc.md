@@ -1,7 +1,7 @@
 # Extract terminal observation into a Rust crate
 
 **Status**: In Progress
-**Progress**: 3/12 tasks complete
+**Progress**: 5/12 tasks complete
 **Last Updated**: 2026-12-19
 
 ## Overview
@@ -204,8 +204,8 @@ Run Clippy over all targets of the root package with a scoped configuration that
 
 ### Step 2: Extract input classification
 
-- [ ] Move protocol classification and prefix and paste state to the crate. Verify byte conservation, split points, explicit flush, prefix limits, and motion classification with modifiers, SGR releases, and large SGR codes. <!-- completed: -->
-- [ ] Share delimiter constants and adapt CAFleet submit and editor accounting. Verify submit offsets, paste across prefix expiry, malformed prefixes, lone Escape expiry with the test clock, and partial writes. <!-- completed: -->
+- [x] Move protocol classification and prefix and paste state to the crate. Verify byte conservation, split points, explicit flush, prefix limits, and motion classification with modifiers, SGR releases, and large SGR codes. <!-- completed: 2026-12-19T16:37 -->
+- [x] Share delimiter constants and adapt CAFleet submit and editor accounting. Verify submit offsets, paste across prefix expiry, malformed prefixes, lone Escape expiry with the test clock, and partial writes. <!-- completed: 2026-12-19T16:37 -->
 
 ### Step 3: Share Unix PTY and terminal primitives
 

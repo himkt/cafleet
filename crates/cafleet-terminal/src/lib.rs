@@ -1,3 +1,4 @@
+pub mod input;
 pub mod screen;
 
 #[cfg(all(feature = "pty", not(any(target_os = "linux", target_os = "macos"))))]

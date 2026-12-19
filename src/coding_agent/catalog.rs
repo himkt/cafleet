@@ -12,6 +12,7 @@ use crate::coding_agent::geometry::TextWindow;
 use crate::error::CafleetError;
 use crate::error::Result;
 use crate::runtime::ScreenSnapshot;
+use cafleet_terminal::input::{PASTE_END, PASTE_START};
 use cafleet_terminal::screen::{Cell, Color};
 use regex::Regex;
 use serde::Deserialize;
@@ -377,7 +378,7 @@ impl LiteralFraming {
     fn markers(self) -> (&'static [u8], &'static [u8]) {
         match self {
             Self::Plain => (b"", b""),
-            Self::BracketedPaste => (b"\x1b[200~", b"\x1b[201~"),
+            Self::BracketedPaste => (PASTE_START, PASTE_END),
         }
     }
 }
