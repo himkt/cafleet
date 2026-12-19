@@ -128,7 +128,7 @@ Each dismissal affects only that dialog's flag. `Don't show again` requires your
 
 `cafleet setup` installs `~/.codex/rules/cafleet.rules` with individual token prefixes for `cafleet message send` and `cafleet message show`. Matching `allow` rules permit execution outside the sandbox, subject to [stricter rules and managed policy](https://learn.chatgpt.com/docs/agent-configuration/rules). After upgrading, rerun setup, replace any operator-owned CAFleet-wide grants with broker verb grants, and restart affected sessions. Keep custom rules beside the installed file.
 
-Put `--database-url URL` after the broker verb to match the shipped Codex rules or the Claude broker entries. A leading URL follows normal host review. If you use a fixed leading URL, add a separate grant for that exact URL and each required verb. For `message show` with a fixed database, the Codex rule is:
+Put `--database-url URL` after the broker verb to match the shipped Codex rules or the Claude broker entries. A leading URL follows normal host review. To authorize one leading URL spelling and broker verb, use a separate prefix grant. The following Codex rule matches a leading `sqlite:////srv/fleet.db` selector followed by `message show`.
 
 ```python
 prefix_rule(
@@ -138,6 +138,8 @@ prefix_rule(
 ```
 
 Use the same prefix in Claude's `permissions.allow` as `Bash(cafleet --database-url sqlite:////srv/fleet.db message show *)`.
+
+These grants match the leading tokens through the broker verb and allow additional arguments. CAFleet selects the deepest `--database-url` in the command. Adding `--database-url sqlite:////srv/other.db` after `message show` leaves the prefix match intact and selects `/srv/other.db`. Database selection follows the [CLI contract](https://github.com/himkt/cafleet/blob/main/SPEC.md#database-selection).
 
 Under `[sandbox_workspace_write]`, add `network_access = true` only for blocked
 multiplexer socket access, or `writable_roots = ["/absolute/database/directory"]`
