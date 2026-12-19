@@ -321,33 +321,26 @@ impl Registration {
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
-    use crate::runtime::test_support::FixtureProcessTable;
     use std::cell::RefCell;
     use std::process::{Child, Command};
 
     pub(crate) struct Launch {
         pub(crate) session: Session,
-        pub(crate) table: FixtureProcessTable,
         child: RefCell<Child>,
     }
 
     impl Launch {
-        pub(crate) fn starting(conn: &Connection) -> Session {
-            Session::insert(
+        pub(crate) fn new(conn: &Connection) -> Self {
+            Self::at(
                 conn,
-                CodingAgent::Codex,
                 "tmux",
-                "/tmp/test.sock".into(),
+                "/tmp/test.sock",
                 MultiplexerContext {
                     session: "main".into(),
                     window_id: "@1".into(),
                     pane_id: "%5".into(),
                 },
             )
-            .unwrap()
-        }
-        pub(crate) fn new(conn: &Connection) -> Self {
-            Self::published(conn, Self::starting(conn))
         }
 
         pub(crate) fn at(
@@ -356,35 +349,18 @@ pub(crate) mod test_support {
             server: &str,
             context: MultiplexerContext,
         ) -> Self {
-            let session =
-                Session::insert(conn, CodingAgent::Codex, backend, server.into(), context).unwrap();
-            Self::published(conn, session)
-        }
-
-        fn published(conn: &Connection, session: Session) -> Self {
-            let child = Command::new("sleep").arg("60").spawn().unwrap();
-            let native = ProcessIdentity::read(i64::from(child.id()))
-                .unwrap()
-                .unwrap();
-            session.publish_child(conn, &native).unwrap();
-            let table = FixtureProcessTable::new(2_000_000)
-                .process(2_000_000, native.pid, &["cafleet", "fleet", "create"])
-                .process(native.pid, session.runner.pid, &["codex", "app-server"])
-                .process(
-                    session.runner.pid,
-                    1,
-                    &[
-                        "cafleet",
-                        "launch",
-                        "--database-url",
-                        "sqlite:////tmp/selected database",
-                        "--",
-                        "codex",
-                    ],
-                );
+            let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+            let session = (|| {
+                let native = ProcessIdentity::read(i64::from(child.id()))?
+                    .expect("the test child is running");
+                Session::new(conn, &native, CodingAgent::Codex, backend, server.into(), context)
+            })();
+            if session.is_err() {
+                child.kill().unwrap();
+                child.wait().unwrap();
+            }
             Self {
-                session,
-                table,
+                session: session.unwrap(),
                 child: RefCell::new(child),
             }
         }
@@ -398,23 +374,16 @@ pub(crate) mod test_support {
         }
 
         pub(crate) fn bind(&self, conn: &mut Connection) -> Binding {
-            let reg = Registration::discover(
-                conn,
-                &caller::walk(&self.table),
-                &self.table,
-                CodingAgent::Codex,
-            )
-            .unwrap();
             broker::register_fleet(conn, "bound", |tx, fleet_id| {
-                reg.bind(tx, fleet_id)?;
+                self.session.insert_bound(tx, fleet_id)?;
                 Ok(broker::NewPlacement::director(
-                    "tmux".into(),
-                    "main".into(),
+                    self.session.backend.clone(),
+                    self.session.context.session.clone(),
                     "codex".into(),
                     self.session.server.clone(),
                     broker::PlacementPane {
-                        mux_window_id: "@1".into(),
-                        mux_pane_id: "%5".into(),
+                        mux_window_id: self.session.context.window_id.clone(),
+                        mux_pane_id: self.session.context.pane_id.clone(),
                         mux_window_name: "window".into(),
                     },
                 ))
@@ -468,23 +437,16 @@ mod tests {
     }
 
     #[test]
-    fn discovery_rejects_copied_and_replaced_files_even_with_the_same_instance() {
+    fn session_rejects_copied_and_replaced_files_even_with_the_same_instance() {
         let dir = tempfile::tempdir().unwrap();
-        let conn = initialized_file_conn(&dir);
+        let mut conn = initialized_file_conn(&dir);
         let launch = Launch::new(&conn);
+        launch.bind(&mut conn);
         let original = std::path::PathBuf::from(conn.path().unwrap());
         let copy = dir.path().join("copied.db");
         std::fs::copy(&original, &copy).unwrap();
         let prove_refusal = |db: &Connection| {
-            assert!(
-                Registration::discover(
-                    db,
-                    &caller::walk(&launch.table),
-                    &launch.table,
-                    CodingAgent::Codex
-                )
-                .is_err()
-            );
+            assert!(launch.session.registered(db).is_err());
             assert!(launch.session.binding(db).is_err());
         };
         prove_refusal(&Connection::open(&copy).unwrap());
@@ -494,80 +456,83 @@ mod tests {
     }
 
     #[test]
-    fn publication_fences_process_generations_and_detach_preserves_inbox() {
+    fn binding_rechecks_process_executable_database_and_placement_evidence() {
         let dir = tempfile::tempdir().unwrap();
         let mut conn = initialized_file_conn(&dir);
         let launch = Launch::new(&conn);
-        assert!(launch.session.binding(&conn).unwrap().is_none());
+        assert!(!launch.session.registered(&conn).unwrap());
+        let bound = launch.bind(&mut conn);
+        assert!(launch.session.registered(&conn).unwrap());
+        let session = launch.session.clone();
+         for change in [
+            "PRAGMA application_id=1128351289",
+            "UPDATE cafleet_database SET cafleet_version='different'",
+            "UPDATE director_sessions SET native_started_at='another-generation'",
+            "UPDATE director_sessions SET executable_identity='another-image'",
+            "UPDATE member_placements SET mux_pane_id='%6'",
+        ] {
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(change).unwrap();
+            assert!(session.binding(&tx).is_err(), "{change}");
+            tx.rollback().unwrap();
+        }
+        assert_eq!(session.binding(&conn).unwrap(), Some(bound));
+        launch.stop_native();
+        assert!(session.binding(&conn).is_err());
+        assert!(session.registered(&conn).unwrap());
+    }
+
+    #[test]
+    fn a_second_session_for_the_same_runner_cannot_publish_another_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = initialized_file_conn(&dir);
+        let launch = Launch::new(&conn);
+        let contender = Launch::new(&conn);
+        let bound = launch.bind(&mut conn);
+        let mut observer = Connection::open(conn.path().unwrap()).unwrap();
+        let failure = broker::register_fleet(&mut observer, "contender", |tx, fleet_id| {
+            contender.session.insert_bound(tx, fleet_id)?;
+            panic!("the runner already has a bound session");
+        });
+        assert!(failure.is_err());
+        assert!(observer.is_autocommit());
+        assert!(!contender.session.registered(&observer).unwrap());
+        assert_eq!(launch.session.binding(&observer).unwrap(), Some(bound));
+        assert_eq!(broker::list_fleets(&observer).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn deletion_and_generation_matched_cleanup_release_the_relay_and_preserve_the_inbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = initialized_file_conn(&dir);
+        let launch = Launch::new(&conn);
         let bound = launch.bind(&mut conn);
         let retained =
             broker::send_message(&mut conn, bound.director_id, bound.director_id, "retained")
                 .unwrap();
-        for change in [
-            "PRAGMA application_id=1128351289",
-            "UPDATE cafleet_database SET cafleet_version='different'",
-        ] {
-            let tx = conn.transaction().unwrap();
-            tx.execute_batch(change).unwrap();
-            assert!(launch.session.binding(&tx).is_err());
-            tx.rollback().unwrap();
-        }
-        let tx = conn.transaction().unwrap();
-        tx.execute(
-            "UPDATE director_sessions SET native_started_at='another-generation'",
-            [],
-        )
-        .unwrap();
-        assert!(launch.session.binding(&tx).is_err());
-        tx.rollback().unwrap();
-        assert_eq!(launch.session.binding(&conn).unwrap(), Some(bound.clone()));
-        launch.session.remove(&conn).unwrap();
-        assert!(launch.session.binding(&conn).is_err());
-        assert_eq!(
-            broker::get_message(&conn, retained.message_id).unwrap(),
-            retained
-        );
-        assert_eq!(
-            broker::require_live_fleet(&conn, bound.fleet_id)
-                .unwrap()
-                .director_member_id,
-            bound.director_id
-        );
-    }
-
-    #[test]
-    fn competing_registration_rechecks_the_binding_under_the_writer_lock() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut conn = initialized_file_conn(&dir);
-        let launch = Launch::new(&conn);
-        let mut other = Connection::open(conn.path().unwrap()).unwrap();
-        let contender = Registration::discover(
-            &other,
-            &caller::walk(&launch.table),
-            &launch.table,
-            CodingAgent::Codex,
-        )
-        .unwrap();
-        let bound = launch.bind(&mut conn);
-        let conflict = broker::register_fleet(&mut other, "contender", |tx, _| {
-            contender.require_unbound(tx)?;
-            panic!("another fleet cannot be named")
-        })
-        .unwrap_err();
-        assert!(conflict.to_string().contains(&format!(
-            "fleet {} director={}",
-            bound.fleet_id, bound.director_id
-        )));
-        assert_eq!(broker::list_fleets(&other).unwrap().len(), 1);
         let tx = conn.transaction().unwrap();
         broker::delete_fleet_rows(&tx, bound.fleet_id).unwrap();
         assert!(launch.session.binding(&tx).unwrap().is_none());
         tx.rollback().unwrap();
         assert_eq!(launch.session.binding(&conn).unwrap(), Some(bound.clone()));
+
         let tx = conn.transaction().unwrap();
         broker::delete_fleet_rows(&tx, bound.fleet_id).unwrap();
         tx.commit().unwrap();
         assert!(launch.session.binding(&conn).unwrap().is_none());
-        assert_ne!(launch.bind(&mut conn).fleet_id, bound.fleet_id);
+        assert!(launch.session.registered(&conn).unwrap());
+        launch.session.remove(&conn).unwrap();
+        assert!(!launch.session.registered(&conn).unwrap());
+
+        let replacement = Launch::new(&conn);
+        let rebound = replacement.bind(&mut conn);
+        assert_ne!(rebound.fleet_id, bound.fleet_id);
+        launch.session.remove(&conn).unwrap();
+        assert!(!launch.session.registered(&conn).unwrap());
+        assert_eq!(replacement.session.binding(&conn).unwrap(), Some(rebound));
+        assert_eq!(
+            broker::get_message(&conn, retained.message_id).unwrap(),
+            retained
+        );
     }
 }
