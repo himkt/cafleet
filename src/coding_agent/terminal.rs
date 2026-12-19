@@ -2406,11 +2406,21 @@ pub(crate) mod test_support {
             let mut coverage = BTreeSet::new();
             for id in &self.fixture_ids {
                 let screen = &screens[id];
-                for record in screen.composer_evidence.iter().flatten() {
-                    let (observed_operation, multiplexer, kind) = record.identity();
-                    if observed_operation != operation {
-                        continue;
-                    }
+                let mut records = screen
+                    .composer_evidence
+                    .iter()
+                    .flatten()
+                    .filter(|record| record.identity().0 == operation)
+                    .peekable();
+                require(
+                    records.peek().is_some(),
+                    &format!(
+                        "{id}: missing {} measurement evidence",
+                        operation_name(operation)
+                    ),
+                )?;
+                for record in records {
+                    let (_, multiplexer, kind) = record.identity();
                     require(
                         record.matches_plan(self),
                         &format!(
@@ -2484,7 +2494,7 @@ pub(crate) mod test_support {
                         plain_literal_limit: plan.plain_literal_limit,
                     }
                     .validate_evidence(operation, &screens)
-                    .map_err(|cause| invalid(format!("{name} / {subject}: {cause}")))?;
+                    .map_err(|cause| invalid(format!("{name} / {subject}: {}", cause.message())))?;
                 }
             }
             let pty = backend.native_director_pty();
@@ -2513,19 +2523,23 @@ pub(crate) mod test_support {
         Ok(live.fits(&record.literal, framing, Headroom::Zero))
     }
 
-    fn pre_submit_inspection(
-        detector: &Detector,
-        snapshot: &ScreenSnapshot,
-        source: ComposerSource<'_>,
-        record: &PreSubmitRecord,
-    ) -> Result<crate::coding_agent::detector::ComposerInspection> {
+    fn staged_chunks(record: &PreSubmitRecord) -> Result<[&str; 2]> {
         let prefix =
             std::str::from_utf8(record.operation.prefix()).expect("UTF-8 operation prefix");
         let body = record
             .literal
             .strip_prefix(prefix)
             .ok_or_else(|| invalid("pre-submit literal lacks its operation prefix"))?;
-        let chunks = [prefix, body];
+        Ok([prefix, body])
+    }
+
+    fn pre_submit_inspection(
+        detector: &Detector,
+        snapshot: &ScreenSnapshot,
+        source: ComposerSource<'_>,
+        record: &PreSubmitRecord,
+    ) -> Result<crate::coding_agent::detector::ComposerInspection> {
+        let chunks = staged_chunks(record)?;
         detector.inspect_composer(
             snapshot,
             ComposerContext {
@@ -2539,6 +2553,19 @@ pub(crate) mod test_support {
                 }),
             },
         )
+    }
+
+    fn verify_unmasked_composer(id: &str, screen: &Value, region: ScreenRegion) -> Result<()> {
+        for mask in array(&screen["masked_rows"])? {
+            let row = mask["row"]
+                .as_u64()
+                .ok_or_else(|| invalid("masked row index required"))?;
+            require(
+                !(u64::from(region.top)..u64::from(region.bottom)).contains(&row),
+                &format!("pre-submit fixture {id} masks a composer row"),
+            )?;
+        }
+        Ok(())
     }
 
     pub(crate) fn validate_pre_submit_fixtures(files: &[(CodingAgent, Value)]) -> Result<()> {
@@ -2565,17 +2592,7 @@ pub(crate) mod test_support {
                         let inspected =
                             pre_submit_inspection(&detector, &snapshot, source, &record)?;
                         if let Some(editor) = &inspected.editor {
-                            for mask in array(&screen["masked_rows"])? {
-                                let row = mask["row"]
-                                    .as_u64()
-                                    .ok_or_else(|| invalid("masked row index required"))?;
-                                require(
-                                    !(u64::from(editor.editable.top)
-                                        ..u64::from(editor.editable.bottom))
-                                        .contains(&row),
-                                    &format!("pre-submit fixture {id} masks a composer row"),
-                                )?;
-                            }
+                            verify_unmasked_composer(id, screen, editor.editable)?;
                         }
                         let fits = literal_fits(backend, inspected.live_composer(), &record)?;
                         let clipped = inspected
@@ -2590,12 +2607,35 @@ pub(crate) mod test_support {
                             && screen["expected_observation"][projection]["kind"] == "unknown"
                             && inspected.observation.kind == ObservationKind::Unknown
                             && inspected.comparison == CompareOutcome::Unreadable;
+                        let raw_matches = if recorded_hold
+                            && let Some(text) = detector.composer_text(&snapshot)?
+                        {
+                            let draft = backend
+                                .native_draft_match(&snapshot)?
+                                .expect("extracted text has a native draft match");
+                            verify_unmasked_composer(
+                                id,
+                                screen,
+                                ScreenRegion {
+                                    top: draft.region.top,
+                                    bottom: draft
+                                        .composer_bottom
+                                        .expect("a draft has an editable boundary"),
+                                },
+                            )?;
+                            matches!(
+                                text.compare(&staged_chunks(&record)?),
+                                CompareOutcome::Complete | CompareOutcome::Partial
+                            )
+                        } else {
+                            false
+                        };
                         require(
                             (inspected.guard == ComposerGuard::Clear
                                 && (inspected.comparison == CompareOutcome::Complete
                                     || ((!fits || clipped)
                                         && inspected.comparison == CompareOutcome::Partial)))
-                                || recorded_hold,
+                                || raw_matches,
                             &format!(
                                 "pre-submit fixture {id} does not render its expected_literal"
                             ),
@@ -3009,6 +3049,86 @@ pub(crate) mod test_support {
         })
     }
 
+    fn validate_matrix_measurement(
+        id: &str,
+        cell: &MatrixCell,
+        screen: &Value,
+        backend: CodingAgent,
+        detector: &Detector,
+    ) -> Result<()> {
+        let failure = |reason| invalid(format!("geometry matrix fixture {id}: {reason}"));
+        if !matches!(cell.state.as_str(), "idle" | "working") {
+            return Err(failure("expected an idle or working scenario"));
+        }
+        if screen["rows"] != cell.rows || screen["cols"] != cell.cols {
+            return Err(failure("capture dimensions must match the fixture ID"));
+        }
+        let multiplexer = match cell.multiplexer.as_str() {
+            "tmux" => EvidenceMultiplexer::Tmux,
+            "herdr" => EvidenceMultiplexer::Herdr,
+            _ => return Err(failure("expected a tmux or herdr fixture ID")),
+        };
+        if screen
+            .get("multiplexer")
+            .is_some_and(|captured| captured != cell.multiplexer.as_str())
+        {
+            return Err(failure("capture multiplexer must match the fixture ID"));
+        }
+        let records = Vec::<ComposerEvidence>::deserialize(&screen["composer_evidence"])
+            .map_err(|cause| invalid(format!("geometry matrix fixture {id}: {cause}")))?;
+        let matching = |kind| {
+            records
+                .iter()
+                .find(|record| record.identity() == (ComposerOperation::Prompt, multiplexer, kind))
+        };
+        let literal = matching(ComposerEvidenceKind::UnsubmittedLiteral);
+        if cell.kind == "hold" {
+            if matching(ComposerEvidenceKind::GeometryHold).is_none()
+                || literal.is_some()
+                || matching(ComposerEvidenceKind::Geometry).is_some()
+            {
+                return Err(failure(
+                    "hold requires a matching prompt geometry_hold record as its only geometry evidence",
+                ));
+            }
+            return Ok(());
+        }
+        let Some(ComposerEvidence::Geometry {
+            text_rows,
+            visible_text_rows,
+            typed_literal,
+            ..
+        }) = matching(ComposerEvidenceKind::Geometry)
+        else {
+            return Err(failure("requires a matching prompt geometry record"));
+        };
+        let scenario = match cell.kind.as_str() {
+            "empty" => {
+                let snapshot = replay_captured_value(screen);
+                let raw_empty = backend.native_empty_matches(&snapshot)?;
+                literal.is_none()
+                    && typed_literal.is_none()
+                    && *text_rows == 1
+                    && (!raw_empty.is_empty()
+                        || detector
+                            .composer_text(&snapshot)?
+                            .is_none_or(|text| text.compare(&[""]) == CompareOutcome::Complete))
+            }
+            "one" => *text_rows == 1 && literal.is_some(),
+            "v0" => *text_rows >= *visible_text_rows && *text_rows > 1 && literal.is_some(),
+            "partial" => {
+                *text_rows >= *visible_text_rows && (literal.is_some() || typed_literal.is_some())
+            }
+            _ => literal.is_some(),
+        };
+        if !scenario {
+            return Err(failure(
+                "recorded geometry and literal must support the named scenario",
+            ));
+        }
+        Ok(())
+    }
+
     /// Each backend with a prompt plan cites the geometry matrix on each multiplexer.
     /// For each composer, at every size on the multiplexer's axis and
     /// in each state, expect a `hold` screen or, at a typeable size, the `empty`, `one`, `v0`
@@ -3022,10 +3142,19 @@ pub(crate) mod test_support {
             let detector = Detector::new(backend, None);
             let cited = Vec::<String>::deserialize(&file["citations"]["submission/prompt"])
                 .map_err(|cause| invalid(cause.to_string()))?;
-            let cells = cited
-                .iter()
-                .filter_map(|id| matrix_cell(id).map(|cell| (id.clone(), cell)))
-                .collect::<Vec<_>>();
+            let mut cells = Vec::new();
+            for id in cited {
+                if let Some(cell) = matrix_cell(&id) {
+                    validate_matrix_measurement(
+                        &id,
+                        &cell,
+                        &file["screens"][id.as_str()],
+                        backend,
+                        &detector,
+                    )?;
+                    cells.push((id, cell));
+                }
+            }
             let mut composers = cells
                 .iter()
                 .map(|(_, cell)| cell.composer.clone())
@@ -6163,6 +6292,83 @@ mod tests {
 
     mod pre_submit_fixtures {
         use super::*;
+
+        #[test]
+        fn a_held_exec_record_still_has_to_render_the_recorded_literal() {
+            let id = "opencode-2.2.5-composer-exec-plain-41-args-literal-tapped-v2-tmux-120-68";
+            let (backend, file) = bundled_file(id);
+            let mut file = file.clone();
+            let screen = file["screens"][id].clone();
+            file["screens"] = json!({id: screen});
+            validate_pre_submit_fixtures(&[(backend, file.clone())]).unwrap();
+            let records = file["screens"][id]["composer_evidence"]
+                .as_array_mut()
+                .unwrap();
+            let record = records
+                .iter_mut()
+                .find(|record| record["kind"] == "unsubmitted_literal")
+                .unwrap();
+            let original = record["expected_literal"].as_str().unwrap();
+            let changed = original.replacen("true", "noop", 1);
+            assert_ne!(original, changed);
+            record["expected_literal"] = json!(changed);
+            let error = validate_pre_submit_fixtures(&[(backend, file)]).unwrap_err();
+            assert!(
+                error.to_string().contains(&format!(
+                    "pre-submit fixture {id} does not render its expected_literal"
+                )),
+                "{error}"
+            );
+        }
+
+        #[test]
+        fn a_cited_geometry_matrix_screen_requires_its_matching_measurement() {
+            let id = "opencode-2.3.2-composer-geometry-idle-one-tmux-12x120-1";
+            let (backend, file) = bundled_file(id);
+            validate_geometry_matrix(&[(backend, file.clone())]).unwrap();
+            for (case, diagnostic) in [
+                (
+                    "missing geometry",
+                    "requires a matching prompt geometry record",
+                ),
+                (
+                    "other multiplexer",
+                    "requires a matching prompt geometry record",
+                ),
+                (
+                    "wrong dimensions",
+                    "capture dimensions must match the fixture ID",
+                ),
+                (
+                    "wrong scenario",
+                    "recorded geometry and literal must support the named scenario",
+                ),
+            ] {
+                let mut changed = file.clone();
+                let screen = &mut changed["screens"][id];
+                let records = screen["composer_evidence"].as_array_mut().unwrap();
+                let geometry = records
+                    .iter()
+                    .position(|record| record["kind"] == "geometry")
+                    .unwrap();
+                match case {
+                    "missing geometry" => {
+                        records.remove(geometry);
+                    }
+                    "other multiplexer" => records[geometry]["multiplexer"] = json!("herdr"),
+                    "wrong dimensions" => screen["cols"] = json!(119),
+                    "wrong scenario" => records[geometry]["text_rows"] = json!(2),
+                    _ => unreachable!(),
+                }
+                let error = validate_geometry_matrix(&[(backend, changed)])
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.contains(id) && error.contains(diagnostic),
+                    "{case}: {error}"
+                );
+            }
+        }
 
         fn detector_for(backend: CodingAgent) -> Detector {
             Detector::new(backend, None)

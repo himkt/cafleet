@@ -2076,8 +2076,11 @@ mod tests {
 
         use serde_json::Value;
 
-        use super::super::{Detector, ObservationKind};
-        use crate::broker::runtime::Coverage;
+        use super::super::{
+            ComposerContext, ComposerPhase, ComposerSource, Detector, DirectorRows,
+            ObservationKind, ScreenRegion,
+        };
+        use crate::broker::runtime::{Coverage, InteractionClass};
         use crate::coding_agent::CodingAgent;
         use crate::coding_agent::detector::test_support::replay_captured_value;
         use crate::coding_agent::terminal::test_support::{
@@ -2085,7 +2088,9 @@ mod tests {
             parse_bundled_text, validate_geometry_fixtures, validate_geometry_matrix,
             validate_pre_submit_fixtures, validate_provenance, verify_bundled_screen,
         };
-        use crate::coding_agent::terminal::{ComposerOperation, LiteralFraming};
+        use crate::coding_agent::terminal::{AnswerPlan, ComposerOperation, LiteralFraming};
+        use crate::runtime::ScreenSnapshot;
+        use cafleet_terminal::screen::Color;
 
         fn citation_subjects(backend: CodingAgent) -> BTreeMap<String, bool> {
             let mut subjects = BTreeMap::new();
@@ -2169,6 +2174,66 @@ mod tests {
             Ok(())
         }
 
+        fn validate_cited_region(
+            screen: &Value,
+            region: ScreenRegion,
+            label: &str,
+        ) -> Result<(), String> {
+            let bounds = u64::from(region.top)..u64::from(region.bottom);
+            for masked in screen["masked_rows"].as_array().unwrap() {
+                let row = masked["row"].as_u64().unwrap();
+                if bounds.contains(&row) {
+                    return Err(format!("{label}: cited region overlaps masked row {row}"));
+                }
+            }
+            Ok(())
+        }
+
+        fn validate_detection_citations(backend: CodingAgent, file: &Value) -> Result<(), String> {
+            let detector = Detector::new(backend, None);
+            for id in file["citations"]["detection"].as_array().unwrap() {
+                let id = id.as_str().unwrap();
+                let label = format!("{} / detection / {id}", backend.name());
+                let screen = &file["screens"][id];
+                let observation = detector
+                    .observe(&replay_captured_value(screen))
+                    .map_err(|error| format!("{label}: {error}"))?;
+                if !matches!(
+                    observation.kind,
+                    ObservationKind::Interaction(_) | ObservationKind::PermissionContinuation
+                ) {
+                    return Err(format!(
+                        "{label}: detection evidence must show an interaction"
+                    ));
+                }
+                let region = observation
+                    .matched_region
+                    .ok_or_else(|| format!("{label}: missing interaction region"))?;
+                let anchors_only = observation.kind
+                    == ObservationKind::Interaction(InteractionClass::Question)
+                    && detector.answer_plans(&observation.rule_id).is_empty()
+                    && observation.raw_evidence["operation"].is_null()
+                    && observation.raw_evidence["choices"]
+                        .as_array()
+                        .is_some_and(Vec::is_empty);
+                if anchors_only {
+                    for row in [region.top, region.bottom - 1] {
+                        validate_cited_region(
+                            screen,
+                            ScreenRegion {
+                                top: row,
+                                bottom: row + 1,
+                            },
+                            &label,
+                        )?;
+                    }
+                } else {
+                    validate_cited_region(screen, region, &label)?;
+                }
+            }
+            Ok(())
+        }
+
         fn validate_rule_citations(files: &[(CodingAgent, Value)]) -> Result<(), String> {
             for &(backend, ref file) in files {
                 for (subject, ids) in file["citations"].as_object().unwrap() {
@@ -2178,7 +2243,7 @@ mod tests {
                     for id in ids.as_array().unwrap() {
                         let id = id.as_str().unwrap();
                         let screen = &file["screens"][id];
-                        let label = format!("{} / {id}", backend.name());
+                        let label = format!("{} / {subject} / {id}", backend.name());
                         verify_bundled_screen(screen)
                             .map_err(|error| format!("{label}: {error}"))?;
                         let snapshot = replay_captured_value(screen);
@@ -2186,13 +2251,150 @@ mod tests {
                             let mut matches = backend.native_interactions(&snapshot)?;
                             matches.extend(backend.native_empty_matches(&snapshot)?);
                             matches.extend(backend.native_draft_match(&snapshot)?);
-                            Ok(matches.iter().any(|matched| matched.id == rule))
+                            Ok(matches
+                                .into_iter()
+                                .filter_map(|matched| {
+                                    (matched.id == rule).then_some(matched.region)
+                                })
+                                .collect::<Vec<_>>())
                         };
-                        if !matched().map_err(|error| format!("{label}: {error}"))? {
+                        let regions = matched().map_err(|error| format!("{label}: {error}"))?;
+                        if regions.is_empty() {
                             return Err(format!(
-                                "{label}: unknown citation subject or screen does not match {subject}"
+                                "{label}: unknown citation subject or screen does not match the rule"
                             ));
                         }
+                        for region in regions {
+                            validate_cited_region(screen, region, &label)?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn held_editor_boundary(
+            backend: CodingAgent,
+            screen: &ScreenSnapshot,
+        ) -> crate::error::Result<Option<ScreenRegion>> {
+            let editor = backend.native_editor();
+            let rows = DirectorRows::new(screen)?;
+            match backend {
+                CodingAgent::Claude => Ok(rows
+                    .claude_editors(editor.bounds.max_rows)
+                    .into_iter()
+                    .find(|candidate| !candidate.clipped)
+                    .map(|candidate| ScreenRegion {
+                        top: candidate.editable.top - 1,
+                        bottom: candidate.editable.bottom + 1,
+                    })),
+                CodingAgent::Codex => Ok(None),
+                CodingAgent::Opencode => {
+                    let (_, minimum_cols) = backend
+                        .composer_minimum()
+                        .expect("OpenCode defines a composer minimum");
+                    if screen.painted_cols >= minimum_cols
+                        || screen.alternate_screen == Some(true)
+                        || !rows.whole()
+                    {
+                        return Ok(None);
+                    }
+                    let (_, native_footer) =
+                        editor.chat_footer.expect("OpenCode has a chat footer");
+                    Ok((1..screen.rows.saturating_sub(2))
+                        .find(|&row| {
+                            if rows.at(row) != "┃"
+                                || !rows.at(row - 1).is_empty()
+                                || !rows.at(row + 1).is_empty()
+                            {
+                                return false;
+                            }
+                            let footer = row + 2;
+                            let text = rows.at(footer);
+                            let separator = " · ";
+                            // The legacy compact footer records agent, model and provider with
+                            // the same relative foregrounds as the current editor.
+                            let mut fields = text.split(separator);
+                            let (Some(agent), Some(model), Some(provider), None) =
+                                (fields.next(), fields.next(), fields.next(), fields.next())
+                            else {
+                                return false;
+                            };
+                            if [agent, model, provider].contains(&"")
+                                || !native_footer.is_match(text)
+                            {
+                                return false;
+                            }
+                            let gutter = rows.cell(row, 0).fgcolor();
+                            let Some(secondary) = rows.uniform_foreground(footer, agent, separator)
+                            else {
+                                return false;
+                            };
+                            let model_start = agent.len() + separator.len();
+                            let model_end = model_start + model.len();
+                            gutter != Color::Default
+                                && gutter != secondary
+                                && rows.has_foreground(footer, "", agent, gutter)
+                                && rows.has_foreground(
+                                    footer,
+                                    &text[..model_end],
+                                    &text[model_end..],
+                                    secondary,
+                                )
+                                && rows
+                                    .uniform_foreground(footer, &text[..model_start], model)
+                                    .is_some_and(|color| color != gutter && color != secondary)
+                        })
+                        .map(|row| ScreenRegion {
+                            top: row - 1,
+                            bottom: row + 3,
+                        }))
+                }
+            }
+        }
+
+        fn validate_editor_citations(files: &[(CodingAgent, Value)]) -> Result<(), String> {
+            for &(backend, ref file) in files {
+                let detector = Detector::new(backend, None);
+                for (subject, source) in [
+                    ("composer", ComposerSource::Member),
+                    (
+                        "director_pty",
+                        ComposerSource::Director(backend.native_director_pty()),
+                    ),
+                ] {
+                    for id in file["citations"][subject].as_array().unwrap() {
+                        let id = id.as_str().unwrap();
+                        let label = format!("{} / {subject} / {id}", backend.name());
+                        let screen = &file["screens"][id];
+                        let snapshot = replay_captured_value(screen);
+                        let evidence = || -> crate::error::Result<Option<ScreenRegion>> {
+                            let inspected = detector.inspect_composer(
+                                &snapshot,
+                                ComposerContext {
+                                    source,
+                                    phase: ComposerPhase::Admission,
+                                    operation: ComposerOperation::Prompt,
+                                    fit_cols: snapshot.cols,
+                                    expected: None,
+                                },
+                            )?;
+                            if let Some(editor) = inspected.editor {
+                                return Ok(Some(editor.editable));
+                            }
+                            if detector.composer_text(&snapshot)?.is_some() {
+                                return Ok(backend
+                                    .native_draft_match(&snapshot)?
+                                    .map(|draft| draft.region));
+                            }
+                            held_editor_boundary(backend, &snapshot)
+                        };
+                        let Some(region) =
+                            evidence().map_err(|error| format!("{label}: {error}"))?
+                        else {
+                            return Err(format!("{label}: missing native editor evidence"));
+                        };
+                        validate_cited_region(screen, region, &label)?;
                     }
                 }
             }
@@ -2221,10 +2423,98 @@ mod tests {
         fn migrated_citations_preserve_independent_subjects_and_measurements() {
             validate_citations(bundled_corpus()).unwrap();
             validate_rule_citations(bundled_corpus()).unwrap();
+            validate_editor_citations(bundled_corpus()).unwrap();
             validate_provenance(bundled_corpus()).unwrap();
             validate_pre_submit_fixtures(bundled_corpus()).unwrap();
             validate_geometry_fixtures(bundled_corpus()).unwrap();
             validate_geometry_matrix(bundled_corpus()).unwrap();
+        }
+
+        fn validate_answer_citations(
+            backend: CodingAgent,
+            file: &Value,
+            plan: &AnswerPlan,
+            expects_empty: bool,
+        ) -> Result<(), String> {
+            let detector = Detector::new(backend, None);
+            let request = plan.capability().request_rule_id();
+            let answer = plan.capability().answer_rule_id();
+            let subject = format!("answer/{answer}");
+            let label = format!("{} / {subject}", backend.name());
+            let stages = plan.stages();
+            let mut request_focus = BTreeSet::new();
+            let mut continuation_rules = BTreeSet::new();
+            let mut empty_seen = false;
+            for id in file["citations"][subject].as_array().unwrap() {
+                let id = id.as_str().unwrap();
+                let cited = format!("{label} / {id}");
+                let screen = &file["screens"][id];
+                let snapshot = replay_captured_value(screen);
+                let observed = detector
+                    .observe(&snapshot)
+                    .map_err(|error| format!("{cited}: {error}"))?;
+                let region = observed
+                    .matched_region
+                    .ok_or_else(|| format!("{cited}: missing answer evidence"))?;
+                validate_cited_region(screen, region, &cited)?;
+                if observed.rule_id == request {
+                    let matched = detector
+                        .match_answers(&snapshot, &observed, std::slice::from_ref(plan))
+                        .map_err(|error| format!("{cited}: {error}"))?;
+                    let [matched] = matched.as_slice() else {
+                        return Err(format!("{cited}: request does not match the cited answer"));
+                    };
+                    let focused = matched.focused_choice_id();
+                    if !stages.iter().any(|stage| {
+                        stage.required_screen_rule_id().is_none()
+                            && stage
+                                .required_focus_choice_id()
+                                .is_none_or(|choice| focused == Some(choice))
+                    }) {
+                        return Err(format!(
+                            "{cited}: focus {focused:?} satisfies no request stage"
+                        ));
+                    }
+                    request_focus.insert(focused.map(str::to_owned));
+                } else if observed.kind == ObservationKind::PermissionContinuation {
+                    if observed.continues_rule_id.as_deref() != Some(request)
+                        || !stages
+                            .iter()
+                            .any(|stage| stage.required_screen_rule_id() == Some(&observed.rule_id))
+                    {
+                        return Err(format!("{cited}: continuation satisfies no answer stage"));
+                    }
+                    continuation_rules.insert(observed.rule_id);
+                } else if expects_empty
+                    && observed.kind == ObservationKind::ComposerEmpty
+                    && observed.verified_noninteraction
+                {
+                    empty_seen = true;
+                } else {
+                    return Err(format!("{cited}: unexpected answer evidence"));
+                }
+            }
+            if request_focus.is_empty() {
+                return Err(format!("{label}: missing cited request"));
+            }
+            for stage in stages {
+                if let Some(focus) = stage.required_focus_choice_id()
+                    && !request_focus
+                        .iter()
+                        .any(|found| found.as_deref() == Some(focus))
+                {
+                    return Err(format!("{label}: missing cited focus {focus}"));
+                }
+                if let Some(screen) = stage.required_screen_rule_id()
+                    && !continuation_rules.contains(screen)
+                {
+                    return Err(format!("{label}: missing cited continuation {screen}"));
+                }
+            }
+            if expects_empty && !empty_seen {
+                return Err(format!("{label}: missing cited empty editor after answer"));
+            }
+            Ok(())
         }
 
         #[test]
@@ -2234,7 +2524,7 @@ mod tests {
                 for plan in backend.conformance_answer_plans() {
                     let request = plan.capability().request_rule_id();
                     let answer = plan.capability().answer_rule_id();
-                    let (choice, stages) = expected_answer(answer);
+                    let (choice, stages, expects_empty) = expected_answer(answer);
                     assert!(
                         detector
                             .answer_plans(request)
@@ -2245,64 +2535,14 @@ mod tests {
                     );
                     assert_eq!(plan.choice_id(), choice, "{answer}");
                     assert_eq!(plan.stages().len(), stages.len(), "{answer}");
-                    let citations = file["citations"][format!("answer/{answer}")]
-                        .as_array()
-                        .unwrap();
-                    let mut request_focus = Vec::new();
-                    let mut continuation_rules = BTreeSet::new();
-                    for id in citations {
-                        let id = id.as_str().unwrap();
-                        let screen = &file["screens"][id];
-                        let snapshot = replay_captured_value(screen);
-                        let observed = detector.observe(&snapshot).unwrap();
-                        if observed.rule_id == request {
-                            let matched = detector
-                                .match_answers(&snapshot, &observed, std::slice::from_ref(&plan))
-                                .unwrap();
-                            assert_eq!(matched.len(), 1, "{answer} / {id}");
-                            request_focus.push(matched[0].focused_choice_id().map(str::to_owned));
-                        } else if observed.kind == ObservationKind::PermissionContinuation {
-                            assert_eq!(
-                                observed.continues_rule_id.as_deref(),
-                                Some(request),
-                                "{answer} / {id}"
-                            );
-                            continuation_rules.insert(observed.rule_id);
-                        } else {
-                            assert_eq!(
-                                observed.kind,
-                                ObservationKind::ComposerEmpty,
-                                "{answer} / {id}"
-                            );
-                            assert!(observed.verified_noninteraction, "{answer} / {id}");
-                        }
-                    }
-                    assert!(!request_focus.is_empty(), "{answer}: missing cited request");
                     for (index, (stage, declared)) in plan.stages().iter().zip(stages).enumerate() {
                         let label = format!("{answer}, stage {}", index + 1);
                         let &(bytes, focus, screen) = declared;
                         assert_eq!(stage.bytes(), bytes, "{label}");
                         assert_eq!(stage.required_focus_choice_id(), focus, "{label}");
                         assert_eq!(stage.required_screen_rule_id(), screen, "{label}");
-                        if let Some(focus) = focus {
-                            assert!(
-                                request_focus
-                                    .iter()
-                                    .any(|found| found.as_deref() == Some(focus)),
-                                "{label}: missing cited focus {focus}"
-                            );
-                        }
-                        if let Some(screen) = screen {
-                            assert!(
-                                continuation_rules.remove(screen),
-                                "{label}: missing cited continuation {screen}"
-                            );
-                        }
                     }
-                    assert!(
-                        continuation_rules.is_empty(),
-                        "{answer}: unexpected cited continuations {continuation_rules:?}"
-                    );
+                    validate_answer_citations(*backend, file, &plan, expects_empty).unwrap();
                 }
             }
         }
@@ -2364,10 +2604,234 @@ mod tests {
             );
         }
 
+        #[test]
+        fn conformance_rejects_unrelated_screens_appended_to_editor_citations() {
+            for (backend, file) in bundled_corpus() {
+                let id = file["citations"]["detection"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|id| {
+                        let screen = &file["screens"][id.as_str().unwrap()];
+                        let observed = &screen["expected_observation"];
+                        observed["director"]["kind"] == observed["observe"]["kind"]
+                            && observed["composer_text"].is_null()
+                            && screen.get("composer_evidence").is_none()
+                    })
+                    .expect("the corpus includes an interaction without editor evidence");
+                for subject in ["composer", "director_pty"] {
+                    let mut mutated = file.clone();
+                    mutated["citations"][subject]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(id.clone());
+                    assert_eq!(
+                        validate_editor_citations(&[(*backend, mutated)]),
+                        Err(format!(
+                            "{} / {subject} / {}: missing native editor evidence",
+                            backend.name(),
+                            id.as_str().unwrap(),
+                        )),
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn conformance_rejects_other_operation_measurements_appended_to_submission_citations() {
+            for (backend, file) in bundled_corpus() {
+                for (operation, other) in [("prompt", "exec"), ("exec", "prompt")] {
+                    let subject = format!("submission/{operation}");
+                    let id = file["citations"][format!("submission/{other}")]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|id| {
+                            let screen = &file["screens"][id.as_str().unwrap()];
+                            screen["composer_evidence"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .all(|record| record["operation"] == other)
+                        })
+                        .expect("the corpus includes measurements for only the other operation");
+                    let mut mutated = file.clone();
+                    mutated["citations"][&subject]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(id.clone());
+                    let error = validate_provenance(&[(*backend, mutated)]).unwrap_err();
+                    let message = error.message();
+                    assert!(
+                        message.contains(&format!("{} / {subject}", backend.name())),
+                        "{error}"
+                    );
+                    assert!(
+                        message.contains(&format!(
+                            "{}: missing {operation} measurement evidence",
+                            id.as_str().unwrap(),
+                        )),
+                        "{error}",
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn conformance_rejects_answer_citations_that_satisfy_no_stage() {
+            let backend = CodingAgent::Opencode;
+            let (_, file) = bundled_corpus()
+                .iter()
+                .find(|(name, _)| *name == backend)
+                .unwrap();
+            let plans = backend.conformance_answer_plans();
+            let allow = plans
+                .iter()
+                .find(|plan| {
+                    plan.choice_id() == "allow-once"
+                        && plan
+                            .stages()
+                            .iter()
+                            .any(|stage| stage.required_focus_choice_id() == Some("allow-once"))
+                })
+                .unwrap();
+            let request = allow.capability().request_rule_id();
+            let answer = allow.capability().answer_rule_id();
+            let deny = plans
+                .iter()
+                .find(|plan| {
+                    plan.choice_id() == "deny-once"
+                        && plan.capability().request_rule_id() == request
+                })
+                .unwrap();
+            let deny_citations = file["citations"]
+                [format!("answer/{}", deny.capability().answer_rule_id())]
+            .as_array()
+            .unwrap();
+            let observed =
+                |id: &Value| &file["screens"][id.as_str().unwrap()]["expected_observation"];
+            let deny_focus = deny_citations
+                .iter()
+                .find(|id| observed(id)["answers"][answer]["focused_choice_id"] == "deny-once")
+                .expect("a cited request has deny focus");
+            let continuation = deny_citations
+                .iter()
+                .find(|id| observed(id)["observe"]["kind"] == "permission_continuation")
+                .expect("the deny flow cites its continuation");
+            let empty = file["citations"]["composer"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|id| {
+                    let observation = &observed(id)["observe"];
+                    observation["kind"] == "composer_empty"
+                        && observation["verified_noninteraction"] == true
+                })
+                .expect("the composer cites a verified empty editor");
+            for (id, diagnostic) in [
+                (
+                    deny_focus,
+                    "focus Some(\"deny-once\") satisfies no request stage",
+                ),
+                (continuation, "continuation satisfies no answer stage"),
+                (empty, "unexpected answer evidence"),
+            ] {
+                let mut mutated = file.clone();
+                mutated["citations"][format!("answer/{answer}")]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(id.clone());
+                assert_eq!(
+                    validate_answer_citations(backend, &mutated, allow, false),
+                    Err(format!(
+                        "{} / answer/{answer} / {}: {diagnostic}",
+                        backend.name(),
+                        id.as_str().unwrap()
+                    )),
+                );
+            }
+        }
+
+        #[test]
+        fn conformance_rejects_a_mask_inside_a_cited_interaction_even_when_it_replays() {
+            let backend = CodingAgent::Codex;
+            let (_, file) = bundled_corpus()
+                .iter()
+                .find(|(name, _)| *name == backend)
+                .unwrap();
+            let detector = Detector::new(backend, None);
+            let plans = backend.conformance_answer_plans();
+            let (id, row, plan) = file["citations"]["detection"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find_map(|id| {
+                    let id = id.as_str().unwrap();
+                    let screen = &file["screens"][id];
+                    let plan = plans.iter().find(|plan| {
+                        file["citations"][format!("answer/{}", plan.capability().answer_rule_id())]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|cited| cited == id)
+                    })?;
+                    let region = detector
+                        .observe(&replay_captured_value(screen))
+                        .unwrap()
+                        .matched_region?;
+                    let row = (region.top + 1..region.bottom - 1).find(|&row| {
+                        screen["lines"][usize::from(row)]
+                            .as_str()
+                            .unwrap()
+                            .trim()
+                            .is_empty()
+                            && ["masked_rows", "cell_styles", "cell_backgrounds"]
+                                .iter()
+                                .all(|key| {
+                                    screen[*key]
+                                        .as_array()
+                                        .into_iter()
+                                        .flatten()
+                                        .all(|record| record["row"] != row)
+                                })
+                    })?;
+                    Some((id, row, plan))
+                })
+                .expect("a cited approval has an unstyled blank interior row");
+            let mut mutated = file.clone();
+            let screen = &mut mutated["screens"][id];
+            screen["lines"][usize::from(row)] = Value::String(String::new());
+            screen["masked_rows"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "row": row,
+                    "reason": "reviewed_privacy",
+                }));
+            verify_bundled_screen(screen).unwrap();
+            let replayed = expected_observation(backend, screen).unwrap();
+            assert_eq!(
+                expected_observation_difference(&screen["expected_observation"], &replayed),
+                None
+            );
+            let diagnostic = format!("{id}: cited region overlaps masked row {row}");
+            assert_eq!(
+                validate_detection_citations(backend, &mutated),
+                Err(format!("codex / detection / {diagnostic}")),
+            );
+            assert_eq!(
+                validate_answer_citations(backend, &mutated, plan, false),
+                Err(format!(
+                    "codex / answer/{} / {diagnostic}",
+                    plan.capability().answer_rule_id()
+                )),
+            );
+        }
+
         type ExpectedStage = (&'static [u8], Option<&'static str>, Option<&'static str>);
 
-        fn expected_answer(answer: &str) -> (&'static str, &'static [ExpectedStage]) {
-            match answer {
+        fn expected_answer(answer: &str) -> (&'static str, &'static [ExpectedStage], bool) {
+            let (choice, stages): (&str, &[ExpectedStage]) = match answer {
                 "claude-bash-allow-digit"
                 | "claude-auto-ask-allow-digit"
                 | "claude-bash-auto-tip-allow-digit"
@@ -2386,13 +2850,16 @@ mod tests {
                 | "claude-create-file-deny-digit"
                 | "claude-bash-no-tip-deny-digit"
                 | "codex-exec-deny-digit" => ("deny-once", &[(b"\x33", None, None)]),
-                "claude-auto-default-decline" => (
-                    "decline",
-                    &[
-                        (b"\x0e", Some("accept"), None),
-                        (b"\x0d", Some("decline"), None),
-                    ],
-                ),
+                "claude-auto-default-decline" => {
+                    return (
+                        "decline",
+                        &[
+                            (b"\x0e", Some("accept"), None),
+                            (b"\x0d", Some("decline"), None),
+                        ],
+                        true,
+                    );
+                }
                 "claude-auto-env-setup-not-now-digit" => ("not-now", &[(b"\x32", None, None)]),
                 "claude-auto-env-setup-dont-show-again-digit" => {
                     ("dont-show-again", &[(b"\x33", None, None)])
@@ -2418,7 +2885,8 @@ mod tests {
                     ],
                 ),
                 _ => panic!("missing expected bytes and gates for {answer}"),
-            }
+            };
+            (choice, stages, false)
         }
 
         #[test]
@@ -2504,20 +2972,7 @@ mod tests {
         fn cited_detection_and_composer_screens_exercise_their_capabilities() {
             for &(backend, ref file) in bundled_corpus() {
                 let detector = Detector::new(backend, None);
-                for id in file["citations"]["detection"].as_array().unwrap() {
-                    let id = id.as_str().unwrap();
-                    let snapshot = replay_captured_value(&file["screens"][id]);
-                    let observation = detector.observe(&snapshot).unwrap();
-                    assert!(
-                        matches!(
-                            observation.kind,
-                            ObservationKind::Interaction(_)
-                                | ObservationKind::PermissionContinuation
-                        ),
-                        "{} / {id}: detection evidence must show an interaction",
-                        backend.name()
-                    );
-                }
+                validate_detection_citations(backend, file).unwrap();
                 let has_verified_editor = file["citations"]["composer"]
                     .as_array()
                     .unwrap()
