@@ -93,7 +93,7 @@ cafleet launch -- codex --no-daemon
 
 See [Director sessions](concepts/director.md#launch-and-register) for other
 eligible frontends, native arguments and a separate database example.
-Keep the Director's chat editor clear for [automatic submission](concepts/director.md#automatic-submission). CAFleet waits for drafts and dialogs to clear.
+Keep private drafts outside the Director's chat editor. CAFleet can insert a notification at the cursor, and [automatic submission](concepts/director.md#automatic-submission) can send the entire draft. Dialogs hold delivery.
 
 ## Simple example — invoke from a coding agent
 
