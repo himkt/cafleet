@@ -586,34 +586,6 @@ mod tests {
     use crate::runtime::transport::test_support::{FakeDisplay, FakeInput, FakePty};
 
     #[test]
-    fn director_candidate_selects_only_the_explicit_frontends() {
-        use CodingAgent::*;
-
-        for (argv, expected) in [
-            (&["claude"][..], Some(Claude)),
-            (&["codex", "--no-daemon", "resume", "--last"], Some(Codex)),
-            (
-                &["opencode", "mini", "--standalone", "--model", "go/luna"],
-                Some(Opencode),
-            ),
-            (&["codex", "resume"], None),
-            (&["codex", "resume", "--no-daemon"], None),
-            (&["claude", "-p", "one prompt"], None),
-            (&["opencode", "mini"], None),
-            (&["opencode", "--standalone", "mini"], None),
-            (&["./claude"], None),
-            (&["/bin/codex", "--no-daemon"], None),
-            (&["wrapper", "opencode", "mini", "--standalone"], None),
-        ] {
-            assert_eq!(
-                director_candidate(&argv.iter().map(|arg| (*arg).into()).collect::<Vec<_>>()),
-                expected,
-                "{argv:?}"
-            );
-        }
-    }
-
-    #[test]
     fn director_inserts_a_self_send_at_the_native_caret() {
         use crate::broker::MessageStatus::{Queued, Sent};
 
@@ -1135,246 +1107,76 @@ mod tests {
     }
 
     #[test]
-    fn an_explicit_frontend_outside_a_multiplexer_relays_without_a_probe_or_database() {
-        let harness = LaunchHarness::new();
-        harness.stub("codex", "printf '%s\\000' \"$@\" > argv");
-        let output = harness
-            .cli(&[
-                "launch",
-                "--database-url",
-                "not-a-database-url",
-                "--",
-                "codex",
-                "--no-daemon",
-                "resume",
-            ])
-            .finish(0);
-        assert_eq!(harness.read("argv"), b"--no-daemon\0resume\0");
-        assert!(output.contains("multiplexer"), "{output}");
-    }
-
-    #[test]
-    fn an_absent_default_database_leaves_the_candidate_relay_only_before_pane_verification() {
-        let mut harness = LaunchHarness::new();
-        harness.tmux("2147483647");
-        harness.stub("codex", "printf '%s\\000' \"$@\" > argv");
-        let output = harness
-            .cli(&["launch", "--", "codex", "--no-daemon", "resume"])
-            .finish(0);
-        assert_eq!(harness.read("argv"), b"--no-daemon\0resume\0");
-        assert!(output.contains("database"), "{output}");
-        assert!(!harness.dir.path().join("attempts").exists());
-    }
-
-    #[test]
-    fn explicit_candidate_database_and_pane_failures_precede_probe_and_spawn() {
-        for (name, initialize, incompatible, expected) in [
-            ("missing selected database", false, false, "database"),
-            ("incompatible selected database", true, true, "incompatible"),
-            ("unverified pane", true, false, "cannot verify"),
-        ] {
-            let mut harness = LaunchHarness::new();
-            harness.tmux("2147483647");
-            harness.stub("codex", "printf 'native\\n' >> attempts");
-            let database = harness.dir.path().join("registry.db");
-            let database_url = format!("sqlite:///{}", database.display());
-            if initialize {
-                let mut conn = crate::db::connect(&database_url).unwrap();
-                crate::db::initialize(&mut conn, &database_url).unwrap();
-                if incompatible {
-                    conn.pragma_update(None, "application_id", 17).unwrap();
-                }
-            }
-            let output = harness
-                .runtime(&database_url, &["codex", "--no-daemon"])
-                .finish(1);
-            assert!(output.contains(expected), "{name}: {output}");
-            assert!(
-                output.contains("outer terminal restored"),
-                "{name}: {output}"
-            );
-            if name == "unverified pane" {
-                assert_eq!(harness.read("attempts"), b"mux\n", "{name}");
-            } else {
-                assert!(!harness.dir.path().join("attempts").exists(), "{name}");
-            }
-            assert_eq!(database.is_file(), initialize, "{name}");
-        }
-    }
-
-    #[test]
-    fn unsupported_or_failed_probes_stop_before_director_registration_and_spawn() {
-        for (name, probe, expected) in [
+    fn native_launches_relay_with_an_absent_database_without_mux_queries_or_probes() {
+        for (name, use_tmux, explicit_database, command, args) in [
+            ("plain Claude", false, true, "claude", &[][..]),
+            ("resumed Claude", true, true, "claude", &["--resume"][..]),
+            ("standalone Codex", true, false, "codex", &["--no-daemon"][..]),
             (
-                "unsupported version",
-                "printf 'codex-cli 0.177.4\n'",
-                "0.177.4",
+                "standalone OpenCode",
+                true,
+                true,
+                "opencode",
+                &["mini", "--standalone"][..],
             ),
-            ("failed probe", "exit 27", "27"),
         ] {
             let mut harness = LaunchHarness::new();
-            harness.tmux("$PPID");
-            let conn = initialized_file_conn(&harness.dir);
-            let database_url = format!("sqlite:///{}", conn.path().unwrap());
-            conn.execute_batch(
-                "CREATE TRIGGER fail_early_session BEFORE INSERT ON director_sessions
-                 BEGIN SELECT RAISE(ABORT, 'session inserted before verifying version'); END;",
-            )
-            .unwrap();
+            if use_tmux {
+                harness.tmux("2147483647");
+            }
             harness.stub(
-                "codex",
-                &format!(
-                    "if [ \"$1\" = --version ]; then\n  printf 'probe\\n' >> attempts\n  {probe}\nelse\n  printf 'spawn\\n' >> attempts\nfi"
-                ),
+                command,
+                "if [ \"$1\" = --version ]; then\n  printf 'probe\\n' >> attempts\n  exit 27\nfi\nprintf '%s' \"$#\" > argc\nif [ \"$#\" -gt 0 ]; then printf '%s\\000' \"$@\"; fi > argv\nexit 37",
             );
-            let output = harness
-                .runtime(&database_url, &["codex", "--no-daemon"])
-                .finish(1);
+            let database = harness.dir.path().join("absent.db");
+            let database_url = format!("sqlite:///{}", database.display());
+            let mut cli = vec!["launch"];
+            if explicit_database {
+                cli.extend(["--database-url", &database_url]);
+            }
+            cli.extend(["--", command]);
+            cli.extend(args);
+            harness.cli(&cli).finish(37);
+
+            let expected = args
+                .iter()
+                .flat_map(|arg| arg.bytes().chain([0]))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                harness.read("argc"),
+                args.len().to_string().as_bytes(),
+                "{name}"
+            );
+            assert_eq!(harness.read("argv"), expected, "{name}");
+            assert!(!harness.dir.path().join("attempts").exists(), "{name}");
+            assert!(!database.exists(), "{name}");
             assert!(
-                output.contains("codex") && output.contains(expected),
-                "{name}: {output}"
+                !harness.dir.path().join(".local/share/cafleet").exists(),
+                "{name}"
             );
-            let attempts = String::from_utf8(harness.read("attempts")).unwrap();
-            let attempts = attempts.lines().collect::<Vec<_>>();
-            let (probe, preflight) = attempts.split_last().unwrap();
-            assert_eq!(*probe, "probe", "{name}: {attempts:?}");
-            assert!(!preflight.is_empty(), "{name}: {attempts:?}");
-            assert!(
-                preflight.iter().all(|line| *line == "mux"),
-                "{name}: {attempts:?}"
-            );
-            assert_eq!(director_session_count(&conn), 0, "{name}");
         }
     }
 
     #[test]
-    fn director_child_starts_with_geometry_changed_during_the_version_probe() {
+    fn a_running_unregistered_frontend_leaves_the_database_empty_of_director_sessions() {
         let mut harness = LaunchHarness::new();
         harness.tmux("$PPID");
         let conn = initialized_file_conn(&harness.dir);
         let database_url = format!("sqlite:///{}", conn.path().unwrap());
         harness.stub(
             "codex",
-            "if [ \"$1\" = --version ]; then\n  : > probe-started\n  while [ ! -f finish-probe ]; do sleep 0.01; done\n  printf 'codex-cli 0.177.3\\n'\nelse\n  printf 'initial size=%s\\n' \"$(stty size)\"\nfi",
+            "if [ \"$1\" = --version ]; then\n  printf 'probe\\n' >> attempts\n  printf 'codex-cli 0.177.3\\n'\n  exit 0\nfi\nprintf 'native waiting\\n'\nIFS= read -r input\nprintf 'native received <%s>\\n' \"$input\"\nexit 23",
         );
-
         let mut launch = harness.runtime(&database_url, &["codex", "--no-daemon"]);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !harness.dir.path().join("probe-started").is_file() {
-            assert!(Instant::now() < deadline, "the version probe must start");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        launch
-            .outer
-            .resize(TerminalSize {
-                rows: 31,
-                cols: 101,
-            })
-            .unwrap();
-        std::fs::write(harness.dir.path().join("finish-probe"), []).unwrap();
-
-        let output = launch.finish(0);
-        assert!(output.contains("initial size=31 101"), "{output}");
-    }
-
-    #[test]
-    fn a_verified_candidate_publishes_a_native_generation_and_removes_its_session_on_exit() {
-        let mut harness = LaunchHarness::new();
-        harness.tmux("$PPID");
-        let conn = initialized_file_conn(&harness.dir);
-        let database_url = format!("sqlite:///{}", conn.path().unwrap());
-        harness.stub(
-            "codex",
-            "if [ \"$1\" = --version ]; then\n  printf 'codex-cli 0.177.3\\n'\nelse\n  printf '%s\\000' \"$@\" > argv\n  printf 'native waiting\\n'\n  IFS= read -r input\n  exit 23\nfi",
-        );
-        let mut launch =
-            harness.runtime(&database_url, &["codex", "--no-daemon", "resume", "--last"]);
         launch.wait_for("native waiting");
-        let (backend, pane, pid, fleet): (String, String, i64, Option<i64>) = conn
-            .query_row(
-                "SELECT coding_agent, mux_pane_id, native_pid, fleet_id FROM director_sessions",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .unwrap();
-        assert_eq!(backend, "codex");
-        assert_eq!(pane, "%1");
-        let child = ProcessIdentity::read(pid).unwrap().unwrap();
-        assert!(child.is_alive().unwrap());
-        assert_eq!(fleet, None);
-        assert_eq!(harness.read("argv"), b"--no-daemon\0resume\0--last\0");
-        assert_eq!(launch.outer.try_write(b"done\n").unwrap(), 5);
+        assert_eq!(director_session_count(&conn), 0);
+        let input = b"keep running\n";
+        assert_eq!(launch.outer.try_write(input).unwrap(), input.len());
         let output = launch.finish(23);
+        assert!(output.contains("native received <keep running>"), "{output}");
         assert!(output.contains("outer terminal restored"), "{output}");
         assert_eq!(director_session_count(&conn), 0);
-        assert!(!child.is_alive().unwrap());
-    }
-
-    #[test]
-    fn director_session_creation_spawn_and_publication_failures_leave_no_session() {
-        for (name, trigger, probe_effect, native, expected) in [
-            (
-                "insert",
-                Some(
-                    "CREATE TRIGGER fail_insert BEFORE INSERT ON director_sessions BEGIN SELECT RAISE(ABORT, 'session insert refused'); END;",
-                ),
-                ":",
-                "printf 'spawn\\n' >> attempts",
-                "session insert refused",
-            ),
-            (
-                "spawn",
-                None,
-                "chmod -x \"$0\"",
-                "printf 'spawn\\n' >> attempts",
-                "Permission denied",
-            ),
-            (
-                "publish",
-                Some(
-                    "CREATE TRIGGER fail_publish BEFORE UPDATE OF native_pid ON director_sessions BEGIN SELECT RAISE(ABORT, 'child publication refused'); END;",
-                ),
-                ":",
-                "IFS= read -r input",
-                "child publication refused",
-            ),
-        ] {
-            let mut harness = LaunchHarness::new();
-            harness.tmux("$PPID");
-            let conn = initialized_file_conn(&harness.dir);
-            let database_url = format!("sqlite:///{}", conn.path().unwrap());
-            if let Some(trigger) = trigger {
-                conn.execute_batch(trigger).unwrap();
-            }
-            harness.stub(
-                "codex",
-                &format!(
-                    "if [ \"$1\" = --version ]; then\n  printf 'probe\\n' >> attempts\n  {probe_effect}\n  printf 'codex-cli 0.177.3\\n'\nelse\n  {native}\nfi"
-                ),
-            );
-            let output = harness
-                .runtime(&database_url, &["codex", "--no-daemon"])
-                .finish(1);
-            assert!(output.contains(expected), "{name}: {output}");
-            assert!(
-                output.contains("outer terminal restored"),
-                "{name}: {output}"
-            );
-            let attempts = String::from_utf8(harness.read("attempts")).unwrap();
-            assert!(attempts.starts_with("mux\n"), "{name}: {attempts}");
-            assert_eq!(
-                attempts.lines().filter(|line| *line == "probe").count(),
-                1,
-                "{name}: {attempts}"
-            );
-            assert!(
-                attempts
-                    .lines()
-                    .all(|line| line == "mux" || line == "probe"),
-                "{name}: {attempts}"
-            );
-            assert_eq!(director_session_count(&conn), 0, "{name}");
-        }
+        assert!(!harness.dir.path().join("attempts").exists());
     }
 
     const SIZE: TerminalSize = TerminalSize {
