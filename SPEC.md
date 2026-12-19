@@ -358,7 +358,7 @@ Use the path as written in the URL for these diagnostics and doctor's `cafleet <
 
 `cafleet fleet create --name NAME --coding-agent AGENT [--json]`
 
-Require complete process ancestry and a verified live, unbound wrapper in the selected database (§ Director launch discovery). Use the launch's recorded backend, pane and server. Require the caller's multiplexer backend and concrete pane context to match the launch, or fail with `cafleet fleet create pane context does not match cafleet launch`. Reverify the launch pane against ancestry, propagating probe errors and failing on refusal with `cafleet fleet create cannot verify cafleet launch pane`. Resolve the concrete pane context using §6.5 Backend operations before registration or naming.
+Require complete process ancestry and a verified live, unbound wrapper in the selected database (§ Director launch discovery). Use the launch's recorded backend, pane and server. Require the concrete pane context on the recorded backend and server to match the launch, or fail with `cafleet fleet create pane context does not match cafleet launch`. Reverify the launch pane against ancestry, propagating probe errors and failing on refusal with `cafleet fleet create cannot verify cafleet launch pane`. Resolve the concrete pane context using §6.5 Backend operations before registration or naming.
 
 Registration follows the §6.2 Fleets bootstrap transaction. After allocating the fleet ID, overwrite the resolved Director window/tab name with `cafleet-<fleet_id>-0` through the Rename window operation, read it back and require exact equality (§6.5 Backend operations). Re-read the Director pane context and require the original session, window ID and pane ID. Record the canonical name as `mux_window_name`, construct the result before commit, and emit success only after confirmed commit. The Director has `name="Director"` and `description="Root Director for this fleet"`; its pane title/label retains its current value.
 
@@ -418,7 +418,7 @@ A coding agent whose tool commands run in a long-lived shared server passes that
 1. Apply row 1 (§ Verification rows) before any multiplexer command.
 2. Detect the backend (§6.5 Backend selection).
 3. Read a nonempty `TMUX_PANE` for tmux or `HERDR_PANE_ID` for herdr. An unset variable fails with the unset body (§ Refusal messages).
-4. For tmux, take everything before the last two commas of a nonempty `TMUX`, preserving commas within the socket path. Otherwise use the result of `env -u TMUX tmux display-message -p '#{socket_path}'`. For herdr, take the first applicable source in order: a nonempty `HERDR_SESSION`, the `herdr session list` row with a socket matching `HERDR_SOCKET_PATH`, or `default`.
+4. For tmux, take everything before the last two commas of a nonempty `TMUX`, preserving commas within the socket path. Otherwise use the result of `env -u TMUX tmux display-message -p '#{socket_path}'`. If the command fails with a nonzero exit status or returns an empty socket, report `no tmux server found; start cafleet launch from the intended Director pane`. For herdr, take the first applicable source in order: a nonempty `HERDR_SESSION`, the `herdr session list` row with a socket matching `HERDR_SOCKET_PATH`, or `default`.
 5. Apply rows 2–7 against the resolved pane and server. `launch` checks ancestry completeness before wrapper discovery. `doctor` reports the verification outcome.
 
 ###### Ancestry walk
@@ -1115,7 +1115,7 @@ Use tmux windows or herdr tabs for placement. Invoke the selected program direct
 
 #### Backend selection
 
-`launch`, `fleet create` and the caller checks in `doctor` read the caller's multiplexer environment. Apply §6.3 Caller pane verification, including the shared-server check before automatic selection. For automatic selection treat an empty variable as absent.
+`launch` and the caller checks in `doctor` read the caller's multiplexer environment. Apply §6.3 Caller pane verification, including the shared-server check before selection. Treat an empty variable as absent. `fleet create` uses the backend and server recorded by the verified launch (§6.3 `fleet create`).
 
 | `HERDR_ENV` | `TMUX` | Result |
 |---|---|---|
@@ -1161,7 +1161,7 @@ The shared subprocess runner starts each process with null stdin and the caller'
 - An operation interrupted by a signal is retried against the same deadline.
 - A timeout that is zero, or a deadline already passed, starts no process and fails with `command deadline expired before launch` (§ Error taxonomy).
 
-The read sizes and poll intervals that achieve these guarantees are implementation-defined. A call without a timeout waits for the child's exit and both pipes' end of file without a bound. These multiplexer processes run without a deadline: `launch` discovery, `fleet create` caller and pane discovery before inserting the fleet, the multiplexer processes of `doctor`'s `multiplexer` and `multiplexer.caller_pane` rows, and the `member capture` capture. During `fleet create`, the Director window rename and the name and pane-context confirmations share a single five-second monotonic budget starting immediately before rename in the registration transaction. Each call receives the remaining budget. Every other multiplexer process runs under its operation's deadline.
+The read sizes and poll intervals that achieve these guarantees are implementation-defined. A call without a timeout waits for the child's exit and both pipes' end of file without a bound. These multiplexer processes run without a deadline: `launch` discovery, `fleet create` recorded pane verification before inserting the fleet, the multiplexer processes of `doctor`'s `multiplexer` and `multiplexer.caller_pane` rows, and the `member capture` capture. During `fleet create`, the Director window rename and the name and pane-context confirmations share a single five-second monotonic budget starting immediately before rename in the registration transaction. Each call receives the remaining budget. Every other multiplexer process runs under its operation's deadline.
 
 At the deadline, including when the direct child has exited but a descendant still holds a pipe open, the runner kills and reaps the direct child, closes both read pipes and reports a timeout; descendant termination is outside this contract. FD setup, read, poll and child-status failures also release the pipes and kill/reap the child; cleanup failures accompany the primary error instead of replacing it: a failed kill or wait appends `cleanup failed for child <pid> kill: <io error>` or `cleanup failed for child <pid> wait: <io error>` as a further line of a command-failure's stderr, and for a timeout or start failure writes that line to the CLI's stderr. The deadline bounds observation and the start of cleanup; an unresponsive operating system can delay cleanup itself.
 
@@ -1283,7 +1283,7 @@ Screen evidence of editor release can match both manual clearing and native acce
 
 #### Multiplexer context
 
-A multiplexer context is a plain value of three non-empty strings: `session` (tmux session name or herdr workspace ID), `window_id` (tmux window or herdr tab, e.g. `@N`) and `pane_id` (e.g. `%N`). `fleet create` reads it for the Director's pane on the chosen server and records it with that server as `mux_server`, which every later CAFleet invocation for the fleet targets explicitly:
+A multiplexer context is a plain value of three non-empty strings: `session` (tmux session name or herdr workspace ID), `window_id` (tmux window or herdr tab, e.g. `@N`) and `pane_id` (e.g. `%N`). `fleet create` reads it for the Director's pane on the recorded launch server and records it with that server as `mux_server`, which every later CAFleet invocation for the fleet targets explicitly:
 
 | Backend | `mux_server` holds | Every CAFleet invocation after `fleet create` |
 |---|---|---|
@@ -3129,7 +3129,7 @@ Runner and runtime-client operations fail with the texts below, exit 1 when they
 
 ### 7.1 Configuration & environment
 
-Resolve configuration as in §6.8. For caller multiplexer discovery by `launch`, `fleet create` and `doctor`, use §6.5 Backend selection. Existing placements supply the server for later pane operations.
+Resolve configuration as in §6.8. For multiplexer discovery by `launch` and `doctor`, use §6.5 Backend selection. The verified launch supplies the registration server, and existing placements supply the server for later pane operations.
 
 ### 7.2 Error handling & exit-code policy
 

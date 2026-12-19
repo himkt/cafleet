@@ -18,7 +18,6 @@ use crate::multiplexer::Multiplexer;
 use crate::multiplexer::MultiplexerContext;
 use crate::multiplexer::MuxBackend;
 use crate::multiplexer::caller;
-use crate::multiplexer::caller::CallerMux;
 use crate::multiplexer::caller::Verification;
 use crate::multiplexer::layout::fleet_window_name;
 use crate::output::format_fleet_create;
@@ -30,13 +29,12 @@ use crate::pane_lock::lock_deletion;
 use crate::pane_lock::lock_path;
 use crate::runtime::ProcessTable;
 use crate::runtime::SystemProcessTable;
-use crate::runtime::director_session::{Registration, require_complete};
+use crate::runtime::director_session::Registration;
 use crate::runtime::system::SystemRunner;
 use crate::time::Deadline;
 use clap::Subcommand;
 use rusqlite::Connection;
 use serde_json::Value;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -50,12 +48,6 @@ pub(crate) enum FleetCommand {
         /// Director's coding agent.
         #[arg(long = "coding-agent", value_enum)]
         coding_agent: CodingAgent,
-        /// The Director's pane; its tmux %N or herdr <workspace>:<pane> form selects the multiplexer [default: the caller's TMUX_PANE or HERDR_PANE_ID, verified against the caller's process ancestry]
-        #[arg(long, value_name = "PANE_ID")]
-        pane: Option<String>,
-        /// The Director's tmux socket path or herdr session [default: the caller's server on the pane's multiplexer]
-        #[arg(long = "mux-server", value_name = "SERVER", requires = "pane")]
-        mux_server: Option<String>,
         /// Output in JSON format.
         #[arg(long)]
         json: bool,
@@ -91,16 +83,12 @@ pub(crate) fn run(
         FleetCommand::Create {
             name,
             coding_agent,
-            pane,
-            mux_server,
             json,
         } => create(
             conn,
             CreateRequest {
                 name: &name,
                 agent: coding_agent,
-                pane,
-                mux_server,
             },
             json,
         ),
@@ -141,8 +129,6 @@ pub(crate) fn run(
 pub(crate) struct CreateRequest<'a> {
     pub(crate) name: &'a str,
     pub(crate) agent: CodingAgent,
-    pub(crate) pane: Option<String>,
-    pub(crate) mux_server: Option<String>,
 }
 
 fn create(
@@ -150,14 +136,7 @@ fn create(
     request: CreateRequest<'_>,
     json: bool,
 ) -> Result<(), CafleetError> {
-    let env = crate::multiplexer::caller_env()?;
-    let fleet = create_with(
-        conn,
-        request,
-        &env,
-        Rc::new(SystemRunner),
-        &SystemProcessTable,
-    )?;
+    let fleet = create_with(conn, request, Rc::new(SystemRunner), &SystemProcessTable)?;
     emit(
         json,
         || crate::output::json::created_fleet(&fleet),
@@ -183,62 +162,32 @@ fn refusal(body: String) -> CafleetError {
 pub(crate) fn create_with(
     conn: &mut Connection,
     request: CreateRequest<'_>,
-    env: &HashMap<String, String>,
     runner: Rc<dyn CommandRunner>,
     table: &dyn ProcessTable,
 ) -> Result<CreatedFleet, CafleetError> {
     let ancestry = caller::walk(table);
     let registration = Registration::discover(conn, &ancestry, table, request.agent)?;
-    let (target, pane) = match (&registration, request.pane) {
-        (Some(registration), pane) => {
-            let session = &registration.session;
-            if pane.as_ref().is_some_and(|p| p != &session.context.pane_id)
-                || request
-                    .mux_server
-                    .as_ref()
-                    .is_some_and(|s| s != &session.server)
-            {
-                return Err(refusal("placement does not match cafleet launch".into()));
-            }
-            let pane = session.context.pane_id.clone();
-            (
-                caller::resolve_pane_mux(&pane, Some(session.server.clone()), env, runner)?,
-                pane,
-            )
-        }
-        (None, Some(pane)) => (
-            caller::resolve_pane_mux(&pane, request.mux_server, env, runner)?,
-            pane,
-        ),
-        (None, None) => verified_env_pane(env, runner, table, &ancestry)?,
-    };
-    require_complete(&ancestry)?;
-    let context = target.mux.pane_context(&pane)?.ok_or_else(|| {
-        CafleetError::App(format!(
-            "pane {pane} was not found on the {} server {}; pass --pane and --mux-server for the Director's pane",
-            target.backend.name(),
-            target.server
-        ))
-    })?;
-    if let Some(launch) = &registration {
-        if target.backend.name() != launch.session.backend || context != launch.session.context {
-            return Err(refusal("pane context does not match cafleet launch".into()));
-        }
-        if !matches!(
-            caller::verify_pane(target.mux.as_ref(), table, &ancestry, &pane)?,
-            Verification::Verified
-        ) {
-            return Err(refusal("cannot verify cafleet launch pane".into()));
-        }
+    let session = &registration.session;
+    let backend = MuxBackend::parse(&session.backend)?;
+    let mux = backend.for_server(&session.server, runner);
+    mux.ensure_available()?;
+    let context = &session.context;
+    let pane = &context.pane_id;
+    if mux.pane_context(pane)?.as_ref() != Some(context) {
+        return Err(refusal("pane context does not match cafleet launch".into()));
+    }
+    if !matches!(
+        caller::verify_pane(mux.as_ref(), table, &ancestry, pane)?,
+        Verification::Verified
+    ) {
+        return Err(refusal("cannot verify cafleet launch pane".into()));
     }
     let mut attempted_fleet_id = None;
     let result = broker::register_fleet(conn, request.name, |tx, fleet_id| {
-        if let Some(launch) = &registration {
-            launch.require_unbound(tx)?;
-        }
+        registration.require_unbound(tx)?;
         let window_name = fleet_window_name(fleet_id, 0);
         attempted_fleet_id = Some(fleet_id);
-        let mux = target.mux.bounded(Deadline::new());
+        let mux = mux.bounded(Deadline::new());
         mux.rename_window(&context.window_id, &window_name)?;
         let actual_name = mux.window_name(&context.window_id)?;
         if actual_name != window_name {
@@ -246,22 +195,20 @@ pub(crate) fn create_with(
                 "Director window name verification failed: expected {window_name:?}, found {actual_name:?}"
             )));
         }
-        let actual_context = mux.pane_context(&pane)?;
-        if actual_context.as_ref() != Some(&context) {
+        let actual_context = mux.pane_context(pane)?;
+        if actual_context.as_ref() != Some(context) {
             return Err(CafleetError::App(format!(
                 "Director pane context changed during window naming: expected {}, found {}",
-                pane_context_text(Some(&context)),
+                pane_context_text(Some(context)),
                 pane_context_text(actual_context.as_ref())
             )));
         }
-        if let Some(launch) = &registration {
-            launch.bind(tx, fleet_id)?;
-        }
+        registration.bind(tx, fleet_id)?;
         Ok(NewPlacement::director(
-            target.backend.name().into(),
+            backend.name().into(),
             context.session.clone(),
             request.agent.name().into(),
-            target.server.clone(),
+            session.server.clone(),
             PlacementPane {
                 mux_window_id: context.window_id.clone(),
                 mux_window_name: window_name,
@@ -273,62 +220,33 @@ pub(crate) fn create_with(
         let Some(fleet_id) = attempted_fleet_id else {
             return error;
         };
-        let inspection = match target.backend {
+        let inspection = match backend {
             MuxBackend::Tmux => format!(
                 "tmux -S {:?} display-message -p -t {:?} '#{{window_id}}|#{{window_name}}'",
-                target.server, context.window_id
+                session.server, context.window_id
             ),
             MuxBackend::Herdr => format!(
                 "herdr --session {:?} tab get {:?}",
-                target.server, context.window_id
+                session.server, context.window_id
             ),
         };
-        let error = if let Some(launch) = &registration {
-            match launch.session.binding(conn) {
-                Ok(Some(binding)) => error.with_diagnostic(format!(
-                    "cafleet launch is bound to fleet {} director={}; inspect 'cafleet fleet list' before retrying",
-                    binding.fleet_id,binding.director_id
-                )),
-                Ok(None) => error,
-                Err(cause) => error.with_diagnostic(format!("cannot confirm registration: {cause}; check 'cafleet fleet list' with the selected database")),
-            }
-        } else {
-            error
+        let error = match session.binding(conn) {
+            Ok(Some(binding)) => error.with_diagnostic(format!(
+                "cafleet launch is bound to fleet {} director={}; inspect 'cafleet fleet list' before retrying",
+                binding.fleet_id,binding.director_id
+            )),
+            Ok(None) => error,
+            Err(cause) => error.with_diagnostic(format!("cannot confirm registration: {cause}; check 'cafleet fleet list' with the selected database")),
         };
         error.with_diagnostic(format!(
             "fleet create naming attempt: fleet_id={fleet_id} backend={} server={:?} window_id={:?} pane_id={:?} requested_name={:?}; the terminal name may have changed. Inspect 'cafleet fleet list' and `{inspection}`. The attempted fleet ID can be reused after rollback.",
-            target.backend.name(),
-            target.server,
+            backend.name(),
+            session.server,
             context.window_id,
             context.pane_id,
             fleet_window_name(fleet_id, 0)
         ))
     })
-}
-
-/// Steps 2–6 of `fleet create` without `--pane`: the caller's multiplexer and its verified pane.
-pub(crate) fn verified_env_pane(
-    env: &HashMap<String, String>,
-    runner: Rc<dyn CommandRunner>,
-    table: &dyn ProcessTable,
-    ancestry: &caller::Ancestry,
-) -> Result<(CallerMux, String), CafleetError> {
-    if let Some(shared) = caller::shared_server(ancestry) {
-        return Err(refusal(caller::shared_server_message(&shared)));
-    }
-    let lookup = |name: &str| env.get(name).filter(|value| !value.is_empty()).cloned();
-    let backend = MuxBackend::detect(lookup).map_err(|_| {
-        CafleetError::App("cafleet fleet create must be run inside a tmux or herdr session".into())
-    })?;
-    let pane =
-        caller::env_pane(backend, env).ok_or_else(|| refusal(caller::unset_message(backend)))?;
-    let mux = caller::resolve_env_mux(env, runner)?;
-    match caller::verify_pane(mux.mux.as_ref(), table, ancestry, &pane.pane)? {
-        Verification::Verified => Ok((mux, pane.pane)),
-        Verification::Refused(refused) => {
-            Err(refusal(caller::unverified_message(&pane, &refused, &mux)))
-        }
-    }
 }
 
 #[derive(PartialEq, Eq)]

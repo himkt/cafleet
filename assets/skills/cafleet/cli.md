@@ -252,7 +252,7 @@ For request-bound decisions use [permission respond](#permission-respond).
 
 Writers share one lock per concrete pane; capture is read-only, and human input is independent.
 
-A multiplexer process failure names the backend and the full argv joined by spaces: `<backend> binary not found: <cause>`, `<backend> command was not started: <cause>: <argv>`, `<backend> command timed out at the pane input deadline: <argv>`, or `<backend> command failed: <argv>` followed by a `stderr: <stderr>` line. Multiplexer calls for caller discovery in `fleet create`, the `multiplexer` and `multiplexer.caller_pane` doctor rows, and `member capture` have no deadline. Other calls use the operation's deadline.
+A multiplexer process failure names the backend and the full argv joined by spaces: `<backend> binary not found: <cause>`, `<backend> command was not started: <cause>: <argv>`, `<backend> command timed out at the pane input deadline: <argv>`, or `<backend> command failed: <argv>` followed by a `stderr: <stderr>` line. Multiplexer calls for launch discovery, recorded pane verification before fleet registration, the `multiplexer` and `multiplexer.caller_pane` doctor rows, and `member capture` have no deadline. Other calls use the operation's deadline.
 
 Keys accept printable ASCII U+0021–U+007E, `Space`, `Escape`, `Enter`, `Tab`, `Backspace`, arrows, `F1`–`F12`, `Ctrl+a`–`Ctrl+z` and `Shift+Tab`. Printable case is preserved; names and modifiers are case-insensitive, control letters canonicalize lowercase.
 

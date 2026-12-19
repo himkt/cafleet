@@ -1,7 +1,7 @@
 # PTY-only message delivery
 
 **Status**: Approved
-**Progress**: 5/8 tasks complete
+**Progress**: 6/8 tasks complete
 **Last Updated**: 2026-12-19
 
 ## Overview
@@ -76,7 +76,7 @@ Link the Director page to the subsection. Use its published URL in installed ski
 
 ### Step 3: Require wrapped registration
 
-- [ ] Require wrapped registration, remove both placement flags and update shared pane diagnostics. Exercise valid binding and verify that preflight refusals leave rows and window names intact. Exercise pane and generation changes during naming and verify row rollback and the naming-attempt diagnostic. Run the Rust tests after these changes. <!-- completed: -->
+- [x] Require wrapped registration, remove both placement flags and update shared pane diagnostics. Exercise valid binding and verify that preflight refusals leave rows and window names intact. Exercise pane and generation changes during naming and verify row rollback and the naming-attempt diagnostic. Run the Rust tests after these changes. <!-- completed: 2026-12-19T00:30 -->
 
 ### Step 4: Verify the integrated workflow
 

@@ -59,19 +59,12 @@ impl Session {
             wrapper(&ancestry, &SystemProcessTable)?.is_none(),
             "nested cafleet launch sessions are unsupported",
         )?;
-        let (target, pane) = crate::cli::fleet::verified_env_pane(
+        let (target, pane) = caller::verified_launch_pane(
             &env,
             Rc::new(SystemRunner),
             &SystemProcessTable,
             &ancestry,
-        )
-        .map_err(|cause| {
-            error(
-                cause
-                    .to_string()
-                    .replace("cafleet fleet create", "cafleet launch"),
-            )
-        })?;
+        )?;
         let context = target
             .mux
             .pane_context(&pane)?
@@ -236,7 +229,7 @@ fn wrapper(ancestry: &caller::Ancestry, table: &dyn ProcessTable) -> Result<Opti
     Ok(found)
 }
 
-pub(crate) fn require_complete(ancestry: &caller::Ancestry) -> Result<()> {
+fn require_complete(ancestry: &caller::Ancestry) -> Result<()> {
     match &ancestry.end {
         caller::WalkEnd::Complete => Ok(()),
         caller::WalkEnd::Unreadable { cause } => {
@@ -258,11 +251,11 @@ impl Registration {
         ancestry: &caller::Ancestry,
         table: &dyn ProcessTable,
         agent: CodingAgent,
-    ) -> Result<Option<Self>> {
-        let Some(index) = wrapper(ancestry, table)? else {
-            return Ok(None);
-        };
+    ) -> Result<Self> {
         require_complete(ancestry)?;
+        let index = wrapper(ancestry, table)?.ok_or_else(|| {
+            error("cafleet fleet create requires a verified cafleet launch session. Start the Director with cafleet launch and retry from inside it.")
+        })?;
         let pid = ancestry.entries[index].0;
         let runner =
             ProcessIdentity::read(pid)?.ok_or_else(|| error("cafleet launch ancestor exited"))?;
@@ -303,7 +296,7 @@ impl Registration {
         }
         let result = Self { session };
         result.require_unbound(conn)?;
-        Ok(Some(result))
+        Ok(result)
     }
 
     pub(crate) fn require_unbound(&self, conn: &Connection) -> Result<()> {

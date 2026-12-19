@@ -1,24 +1,16 @@
 use crate::coding_agent::CodingAgent;
 use crate::error::CafleetError;
 use crate::multiplexer::CommandRunner;
-use crate::multiplexer::DEFAULT_HERDR_SESSION;
-use crate::multiplexer::DEFAULT_TMUX_SOCKET;
 use crate::multiplexer::Multiplexer;
 use crate::multiplexer::MuxBackend;
-use crate::multiplexer::argv;
 use crate::multiplexer::caller_server;
-use crate::multiplexer::tmux_socket_reply;
 use crate::runtime::ProcessTable;
 use std::collections::HashMap;
 use std::rc::Rc;
 
 const MAX_ANCESTRY: usize = 4096;
 
-const TMUX_GUIDANCE: &str = "the tmux command prompt (the user presses the tmux prefix key in the Director pane, then types :display-message -d 0 \"#{pane_id} #{socket_path}\" and Enter; the status line shows the pane ID, then the server socket)";
-
-const HERDR_GUIDANCE: &str = "! env -u HERDR_PANE_ID herdr --session <session> pane current --current (typed by the user into the Director's composer while the Director pane is focused; <session> is the herdr session the user attached, default unless herdr was started with --session <name>, and herdr session list shows the running sessions; the pane ID is result.pane.pane_id and the server is <session>)";
-
-const RERUN: &str = "then run cafleet fleet create with --pane <pane-id> --mux-server <server>";
+const START_LAUNCH: &str = "start cafleet launch from the intended Director pane";
 
 pub(crate) struct CallerMux {
     pub(crate) backend: MuxBackend,
@@ -130,7 +122,7 @@ fn available(
     })
 }
 
-/// Backend detection, server resolution and availability, without `--pane`.
+/// Backend detection, server resolution and availability for the caller's environment.
 pub(crate) fn resolve_env_mux(
     env: &HashMap<String, String>,
     runner: Rc<dyn CommandRunner>,
@@ -140,45 +132,26 @@ pub(crate) fn resolve_env_mux(
     available(backend, server, runner)
 }
 
-fn pane_backend(pane: &str) -> Result<MuxBackend, CafleetError> {
-    if let Some(digits) = pane.strip_prefix('%')
-        && !digits.is_empty()
-        && digits.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return Ok(MuxBackend::Tmux);
-    }
-    if let Some((workspace, rest)) = pane.split_once(':')
-        && !pane.starts_with('%')
-        && !workspace.is_empty()
-        && !rest.is_empty()
-        && !rest.contains(':')
-    {
-        return Ok(MuxBackend::Herdr);
-    }
-    Err(CafleetError::App(format!(
-        "--pane {pane} is neither a tmux pane ID (%N) nor a herdr pane ID (<workspace>:<pane>)"
-    )))
-}
-
-/// The backend selected by an explicit `--pane` ID form, its server and availability.
-pub(crate) fn resolve_pane_mux(
-    pane: &str,
-    mux_server: Option<String>,
+pub(crate) fn verified_launch_pane(
     env: &HashMap<String, String>,
     runner: Rc<dyn CommandRunner>,
-) -> Result<CallerMux, CafleetError> {
-    let backend = pane_backend(pane)?;
-    let server = match mux_server {
-        Some(server) => server,
-        None if MuxBackend::detect(lookup(env)).is_ok_and(|detected| detected == backend) => {
-            caller_server(backend, lookup(env), runner.as_ref())?
-        }
-        None => match backend {
-            MuxBackend::Tmux => tmux_socket_reply(runner.as_ref(), &argv(DEFAULT_TMUX_SOCKET))?,
-            MuxBackend::Herdr => DEFAULT_HERDR_SESSION.to_owned(),
-        },
-    };
-    available(backend, server, runner)
+    table: &dyn ProcessTable,
+    ancestry: &Ancestry,
+) -> Result<(CallerMux, String), CafleetError> {
+    let refusal = |body| CafleetError::App(format!("cafleet launch {body}"));
+    if let Some(shared) = shared_server(ancestry) {
+        return Err(refusal(shared_server_message(&shared)));
+    }
+    let backend = MuxBackend::detect(lookup(env)).map_err(|_| {
+        CafleetError::App("cafleet launch must be run inside a tmux or herdr session".into())
+    })?;
+    let pane = env_pane(backend, env).ok_or_else(|| refusal(unset_message(backend)))?;
+    let server = caller_server(backend, lookup(env), runner.as_ref())?;
+    let mux = available(backend, server, runner)?;
+    match verify_pane(mux.mux.as_ref(), table, ancestry, &pane.pane)? {
+        Verification::Verified => Ok((mux, pane.pane)),
+        Verification::Refused(reason) => Err(refusal(unverified_message(&pane, &reason, &mux))),
+    }
 }
 
 fn pane_variable(backend: MuxBackend) -> &'static str {
@@ -219,19 +192,11 @@ pub(crate) fn verify_pane(
     }))
 }
 
-/// The user-run command for one multiplexer.
-pub(crate) fn identification_guidance(backend: MuxBackend) -> &'static str {
-    match backend {
-        MuxBackend::Tmux => TMUX_GUIDANCE,
-        MuxBackend::Herdr => HERDR_GUIDANCE,
-    }
-}
-
-/// The refusal bodies, without the `cafleet fleet create ` prefix.
+/// The refusal bodies shared by the launch and doctor checks.
 pub(crate) fn shared_server_message(shared: &SharedServer) -> String {
     let SharedServer { label, pid } = shared;
     format!(
-        "cannot verify this session's pane: a shared {label} server (pid {pid}) runs this command, so its multiplexer environment can belong to another pane; ask the user to read the Director pane ID and server with {TMUX_GUIDANCE} in tmux, or with {HERDR_GUIDANCE} in herdr, {RERUN}"
+        "cannot verify this session's pane: a shared {label} server (pid {pid}) runs this command, so its multiplexer environment can belong to another pane; {START_LAUNCH}"
     )
 }
 
@@ -258,19 +223,16 @@ pub(crate) fn unverified_message(
         }
     };
     format!(
-        "cannot verify that {}={} is this session's pane: {cause}; ask the user to read the Director pane ID and server with {}, {RERUN}",
-        caller.variable,
-        caller.pane,
-        identification_guidance(mux.backend)
+        "cannot verify that {}={} is this session's pane: {cause}; {START_LAUNCH}",
+        caller.variable, caller.pane
     )
 }
 
 pub(crate) fn unset_message(backend: MuxBackend) -> String {
     format!(
-        "cannot identify its {} pane because {} is not set; ask the user to read the Director pane ID and server with {}, {RERUN}",
+        "cannot identify its {} pane because {} is not set; {START_LAUNCH}",
         backend.name(),
-        pane_variable(backend),
-        identification_guidance(backend)
+        pane_variable(backend)
     )
 }
 
