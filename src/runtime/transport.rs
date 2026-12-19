@@ -1715,64 +1715,6 @@ mod tests {
     }
 
     #[test]
-    fn runner_terminal_fragmented_utf8_and_ansi_reconstruct_the_same_live_screen() {
-        let bytes = "\u{1b}[2J\u{1b}[H許可しますか？ ✓\r\n> prompt".as_bytes();
-        let size = TerminalSize { rows: 24, cols: 80 };
-        let mut whole = TerminalState::new(size).unwrap();
-        whole.feed(bytes).unwrap();
-        for width in 1..=bytes.len() {
-            let mut fragmented = TerminalState::new(size).unwrap();
-            for part in bytes.chunks(width) {
-                fragmented.feed(part).unwrap();
-            }
-            let expected = whole.snapshot();
-            let actual = fragmented.snapshot();
-            assert_eq!(
-                actual.screen.contents(),
-                expected.screen.contents(),
-                "width={width}"
-            );
-            assert_eq!(actual.cursor, expected.cursor);
-            assert_eq!(actual.title, expected.title);
-        }
-    }
-
-    #[test]
-    fn runner_terminal_preserves_primary_and_alternate_screens_and_fragmented_titles() {
-        let mut terminal = TerminalState::new(TerminalSize { rows: 10, cols: 40 }).unwrap();
-        terminal.feed(b"primary composer").unwrap();
-        let primary = terminal.snapshot();
-        for byte in b"\x1b]0;Action Required\x1b\\\x1b[?1049h\x1b[2J\x1b[Halternate request" {
-            terminal.feed(&[*byte]).unwrap();
-        }
-        let alternate = terminal.snapshot();
-        assert_eq!(alternate.alternate_screen, Some(true));
-        assert!(alternate.screen.contents().contains("alternate request"));
-        assert!(!alternate.screen.contents().contains("primary composer"));
-        assert_eq!(alternate.title, "Action Required");
-        terminal.feed(b"\x1b[?1049l").unwrap();
-        let restored = terminal.snapshot();
-        assert_eq!(restored.alternate_screen, Some(false));
-        assert_eq!(restored.screen.contents(), primary.screen.contents());
-        assert!(restored.screen_seq > alternate.screen_seq);
-    }
-
-    #[test]
-    fn runner_terminal_live_snapshot_excludes_scrollback_and_keeps_prior_snapshots_immutable() {
-        let mut terminal = TerminalState::new(TerminalSize { rows: 3, cols: 40 }).unwrap();
-        terminal.feed(b"old permission request").unwrap();
-        let old = terminal.snapshot();
-        terminal
-            .feed(b"\r\nline two\r\nline three\r\nempty composer")
-            .unwrap();
-        let current = terminal.snapshot();
-        assert!(!current.screen.contents().contains("old permission request"));
-        assert!(current.screen.contents().contains("empty composer"));
-        assert!(old.screen.contents().contains("old permission request"));
-        assert!(current.screen_seq > old.screen_seq);
-    }
-
-    #[test]
     fn runner_terminal_cursor_updates_and_resize_remain_consistent_with_dimensions() {
         let mut terminal = TerminalState::new(TerminalSize { rows: 24, cols: 80 }).unwrap();
         terminal.feed(b"\x1b[4;7Hchoice").unwrap();
@@ -1787,84 +1729,10 @@ mod tests {
         let resized = terminal.snapshot();
         assert_eq!((resized.rows, resized.cols), (40, 120));
         assert!(resized.screen.contents().contains("choice"));
-        assert!(resized.screen_seq >= before.screen_seq);
-    }
-
-    #[test]
-    fn runner_terminal_rejects_empty_dimensions_at_creation_and_resize() {
-        for size in [
-            TerminalSize { rows: 0, cols: 80 },
-            TerminalSize { rows: 24, cols: 0 },
-        ] {
-            assert!(TerminalState::new(size).is_err());
-            let mut terminal = TerminalState::new(TerminalSize { rows: 24, cols: 80 }).unwrap();
-            assert!(terminal.resize(size).is_err());
-            let snapshot = terminal.snapshot();
-            assert_eq!((snapshot.rows, snapshot.cols), (24, 80));
-        }
+        assert_eq!(resized.screen_seq, before.screen_seq + 1);
     }
 
     const EMOJI_WITH_TWO_PRESENTATION_SELECTORS: &[u8] = b"\xe2\x98\xba\xef\xb8\x8f\xef\xb8\x8f";
-
-    #[test]
-    fn runner_terminal_models_a_one_column_terminal_as_two_columns_at_creation_and_every_resize() {
-        struct Case {
-            name: &'static str,
-            created: TerminalSize,
-            resizes: &'static [TerminalSize],
-        }
-        let cases = [
-            Case {
-                name: "created one column wide",
-                created: TerminalSize { rows: 1, cols: 1 },
-                resizes: &[
-                    TerminalSize { rows: 1, cols: 2 },
-                    TerminalSize { rows: 1, cols: 1 },
-                ],
-            },
-            Case {
-                name: "resized down to one column",
-                created: TerminalSize { rows: 24, cols: 80 },
-                resizes: &[
-                    TerminalSize { rows: 24, cols: 1 },
-                    TerminalSize { rows: 24, cols: 2 },
-                    TerminalSize { rows: 24, cols: 1 },
-                ],
-            },
-        ];
-        for case in cases {
-            let name = case.name;
-            let modelled = |size: TerminalSize| (size.rows, size.cols.max(2));
-            let mut terminal = TerminalState::new(case.created).unwrap();
-            let created = terminal.snapshot();
-            assert_eq!(
-                (created.rows, created.cols),
-                modelled(case.created),
-                "{name}: creation"
-            );
-            terminal
-                .feed(EMOJI_WITH_TWO_PRESENTATION_SELECTORS)
-                .unwrap();
-            for &size in case.resizes {
-                let before = terminal.snapshot().screen_seq;
-                terminal.resize(size).unwrap();
-                terminal
-                    .feed(EMOJI_WITH_TWO_PRESENTATION_SELECTORS)
-                    .unwrap();
-                terminal.feed(b"\r\nlive").unwrap();
-                let resized = terminal.snapshot();
-                assert_eq!(
-                    (resized.rows, resized.cols),
-                    modelled(size),
-                    "{name}: resize to {size:?}"
-                );
-                assert!(
-                    resized.screen_seq > before,
-                    "{name}: the terminal keeps consuming output after resize to {size:?}"
-                );
-            }
-        }
-    }
 
     #[test]
     fn runner_transport_resizes_the_pty_to_the_pane_size_while_the_screen_stays_two_columns_wide() {
@@ -1892,6 +1760,12 @@ mod tests {
         for pane in panes {
             let before = transport.snapshot().screen_seq;
             transport.resize(&mut pty, pane).unwrap();
+            assert_eq!(transport.screen_seq(), before + 1, "resize to {pane:?}");
+            assert_eq!(
+                transport.resize_generation(),
+                before + 1,
+                "resize to {pane:?}"
+            );
             pty.output
                 .chunks
                 .push_back(EMOJI_WITH_TWO_PRESENTATION_SELECTORS.to_vec());
@@ -2107,6 +1981,124 @@ mod tests {
                 (32, "composer".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn observed_snapshots_copy_the_title_and_sequence_only_when_requested() {
+        use crate::runtime::transport::test_support::SNAPSHOT_COUNT;
+
+        #[derive(Default)]
+        struct SelectiveObserver {
+            steps: usize,
+            snapshots: Vec<(u64, String)>,
+        }
+
+        impl ScreenObserver for SelectiveObserver {
+            fn observe(&mut self, screen: &ScreenSnapshot) -> Result<()> {
+                self.snapshots
+                    .push((screen.screen_seq, screen.title.clone()));
+                Ok(())
+            }
+
+            fn observe_step(&mut self, snapshot: impl FnOnce() -> ScreenSnapshot) -> Result<()> {
+                self.steps += 1;
+                if matches!(self.steps, 3 | 6) {
+                    self.observe(&snapshot())?;
+                }
+                Ok(())
+            }
+
+            fn input_health(&self) -> ObservationHealth {
+                unreachable!("observation does not quiesce input")
+            }
+
+            fn parser_failure(&mut self) -> Result<()> {
+                panic!("the OSC title feed must succeed")
+            }
+        }
+
+        let mut terminal = TerminalState::new(TerminalSize { rows: 24, cols: 80 }).unwrap();
+        terminal.feed(b"ready").unwrap();
+        terminal
+            .resize(TerminalSize { rows: 25, cols: 80 })
+            .unwrap();
+        let mut observer = SelectiveObserver::default();
+        SNAPSHOT_COUNT.set(0);
+        let first = b"\x1b]0;first\xff\x07";
+        let next = b"\x1b]2;next\x07";
+        let input = [first.as_slice(), next.as_slice(), b"tail"].concat();
+        terminal.feed_observed(&input, &mut observer).unwrap();
+        terminal.feed_observed(b"", &mut observer).unwrap();
+
+        assert_eq!(observer.steps, 7);
+        assert_eq!(SNAPSHOT_COUNT.get(), 2);
+        assert_eq!(
+            observer.snapshots,
+            [
+                (6 + first.len() as u64, "first�".to_owned()),
+                (6 + (first.len() + next.len()) as u64, "next".to_owned()),
+            ]
+        );
+        assert_eq!(terminal.sequence, 6 + input.len() as u64);
+        assert_eq!(terminal.child_output_seq, terminal.sequence);
+        assert_eq!(terminal.resize_seq, 6);
+    }
+
+    #[test]
+    fn child_sequence_overflow_fences_observation_before_any_step_of_the_read() {
+        #[derive(Default)]
+        struct FailureObserver {
+            observations: usize,
+            parser_failures: usize,
+        }
+
+        impl ScreenObserver for FailureObserver {
+            fn observe(&mut self, _: &ScreenSnapshot) -> Result<()> {
+                self.observations += 1;
+                Ok(())
+            }
+
+            fn input_health(&self) -> ObservationHealth {
+                unreachable!("observation does not quiesce input")
+            }
+
+            fn parser_failure(&mut self) -> Result<()> {
+                self.parser_failures += 1;
+                Ok(())
+            }
+        }
+
+        let mut transport = transport();
+        let mut human = FakeInput::default();
+        let mut display = FakeDisplay::default();
+        let mut observer = FailureObserver::default();
+        let mut pty = FakePty::new(b"a\rb", 16);
+        transport.terminal.sequence = u64::MAX - 2;
+        let before = transport.snapshot();
+        let previous_child = transport.terminal.child_output_seq;
+        let previous_resize = transport.terminal.resize_seq;
+
+        let result = transport.tick(&mut human, &mut pty, &mut display, &mut observer);
+        assert!(
+            matches!(result, Err(ref err) if err.message().contains("terminal sequence exhausted"))
+        );
+        assert_eq!(observer.parser_failures, 1);
+        assert_eq!(observer.observations, 0);
+        assert!(!transport.observation_complete());
+        assert!(transport.observation_remainder.is_none());
+        assert_eq!(transport.screen_seq(), before.screen_seq);
+        assert_eq!(
+            transport.snapshot().screen.contents(),
+            before.screen.contents()
+        );
+        assert_eq!(transport.terminal.child_output_seq, previous_child);
+        assert_eq!(transport.terminal.resize_seq, previous_resize);
+
+        pty.output.chunks.push_back(b"x".to_vec());
+        transport
+            .tick(&mut human, &mut pty, &mut display, &mut observer)
+            .unwrap();
+        assert!(!transport.observation_complete());
     }
 
     use crate::coding_agent::ProfileCatalog;
@@ -6000,6 +5992,7 @@ mod tests {
         use crate::runtime::TerminalSize;
         use crate::runtime::transport::test_support::Observer;
         use crate::runtime::transport::*;
+        use cafleet_terminal::screen::Color;
         use serde_json::Value;
         use serde_json::json;
         use std::collections::BTreeSet;
@@ -6084,11 +6077,11 @@ mod tests {
                 .collect()
         }
 
-        fn colour(colour: vt100::Color) -> Value {
+        fn colour(colour: Color) -> Value {
             match colour {
-                vt100::Color::Default => json!("default"),
-                vt100::Color::Idx(index) => json!({"kind":"indexed","index":index}),
-                vt100::Color::Rgb(r, g, b) => json!({"kind":"rgb","r":r,"g":g,"b":b}),
+                Color::Default => json!("default"),
+                Color::Indexed(index) => json!({"kind":"indexed","index":index}),
+                Color::Rgb(r, g, b) => json!({"kind":"rgb","r":r,"g":g,"b":b}),
             }
         }
 

@@ -1,0 +1,187 @@
+#[cfg(test)]
+mod tests {
+    use std::ops::ControlFlow;
+    use std::sync::{Arc, Mutex};
+
+    use super::{Color, ScreenModel};
+    use crate::Size;
+
+    #[test]
+    fn observed_steps_split_ascii_controls_and_leave_the_suffix_to_the_caller() {
+        let mut model = ScreenModel::new(Size { rows: 3, cols: 12 }).unwrap();
+        let input = "界a\r\nnext\x7f!".as_bytes();
+        let mut seen = Vec::new();
+        let result = model.feed_observed(input, |view, end| {
+            seen.push((end, view.cursor_position()));
+            if end == 6 {
+                ControlFlow::Break(view.snapshot())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        let ControlFlow::Break((end, matched)) = result else {
+            panic!("the observer stopped after the line feed");
+        };
+        assert_eq!(seen, [(4, (0, 3)), (5, (0, 0)), (6, (1, 0))]);
+        assert_eq!(end, 6);
+        assert_eq!(model.view().contents(), "界a");
+
+        let mut offsets = Vec::new();
+        assert_eq!(
+            model.feed_observed(&input[end..], |_, end| {
+                offsets.push(end);
+                ControlFlow::<()>::Continue(())
+            }),
+            ControlFlow::Continue(())
+        );
+        assert_eq!(offsets, [4, 5, 6]);
+        assert_eq!(model.view().contents(), "界a\nnext!");
+        drop(model);
+        assert_eq!(matched.view().contents(), "界a");
+        assert_eq!(matched.view().cursor_position(), (1, 0));
+    }
+
+    #[test]
+    fn empty_feed_has_no_observation_step() {
+        let mut model = ScreenModel::new(Size { rows: 2, cols: 12 }).unwrap();
+        model.feed(b"ready");
+        assert_eq!(
+            model.feed_observed(b"", |_, _| -> ControlFlow<()> {
+                panic!("empty input has no observation step")
+            }),
+            ControlFlow::Continue(())
+        );
+        assert_eq!(model.view().contents(), "ready");
+    }
+
+    #[test]
+    fn fragmented_utf8_and_csi_resume_at_every_byte_boundary() {
+        let bytes = "\x1b[2;3H界e\u{301} ✓".as_bytes();
+        for split in 0..=bytes.len() {
+            let mut model = ScreenModel::new(Size { rows: 3, cols: 12 }).unwrap();
+            model.feed(&bytes[..split]);
+            model.feed(&bytes[split..]);
+            let view = model.view();
+            assert_eq!(
+                view.rows(0, 12).collect::<Vec<_>>(),
+                ["", "  界e\u{301} ✓", ""],
+                "split at {split}"
+            );
+            assert_eq!(view.cursor_position(), (1, 7), "split at {split}");
+        }
+    }
+
+    #[test]
+    fn resize_preserves_contents_and_models_at_least_two_columns() {
+        let mut model = ScreenModel::new(Size { rows: 2, cols: 1 }).unwrap();
+        assert_eq!(model.view().size(), Size { rows: 2, cols: 2 });
+        model.feed("界".as_bytes());
+        let before = model.snapshot();
+
+        model.resize(Size { rows: 3, cols: 6 }).unwrap();
+        assert_eq!(model.view().size(), Size { rows: 3, cols: 6 });
+        assert_eq!(model.view().contents(), "界");
+        assert_eq!(before.view().size(), Size { rows: 2, cols: 2 });
+
+        model.resize(Size { rows: 3, cols: 1 }).unwrap();
+        assert_eq!(model.view().size(), Size { rows: 3, cols: 2 });
+        model.feed("\r\ne\u{301}".as_bytes());
+        assert_eq!(model.view().contents(), "界\ne\u{301}");
+    }
+
+    #[test]
+    fn zero_dimensions_are_rejected_without_changing_the_grid() {
+        let valid = Size { rows: 2, cols: 8 };
+        let mut model = ScreenModel::new(valid).unwrap();
+        model.feed(b"ready");
+        for size in [Size { rows: 0, cols: 8 }, Size { rows: 2, cols: 0 }] {
+            assert!(ScreenModel::new(size).is_err(), "create at {size:?}");
+            assert!(model.resize(size).is_err(), "resize to {size:?}");
+            assert_eq!(model.view().size(), valid, "resize to {size:?}");
+            assert_eq!(model.view().contents(), "ready", "resize to {size:?}");
+        }
+    }
+
+    #[test]
+    fn title_handler_receives_completed_updates_synchronously_as_raw_bytes() {
+        let titles = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&titles);
+        let mut model = ScreenModel::with_title_handler(Size { rows: 2, cols: 8 }, move |title| {
+            observed.lock().unwrap().push(title.to_vec());
+        })
+        .unwrap();
+        model.feed(b"\x1b]0;first\xff");
+        assert!(titles.lock().unwrap().is_empty());
+        model.feed(b"\x07");
+        assert_eq!(*titles.lock().unwrap(), [b"first\xff".to_vec()]);
+        model.feed(b"\x1b]2;second\x1b\\");
+        assert_eq!(
+            *titles.lock().unwrap(),
+            [b"first\xff".to_vec(), b"second".to_vec()]
+        );
+        assert_eq!(model.view().contents(), "");
+    }
+
+    #[test]
+    fn alternate_screen_exit_recovers_the_primary_grid() {
+        let mut model = ScreenModel::new(Size { rows: 2, cols: 12 }).unwrap();
+        model.feed(b"primary\x1b[?1049h\x1b[Halternate\x1b[?25l\x1b[?2004h");
+        let alternate = model.snapshot();
+        assert!(alternate.view().alternate_screen());
+        assert!(alternate.view().hide_cursor());
+        assert!(alternate.view().bracketed_paste());
+        assert_eq!(alternate.view().contents(), "alternate");
+        model.feed(b"\x1b[?1049l\x1b[?25h\x1b[?2004l");
+        let view = model.view();
+        assert!(!view.alternate_screen());
+        assert!(!view.hide_cursor());
+        assert!(!view.bracketed_paste());
+        assert_eq!(view.contents(), "primary");
+        assert_eq!(alternate.view().contents(), "alternate");
+    }
+
+    #[test]
+    fn wide_cells_expose_continuations_and_style_at_zero_based_coordinates() {
+        let mut model = ScreenModel::new(Size { rows: 2, cols: 5 }).unwrap();
+        model.feed("\x1b[2;3;4;7;38;5;42;48;2;7;8;9m界\x1b[0;1mx".as_bytes());
+        let view = model.view();
+        let cell = view.cell(0, 0).unwrap();
+        assert_eq!(cell.contents(), "界");
+        assert!(cell.is_wide());
+        assert!(!cell.is_wide_continuation());
+        assert_eq!(cell.fgcolor(), Color::Indexed(42));
+        assert_eq!(cell.bgcolor(), Color::Rgb(7, 8, 9));
+        assert!(cell.dim());
+        assert!(cell.italic());
+        assert!(cell.underline());
+        assert!(cell.inverse());
+        assert!(view.cell(0, 1).unwrap().is_wide_continuation());
+        let next = view.cell(0, 2).unwrap();
+        assert!(next.bold());
+        assert_eq!(next.fgcolor(), Color::Default);
+        assert!(view.cell(2, 0).is_none());
+        assert!(view.cell(0, 5).is_none());
+    }
+
+    #[test]
+    fn rows_and_text_ranges_follow_screen_wrap_boundaries() {
+        let mut model = ScreenModel::new(Size { rows: 3, cols: 4 }).unwrap();
+        model.feed(b"abcde\r\nf");
+        let view = model.view();
+        assert_eq!(view.rows(1, 2).collect::<Vec<_>>(), ["bc", "", ""]);
+        assert_eq!(view.contents_between(0, 2, 1, 1), "cde");
+        assert!(view.row_wrapped(0));
+        assert!(!view.row_wrapped(1));
+    }
+
+    #[test]
+    fn live_grid_discards_scrollback_and_keeps_owned_snapshots() {
+        let mut model = ScreenModel::new(Size { rows: 2, cols: 10 }).unwrap();
+        assert_eq!(model.view().contents(), "");
+        model.feed(b"first");
+        let before = model.snapshot();
+        model.feed(b"\r\nsecond\r\nthird");
+        assert_eq!(model.view().contents(), "second\nthird");
+        assert_eq!(before.view().contents(), "first");
+    }
+}
