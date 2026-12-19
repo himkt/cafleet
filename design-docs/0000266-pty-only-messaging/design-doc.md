@@ -1,6 +1,6 @@
 # PTY-only message delivery
 
-**Status**: Approved
+**Status**: Complete
 **Progress**: 8/8 tasks complete
 **Last Updated**: 2026-12-19
 

@@ -1,6 +1,6 @@
 # Run arbitrary commands through `cafleet launch`
 
-**Status**: Approved
+**Status**: Complete
 **Progress**: 5/5 tasks complete
 **Last Updated**: 2026-12-19
 
