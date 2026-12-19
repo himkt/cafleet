@@ -867,18 +867,20 @@ mod tests {
     }
 
     #[test]
-    fn launch_separates_database_and_native_arguments() {
+    fn launch_preserves_literals_after_the_separator() {
         let args = [
             "cafleet",
             "launch",
             "--database-url",
             "sqlite:////tmp/test db",
             "--",
-            "codex",
-            "resume",
-            "--last",
-            "--model",
-            "custom",
+            "./a wrapper",
+            "",
+            "--",
+            "--database-url",
+            "native value",
+            "$x; * | & \"quoted\"",
+            "日本語",
         ];
         let cli = CliArgs::try_parse_from(args).unwrap();
         assert_eq!(cli.database_url.as_deref(), Some(args[3]));
@@ -889,6 +891,21 @@ mod tests {
         assert!(super::is_launch_argv(&args.map(String::from)).unwrap());
         for argv in [&["launch"][..], &["launch", "codex"], &["launch", "--"]] {
             assert_eq!(usage_error(argv).exit_code(), 2);
+        }
+    }
+
+    #[test]
+    fn launch_parser_rejects_invalid_utf8_in_the_command_or_an_argument() {
+        use std::os::unix::ffi::OsStringExt;
+
+        for (name, position) in [("command", 3), ("argument", 4)] {
+            let mut args = ["cafleet", "launch", "--", "tool", "argument"].map(OsString::from);
+            args[position] = OsString::from_vec(vec![0xff]);
+            let error = CliArgs::try_parse_from(args)
+                .err()
+                .expect("invalid UTF-8 fails parsing");
+            assert_eq!(error.kind(), ErrorKind::InvalidUtf8, "{name}: {error}");
+            assert_eq!(error.exit_code(), 2, "{name}: {error}");
         }
     }
 

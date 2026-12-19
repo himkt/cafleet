@@ -2512,6 +2512,22 @@ mod tests {
         }
 
         #[test]
+        fn a_relay_only_wrapper_descendant_cannot_register_or_name_a_fleet() {
+            let (_dir, mut conn) = database();
+            let wrapper = i64::from(std::process::id());
+            let ancestry = FixtureProcessTable::new(2_000_000)
+                .process(2_000_000, wrapper, &["cafleet", "fleet", "create"])
+                .process(wrapper, 1, &["cafleet", "launch", "--", "bash"]);
+            let runner = FakeRunner::with_binary("tmux");
+            let error = refused(&mut conn, request(), runner.clone(), &ancestry);
+            assert!(
+                error.message().contains("Director launch not found"),
+                "{error}"
+            );
+            assert!(runner.run_argvs().is_empty());
+        }
+
+        #[test]
         fn launch_uses_its_recorded_placement_and_binds_only_on_commit() {
             for backend in [MuxBackend::Tmux, MuxBackend::Herdr] {
                 let (_dir, mut conn) = database();

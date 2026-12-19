@@ -487,108 +487,30 @@ mod tests {
     use crate::runtime::transport::test_support::{FakeDisplay, FakeInput, FakePty};
 
     #[test]
-    fn interactive_argv_preserves_selectors_and_enforces_frontends() {
+    fn director_candidate_selects_only_the_explicit_frontends() {
         use CodingAgent::*;
-        let launch = |backend, args: &str| {
-            native_argv(
-                backend,
-                &args
-                    .split_whitespace()
-                    .map(String::from)
-                    .collect::<Vec<_>>(),
-            )
-        };
-        for (agent, base, resume) in [
-            (Claude, "claude", "--resume my-session"),
-            (Codex, "codex --no-daemon", "resume --last"),
-            (
-                Opencode,
-                "opencode mini --standalone",
-                "--session my-session",
-            ),
-        ] {
-            for args in [
-                "",
-                "--model provider/model",
-                resume,
-                &format!("{resume} --model provider/model"),
-            ] {
-                let expected = format!("{base} {args}");
-                assert_eq!(
-                    launch(agent, args).unwrap(),
-                    expected.split_whitespace().collect::<Vec<_>>()
-                );
-            }
-            for args in [
-                "prompt",
-                "--model",
-                "--model x --model y",
-                "--model --help",
-                "--model=x",
-            ] {
-                assert!(matches!(launch(agent, args), Err(CafleetError::Usage(_))));
-            }
-        }
-        for (agent, args) in [
-            (Claude, "--print"),
-            (Claude, "--resume x --continue"),
-            (Codex, "exec"),
-            (Codex, "--remote"),
-            (Codex, "resume"),
-            (Codex, "--model x resume --last"),
-            (Opencode, "--prompt"),
-            (Opencode, "--server"),
-            (Opencode, "--model x"),
-            (Opencode, "--continue --session x"),
-        ] {
-            assert!(matches!(launch(agent, args), Err(CafleetError::Usage(_))));
-        }
-    }
 
-    #[test]
-    fn relay_forwards_native_output_and_preserves_exit_status_without_a_fleet() {
-        for (argv, expected, code) in [
-            (vec!["/usr/bin/printf", "native output"], "native output", 0),
-            (vec!["/usr/bin/false"], "", 1),
+        for (argv, expected) in [
+            (&["claude"][..], Some(Claude)),
+            (&["codex", "--no-daemon", "resume", "--last"], Some(Codex)),
+            (
+                &["opencode", "mini", "--standalone", "--model", "go/luna"],
+                Some(Opencode),
+            ),
+            (&["codex", "resume"], None),
+            (&["codex", "resume", "--no-daemon"], None),
+            (&["claude", "-p", "one prompt"], None),
+            (&["opencode", "mini"], None),
+            (&["opencode", "--standalone", "mini"], None),
+            (&["./claude"], None),
+            (&["/bin/codex", "--no-daemon"], None),
+            (&["wrapper", "opencode", "mini", "--standalone"], None),
         ] {
-            let dir = tempfile::tempdir().unwrap();
-            let mut conn = initialized_file_conn(&dir);
-            let settings =
-                Settings::new(Some(format!("sqlite:///{}", conn.path().unwrap()))).unwrap();
-            let clock = Arc::new(SystemClock);
-            let size = TerminalSize { rows: 24, cols: 80 };
-            let pty = PtySession::prepare(size, clock.clone()).unwrap();
-            let mut io = Relay::new(
-                size,
-                clock.clone(),
-                FakeInput::default(),
-                pty,
-                FakeDisplay::default(),
-            )
-            .unwrap();
-            let session = Launch::starting(&conn);
-            let agent = CodingAgent::Codex;
-            let version = "0.177.3";
-            let profile = director_profile(agent, version).unwrap();
-            let mut director =
-                Director::new(&session, &settings, agent, version, profile, clock.now());
-            let child = io
-                .pty
-                .spawn(&SpawnSpec {
-                    argv: argv.into_iter().map(String::from).collect(),
-                    size,
-                    environment: Vec::new(),
-                    cwd: dir.path().into(),
-                })
-                .unwrap();
-            if let Err(error) = session.publish_child(&conn, &child) {
-                assert!(io.pty.try_wait().unwrap().is_some(), "{error}");
-            }
-            let terminal = tempfile::tempfile().unwrap();
-            assert_eq!(director.serve(&mut io, &mut conn, &terminal).unwrap(), code);
-            assert_eq!(io.output.bytes, expected.as_bytes());
-            assert!(director.binding.is_none());
-            session.remove(&conn).unwrap();
+            assert_eq!(
+                director_candidate(&argv.iter().map(|arg| (*arg).into()).collect::<Vec<_>>()),
+                expected,
+                "{argv:?}"
+            );
         }
     }
 
@@ -695,14 +617,33 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "owned Director startup subprocess entry"]
-    fn director_startup_child() {
-        let database = std::env::var("CAFLEET_TEST_DIRECTOR_DATABASE").unwrap();
-        let settings = Settings::new(Some(database)).unwrap();
-        let mut conn = crate::db::connect(&settings.database_url).unwrap();
-        let agent = CodingAgent::Codex;
-        let argv = native_argv(agent, &[]).unwrap();
-        match run(&settings, &mut conn, agent, argv) {
+    #[ignore = "owned launch subprocess entry"]
+    fn launch_test_child() {
+        let args: Vec<String> = serde_json::from_str(
+            &std::env::var("CAFLEET_TEST_LAUNCH_ARGV").expect("isolated launch arguments"),
+        )
+        .unwrap();
+        if std::env::var("CAFLEET_TEST_LAUNCH_ENTRY").unwrap() == "cli" {
+            let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+            match crate::cli::test_support::run_cli(&args) {
+                Ok(()) => std::process::exit(0),
+                Err(cause) => {
+                    eprintln!("{cause}");
+                    std::process::exit(cause.exit_code());
+                }
+            }
+        }
+
+        let database_url = std::env::var("CAFLEET_TEST_LAUNCH_DATABASE").unwrap();
+        let stdin = std::io::stdin();
+        let before = nix::sys::termios::tcgetattr(&stdin).unwrap();
+        let result = run(Some(database_url), args);
+        let after = nix::sys::termios::tcgetattr(&stdin).unwrap();
+        let flags = nix::sys::termios::LocalFlags::ICANON | nix::sys::termios::LocalFlags::ECHO;
+        assert_eq!(before.local_flags & flags, flags);
+        assert_eq!(after.local_flags & flags, before.local_flags & flags);
+        println!("outer terminal restored");
+        match result {
             Ok(code) => std::process::exit(code),
             Err(cause) => {
                 eprintln!("{cause}");
@@ -711,10 +652,376 @@ mod tests {
         }
     }
 
+    struct LaunchHarness {
+        dir: tempfile::TempDir,
+        test_executable: std::path::PathBuf,
+        path: String,
+        tmux: bool,
+    }
+
+    impl LaunchHarness {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let test_executable = dir.path().join("launch-test-child");
+            // Launch treats an ancestor with the same executable identity as a CAFleet command.
+            std::fs::copy(std::env::current_exe().unwrap(), &test_executable).unwrap();
+            let path = format!("{}:/usr/bin:/bin", dir.path().display());
+            Self {
+                dir,
+                test_executable,
+                path,
+                tmux: false,
+            }
+        }
+
+        fn stub(&self, name: &str, body: &str) -> std::path::PathBuf {
+            crate::coding_agent::test_support::executable_stub(self.dir.path(), name, body)
+        }
+
+        fn tmux(&mut self, pane_pid: &str) {
+            self.tmux = true;
+            self.stub(
+                "tmux",
+                &format!(
+                    "printf 'mux\\n' >> attempts\ncase \"$7\" in\n  '#{{pane_id}}|#{{pane_pid}}') printf '%%1|%s\\n' \"{pane_pid}\" ;;\n  '#{{session_name}}|#{{window_id}}|#{{pane_id}}') printf 'main|@1|%%1\\n' ;;\n  *) exit 64 ;;\nesac"
+                ),
+            );
+        }
+
+        fn cli(&self, args: &[&str]) -> RunningLaunch {
+            self.spawn("cli", "", args)
+        }
+
+        fn runtime(&self, database_url: &str, args: &[&str]) -> RunningLaunch {
+            self.spawn("runtime", database_url, args)
+        }
+
+        fn spawn(&self, entry: &str, database_url: &str, args: &[&str]) -> RunningLaunch {
+            let mut outer = PtySession::prepare(SIZE, Arc::new(SystemClock)).unwrap();
+            let tmux = if self.tmux {
+                "/tmp/cafleet-launch-test.sock,1,0"
+            } else {
+                ""
+            };
+            outer
+                .spawn(&SpawnSpec {
+                    argv: vec![
+                        self.test_executable.to_str().unwrap().into(),
+                        "--ignored".into(),
+                        "--nocapture".into(),
+                        "--exact".into(),
+                        test_path!(launch_test_child).into(),
+                    ],
+                    size: SIZE,
+                    environment: vec![
+                        (
+                            "CAFLEET_TEST_LAUNCH_ARGV".into(),
+                            serde_json::to_string(args).unwrap(),
+                        ),
+                        ("CAFLEET_TEST_LAUNCH_DATABASE".into(), database_url.into()),
+                        ("CAFLEET_TEST_LAUNCH_ENTRY".into(), entry.into()),
+                        ("CAFLEET_TEST_LAUNCH_VALUE".into(), "inherited value".into()),
+                        ("HOME".into(), self.dir.path().to_str().unwrap().into()),
+                        ("PATH".into(), self.path.clone()),
+                        ("TMUX".into(), tmux.into()),
+                        ("TMUX_PANE".into(), "%1".into()),
+                        ("HERDR_ENV".into(), String::new()),
+                    ],
+                    cwd: self.dir.path().into(),
+                })
+                .unwrap();
+            RunningLaunch {
+                outer,
+                output: Vec::new(),
+            }
+        }
+
+        fn read(&self, name: &str) -> Vec<u8> {
+            std::fs::read(self.dir.path().join(name)).unwrap()
+        }
+    }
+
+    struct RunningLaunch {
+        outer: PtySession,
+        output: Vec<u8>,
+    }
+
+    impl RunningLaunch {
+        fn read(&mut self) -> usize {
+            let mut bytes = [0; 4096];
+            match self.outer.try_read(&mut bytes) {
+                Ok(count) => {
+                    self.output.extend_from_slice(&bytes[..count]);
+                    count
+                }
+                Err(cause) if cause.kind() == std::io::ErrorKind::WouldBlock => 0,
+                Err(cause) => panic!("reading the launch PTY: {cause}"),
+            }
+        }
+
+        fn wait_for(&mut self, expected: &str) {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                self.read();
+                let observed = String::from_utf8_lossy(&self.output);
+                if observed.contains(expected) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "waiting for {expected:?}: {observed}"
+                );
+                assert!(
+                    self.outer.try_wait().unwrap().is_none(),
+                    "waiting for {expected:?}: {observed}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn finish(mut self, expected: i32) -> String {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                let status = self.outer.try_wait().unwrap();
+                if self.read() == 0
+                    && let Some(status) = status
+                {
+                    let output = String::from_utf8(self.output).unwrap();
+                    assert_eq!(status, ChildExit::Code(expected), "{output}");
+                    return output;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "launch timed out: {}",
+                    String::from_utf8_lossy(&self.output)
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    #[test]
+    fn relay_only_launch_preserves_exact_argv_working_directory_and_environment() {
+        let mut harness = LaunchHarness::new();
+        harness.tmux("2147483647");
+        let body = "printf '%s\\000' \"$@\" > argv\npwd -P > cwd\nprintf '%s' \"$CAFLEET_TEST_LAUNCH_VALUE\" > environment\nstty -icanon -echo min 0 time 1\ndd bs=1 count=1 of=unexpected-input 2>/dev/null";
+        let path = harness.stub("wrapper space", body);
+        harness.stub("codex", body);
+        harness.stub("claude", body);
+        let literal = [
+            "",
+            "a b",
+            "--",
+            "--database-url",
+            "$x; * | & \"quoted\"",
+            "日本語",
+        ];
+        for (name, command, prefix) in [
+            ("relative executable path", "./wrapper space", &[][..]),
+            ("absolute executable path", path.to_str().unwrap(), &[][..]),
+            ("Codex session picker", "codex", &["resume"][..]),
+            ("Claude print", "claude", &["-p"][..]),
+        ] {
+            let mut cli = vec![
+                "launch",
+                "--database-url",
+                "not-a-database-url",
+                "--",
+                command,
+            ];
+            cli.extend(prefix);
+            cli.extend(literal);
+            cli.push(name);
+            harness.cli(&cli).finish(0);
+            let exact = prefix
+                .iter()
+                .chain(&literal)
+                .chain([&name])
+                .flat_map(|arg| arg.bytes().chain([0]))
+                .collect::<Vec<_>>();
+            assert_eq!(harness.read("argv"), exact, "{name}");
+            assert_eq!(
+                String::from_utf8(harness.read("cwd")).unwrap().trim_end(),
+                harness.dir.path().canonicalize().unwrap().to_str().unwrap(),
+                "{name}"
+            );
+            assert_eq!(harness.read("environment"), b"inherited value", "{name}");
+            assert!(harness.read("unexpected-input").is_empty(), "{name}");
+            assert!(!harness.dir.path().join("attempts").exists(), "{name}");
+        }
+    }
+
+    #[test]
+    fn launch_resolves_relative_and_empty_path_entries_against_its_working_directory() {
+        let mut harness = LaunchHarness::new();
+        std::fs::create_dir(harness.dir.path().join("relative bin")).unwrap();
+        harness.stub("relative bin/from-relative", "printf 'relative command\n'");
+        harness.stub("from-current", "printf 'current directory command\n'");
+        harness.path = "relative bin::/usr/bin:/bin".into();
+        for (command, expected) in [
+            ("from-relative", "relative command"),
+            ("from-current", "current directory command"),
+        ] {
+            let output = harness.cli(&["launch", "--", command]).finish(0);
+            assert!(output.contains(expected), "{command}: {output}");
+        }
+    }
+
+    #[test]
+    fn launch_forwards_input_resize_and_both_output_streams_then_restores_the_terminal() {
+        let harness = LaunchHarness::new();
+        harness.stub(
+            "relay",
+            "printf 'ready-for-human\\n'\nIFS= read -r input\nprintf 'input=<%s>\\n' \"$input\"\nwhile [ \"$(stty size)\" != '32 101' ]; do sleep 0.02; done\nprintf 'size=32 101\\n'\nprintf 'native stderr\\n' >&2\nexit 37",
+        );
+        let mut launch = harness.runtime("not-a-database-url", &["relay"]);
+        launch.wait_for("ready-for-human");
+        launch
+            .outer
+            .resize(TerminalSize {
+                rows: 32,
+                cols: 101,
+            })
+            .unwrap();
+        let input = b"human input\n";
+        assert_eq!(launch.outer.try_write(input).unwrap(), input.len());
+        let output = launch.finish(37);
+        for expected in [
+            "input=<human input>",
+            "size=32 101",
+            "native stderr",
+            "outer terminal restored",
+        ] {
+            assert!(output.contains(expected), "{output}");
+        }
+    }
+
+    #[test]
+    fn launch_returns_the_conventional_signal_status_and_restores_the_terminal() {
+        let harness = LaunchHarness::new();
+        harness.stub("signals", "kill -TERM $$");
+        let output = harness
+            .runtime("not-a-database-url", &["signals"])
+            .finish(143);
+        assert!(output.contains("outer terminal restored"), "{output}");
+    }
+
+    #[test]
+    fn launch_distinguishes_empty_syntax_and_an_unresolvable_executable() {
+        let harness = LaunchHarness::new();
+        for (argv, code, expected) in [
+            (&["launch", "--", ""][..], 2, "command"),
+            (
+                &["launch", "--", "./absent launch command"][..],
+                1,
+                "absent launch command",
+            ),
+        ] {
+            let output = harness.cli(argv).finish(code);
+            assert!(output.contains(expected), "{argv:?}: {output}");
+        }
+    }
+
+    #[test]
+    fn launch_requires_interactive_stdin_and_stdout_before_running_a_command() {
+        let harness = LaunchHarness::new();
+        let stub = harness.stub("noninteractive", "printf 'spawned' > spawned");
+        let output = crate::cli::test_support::run_test_child(
+            std::process::Command::new(&harness.test_executable)
+                .current_dir(harness.dir.path())
+                .env("CAFLEET_TEST_LAUNCH_ENTRY", "cli")
+                .env(
+                    "CAFLEET_TEST_LAUNCH_ARGV",
+                    serde_json::json!(["launch", "--", stub.to_str().unwrap()]).to_string(),
+                ),
+            test_path!(launch_test_child),
+        );
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains("requires interactive stdin and stdout"),
+            "{stderr}"
+        );
+        assert!(!harness.dir.path().join("spawned").exists());
+    }
+
+    fn director_session_count(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM director_sessions", [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn an_explicit_frontend_outside_a_multiplexer_relays_without_a_probe_or_database() {
+        let harness = LaunchHarness::new();
+        harness.stub("codex", "printf '%s\\000' \"$@\" > argv");
+        let output = harness
+            .cli(&[
+                "launch",
+                "--database-url",
+                "not-a-database-url",
+                "--",
+                "codex",
+                "--no-daemon",
+                "resume",
+            ])
+            .finish(0);
+        assert_eq!(harness.read("argv"), b"--no-daemon\0resume\0");
+        assert!(output.contains("multiplexer"), "{output}");
+    }
+
+    #[test]
+    fn an_absent_default_database_leaves_the_candidate_relay_only_before_pane_verification() {
+        let mut harness = LaunchHarness::new();
+        harness.tmux("2147483647");
+        harness.stub("codex", "printf '%s\\000' \"$@\" > argv");
+        let output = harness
+            .cli(&["launch", "--", "codex", "--no-daemon", "resume"])
+            .finish(0);
+        assert_eq!(harness.read("argv"), b"--no-daemon\0resume\0");
+        assert!(output.contains("database"), "{output}");
+        assert!(!harness.dir.path().join("attempts").exists());
+    }
+
+    #[test]
+    fn explicit_candidate_database_and_pane_failures_precede_probe_and_spawn() {
+        for (name, initialize, incompatible, expected) in [
+            ("missing selected database", false, false, "database"),
+            ("incompatible selected database", true, true, "incompatible"),
+            ("unverified pane", true, false, "cannot verify"),
+        ] {
+            let mut harness = LaunchHarness::new();
+            harness.tmux("2147483647");
+            harness.stub("codex", "printf 'native\\n' >> attempts");
+            let database = harness.dir.path().join("registry.db");
+            let database_url = format!("sqlite:///{}", database.display());
+            if initialize {
+                let mut conn = crate::db::connect(&database_url).unwrap();
+                crate::db::initialize(&mut conn, &database_url).unwrap();
+                if incompatible {
+                    conn.pragma_update(None, "application_id", 17).unwrap();
+                }
+            }
+            let output = harness
+                .runtime(&database_url, &["codex", "--no-daemon"])
+                .finish(1);
+            assert!(output.contains(expected), "{name}: {output}");
+            assert!(
+                output.contains("outer terminal restored"),
+                "{name}: {output}"
+            );
+            if name == "unverified pane" {
+                assert_eq!(harness.read("attempts"), b"mux\n", "{name}");
+            } else {
+                assert!(!harness.dir.path().join("attempts").exists(), "{name}");
+            }
+            assert_eq!(database.is_file(), initialize, "{name}");
+        }
+    }
+
     #[test]
     fn unsupported_or_failed_probes_stop_before_director_registration_and_spawn() {
-        use crate::coding_agent::test_support::executable_stub;
-
         for (name, probe, expected) in [
             (
                 "unsupported version",
@@ -723,74 +1030,138 @@ mod tests {
             ),
             ("failed probe", "exit 27", "27"),
         ] {
-            let dir = tempfile::tempdir().unwrap();
-            let conn = initialized_file_conn(&dir);
-            executable_stub(
-                dir.path(),
+            let mut harness = LaunchHarness::new();
+            harness.tmux("$PPID");
+            let conn = initialized_file_conn(&harness.dir);
+            let database_url = format!("sqlite:///{}", conn.path().unwrap());
+            conn.execute_batch(
+                "CREATE TRIGGER fail_early_session BEFORE INSERT ON director_sessions
+                 BEGIN SELECT RAISE(ABORT, 'session inserted before verifying version'); END;",
+            )
+            .unwrap();
+            harness.stub(
                 "codex",
                 &format!(
-                    "if [ \"$1\" = --version ]; then\n  printf 'probe' > probe\n  {probe}\nelse\n  printf 'spawn' > spawned\nfi"
+                    "if [ \"$1\" = --version ]; then\n  printf 'probe\\n' >> attempts\n  {probe}\nelse\n  printf 'spawn\\n' >> attempts\nfi"
                 ),
             );
-            let clock = Arc::new(SystemClock);
-            let mut outer = PtySession::prepare(SIZE, clock).unwrap();
-            outer
-                .spawn(&SpawnSpec {
-                    argv: vec![
-                        std::env::current_exe().unwrap().to_str().unwrap().into(),
-                        "--ignored".into(),
-                        "--nocapture".into(),
-                        "--exact".into(),
-                        test_path!(director_startup_child).into(),
-                    ],
-                    size: SIZE,
-                    environment: vec![
-                        (
-                            "CAFLEET_TEST_DIRECTOR_DATABASE".into(),
-                            format!("sqlite:///{}", conn.path().unwrap()),
-                        ),
-                        ("PATH".into(), dir.path().to_str().unwrap().into()),
-                    ],
-                    cwd: dir.path().into(),
-                })
-                .unwrap();
-            let deadline = Instant::now() + Duration::from_secs(8);
-            let mut output = Vec::new();
-            let mut buffer = [0; 4096];
-            let exit = loop {
-                assert!(Instant::now() < deadline, "{name} timed out");
-                let exit = outer.try_wait().unwrap();
-                match outer.try_read(&mut buffer) {
-                    Ok(count @ 1..) => {
-                        output.extend_from_slice(&buffer[..count]);
-                        continue;
-                    }
-                    Ok(0) => {}
-                    Err(cause) if cause.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Err(cause) => panic!("{name}: {cause}"),
-                }
-                if let Some(exit) = exit {
-                    break exit;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            };
-            let output = String::from_utf8(output).unwrap();
-            assert!(
-                matches!(exit, ChildExit::Code(1)),
-                "{name}: {exit:?}: {output}"
-            );
+            let output = harness
+                .runtime(&database_url, &["codex", "--no-daemon"])
+                .finish(1);
             assert!(
                 output.contains("codex") && output.contains(expected),
                 "{name}: {output}"
             );
-            assert!(dir.path().join("probe").is_file(), "{name}: {output}");
-            assert!(!dir.path().join("spawned").exists(), "{name}: {output}");
-            let sessions: i64 = conn
-                .query_row("SELECT COUNT(*) FROM director_sessions", [], |row| {
-                    row.get(0)
-                })
-                .unwrap();
-            assert_eq!(sessions, 0, "{name}");
+            let attempts = String::from_utf8(harness.read("attempts")).unwrap();
+            let attempts = attempts.lines().collect::<Vec<_>>();
+            let (probe, preflight) = attempts.split_last().unwrap();
+            assert_eq!(*probe, "probe", "{name}: {attempts:?}");
+            assert!(!preflight.is_empty(), "{name}: {attempts:?}");
+            assert!(
+                preflight.iter().all(|line| *line == "mux"),
+                "{name}: {attempts:?}"
+            );
+            assert_eq!(director_session_count(&conn), 0, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_verified_candidate_publishes_a_native_generation_and_removes_its_session_on_exit() {
+        let mut harness = LaunchHarness::new();
+        harness.tmux("$PPID");
+        let conn = initialized_file_conn(&harness.dir);
+        let database_url = format!("sqlite:///{}", conn.path().unwrap());
+        harness.stub(
+            "codex",
+            "if [ \"$1\" = --version ]; then\n  printf 'codex-cli 0.177.3\\n'\nelse\n  printf '%s\\000' \"$@\" > argv\n  printf 'native waiting\\n'\n  IFS= read -r input\n  exit 23\nfi",
+        );
+        let mut launch =
+            harness.runtime(&database_url, &["codex", "--no-daemon", "resume", "--last"]);
+        launch.wait_for("native waiting");
+        let (backend, pane, pid, fleet): (String, String, i64, Option<i64>) = conn
+            .query_row(
+                "SELECT coding_agent, mux_pane_id, native_pid, fleet_id FROM director_sessions",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(backend, "codex");
+        assert_eq!(pane, "%1");
+        let child = ProcessIdentity::read(pid).unwrap().unwrap();
+        assert!(child.is_alive().unwrap());
+        assert_eq!(fleet, None);
+        assert_eq!(harness.read("argv"), b"--no-daemon\0resume\0--last\0");
+        assert_eq!(launch.outer.try_write(b"done\n").unwrap(), 5);
+        let output = launch.finish(23);
+        assert!(output.contains("outer terminal restored"), "{output}");
+        assert_eq!(director_session_count(&conn), 0);
+        assert!(!child.is_alive().unwrap());
+    }
+
+    #[test]
+    fn director_session_creation_spawn_and_publication_failures_leave_no_session() {
+        for (name, trigger, probe_effect, native, expected) in [
+            (
+                "insert",
+                Some(
+                    "CREATE TRIGGER fail_insert BEFORE INSERT ON director_sessions BEGIN SELECT RAISE(ABORT, 'session insert refused'); END;",
+                ),
+                ":",
+                "printf 'spawn\\n' >> attempts",
+                "session insert refused",
+            ),
+            (
+                "spawn",
+                None,
+                "chmod -x \"$0\"",
+                "printf 'spawn\\n' >> attempts",
+                "Permission denied",
+            ),
+            (
+                "publish",
+                Some(
+                    "CREATE TRIGGER fail_publish BEFORE UPDATE OF native_pid ON director_sessions BEGIN SELECT RAISE(ABORT, 'child publication refused'); END;",
+                ),
+                ":",
+                "IFS= read -r input",
+                "child publication refused",
+            ),
+        ] {
+            let mut harness = LaunchHarness::new();
+            harness.tmux("$PPID");
+            let conn = initialized_file_conn(&harness.dir);
+            let database_url = format!("sqlite:///{}", conn.path().unwrap());
+            if let Some(trigger) = trigger {
+                conn.execute_batch(trigger).unwrap();
+            }
+            harness.stub(
+                "codex",
+                &format!(
+                    "if [ \"$1\" = --version ]; then\n  printf 'probe\\n' >> attempts\n  {probe_effect}\n  printf 'codex-cli 0.177.3\\n'\nelse\n  {native}\nfi"
+                ),
+            );
+            let output = harness
+                .runtime(&database_url, &["codex", "--no-daemon"])
+                .finish(1);
+            assert!(output.contains(expected), "{name}: {output}");
+            assert!(
+                output.contains("outer terminal restored"),
+                "{name}: {output}"
+            );
+            let attempts = String::from_utf8(harness.read("attempts")).unwrap();
+            assert!(attempts.starts_with("mux\n"), "{name}: {attempts}");
+            assert_eq!(
+                attempts.lines().filter(|line| *line == "probe").count(),
+                1,
+                "{name}: {attempts}"
+            );
+            assert!(
+                attempts
+                    .lines()
+                    .all(|line| line == "mux" || line == "probe"),
+                "{name}: {attempts}"
+            );
+            assert_eq!(director_session_count(&conn), 0, "{name}");
         }
     }
 

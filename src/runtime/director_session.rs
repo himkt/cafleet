@@ -454,6 +454,37 @@ mod tests {
     use crate::db::test_support::initialized_file_conn;
 
     #[test]
+    fn launch_ancestry_rejects_an_enclosing_relay_only_wrapper_and_incomplete_walks() {
+        let ordinary = FixtureProcessTable::new(30)
+            .process(30, 20, &["cafleet", "launch", "--", "tool"])
+            .process(20, 1, &["/bin/sh"]);
+        assert!(launch_ancestry(&ordinary).is_ok());
+        for (name, table, expected) in [
+            (
+                "nested relay-only launch",
+                FixtureProcessTable::new(30)
+                    .process(30, 20, &["cafleet", "launch", "--", "tool"])
+                    .process(20, 10, &["/bin/sh"])
+                    .process(10, 1, &["cafleet", "launch", "--", "bash"]),
+                "nested cafleet launch sessions are unsupported",
+            ),
+            (
+                "unreadable",
+                FixtureProcessTable::new(30)
+                    .process(30, 20, &["cafleet", "launch", "--", "tool"])
+                    .unreadable(20, "ancestry probe failed"),
+                "cannot identify Director launch: ancestry probe failed",
+            ),
+        ] {
+            let error = launch_ancestry(&table)
+                .err()
+                .expect("ancestry must be refused");
+            assert_eq!(error.exit_code(), 1, "{name}: {error}");
+            assert_eq!(error.message(), expected, "{name}");
+        }
+    }
+
+    #[test]
     fn discovery_rejects_copied_and_replaced_files_even_with_the_same_instance() {
         let dir = tempfile::tempdir().unwrap();
         let conn = initialized_file_conn(&dir);
