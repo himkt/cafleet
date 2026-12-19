@@ -75,8 +75,7 @@ impl MemberKind {
 stored_enum!(MessageStatus, "messages.status_state", {
     Queued => "queued",
     Sent => "sent",
-    ManualOnly => "manual_only",
-    Completed => "completed",
+    Uncertain => "uncertain",
 });
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,7 +137,6 @@ pub(crate) struct MemberActivity {
     pub(crate) member: MemberRecord,
     pub(crate) last_sent: Option<String>,
     pub(crate) last_recv: Option<String>,
-    pub(crate) last_consumed: Option<String>,
     pub(crate) idle: Option<i64>,
 }
 

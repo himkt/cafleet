@@ -321,19 +321,12 @@ pub(crate) fn deregister_member_rows(
 }
 
 fn idle_seconds(row: &MemberActivity, now: jiff::Timestamp) -> Result<Option<i64>, CafleetError> {
-    let latest = [
-        ("messages.created_at", &row.last_sent),
-        ("messages.created_at", &row.last_recv),
-        ("messages.status_timestamp", &row.last_consumed),
-    ]
-    .into_iter()
-    .filter_map(|(field, value)| value.as_ref().map(|value| (field, value)))
-    .max_by_key(|(_, value)| *value);
-    let Some((field, latest)) = latest else {
+    let latest = row.last_sent.iter().chain(&row.last_recv).max();
+    let Some(latest) = latest else {
         return Ok(None);
     };
     let parsed = parse_rfc3339(latest).map_err(|_| CafleetError::InvalidStoredValue {
-        field: field.into(),
+        field: "messages.created_at".into(),
         value: latest.clone(),
     })?;
     let age = now
@@ -352,8 +345,7 @@ pub(crate) fn list_members(
     let mut stmt = conn.prepare(&format!(
         "SELECT {},
                 (SELECT MAX(created_at) FROM messages WHERE from_member_id=m.member_id),
-                (SELECT MAX(created_at) FROM messages WHERE to_member_id=m.member_id),
-                (SELECT MAX(status_timestamp) FROM messages WHERE to_member_id=m.member_id AND status_state='completed')
+                (SELECT MAX(created_at) FROM messages WHERE to_member_id=m.member_id)
          {MEMBER_FROM}
          WHERE m.fleet_id=?1 AND m.status='active'
          ORDER BY m.member_id",
@@ -364,7 +356,6 @@ pub(crate) fn list_members(
             member: member_row(row)?,
             last_sent: row.get(ACTIVITY_OFFSET)?,
             last_recv: row.get(ACTIVITY_OFFSET + 1)?,
-            last_consumed: row.get(ACTIVITY_OFFSET + 2)?,
             idle: None,
         })
     })?;

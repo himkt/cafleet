@@ -1,7 +1,7 @@
 # PTY-only message delivery
 
 **Status**: Approved
-**Progress**: 2/8 tasks complete
+**Progress**: 5/8 tasks complete
 **Last Updated**: 2026-12-19
 
 ## Overview
@@ -70,9 +70,9 @@ Link the Director page to the subsection. Use its published URL in installed ski
 
 ### Step 2: Apply the message and Director startup contracts
 
-- [ ] Remove the poll CLI, output, transaction, preset allowances and tests specific to poll. Replace the doctor hint and its tests in the same change as removing its command builder. Cover absent or dead bindings, stale samples and fresh ready, held and unavailable states in text and JSON. Update test readers to use message IDs, queued-head inspection or observed PTY writes. <!-- completed: -->
-- [ ] Apply the PTY states, roster and index changes, and schema identity guard. Verify self-delivery, roster activity and refusal of an old identity with the current release marker. Use a long Unicode message to check exact read-only JSON and the existing text truncation. <!-- completed: -->
-- [ ] Gate startup on a supported capability before session creation. Apply the executable DDL and its dependent code together, including removal of the unverified-version sample branch, reason and corresponding doctor fixture. Exercise success and pre-spawn failures while preserving native argv policy and tests. Run the Rust tests before proceeding to registration changes. <!-- completed: -->
+- [x] Remove the poll CLI, output, transaction, preset allowances and tests specific to poll. Replace the doctor hint and its tests in the same change as removing its command builder. Cover absent or dead bindings, stale samples and fresh ready, held and unavailable states in text and JSON. Update test readers to use message IDs, queued-head inspection or observed PTY writes. <!-- completed: 2026-12-19T00:19 -->
+- [x] Apply the PTY states, roster and index changes, and schema identity guard. Verify self-delivery, roster activity and refusal of an old identity with the current release marker. Use a long Unicode message to check exact read-only JSON and the existing text truncation. <!-- completed: 2026-12-19T00:19 -->
+- [x] Gate startup on a supported capability before session creation. Apply the executable DDL and its dependent code together, including removal of the unverified-version sample branch, reason and corresponding doctor fixture. Exercise success and pre-spawn failures while preserving native argv policy and tests. Run the Rust tests before proceeding to registration changes. <!-- completed: 2026-12-19T00:19 -->
 
 ### Step 3: Require wrapped registration
 

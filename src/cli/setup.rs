@@ -314,7 +314,7 @@ fn gather(inputs: &DoctorInputs<'_>) -> Report {
             checks.push(member_geometry_check(run.member_id, &run, &probe));
         }
         for director in directors {
-            checks.extend(director.checks(now, database_url));
+            checks.extend(director.checks(now));
         }
         checks.extend(agents);
         Report { checks }
@@ -492,7 +492,7 @@ impl DirectorHealth {
 }
 
 impl DirectorPane {
-    fn checks(self, now: Timestamp, database_url: Option<&str>) -> Vec<Check> {
+    fn checks(self, now: Timestamp) -> Vec<Check> {
         let id = self.director_member_id;
         let name = format!("fleet.{}.director", self.fleet_id);
         let delivery = |status, detail: String| {
@@ -502,17 +502,16 @@ impl DirectorPane {
                 format!("director={id} {detail}"),
             )
         };
-        let manual = || {
+        let recreate = |reason| {
             vec![delivery(
-                CheckStatus::Info,
+                CheckStatus::Warn,
                 format!(
-                    "manual poll: {}",
-                    crate::cli::poll_command(id, database_url)
+                    "{reason}; inspect or tear down this fleet, then start a supported Director and register a new fleet"
                 ),
             )]
         };
         let Some(session) = self.session else {
-            return manual();
+            return recreate("no live Director launch binding");
         };
         let unavailable = |reason: String| {
             Check::new(
@@ -522,7 +521,7 @@ impl DirectorPane {
             )
         };
         match session.live() {
-            Ok(false) => return manual(),
+            Ok(false) => return recreate("Director launch process exited"),
             Err(cause) => {
                 return vec![
                     delivery(CheckStatus::Warn, format!("process unavailable: {cause}")),
@@ -539,11 +538,15 @@ impl DirectorPane {
             Some("held") => (CheckStatus::Info, format!("held {}", session.detail)),
             Some(_) => (
                 CheckStatus::Warn,
-                format!("unavailable {}; use manual poll", session.detail),
+                format!(
+                    "unavailable {}; resolve the reported reason (check database availability for storage_unavailable)",
+                    session.detail
+                ),
             ),
             None => (
                 CheckStatus::Warn,
-                "missing or stale sample; use manual poll".into(),
+                "missing or stale sample; check that cafleet launch is responsive and rerun doctor"
+                    .into(),
             ),
         };
         let geometry = match session.dimensions.filter(|_| fresh) {

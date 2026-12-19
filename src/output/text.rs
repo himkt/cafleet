@@ -25,17 +25,6 @@ pub(crate) fn format_message(message: &MessageRecord) -> String {
     format!("{header}\n{body}")
 }
 
-pub(crate) fn format_messages(messages: &[MessageRecord]) -> String {
-    if messages.is_empty() {
-        return "No messages found.".into();
-    }
-    messages
-        .iter()
-        .map(format_message)
-        .collect::<Vec<_>>()
-        .join("\n\n")
-}
-
 pub(crate) fn format_message_sent(message: &MessageRecord) -> String {
     format!("Message sent.\n{}", format_message(message))
 }

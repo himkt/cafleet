@@ -309,7 +309,7 @@ impl Delivery<'_> {
                                 ),
                             };
                             report.diagnostic = Some((*id, diagnostic));
-                            MessageStatus::ManualOnly
+                            MessageStatus::Uncertain
                         }
                     };
                     broker::record_message_write(&tx, *id, status, &io.clock.wall_stamp())?;

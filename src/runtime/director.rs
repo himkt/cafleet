@@ -60,6 +60,17 @@ pub(crate) fn native_argv(agent: CodingAgent, args: &[String]) -> Result<Vec<Str
     Ok(argv)
 }
 
+fn director_profile(agent: CodingAgent, version: &str) -> Result<&'static DirectorPty> {
+    ProfileCatalog::bundled()
+        .director_pty(agent, version)
+        .ok_or_else(|| {
+            error(format!(
+                "Director delivery unavailable for {} {version}; select a frontend and version covered by the installed CAFleet release",
+                agent.name()
+            ))
+        })
+}
+
 const SWEEP: Duration = Duration::from_millis(250);
 const SAMPLE: Duration = Duration::from_secs(1);
 
@@ -82,14 +93,8 @@ pub(crate) fn run(
         .ok_or_else(|| error("native executable path is not UTF-8"))?
         .into();
     let catalog = ProfileCatalog::bundled();
-    let version = crate::coding_agent::native_launch_identity(
-        agent,
-        agent.probe_native_version(&executable, clock.now() + Duration::from_secs(3)),
-        catalog,
-    );
-    if let Some(warning) = &version.warning {
-        eprintln!("{warning}");
-    }
+    let version = agent.probe_native_version(&executable, clock.now() + Duration::from_secs(3))?;
+    let profile = director_profile(agent, &version)?;
     let terminal = FileDescriptor::dup(&std::io::stdin())
         .map_err(io_error)?
         .as_file()
@@ -102,18 +107,7 @@ pub(crate) fn run(
         size,
     };
     let session = Session::register(conn, agent)?;
-    let mut director = Director::new(
-        &session,
-        settings,
-        agent,
-        version.native_version.as_deref(),
-        clock.now(),
-    );
-    if director.profile.is_none() {
-        eprintln!(
-            "Director delivery unavailable for this native version. Use cafleet message poll."
-        );
-    }
+    let mut director = Director::new(&session, settings, agent, &version, profile, clock.now());
     let result = (|| {
         let mut relay = Relay::prepare(size, clock.clone())?;
         if let Some(plan) = catalog.composer_plan(agent, ComposerOperation::Prompt) {
@@ -266,7 +260,7 @@ struct Director<'a> {
     settings: &'a Settings,
     agent: CodingAgent,
     catalog: &'a ProfileCatalog,
-    profile: Option<&'a DirectorPty>,
+    profile: &'a DirectorPty,
     detector: Detector,
     binding: Option<Binding>,
     marker: Marker,
@@ -282,18 +276,18 @@ impl<'a> Director<'a> {
         session: &'a Session,
         settings: &'a Settings,
         agent: CodingAgent,
-        version: Option<&str>,
+        version: &str,
+        profile: &'a DirectorPty,
         now: Instant,
     ) -> Self {
         let catalog = ProfileCatalog::bundled();
-        let profile = version.and_then(|v| catalog.director_pty(agent, v));
         Self {
             session,
             settings,
             agent,
             catalog,
             profile,
-            detector: Detector::new(catalog, agent, version),
+            detector: Detector::new(catalog, agent, Some(version)),
             binding: None,
             marker: Marker::new(),
             next_sweep: now,
@@ -377,18 +371,13 @@ impl<'a> Director<'a> {
             self.next_check = self.next_sweep;
             return Ok(());
         };
-        if let Some(profile) = self.profile {
-            self.drive(io, conn, &binding, profile, now, sweep)?;
-        } else {
-            self.reason = "unverified_version";
-            self.next_check = self.next_sweep;
-        }
+        self.drive(io, conn, &binding, now, sweep)?;
         if now >= self.next_sample {
             self.next_sample = now + SAMPLE;
             let screen = io.transport.snapshot();
             let state = match self.reason {
                 "ready" => "ready",
-                "unverified_version" | "storage_unavailable" => "unavailable",
+                "storage_unavailable" => "unavailable",
                 _ => "held",
             };
             if self
@@ -402,8 +391,8 @@ impl<'a> Director<'a> {
                             cols: screen.cols,
                         },
                         minimum: self
-                            .profile
-                            .and_then(|_| self.catalog.composer_minimum(self.agent))
+                            .catalog
+                            .composer_minimum(self.agent)
                             .map(|(rows, cols)| TerminalSize { rows, cols }),
                         state,
                         reason: self.reason,
@@ -424,7 +413,6 @@ impl<'a> Director<'a> {
         io: &mut Relay<impl ByteInput, impl PtyIo, impl Display>,
         conn: &mut Connection,
         binding: &Binding,
-        profile: &DirectorPty,
         now: Instant,
         sweep: bool,
     ) -> Result<()> {
@@ -441,7 +429,7 @@ impl<'a> Director<'a> {
         io.drain(deadline)?;
         let preview = Preview::inspect(
             &self.detector,
-            ComposerSource::Director(profile),
+            ComposerSource::Director(self.profile),
             io.transport.snapshot(),
             self.marker.expected(),
         )?;
@@ -456,7 +444,7 @@ impl<'a> Director<'a> {
             recipient: binding.director_id,
             marker: &mut self.marker,
             plan: &plan,
-            framing: profile.literal_framing(),
+            framing: self.profile.literal_framing(),
             allow_stage: sweep,
             deadline,
         }
@@ -469,7 +457,7 @@ impl<'a> Director<'a> {
                 clock: io.clock.as_ref(),
             },
             &preview,
-            |literal| profile.plain_literal_allowed(literal),
+            |literal| self.profile.plain_literal_allowed(literal),
             |tx| Ok(session.binding(tx)?.as_ref() == Some(binding)),
             || terminate.load(Ordering::Acquire) || resize.load(Ordering::Acquire),
         )?;

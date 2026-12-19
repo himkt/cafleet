@@ -1,11 +1,9 @@
 use crate::broker;
 use crate::cli::emit;
 use crate::cli::resolve_body;
-use crate::cli::shell_word;
 use crate::error::CafleetError;
 use crate::output::format_message;
 use crate::output::format_message_sent;
-use crate::output::format_messages;
 use clap::Args;
 use clap::Subcommand;
 use rusqlite::Connection;
@@ -37,16 +35,7 @@ pub(crate) enum MessageCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Manually consume queued and manual-only messages.
-    Poll {
-        /// Recipient whose inbox is fetched.
-        #[arg(value_name = "MEMBER_ID")]
-        member_id: i64,
-        /// Output in JSON format.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Read the original message body and status without consuming it.
+    /// Read the original message body and PTY write state.
     Show {
         /// Message to fetch.
         #[arg(value_name = "MESSAGE_ID")]
@@ -76,18 +65,6 @@ pub(crate) fn run(conn: &mut Connection, command: MessageCommand) -> Result<(), 
                 || format_message_sent(&message),
             )
         }
-        MessageCommand::Poll { member_id, json } => {
-            let messages = broker::poll_messages(conn, member_id)?;
-            emit(
-                json,
-                || {
-                    serde_json::Value::Array(
-                        messages.iter().map(crate::output::json::message).collect(),
-                    )
-                },
-                || format_messages(&messages),
-            )
-        }
         MessageCommand::Show { message_id, json } => {
             let message = broker::get_message(conn, message_id)?;
             emit(
@@ -96,15 +73,6 @@ pub(crate) fn run(conn: &mut Connection, command: MessageCommand) -> Result<(), 
                 || format_message(&message),
             )
         }
-    }
-}
-
-/// The member's consuming poll, carrying the database URL as one shell word when given.
-pub(crate) fn poll_command(member_id: i64, database_url: Option<&str>) -> String {
-    let command = format!("cafleet message poll {member_id} --json");
-    match database_url {
-        Some(url) => format!("{command} --database-url {}", shell_word(url)),
-        None => command,
     }
 }
 
