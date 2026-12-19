@@ -185,6 +185,7 @@ pub(crate) struct ComposerInspection {
     cursor_known: bool,
     structural_bare_clear: bool,
     notification: Option<NotificationText>,
+    notification_rows_cap: Option<usize>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -243,7 +244,13 @@ impl ComposerInspection {
         let insertion = [leading, literal, trailing].concat();
         let combined = [before, &insertion, after].concat();
         self.live_composer()?
-            .fits_visible_insertion(&insertion, &combined, framing, Headroom::Zero)
+            .fits_visible_insertion(
+                &insertion,
+                &combined,
+                framing,
+                Headroom::Zero,
+                self.notification_rows_cap,
+            )
             .then_some(insertion)
     }
 
@@ -2172,6 +2179,7 @@ impl Detector {
             cursor_known: screen.cursor.is_some(),
             structural_bare_clear: false,
             notification: None,
+            notification_rows_cap: None,
         };
         if inspection.observation.kind != ObservationKind::Unknown
             || inspection.observation.match_evidence == MatchEvidence::Conflicting
@@ -2422,6 +2430,13 @@ impl Detector {
         ) && mode == ComposerMode::Chat
             && screen.cursor.is_some()
             && rows.cursor_inside(editable);
+        if layout == ComposerLayout::OpencodeMini {
+            inspection.notification_rows_cap = editor
+                .live
+                .as_ref()
+                .and_then(|live| live.geometry.window(live.rows))
+                .map(|window| window.saturating_sub(1));
+        }
         let known_start = match layout {
             ComposerLayout::CodexBlankInsets | ComposerLayout::CodexHorizontalRules => {
                 rows.codex_prompt(editable.top)
@@ -2429,7 +2444,11 @@ impl Detector {
                         .any(|row| rows.scroll_arrow(row) == Some("↑"))
             }
             ComposerLayout::ClaudeFrame => !clipped,
-            _ => true,
+            ComposerLayout::OpencodeMini => inspection
+                .notification_rows_cap
+                .is_none_or(|cap| usize::from(editable.bottom - editable.top) <= cap),
+            #[cfg(test)]
+            ComposerLayout::Synthetic => true,
         };
         let extent = NotificationExtent {
             editable,
