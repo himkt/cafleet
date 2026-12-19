@@ -782,7 +782,7 @@ mod tests {
     }
 
     #[test]
-    fn wrapped_replays_submit_once_after_the_latest_resize_repaint_is_quiet() {
+    fn wrapped_replays_submit_on_the_first_verified_resize_repaint() {
         let catalog = ProfileCatalog::bundled();
         let wide = TerminalSize {
             rows: 39,
@@ -823,17 +823,17 @@ mod tests {
                 ("Director", ComposerSource::Director(profile)),
                 ("member", ComposerSource::Member),
             ] {
-                for (kind, split, restore) in [
-                    ("coalesced", false, false),
-                    ("split", true, false),
-                    ("restored before quiet", true, true),
-                ] {
+                for (kind, split) in [("coalesced", false), ("split", true)] {
                     let name = format!("{} {source_name} {kind}", agent.name());
                     let mut replay =
                         Replay::new(agent, version, source, wide, LiteralFraming::Plain);
-                    let (text, _) = replay.step(0, &frame, false);
+                    let (preview, _) = replay.drain(0, &frame);
+                    let text = preview
+                        .inspection
+                        .notification()
+                        .map(|draft| draft.text.as_str());
                     assert!(
-                        text.as_deref().is_some_and(|text| text.starts_with(HEADER)),
+                        text.is_some_and(|text| text.starts_with(HEADER)),
                         "{name}: {text:?}"
                     );
                     assert!(
@@ -842,16 +842,16 @@ mod tests {
                     );
                     replay.resize(narrow);
                     if split {
-                        replay.step(900, b"\x1b[0m", false);
+                        let (text, _) = replay.step(900, b"\x1b[0m", false);
                         assert!(
-                            replay.pty.written.is_empty() && replay.marker.busy(),
-                            "{name}"
+                            text.as_deref().is_some_and(|text| text.starts_with(HEADER)),
+                            "{name}: {text:?}"
                         );
-                        replay.step(999, b"", false);
-                        assert!(
-                            replay.pty.written.is_empty() && replay.marker.busy(),
-                            "{name}"
-                        );
+                        assert_eq!(replay.pty.written, replay.plan.submit(), "{name}");
+                        assert!(replay.marker.busy(), "{name}");
+                        replay.step(50, b"", false);
+                        assert_eq!(replay.pty.written, replay.plan.submit(), "{name}");
+                        assert!(replay.marker.busy(), "{name}");
                     }
                     let repaint_advance = if split { 0 } else { 900 };
                     let (text, _) = replay.step(repaint_advance, &resized, false);
@@ -859,23 +859,6 @@ mod tests {
                         text.as_deref().is_some_and(|text| text.starts_with(HEADER)),
                         "{name}: {text:?}"
                     );
-                    assert!(
-                        replay.pty.written.is_empty() && replay.marker.busy(),
-                        "{name}"
-                    );
-                    replay.step(999, b"", false);
-                    assert!(replay.pty.written.is_empty(), "{name}");
-                    if restore {
-                        replay.resize(wide);
-                        let (text, _) = replay.step(1, &frame, false);
-                        assert!(
-                            text.as_deref().is_some_and(|text| text.starts_with(HEADER)),
-                            "{name}: {text:?}"
-                        );
-                        replay.step(999, b"", false);
-                        assert!(replay.pty.written.is_empty(), "{name}");
-                    }
-                    replay.step(1, b"", false);
                     assert_eq!(replay.pty.written, replay.plan.submit(), "{name}");
                     replay.step(2000, b"", false);
                     assert_eq!(replay.pty.written, replay.plan.submit(), "{name}");
@@ -930,9 +913,9 @@ mod tests {
             ] {
                 let name = format!("{} {role}", agent.name());
                 let mut replay = Replay::new(agent, version, source, wide, LiteralFraming::Plain);
-                replay.step(0, &frame, false);
+                replay.drain(0, &frame);
                 replay.resize(narrow);
-                replay.step(500, b"\x1b[0m", false);
+                replay.drain(500, b"\x1b[0m");
                 let (row, col) = replay.transport.snapshot().cursor.expect("painted cursor");
                 let tail_col = HEADER.len() + 4;
                 let update = format!("\x1b[{first_row};{tail_col}HX\x1b[{};{}H", row + 1, col + 1);
@@ -947,9 +930,6 @@ mod tests {
                     "{name}: {visible:?}"
                 );
                 replay.deliver(&preview, deadline, false);
-                replay.step(999, b"", false);
-                assert!(replay.pty.written.is_empty(), "{name}");
-                replay.step(1, b"", false);
                 assert_eq!(replay.pty.written, replay.plan.submit(), "{name}");
                 replay.step(1000, b"", false);
                 assert_eq!(replay.pty.written, replay.plan.submit(), "{name}");
@@ -958,7 +938,7 @@ mod tests {
     }
 
     #[test]
-    fn resize_release_requires_fresh_quiet_after_eligibility_loss_or_recovered_gap() {
+    fn resize_release_uses_the_first_eligible_empty_frame_after_a_hold() {
         let wide = TerminalSize {
             rows: 39,
             cols: 120,
@@ -975,22 +955,14 @@ mod tests {
         .concat();
         let empty = codex_composer_frame(narrow, "");
 
-        for (name, stopped_bytes, halted, gap_count, reason) in [
+        for (name, stopped_bytes, halted, reason) in [
             (
                 "paste disabled",
                 b"\x1b[?2004l".as_slice(),
                 false,
-                0,
                 "paste_disabled",
             ),
-            ("turn halted", b"".as_slice(), true, 0, "draining"),
-            (
-                "recovered observation gap",
-                b"".as_slice(),
-                false,
-                1,
-                "composer_busy",
-            ),
+            ("turn halted", b"".as_slice(), true, "draining"),
         ] {
             let mut replay = Replay::new(
                 CodingAgent::Codex,
@@ -1004,29 +976,13 @@ mod tests {
                 Some(literal),
                 "{name}"
             );
-            replay.step(1000, b"", false);
             assert_eq!(replay.pty.written, replay.plan.submit(), "{name}");
             replay.resize(narrow);
-            assert_eq!(
-                replay.step(0, &empty, false).0.as_deref(),
-                Some(""),
-                "{name}"
-            );
-            replay.step(999, b"", false);
+            let held_frame = [empty.as_slice(), stopped_bytes].concat();
+            assert_eq!(replay.step(50, &held_frame, halted).1, reason, "{name}");
             assert!(replay.marker.busy(), "{name}");
-
-            replay.observer.gap_count = gap_count;
-            assert_eq!(replay.step(1, stopped_bytes, halted).1, reason, "{name}");
-            assert!(replay.marker.busy(), "{name}");
-            if gap_count == 0 {
-                replay.step(2000, b"", halted);
-                assert!(replay.marker.busy(), "{name}");
-                replay.step(0, b"\x1b[?2004h", false);
-                assert!(replay.marker.busy(), "{name}");
-            }
-            replay.step(999, b"", false);
-            assert!(replay.marker.busy(), "{name}");
-            replay.step(1, b"", false);
+            replay.observer.gap_count = 1;
+            replay.step(50, b"\x1b[?2004h", false);
             assert!(!replay.marker.busy(), "{name}");
             assert_eq!(replay.pty.written, replay.plan.submit(), "{name}");
         }
@@ -1052,20 +1008,23 @@ mod tests {
         );
         replay.resize(narrow);
         let frame = codex_composer_frame(narrow, literal);
-        assert_eq!(replay.step(0, &frame, false).0.as_deref(), Some(literal));
-        let (preview, deadline) = replay.drain(1000, b"");
+        let (preview, deadline) = replay.drain(0, &frame);
+        assert_eq!(
+            preview
+                .inspection
+                .notification()
+                .map(|draft| draft.text.as_str()),
+            Some(literal)
+        );
         replay.outer.chunks.push_back(b"x".to_vec());
         replay.deliver(&preview, deadline, false);
         assert!(replay.pty.written.is_empty());
         assert!(replay.marker.busy());
         replay.step(0, b"", false);
         assert_eq!(replay.pty.written, b"x");
-        replay.step(1000, b"", false);
+        replay.step(50, b"", false);
         assert_eq!(replay.pty.written, b"x");
         replay.step(0, &frame, false);
-        replay.step(999, b"", false);
-        assert_eq!(replay.pty.written, b"x");
-        replay.step(1, b"", false);
         assert_eq!(
             replay.pty.written,
             [b"x".as_slice(), replay.plan.submit()].concat()
@@ -1172,7 +1131,7 @@ mod tests {
         let catalog = ProfileCatalog::bundled();
         let profile = catalog.director_profile(CodingAgent::Opencode).unwrap();
         for (name, start, quiet_ms) in [
-            ("matching header", HEADER, 1000),
+            ("matching header", HEADER, 0),
             ("different draft", "visible continuation", 600_000),
         ] {
             let first = format!("{start}{}", " tail".repeat((116 - start.len()) / 5));
@@ -1209,16 +1168,18 @@ mod tests {
                     .editable;
                 assert_eq!(region.bottom - region.top, 6, "{role}: {name}");
                 replay.deliver(&preview, deadline, false);
-                replay.step(quiet_ms, b"", false);
+                replay.step(600_000, b"", false);
                 replay.step(50, b"", false);
                 assert!(replay.pty.written.is_empty(), "{role}: {name}");
                 assert!(replay.marker.busy(), "{role}: {name}");
 
                 let (text, _) = replay.step(0, &verified, false);
                 assert_eq!(text.as_deref(), Some(start), "{role}: {name}");
-                replay.step(quiet_ms - 1, b"", false);
-                assert!(replay.pty.written.is_empty(), "{role}: {name}");
-                replay.step(1, b"", false);
+                if quiet_ms > 0 {
+                    replay.step(quiet_ms - 1, b"", false);
+                    assert!(replay.pty.written.is_empty(), "{role}: {name}");
+                    replay.step(1, b"", false);
+                }
                 assert_eq!(replay.pty.written, replay.plan.submit(), "{role}: {name}");
             }
         }
@@ -1357,9 +1318,6 @@ mod tests {
                 LiteralFraming::Plain,
             );
             occupied.step(0, &frame, false);
-            occupied.step(999, b"", false);
-            assert!(occupied.pty.written.is_empty(), "{role}");
-            occupied.step(1, b"", false);
             assert_eq!(occupied.pty.written, occupied.plan.submit(), "{role}");
             occupied.step(600_001, b"", false);
             assert_eq!(occupied.pty.written, occupied.plan.submit(), "{role}");
@@ -1367,7 +1325,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_size_at_the_final_write_check_preserves_the_quiet_interval() {
+    fn duplicate_size_at_the_final_write_check_preserves_eligibility() {
         let wide = TerminalSize {
             rows: 39,
             cols: 120,
@@ -1390,8 +1348,7 @@ mod tests {
                 LiteralFraming::Plain,
             );
             replay.resize(narrow);
-            replay.step(0, &codex_composer_frame(narrow, HEADER), false);
-            let (preview, deadline) = replay.drain(1000, b"");
+            let (preview, deadline) = replay.drain(0, &codex_composer_frame(narrow, HEADER));
             replay.deliver_with_validation(&preview, deadline, false, |pending| {
                 pending.set(true);
                 Ok(true)
