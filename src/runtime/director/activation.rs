@@ -518,6 +518,74 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_capture_waits_for_fresh_child_output_after_manual_input_or_resize() {
+        use super::{Relay, SnapshotRequest};
+        use crate::runtime::TerminalSize;
+        use crate::runtime::service::test_support::scenario::codex_composer_frame;
+        use crate::runtime::test_support::virtual_clock;
+        use crate::runtime::transport::test_support::{FakeDisplay, FakeInput, FakePty};
+        use crate::time::Clock;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let initial_size = TerminalSize {
+            rows: 40,
+            cols: 120,
+        };
+        let resized = TerminalSize {
+            cols: 128,
+            ..initial_size
+        };
+        for (name, manual_key, size) in [
+            ("forwarded manual key", Some(b"/"), initial_size),
+            ("applied resize", None, resized),
+        ] {
+            let clock = virtual_clock();
+            let initial = codex_composer_frame(initial_size, "");
+            let mut relay = Relay::new(
+                initial_size,
+                clock.clone(),
+                (FakeInput::default(), FakeDisplay::default()),
+                FakePty::new(&initial, 128),
+            )
+            .unwrap();
+            let (reply, _response) = mpsc::channel();
+            let request = SnapshotRequest {
+                deadline: Deadline::until(clock.now() + Duration::from_secs(1)),
+                reply,
+            };
+
+            let original = request.capture(&mut relay).unwrap();
+            assert!(original.view().contents().contains("Ask Codex"), "{name}");
+            if let Some(key) = manual_key {
+                relay.terminal.0.chunks.push_back(key.to_vec());
+            } else {
+                relay.transport.resize(&mut relay.pty, size).unwrap();
+            }
+
+            let stale = request.capture(&mut relay);
+            if let Some(key) = manual_key {
+                assert_eq!(relay.pty.written, key, "{name}");
+            } else {
+                assert_eq!(relay.pty.sizes, [size], "{name}");
+            }
+            assert!(
+                stale.is_err(),
+                "{name}: the previous composer still qualified before the child repainted"
+            );
+
+            let fresh = codex_composer_frame(size, "fresh editor text");
+            relay.pty.output.chunks.push_back(fresh);
+            let current = request.capture(&mut relay).unwrap();
+            assert_eq!(current.cols, size.cols, "{name}");
+            assert!(
+                current.view().contents().contains("fresh editor text"),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn database_verification_accepts_the_open_file_and_its_canonical_alias() {
         let dir = tempfile::tempdir().unwrap();
         let conn = initialized_file_conn(&dir);
@@ -700,5 +768,16 @@ mod tests {
             let result = verify_descendant(&caller::walk(&table), &table, child, deadline);
             assert_eq!(result.is_ok(), accepted, "{name}: {result:?}");
         }
+    }
+
+    #[test]
+    fn expired_worker_reply_retains_the_naming_attempt_diagnostic() {
+        let (mut worker, _caller) = std::os::unix::net::UnixStream::pair().unwrap();
+        let diagnostic = "fleet create naming attempt: fleet_id=7 backend=tmux window_id=\"@4\"; the terminal name may have changed. Inspect 'cafleet fleet list'.";
+        let result = Err(crate::error::CafleetError::DeadlineExceeded.with_diagnostic(diagnostic));
+        let error = super::reply(&mut worker, result, Deadline::until(Instant::now()))
+            .expect_err("an expired worker reply must report the undelivered refusal");
+        let message = error.message();
+        assert!(message.contains(diagnostic), "{message}");
     }
 }
