@@ -445,6 +445,28 @@ mod tests {
     }
 
     #[test]
+    fn spawn_resolves_slash_paths_against_the_child_directory_and_bare_names_on_path() {
+        for (case, executable, directory, path, expected) in [
+            ("relative executable path", "bin/sh", "/", "/dev", Some(29)),
+            ("missing relative executable", "bin/sh", "/dev", "/", None),
+            ("bare command name", "sh", "/dev", "/bin", Some(29)),
+        ] {
+            let mut command = Command::new(executable);
+            command.args(["-c", "exit 29"]);
+            command.current_dir(directory);
+            command.env("PATH", path);
+            let mut pty = Pty::prepare(SIZE).unwrap();
+            match pty.spawn(&command) {
+                Ok(child) => {
+                    let actual = reap(&mut OwnedChild(child));
+                    assert_eq!(Some(actual), expected.map(Exit::Code), "{case}");
+                }
+                Err(cause) => assert_eq!(expected, None, "{case}: {cause}"),
+            }
+        }
+    }
+
+    #[test]
     fn spawn_rejects_an_invalid_working_directory_before_consuming_the_slave() {
         let missing = std::env::current_exe().unwrap().join("not-a-directory");
         let mut invalid = shell("exit 99");
