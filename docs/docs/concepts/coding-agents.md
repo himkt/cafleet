@@ -17,7 +17,7 @@ Check [Role eligibility](https://github.com/himkt/cafleet/blob/main/SPEC.md#role
 
 ## Director requirements
 
-[Launch and register](director.md#launch-and-register) with the frontend and exact native version declared by the bundled `director_pty` profile.
+[Launch and register](director.md#launch-and-register) with the frontend and exact native version listed in the [PTY delivery requirements](https://github.com/himkt/cafleet/blob/main/SPEC.md#pty-delivery-requirement).
 
 | Backend | Preview during a running turn | Goal |
 |---|---|---|
@@ -41,7 +41,7 @@ See [launch policy](https://github.com/himkt/cafleet/blob/main/SPEC.md#launch-po
 
 [Member eligibility](https://github.com/himkt/cafleet/blob/main/SPEC.md#role-requirements) requires automatic detection and request-bound allow and deny for every default-mode approval form within documented layouts. The Director handles recognized forms as [runtime events](members.md#consume-a-runtime-event). Answer clipped or unrecognized forms in the member pane.
 
-The same member profile applies across native versions, even if the version probe fails. Detection, answering and composer support are independent. With `coverage=unknown` from a missing profile, use manual input and check [prompt and command fallback](members.md#explicit-prompts-and-commands).
+Member behavior follows the backend across native versions, even if the version probe fails. Detection, answering and composer support are independent. With `coverage=unknown`, use manual input and check [prompt and command fallback](members.md#explicit-prompts-and-commands).
 
 ## cafleet usage from a member pane
 
@@ -73,7 +73,7 @@ Evidence of insufficient capability can trigger a replacement with a strictly st
 
 Compare [backend capabilities](https://github.com/himkt/cafleet/blob/main/SPEC.md#backend-capabilities) for reasoning effort and sandbox isolation. See [Pane layout](members.md#pane-layout) to identify members by pane title or label.
 
-The backend's measured framing and plain-input limit determine which [preview forms](members.md#pane-size) are eligible. The [bundled profile contract](https://github.com/himkt/cafleet/blob/main/SPEC.md#bundled-profiles-and-native-screen-fixtures) owns the measured values.
+The backend's measured framing and plain-input limit determine which [preview forms](members.md#pane-size) are eligible. The [measured submission plans](https://github.com/himkt/cafleet/blob/main/SPEC.md#measured-submission-plans-and-settle-intervals) owns the measured values.
 
 ## Backend configuration
 

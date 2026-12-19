@@ -1,7 +1,7 @@
 # Move terminal behavior into the coding agent backends
 
-**Status**: Approved
-**Progress**: 0/9 tasks complete
+**Status**: In Progress
+**Progress**: 2/9 tasks complete
 **Last Updated**: 2026-12-19
 
 ## Overview
@@ -13,7 +13,7 @@ Each backend has one embedded profile, and Rust already identifies its native ed
 - [ ] Every registered backend implements its terminal behavior directly in Rust. The ordinary release build excludes native recordings from its inputs and executable when the screen tree is present, and a clean release build succeeds with the tree absent.
 - [ ] Every screen in the migration baseline replays with its original expected results. Every existing citation and native measurement passes against the new implementation.
 - [ ] The same terminal traces yield the same input bytes, timing decisions, events and receipts. Existing databases and clients continue to use `method=profile`.
-- [ ] A reimplementer can determine each backend's behavior from the release specification and assets without consulting Rust.
+- [x] A reimplementer can determine each backend's behavior from the release specification and assets without consulting Rust.
 
 ---
 
@@ -64,8 +64,8 @@ Reject duplicate JSON keys, duplicate screen IDs across files, wrong backend ide
 
 ### Step 1: Establish the contract and baseline
 
-- [ ] Update SPEC first, then the affected site pages, README references, bundled skills and project rules in [maintenance order](../../.claude/rules/documentation-maintenance.md). Fix links to replaced sections. <!-- completed: -->
-- [ ] Extract the screen files and citations mechanically. Compare both against the original data by backend and subject before removing the source. Record the baseline revision, replay results and release binary size. <!-- completed: -->
+- [x] Update SPEC first, then the affected site pages, README references, bundled skills and project rules in [maintenance order](../../.claude/rules/documentation-maintenance.md). Fix links to replaced sections. <!-- completed: 2026-12-19T12:15 -->
+- [x] Extract the screen files and citations mechanically. Compare both against the original data by backend and subject before removing the source. Record the baseline revision, replay results and release binary size. <!-- completed: 2026-12-19T12:10 -->
 
 ### Step 2: Port behavior with parity checks
 
@@ -82,3 +82,9 @@ Reject duplicate JSON keys, duplicate screen IDs across files, wrong backend ide
 
 - [ ] Run `mise //:test`, `mise //:typecheck`, `mise //:lint` and `mise //docs:build`. With the screen tree present, run `mise //:build`. Verify that release build dependencies and generated embed tables exclude the screen tree, and inspect `target/release/cafleet` for the absence of recording-only screen IDs. Repeat `mise //:build` with an empty build output directory and the screen tree absent in a disposable checkout. Record the binary sizes under the same toolchain and flags. <!-- completed: -->
 - [ ] Repeat the [backend acceptance checks](../../docs/docs/contributing.md#extend-a-coding-agent-backend) for both roles on tmux and herdr. Record versions, configuration, geometry, notification receipt, explicit delivery and permission outcomes here. Mark unavailable cases as unverified. <!-- completed: -->
+
+## Verification notes
+
+At `1111a8723091f48fbd1b7bcf97fe0ba34867f869`, `mise //:build` produced a 14,926,320-byte release executable. The bundled catalog replay passed. Extraction preserved all 733 distinct screen IDs, their complete JSON values and 50 ordered citation lists. The baseline workspace run failed in `live_receipt_cli_reconciles_real_exec_history_and_preserves_repeat_evidence` at the pane lock acquisition. The isolated rerun passed.
+
+The baseline rerun with `mise //:test -- -- --test-threads=4` passed 1,604 tests with 13 ignored subprocess entry points. The release specification covers every migrated observation and answer ID. The executable database schema is unchanged.
