@@ -1869,6 +1869,62 @@ mod tests {
         );
     }
 
+    #[test]
+    fn duplicate_pane_sizes_preserve_screen_and_manual_submit_evidence() {
+        let initial = TerminalSize { rows: 20, cols: 80 };
+        let narrow = TerminalSize { rows: 20, cols: 65 };
+        let mut transport = Transport::new(
+            initial,
+            TransportLimits {
+                input_bytes: 1024,
+                display_bytes: 1024,
+                bytes_per_tick: 128,
+            },
+            crate::runtime::test_support::virtual_clock(),
+        )
+        .unwrap();
+        transport.set_preview_submit(b"\r");
+        let mut pty = FakePty::new(b"original draft", 128);
+        one_tick(&mut transport, &mut FakeInput::default(), &mut pty);
+        let initial_sequence = transport.screen_seq();
+        let initial_resize = transport.resize_generation();
+        transport.resize(&mut pty, initial).unwrap();
+        assert_eq!(transport.screen_seq(), initial_sequence);
+        assert_eq!(transport.resize_generation(), initial_resize);
+        assert!(transport.preview_screen_current());
+        assert!(pty.sizes.is_empty());
+
+        transport.resize(&mut pty, narrow).unwrap();
+        assert!(transport.screen_seq() > initial_sequence);
+        assert!(transport.resize_generation() > initial_resize);
+        assert!(!transport.preview_screen_current());
+        pty.output
+            .chunks
+            .push_back(b"\x1b[2J\x1b[Hcurrent draft".to_vec());
+        one_tick(&mut transport, &mut FakeInput::default(), &mut pty);
+        let repainted = transport.screen_seq();
+        let resize = transport.resize_generation();
+        let proof = Arc::new(());
+        transport.verify_preview_chat(repainted, &proof);
+
+        transport.resize(&mut pty, narrow).unwrap();
+        transport.resize(&mut pty, narrow).unwrap();
+        assert_eq!(pty.sizes, [narrow]);
+        assert_eq!(transport.screen_seq(), repainted);
+        assert_eq!(transport.resize_generation(), resize);
+        assert!(transport.preview_screen_current());
+        one_tick(&mut transport, &mut FakeInput::new(b"\r", 128), &mut pty);
+        assert_eq!(pty.written, b"\r");
+        assert_eq!(transport.verified_manual_submit(), Some((1, repainted)));
+        assert!(!transport.preview_screen_current());
+
+        transport.resize(&mut pty, initial).unwrap();
+        pty.output.chunks.push_back(b"\x1b[2J\x1b[H".to_vec());
+        one_tick(&mut transport, &mut FakeInput::default(), &mut pty);
+        assert!(transport.preview_screen_current());
+        assert_eq!(transport.verified_manual_submit(), Some((1, repainted)));
+    }
+
     mod capture_replay {
         use crate::multiplexer::ScreenCapture;
         use crate::runtime::transport::*;

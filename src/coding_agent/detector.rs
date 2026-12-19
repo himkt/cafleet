@@ -3453,6 +3453,143 @@ mod tests {
         }
 
         #[test]
+        fn codex_notification_insertion_obeys_native_caret_and_line_boundaries() {
+            use super::super::{ComposerContext, ComposerPhase, ComposerSource};
+            use crate::coding_agent::catalog::ComposerOperation;
+
+            let catalog = ProfileCatalog::bundled();
+            let detector = Detector::new(catalog, CodingAgent::Codex, Some("0.177.3"));
+            let profile = catalog.director_profile(CodingAgent::Codex).unwrap();
+            let literal = "[cafleet #42 from #2]";
+            let mut rows = vec![String::new(); 44];
+            rows[43] = codex_footer();
+            for (name, draft, cursor, expected) in [
+                ("start", "abc", 2, Some("[cafleet #42 from #2] ")),
+                ("middle", "abc", 3, Some(" [cafleet #42 from #2] ")),
+                ("end", "abc", 5, Some(" [cafleet #42 from #2]")),
+                ("after wide text", "猫", 4, Some(" [cafleet #42 from #2]")),
+                ("inside a wide cell", "猫", 3, None),
+                (
+                    "start of empty chat",
+                    "\x1b[2mAsk Codex\x1b[0m",
+                    2,
+                    Some(literal),
+                ),
+            ] {
+                rows[41] = format!("\x1b[1m›\x1b[0m {draft}");
+                let screen = replay(&rows, 44, 0, Some((41, cursor)), Some(true));
+                for (role, source) in [
+                    ("Director", ComposerSource::Director(profile)),
+                    ("member", ComposerSource::Member),
+                ] {
+                    let inspection = detector
+                        .inspect_composer(
+                            &screen,
+                            ComposerContext {
+                                source,
+                                phase: ComposerPhase::Admission,
+                                operation: ComposerOperation::Prompt,
+                                fit_cols: screen.cols,
+                                expected: None,
+                            },
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        inspection
+                            .insertion(literal, LiteralFraming::Plain)
+                            .as_deref(),
+                        expected,
+                        "{role}: {name}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn codex_notification_start_requires_visible_noncommand_chat_evidence() {
+            use super::super::{ComposerContext, ComposerPhase, ComposerSource};
+            use crate::coding_agent::catalog::ComposerOperation;
+
+            let catalog = ProfileCatalog::bundled();
+            let detector = Detector::new(catalog, CodingAgent::Codex, Some("0.177.3"));
+            let profile = catalog.director_profile(CodingAgent::Codex).unwrap();
+            let mut rows = vec![String::new(); 44];
+            rows[43] = codex_footer();
+            for (name, prefix, draft, cursor, gutter, expected) in [
+                (
+                    "clipped tail",
+                    "›",
+                    "[cafleet #42 from #2] short",
+                    29,
+                    Some('↓'),
+                    Some(false),
+                ),
+                ("unknown start", " ", "continuation", 14, Some('↑'), None),
+                (
+                    "whitespace before clipped text",
+                    "›",
+                    "   ",
+                    5,
+                    Some('↓'),
+                    None,
+                ),
+                ("slash after spaces", "›", "   /status", 12, None, None),
+                ("bang after spaces", "›", "   !echo", 10, None, None),
+                (
+                    "ordinary chat after spaces",
+                    "›",
+                    "   ordinary",
+                    13,
+                    None,
+                    Some(true),
+                ),
+            ] {
+                let left = format!("\x1b[1m{prefix}\x1b[0m {draft}");
+                rows[41] = if let Some(arrow) = gutter {
+                    let padding = 117 - draft.len();
+                    format!("{left}{:padding$}\x1b[2m{arrow}\x1b[0m", "")
+                } else {
+                    left
+                };
+                let screen = replay(&rows, 44, 0, Some((41, cursor)), Some(true));
+                for (role, source) in [
+                    ("Director", ComposerSource::Director(profile)),
+                    ("member", ComposerSource::Member),
+                ] {
+                    for phase in [ComposerPhase::Admission, ComposerPhase::PreSubmit] {
+                        let inspection = detector
+                            .inspect_composer(
+                                &screen,
+                                ComposerContext {
+                                    source,
+                                    phase,
+                                    operation: ComposerOperation::Prompt,
+                                    fit_cols: screen.cols,
+                                    expected: None,
+                                },
+                            )
+                            .unwrap();
+                        assert_eq!(
+                            inspection.notification().map(|draft| draft.complete),
+                            expected,
+                            "{role}: {name}"
+                        );
+                        if let Some(notification) = inspection.notification() {
+                            assert_eq!(notification.text, draft, "{role}: {name}");
+                        }
+                        assert_eq!(
+                            inspection
+                                .insertion("sample", LiteralFraming::Plain)
+                                .is_some(),
+                            expected == Some(true),
+                            "{role}: {name}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
         fn codex_event_wraps_preserve_punctuation_without_inventing_spaces() {
             use super::super::{ComposerContext, ComposerPhase, ComposerSource, ExpectedComposer};
             use crate::coding_agent::catalog::{CompareOutcome, ComposerOperation};
