@@ -982,9 +982,9 @@ Use §6.4 CLI diagnostic encoding for error streams and prefixes. Input errors u
 | `setup` | A missing parent directory of the database path cannot be created (§6.3 `cafleet setup`) | `Error: cannot create <dir>: <io error>` | 1 |
 | `setup` | Initializing the schema fails (§6.3 `cafleet setup`) | `Error: database initialization failed: <cause>` | 1 |
 | `setup` | The operating system cannot report the running executable's path for an extension's executable record (§6.3 Asset installation) | `failed to install extension into <record>: cannot resolve the running cafleet: <io error>`, `<record>` being the executable record path | 1 |
-| (any command with output) | Broken stdout pipe (§6.4 CLI diagnostic encoding) | No diagnostic for the pipe itself | The command's own result |
-| (any command with output) | Writing stdout fails with any other error | `Error: failed to write output: <cause>` | 1 |
-| `doctor` | Any check has status `error`, even if the report encounters a broken pipe | `Error: doctor found errors` | 1 |
+| (any command with output) | The stdout writer reports a broken pipe (§6.4 CLI diagnostic encoding) | No diagnostic for the pipe itself | The command's own result |
+| (any command with output) | The stdout writer reports any other error | `Error: failed to write output: <cause>` | 1 |
+| `doctor` | Any check has status `error` and the stdout writer reports success or a broken pipe | `Error: doctor found errors` | 1 |
 | `input reconcile` | The pinned input has no recorded placement (a deregistered member; a deleted fleet's input fails the Director-only guard first), so no live runner can synchronize the receipt; the receipt stays uncertain (§6.9 Durable input receipts and settlement) | `Error: receipt reconciliation requires the member's live runner; the input stays uncertain` | 1 |
 | (runner queue housekeeping) | A queued receipt is no longer `ready`; the runner fences ordinary input (§6.9 Queue housekeeping) | `queued input INPUT_ID changed to STATE outside the runner queue` | — |
 | `member prompt` / `member exec` | Above the plain-input limit and profile framing is `plain`; CAUSE in the command's pre-write error | `the input is N UNIT, above the BACKEND plain-input limit of MAX UNIT, and the BACKEND profile has no bracketed-paste delivery` | 1 |
@@ -1068,7 +1068,7 @@ A body of at most 200 Unicode scalars renders unchanged. For a longer body, rend
 
 #### CLI diagnostic encoding
 
-Write diagnostics to stderr in both output modes. Prefix the first application-error line with `Error: `. Parse errors use §6.3 CLI parse rules. A structured held, rejected or uncertain permission reply prints its result to stdout first (§6.3 Permission commands). A broken pipe stops the stdout write and preserves the command's result and independent stderr diagnostics. If any check has status `error`, `doctor` still prints its failure summary to stderr after attempting the report and exits 1. Other stdout write failures exit 1 with the output diagnostic (§6.3 Error Messages).
+Write diagnostics to stderr in both output modes. Prefix the first application-error line with `Error: `. Parse errors use §6.3 CLI parse rules. A structured held, rejected or uncertain permission reply prints its result to stdout first (§6.3 Permission commands). When the stdout writer reports success or a broken pipe, preserve the command's result and independent stderr diagnostics. A broken pipe ends the write silently. In either case, if any check has status `error`, `doctor` prints its failure summary to stderr after attempting the report and exits 1. Any other error reported by the stdout writer causes exit 1 with the output diagnostic (§6.3 Error Messages).
 
 In a doctor text row, replace LF in the detail with `\n` and CR with `\r`. For command hints that include `--database-url SHELL_WORD`, insert the URL verbatim when every character is an ASCII alphanumeric or one of `_./:~@%+=,-`. Otherwise quote it with single quotes and replace each internal apostrophe with `'\''`.
 
