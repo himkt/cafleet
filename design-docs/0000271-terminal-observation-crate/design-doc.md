@@ -1,7 +1,7 @@
 # Extract terminal observation into a Rust crate
 
 **Status**: In Progress
-**Progress**: 5/12 tasks complete
+**Progress**: 8/12 tasks complete
 **Last Updated**: 2026-12-19
 
 ## Overview
@@ -209,9 +209,9 @@ Run Clippy over all targets of the root package with a scoped configuration that
 
 ### Step 3: Share Unix PTY and terminal primitives
 
-- [ ] Move PTY preparation, literal spawn, descriptor I/O, resize, close and exact reap into the crate. Preserve CAFleet process supervision. Test default working directory outside home, missing working directory before spawn, close before reap, and capture of code or signal. <!-- completed: -->
-- [ ] Move attached terminal operations into the crate. Preserve both startup sequences and restore state in reverse order, with coverage for aliased streams, partial setup and explicit restore. <!-- completed: -->
-- [ ] Migrate production terminal call sites and move fixture operations behind the private dev-dependency. Verify zero-size injection and remove direct root terminal dependencies and dependency features. <!-- completed: -->
+- [x] Move PTY preparation, literal spawn, descriptor I/O, resize, close and exact reap into the crate. Preserve CAFleet process supervision. Test default working directory outside home, missing working directory before spawn, close before reap, and capture of code or signal. <!-- completed: 2026-12-19T16:53 -->
+- [x] Move attached terminal operations into the crate. Preserve both startup sequences and restore state in reverse order, with coverage for aliased streams, partial setup and explicit restore. <!-- completed: 2026-12-19T16:53 -->
+- [x] Migrate production terminal call sites and move fixture operations behind the private dev-dependency. Verify zero-size injection and remove direct root terminal dependencies and dependency features. <!-- completed: 2026-12-19T16:53 -->
 
 ### Step 4: Provide and verify standalone sessions
 

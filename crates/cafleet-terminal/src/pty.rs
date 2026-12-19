@@ -1,3 +1,241 @@
+use std::ffi::{OsStr, OsString};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::ExitStatusExt;
+use std::path::PathBuf;
+
+use filedescriptor::FileDescriptor;
+use portable_pty::{CommandBuilder, MasterPty, PtySize, SlavePty, native_pty_system};
+
+use crate::Size;
+
+pub type PtyError = io::Error;
+
+pub struct Command {
+    executable: OsString,
+    arguments: Vec<OsString>,
+    directory: Option<PathBuf>,
+    environment: Vec<(OsString, OsString)>,
+}
+
+impl Command {
+    pub fn new(executable: impl Into<OsString>) -> Self {
+        Self {
+            executable: executable.into(),
+            arguments: Vec::new(),
+            directory: None,
+            environment: Vec::new(),
+        }
+    }
+
+    pub fn args<T: Into<OsString>>(&mut self, args: impl IntoIterator<Item = T>) -> &mut Self {
+        self.arguments.extend(args.into_iter().map(Into::into));
+        self
+    }
+
+    pub fn current_dir(&mut self, directory: impl Into<PathBuf>) -> &mut Self {
+        self.directory = Some(directory.into());
+        self
+    }
+
+    pub fn env(&mut self, name: impl Into<OsString>, value: impl Into<OsString>) -> &mut Self {
+        self.environment.push((name.into(), value.into()));
+        self
+    }
+
+    fn builder(&self) -> io::Result<CommandBuilder> {
+        fn validate(value: &OsStr) -> io::Result<()> {
+            if value.as_bytes().contains(&0) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "command field contains a NUL",
+                ));
+            }
+            Ok(())
+        }
+
+        if self.executable.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "command requires an executable",
+            ));
+        }
+        validate(&self.executable)?;
+        let directory = match &self.directory {
+            Some(path) if path.is_absolute() => path.clone(),
+            Some(path) => std::env::current_dir()?.join(path),
+            None => std::env::current_dir()?,
+        };
+        validate(directory.as_os_str())?;
+        if !directory.metadata()?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                format!(
+                    "command working directory is not a directory: {}",
+                    directory.display()
+                ),
+            ));
+        }
+        let mut builder = CommandBuilder::new(&self.executable);
+        for argument in &self.arguments {
+            validate(argument)?;
+            builder.arg(argument);
+        }
+        for (name, value) in &self.environment {
+            validate(name)?;
+            validate(value)?;
+            if name.is_empty() || name.as_bytes().contains(&b'=') {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid environment variable name",
+                ));
+            }
+            builder.env(name, value);
+        }
+        builder.cwd(directory);
+        Ok(builder)
+    }
+}
+
+struct MasterFd(RawFd);
+
+impl AsRawFd for MasterFd {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0
+    }
+}
+
+struct Endpoint {
+    master: Box<dyn MasterPty + Send>,
+    slave: Option<Box<dyn SlavePty + Send>>,
+    io: FileDescriptor,
+}
+
+pub struct Pty {
+    endpoint: Option<Endpoint>,
+}
+
+impl Pty {
+    pub fn prepare(size: Size) -> Result<Self, PtyError> {
+        let pair = native_pty_system()
+            .openpty(pty_size(size)?)
+            .map_err(io::Error::other)?;
+        let descriptor = pair
+            .master
+            .as_raw_fd()
+            .expect("Unix PTY exposes a master descriptor");
+        let mut io = FileDescriptor::dup(&MasterFd(descriptor)).map_err(io::Error::other)?;
+        io.set_non_blocking(true).map_err(io::Error::other)?;
+        Ok(Self {
+            endpoint: Some(Endpoint {
+                master: pair.master,
+                slave: Some(pair.slave),
+                io,
+            }),
+        })
+    }
+
+    pub fn spawn(&mut self, command: &Command) -> Result<PtyChild, PtyError> {
+        let endpoint = self.endpoint.as_mut().ok_or_else(closed)?;
+        let slave = endpoint.slave.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "the PTY already spawned a child",
+            )
+        })?;
+        let child: Box<dyn portable_pty::Child> = slave
+            .spawn_command(command.builder()?)
+            .map_err(io::Error::other)?;
+        endpoint.slave = None;
+        let child = child
+            .downcast::<std::process::Child>()
+            .unwrap_or_else(|_| panic!("the Unix portable-pty backend returns a standard child"));
+        Ok(PtyChild {
+            child: *child,
+            exit: None,
+        })
+    }
+
+    pub fn try_read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let Some(endpoint) = self.endpoint.as_mut() else {
+            return Ok(0);
+        };
+        match endpoint.io.read(bytes) {
+            Err(cause) if cause.raw_os_error() == Some(nix::libc::EIO) => Ok(0),
+            result => result,
+        }
+    }
+
+    pub fn try_write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.endpoint.as_mut().ok_or_else(closed)?.io.write(bytes)
+    }
+
+    pub fn resize(&mut self, size: Size) -> Result<(), PtyError> {
+        let geometry = pty_size(size)?;
+        self.endpoint
+            .as_ref()
+            .ok_or_else(closed)?
+            .master
+            .resize(geometry)
+            .map_err(io::Error::other)
+    }
+
+    pub fn close(&mut self) {
+        self.endpoint = None;
+    }
+
+    pub fn as_fd(&self) -> Option<BorrowedFd<'_>> {
+        self.endpoint.as_ref().map(|endpoint| endpoint.io.as_fd())
+    }
+}
+
+fn closed() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "PTY is closed")
+}
+
+fn pty_size(size: Size) -> Result<PtySize, PtyError> {
+    size.validate()
+        .map_err(|cause| io::Error::new(io::ErrorKind::InvalidInput, cause))?;
+    Ok(PtySize {
+        rows: size.rows,
+        cols: size.cols,
+        pixel_width: 0,
+        pixel_height: 0,
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Exit {
+    Code(i32),
+    Signal(i32),
+}
+
+pub struct PtyChild {
+    child: std::process::Child,
+    exit: Option<Exit>,
+}
+
+impl PtyChild {
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub fn try_wait(&mut self) -> io::Result<Option<Exit>> {
+        if self.exit.is_none() {
+            self.exit = self.child.try_wait()?.map(|status| match status.signal() {
+                Some(signal) => Exit::Signal(signal),
+                None => Exit::Code(
+                    status
+                        .code()
+                        .expect("Unix status contains a code or signal"),
+                ),
+            });
+        }
+        Ok(self.exit)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;

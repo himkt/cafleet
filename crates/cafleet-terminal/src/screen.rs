@@ -84,8 +84,9 @@ impl ScreenModel {
 }
 
 fn grid_size(size: Size) -> Result<(NonZeroU16, NonZeroU16), InvalidSize> {
-    let rows = NonZeroU16::new(size.rows).ok_or(InvalidSize(size))?;
-    let cols = NonZeroU16::new(size.cols).ok_or(InvalidSize(size))?;
+    size.validate()?;
+    let rows = NonZeroU16::new(size.rows).expect("validated rows");
+    let cols = NonZeroU16::new(size.cols).expect("validated columns");
     // The parser requires at least two columns for wide and combining characters.
     Ok((rows, cols.max(NonZeroU16::new(2).unwrap())))
 }

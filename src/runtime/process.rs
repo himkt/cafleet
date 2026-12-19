@@ -1,19 +1,9 @@
 #[cfg(test)]
 use crate::broker::runtime::CleanupState;
 use crate::runtime::*;
-use filedescriptor::FileDescriptor;
-use portable_pty::Child;
-use portable_pty::CommandBuilder;
-use portable_pty::MasterPty;
-use portable_pty::PtySize;
-use portable_pty::SlavePty;
+use cafleet_terminal::pty::{Command, Exit, Pty, PtyChild};
 use std::collections::BTreeMap;
 use std::io;
-use std::io::Read;
-use std::io::Write;
-use std::os::fd::AsRawFd;
-use std::os::fd::RawFd;
-use std::os::unix::process::ExitStatusExt;
 use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -332,36 +322,9 @@ pub(super) fn recover_descendants(
     Ok(outcome)
 }
 
-fn std_child(child: &mut Box<dyn Child + Send + Sync>) -> Result<&mut std::process::Child> {
-    child
-        .as_mut()
-        .as_any_mut()
-        .downcast_mut::<std::process::Child>()
-        .ok_or_else(|| error("Unix portable-pty child type invariant violated"))
-}
-
-fn pty_size(size: TerminalSize) -> PtySize {
-    PtySize {
-        rows: size.rows,
-        cols: size.cols,
-        pixel_width: 0,
-        pixel_height: 0,
-    }
-}
-
-struct MasterFd<'a>(&'a dyn MasterPty);
-impl AsRawFd for MasterFd<'_> {
-    fn as_raw_fd(&self) -> RawFd {
-        self.0
-            .as_raw_fd()
-            .expect("Unix PTY exposes its master descriptor")
-    }
-}
 pub(crate) struct PtySession {
-    master: Option<Box<dyn MasterPty + Send>>,
-    slave: Option<Box<dyn SlavePty + Send>>,
-    io: Option<FileDescriptor>,
-    child: Option<Box<dyn Child + Send + Sync>>,
+    pty: Option<Pty>,
+    child: Option<PtyChild>,
     native: Option<ProcessIdentity>,
     exit: Option<ChildExit>,
     owned: BTreeMap<i64, ProcessIdentity>,
@@ -378,20 +341,9 @@ impl PtySession {
         clock: std::sync::Arc<dyn crate::time::Clock>,
     ) -> Result<Self> {
         size.validate()?;
-        let pair = portable_pty::native_pty_system()
-            .openpty(pty_size(size))
-            .map_err(io_error)?;
-        ensure(
-            pair.master.as_raw_fd().is_some(),
-            "Unix PTY master descriptor required",
-        )?;
-        let mut descriptor =
-            FileDescriptor::dup(&MasterFd(pair.master.as_ref())).map_err(io_error)?;
-        descriptor.set_non_blocking(true).map_err(io_error)?;
+        let pty = Pty::prepare(size.into()).map_err(io_error)?;
         Ok(Self {
-            master: Some(pair.master),
-            slave: Some(pair.slave),
-            io: Some(descriptor),
+            pty: Some(pty),
             child: None,
             native: None,
             exit: None,
@@ -419,17 +371,17 @@ impl PtySession {
             "native child spawn is single-use",
         )?;
         spec.validate()?;
-        let mut command = CommandBuilder::new(&spec.argv[0]);
+        let mut command = Command::new(&spec.argv[0]);
         command.args(&spec.argv[1..]);
-        command.cwd(&spec.cwd);
+        command.current_dir(&spec.cwd);
         for (key, value) in &spec.environment {
             command.env(key, value);
         }
         let child = self
-            .slave
-            .as_ref()
+            .pty
+            .as_mut()
             .ok_or_else(|| error("prepared PTY slave required"))?
-            .spawn_command(command)
+            .spawn(&command)
             .map_err(|cause| {
                 if explain_spawn_error {
                     error(format!("native child spawn failed: {cause}"))
@@ -437,13 +389,8 @@ impl PtySession {
                     error("native child spawn failed")
                 }
             })?;
-        let pid = i64::from(
-            child
-                .process_id()
-                .ok_or_else(|| error("Unix native child PID required"))?,
-        );
+        let pid = i64::from(child.pid());
         self.child = Some(child);
-        self.slave.take();
         let native = ProcessIdentity::read(pid)?
             .ok_or_else(|| error("native child start identity unavailable"))?;
         self.native = Some(native.clone());
@@ -473,15 +420,11 @@ impl PtySession {
             return Ok(None);
         }
         self.refresh_owned_with(observed)?;
-        let child = std_child(self.child.as_mut().expect("checked child"))?;
+        let child = self.child.as_mut().expect("checked child");
         if let Some(status) = child.try_wait().map_err(io_error)? {
-            self.exit = Some(match status.signal() {
-                Some(signal) => ChildExit::Signal(signal),
-                None => ChildExit::Code(
-                    status
-                        .code()
-                        .ok_or_else(|| error("native exit lacks code or signal"))?,
-                ),
+            self.exit = Some(match status {
+                Exit::Code(code) => ChildExit::Code(code),
+                Exit::Signal(signal) => ChildExit::Signal(signal),
             });
             self.begin_shutdown(ShutdownDeadlines::starting_now(self.clock.as_ref()));
         }
@@ -546,8 +489,7 @@ impl PtySession {
             && self.exit.is_none()
             && let Some(child) = self.child.as_mut()
         {
-            let owned = std_child(child)?;
-            signal_pid(i64::from(owned.id()), signal)?;
+            signal_pid(i64::from(child.pid()), signal)?;
         }
         self.refresh_owned()?;
         for process in self.owned.values() {
@@ -676,40 +618,37 @@ impl PtySession {
 }
 impl ByteInput for PtySession {
     fn try_read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        match self.io.as_mut() {
-            Some(file) => match file.read(bytes) {
-                Err(cause) if cause.raw_os_error() == Some(nix::libc::EIO) => Ok(0),
-                result => result,
-            },
+        match &mut self.pty {
+            Some(pty) => pty.try_read(bytes),
             None => Ok(0),
         }
     }
 }
 impl PtyIo for PtySession {
     fn try_write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.io
+        self.pty
             .as_mut()
             .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?
-            .write(bytes)
+            .try_write(bytes)
     }
     fn resize(&mut self, size: TerminalSize) -> Result<()> {
         size.validate()?;
-        self.master
-            .as_ref()
+        self.pty
+            .as_mut()
             .ok_or_else(|| error("PTY is closed"))?
-            .resize(pty_size(size))
+            .resize(size.into())
             .map_err(io_error)
     }
     fn close(&mut self) -> Result<()> {
-        self.io.take();
-        self.master.take();
-        self.slave.take();
+        if let Some(mut pty) = self.pty.take() {
+            pty.close();
+        }
         Ok(())
     }
 }
 impl Drop for PtySession {
     fn drop(&mut self) {
-        if self.child.is_some() && (self.exit.is_none() || self.master.is_some()) {
+        if self.child.is_some() && (self.exit.is_none() || self.pty.is_some()) {
             let outcome = self.shutdown(ShutdownDeadlines::starting_now(self.clock.as_ref()));
             for diagnostic in outcome.diagnostics {
                 eprintln!("{diagnostic}");
@@ -1219,7 +1158,6 @@ mod tests {
         }
     }
     mod mechanisms_tests {
-        use std::fs::File;
         use std::io::ErrorKind;
         use std::time::Duration;
         use std::time::Instant;
@@ -1549,9 +1487,7 @@ mod tests {
             let origin = Instant::now();
             let mut session = PtySession {
                 clock: std::sync::Arc::new(crate::time::SystemClock),
-                master: None,
-                slave: None,
-                io: None,
+                pty: None,
                 child: None,
                 native: None,
                 exit: Some(ChildExit::Code(0)),
@@ -1586,9 +1522,7 @@ mod tests {
             assert_eq!(&session.owned, pinned);
             assert_eq!(session.group_closed, closed);
             assert_eq!(boundaries(session), clock);
-            assert!(session.master.is_none());
-            assert!(session.slave.is_none());
-            assert!(session.io.is_none());
+            assert!(session.pty.is_none());
             assert!(session.child.is_none());
             assert_eq!(session.native, Some(identity(A)));
             assert_eq!(session.exit, Some(ChildExit::Code(0)));
@@ -1791,6 +1725,7 @@ mod tests {
         #[cfg(target_os = "linux")]
         mod reaped_stat {
             use crate::runtime::process::tests::ownership_refresh_tests::*;
+            use std::io::Read;
 
             fn reaped_stat_read() -> io::Error {
                 let mut child = std::process::Command::new("true").spawn().unwrap();
@@ -1876,7 +1811,6 @@ mod tests {
 
         mod leader_wait_tests {
             use crate::runtime::process::tests::ownership_refresh_tests::*;
-            use std::os::unix::process::CommandExt;
 
             /// Delegates to the script and records that every group scan sees the leader unreaped.
             struct ScanBeforeReap {
@@ -1904,47 +1838,33 @@ mod tests {
                 }
             }
 
-            fn leader(script: &str) -> (Box<dyn Child + Send + Sync>, ProcessIdentity) {
-                let child = std::process::Command::new("/bin/sh")
-                    .args(["-c", script])
-                    .process_group(0)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                    .unwrap();
-                let native = ProcessIdentity::read(i64::from(child.id()))
+            fn leader(script: &str) -> (PtySession, ProcessIdentity) {
+                let mut session = PtySession::prepare(
+                    TerminalSize { rows: 24, cols: 80 },
+                    std::sync::Arc::new(crate::time::SystemClock),
+                )
+                .unwrap();
+                let mut command = Command::new("/bin/sh");
+                command.args(["-c", script]);
+                let child = session.pty.as_mut().unwrap().spawn(&command).unwrap();
+                let native = ProcessIdentity::read(i64::from(child.pid()))
                     .unwrap()
                     .expect("a just-spawned leader is visible");
-                (Box::new(child), native)
-            }
-
-            fn running(
-                child: Box<dyn Child + Send + Sync>,
-                native: &ProcessIdentity,
-            ) -> PtySession {
-                PtySession {
-                    master: None,
-                    clock: std::sync::Arc::new(crate::time::SystemClock),
-                    slave: None,
-                    io: None,
-                    child: Some(child),
-                    native: Some(native.clone()),
-                    exit: None,
-                    owned: [(native.pid, native.clone())].into_iter().collect(),
-                    group_closed: false,
-                    shutdown_deadlines: None,
-                }
+                session.child = Some(child);
+                session.native = Some(native.clone());
+                session.owned.insert(native.pid, native.clone());
+                (session, native)
             }
 
             fn exited_leader(script: &str) -> (PtySession, ProcessIdentity) {
-                let (child, native) = leader(script);
+                let (mut session, native) = leader(script);
                 let deadline = Instant::now() + Duration::from_secs(2);
                 while !stopped(native.pid).unwrap() {
                     assert!(Instant::now() < deadline, "the fixture leader did not exit");
                     std::thread::sleep(Duration::from_millis(1));
                 }
-                (running(child, &native), native)
+                session.close().unwrap();
+                (session, native)
             }
 
             fn group_of(native: &ProcessIdentity) -> i32 {
@@ -1963,8 +1883,7 @@ mod tests {
 
             #[test]
             fn try_wait_with_a_live_leader_checks_only_the_leader_and_scans_no_group() {
-                let (child, native) = leader("exec /bin/sleep 30");
-                let mut session = running(child, &native);
+                let (mut session, native) = leader("exec /bin/sleep 30");
                 for _ in 0..3 {
                     let mut script = Script::new([Step::Stopped(native.pid, Ok(false))]);
                     assert_eq!(session.try_wait_with(&mut script).unwrap(), None);

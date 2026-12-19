@@ -2,11 +2,7 @@ use crate::runtime::input::InputGuard;
 use crate::runtime::*;
 use cafleet_terminal::input::{InputClassifier, InputKind, PasteBoundary, PasteState};
 use cafleet_terminal::screen::{ScreenModel, ScreenSnapshot as ModelSnapshot, ScreenView};
-use nix::sys::termios;
-use nix::sys::termios::SetArg;
-use nix::sys::termios::Termios;
 use std::collections::VecDeque;
-use std::fs::File;
 use std::io;
 use std::io::ErrorKind;
 use std::ops::ControlFlow;
@@ -1390,43 +1386,19 @@ impl TerminalState {
     }
 }
 
-pub(crate) struct RawTerminalGuard {
-    terminal: File,
-    original: Termios,
-    restored: bool,
-}
-impl RawTerminalGuard {
-    pub(crate) fn enter(terminal: &File) -> Result<Self> {
-        let terminal = terminal.try_clone().map_err(io_error)?;
-        let original = termios::tcgetattr(&terminal).map_err(io_error)?;
-        let mut raw = original.clone();
-        termios::cfmakeraw(&mut raw);
-        termios::tcsetattr(&terminal, SetArg::TCSANOW, &raw).map_err(io_error)?;
-        Ok(Self {
-            terminal,
-            original,
-            restored: false,
-        })
-    }
-    pub(crate) fn restore(&mut self) -> Result<()> {
-        if !self.restored {
-            termios::tcsetattr(&self.terminal, SetArg::TCSANOW, &self.original).map_err(
-                |cause| {
-                    error(format!(
-                        "terminal restoration requires host recovery: {cause}"
-                    ))
-                },
-            )?;
-            self.restored = true;
-        }
-        Ok(())
+impl ByteInput for cafleet_terminal::attached::Input<'_> {
+    fn try_read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        std::io::Read::read(self, bytes)
     }
 }
-impl Drop for RawTerminalGuard {
-    fn drop(&mut self) {
-        if let Err(cause) = self.restore() {
-            eprintln!("{cause}");
-        }
+
+impl Display for cafleet_terminal::attached::Output<'_> {
+    fn try_write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        std::io::Write::write(self, bytes)
+    }
+
+    fn try_flush(&mut self) -> io::Result<()> {
+        std::io::Write::flush(self)
     }
 }
 

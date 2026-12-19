@@ -1,6 +1,13 @@
 pub mod input;
 pub mod screen;
 
+#[cfg(all(feature = "pty", any(target_os = "linux", target_os = "macos")))]
+pub mod attached;
+#[cfg(all(feature = "pty", any(target_os = "linux", target_os = "macos")))]
+pub mod pty;
+#[cfg(all(feature = "pty", any(target_os = "linux", target_os = "macos")))]
+pub use pty::Command;
+
 #[cfg(all(feature = "pty", not(any(target_os = "linux", target_os = "macos"))))]
 compile_error!("The pty feature supports Linux and macOS");
 
@@ -10,6 +17,15 @@ pub struct Size {
     pub cols: u16,
 }
 
+impl Size {
+    fn validate(self) -> Result<(), InvalidSize> {
+        if self.rows == 0 || self.cols == 0 {
+            return Err(InvalidSize(self));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InvalidSize(pub Size);
 
@@ -17,7 +33,7 @@ impl std::fmt::Display for InvalidSize {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             formatter,
-            "invalid terminal dimensions {}x{}",
+            "terminal dimensions must be positive (got {}x{})",
             self.0.rows, self.0.cols
         )
     }
