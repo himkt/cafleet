@@ -164,7 +164,9 @@ impl Attempt {
                 Ok(())
             },
         );
-        // Even a failed COMMIT or a lost reply can leave a durable binding.
+        if let Err(crate::broker::fleets::RegistrationFailure::RolledBack(cause)) = result {
+            return Err(cause);
+        }
         *attachment = Some(Attachment {
             conn,
             session,
@@ -174,7 +176,7 @@ impl Attempt {
             delivery: None,
             retry_at: None,
         });
-        result
+        result.map_err(|failure| failure.into_error())
     }
 }
 
@@ -201,10 +203,20 @@ impl SnapshotRequest {
             "Director terminal parser is degraded",
         )?;
         ensure(
-            drained == InputDrain::Quiescent && !relay.resize.load(Ordering::Acquire),
+            drained == InputDrain::Quiescent
+                && !relay.resize.load(Ordering::Acquire)
+                && relay.transport.preview_screen_current(),
             "Director terminal is still changing; retry fleet create in verified chat",
         )?;
         Ok(relay.transport.snapshot())
+    }
+}
+
+fn reply(stream: &mut UnixStream, result: Result<Vec<u8>>, deadline: Deadline) -> Result<()> {
+    match result {
+        Ok(frame) => registration::send(stream, &frame, deadline),
+        Err(refusal) => registration::send(stream, &registration::refusal(&refusal), deadline)
+            .map_err(|cause| cause.with_diagnostic(refusal.message())),
     }
 }
 
@@ -245,8 +257,7 @@ impl Worker {
                     }
                     attempt.register(request, database_url, snapshot, &mut attachment)
                 })();
-                let response = result.unwrap_or_else(|cause| registration::refusal(&cause));
-                if let Err(cause) = registration::send(&mut stream, &response, deadline) {
+                if let Err(cause) = reply(&mut stream, result, deadline) {
                     eprintln!("Director registration reply failed: {cause}");
                 }
                 attachment
@@ -313,7 +324,7 @@ impl Attachment {
             .as_mut()
             .expect("initialized Director delivery");
         if relay.observer.failed {
-            director.marker.cancel();
+            relay.marker.cancel();
             return Ok(self.session.binding(&self.conn)?.is_some());
         }
         director.advance(relay, &mut self.conn, now)?;
@@ -363,6 +374,15 @@ impl Registration {
         }
     }
 
+    pub(super) fn release(
+        marker: &mut super::Marker,
+        session: &Session,
+        conn: &Connection,
+    ) -> Result<()> {
+        marker.detach();
+        session.remove(conn)
+    }
+
     fn join_worker(&mut self) {
         if let Some(attachment) = self.worker.take().expect("registration worker").finish() {
             assert!(self.attachment.is_none());
@@ -387,7 +407,7 @@ impl Registration {
         if let Some(attachment) = self.attachment.as_mut() {
             let result = attachment.advance(relay, now).and_then(|active| {
                 if !active {
-                    attachment.session.remove(&attachment.conn)?;
+                    Self::release(&mut relay.marker, &attachment.session, &attachment.conn)?;
                 }
                 Ok(active)
             });
@@ -403,7 +423,7 @@ impl Registration {
                         eprintln!("Director delivery held: {cause}");
                     }
                     if let Some(director) = &mut attachment.delivery {
-                        director.marker.reset_quiet();
+                        relay.marker.reset_quiet();
                         director.binding_available = false;
                     }
                     attachment.retry_at = Some(now + Duration::from_millis(250));

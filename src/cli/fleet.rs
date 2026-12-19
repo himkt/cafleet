@@ -4,6 +4,7 @@ use crate::broker::DeletedMember;
 use crate::broker::MemberRecord;
 use crate::broker::PLACEMENT_COLUMNS;
 use crate::broker::Placement;
+use crate::broker::fleets::RegistrationFailure;
 use crate::broker::members::NewPlacement;
 use crate::broker::members::PlacementPane;
 use crate::broker::members::active_member;
@@ -126,18 +127,22 @@ pub(crate) fn register_director(
     runner: Rc<dyn CommandRunner>,
     deadline: Deadline,
     verify: impl Fn(&Connection) -> crate::error::Result<()>,
-) -> crate::error::Result<Vec<u8>> {
-    deadline.remaining()?;
-    let backend = MuxBackend::parse(&session.backend)?;
+) -> Result<Vec<u8>, RegistrationFailure> {
+    use RegistrationFailure::{Reconcile, RolledBack};
+
+    deadline.remaining().map_err(RolledBack)?;
+    let backend = MuxBackend::parse(&session.backend).map_err(|error| RolledBack(error.into()))?;
     let mux = backend
         .for_server(&session.server, runner)
         .bounded(deadline);
-    mux.ensure_available()?;
+    mux.ensure_available()
+        .map_err(|error| RolledBack(error.into()))?;
     let context = &session.context;
     let pane = &context.pane_id;
     let mut attempted_fleet_id = None;
+    let mut reconcile = false;
     let result = with_database_budget(conn, deadline, |conn| {
-        broker::register_fleet(
+        let result = broker::register_fleet(
             conn,
             name,
             |tx, fleet_id| {
@@ -180,9 +185,11 @@ pub(crate) fn register_director(
                 verify(tx)?;
                 Ok(reply)
             },
-        )
+        );
+        reconcile = !matches!(&result, Err(RolledBack(_)));
+        result.map_err(RegistrationFailure::into_error)
     });
-    result.map_err(|error| {
+    let result = result.map_err(|error| {
         let Some(fleet_id) = attempted_fleet_id else {
             return error;
         };
@@ -204,7 +211,12 @@ pub(crate) fn register_director(
             context.pane_id,
             fleet_window_name(fleet_id, 0)
         ))
-    })
+    });
+    if reconcile {
+        result.map_err(Reconcile)
+    } else {
+        result.map_err(RolledBack)
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -2570,7 +2582,9 @@ mod tests {
 
             let retry = Session::new(
                 &replacement,
-                child.get().expect("final validation observed the original child"),
+                child
+                    .get()
+                    .expect("final validation observed the original child"),
                 launch.session.agent,
                 &launch.session.backend,
                 launch.session.server.clone(),

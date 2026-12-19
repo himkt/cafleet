@@ -103,6 +103,7 @@ struct Relay<T = AttachedTerminal, P = PtySession> {
     terminate: Arc<AtomicBool>,
     resize: Arc<AtomicBool>,
     observer: RelayObserver,
+    marker: Marker,
 }
 
 #[derive(Default)]
@@ -232,6 +233,7 @@ impl<T: RelayTerminal, P: PtyIo> Relay<T, P> {
             terminate: Arc::default(),
             resize: Arc::default(),
             observer: RelayObserver::default(),
+            marker: Marker::new(),
         })
     }
     fn stopping(&self) -> bool {
@@ -265,7 +267,6 @@ struct Director {
     binding: Option<Binding>,
     binding_available: bool,
     awaiting_chat: bool,
-    marker: Marker,
     preview_schedule: PreviewSchedule,
     next_sample: Instant,
     reason: &'static str,
@@ -292,7 +293,6 @@ impl Director {
             binding: None,
             binding_available: false,
             awaiting_chat: true,
-            marker: Marker::new(),
             preview_schedule: PreviewSchedule::default(),
             next_sample: now,
             reason: "unbound",
@@ -306,7 +306,7 @@ impl Director {
                 return Err(cause);
             }
             self.reason = "storage_unavailable";
-            self.marker.reset_quiet();
+            io.marker.reset_quiet();
         }
         Ok(())
     }
@@ -317,12 +317,12 @@ impl Director {
         conn: &mut Connection,
         now: Instant,
     ) -> Result<()> {
-        self.marker.track(&io.transport);
+        io.marker.track(&io.transport);
         if io.terminate.load(Ordering::Acquire) {
-            self.marker.reset_quiet();
+            io.marker.reset_quiet();
         }
-        let staged = self.marker.message_id();
-        let due = self.preview_schedule.due(now, staged.is_some());
+        let occupied = io.marker.busy();
+        let due = self.preview_schedule.due(now, occupied);
         if due.inbox {
             self.binding_available = false;
             let tx = conn.transaction()?;
@@ -331,16 +331,16 @@ impl Director {
             self.binding_available = true;
             if binding != self.binding {
                 self.binding = binding;
-                self.marker.cancel();
+                io.marker.cancel();
                 self.last_error = None;
             }
         }
         let Some(binding) = self.binding.clone().filter(|_| self.binding_available) else {
             return Ok(());
         };
-        if due.draft || (due.inbox && staged.is_none()) {
+        if due.draft || (due.inbox && !occupied) {
             self.drive(io, conn, &binding, now, due.inbox)?;
-            if self.marker.message_id() != staged {
+            if io.marker.busy() != occupied {
                 self.preview_schedule.released();
             }
         }
@@ -368,7 +368,7 @@ impl Director {
                             .map(|(rows, cols)| TerminalSize { rows, cols }),
                         state,
                         reason: self.reason,
-                        message_id: self.marker.message_id(),
+                        message_id: io.marker.message_id(),
                         uncertain_message_id: self.last_error,
                     },
                 )
@@ -390,7 +390,7 @@ impl Director {
     ) -> Result<()> {
         let Some(pane) = PaneLock::try_acquire(&self.settings.database_url, &binding.placement)?
         else {
-            self.marker.reset_quiet();
+            io.marker.reset_quiet();
             self.reason = "pane_busy";
             return Ok(());
         };
@@ -416,7 +416,7 @@ impl Director {
             &self.detector,
             ComposerSource::Director(self.profile),
             screen,
-            self.marker.busy(),
+            io.marker.busy(),
         )?;
         let plan = self
             .catalog
@@ -429,7 +429,7 @@ impl Director {
         let (mut input, _) = io.terminal.endpoints()?;
         let report = Delivery {
             recipient: binding.director_id,
-            marker: &mut self.marker,
+            marker: &mut io.marker,
             plan: &plan,
             framing: self.profile.literal_framing(),
             allow_stage,
@@ -453,13 +453,13 @@ impl Director {
             || terminate.load(Ordering::Acquire),
         );
         if binding_lost {
-            self.marker.cancel();
+            io.marker.cancel();
             self.binding_available = false;
         }
         let report = report?;
         pane.release()?;
         self.reason = match report.reason {
-            "ready" | "composer_busy" if self.marker.busy() => "waiting_for_clear",
+            "ready" | "composer_busy" if io.marker.busy() => "waiting_for_clear",
             reason => reason,
         };
         if let Some((id, diagnostic)) = report.diagnostic {
@@ -1563,7 +1563,7 @@ mod tests {
                 .push_back(codex_composer_frame(resized, ""));
             fixture.step(director, None, 50).unwrap();
             fixture.step(director, None, 600_000).unwrap();
-            assert!(director.marker.busy());
+            assert!(fixture.io.marker.busy());
             assert_eq!(fixture.read(&next), next);
             assert_eq!(fixture.io.pty.written, initial_bytes);
 
@@ -1572,7 +1572,7 @@ mod tests {
             fixture.step(director, None, 2000).unwrap();
             let submitted = [initial_bytes.as_slice(), b"\r"].concat();
             assert_eq!(fixture.io.pty.written, submitted);
-            assert!(director.marker.busy());
+            assert!(fixture.io.marker.busy());
             fixture
                 .io
                 .pty
@@ -1644,7 +1644,7 @@ mod tests {
                 assert_eq!(fixture.io.pty.written, submitted_a.as_bytes(), "{name}");
                 fixture.step(director, Some(""), 250).unwrap();
                 fixture.step(director, None, 1000).unwrap();
-                assert_eq!(director.marker.message_id(), None, "{name}");
+                assert_eq!(fixture.io.marker.message_id(), None, "{name}");
 
                 let second = fixture.send("B");
                 let second_literal = fixture.literal(&second, "body: B");
@@ -1750,7 +1750,7 @@ mod tests {
                 assert_eq!(director.binding_available, !draft_only, "{name}");
                 assert_eq!(fixture.io.pty.written, staged_bytes, "{name}");
                 assert_eq!(
-                    director.marker.message_id(),
+                    fixture.io.marker.message_id(),
                     Some(first.message_id),
                     "{name}"
                 );
@@ -1788,7 +1788,7 @@ mod tests {
 
                 assert_eq!(fixture.io.pty.written, staged_bytes, "{name}");
                 assert_eq!(
-                    director.marker.message_id(),
+                    fixture.io.marker.message_id(),
                     Some(first.message_id),
                     "{name}"
                 );
@@ -1950,7 +1950,10 @@ mod tests {
             );
             let next = fixture.send("wait for the rebound editor");
 
-            for (name, text) in [("old draft", literal.as_str()), ("blank without submit", "")] {
+            for (name, text) in [
+                ("old draft", literal.as_str()),
+                ("blank without submit", ""),
+            ] {
                 fixture.step(&mut rebound, Some(text), 250).unwrap();
                 fixture.step(&mut rebound, None, 1500).unwrap();
                 assert_eq!(fixture.io.pty.written, staged, "{name}");
