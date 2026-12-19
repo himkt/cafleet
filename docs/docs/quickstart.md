@@ -62,7 +62,7 @@ entry, such as `Bash(npm test *)`, for every project command members run.
 
 ### Codex
 
-Rerun setup after upgrading, then restart Codex to load the installed broker rules. Keep custom grants in a separate file and apply the [command rules](concepts/coding-agents.md#command-rules-and-sandbox-access).
+Restart Codex after setup to load the installed broker rules. Keep custom grants in a separate file and apply the [command rules](concepts/coding-agents.md#command-rules-and-sandbox-access).
 
 If the Director's current policy prevents needed escalation, add these top-level keys to
 `~/.codex/config.toml`, before any table headers:

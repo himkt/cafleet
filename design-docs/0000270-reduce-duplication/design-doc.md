@@ -1,7 +1,7 @@
 # Reduce duplication in CAFleet
 
 **Status**: In Progress
-**Progress**: 0/15 tasks complete
+**Progress**: 3/15 tasks complete
 **Last Updated**: 2026-12-19
 
 ## Overview
@@ -28,9 +28,9 @@ Rust paths below are relative to `src/`. Keep dependencies, CI, schema, executab
 
 ### Step 1: Give each contract one owner
 
-- [ ] In `SPEC.md` §6.3 point repeated database, blank-body and inactive-root diagnostics to Error Messages. Preserve guard order and blank inline exit 2 versus file/stdin exit 1. Link Output shapes to prompt, exec and press for ordered fields, queued text, receipt lines, `dispatched` and canonical keys. Define OpenCode installation once in §6.9 mode order, preserving fixed skill discovery, preset base, per-mode doctor checks and selected-mode launch. <!-- completed: -->
-- [ ] Align §§5.6 and 6.4 with one envelope per send/show, read-only show, PTY write state, 200-scalar text truncation and full JSON. In §6.3 Error Messages clarify that only the broken pipe is silent. Point §7.4 to §6.4 for preserved command results and independent stderr diagnostics, including `Error: doctor found errors`. Other write failures exit 1. Preserve numbering and a standalone specification. <!-- completed: -->
-- [ ] Link Members recovery to Director automatic submission for release timing. Keep one Quickstart upgrade reminder plus Codex restart instructions. Consolidate README landing and Quickstart links on the site host, retaining `#install` and the whole-draft warning. <!-- completed: -->
+- [x] In `SPEC.md` §6.3 point repeated database, blank-body and inactive-root diagnostics to Error Messages. Preserve guard order and blank inline exit 2 versus file/stdin exit 1. Link Output shapes to prompt, exec and press for ordered fields, queued text, receipt lines, `dispatched` and canonical keys. Define OpenCode installation once in §6.9 mode order, preserving fixed skill discovery, preset base, per-mode doctor checks and selected-mode launch. <!-- completed: 2026-12-19T13:52 -->
+- [x] Align §§5.6 and 6.4 with one envelope per send/show, read-only show, PTY write state, 200-scalar text truncation and full JSON. In §6.3 Error Messages clarify that only the broken pipe is silent. Point §7.4 to §6.4 for preserved command results and independent stderr diagnostics, including `Error: doctor found errors`. Other write failures exit 1. Preserve numbering and a standalone specification. <!-- completed: 2026-12-19T13:52 -->
+- [x] Link Members recovery to Director automatic submission for release timing. Keep one Quickstart upgrade reminder plus Codex restart instructions. Consolidate README landing and Quickstart links on the site host, retaining `#install` and the whole-draft warning. <!-- completed: 2026-12-19T13:52 -->
 
 ### Step 2: Shorten agent procedures
 

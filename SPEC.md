@@ -68,7 +68,7 @@ The integer `to_member_id` identifies one inbox. An active member can receive a 
 
 ### 5.6 Typed records and wire presenters
 
-Read required values before rendering a result. §6.4 defines the public message projection and §6.3 the command wrappers. The message state records PTY writing or manual retrieval independently of work on the message.
+Read required values before rendering a result. §6.3 Output shapes and §6.4 Rendered shape define the message envelope. Its state records PTY writes (§6.9 Message accounting) independently of work on the message. Reading it leaves the state unchanged.
 
 ## 6. Operations
 
@@ -136,11 +136,11 @@ Preserve the validation boundary and explicit cause. Missing member/message, ina
 
 The global option `--database-url <url>` selects the SQLite database. Allow one occurrence per level of the command path: after `cafleet`, after a command group such as `fleet`, and after the leaf subcommand. A repeat on one level is a parse error (exit 2). When several levels carry the option, use the deepest level's value. For example, `cafleet --database-url A fleet list --database-url B` selects `B`. When the option is omitted, use `sqlite:///` plus `~/.local/share/cafleet/cafleet_<VERSION>.db` with `<VERSION>` set to the running release version (§7.6).
 
-Commands that use the database derive the default from `HOME` once. `launch` derives it only when attaching a Director candidate (§ `launch`). An unset `HOME` fails with `HOME is not set; cannot derive the default database path` and a `HOME` that is not valid UTF-8 with `HOME is not valid UTF-8; cannot derive the default database path`, both exit 1; an explicit `--database-url` reads no `HOME` for selection. `member create` still reads `HOME` to decide whether `{database_url}` renders `default` (§ Spawn-prompt substitution), after the native version probe and before the placeholder check, failing with the `HOME` errors above. Building or re-validating a runtime event with a Director action also reads `HOME` for the same default database decision, even with an explicit `--database-url` (§6.9 Persistence, notification and read interfaces).
+Commands that use the database derive the default from `HOME` once. `launch` derives it only when attaching a Director candidate (§ `launch`). An unset or invalid UTF-8 `HOME` during derivation causes exit 1 (§ Error Messages). Explicit URL selection skips this read. `member create` still reads `HOME` to decide whether `{database_url}` renders `default` (§ Spawn-prompt substitution), after the native version probe and before the placeholder check. Building or re-validating a runtime event with a Director action also reads `HOME` for the same default database decision, even with an explicit `--database-url` (§6.9 Persistence, notification and read interfaces).
 
-An explicit URL has the form `sqlite:///<path>`: the path is the text after the literal prefix `sqlite:///`, so `sqlite:///etc/x` names the relative path `etc/x` and an absolute path needs four slashes (`sqlite:////var/x.db`). Any other prefix fails with `database URL must use the sqlite scheme (sqlite:///<path>); got '<url>'`, exit 1. The path is a plain filesystem filename: it is never interpreted as an SQLite `file:` URI, so `sqlite:///file:x?mode=memory` names the relative file `file:x?mode=memory`. An empty path (`sqlite:///`) and the path `:memory:` fail with `database URL has no file path`, exit 1. Resolve a relative file path against the invoking working directory (§6.5 Pane spawn working directory) before canonicalizing the database file for shared pane-lock identity. A literal tilde in an explicit URL is not expanded.
+An explicit URL has the form `sqlite:///<path>`: the path is the text after the literal prefix `sqlite:///`, so `sqlite:///etc/x` names the relative path `etc/x` and an absolute path needs four slashes (`sqlite:////var/x.db`). An invalid prefix, an empty path or `:memory:` fails with exit 1 (§ Error Messages). The path is a plain filesystem filename: it is never interpreted as an SQLite `file:` URI, so `sqlite:///file:x?mode=memory` names the relative file `file:x?mode=memory`. Resolve a relative file path against the invoking working directory (§6.5 Pane spawn working directory) before canonicalizing the database file for shared pane-lock identity. A literal tilde in an explicit URL is not expanded.
 
-CAFleet reads no `CAFLEET_*` environment variable. Member creation renders the selected database into the spawn prompt (§ Spawn-prompt substitution), and a member whose `DATABASE URL:` line names a URL passes `--database-url <url>` on every `cafleet` command. A member that omits the option on a custom-database fleet reaches the default database: when that file is absent the command fails with `no cafleet database; run 'cafleet setup'`, and when it exists its literal IDs may match another fleet. This is the same cooperative limit as the Director-only command guard (§ Director-only command guard).
+CAFleet reads no `CAFLEET_*` environment variable. Member creation renders the selected database into the spawn prompt (§ Spawn-prompt substitution), and a member whose `DATABASE URL:` line names a URL passes `--database-url <url>` on every `cafleet` command. A member that omits the option on a custom-database fleet reaches the default database: when that file is absent the command fails (§ Schema-version guard), and when it exists its literal IDs may match another fleet. This is the same cooperative limit as the Director-only command guard (§ Director-only command guard).
 
 #### Global Options
 
@@ -199,9 +199,9 @@ Director delivery can insert a message into a verified chat draft. Automatic Ent
 | `permission inspect` | Request identity/capability lines | `{request}` |
 | `permission respond` | Answer submission status/stage line | `{response}` |
 | `member list` | Roster heading and rows, or `0 members.` (§ Member list output) | Roster array |
-| `member prompt` | `Sent prompt TEXT_REPR to member NAME (PANE).` or the queued line, plus delivery and input lines | `{member_id, pane_id, text, input_id, delivery}` |
-| `member exec` | `Dispatched native command to member ID (PANE). Inspect the pane for its result.` or the queued line, plus delivery and input lines | `{member_id, pane_id, coding_agent, command, dispatched, input_id, delivery}` |
-| `member press` | `Acknowledged keys KEYS_JSON for member ID (PANE).` | Ordered `member_id, pane_id, keys, status` |
+| `member prompt` | Submission or queue receipt | § `member prompt` defines both formats |
+| `member exec` | Submission or queue receipt | § `member exec` defines both formats |
+| `member press` | Key acknowledgment | § `member press` defines both formats |
 | `member capture` | Exact selected content | `{member_id, pane_id, lines, content, captured_at, content_sha256}` |
 | `doctor` | One `STATUS NAME: DETAIL` row per check | Array of check objects |
 
@@ -263,7 +263,7 @@ Ask entries for the Director's pane-input prefixes follow §6.7 Claude permissio
 
 Send, member creation and native exec require exactly one positional body or `--file PATH`. Missing or conflicting sources are parse errors. Read `--file -` from stdin and decode file and stdin bytes as UTF-8. All three commands exit 1 for read and decode failures (§ Error Messages). A closed stdin supplies zero bytes.
 
-A text is **blank** when every scalar has the Unicode `White_Space` property, including empty text. For send and member creation, preserve the exact nonblank text. A blank positional body exits 2 with `text may not be empty.`. A blank file exits 1 with `--file <path>: file is empty.`. Blank stdin exits 1 with `--file -: stdin is empty.`. Exec validates its source as one native command line (§ `member exec`). Prompt takes one positional line.
+A text is **blank** when every scalar has the Unicode `White_Space` property, including empty text. For send and member creation, preserve the exact nonblank text. A blank body exits 2 for positional input and 1 for a file or stdin (§ Error Messages). Exec validates its source as one native command line (§ `member exec`). Prompt takes one positional line.
 
 #### Validation order
 
@@ -281,20 +281,17 @@ Each command applies its checks in the order below. The first failing check deci
 
 `cafleet setup [--coding-agent AGENT...]` prepares the database first, then installs assets. It classifies the selected database before any write per §6.3 Schema-version guard, leaving a current file of this version unchanged. Compatible setup then installs embedded assets offline. Backend selection is multi-value/repeatable, deduplicated and defaults to the supported backend registry; selected backends install in registry order.
 
-Setup takes the path from the URL (§ Database selection) and creates its missing parent directories first; a failure exits 1 with `cannot create <dir>: <io error>`, `<dir>` being the database path's whole parent directory as written, even when an ancestor is the failing component. After initializing, setup prints `Initialized database at <path>.`; a database that is already current prints `Database already initialized at <path>.`. `<path>` is the path as written in the URL, neither canonicalized nor made absolute. A failure while initializing the schema exits 1 with `database initialization failed: <cause>`. Asset installation stops at the first backend whose config-dir resolution or installation fails: backends earlier in registry order keep their installation, and setup exits 1 with that backend's cause.
+Setup takes the path from the URL (§ Database selection) and creates its missing parent directories first. On failure, `<dir>` in § Error Messages denotes the database path's whole parent directory as written, even when an ancestor is the failing component. After initializing, setup prints `Initialized database at <path>.`; a database that is already current prints `Database already initialized at <path>.`. `<path>` is the path as written in the URL, neither canonicalized nor made absolute. Asset installation stops at the first backend whose config-dir resolution or installation fails: backends earlier in registry order keep their installation, and setup exits 1 with that backend's cause.
 
 ##### Config-dir resolution
 
-Every surface that installs to or checks a backend's user-level config directory resolves its base from the backend's native config-location environment variable, else the default:
+Resolve backend directories for installation and checks using this table. OpenCode discovers skills at a fixed path. Its agent presets, plugin and executable record use the preset base (§ Asset installation).
 
-| Backend | Base | Skills dir | Preset target |
-|---|---|---|---|
-| claude | `$CLAUDE_CONFIG_DIR`, else `~/.claude` | `<base>/skills` | — |
-| codex | `$CODEX_HOME`, else `~/.codex` | `<base>/skills` | `<base>/rules/cafleet.rules` |
-| opencode (skills) | `~/.config/opencode` (fixed discovery path) | `<base>/skills` | — |
-| opencode (preset) | `$OPENCODE_CONFIG_DIR`, else `~/.config/opencode` | — | `<base>/agents/cafleet.md`, `<base>/agents/cafleet-ask.md` |
-
-OpenCode discovers skills at the fixed path. Its agent presets, plugin and executable record follow the base resolved from `OPENCODE_CONFIG_DIR`.
+| Backend | Config base | Skills directory |
+|---|---|---|
+| claude | `$CLAUDE_CONFIG_DIR`, else `~/.claude` | `<base>/skills` |
+| codex | `$CODEX_HOME`, else `~/.codex` | `<base>/skills` |
+| opencode | `<preset base>` = `$OPENCODE_CONFIG_DIR`, else `~/.config/opencode` | `~/.config/opencode/skills` |
 
 **Validation.** A set variable must hold an absolute path; any other value (the empty string, a relative path, a literal unexpanded `~/…`) fails at resolution time with exit 1 and `Error: <VAR> must be an absolute path (got '<value>')`. A set config-location variable or `HOME` whose value is not valid UTF-8 fails at the same point with exit 1 and `Error: <VAR> is not valid UTF-8` instead of selecting the default.
 
@@ -317,11 +314,11 @@ Each agent's presets and extensions, where they exist, are static files embedded
 |---|---|---|---|
 | claude | — | — | — |
 | codex | `assets/presets/codex/cafleet.rules` → `<codex base>/rules/cafleet.rules` | — | — |
-| opencode | `assets/presets/opencode/cafleet.md` → `<preset base>/agents/cafleet.md`; `assets/presets/opencode/cafleet-ask.md` → `<preset base>/agents/cafleet-ask.md` | `assets/extensions/opencode/cafleet.ts` → `<preset base>/plugins/cafleet.ts` | `<preset base>/plugins/cafleet.executable` |
+| opencode | `assets/presets/opencode/<mode>.md` → `<preset base>/agents/<mode>.md` verbatim for every mode in catalog order (§6.9 Launch policy and capability registry) | `assets/extensions/opencode/cafleet.ts` → `<preset base>/plugins/cafleet.ts` | `<preset base>/plugins/cafleet.executable` |
 
 Select skills by the sorted paths `<skill>/SKILL.md` directly below `assets/skills/` (§3). Require at least one. For each selected root, remove its installed entry, then copy every embedded file below that root in path order, creating parent directories as needed. For each preset, extension file and executable record, create its parent directories and remove the target before writing. Remove a directory recursively, unlink a file or symlink without following the final link and accept an absent target. Leave unrelated entries intact. A later write to the same target replaces the earlier one. On failure stop with completed writes and removals intact.
 
-`<preset base>` is the opencode preset base (`$OPENCODE_CONFIG_DIR`, else `~/.config/opencode`). Setup runs no backend command, so it needs no backend executable on `PATH`. Extension files are embedded verbatim, so the embedded bytes equal the installed bytes.
+Setup runs no backend command, so it needs no backend executable on `PATH`. Extension files are embedded verbatim, so the embedded bytes equal the installed bytes.
 
 The *executable record* is a one-line file holding the absolute path of the running `cafleet` executable as the OS reports it (Linux: the target of `/proc/self/exe`, macOS: the kernel-reported image path), with every symbolic link resolved and one final LF. Resolution failure uses the extension error below with cause `cannot resolve the running cafleet: <io error>`. Setup writes it after the plugin. OpenCode discovers only plugin modules and directories, so it leaves the record for the CAFleet plugin to read. The record is generated by setup and checked for usability rather than byte equality. The plugin executes the recorded path.
 
@@ -339,17 +336,9 @@ Setup writes success lines to stdout. Print the skills line after copying all sk
 
 Use the §8 classifier for setup, doctor and every invocation that opens an existing database, including a `launch` that attaches Director facilities. Classify a committed snapshot before reading application rows. Use a read-only WAL index when available. Without a WAL, read the main file under a shared lock and confirm that no WAL appeared. With a WAL but no accessible index, inspect a private copy, retrying within the inspection deadline if either source changes during copying. Preserve the database and existing sidecars during preflight.
 
-Revalidate a current file on the live connection under normal SQLite locking. Setup also accepts a missing or empty selection and initializes it atomically (§8). Other guarded commands reject it with `no cafleet database; run 'cafleet setup'`, subject to the absent default database outcome in § `launch`. Reject an incompatible file before mutation or asset installation with `database format is incompatible at 'PATH'; choose an empty database path and run 'cafleet setup'.` Doctor reports the classification and continues independent checks.
+Revalidate a current file on the live connection under normal SQLite locking. Setup also accepts a missing or empty selection and initializes it atomically (§8). Other guarded commands reject it, subject to the absent default database outcome in § `launch`. Reject an incompatible file before mutation or asset installation (§ Error Messages). Doctor reports the classification and continues independent checks.
 
-Use the path as written in the URL for these diagnostics and doctor's `cafleet <VERSION> at <path>`. Preserve the cause and exit 1 on failure.
-
-| Failure | Message |
-|---|---|
-| Path inspection | `cannot inspect database at '<path>': <io error>` |
-| Open | `failed to open database at '<path>': <cause>` |
-| Connection settings | `failed to apply connection PRAGMAs: <cause>` |
-| Schema initialization | `database initialization failed: <cause>` |
-| Other SQLite errors, including later operations | `database error: <cause>` |
+Use the path as written in the URL for diagnostics and doctor's `cafleet <VERSION> at <path>`. Preserve the cause and exit 1 on inspection, open, connection settings, initialization and other SQLite failures, including later operations (§ Error Messages).
 
 `--help` renders at parse time and exits before any command body runs, so neither group-level help (`cafleet fleet --help`) nor subcommand help (`cafleet fleet create --help`) triggers the guard; both print help and exit 0 even under a missing database.
 
@@ -527,9 +516,7 @@ A full-environment diagnosis that reports **every** check, with no early abort w
 
 Text output prints one `<status> <name>: <detail>` row per check in check order (§ Check rows). Escape the detail according to §6.4 CLI diagnostic encoding. `--json` prints a compact array of objects in the same order, each ordered `name, status, detail` and using the unmodified detail as its string value.
 
-Statuses are `ok`, `info`, `warn` and `error`. After printing, doctor exits 1 with
-`Error: doctor found errors` when any check has status `error`; otherwise it
-exits 0, `warn` included.
+Statuses are `ok`, `info`, `warn` and `error`. After reporting, doctor exits 1 for any `error` check (§ Error Messages) and 0 otherwise, `warn` included.
 
 ##### Check rows
 
@@ -602,7 +589,7 @@ Visit non-deleted fleets in ascending fleet ID. Skip an inactive root and a pend
 
 ###### OpenCode preset checks
 
-Check the resolved preset `<preset base>/agents/<mode>.md` for every OpenCode launch-policy choice (§6.9 Launch policy and capability registry), in catalog order. The default choice's check is `opencode.preset`. Each other choice's check is `opencode.preset.<mode>`. After the shared `info` cases of § Extension checks, a readable preset is `ok` with its path. A missing or unreadable preset is `error`, `<path>: <cause>; run 'cafleet setup --coding-agent opencode'`.
+Check every OpenCode mode's preset in installation order (§ Asset installation). The default choice's check is `opencode.preset`. Each other choice's check is `opencode.preset.<mode>`. After the shared `info` cases of § Extension checks, a readable preset is `ok` with its path. A missing or unreadable preset is `error`, `<path>: <cause>; run 'cafleet setup --coding-agent opencode'`.
 
 ###### Extension checks
 
@@ -628,7 +615,7 @@ Resolve the complete body, including any `--file -` stdin wait, before starting 
 
 ##### `message show`
 
-`cafleet message show MESSAGE_ID [--json]` returns the full record in any state (§6.2 Messaging). The message ID alone suffices to recover a body.
+`cafleet message show MESSAGE_ID [--json]` reads one record in any state by ID alone (§6.2 Messaging). Use `--json` for the complete body (§6.4 Text-mode projection).
 
 #### `cafleet member` — Member Lifecycle + Pane Interaction
 
@@ -656,7 +643,7 @@ Register a member **and** spawn its coding-agent pane. A fleet has exactly one r
 1. Require an existing non-deleted fleet. When `--coding-agent` is omitted, resolve the active root Director's recorded backend.
 2. Validate model, effort and permission mode in that order (§6.7 Model selection, §6.7 Reasoning effort and § Help text), then resolve the body (§ Text bodies).
 3. Acquire the fleet layout lock within 60 seconds (§6.5 Fleet window layout). A busy lock exits 1 with the create busy error (§ Error Messages) and registers nothing. Defer termination (§6.5 Termination during pane input), start the ten-second creation deadline and retain the layout lock through `started` or compensation.
-4. Read the Director placement and resolve the recorded multiplexer and its executable (§6.5 Backend selection). For the native agent, read HOME and resolve the selected config directory (§ Config-dir resolution), resolve the binary on PATH or exit 1 with `binary AGENT not found on PATH`, and for OpenCode read the selected `<preset base>/agents/<mode>.md` or exit 1 with its preset error (§ Error Messages).
+4. Read the Director placement and resolve the recorded multiplexer and its executable (§6.5 Backend selection). For the native agent, read HOME and resolve the selected config directory (§ Config-dir resolution), resolve the binary on PATH or exit 1 with `binary AGENT not found on PATH`, and for OpenCode read only the selected mode's preset (§ Asset installation) or exit 1 with its preset error (§ Error Messages).
 5. Read occupancy and scanned window heights to choose a slot (§6.5 Slot selection). Probe the native version within the earlier of the creation deadline and two seconds from probe start (§6.9 Native version probe), and write any warning to stderr.
 6. Read the canonical database identity, derive the default URL and validate prompt syntax and required database substitution (§ Spawn-prompt substitution). Resolve the forwarded config variable, runtime artifact paths, working directory, initial terminal size (stdin's size when interactive, otherwise 24 rows × 80 columns), then launch nonce.
 7. Require a live fleet in the registration transaction, register the pending member, placement and run (§6.2 Members), then start the runner (§ Creation failure compensation).
@@ -746,7 +733,7 @@ After its registry read, member show probes the ordinary member's runner through
 
 ##### `member list`
 
-`cafleet member list FLEET_ID [--json]` requires the live-fleet checks in order — the fleet exists (`fleet '<fleet-id>' not found.`), is not deleted (`fleet <fleet-id> is deleted`) and its root Director is active (`fleet <fleet-id>'s root Director (member <id>) is not active.`), each exit 1 — then lists every **active** registry entry of the fleet (root Director and ordinary members) and takes no identity flag; an empty roster prints `0 members.`. Field projection, the `window` column and absent values: §6.3 Member list output; rows and activity: §6.2 Members. Text idle values render as `Ns` / `Nm` / `Nh`. Per-member `description` and `registered_at` are on §6.3 `member show`.
+`cafleet member list FLEET_ID [--json]` takes no identity flag. Check in order that the fleet exists, is not deleted and has an active root Director. Each failure exits 1 (§ Error Messages). List every **active** registry entry of the fleet, including its root Director. Field projection, the `window` column and absent values: §6.3 Member list output; rows and activity: §6.2 Members. Text idle values render as `Ns` / `Nm` / `Nh`. Per-member `description` and `registered_at` are on §6.3 `member show`.
 
 ##### `member prompt`
 
@@ -983,7 +970,8 @@ Use §6.4 CLI diagnostic encoding for error streams and prefixes. Input errors u
 |---|---|---|---|
 | (any surface resolving a config dir) | A set config-path variable holds a non-absolute value (empty string and relative paths included); `doctor` reports it as the agent's configuration check instead | §6.3 Config-dir resolution validation | 1 |
 | (any surface resolving a config dir) | A set config-path variable or `HOME` holds a value that is not valid UTF-8 (§6.3 Config-dir resolution) | `Error: <VAR> is not valid UTF-8` | 1 |
-| (any command that opens a database other than `setup` or `doctor`) | A missing, empty or incompatible database, subject to the default absence outcome in §6.3 `launch` | §6.3 Schema-version guard | 1 |
+| (guarded commands except `setup` and `doctor`) | Missing or empty database, subject to the default absence outcome in §6.3 `launch` | `Error: no cafleet database; run 'cafleet setup'` | 1 |
+| (guarded commands except `doctor`) | Incompatible database (§6.3 Schema-version guard) | `Error: database format is incompatible at 'PATH'; choose an empty database path and run 'cafleet setup'.` | 1 |
 | (commands deriving the default database, including to build or re-validate a runtime event with a Director action) | `HOME` is unset, or not valid UTF-8 (§6.3 Database selection) | `Error: HOME is not set; cannot derive the default database path`, `Error: HOME is not valid UTF-8; cannot derive the default database path` | 1 |
 | (any command with a database) | The URL lacks the `sqlite:///` prefix (§6.3 Database selection) | `Error: database URL must use the sqlite scheme (sqlite:///<path>); got '<url>'` | 1 |
 | (any command with a database) | The URL's path is empty or `:memory:` (§6.3 Database selection) | `Error: database URL has no file path` | 1 |
@@ -994,8 +982,9 @@ Use §6.4 CLI diagnostic encoding for error streams and prefixes. Input errors u
 | `setup` | A missing parent directory of the database path cannot be created (§6.3 `cafleet setup`) | `Error: cannot create <dir>: <io error>` | 1 |
 | `setup` | Initializing the schema fails (§6.3 `cafleet setup`) | `Error: database initialization failed: <cause>` | 1 |
 | `setup` | The operating system cannot report the running executable's path for an extension's executable record (§6.3 Asset installation) | `failed to install extension into <record>: cannot resolve the running cafleet: <io error>`, `<record>` being the executable record path | 1 |
-| (any command with output) | Writing stdout fails with a broken pipe, e.g. `cafleet member list 1` piped into `head -1`; the command stops writing and nothing goes to stderr | — | The command's own result |
+| (any command with output) | Broken stdout pipe (§6.4 CLI diagnostic encoding) | No diagnostic for the pipe itself | The command's own result |
 | (any command with output) | Writing stdout fails with any other error | `Error: failed to write output: <cause>` | 1 |
+| `doctor` | Any check has status `error`, even if the report encounters a broken pipe | `Error: doctor found errors` | 1 |
 | `input reconcile` | The pinned input has no recorded placement (a deregistered member; a deleted fleet's input fails the Director-only guard first), so no live runner can synchronize the receipt; the receipt stays uncertain (§6.9 Durable input receipts and settlement) | `Error: receipt reconciliation requires the member's live runner; the input stays uncertain` | 1 |
 | (runner queue housekeeping) | A queued receipt is no longer `ready`; the runner fences ordinary input (§6.9 Queue housekeeping) | `queued input INPUT_ID changed to STATE outside the runner queue` | — |
 | `member prompt` / `member exec` | Above the plain-input limit and profile framing is `plain`; CAUSE in the command's pre-write error | `the input is N UNIT, above the BACKEND plain-input limit of MAX UNIT, and the BACKEND profile has no bracketed-paste delivery` | 1 |
@@ -1014,13 +1003,12 @@ Use §6.4 CLI diagnostic encoding for error streams and prefixes. Input errors u
 | `member create` | The herdr `tab create` reply has an empty or whitespace-only root pane ID; the cleanup diagnostic follows | `Error: runner pane spawn failed: herdr tab create returned an empty pane ID` | 1 |
 | `member create` | A herdr re-parenting move failed; a stderr diagnostic while the spawn continues (§6.5 herdr re-parenting) | `layout re-parenting incomplete: <cause>` | The command's own result |
 | `setup` | An extension file or its executable record cannot be installed (§6.3 Asset installation) | `failed to install extension into <target>: <error>` | 1 |
-| `member create` | `--coding-agent opencode` with the selected agent preset missing or unreadable at the resolved preset path, before registration or multiplexer effects. `<preset>` is the resolved `<preset base>/agents/<mode>.md` for the resolved launch policy, and `<cause>` is the read error | `Error: cannot read opencode agent preset at <preset>: <cause>; run 'cafleet setup --coding-agent opencode' first` | 1 |
+| `member create` | The selected OpenCode preset is missing or unreadable before registration or multiplexer effects. `<preset>` is its resolved path (§ Asset installation) and `<cause>` is the read error | `Error: cannot read opencode agent preset at <preset>: <cause>; run 'cafleet setup --coding-agent opencode' first` | 1 |
 | (any command-line argument) | A missing positional subject id (missing-required-argument error naming the positional); a non-integer id or a `permission respond` `--choice` outside the choice-id shape (invalid-value error); neither or both of the positional body and `--file` (`message send` / `member create`) or of `--decision` and `--choice` (`permission respond`) (argument-group error). `permission respond` errors precede lock or byte effects | A parse error — an unknown subcommand or option, a missing required argument, an invalid value, or conflicting arguments — writes to stderr, leaves stdout empty and exits 2 before any command body runs. Its first line begins with `error: ` (lowercase, distinguishing it from the `Error: ` prefix of application errors). It names the offending argument: a missing required argument by its placeholder (for example `<MEMBER_ID>`), an invalid value by the argument and the rejected value, a fixed-value option additionally by its accepted values, and a conflict by both arguments. The rest of its wording is implementation-defined (§ CLI parse rules). | 2 |
 | `fleet show` / `fleet delete` / `member list` / `member create` | Unknown fleet ID; for `member create`, raised by the first fleet check, after the schema-version guard and before Director resolution | `Error: fleet '<fleet-id>' not found.` | 1 |
-| `member create` | Into a soft-deleted fleet | `Error: fleet X is deleted` | 1 |
-| `member create` | The live-fleet guard: the fleet's root Director is not an active member | `Error: fleet <fleet-id>'s root Director (member <id>) is not active.` | 1 |
+| `member create` / `member list` / `member show` / `message send` | The fleet is soft-deleted | `Error: fleet <fleet-id> is deleted` | 1 |
+| `member create` / `member list` / `member show` / `message send` | The live-fleet guard: the fleet's root Director is not an active member | `Error: fleet <fleet-id>'s root Director (member <id>) is not active.` | 1 |
 | `member list` | An activity timestamp does not parse; the lexicographic maximum is chosen first | `Error: invalid stored value for messages.created_at: <value>` | 1 |
-| `member list` / `member show` | The fleet is soft-deleted, or its root Director is not active (§6.3 `member list`) | `Error: fleet <fleet-id> is deleted`, `Error: fleet <fleet-id>'s root Director (member <id>) is not active.` | 1 |
 | `setup` | `HOME` is unset when setup reads it after database preparation (§6.3 Config-dir resolution) | `Error: HOME is not set` | 1 |
 | `event show` / `input show` / `input reconcile` | An unknown event or input ID | `Error: Event <event-id> not found`, `Error: Input <input-id> not found` | 1 |
 | `member delete` | Against the root Director's id | `Error: cannot deregister the root Director; use 'cafleet fleet delete' instead` | 1 |
@@ -1059,7 +1047,7 @@ A *context line* is one stderr line after the primary error, made of the known f
 
 §6.3 defines the command projections. Write each result to stdout, ending its text or compact JSON with LF. Text capture writes the selected pane content directly without an added line break (§6.3 `member capture`).
 
-Each public message record has ordered keys `message_id,from_member_id,to_member_id,created_at,status_state,status_timestamp,text`. Each ID is an integer. Use the stored status and timestamps from §6.2 Messaging. The `text` string contains the complete body.
+`message send` and `message show` each emit one envelope (§6.3 Output shapes). Its JSON `message` record has ordered keys `message_id,from_member_id,to_member_id,created_at,status_state,status_timestamp,text`. Each ID is an integer. Use the stored PTY write state and timestamps (§6.2 Messaging and §6.9 Message accounting). The `text` string contains the complete body.
 
 ##### Text-mode projection
 
@@ -1076,11 +1064,11 @@ Each public message record has ordered keys `message_id,from_member_id,to_member
 build OK
 ```
 
-Join several envelopes with two LFs. A body of at most 200 Unicode scalars renders unchanged. For a longer body, render its first 200 scalars followed by `…`. JSON output and captures preserve complete text. Pane preview lines follow §6.5 Push notifications.
+A body of at most 200 Unicode scalars renders unchanged. For a longer body, render its first 200 scalars followed by `…`. JSON output and captures preserve complete text. Pane preview lines follow §6.5 Push notifications.
 
 #### CLI diagnostic encoding
 
-Write diagnostics to stderr in both output modes. Prefix the first application-error line with `Error: `. Parse errors use §6.3 CLI parse rules. A structured held, rejected or uncertain permission reply prints its result to stdout first (§6.3 Permission commands). Doctor writes its complete report to stdout before failing for any `error` check. When writing stdout encounters a broken pipe, stop output and keep the command's own result. Any other output failure yields `Error: failed to write output: CAUSE` and exit 1.
+Write diagnostics to stderr in both output modes. Prefix the first application-error line with `Error: `. Parse errors use §6.3 CLI parse rules. A structured held, rejected or uncertain permission reply prints its result to stdout first (§6.3 Permission commands). A broken pipe stops the stdout write and preserves the command's result and independent stderr diagnostics. If any check has status `error`, `doctor` still prints its failure summary to stderr after attempting the report and exits 1. Other stdout write failures exit 1 with the output diagnostic (§6.3 Error Messages).
 
 In a doctor text row, replace LF in the detail with `\n` and CR with `\r`. For command hints that include `--database-url SHELL_WORD`, insert the URL verbatim when every character is an ASCII alphanumeric or one of `_./:~@%+=,-`. Otherwise quote it with single quotes and replace each internal apostrophe with `'\''`.
 
@@ -1595,7 +1583,7 @@ Setup installs the exact bytes of `assets/presets/codex/cafleet.rules` under `<c
 
 #### opencode preset
 
-Setup installs the exact bytes of the selected `assets/presets/opencode/<mode>.md` in the effective config directory's `agents/`. OpenCode finds agents in the default config and the directory selected by `OPENCODE_CONFIG_DIR`. Definitions with the same name can merge. The selected preset allows the broker shell globs with their arguments. Pass an explicit database URL after the subcommand. The matching contract covers individual shell commands in configurations without MCP servers. Permission to run a command also permits the code and hooks it executes, and file-tool denials apply to those tools only. For example, `message send --file` reads the specified file as the message body.
+OpenCode launches with the resolved mode's preset (§6.3 Asset installation and §6.7 Per-backend spawn argv). OpenCode finds agents in the default config and the directory selected by `OPENCODE_CONFIG_DIR`. Definitions with the same name can merge. The selected preset allows the broker shell globs with their arguments. Pass an explicit database URL after the subcommand. The matching contract covers individual shell commands in configurations without MCP servers. Permission to run a command also permits the code and hooks it executes, and file-tool denials apply to those tools only. For example, `message send --file` reads the specified file as the message body.
 
 Under `cafleet-ask`, unmatched shell commands open a request on the original native surface. Apply §6.9 to detect and answer supported requests. A layout-limited request or a free-form reason uses the original native surface. Under `cafleet`, unmatched commands fail without a permission request. Non-shell permissions in the shipped presets produce no question form. Both presets deny the plugin's `cafleet` tool action. CAFleet ships no MCP stanzas.
 
@@ -3167,7 +3155,7 @@ Apply §6.4 JSON encoding and Text-mode projection to the command-specific field
 
 ### 7.4 Logging & stdout discipline
 
-Write command records to stdout and warnings and cleanup diagnostics to stderr. Preserve records and side effects already committed on a later failure. A committed send succeeds independently of asynchronous preview delivery. A submission without a confirmed outcome follows §6.9 Delivery reporting. For command record output, a broken pipe ends output successfully. Other write errors fail with `failed to write output: <io error>`.
+Write command records to stdout and warnings and cleanup diagnostics to stderr. Preserve records and side effects already committed on a later failure. A committed send succeeds independently of asynchronous preview delivery. A submission without a confirmed outcome follows §6.9 Delivery reporting. For stdout write failures and independent stderr diagnostics, apply §6.4 CLI diagnostic encoding.
 
 ### 7.5 Time discipline
 
