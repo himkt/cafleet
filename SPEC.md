@@ -115,7 +115,7 @@ Preserve the validation boundary and explicit cause. Missing member/message, ina
 | Command | Purpose | Subject | JSON |
 |---|---|---|---|
 | `setup` | Initialize the version's database and install assets | — | no |
-| `launch -- AGENT [ARGS...]` | Run a native Director in an interactive PTY | — | no |
+| `launch -- COMMAND [ARG...]` | Run a command in an interactive PTY | `COMMAND` | no |
 | `doctor` | Diagnose multiplexer, database and agent assets | — | yes |
 | `fleet create` | Register the calling Director atomically | — | yes |
 | `fleet list` / `fleet show` | Read fleet registry | `FLEET_ID` for show | yes |
@@ -136,7 +136,7 @@ Preserve the validation boundary and explicit cause. Missing member/message, ina
 
 The global option `--database-url <url>` selects the SQLite database. Allow one occurrence per level of the command path: after `cafleet`, after a command group such as `fleet`, and after the leaf subcommand. A repeat on one level is a parse error (exit 2). When several levels carry the option, use the deepest level's value. For example, `cafleet --database-url A fleet list --database-url B` selects `B`. When the option is omitted, use `sqlite:///` plus `~/.local/share/cafleet/cafleet_<VERSION>.db` with `<VERSION>` set to the running release version (§7.6).
 
-The default expands HOME once, before any command runs, `setup` and `doctor` included. An unset `HOME` fails with `HOME is not set; cannot derive the default database path` and a `HOME` that is not valid UTF-8 with `HOME is not valid UTF-8; cannot derive the default database path`, both exit 1; an explicit `--database-url` reads no `HOME` for selection. `member create` still reads `HOME` to decide whether `{database_url}` renders `default` (§ Spawn-prompt substitution), after the native version probe and before the placeholder check, failing with the `HOME` errors above. Building or re-validating a runtime event with a Director action also reads `HOME` for the same default database decision, even with an explicit `--database-url` (§6.9 Persistence, notification and read interfaces).
+Commands that use the database derive the default from `HOME` once. `launch` derives it only when attaching a Director candidate (§ `launch`). An unset `HOME` fails with `HOME is not set; cannot derive the default database path` and a `HOME` that is not valid UTF-8 with `HOME is not valid UTF-8; cannot derive the default database path`, both exit 1; an explicit `--database-url` reads no `HOME` for selection. `member create` still reads `HOME` to decide whether `{database_url}` renders `default` (§ Spawn-prompt substitution), after the native version probe and before the placeholder check, failing with the `HOME` errors above. Building or re-validating a runtime event with a Director action also reads `HOME` for the same default database decision, even with an explicit `--database-url` (§6.9 Persistence, notification and read interfaces).
 
 An explicit URL has the form `sqlite:///<path>`: the path is the text after the literal prefix `sqlite:///`, so `sqlite:///etc/x` names the relative path `etc/x` and an absolute path needs four slashes (`sqlite:////var/x.db`). Any other prefix fails with `database URL must use the sqlite scheme (sqlite:///<path>); got '<url>'`, exit 1. The path is a plain filesystem filename: it is never interpreted as an SQLite `file:` URI, so `sqlite:///file:x?mode=memory` names the relative file `file:x?mode=memory`. An empty path (`sqlite:///`) and the path `:memory:` fail with `database URL has no file path`, exit 1. Resolve a relative file path against the invoking working directory (§6.5 Pane spawn working directory) before canonicalizing the database file for shared pane-lock identity. A literal tilde in an explicit URL is not expanded.
 
@@ -175,9 +175,10 @@ For `member exec`, use the usage body `cafleet member exec [OPTIONS] <MEMBER_ID>
 
 ```text
 Example
-  cafleet launch -- codex --model MODEL
+  cafleet launch -- codex resume
+  cafleet launch -- codex --no-daemon --model MODEL
 
-Automatic delivery waits for a verified empty chat editor. Only an unchanged message staged by this session is eligible for automatic Enter.
+Director delivery waits for a verified empty chat editor. Only an unchanged message staged by this session is eligible for automatic Enter.
 ```
 
 #### Output shapes
@@ -253,7 +254,7 @@ The guard is cooperative, not a security boundary: it stops a member that passes
 
 #### `permissions.allow` coverage
 
-Prefix rules such as `Bash(cafleet message *)` cover broker operations, including `cafleet message show ID --json`. Literal IDs and trailing JSON flags preserve prefix matching.
+Host grants scoped to `cafleet message VERB` match the required broker operations with a trailing `--database-url URL`. A leading `--database-url URL` follows normal host review unless a separate rule matches the exact leading URL and broker verb. `launch` and Director-only commands follow the native host policy. Literal IDs and trailing JSON flags preserve prefix matching.
 
 Ask entries for the Director's pane-input prefixes follow §6.7 Claude permission posture, which states the permission-profile contract.
 `cafleet permission respond` runs under the Director host's effective policy after its request-specific decision and bypasses no ask, deny or managed rule. Ordinary member role authority covers broker reception and evidence routing, while the Director owns permission responses.
@@ -268,9 +269,9 @@ A text is **blank** when every scalar has the Unicode `White_Space` property, in
 
 Each command applies its checks in the order below. The first failing check decides the error and the exit code, and no later check runs.
 
-1. Argument parsing (§ CLI parse rules); a parse error exits 2.
+1. Argument parsing (§ CLI parse rules); a parse error exits 2. For `launch`, continue directly with § `launch`.
 2. Without `--database-url`, the default database derivation (§ Database selection); a `HOME` error exits 1.
-3. For `member press`, validate keys (§ `member press`). For `launch`, resolve the backend and validate the native argv (§ `launch`). Either command exits 2 on validation failure.
+3. For `member press`, validate keys (§ `member press`), exiting 2 on validation failure.
 4. Validate the database URL (§ Database selection), classify the database and open and revalidate the invocation connection (§ Schema-version guard). Failures exit 1. `setup`, `doctor` and `__member-run` use their own storage entry paths. A `member press` failure here appends `keys were not dispatched to member <id>.`. A permission command's failure here appends its context line (§ Error Messages).
 5. The Director-only command guard (§ Director-only command guard), exit 1.
 6. `member exec` only: the command line from its inline or `--file` source (§ `member exec`), exit 2 for an invalid line and exit 1 for a `--file` error.
@@ -336,9 +337,9 @@ Setup writes success lines to stdout. Print the skills line after copying all sk
 
 #### Schema-version guard
 
-Use the §8 classifier for setup, doctor and every invocation that opens an existing database, including `launch`. Classify a committed snapshot before reading application rows. Use a read-only WAL index when available. Without a WAL, read the main file under a shared lock and confirm that no WAL appeared. With a WAL but no accessible index, inspect a private copy, retrying within the inspection deadline if either source changes during copying. Preserve the database and existing sidecars during preflight.
+Use the §8 classifier for setup, doctor and every invocation that opens an existing database, including a `launch` that attaches Director facilities. Classify a committed snapshot before reading application rows. Use a read-only WAL index when available. Without a WAL, read the main file under a shared lock and confirm that no WAL appeared. With a WAL but no accessible index, inspect a private copy, retrying within the inspection deadline if either source changes during copying. Preserve the database and existing sidecars during preflight.
 
-Revalidate a current file on the live connection under normal SQLite locking. Setup also accepts a missing or empty selection and initializes it atomically (§8). Other guarded commands reject it with `no cafleet database; run 'cafleet setup'`. Reject an incompatible file before mutation or asset installation with `database format is incompatible at 'PATH'; choose an empty database path and run 'cafleet setup'.` Doctor reports the classification and continues independent checks.
+Revalidate a current file on the live connection under normal SQLite locking. Setup also accepts a missing or empty selection and initializes it atomically (§8). Other guarded commands reject it with `no cafleet database; run 'cafleet setup'`, subject to the absent default database outcome in § `launch`. Reject an incompatible file before mutation or asset installation with `database format is incompatible at 'PATH'; choose an empty database path and run 'cafleet setup'.` Doctor reports the classification and continues independent checks.
 
 Use the path as written in the URL for these diagnostics and doctor's `cafleet <VERSION> at <path>`. Preserve the cause and exit 1 on failure.
 
@@ -385,35 +386,33 @@ Recheck the live, unbound session (§ Director launch discovery) inside the regi
 
 ##### `launch`
 
-`cafleet launch [--database-url URL] -- AGENT [NATIVE_ARGS...]` resolves AGENT from the backend registry. An unknown token exits 2 with `unknown coding agent 'AGENT'`. Construct native argv from the accepted argument grammar and forward the accepted tokens in their supplied order after the backend prefix.
+`cafleet launch [--database-url URL] -- COMMAND [ARG...]` requires an explicit `--` and a nonempty command token. The command and every argument must be UTF-8. A syntax or encoding error exits 2. Treat every token after the separator as literal child argv, including empty arguments, spaces, leading dashes, an additional `--` and shell metacharacters. The child interprets its arguments. Use an explicit shell command when shell interpretation is wanted.
 
-| Agent | Native argv and accepted arguments after the agent name |
-| --- | --- |
-| Claude Code | `claude` followed by optional `--model MODEL` and an optional resume selector (`--continue` or `--resume SESSION_ID`). |
-| Codex | `codex --no-daemon` followed by optional `--model MODEL`, or `codex --no-daemon resume (--last \| SESSION_ID)` followed by optional `--model MODEL`. Use `--no-daemon` on both paths so native tool calls stay in the session-local ancestry (SPEC §6.7). |
-| OpenCode | `opencode mini --standalone` followed by optional `--model PROVIDER/MODEL` and an optional resume selector (`--continue` or `--session SESSION_ID`). Use the native default agent and installed CAFleet goal plugin. |
+Apply these checks in order.
 
-Each named option appears at most once. `--model`, `--resume` and `--session` take one nonempty token that does not start with a hyphen. The other listed options take zero values. Accept long, separate-token forms only. Accept Claude and OpenCode options in either order. An argument outside this grammar exits 2 with `unsupported interactive arguments for AGENT (use --model MODEL or a native resume selector)`. Model values then follow §6.7 Model selection when the parser encounters the model pair.
+1. Require terminal stdin and stdout, or fail with `cafleet launch requires interactive stdin and stdout`. Resolve a bare command through `PATH` and a token containing `/` as an absolute path or relative to the working directory. Require the executable path to be UTF-8 and use it as argv[0]. Require a complete process ancestry walk (§ Director launch discovery) and reject any enclosing launch with `nested cafleet launch sessions are unsupported`. Terminal, resolution and ancestry failures exit 1.
+2. Select a Director candidate by the invoked tokens using the table below. Other invocations run relay-only and open no database, verify no pane, run no native version probe and stage no automatic input.
+3. For a candidate, check multiplexer presence, open the selected database and verify the pane (§ Caller pane verification), in that order. If neither multiplexer is present or if the default database file is absent, report the reason and run relay-only. Reject an ambiguous or unverifiable multiplexer, an unavailable explicit database, or an incompatible or unreadable database with exit 1. A selector before `--` applies only to Director attachment.
+4. Probe the candidate's resolved executable for up to three seconds with the backend's version invocation (§6.9 Native version probe). Require the exact frontend and reported version declared by the bundled `director_pty` capability (§6.9 Director PTY capability). A failed probe exits 1 with the backend and probe cause. A missing or incompatible capability exits 1 with the backend, reported version and guidance to select a frontend and version covered by the release. Perform these checks before creating a session or spawning the interactive child.
+5. Insert the unbound session for a verified Director candidate. Session insertion failure exits 1 before spawn. Prepare the PTY, install signal handlers, enter raw mode and spawn the resolved command with the original argument vector, inherited environment and current working directory. Publish the native child generation for an attached session. If publication fails while the child lives, terminate it and report the cause. If the child already exited, preserve its status.
 
-After argv validation, open the selected database through the schema-version guard. Then:
+| Invoked tokens after `--` | Director frontend |
+|---|---|
+| Exactly `claude` | Claude Code |
+| `codex --no-daemon`, with optional trailing arguments | Codex session-local frontend |
+| `opencode mini --standalone`, with optional trailing arguments | OpenCode standalone mini |
 
-1. Require terminal stdin and stdout, or fail with `cafleet launch requires interactive stdin and stdout`.
-2. Resolve AGENT's executable on PATH, or fail with `binary AGENT not found on PATH`. Use its path as argv[0], or fail with `native executable path is not UTF-8`. Probe its native version with a three-second bound (§6.9 Native version probe). A failed probe exits 1 with the backend and probe cause. Select the Director profile using §6.9 Director PTY capability. A missing or incompatible capability exits 1 with the backend, reported version and guidance to select a frontend and version covered by the installed CAFleet release.
-3. Duplicate stdin, read its terminal size, and resolve the working directory. Read the caller's multiplexer environment and require a complete ancestry walk (§ Director launch discovery). Scan for wrappers and fail with `nested cafleet launch sessions are unsupported` if a single verified wrapper exists. Verify the env pane through § Caller pane verification. Read the concrete pane context, or fail with `Director pane disappeared during launch` if the selected pane no longer exists.
-4. Publish the unbound launch identity after verifying the Director profile and pane.
-5. Prepare the Unix PTY relay, install signal handlers and enter raw mode. Spawn the resolved argv directly, using the launch directory, terminal size and the inherited environment. Record the native process generation. A publication failure aborts the relay while the child is alive. Relay native output byte-for-byte, parsing it locally, and relay outer input, replies and resize to the owned PTY. The native client owns its dialogs, trust, approvals, goals and history. The launch uses its own session record and has no ordinary-member input control socket.
+For Director attachment, insert a `director_sessions` row (§8) with the runner's PID and start identity, `executable_identity` as decimal `device:inode` of CAFleet's running executable, the coding agent and the verified mux backend, server, session, window ID and pane ID. Use the §6.9 database identity JSON (canonical path, device, inode and instance ID). Let SQLite generate the session ID. Initially the fleet and native process pair are null. Publish the child's PID and start identity together while that pair is absent. Apply zero SQLite busy wait during Director relay.
 
-Insert a `director_sessions` row (§8) with the runner's PID and start identity, `executable_identity` as decimal `device:inode` of the running CAFleet executable, the coding agent and the resolved mux backend, server, session, window ID and pane ID. Use the §6.9 database identity JSON (canonical path, device, inode and instance ID). Let SQLite generate the session ID. Initially the fleet and native process pair are null. Publish the child's PID and start identity together on the same session while the pair is absent. Apply zero SQLite busy wait during relay.
+Use one relay loop for every launch. Forward outer input, terminal replies and resizes to the owned PTY and relay the child output and stderr through it. Only an attached Director with a committed binding whose fleet root and placement match the launch can stage text or Enter. Recheck this tuple under §6.9 Recipient PTY delivery. A launch has no ordinary-member input control socket.
 
-Begin automatic delivery only for a committed binding whose fleet root and placement match the launch. Recheck this tuple during delivery (§6.9 Recipient PTY delivery).
+On child exit, stop generating input and drain output through child EOF or 250 ms, whichever comes first. On outer EOF, hangup or handled termination, stop the relay. Return the child exit code, 128 plus the terminating signal number, or 1 when stopping without an observed child exit.
 
-On native exit, stop generating input and drain output through child EOF or 250 ms, whichever comes first. On outer EOF, hangup or handled termination, stop the relay. Return the native exit code, 128 plus the terminating signal number, or 1 when stopping without an observed native exit.
-
-Shut down the owned PTY and restore terminal settings, retaining cleanup failures alongside any primary error. Remove only this launch row, preserving the fleet and inbox. On removal failure write `Director session cleanup failed: CAUSE` to stderr and keep the relay result. Forced wrapper death closes the owned PTY and leaves a stale generation without guaranteed terminal restoration. A new wrapper starts unbound.
+On completion or failure, including spawn or child publication failure, shut down the PTY and restore terminal settings. Retain cleanup diagnostics alongside the primary result. If the launch inserted a session row, remove it and preserve the fleet and messages. On removal failure write `Director session cleanup failed: CAUSE` to stderr and keep the relay result. Forced wrapper death closes the PTY and can leave a stale generation and unrestored terminal. Each new attached launch starts unbound.
 
 ##### Caller pane verification
 
-A coding agent whose tool commands run in a long-lived shared server passes that server's environment to CAFleet, and that environment can name another pane or multiplexer. For `launch` and the caller pane check of `doctor`, verify the environment against process ancestry:
+A coding agent whose tool commands run in a long-lived shared server passes that server's environment to CAFleet, and that environment can name another pane or multiplexer. For Director attachment by `launch` and the caller pane check of `doctor`, verify the environment against process ancestry:
 
 1. Apply row 1 (§ Verification rows) before any multiplexer command.
 2. Detect the backend (§6.5 Backend selection).
@@ -460,7 +459,7 @@ For a check that requires a complete walk, an unreadable entry yields `cannot id
 For `fleet create`, apply these checks before verifying the recorded pane:
 
 1. Read the wrapper's process generation. If the process disappeared, fail with `cafleet launch ancestor exited`.
-2. Find the launch row by that PID and start identity in the selected database. A missing row yields `Director launch not found; select the same database as cafleet launch`. Compare the recorded executable identity to the invoking executable, yielding `Director launch executable changed` on mismatch. Decode the recorded database identity, yielding `invalid Director database identity: CAUSE` on invalid JSON. Compare it to the selected file's identity, including canonical path, device, inode and instance ID. A mismatch yields `runtime database identity changed`.
+2. Find the attached launch row by that PID and start identity in the selected database. Relay-only wrappers publish no row. A missing row yields `Director launch not found; select the same database as cafleet launch`. Compare the recorded executable identity to the invoking executable, yielding `Director launch executable changed` on mismatch. Decode the recorded database identity, yielding `invalid Director database identity: CAUSE` on invalid JSON. Compare it to the selected file's identity, including canonical path, device, inode and instance ID. A mismatch yields `runtime database identity changed`.
 3. If the row lacks the native child generation, repeat the row and identity checks at 10 ms intervals until publication or the one-second deadline. A still-absent child yields `cafleet launch is still starting; retry fleet create`.
 4. Require the requested coding agent to match the row, or fail with `coding agent does not match cafleet launch`. Next require the PID immediately below the wrapper on the walked chain to equal the published native PID, or fail with `caller is not descended from the native Director`.
 5. Apply the shared-server signature check to the ancestry at and above the wrapper. A match yields the shared-server refusal from § Refusal messages, with the `cafleet fleet create` prefix. The native subtree below the wrapper is session-local.
@@ -984,8 +983,8 @@ Use §6.4 CLI diagnostic encoding for error streams and prefixes. Input errors u
 |---|---|---|---|
 | (any surface resolving a config dir) | A set config-path variable holds a non-absolute value (empty string and relative paths included); `doctor` reports it as the agent's configuration check instead | §6.3 Config-dir resolution validation | 1 |
 | (any surface resolving a config dir) | A set config-path variable or `HOME` holds a value that is not valid UTF-8 (§6.3 Config-dir resolution) | `Error: <VAR> is not valid UTF-8` | 1 |
-| (any command except `setup` and `doctor`) | A missing, empty or incompatible database | §6.3 Schema-version guard | 1 |
-| (any command without `--database-url`, or any command that builds or re-validates a runtime event with a Director action) | `HOME` is unset, or not valid UTF-8 (§6.3 Database selection) | `Error: HOME is not set; cannot derive the default database path`, `Error: HOME is not valid UTF-8; cannot derive the default database path` | 1 |
+| (any command that opens a database other than `setup` or `doctor`) | A missing, empty or incompatible database, subject to the default absence outcome in §6.3 `launch` | §6.3 Schema-version guard | 1 |
+| (commands deriving the default database, including to build or re-validate a runtime event with a Director action) | `HOME` is unset, or not valid UTF-8 (§6.3 Database selection) | `Error: HOME is not set; cannot derive the default database path`, `Error: HOME is not valid UTF-8; cannot derive the default database path` | 1 |
 | (any command with a database) | The URL lacks the `sqlite:///` prefix (§6.3 Database selection) | `Error: database URL must use the sqlite scheme (sqlite:///<path>); got '<url>'` | 1 |
 | (any command with a database) | The URL's path is empty or `:memory:` (§6.3 Database selection) | `Error: database URL has no file path` | 1 |
 | (any command with a database) | The database path's existence cannot be checked, the file cannot be opened, or its connection settings fail (§6.3 Schema-version guard) | `Error: cannot inspect database at '<path>': <io error>`, `Error: failed to open database at '<path>': <cause>`, `Error: failed to apply connection PRAGMAs: <cause>` | 1 |
@@ -1115,7 +1114,7 @@ Use tmux windows or herdr tabs for placement. Invoke the selected program direct
 
 #### Backend selection
 
-`launch` and the caller checks in `doctor` read the caller's multiplexer environment. Apply §6.3 Caller pane verification, including the shared-server check before selection. Treat an empty variable as absent. `fleet create` uses the backend and server recorded by the verified launch (§6.3 `fleet create`).
+Director attachment by `launch` and the caller checks in `doctor` read the caller's multiplexer environment. Apply §6.3 Caller pane verification, including the shared-server check before selection. Treat an empty variable as absent. `fleet create` uses the backend and server recorded by the verified launch (§6.3 `fleet create`).
 
 | `HERDR_ENV` | `TMUX` | Result |
 |---|---|---|
@@ -1124,7 +1123,7 @@ Use tmux windows or herdr tabs for placement. Invoke the selected program direct
 | unset or empty | non-empty | tmux |
 | unset or empty | unset or empty | Error `no supported multiplexer detected: neither HERDR_ENV nor TMUX is set; run cafleet inside a tmux or herdr session` |
 
-The table gives the resolver's diagnostics. For either detection failure, `launch` reports `cafleet launch must be run inside a tmux or herdr session`. Fleet registration requires the recorded launch placement (§6.3). Subsequent operations on registered panes target the recorded server (§ Multiplexer context).
+The table gives the resolver's diagnostics. For Director attachment, `launch` applies the multiplexer outcomes of §6.3 `launch`. Fleet registration requires the recorded launch placement (§6.3). Subsequent operations on registered panes target the recorded server (§ Multiplexer context).
 
 #### Error taxonomy
 
@@ -1506,7 +1505,7 @@ A backend's eligibility describes supported roles. Per-run coverage and delivery
 
 ##### PTY delivery requirement
 
-Use `cafleet launch` with the frontend and exact native version declared in the backend's `director_pty` capability in `assets/profiles/<backend>.json`. Apply §6.9 Director PTY capability to select the capability and §6.9 Recipient PTY delivery to decide when the bound wrapper can type. A bound Director can receive outstanding messages after the last ordinary member exits.
+Use the Director selector of §6.3 `launch` with the frontend and exact native version declared in the backend's `director_pty` capability in `assets/profiles/<backend>.json`. Apply §6.9 Director PTY capability to select the capability and §6.9 Recipient PTY delivery to decide when the bound wrapper can type. A bound Director can receive outstanding messages after the last ordinary member exits.
 
 ##### Goal requirement
 
@@ -1582,7 +1581,7 @@ CAFleet names panes independently of the native application (§6.5 Window and pa
 
 Native directory consent, when requested, precedes readiness. In `auto`, an allowed call can run directly and other calls are reviewed by the native classifier, subject to applicable asks, denies, managed restrictions and blocking `PreToolUse` hooks. `allowManagedPermissionRulesOnly` makes the host disregard the spawn-time allow rule. If automatic review is unavailable, the host can show native forms. Apply the bundled profile's question and permission handling in §6.9. Explicit `dontAsk` permits built-in read-only commands, in-scope reads and allowed calls and denies other calls, including asks. Protected native paths remain protected by the host.
 
-Claude's spawn rule covers member broker commands. The runner command guard applies independently (§6.3). Directors can set native ask rules for `Bash(cafleet member prompt *)`, `Bash(cafleet member exec *)` and `Bash(cafleet member press *)` alongside an allow for `Bash(cafleet *)`. Ask takes precedence over allow. An `Edit` or `Write` setting applies to sessions loading that settings file. A read rule for relocated skills scopes its path to `<CLAUDE_CONFIG_DIR>/skills/**`.
+Claude's spawn rule covers member broker commands. The runner command guard applies independently (§6.3). Directors can set native ask rules for `Bash(cafleet member prompt *)`, `Bash(cafleet member exec *)` and `Bash(cafleet member press *)` alongside individual broker allow prefixes (`Bash(cafleet message send *)` and `Bash(cafleet message show *)`). Ask takes precedence over allow. An `Edit` or `Write` setting applies to sessions loading that settings file. A read rule for relocated skills scopes its path to `<CLAUDE_CONFIG_DIR>/skills/**`.
 
 #### Codex sandbox and configuration
 
@@ -1592,7 +1591,7 @@ A matching allow rule or approved escalation authorizes execution outside the sa
 
 #### codex rules file
 
-Setup installs the exact bytes of `assets/presets/codex/cafleet.rules` under `<codex home>/rules/cafleet.rules`. Codex loads the directory's `*.rules` files at startup. The shipped rule allows the `["cafleet"]` prefix. Keep operator rules in separate files and select the strictest matching decision in order `forbidden`, `prompt`, `allow`. Wrappers and variable expansion can change whether a command matches. If supplying a rules directory without the shipped file, an allow for `["cafleet", "message"]` covers the member's broker commands. The runner still applies the Director-only command guard.
+Setup installs the exact bytes of `assets/presets/codex/cafleet.rules` under `<codex home>/rules/cafleet.rules`. Codex loads the directory's `*.rules` files at startup. The shipped rules allow `["cafleet", "message", "send"]` and `["cafleet", "message", "show"]` as token prefixes. Use the scope and option placement of §6.3 `permissions.allow` coverage. Select the strictest matching decision in order `forbidden`, `prompt`, `allow`. Wrappers and variable expansion can change whether a command matches. The runner still applies the Director-only command guard.
 
 #### opencode preset
 
@@ -3129,7 +3128,7 @@ Runner and runtime-client operations fail with the texts below, exit 1 when they
 
 ### 7.1 Configuration & environment
 
-Resolve configuration as in §6.8. For multiplexer discovery by `launch` and `doctor`, use §6.5 Backend selection. The verified launch supplies the registration server, and existing placements supply the server for later pane operations.
+Resolve configuration as in §6.8. For Director attachment by `launch` and the caller checks in `doctor`, use §6.5 Backend selection. The verified launch supplies the registration server, and existing placements supply the server for later pane operations.
 
 ### 7.2 Error handling & exit-code policy
 

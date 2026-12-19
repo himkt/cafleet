@@ -1,30 +1,28 @@
 # Director sessions
 
-Start the Director with `cafleet launch`. It opens your native agent in a pseudo-terminal (PTY), preserving its current directory, configuration and permissions. CAFleet forwards your keystrokes, mouse input and terminal resizes. The same process watches the chat editor and sends previews through that PTY. The multiplexer provides the pane and the layout for the fleet.
+`cafleet launch` runs a command in a pseudo-terminal (PTY) and forwards your input, terminal size changes and the command's output. In an interactive terminal, use `cafleet launch -- bash` to start a shell or `cafleet launch -- codex resume` to open Codex's session picker. The command receives your arguments as supplied and owns their interpretation.
 
 ## Launch and register
 
 1. Open an interactive shell in tmux or herdr in your project directory.
-2. Run `cafleet launch [--database-url URL] -- AGENT [ARGS...]`. Use the same [database](storage.md#backend) for setup and every command in this session.
-3. When you want a fleet, ask the launched agent to run `cafleet fleet create --name example --coding-agent AGENT` with its actual backend. Record the returned fleet and Director IDs.
+2. Run `cafleet launch [--database-url URL] -- COMMAND [ARG...]` with one of the Director frontends below. Use the same [database](storage.md#backend) for setup and registration.
+3. Ask the launched agent to run `cafleet fleet create --name example --coding-agent AGENT` with its actual backend. Record the returned fleet and Director IDs.
 
-| Arguments after `--` | Native session |
+| Command after `--` | Director frontend |
 |---|---|
-| <code>claude [--model MODEL] [--continue &#124; --resume SESSION_ID]</code> | Interactive Claude Code |
-| <code>codex [resume (--last &#124; SESSION_ID)] [--model MODEL]</code> | Codex with `--no-daemon` |
-| <code>opencode [--model PROVIDER/MODEL] [--continue &#124; --session SESSION_ID]</code> | OpenCode 2.2.0 or later in `mini --standalone` with the default agent |
+| `claude` | Claude Code with its configured defaults. Use exactly the command shown for a Director. |
+| `codex --no-daemon` | Codex with session-local tools. You can append native arguments, for example `resume --last`. |
+| `opencode mini --standalone` | OpenCode with a private server for CAFleet's goal plugin. You can append native arguments. |
 
-Launch requires the frontend and exact native version declared in the installed release's bundled `director_pty` capability. Launch reports a failed probe or an unsupported version before starting the interactive agent.
+CAFleet verifies the exact native version declared by the installed release's bundled `director_pty` capability. An invalid pane, unavailable explicit database, failed version probe or unsupported version stops Director startup with a diagnostic.
 
-Use standalone OpenCode because its shared background service passes no client environment to plugins.
-
-Use separate tokens and specify each option at most once. For example, `cafleet launch -- codex resume --last` resumes the last native session. Enter prompts in the native editor after startup.
+A command outside the table, such as `claude -p`, a path or a wrapper script, uses the terminal relay alone. This mode opens no fleet database, performs no native version probe and supports no fleet registration or automatic previews. A Director frontend also runs relay-only with a diagnostic when you launch it outside a multiplexer or when the default database is absent.
 
 For a separate database, run these commands in your shell.
 
 ```bash
 cafleet setup --database-url sqlite:////tmp/director-example.db
-cafleet launch --database-url sqlite:////tmp/director-example.db -- codex
+cafleet launch --database-url sqlite:////tmp/director-example.db -- codex --no-daemon
 ```
 
 Then ask Codex to run the following command with its shell tool.

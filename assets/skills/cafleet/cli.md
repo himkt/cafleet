@@ -8,7 +8,7 @@ For command authority and procedures, see [Member](SKILL.md#member) and the [Dir
 |---|---|---|---|
 | `setup` | Initialize the version's database and install assets | — | no |
 | `doctor` | Diagnose multiplexer, database and agent assets | — | yes |
-| `launch` | Start an interactive Director session in a PTY | Native agent after `--` | no |
+| `launch` | Run a command in an interactive PTY | `COMMAND` after `--` | no |
 | `fleet create` | Register the calling Director atomically | — | yes |
 | `fleet list` / `fleet show` | Read fleet registry | `FLEET_ID` for show | yes |
 | `fleet delete` | End a fleet's ordinary members, then deregister the fleet | `FLEET_ID` | yes |
@@ -73,7 +73,7 @@ Text prints `N members:` or `1 member:`, then columns `member_id name kind backe
 
 ## `permissions.allow` coverage
 
-`Bash(cafleet message *)` covers broker operations, including `cafleet message show ID --json`. Claude members receive it at spawn, and setup installs the Codex and OpenCode allow rules. An operator may keep `Bash(cafleet member prompt *)`, `Bash(cafleet member exec *)` and `Bash(cafleet member press *)` under ask to confirm each Director pane-input dispatch; ask outranks allow.
+Use recorded broker invocations with a trailing `--database-url URL` to match the scoped Codex and OpenCode grants. Claude members receive a broker group grant at spawn. Recommended Claude host grants use the individual `Bash(cafleet message send *)` and `Bash(cafleet message show *)` prefixes. A leading URL follows normal host review unless a separate grant matches that exact URL and verb. `launch` and Director-only commands follow normal host policy. An operator may keep `Bash(cafleet member prompt *)`, `Bash(cafleet member exec *)` and `Bash(cafleet member press *)` under ask to confirm each Director pane-input dispatch; ask outranks allow.
 
 ## Text bodies
 
@@ -81,20 +81,22 @@ Text prints `N members:` or `1 member:`, then columns `member_id name kind backe
 
 ## Launch
 
-Run `cafleet launch [--database-url URL] -- AGENT [ARGS...]` in an interactive tmux or herdr pane from the project directory. Launch uses native settings and permissions and leaves the session unbound until the agent runs `fleet create`. Use the same database for setup, launch, registration and message lookup.
+Run `cafleet launch [--database-url URL] -- COMMAND [ARG...]` with terminal stdin and stdout. The command and arguments must be UTF-8. CAFleet resolves a bare command through `PATH` and a token containing `/` as an executable path. The command receives the supplied arguments literally, including a second `--` and empty tokens. Missing syntax or invalid UTF-8 arguments exit 2. An unusable terminal, unresolved executable or enclosing launch exits 1. The relay returns the child's status, 128 plus its terminating signal, or 1 if it stops before observing an exit.
 
-| Arguments after `--` | Native mode |
+| First tokens after `--` | Director frontend |
 |---|---|
-| `claude [--model MODEL] [--continue \| --resume SESSION_ID]` | Interactive Claude Code |
-| `codex [resume (--last \| SESSION_ID)] [--model MODEL]` | Codex with `--no-daemon` |
-| `opencode [--model PROVIDER/MODEL] [--continue \| --session SESSION_ID]` | OpenCode `mini --standalone` |
+| Exactly `claude` | Claude Code |
+| `codex --no-daemon` with optional native arguments | Codex |
+| `opencode mini --standalone` with optional native arguments | OpenCode |
 
-Supply each option once in separate tokens. For Codex put the resume selector first. Other native options or positional prompts exit 2. Launch verifies the native frontend and exact version against the bundled `director_pty` capability. A failed version probe or unsupported version exits 1 before spawning the interactive child. A new session can register one active fleet at a time. After exit, members and the inbox remain. Use the original database and message ID for retained message lookup. A new launch receives previews only for a fleet it creates.
+Other commands, including `codex resume`, `claude -p`, paths and wrappers, run relay-only. This mode has no fleet database, native version probe or automatic input. A Director frontend also uses relay-only mode with a diagnostic outside a multiplexer or when the default database is absent. In a multiplexer, a candidate with an unavailable explicit database, an incompatible or unreadable database or an unverifiable pane exits 1 before spawn. A candidate that passes those checks must match the bundled `director_pty` frontend and exact native version. Failed probes and unsupported versions exit 1 before creating the session or spawning the interactive child.
+
+Use the same database for setup, Director attachment, registration and message lookup. One attached, unbound session can register one active fleet at a time. After exit, members and stored messages remain. Use the original database and message ID for lookup.
 
 ## Fleet commands
 
 The CLI derives `--coding-agent` choices for `fleet create`, `member create` and `setup` from the backend registry. An unsupported value exits 2 during argument parsing, before database or multiplexer access.
-`cafleet fleet create --name NAME --coding-agent AGENT [--json]` requires a verified live, unbound `cafleet launch` session. The caller must descend from its native child, and the backend, executable, database identity and pane must match the recorded launch. Registration uses the recorded pane and server, without spawning. With no wrapper, it exits 1 with `cafleet fleet create requires a verified cafleet launch session. Start the Director with cafleet launch and retry from inside it.` Check `fleet list` for an existing binding before retrying a failed registration.
+`cafleet fleet create --name NAME --coding-agent AGENT [--json]` requires a verified live, unbound Director attachment from [`cafleet launch`](#launch). The caller must descend from its native child, and the backend, executable, database identity and pane must match the recorded launch. Registration uses the recorded pane and server, without spawning. With no wrapper, it exits 1 with `cafleet fleet create requires a verified cafleet launch session. Start the Director with cafleet launch and retry from inside it.` Check `fleet list` for an existing binding before retrying a failed registration.
 
 Registration renames the Director's window or tab to `cafleet-<fleet_id>-0`, verifies the name and pane location, then commits. The rename and both verification calls share five seconds. A naming, verification or registration failure exits 1 with no success payload, even under `--json`, and rolls back. Its diagnostic names the attempted IDs and cause and says the terminal name may have changed. Inspect with `fleet list` and explicit-server multiplexer commands.
 
@@ -367,7 +369,7 @@ A wrong-kind answer is a zero-byte `rejected` response (exit 1): `choice answers
 
 `cafleet setup [--coding-agent AGENT...]` initializes the version's database, then installs embedded skills, presets and extensions offline in registry order. Each repeatable `--coding-agent` takes one or more names. Setup installs each selected backend once, defaulting to all. The first failure exits 1: `failed to install skills into <skills_dir>: <error>`, `failed to install preset into <target>: <error>`, `failed to install extension into <target>: <error>` or a config-path error.
 
-Setup installs Codex `<codex home>/rules/cafleet.rules`, allowing every `cafleet` command; the OpenCode `cafleet` and `cafleet-ask` presets (shell rules for member `message send` and `message show`, `"cafleet": "deny"` tool permission) and plugin `<preset base>/plugins/cafleet.ts` with its `cafleet.executable` record. The plugin runs the CAFleet executable named in that record. Setup runs no backend command. Claude prints a skills line, Codex adds a preset line, and OpenCode prints preset and extension lines.
+Setup installs Codex `<codex home>/rules/cafleet.rules`, allowing the individual broker verb prefixes; the OpenCode `cafleet` and `cafleet-ask` presets (shell rules for member `message send` and `message show`, `"cafleet": "deny"` tool permission) and plugin `<preset base>/plugins/cafleet.ts` with its `cafleet.executable` record. The plugin runs the CAFleet executable named in that record. Setup runs no backend command. Claude prints a skills line, Codex adds a preset line, and OpenCode prints preset and extension lines.
 
 `cafleet doctor [--json]` runs every check, printing `<status> <name>: <detail>` rows or a JSON array of `name,status,detail` objects. Statuses are `ok`, `info`, `warn` and `error`; any `error` makes doctor exit 1 with `Error: doctor found errors` after printing.
 

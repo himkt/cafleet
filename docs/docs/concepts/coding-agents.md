@@ -91,11 +91,11 @@ separate consent. Command permissions apply separately.
 
 ### Claude Code configuration
 
-Start with the recommended `auto` profile in [Quickstart](../quickstart.md#claude-code). For a Director using another [supported permission mode](#launch-modes), set `permissions.defaultMode` to that mode and add `Bash(cafleet *)` to `permissions.allow`. Both profiles pre-approve what members need beyond their broker commands; in auto mode the classifier reviews every other member call and every Director command no rule matches, so that profile carries no `Bash(cafleet ...)` entry.
+Start with the recommended `auto` profile in [Quickstart](../quickstart.md#claude-code). For a Director using another [supported permission mode](#launch-modes), select that mode in `permissions.defaultMode` and use the same skill and file grants. To pre-approve broker commands in either mode, add the individual broker entries below to `permissions.allow`. The host's normal policy handles `launch` and Director-only commands.
 
 | Entry | Profile | Needed by | Why |
 |---|---|---|---|
-| `Bash(cafleet *)` | Other modes | The Director | One pattern pre-approves every subcommand the Director runs, for every fleet, because IDs are literal integer arguments |
+| `Bash(cafleet message send *)`, `Bash(cafleet message show *)` | Both, optional | The Director | Pre-approves the broker verbs with arguments, including a trailing database selector |
 | `Skill(cafleet)`, `Skill(cafleet-design-doc)` | Both | The Director and design-document team members | Design teams load both installed skills through the Skill tool. Plain CAFleet teams load `cafleet`. |
 | `Read(~/.claude/skills/**)` | Both | The Director and every member | Role and reference pages of an installed skill sit outside the working directory; under a relocated `CLAUDE_CONFIG_DIR`, use that directory's `skills/**` |
 | `Edit`, `Write` | Both | Every member that writes files | A matching entry pre-approves the member's edits; no entry covers a protected path such as `.git` or `.claude` |
@@ -103,15 +103,13 @@ Start with the recommended `auto` profile in [Quickstart](../quickstart.md#claud
 
 `defaultMode` selects auto mode only from user-level or managed settings. `Edit` and `Write` apply to every session that reads the settings file, your own included; to confine them, replace both with a path rule such as `Edit(~/work/**)`, which covers every file-editing tool.
 
-A claude member needs no broker allow rule: cafleet passes `Bash(cafleet message *)` on its spawn command line. A `deny` or `ask` rule matching a broker command, the managed setting `allowManagedPermissionRulesOnly` or a blocking `PreToolUse` hook still stops it. A member whose shell command is denied or refused by auto mode asks its Director to run it, and Director-only commands refuse a member's own ID ([Command routing](members.md#command-routing)).
+CAFleet passes the broker group rule `Bash(cafleet message *)` when spawning a Claude member. A `deny` or `ask` rule matching a broker command, the managed setting `allowManagedPermissionRulesOnly` or a blocking `PreToolUse` hook still stops it. A member whose shell command is denied or refused by auto mode asks its Director to run it, and Director-only commands refuse a member's own ID ([Command routing](members.md#command-routing)).
 
 | Symptom | Cause | Resolution |
 |---|---|---|
 | A member reports a refused or denied shell command | Auto mode's classifier refused it, or a `deny` rule matched it | Add an allow entry for the command |
 | A member reports a refused or denied file edit | No `Edit` entry matches, or the path is protected | Add `Edit` and `Write` or widen the path rule; for a protected path, the Director makes the edit |
-| The Director is prompted for every `cafleet` command | The session runs in a non-auto mode with the auto mode profile | Switch the session to auto mode, or use the other-modes profile |
-| The classifier blocks a Director `cafleet` command | Auto mode judged the action outside the request | Add an allow pattern for that subcommand |
-| `defaultMode: "auto"` has no effect | It is set in a project or local settings file, or auto mode is unavailable for the organization or model | Move it to `~/.claude/settings.json`; when auto mode is unavailable, use the other-modes profile |
+| `defaultMode: "auto"` has no effect | It is set in a project or local settings file, or auto mode is unavailable for the organization or model | Move it to `~/.claude/settings.json`; when auto mode is unavailable, select another supported mode |
 
 Claude can prompt for outside reads even in auto mode until `.claude.json` records `hasSeenAutoModeOutsideReadPrompt` as `true`. Manual forms include file access outside working directories and a three-choice Bash prompt when auto mode is unavailable.
 
@@ -128,9 +126,18 @@ Each dismissal affects only that dialog's flag. `Don't show again` requires your
 
 #### Command rules and sandbox access
 
-`cafleet setup` installs `~/.codex/rules/cafleet.rules`; restart Codex to load it
-and keep custom rules beside it. Matching `allow` rules permit execution outside
-the sandbox, subject to [stricter rules and managed policy](https://learn.chatgpt.com/docs/agent-configuration/rules).
+`cafleet setup` installs `~/.codex/rules/cafleet.rules` with individual token prefixes for `cafleet message send` and `cafleet message show`. Matching `allow` rules permit execution outside the sandbox, subject to [stricter rules and managed policy](https://learn.chatgpt.com/docs/agent-configuration/rules). After upgrading, rerun setup, replace any operator-owned CAFleet-wide grants with broker verb grants, and restart affected sessions. Keep custom rules beside the installed file.
+
+Put `--database-url URL` after the broker verb to match the shipped Codex rules or the Claude broker entries. A leading URL follows normal host review. If you use a fixed leading URL, add a separate grant for that exact URL and each required verb. For `message show` with a fixed database, the Codex rule is:
+
+```python
+prefix_rule(
+    pattern = ["cafleet", "--database-url", "sqlite:////srv/fleet.db", "message", "show"],
+    decision = "allow",
+)
+```
+
+Use the same prefix in Claude's `permissions.allow` as `Bash(cafleet --database-url sqlite:////srv/fleet.db message show *)`.
 
 Under `[sandbox_workspace_write]`, add `network_access = true` only for blocked
 multiplexer socket access, or `writable_roots = ["/absolute/database/directory"]`

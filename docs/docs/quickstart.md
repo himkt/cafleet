@@ -62,9 +62,7 @@ entry, such as `Bash(npm test *)`, for every project command members run.
 
 ### Codex
 
-Restart Codex after setup so it loads `~/.codex/rules/cafleet.rules`.
-Keep your own rules in a separate file beside it; setup replaces its installed
-file on every run.
+Rerun setup after upgrading, then restart Codex to load the installed broker rules. Keep custom grants in a separate file and apply the [command rules](concepts/coding-agents.md#command-rules-and-sandbox-access).
 
 If the Director's current policy prevents needed escalation, add these top-level keys to
 `~/.codex/config.toml`, before any table headers:
@@ -78,13 +76,9 @@ Keep an existing automatic reviewer that supports the needed escalation.
 [Codex configuration](concepts/coding-agents.md#codex-configuration) explains
 reviewer selection and conditional sandbox grants.
 
-Direct Codex sessions using a shared server may ask for the Director's pane ID and server
-([Director pane verification](concepts/members.md#director-pane-verification)).
-
 ### OpenCode
 
-Use OpenCode 2.2.0 or later with the default agent. The Director launch selects
-`mini --standalone`.
+Start OpenCode with `cafleet launch -- opencode mini --standalone` and its default agent. Use the [verified Director version](concepts/director.md#launch-and-register).
 [OpenCode configuration](concepts/coding-agents.md#opencode-configuration) covers
 member permissions and the installed plugin.
 
@@ -94,11 +88,11 @@ In your project directory inside tmux or herdr, launch the agent that will
 coordinate the fleet. For example, run the following command for Codex.
 
 ```bash
-cafleet launch -- codex
+cafleet launch -- codex --no-daemon
 ```
 
 See [Director sessions](concepts/director.md#launch-and-register) for other
-agents, model selection, resume options and a separate database example.
+eligible frontends, native arguments and a separate database example.
 Keep the Director's chat editor clear for [automatic submission](concepts/director.md#automatic-submission). CAFleet waits for drafts and dialogs to clear.
 
 ## Simple example — invoke from a coding agent

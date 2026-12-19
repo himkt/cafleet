@@ -41,7 +41,7 @@ cafleet setup
 For automatic previews, start your agent inside tmux or herdr. For example, to use Codex, run the following command and ask it to create a fleet.
 
 ```bash
-cafleet launch -- codex
+cafleet launch -- codex --no-daemon
 ```
 
 Keep the chat editor clear for automatic delivery. CAFleet waits while you have a draft or an open dialog. See [Director sessions](https://www.himkt.dev/cafleet/concepts/director) for submission checks, supported launch options and delivery recovery.

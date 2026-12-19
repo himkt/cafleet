@@ -10,7 +10,7 @@ Model data is refreshed at least every 30 days (last refreshed: 2026-12-13). Pri
 
 A role is eligible (`yes`) only when evidence establishes every requirement; otherwise `no`, naming each unmet one. A Director needs:
 
-- **PTY delivery**. The bundled `director_pty` profile identifies the native frontend and exact versions for automatic previews. Use [`cafleet launch`](cli.md#launch) and register the fleet from inside that session.
+- **PTY delivery**. The bundled `director_pty` profile identifies the native frontend and exact versions for automatic previews. Use the [Director frontend selector](cli.md#launch) and register the fleet from inside the attached session.
 - **Goal**: native goal lifecycle controls, or a CAFleet extension verified live for lifecycle, persistence and continuation.
 
 Follow [Director wake](director.md#director-wake) when delivery is held or unavailable.
@@ -129,9 +129,9 @@ Sources: [OpenAI pricing](https://developers.openai.com/api/docs/pricing.md) and
 | A preview typed into the Director pane during a running turn joins that turn without interrupting it; previews interleave with native goal continuation turns. | [Director wake](director.md#director-wake) |
 | Native `!` shell shows command, exit code and output; its sandbox boundary and permission check are unestablished. | [Native authorization and continuation](director.md#director-side-dispatch) |
 | Default `approve-for-me` (class `auto`, as is `never`; `on-request` is `manual`): run host-permitted workspace commands; automatic review decides escalations; route a necessary refused command. Explicit `on-request` uses the native form and runtime-event procedure. | `{permission_flags}`; [member routing](SKILL.md#reconsider-then-route) |
-| Restart Codex to load the installed `<codex home>/rules/cafleet.rules`, whose allows run outside the sandbox. Run one CAFleet command per invocation; wrappers and variable expansion can affect matching. | `{permission_flags}`; [command execution](SKILL.md#command-execution) |
+| Restart Codex to load the installed `<codex home>/rules/cafleet.rules`, whose broker verb grants run outside the sandbox under native policy. Run one CAFleet command per invocation; wrappers and variable expansion can affect matching. | `{permission_flags}`; [command execution](SKILL.md#command-execution) |
 | The Director's approval policy permits escalation requests, with `approvals_reviewer` selecting user or automatic review; `never` cannot obtain a new approval. Member `--permission-mode` sets only that member's policy. | `{permission_flags}`; [Member launch policy](director.md#member-launch-policy) |
-| `cafleet launch -- codex` selects `--no-daemon` for the session. Register the fleet from inside that verified launch. | Director launch; [Director launch recovery](director.md#director-launch-recovery) |
+| Start with `cafleet launch -- codex --no-daemon`. Register the fleet from inside the verified Director session. | Director launch; [Director launch recovery](director.md#director-launch-recovery) |
 | Three consecutive automatic denials interrupt the turn; ask a member idle without a report whether refused operations are still needed. | `{permission_flags}`; [Member launch policy](director.md#member-launch-policy) |
 | Resolve native `Trust this folder?` before unattended startup; worktree trust follows the native repository scope. | `{permission_flags}`; [observed interactions](director.md#consume-observed-interactions) |
 
@@ -321,7 +321,7 @@ Sources: [OpenCode Go models endpoint](https://opencode.ai/inference/go/v1/model
 
 #### OpenCode Director launch and goal
 
-1. Launch the Director with `cafleet launch -- opencode` from the project directory. This starts `opencode mini --standalone` (2.2.0+) with the default agent.
+1. Launch the Director with `cafleet launch -- opencode mini --standalone` from the project directory. Use the bundled Director frontend and exact version with the default agent.
 2. The operator manages the goal with `/cafleet-goal <objective>` and its `pause`, `resume`, `clear` and `status` subcommands; `cafleet_goal_status` also reports it.
 3. Report each step toward an active goal with `cafleet_goal_progress`; finish with `cafleet_goal_complete`.
 
