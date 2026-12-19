@@ -842,7 +842,11 @@ impl<'a> DirectorRows<'a> {
             let line = self.at(row);
             let tail = line
                 .strip_prefix("  ⏵⏵ auto mode on (shift+tab to cycle)")
-                .or_else(|| line.strip_prefix("  ⏸ manual mode on"));
+                .or_else(|| line.strip_prefix("  ⏸ manual mode on"))
+                .map(|tail| {
+                    tail.strip_prefix(" · gh auth login for PR status")
+                        .unwrap_or(tail)
+                });
             matches!(
                 tail,
                 Some(

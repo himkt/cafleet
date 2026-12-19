@@ -8,7 +8,7 @@ Resolve your executing [backend](coding-agents.md) and [CAFleet core](SKILL.md),
 
 ## Supervision
 
-Start a [Director frontend](cli.md#launch) through `cafleet launch` in a verified tmux or herdr pane. Use the same database for setup, launch, fleet creation and subsequent commands. Register one fleet at a time from the attached Director session.
+Start a [Director frontend](cli.md#launch) through `cafleet launch` in a verified tmux or herdr pane. Use the same database for setup, launch, fleet creation and subsequent commands. Register one fleet at a time from the running chat.
 
 ### Spawn Protocol
 

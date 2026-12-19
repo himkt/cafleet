@@ -8,7 +8,7 @@ The default path is `~/.local/share/cafleet/cafleet_<VERSION>.db`, where `<VERSI
 
 Connections enforce foreign keys and normally use `PRAGMA busy_timeout=5000`; PTY delivery uses zero busy wait at the write boundary. Fleet creation writes its registry and current Director placement in one transaction, and [Members](members.md#registration-and-readiness) covers failed member creation.
 
-A [Director launch](director.md#launch-and-register) stores its process identity, database identity and pane in that database. Fleet registration binds the session in the same transaction. Keep this file at its original path. A copy or replacement cannot take over the live binding.
+[Director registration](director.md#launch-and-register) records the relay’s process identity, database identity and pane in that database. The fleet creation transaction binds the session. Keep this file at its original path. A copy or replacement cannot take over the live binding.
 
 ## Relational model
 

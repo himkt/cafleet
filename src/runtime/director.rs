@@ -6,35 +6,20 @@ use super::*;
 use crate::coding_agent::catalog::DirectorPty;
 use crate::coding_agent::detector::ComposerSource;
 use crate::coding_agent::{CodingAgent, ComposerOperation, Detector, ProfileCatalog};
-use crate::config::{Settings, process_env};
-use crate::db::{database_exists, invocation_connection};
-use crate::multiplexer::{MuxBackend, caller};
+use crate::config::Settings;
+use crate::db::invocation_connection;
+use crate::multiplexer::caller;
 use crate::pane_lock::PaneLock;
 use crate::time::{Clock, Deadline, SystemClock};
 use cafleet_terminal::attached::{self, AttachedTerminal};
 use rusqlite::Connection;
-use std::path::Path;
+use std::os::unix::fs::MetadataExt;
 use std::rc::Rc;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
-
-fn director_candidate(argv: &[String]) -> Option<CodingAgent> {
-    match argv {
-        [command] if command == "claude" => Some(CodingAgent::Claude),
-        [command, mode, ..] if command == "codex" && mode == "--no-daemon" => {
-            Some(CodingAgent::Codex)
-        }
-        [command, frontend, mode, ..]
-            if command == "opencode" && frontend == "mini" && mode == "--standalone" =>
-        {
-            Some(CodingAgent::Opencode)
-        }
-        _ => None,
-    }
-}
 
 fn director_profile(agent: CodingAgent, version: &str) -> Result<&'static DirectorPty> {
     ProfileCatalog::bundled()
@@ -68,141 +53,143 @@ pub(crate) fn run(
     let executable_arg = executable
         .to_str()
         .ok_or_else(|| error("native executable path is not UTF-8"))?;
-    let ancestry = launch_ancestry(table)?;
-    let candidate = director_candidate(&argv);
     argv[0] = executable_arg.into();
 
     let terminal = AttachedTerminal::new(&std::io::stdin()).map_err(io_error)?;
     let clock = Arc::new(SystemClock);
-    let mut attachment = match candidate {
-        Some(agent) => DirectorAttachment::prepare(
-            database_url,
-            &executable,
-            &ancestry,
-            table,
-            agent,
-            clock.as_ref(),
-        )?,
-        None => None,
-    };
+    let initial_size = terminal.size().map_err(io_error)?.into();
+    let mut relay = Relay::prepare(initial_size, clock, terminal)?;
+    let mut signals = SignalGuards::new(relay.terminate.clone(), relay.resize.clone())?;
+    let requested = Arc::new(AtomicBool::new(false));
+    signals.register(nix::libc::SIGURG, requested.clone())?;
+    relay.terminal.enter_raw().map_err(io_error)?;
     let result = (|| {
-        let initial_size = terminal.size().map_err(io_error)?.into();
-        let mut relay = Relay::prepare(initial_size, clock, terminal)?;
-        let _signals = SignalGuards::new(relay.terminate.clone(), relay.resize.clone())?;
-        relay.terminal.enter_raw().map_err(io_error)?;
-        let result = (|| {
-            relay.resize.store(false, Ordering::Release);
-            let size = relay.terminal.size().map_err(io_error)?.into();
-            if size != initial_size {
-                relay.transport.resize(&mut relay.pty, size)?;
-            }
-            let spec = SpawnSpec {
-                argv,
-                cwd,
-                environment: Vec::new(),
-                size,
-            };
-            let child = relay.pty.spawn_launch(&spec)?;
-            match &mut attachment {
-                Some(attachment) => attachment.serve(&mut relay, &child),
-                None => relay.serve(|_, _| Ok(())),
-            }
-        })();
-        CafleetError::merge_cleanup(result, relay.shutdown())
+        relay.resize.store(false, Ordering::Release);
+        let size = relay.terminal.size().map_err(io_error)?.into();
+        if size != initial_size {
+            relay.transport.resize(&mut relay.pty, size)?;
+        }
+        let spec = SpawnSpec {
+            argv,
+            cwd,
+            environment: Vec::new(),
+            size,
+        };
+        let child = relay.pty.spawn_launch(&spec)?;
+        relay.serve_pty(child, requested, database_url, table)
     })();
-    if let Some(attachment) = attachment
-        && let Err(cause) = attachment.session.remove(&attachment.conn)
-    {
-        eprintln!("Director session cleanup failed: {cause}");
-    }
-    result
+    CafleetError::merge_cleanup(result, relay.shutdown())
 }
 
-struct DirectorAttachment {
-    session: Session,
-    conn: Connection,
-    settings: Settings,
-    agent: CodingAgent,
-    version: String,
-    profile: &'static DirectorPty,
-}
-
-impl DirectorAttachment {
-    fn prepare(
+impl Relay {
+    fn serve_pty(
+        &mut self,
+        child: ProcessIdentity,
+        requested: Arc<AtomicBool>,
         database_url: Option<String>,
-        executable: &Path,
-        ancestry: &caller::Ancestry,
         table: &dyn ProcessTable,
-        agent: CodingAgent,
-        clock: &dyn Clock,
-    ) -> Result<Option<Self>> {
-        let tmux = process_env("TMUX")?.filter(|value| !value.is_empty());
-        let herdr = process_env("HERDR_ENV")?.filter(|value| !value.is_empty());
-        if tmux.is_none() && herdr.is_none() {
-            eprintln!(
-                "Director attachment unavailable outside a multiplexer; running terminal relay only."
-            );
-            return Ok(None);
+    ) -> Result<i32> {
+        let mut delivery = None;
+        let result = self.serve(|io, now| {
+            if requested.swap(false, Ordering::AcqRel) {
+                let request = super::director_session::receive_request(|agent, database| {
+                    io.attach(
+                        &child,
+                        table,
+                        database_url.clone(),
+                        agent,
+                        database,
+                        &mut delivery,
+                    )
+                });
+                if let Err(cause) = request {
+                    eprintln!("PTY request failed: {cause}");
+                }
+            }
+            if !io.observer.failed
+                && let Some((director, conn)) = &mut delivery
+            {
+                director.advance(io, conn, now)?;
+            }
+            Ok(())
+        });
+        if let Some((director, conn)) = delivery
+            && let Err(cause) = director.session.remove(&conn)
+        {
+            eprintln!("Director session cleanup failed: {cause}");
         }
-        MuxBackend::detect(|name| match name {
-            "TMUX" => tmux.clone(),
-            "HERDR_ENV" => herdr.clone(),
-            _ => unreachable!("multiplexer detection reads its own markers"),
-        })?;
+        result
+    }
 
-        let settings = Settings::new(database_url)?;
-        if !settings.database_url_explicit && !database_exists(&settings.database_url)? {
-            eprintln!(
-                "Director attachment unavailable because the default database is absent; run 'cafleet setup'. Running terminal relay only."
-            );
-            return Ok(None);
+    fn attach(
+        &mut self,
+        child: &ProcessIdentity,
+        table: &dyn ProcessTable,
+        database_url: Option<String>,
+        agent: CodingAgent,
+        database: serde_json::Value,
+        delivery: &mut Option<(Director, Connection)>,
+    ) -> Result<()> {
+        let executable = system::resolve_launch_executable(
+            agent.name(),
+            &std::env::current_dir().map_err(io_error)?,
+        )?;
+        let expected = executable.metadata().map_err(io_error)?;
+        ensure(
+            process::executable_identity(child.pid)? == (expected.dev(), expected.ino()),
+            "PTY child does not match the requested coding agent",
+        )?;
+        let version =
+            agent.probe_native_version(&executable, self.clock.now() + Duration::from_secs(3))?;
+        let profile = director_profile(agent, &version)?;
+        self.drain(self.clock.now() + Duration::from_millis(200))?;
+        let detector = Detector::new(ProfileCatalog::bundled(), agent, Some(&version));
+        let preview = Preview::inspect(
+            &detector,
+            ComposerSource::Director(profile),
+            self.transport.snapshot(),
+            false,
+        )?;
+        ensure(
+            !self.observer.failed
+                && self.transport.preview_screen_current()
+                && preview.chat_editor(),
+            "fleet create requires an interactive chat editor",
+        )?;
+        if let Some((_, conn)) = delivery.as_ref() {
+            return ensure_same_database(conn, &database);
         }
-        let conn = invocation_connection(&settings.database_url, Deadline::new())?;
+        let settings = Settings::new(database_url)?;
+        let mut conn = invocation_connection(&settings.database_url, Deadline::new())?;
+        ensure_same_database(&conn, &database)?;
+        let ancestry = launch_ancestry(table)?;
         let env = crate::multiplexer::caller_env()?;
         let (target, pane) =
-            caller::verified_launch_pane(&env, Rc::new(system::SystemRunner), table, ancestry)?;
+            caller::verified_launch_pane(&env, Rc::new(system::SystemRunner), table, &ancestry)?;
         let context = target
             .mux
             .pane_context(&pane)?
-            .ok_or_else(|| error("Director pane disappeared during launch"))?;
-
-        let version =
-            agent.probe_native_version(executable, clock.now() + Duration::from_secs(3))?;
-        let profile = director_profile(agent, &version)?;
-        let session = Session::insert(&conn, agent, target.backend.name(), target.server, context)?;
-        Ok(Some(Self {
+            .ok_or_else(|| error("Director pane disappeared during registration"))?;
+        conn.busy_timeout(Duration::ZERO)?;
+        let tx = conn.transaction()?;
+        let session = Session::insert(&tx, agent, target.backend.name(), target.server, context)?;
+        session.publish_child(&tx, child)?;
+        tx.commit()?;
+        let director = Director::new(
             session,
-            conn,
             settings,
             agent,
-            version,
+            &version,
             profile,
-        }))
-    }
-
-    fn serve(&mut self, relay: &mut Relay, child: &ProcessIdentity) -> Result<i32> {
-        if let Err(cause) = self.session.publish_child(&self.conn, child) {
-            return match relay.pty.try_wait() {
-                Ok(Some(_)) => relay.serve(|_, _| Ok(())),
-                Ok(None) => Err(cause),
-                Err(probe) => Err(cause.with_diagnostic(format!("checking native exit: {probe}"))),
-            };
-        }
-        self.conn.busy_timeout(Duration::ZERO)?;
-        let mut director = Director::new(
-            &self.session,
-            &self.settings,
-            self.agent,
-            &self.version,
-            self.profile,
-            relay.clock.now(),
+            self.clock.now(),
         );
         let plan = director
             .catalog
-            .composer_plan(self.agent, ComposerOperation::Prompt)
+            .composer_plan(agent, ComposerOperation::Prompt)
             .expect("validated Director prompt plan");
-        relay.transport.set_preview_submit(plan.submit());
-        relay.serve(|io, now| director.advance(io, &mut self.conn, now))
+        self.transport.set_preview_submit(plan.submit());
+        *delivery = Some((director, conn));
+        Ok(())
     }
 }
 
@@ -293,7 +280,6 @@ impl Relay {
             } else if self.stopping() || progress.outer_eof {
                 break;
             } else if !progress.child_eof
-                && !self.observer.failed
                 && let Err(cause) = advance(self, now)
             {
                 if let Some(status) = self.pty.try_wait()? {
@@ -377,12 +363,12 @@ impl<T: RelayTerminal, P: PtyIo> Relay<T, P> {
     }
 }
 
-struct Director<'a> {
-    session: &'a Session,
-    settings: &'a Settings,
+struct Director {
+    session: Session,
+    settings: Settings,
     agent: CodingAgent,
-    catalog: &'a ProfileCatalog,
-    profile: &'a DirectorPty,
+    catalog: &'static ProfileCatalog,
+    profile: &'static DirectorPty,
     detector: Detector,
     binding: Option<Binding>,
     binding_available: bool,
@@ -393,13 +379,13 @@ struct Director<'a> {
     last_error: Option<i64>,
 }
 
-impl<'a> Director<'a> {
+impl Director {
     fn new(
-        session: &'a Session,
-        settings: &'a Settings,
+        session: Session,
+        settings: Settings,
         agent: CodingAgent,
         version: &str,
-        profile: &'a DirectorPty,
+        profile: &'static DirectorPty,
         now: Instant,
     ) -> Self {
         let catalog = ProfileCatalog::bundled();
@@ -526,7 +512,7 @@ impl<'a> Director<'a> {
             .catalog
             .composer_plan(self.agent, ComposerOperation::Prompt)
             .expect("validated Director prompt plan");
-        let session = self.session;
+        let session = &self.session;
         let terminate = &io.terminate;
         let resize = &io.resize;
         let mut binding_lost = false;
@@ -584,34 +570,6 @@ mod tests {
     use crate::runtime::service::test_support::scenario::{codex_composer_frame, screen_bytes};
     use crate::runtime::test_support::virtual_clock;
     use crate::runtime::transport::test_support::{FakeDisplay, FakeInput, FakePty};
-
-    #[test]
-    fn director_candidate_selects_only_the_explicit_frontends() {
-        use CodingAgent::*;
-
-        for (argv, expected) in [
-            (&["claude"][..], Some(Claude)),
-            (&["codex", "--no-daemon", "resume", "--last"], Some(Codex)),
-            (
-                &["opencode", "mini", "--standalone", "--model", "go/luna"],
-                Some(Opencode),
-            ),
-            (&["codex", "resume"], None),
-            (&["codex", "resume", "--no-daemon"], None),
-            (&["claude", "-p", "one prompt"], None),
-            (&["opencode", "mini"], None),
-            (&["opencode", "--standalone", "mini"], None),
-            (&["./claude"], None),
-            (&["/bin/codex", "--no-daemon"], None),
-            (&["wrapper", "opencode", "mini", "--standalone"], None),
-        ] {
-            assert_eq!(
-                director_candidate(&argv.iter().map(|arg| (*arg).into()).collect::<Vec<_>>()),
-                expected,
-                "{argv:?}"
-            );
-        }
-    }
 
     #[test]
     fn director_inserts_a_self_send_at_the_native_caret() {
@@ -885,7 +843,7 @@ mod tests {
             } else {
                 ""
             };
-            outer
+            let runner = outer
                 .spawn(&SpawnSpec {
                     argv: vec![
                         std::env::current_exe().unwrap().to_str().unwrap().into(),
@@ -913,6 +871,7 @@ mod tests {
                 })
                 .unwrap();
             RunningLaunch {
+                runner,
                 outer,
                 output: Vec::new(),
             }
@@ -924,6 +883,7 @@ mod tests {
     }
 
     struct RunningLaunch {
+        runner: ProcessIdentity,
         outer: PtySession,
         output: Vec<u8>,
     }
@@ -983,7 +943,7 @@ mod tests {
     }
 
     #[test]
-    fn relay_only_launch_preserves_exact_argv_working_directory_and_environment() {
+    fn launch_preserves_exact_argv_working_directory_and_environment() {
         let mut harness = LaunchHarness::new();
         harness.tmux("2147483647");
         let body = "printf '%s\\000' \"$@\" > argv\npwd -P > cwd\nprintf '%s' \"$CAFLEET_TEST_LAUNCH_VALUE\" > environment\nstty -icanon -echo min 0 time 1\ndd bs=1 count=1 of=unexpected-input 2>/dev/null";
@@ -1002,6 +962,7 @@ mod tests {
             ("relative executable path", "./wrapper space", &[][..]),
             ("absolute executable path", path.to_str().unwrap(), &[][..]),
             ("Codex session picker", "codex", &["resume"][..]),
+            ("Claude resume", "claude", &["--resume"][..]),
             ("Claude print", "claude", &["-p"][..]),
         ] {
             let mut cli = vec![
@@ -1135,245 +1096,35 @@ mod tests {
     }
 
     #[test]
-    fn an_explicit_frontend_outside_a_multiplexer_relays_without_a_probe_or_database() {
-        let harness = LaunchHarness::new();
-        harness.stub("codex", "printf '%s\\000' \"$@\" > argv");
-        let output = harness
-            .cli(&[
-                "launch",
-                "--database-url",
-                "not-a-database-url",
-                "--",
-                "codex",
-                "--no-daemon",
-                "resume",
-            ])
-            .finish(0);
-        assert_eq!(harness.read("argv"), b"--no-daemon\0resume\0");
-        assert!(output.contains("multiplexer"), "{output}");
-    }
-
-    #[test]
-    fn an_absent_default_database_leaves_the_candidate_relay_only_before_pane_verification() {
+    fn launch_waits_for_registration_and_keeps_relaying_after_refusal() {
         let mut harness = LaunchHarness::new();
-        harness.tmux("2147483647");
-        harness.stub("codex", "printf '%s\\000' \"$@\" > argv");
-        let output = harness
-            .cli(&["launch", "--", "codex", "--no-daemon", "resume"])
-            .finish(0);
-        assert_eq!(harness.read("argv"), b"--no-daemon\0resume\0");
-        assert!(output.contains("database"), "{output}");
-        assert!(!harness.dir.path().join("attempts").exists());
-    }
-
-    #[test]
-    fn explicit_candidate_database_and_pane_failures_precede_probe_and_spawn() {
-        for (name, initialize, incompatible, expected) in [
-            ("missing selected database", false, false, "database"),
-            ("incompatible selected database", true, true, "incompatible"),
-            ("unverified pane", true, false, "cannot verify"),
-        ] {
-            let mut harness = LaunchHarness::new();
-            harness.tmux("2147483647");
-            harness.stub("codex", "printf 'native\\n' >> attempts");
-            let database = harness.dir.path().join("registry.db");
-            let database_url = format!("sqlite:///{}", database.display());
-            if initialize {
-                let mut conn = crate::db::connect(&database_url).unwrap();
-                crate::db::initialize(&mut conn, &database_url).unwrap();
-                if incompatible {
-                    conn.pragma_update(None, "application_id", 17).unwrap();
-                }
-            }
-            let output = harness
-                .runtime(&database_url, &["codex", "--no-daemon"])
-                .finish(1);
-            assert!(output.contains(expected), "{name}: {output}");
-            assert!(
-                output.contains("outer terminal restored"),
-                "{name}: {output}"
-            );
-            if name == "unverified pane" {
-                assert_eq!(harness.read("attempts"), b"mux\n", "{name}");
+        harness.tmux("$PPID");
+        let conn = initialized_file_conn(&harness.dir);
+        let database_url = format!("sqlite:///{}", conn.path().unwrap());
+        harness.stub("claude", "printf 'native %s\\n' \"$1\"\nIFS= read -r input\nprintf 'received <%s>\\n' \"$input\"\nexit 23");
+        for args in [&["claude"][..], &["claude", "--resume"]] {
+            let mut launch = harness.runtime(&database_url, args);
+            launch.wait_for(if args.len() == 1 {
+                "native "
             } else {
-                assert!(!harness.dir.path().join("attempts").exists(), "{name}");
-            }
-            assert_eq!(database.is_file(), initialize, "{name}");
-        }
-    }
-
-    #[test]
-    fn unsupported_or_failed_probes_stop_before_director_registration_and_spawn() {
-        for (name, probe, expected) in [
-            (
-                "unsupported version",
-                "printf 'codex-cli 0.177.4\n'",
-                "0.177.4",
-            ),
-            ("failed probe", "exit 27", "27"),
-        ] {
-            let mut harness = LaunchHarness::new();
-            harness.tmux("$PPID");
-            let conn = initialized_file_conn(&harness.dir);
-            let database_url = format!("sqlite:///{}", conn.path().unwrap());
-            conn.execute_batch(
-                "CREATE TRIGGER fail_early_session BEFORE INSERT ON director_sessions
-                 BEGIN SELECT RAISE(ABORT, 'session inserted before verifying version'); END;",
+                "native --resume"
+            });
+            assert_eq!(director_session_count(&conn), 0);
+            let cause = crate::runtime::director_session::request_attachment(
+                &launch.runner,
+                CodingAgent::Claude,
+                &conn,
             )
-            .unwrap();
-            harness.stub(
-                "codex",
-                &format!(
-                    "if [ \"$1\" = --version ]; then\n  printf 'probe\\n' >> attempts\n  {probe}\nelse\n  printf 'spawn\\n' >> attempts\nfi"
-                ),
-            );
-            let output = harness
-                .runtime(&database_url, &["codex", "--no-daemon"])
-                .finish(1);
+            .unwrap_err();
             assert!(
-                output.contains("codex") && output.contains(expected),
-                "{name}: {output}"
+                cause.message().contains("PTY child does not match"),
+                "{cause}"
             );
-            let attempts = String::from_utf8(harness.read("attempts")).unwrap();
-            let attempts = attempts.lines().collect::<Vec<_>>();
-            let (probe, preflight) = attempts.split_last().unwrap();
-            assert_eq!(*probe, "probe", "{name}: {attempts:?}");
-            assert!(!preflight.is_empty(), "{name}: {attempts:?}");
-            assert!(
-                preflight.iter().all(|line| *line == "mux"),
-                "{name}: {attempts:?}"
-            );
-            assert_eq!(director_session_count(&conn), 0, "{name}");
-        }
-    }
-
-    #[test]
-    fn director_child_starts_with_geometry_changed_during_the_version_probe() {
-        let mut harness = LaunchHarness::new();
-        harness.tmux("$PPID");
-        let conn = initialized_file_conn(&harness.dir);
-        let database_url = format!("sqlite:///{}", conn.path().unwrap());
-        harness.stub(
-            "codex",
-            "if [ \"$1\" = --version ]; then\n  : > probe-started\n  while [ ! -f finish-probe ]; do sleep 0.01; done\n  printf 'codex-cli 0.177.3\\n'\nelse\n  printf 'initial size=%s\\n' \"$(stty size)\"\nfi",
-        );
-
-        let mut launch = harness.runtime(&database_url, &["codex", "--no-daemon"]);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !harness.dir.path().join("probe-started").is_file() {
-            assert!(Instant::now() < deadline, "the version probe must start");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        launch
-            .outer
-            .resize(TerminalSize {
-                rows: 31,
-                cols: 101,
-            })
-            .unwrap();
-        std::fs::write(harness.dir.path().join("finish-probe"), []).unwrap();
-
-        let output = launch.finish(0);
-        assert!(output.contains("initial size=31 101"), "{output}");
-    }
-
-    #[test]
-    fn a_verified_candidate_publishes_a_native_generation_and_removes_its_session_on_exit() {
-        let mut harness = LaunchHarness::new();
-        harness.tmux("$PPID");
-        let conn = initialized_file_conn(&harness.dir);
-        let database_url = format!("sqlite:///{}", conn.path().unwrap());
-        harness.stub(
-            "codex",
-            "if [ \"$1\" = --version ]; then\n  printf 'codex-cli 0.177.3\\n'\nelse\n  printf '%s\\000' \"$@\" > argv\n  printf 'native waiting\\n'\n  IFS= read -r input\n  exit 23\nfi",
-        );
-        let mut launch =
-            harness.runtime(&database_url, &["codex", "--no-daemon", "resume", "--last"]);
-        launch.wait_for("native waiting");
-        let (backend, pane, pid, fleet): (String, String, i64, Option<i64>) = conn
-            .query_row(
-                "SELECT coding_agent, mux_pane_id, native_pid, fleet_id FROM director_sessions",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .unwrap();
-        assert_eq!(backend, "codex");
-        assert_eq!(pane, "%1");
-        let child = ProcessIdentity::read(pid).unwrap().unwrap();
-        assert!(child.is_alive().unwrap());
-        assert_eq!(fleet, None);
-        assert_eq!(harness.read("argv"), b"--no-daemon\0resume\0--last\0");
-        assert_eq!(launch.outer.try_write(b"done\n").unwrap(), 5);
-        let output = launch.finish(23);
-        assert!(output.contains("outer terminal restored"), "{output}");
-        assert_eq!(director_session_count(&conn), 0);
-        assert!(!child.is_alive().unwrap());
-    }
-
-    #[test]
-    fn director_session_creation_spawn_and_publication_failures_leave_no_session() {
-        for (name, trigger, probe_effect, native, expected) in [
-            (
-                "insert",
-                Some(
-                    "CREATE TRIGGER fail_insert BEFORE INSERT ON director_sessions BEGIN SELECT RAISE(ABORT, 'session insert refused'); END;",
-                ),
-                ":",
-                "printf 'spawn\\n' >> attempts",
-                "session insert refused",
-            ),
-            (
-                "spawn",
-                None,
-                "chmod -x \"$0\"",
-                "printf 'spawn\\n' >> attempts",
-                "Permission denied",
-            ),
-            (
-                "publish",
-                Some(
-                    "CREATE TRIGGER fail_publish BEFORE UPDATE OF native_pid ON director_sessions BEGIN SELECT RAISE(ABORT, 'child publication refused'); END;",
-                ),
-                ":",
-                "IFS= read -r input",
-                "child publication refused",
-            ),
-        ] {
-            let mut harness = LaunchHarness::new();
-            harness.tmux("$PPID");
-            let conn = initialized_file_conn(&harness.dir);
-            let database_url = format!("sqlite:///{}", conn.path().unwrap());
-            if let Some(trigger) = trigger {
-                conn.execute_batch(trigger).unwrap();
-            }
-            harness.stub(
-                "codex",
-                &format!(
-                    "if [ \"$1\" = --version ]; then\n  printf 'probe\\n' >> attempts\n  {probe_effect}\n  printf 'codex-cli 0.177.3\\n'\nelse\n  {native}\nfi"
-                ),
-            );
-            let output = harness
-                .runtime(&database_url, &["codex", "--no-daemon"])
-                .finish(1);
-            assert!(output.contains(expected), "{name}: {output}");
-            assert!(
-                output.contains("outer terminal restored"),
-                "{name}: {output}"
-            );
-            let attempts = String::from_utf8(harness.read("attempts")).unwrap();
-            assert!(attempts.starts_with("mux\n"), "{name}: {attempts}");
-            assert_eq!(
-                attempts.lines().filter(|line| *line == "probe").count(),
-                1,
-                "{name}: {attempts}"
-            );
-            assert!(
-                attempts
-                    .lines()
-                    .all(|line| line == "mux" || line == "probe"),
-                "{name}: {attempts}"
-            );
-            assert_eq!(director_session_count(&conn), 0, "{name}");
+            assert_eq!(director_session_count(&conn), 0);
+            assert!(!harness.dir.path().join("attempts").exists());
+            let input = b"continue\n";
+            assert_eq!(launch.outer.try_write(input).unwrap(), input.len());
+            assert!(launch.finish(23).contains("received <continue>"));
         }
     }
 
@@ -1414,12 +1165,7 @@ mod tests {
     }
 
     impl DeliveryFixture {
-        fn step(
-            &mut self,
-            director: &mut Director<'_>,
-            text: Option<&str>,
-            millis: u64,
-        ) -> Result<()> {
+        fn step(&mut self, director: &mut Director, text: Option<&str>, millis: u64) -> Result<()> {
             self.clock.advance(Duration::from_millis(millis));
             if let Some(text) = text {
                 self.io
@@ -1448,7 +1194,7 @@ mod tests {
         }
     }
 
-    fn with_delivery(test: impl FnOnce(&mut DeliveryFixture, &mut Director<'_>)) {
+    fn with_delivery(test: impl FnOnce(&mut DeliveryFixture, &mut Director)) {
         let dir = tempfile::tempdir().unwrap();
         let mut conn = initialized_file_conn(&dir);
         let settings = Settings::new(Some(format!("sqlite:///{}", conn.path().unwrap()))).unwrap();
@@ -1477,8 +1223,8 @@ mod tests {
         let version = "0.177.3";
         let profile = director_profile(agent, version).unwrap();
         let mut director = Director::new(
-            &launch.session,
-            &settings,
+            launch.session.clone(),
+            settings,
             agent,
             version,
             profile,

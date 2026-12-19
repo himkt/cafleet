@@ -592,7 +592,7 @@ impl Transport {
 
     pub(super) fn set_preview_submit(&mut self, key: &[u8]) {
         assert!(!key.is_empty());
-        assert_eq!(self.human_generation, 0);
+        assert!(self.manual_submit.key.is_empty());
         self.manual_submit.key = key.to_vec();
     }
 

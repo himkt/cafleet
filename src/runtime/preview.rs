@@ -162,6 +162,19 @@ impl Preview {
         Ok(Self { screen, inspection })
     }
 
+    pub(super) fn chat_editor(&self) -> bool {
+        use crate::coding_agent::catalog::ComposerMode;
+        use crate::coding_agent::detector::ComposerGuard;
+        matches!(
+            self.inspection.guard,
+            ComposerGuard::Clear | ComposerGuard::Queue
+        ) && self
+            .inspection
+            .editor
+            .as_ref()
+            .is_some_and(|e| e.mode == ComposerMode::Chat && !e.clipped && !e.scrolled)
+    }
+
     pub(super) fn verified_empty(&self) -> bool {
         self.inspection
             .notification()

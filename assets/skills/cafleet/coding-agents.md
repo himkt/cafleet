@@ -10,7 +10,7 @@ Model data is refreshed at least every 30 days (last refreshed: 2026-12-13). Pri
 
 A role is eligible (`yes`) only when evidence establishes every requirement; otherwise `no`, naming each unmet one. A Director needs:
 
-- **PTY delivery**. The bundled `director_pty` profile identifies the native frontend and exact versions for automatic previews. Use the [Director frontend selector](cli.md#launch) and register the fleet from inside the attached session.
+- **PTY delivery**. The bundled `director_pty` profile identifies the native frontend and exact versions for automatic previews. [Launch the agent](cli.md#launch) and run `fleet create` from inside its interactive session.
 - **Goal**: native goal lifecycle controls, or a CAFleet extension verified live for lifecycle, persistence and continuation.
 
 Follow [Director wake](director.md#director-wake) when delivery is held or unavailable.

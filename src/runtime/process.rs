@@ -228,7 +228,7 @@ impl ProcessObservations for NativeProcessObservations {
 }
 
 /// Sends `signal` to `pid`; a process that is already gone counts as signalled.
-fn signal_pid(pid: i64, signal: nix::sys::signal::Signal) -> Result<()> {
+pub(super) fn signal_pid(pid: i64, signal: nix::sys::signal::Signal) -> Result<()> {
     let pid = nix::unistd::Pid::from_raw(i32::try_from(pid).map_err(io_error)?);
     match nix::sys::signal::kill(pid, signal) {
         Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok(()),
@@ -813,24 +813,22 @@ fn launch_candidate(same: bool, path: &std::path::Path, argv: &[String]) -> Resu
     Ok(launch)
 }
 
+pub(super) fn executable_identity(pid: i64) -> Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(target_os = "macos")]
+    let metadata = process_executable(pid)?.metadata().map_err(io_error)?;
+    #[cfg(target_os = "linux")]
+    let metadata = std::fs::metadata(format!("/proc/{pid}/exe")).map_err(io_error)?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
 impl ProcessTable for SystemProcessTable {
     fn is_wrapper(&self, pid: i64, argv: &[String]) -> Result<bool> {
-        use std::os::unix::fs::MetadataExt;
         #[cfg(target_os = "macos")]
         let path = process_executable(pid)?;
         #[cfg(not(target_os = "macos"))]
         let path = std::fs::read_link(format!("/proc/{pid}/exe")).map_err(io_error)?;
-        #[cfg(target_os = "macos")]
-        let own = std::env::current_exe()
-            .and_then(std::fs::metadata)
-            .map_err(io_error)?;
-        #[cfg(not(target_os = "macos"))]
-        let own = std::fs::metadata("/proc/self/exe").map_err(io_error)?;
-        #[cfg(target_os = "macos")]
-        let other = path.metadata().map_err(io_error)?;
-        #[cfg(not(target_os = "macos"))]
-        let other = std::fs::metadata(format!("/proc/{pid}/exe")).map_err(io_error)?;
-        let same = (own.dev(), own.ino()) == (other.dev(), other.ino());
+        let same = executable_identity(self.own_pid())? == executable_identity(pid)?;
         launch_candidate(same, &path, argv)
     }
 

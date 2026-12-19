@@ -1,3 +1,4 @@
+use super::io_error;
 use super::{ProcessIdentity, ProcessTable, TerminalSize, ensure, ensure_same_database, error};
 use crate::broker::{self, Placement};
 use crate::coding_agent::CodingAgent;
@@ -5,7 +6,10 @@ use crate::error::Result;
 use crate::multiplexer::{MultiplexerContext, caller};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
-use std::time::{Duration, Instant};
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Binding {
@@ -23,7 +27,7 @@ pub(crate) struct Sample {
     pub(crate) uncertain_message_id: Option<i64>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Session {
     id: String,
     database: Value,
@@ -225,6 +229,76 @@ pub(super) fn launch_ancestry(table: &dyn ProcessTable) -> Result<caller::Ancest
     Ok(ancestry)
 }
 
+fn request_name(runner: &ProcessIdentity) -> String {
+    format!(
+        "cafleet-{}-{}-{}",
+        nix::unistd::geteuid(),
+        runner.pid,
+        runner.start_identity
+    )
+}
+
+pub(super) fn request_attachment(
+    runner: &ProcessIdentity,
+    agent: CodingAgent,
+    conn: &Connection,
+) -> Result<()> {
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    use std::os::fd::AsFd;
+    let dir = tempfile::Builder::new()
+        .prefix(&request_name(runner))
+        .rand_bytes(0)
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .map_err(io_error)?;
+    let listener = UnixListener::bind(dir.path().join("pty")).map_err(io_error)?;
+    let deadline = crate::time::Deadline::new();
+    super::process::signal_pid(runner.pid, nix::sys::signal::Signal::SIGURG)?;
+    let mut sockets = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
+    let timeout = PollTimeout::try_from(deadline.remaining()?).map_err(io_error)?;
+    ensure(
+        poll(&mut sockets, timeout).map_err(io_error)? > 0,
+        "PTY did not answer the registration request",
+    )?;
+    let (stream, _) = listener.accept().map_err(io_error)?;
+    stream
+        .set_read_timeout(Some(deadline.remaining()?))
+        .map_err(io_error)?;
+    serde_json::to_writer(
+        &stream,
+        &(agent.name(), broker::runtime::database_identity(conn)?),
+    )
+    .map_err(io_error)?;
+    stream
+        .shutdown(std::net::Shutdown::Write)
+        .map_err(io_error)?;
+    let mut reply = String::new();
+    stream
+        .take(8192)
+        .read_to_string(&mut reply)
+        .map_err(io_error)?;
+    match reply.as_str() {
+        "ok" => Ok(()),
+        "" => Err(error("PTY closed during registration")),
+        _ => Err(error(reply)),
+    }
+}
+
+pub(super) fn receive_request(attach: impl FnOnce(CodingAgent, Value) -> Result<()>) -> Result<()> {
+    let dir = std::path::Path::new("/tmp").join(request_name(&ProcessIdentity::current()?));
+    super::private_metadata(&dir, nix::unistd::geteuid().as_raw(), 0o700, true)?;
+    let mut stream = UnixStream::connect(dir.join("pty")).map_err(io_error)?;
+    stream
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .map_err(io_error)?;
+    let (agent, database) = serde_json::from_reader((&stream).take(8192)).map_err(io_error)?;
+    match attach(agent, database) {
+        Ok(()) => stream.write_all(b"ok"),
+        Err(cause) => stream.write_all(cause.to_string().as_bytes()),
+    }
+    .map_err(io_error)
+}
+
 pub(crate) struct Registration {
     pub(crate) session: Session,
 }
@@ -243,29 +317,20 @@ impl Registration {
         let pid = ancestry.entries[index].0;
         let runner =
             ProcessIdentity::read(pid)?.ok_or_else(|| error("cafleet launch ancestor exited"))?;
-        let until = Instant::now() + Duration::from_secs(1);
-        let session = loop {
-            let (session, _) = Session::read(conn, &runner)?;
-            if session.native.get().is_some() {
-                break session;
-            }
-            ensure(
-                Instant::now() < until,
-                "cafleet launch is still starting; retry fleet create",
-            )?;
-            std::thread::sleep(Duration::from_millis(10));
-        };
+        if runner.pid != i64::from(std::process::id()) {
+            request_attachment(&runner, agent, conn)?;
+        }
+        let (session, _) = Session::read(conn, &runner)?;
+        let native = session
+            .native
+            .get()
+            .ok_or_else(|| error("cafleet launch is still starting; retry fleet create"))?;
         ensure(
             session.agent == agent.name(),
             "coding agent does not match cafleet launch",
         )?;
         ensure(
-            ancestry.entries[index - 1].0
-                == session
-                    .native
-                    .get()
-                    .expect("native generation published")
-                    .pid,
+            ancestry.entries[index - 1].0 == native.pid,
             "caller is not descended from the native Director",
         )?;
         let outer = caller::Ancestry {

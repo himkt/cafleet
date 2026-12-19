@@ -8,15 +8,13 @@
 2. Run `cafleet launch [--database-url URL] -- COMMAND [ARG...]` with one of the Director frontends below. Use the same [database](storage.md#backend) for setup and registration.
 3. Ask the launched agent to run `cafleet fleet create --name example --coding-agent AGENT` with its actual backend. Record the returned fleet and Director IDs.
 
-| Command after `--` | Director frontend |
+| Example after `--` | Director frontend |
 |---|---|
-| `claude` | Claude Code with its configured defaults. Use exactly the command shown for a Director. |
+| `claude` | Claude Code. Use `claude --resume` to select an existing conversation. |
 | `codex --no-daemon` | Codex with session-local tools. You can append native arguments, for example `resume --last`. |
 | `opencode mini --standalone` | OpenCode with a private server for CAFleet's goal plugin. You can append native arguments. |
 
-CAFleet verifies the exact native version declared by the installed release's bundled `director_pty` capability. An invalid pane, unavailable explicit database, failed version probe or unsupported version stops Director startup with a diagnostic.
-
-A command outside the table, such as `claude -p`, a path or a wrapper script, uses the terminal relay alone. This mode opens no fleet database, performs no native version probe and supports no fleet registration or automatic previews. A Director frontend also runs relay-only with a diagnostic when you launch it outside a multiplexer or when the default database is absent.
+For example, run `cafleet launch -- claude --resume`, select a conversation and ask Claude to run `cafleet fleet create --name example --coding-agent claude`. Registration checks the running agent, supported version, interactive chat, database and pane. The conversation stays open if a check fails.
 
 For a separate database, run these commands in your shell.
 
