@@ -623,26 +623,29 @@ mod tests {
             &std::env::var("CAFLEET_TEST_LAUNCH_ARGV").expect("isolated launch arguments"),
         )
         .unwrap();
-        if std::env::var("CAFLEET_TEST_LAUNCH_ENTRY").unwrap() == "cli" {
-            let args = args.iter().map(String::as_str).collect::<Vec<_>>();
-            match crate::cli::test_support::run_cli(&args) {
-                Ok(()) => std::process::exit(0),
-                Err(cause) => {
-                    eprintln!("{cause}");
-                    std::process::exit(cause.exit_code());
-                }
-            }
-        }
-
-        let database_url = std::env::var("CAFLEET_TEST_LAUNCH_DATABASE").unwrap();
+        let cli_entry = std::env::var("CAFLEET_TEST_LAUNCH_ENTRY").unwrap() == "cli";
+        let (database_url, argv) = if cli_entry {
+            crate::cli::test_support::parse_launch(&args)
+        } else {
+            let database_url = std::env::var("CAFLEET_TEST_LAUNCH_DATABASE").unwrap();
+            (Some(database_url), args)
+        };
+        let pid = i64::from(std::process::id());
+        let table = crate::runtime::test_support::FixtureProcessTable::new(pid).process(
+            pid,
+            1,
+            &["cafleet", "launch", "--", "fixture"],
+        );
         let stdin = std::io::stdin();
-        let before = nix::sys::termios::tcgetattr(&stdin).unwrap();
-        let result = run(Some(database_url), args);
-        let after = nix::sys::termios::tcgetattr(&stdin).unwrap();
-        let flags = nix::sys::termios::LocalFlags::ICANON | nix::sys::termios::LocalFlags::ECHO;
-        assert_eq!(before.local_flags & flags, flags);
-        assert_eq!(after.local_flags & flags, before.local_flags & flags);
-        println!("outer terminal restored");
+        let before = (!cli_entry).then(|| nix::sys::termios::tcgetattr(&stdin).unwrap());
+        let result = run(database_url, argv, &table);
+        if let Some(before) = before {
+            let after = nix::sys::termios::tcgetattr(&stdin).unwrap();
+            let flags = nix::sys::termios::LocalFlags::ICANON | nix::sys::termios::LocalFlags::ECHO;
+            assert_eq!(before.local_flags & flags, flags);
+            assert_eq!(after.local_flags & flags, before.local_flags & flags);
+            println!("outer terminal restored");
+        }
         match result {
             Ok(code) => std::process::exit(code),
             Err(cause) => {
@@ -654,7 +657,6 @@ mod tests {
 
     struct LaunchHarness {
         dir: tempfile::TempDir,
-        test_executable: std::path::PathBuf,
         path: String,
         tmux: bool,
     }
@@ -662,13 +664,9 @@ mod tests {
     impl LaunchHarness {
         fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
-            let test_executable = dir.path().join("launch-test-child");
-            // Launch treats an ancestor with the same executable identity as a CAFleet command.
-            std::fs::copy(std::env::current_exe().unwrap(), &test_executable).unwrap();
             let path = format!("{}:/usr/bin:/bin", dir.path().display());
             Self {
                 dir,
-                test_executable,
                 path,
                 tmux: false,
             }
@@ -706,7 +704,7 @@ mod tests {
             outer
                 .spawn(&SpawnSpec {
                     argv: vec![
-                        self.test_executable.to_str().unwrap().into(),
+                        std::env::current_exe().unwrap().to_str().unwrap().into(),
                         "--ignored".into(),
                         "--nocapture".into(),
                         "--exact".into(),
@@ -927,7 +925,7 @@ mod tests {
         let harness = LaunchHarness::new();
         let stub = harness.stub("noninteractive", "printf 'spawned' > spawned");
         let output = crate::cli::test_support::run_test_child(
-            std::process::Command::new(&harness.test_executable)
+            std::process::Command::new(std::env::current_exe().unwrap())
                 .current_dir(harness.dir.path())
                 .env("CAFLEET_TEST_LAUNCH_ENTRY", "cli")
                 .env(

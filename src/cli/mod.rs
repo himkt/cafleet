@@ -422,6 +422,15 @@ pub(crate) mod test_support {
         )
     }
 
+    pub(crate) fn parse_launch(args: &[String]) -> (Option<String>, Vec<String>) {
+        let parsed =
+            CliArgs::parse_from(std::iter::once("cafleet").chain(args.iter().map(String::as_str)));
+        let Command::Launch { native } = parsed.command else {
+            panic!("the isolated launch subprocess needs a launch command");
+        };
+        (parsed.database_url, native)
+    }
+
     pub(super) fn parse_cli(args: &[&str]) -> Result<Command, clap::Error> {
         CliArgs::try_parse_from(std::iter::once("cafleet").chain(args.iter().copied()))
             .map(|cli| cli.command)
