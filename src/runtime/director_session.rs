@@ -452,6 +452,7 @@ mod tests {
     use super::test_support::Launch;
     use super::*;
     use crate::db::test_support::initialized_file_conn;
+    use crate::runtime::test_support::FixtureProcessTable;
 
     #[test]
     fn launch_ancestry_rejects_an_enclosing_relay_only_wrapper_and_incomplete_walks() {
@@ -476,9 +477,7 @@ mod tests {
                 "cannot identify Director launch: ancestry probe failed",
             ),
         ] {
-            let error = launch_ancestry(&table)
-                .err()
-                .expect("ancestry must be refused");
+            let error = launch_ancestry(&table).expect_err("ancestry must be refused");
             assert_eq!(error.exit_code(), 1, "{name}: {error}");
             assert_eq!(error.message(), expected, "{name}");
         }
