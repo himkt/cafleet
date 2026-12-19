@@ -1,7 +1,7 @@
 # Reduce duplication in CAFleet
 
 **Status**: In Progress
-**Progress**: 13/15 tasks complete
+**Progress**: 15/15 tasks complete
 **Last Updated**: 2026-12-19
 
 ## Overview
@@ -10,9 +10,9 @@ Remove redundant work, strengthen tests that pass for the wrong reason and give 
 
 ## Success Criteria
 
-- [ ] Production code, tests and living documentation each shrink against audit baseline `4726853d63fc095be113b24e1290a73f30f44e5a`.
-- [ ] Every removed check has a surviving guard or stronger behavioral assertion. All safety and conformance cases still run.
-- [ ] The validation and workflow checks in Step 5 pass.
+- [x] Production code, tests and living documentation each shrink against audit baseline `4726853d63fc095be113b24e1290a73f30f44e5a`.
+- [x] Every removed check has a surviving guard or stronger behavioral assertion. All safety and conformance cases still run.
+- [x] The validation and workflow checks in Step 5 pass.
 
 ---
 
@@ -55,5 +55,13 @@ The trial kept the correlated query. A run-scoped list produced the same ordered
 
 ### Step 5: Verify the final diff
 
-- [ ] Run `mise //:test`, `mise //:lint` and `mise //docs:build`. Verify §9.3 replay includes every cited and uncited screen. Baseline pane-lock reacquisition failed once at `cli/fleet.rs:1517`. If repeated, preserve the assertion, investigate and rerun both the default suite and `mise //:test -- -- --test-threads=4`. Require both to pass. <!-- completed: -->
-- [ ] Check touched contracts against CLI paths and assertions, including stdout, stderr and exit status on broken pipes. Check skill links in their deployment roots and trace normal and failed shutdown and both evidence paths. Reconcile line counts with `git diff --no-renames --numstat 4726853d HEAD`. Report each negative subtotal and combined code delta. <!-- completed: -->
+- [x] Run `mise //:test`, `mise //:lint` and `mise //docs:build`. Verify §9.3 replay includes every cited and uncited screen. Baseline pane-lock reacquisition failed once at `cli/fleet.rs:1517`. If repeated, preserve the assertion, investigate and rerun both the default suite and `mise //:test -- -- --test-threads=4`. Require both to pass. <!-- completed: 2026-12-19T14:00 -->
+- [x] Check touched contracts against CLI paths and assertions, including stdout, stderr and exit status on broken pipes. Check skill links in their deployment roots and trace normal and failed shutdown and both evidence paths. Reconcile line counts with `git diff --no-renames --numstat 4726853d HEAD`. Report each negative subtotal and combined code delta. <!-- completed: 2026-12-19T14:03 -->
+
+## Verification results
+
+Against `4726853d`, production changed by −102 lines, tests by −99 (−201 combined) and living documentation by −149. The sole removed test asserted the doctor threshold constant. Its behavioral checks cover 30 seconds and one nanosecond beyond.
+
+Both test runs passed 1,569 tests with 13 ignored. The pane-lock failure recurred on the baseline. The test now requires reacquisition within the existing bounded post-release wait. Lint, release and site builds passed. The schema, 88 vectors and all 733 screen fixtures stayed byte-identical.
+
+The stdout contract covers errors reported by the writer. In the release probe, a read-only descriptor produced no error at that boundary. A broken pipe preserved the command result and a reported socket write failure exited 1.
