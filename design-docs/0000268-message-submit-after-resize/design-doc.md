@@ -1,7 +1,7 @@
 # Resume automatic message submission after terminal resize
 
-**Status**: Approved
-**Progress**: 0/5 tasks complete
+**Status**: Complete
+**Progress**: 5/5 tasks complete
 **Last Updated**: 2026-12-19
 
 ## Overview
@@ -14,10 +14,10 @@ In a simulated CAFleet 0.39.0 PTY harness, a wrapped draft staged at 120 columns
 
 ## Success Criteria
 
-- [ ] Both delivery loops make the inbox due on the first live delivery turn and then every 250 ms, and make occupied-draft inspection due on the first turn with an occupied marker and then every 50 ms. A coincident turn inspects once. Ordinary timer skips preserve quiet evidence while activity and invalidation remain live.
-- [ ] For each bundled coding agent, both composer sources recover the same wrapped draft after a split resize repaint. Enter waits for one fresh quiet second of exact text in the latest geometry, then writes the profile's submit key once. A delayed or coalesced repaint and a second resize follow the same rule.
-- [ ] During resize recovery, empty frames keep the next message queued until verified emptiness is stable for one second. Reappearance of the draft before release keeps its ownership. An unseen draft remains occupied until valid manual-submit evidence or a fresh PTY permits release.
-- [ ] An edit, manual submit, confirmed replacement, ownership loss, storage fence or possibly written Enter cannot regain automatic authority through resize. One proven zero-byte retry remains available under the existing rules. Both delivery loops preserve broker rows and FIFO order.
+- [x] Both delivery loops make the inbox due on the first live delivery turn and then every 250 ms, and make occupied-draft inspection due on the first turn with an occupied marker and then every 50 ms. A coincident turn inspects once. Ordinary timer skips preserve quiet evidence while activity and invalidation remain live.
+- [x] For each bundled coding agent, both composer sources recover the same wrapped draft after a split resize repaint. Enter waits for one fresh quiet second of exact text in the latest geometry, then writes the profile's submit key once. A delayed or coalesced repaint and a second resize follow the same rule.
+- [x] During resize recovery, empty frames keep the next message queued until verified emptiness is stable for one second. Reappearance of the draft before release keeps its ownership. An unseen draft remains occupied until valid manual-submit evidence or a fresh PTY permits release.
+- [x] An edit, manual submit, confirmed replacement, ownership loss, storage fence or possibly written Enter cannot regain automatic authority through resize. One proven zero-byte retry remains available under the existing rules. Both delivery loops preserve broker rows and FIFO order.
 
 ---
 
@@ -59,14 +59,14 @@ Keep later broker messages and explicit input waiting while the marker is occupi
 
 ### Step 1: Specify the shared contract
 
-- [ ] Update [SPEC §6.9 Recipient PTY delivery](../../SPEC.md#recipient-pty-delivery) and Marker submission first. Put the common timing there and update the runner sweep and Director sample sections to reference it. Synchronize the site's message recovery guidance and the installed skill's operator procedure where they describe when held delivery resumes, using [Documentation Maintenance](../../.claude/rules/documentation-maintenance.md). <!-- completed: -->
+- [x] Update [SPEC §6.9 Recipient PTY delivery](../../SPEC.md#recipient-pty-delivery) and Marker submission first. Put the common timing there and update the runner sweep and Director sample sections to reference it. Synchronize the site's message recovery guidance and the installed skill's operator procedure where they describe when held delivery resumes, using [Documentation Maintenance](../../.claude/rules/documentation-maintenance.md). <!-- completed: 2026-12-19T10:29 -->
 
 ### Step 2: Implement recovery in shared delivery
 
-- [ ] Update `src/runtime/marker.rs` to track resize recovery and exact or empty quiet evidence while preserving cancellation and the Enter attempt count. Use `src/runtime/transport.rs` input forwarding and screen sequence facts to retain verified manual-submit evidence independently of the current frame. <!-- completed: -->
-- [ ] Implement the shared scheduler and eligibility resets in `src/runtime/preview.rs`. Use the scheduler from `src/runtime/director.rs` and `src/runtime/service.rs` for automatic delivery and remove the separate preview timers. Keep live invalidation, Director binding and sample work, explicit input arbitration, and the existing write checks. <!-- completed: -->
+- [x] Update `src/runtime/marker.rs` to track resize recovery and exact or empty quiet evidence while preserving cancellation and the Enter attempt count. Use `src/runtime/transport.rs` input forwarding and screen sequence facts to retain verified manual-submit evidence independently of the current frame. <!-- completed: 2026-12-19T10:39 -->
+- [x] Implement the shared scheduler and eligibility resets in `src/runtime/preview.rs`. Use the scheduler from `src/runtime/director.rs` and `src/runtime/service.rs` for automatic delivery and remove the separate preview timers. Keep live invalidation, Director binding and sample work, explicit input arbitration, and the existing write checks. <!-- completed: 2026-12-19T10:39 -->
 
 ### Step 3: Verify the replay and delivery paths
 
-- [ ] Test the scheduler with a virtual clock. Cover first due turns, the 49/50 ms and 249/250 ms boundaries, idle-to-occupied transitions and late turns without catch-up. In both loops, assert one inspection on coincident turns, inbox read counts when a marker releases on or between inbox turns, quiet evidence across timer skips and invalidation between due inspections. Run deterministic PTY replays across `CodingAgent::all()` for `ComposerSource::Director` and `ComposerSource::Member`. Use wrapped Claude and OpenCode fixtures and a synthetic Codex frame. Cover the split SGR and repaint sequence, coalesced repaint, delayed repaint with unchanged clipped text, restoration, repeated resize, and exact and empty stability at 999 and 1,000 milliseconds. <!-- completed: -->
-- [ ] Exercise both delivery loops with virtual time and assert PTY bytes and broker rows, including the original timestamp. Queue a prompt and a second broker row in the member test. With a transient empty frame, verify that neither writer advances before the original Enter and release, then the prompt precedes the row. With empty display through the deadline and a due writer, allow release and verify that a later return of the old literal never rearms its Enter. Check both manual Enter and resize orderings on an unseen draft, including an unverified frame after pre-resize Enter. Cover uncertain payload, edits, prior confirmed replacement, binding loss, storage fence, zero-byte retry, possibly written Enter and stale write proof. Run `mise //:test`, `mise //:lint` and `mise //docs:build`. <!-- completed: -->
+- [x] Test the scheduler with a virtual clock. Cover first due turns, the 49/50 ms and 249/250 ms boundaries, idle-to-occupied transitions and late turns without catch-up. In both loops, assert one inspection on coincident turns, inbox read counts when a marker releases on or between inbox turns, quiet evidence across timer skips and invalidation between due inspections. Run deterministic PTY replays across `CodingAgent::all()` for `ComposerSource::Director` and `ComposerSource::Member`. Use wrapped Claude and OpenCode fixtures and a synthetic Codex frame. Cover the split SGR and repaint sequence, coalesced repaint, delayed repaint with unchanged clipped text, restoration, repeated resize, and exact and empty stability at 999 and 1,000 milliseconds. <!-- completed: 2026-12-19T10:42 -->
+- [x] Exercise both delivery loops with virtual time and assert PTY bytes and broker rows, including the original timestamp. Queue a prompt and a second broker row in the member test. With a transient empty frame, verify that neither writer advances before the original Enter and release, then the prompt precedes the row. With empty display through the deadline and a due writer, allow release and verify that a later return of the old literal never rearms its Enter. Check both manual Enter and resize orderings on an unseen draft, including an unverified frame after pre-resize Enter. Cover uncertain payload, edits, prior confirmed replacement, binding loss, storage fence, zero-byte retry, possibly written Enter and stale write proof. Run `mise //:test`, `mise //:lint` and `mise //docs:build`. <!-- completed: 2026-12-19T10:44 -->
