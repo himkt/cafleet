@@ -1022,18 +1022,21 @@ impl<'a> DirectorRows<'a> {
     }
 
     fn codex_status_items(&self, row: u16) -> bool {
-        self.at(row).strip_prefix("  ").is_some_and(|text| {
-            text.split(" · ").any(|item| {
-                item.starts_with("GPT-")
-                    || item.starts_with("gpt-")
-                    || item.starts_with("Context ")
-                    || item.starts_with('/')
-                    || item.starts_with("~/")
-                    || item.contains("% context left")
-                    || item.contains("% used")
-                    || item.contains(" tokens")
-            })
-        }) || self.at(row).contains("% context left")
+        self.at(row)
+            .strip_prefix("  ")
+            .is_some_and(|text| text.split(" · ").any(Self::codex_status_item))
+            || self.at(row).contains("% context left")
+    }
+
+    fn codex_status_item(item: &str) -> bool {
+        item.starts_with("GPT-")
+            || item.starts_with("gpt-")
+            || item.starts_with("Context ")
+            || item.starts_with('/')
+            || item.starts_with("~/")
+            || item.contains("% context left")
+            || item.contains("% used")
+            || item.contains(" tokens")
     }
 
     fn codex_status_continuation(&self, row: u16) -> bool {
@@ -1045,6 +1048,66 @@ impl<'a> DirectorRows<'a> {
                 && continued
                     .bytes()
                     .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+    }
+
+    fn codex_footer_anchor(&self, row: u16) -> Option<bool> {
+        self.codex_queue_hint(row).or_else(|| {
+            (self.codex_shortcuts(row) || self.codex_warning_footer(row)).then_some(true)
+        })
+    }
+
+    fn codex_wrapped_status_title(&self, row: u16) -> bool {
+        const SEPARATOR: &str = " · ";
+        let next = row + 1;
+        if !self.range().contains(&next) || self.codex_footer_anchor(next) != Some(true) {
+            return false;
+        }
+        let previous_row = row - 1;
+        let previous = self.at(previous_row);
+        let Some((model, remainder)) = previous
+            .strip_prefix("  ")
+            .and_then(|status| status.split_once(SEPARATOR))
+        else {
+            return false;
+        };
+        let Some((path, title)) = remainder.split_once(SEPARATOR) else {
+            return false;
+        };
+        let Some(continued) = self
+            .at(row)
+            .strip_prefix("  ")
+            .filter(|title| !title.is_empty() && !title.starts_with(char::is_whitespace))
+        else {
+            return false;
+        };
+        if !(model.starts_with("gpt-") || model.starts_with("GPT-"))
+            || !(path.starts_with('/') || path.starts_with("~/"))
+            || title.is_empty()
+            || Self::codex_status_item(title)
+        {
+            return false;
+        }
+        let title_prefix = &previous[..previous.len() - title.len()];
+        let status = title_prefix
+            .strip_suffix(SEPARATOR)
+            .expect("title follows its separator");
+        let Some(foreground) = self.uniform_foreground(previous_row, title_prefix, title) else {
+            return false;
+        };
+        self.text_cells(previous_row, status, SEPARATOR)
+            .all(|cell| cell.fgcolor() != foreground)
+            && self
+                .text_cells(previous_row, title_prefix, title)
+                .chain(self.text_cells(row, "  ", continued))
+                .all(|cell| {
+                    cell.fgcolor() == foreground
+                        && cell.bgcolor() == vt100::Color::Default
+                        && !cell.bold()
+                        && !cell.dim()
+                        && !cell.inverse()
+                        && !cell.italic()
+                        && !cell.underline()
+                })
     }
 
     fn codex_footer(&self, first: u16, shell_prompt: Option<&vt100::Cell>) -> bool {
@@ -1060,16 +1123,18 @@ impl<'a> DirectorRows<'a> {
             if items && !anchor && row + 1 == self.range().end && self.at(row).is_empty() {
                 break;
             }
-            if let Some(verified) = self.codex_queue_hint(row) {
+            if let Some(verified) = self.codex_footer_anchor(row) {
                 if !verified {
                     return false;
                 }
                 anchor = true;
-            } else if self.codex_shortcuts(row) || self.codex_warning_footer(row) {
-                anchor = true;
             } else if !anchor && self.codex_status_items(row) {
                 items = true;
-            } else if anchor || !items || row == first || !self.codex_status_continuation(row) {
+            } else if anchor
+                || !items
+                || row == first
+                || !(self.codex_status_continuation(row) || self.codex_wrapped_status_title(row))
+            {
                 return false;
             }
         }
@@ -4058,7 +4123,7 @@ mod tests {
                         (
                             "no title field",
                             status,
-                            wrapped.as_str(),
+                            "  \x1b[38;2;171;223;167mforeign status\x1b[39m",
                             shortcuts.as_str(),
                             false,
                         ),

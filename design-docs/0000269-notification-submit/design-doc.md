@@ -1,7 +1,7 @@
 # Submit automatic notifications one at a time
 
 **Status**: In Progress
-**Progress**: 3/5 tasks complete
+**Progress**: 5/5 tasks complete
 **Last Updated**: 2026-12-19
 
 ## Overview
@@ -18,10 +18,10 @@ A duplicate size applied after repaint, followed by no child output, blocked all
 
 ## Success Criteria
 
-- [ ] Both roles stage one FIFO notification per eligible PTY, including into a verified human draft. A later notification stays queued until the slot releases.
-- [ ] With a committed pending write, both roles send the profile's submit key once at or after one quiet second for the matching leading header, or at or after ten unchanged minutes for other verified nonempty chat. Keyboard or pointer activity restarts timing. An empty, unreadable or blocked editor sends no automatic Enter.
-- [ ] The same submission and release rules govern ordinary redraws, split resize repaints and transient blanks. A duplicate size report with no intervening change preserves current screen evidence.
-- [ ] The existing profile input methods, dialog and mode guards, explicit input priority, write boundaries and broker accounting apply to both paths. A possibly written Enter never produces a second automatic Enter for that notification.
+- [x] Both roles stage one FIFO notification per eligible PTY, including into a verified human draft. A later notification stays queued until the slot releases.
+- [x] With a committed pending write, both roles send the profile's submit key once at or after one quiet second for the matching leading header, or at or after ten unchanged minutes for other verified nonempty chat. Keyboard or pointer activity restarts timing. An empty, unreadable or blocked editor sends no automatic Enter.
+- [x] The same submission and release rules govern ordinary redraws, split resize repaints and transient blanks. A duplicate size report with no intervening change preserves current screen evidence.
+- [x] The existing profile input methods, dialog and mode guards, explicit input priority, write boundaries and broker accounting apply to both paths. A possibly written Enter never produces a second automatic Enter for that notification.
 
 ---
 
@@ -109,6 +109,14 @@ An automatic Enter submits the whole native editor. With the caret at the start 
 
 ### Step 3: Verify submission and release
 
-- [ ] Run deterministic PTY replays for both roles and every bundled profile. Cover caret placement and separators, body-to-fetch fit, unknown caret, clipped tails and unknown starts, mismatched headers, activity and both timer boundaries. Cover split resizes, repeated same-size signals at the final write check without further child output, transient and permanent blanks, manual and automatic release, both reappearance orderings, and clearing the notification before typing an unrelated private-text stand-in. Exercise partial and uncertain writes, zero-byte retry, binding loss, storage fencing and dialog, mode and paste guards. Check command-like text before admission and as a replacement during the ten-minute interval, the same Codex queue-hint screen with a free and an occupied slot, and reconciliation while a possibly written explicit literal stays visible through to a verified empty repaint. Assert staged bytes, Enter counts, FIFO arbitration, broker timestamps and absence of draft text from samples and diagnostics. Run `mise //:test`, `mise //:lint` and `mise //docs:build`. <!-- completed: -->
+- [x] Run deterministic PTY replays for both roles and every bundled profile. Cover caret placement and separators, body-to-fetch fit, unknown caret, clipped tails and unknown starts, mismatched headers, activity and both timer boundaries. Cover split resizes, repeated same-size signals at the final write check without further child output, transient and permanent blanks, manual and automatic release, both reappearance orderings, and clearing the notification before typing an unrelated private-text stand-in. Exercise partial and uncertain writes, zero-byte retry, binding loss, storage fencing and dialog, mode and paste guards. Check command-like text before admission and as a replacement during the ten-minute interval, the same Codex queue-hint screen with a free and an occupied slot, and reconciliation while a possibly written explicit literal stays visible through to a verified empty repaint. Assert staged bytes, Enter counts, FIFO arbitration, broker timestamps and absence of draft text from samples and diagnostics. Run `mise //:test`, `mise //:lint` and `mise //docs:build`. <!-- completed: 2026-12-19T11:53 -->
   For the command guard regression, clip a nonempty draft so only its leading whitespace is verified. Assert zero literal bytes with a free slot and zero Enter with a pending write held past ten minutes. From the held frame, repaint to reveal a slash or bang command and assert continued hold. In a separate replay, reveal ordinary chat and assert one Enter only after ten unchanged minutes measured from that repaint.
-- [ ] Replay representative cases on the native frontends and versions covered by the applicable profile and role. Use isolated sessions and synthetic drafts. Record caret placement, framing, insert and submit outcomes, blank release, dialog and mode exclusion and whether submissions combined both inputs. Verify that samples, diagnostics and recorded evidence contain no real draft text. Document coverage limits wherever the profile cannot establish reliable admission or observation. <!-- completed: -->
+- [x] Replay representative cases on the native frontends and versions covered by the applicable profile and role. Use isolated sessions and synthetic drafts. Record caret placement, framing, insert and submit outcomes, blank release, dialog and mode exclusion and whether submissions combined both inputs. Verify that samples, diagnostics and recorded evidence contain no real draft text. Document coverage limits wherever the profile cannot establish reliable admission or observation. <!-- completed: 2026-12-19T11:51 -->
+
+## Verification notes
+
+The native checks used tmux 3.8, temporary homes and databases, synthetic drafts and a loopback provider. Both roles on Claude Code 2.1.337, Codex 0.177.3 and OpenCode 2.4.5 submitted a leading notification together with the draft. Middle insertion kept both sides of the draft and waited through the short interval. Manual Enter submitted the combined text and allowed the next notification to proceed. Visible native menus held delivery.
+
+On Codex, a session title wrapping below the model and path initially prevented detection of a visible editor. The measured continuation uses the title foreground, a two-column indent and a native footer row beneath it. With this evidence, both roles submitted a long notification including its final marker after shrinking from 120 to 90 columns, then staged the next notification. The tests also cover a footer with the wrong color or a missing title.
+
+The live checks exercise representative layouts. Unrecognized footers, ambiguous wrap boundaries and hidden starts can still hold delivery. The native checks use synthetic provider requests to observe submitted content. Deterministic PTY replays measure elapsed time, exact key counts and framing, including the ten-minute threshold.
