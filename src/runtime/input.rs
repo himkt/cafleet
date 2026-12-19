@@ -261,11 +261,6 @@ enum DeliveryChoice {
     NoFit(&'static str),
 }
 
-struct ComposerInput<'a> {
-    operation: ComposerOperation,
-    literal: &'a str,
-}
-
 struct DeferredAttempt {
     queued: QueuedInput,
     obstacle: &'static str,
@@ -2112,13 +2107,8 @@ impl InputCoordinator {
                     Err("earlier_input")
                 }
                 None => {
-                    let selection = self.select_delivery(
-                        observation,
-                        ComposerInput {
-                            operation: composer_operation,
-                            literal: &input.literal,
-                        },
-                    )?;
+                    let selection =
+                        self.select_delivery(observation, composer_operation, &input.literal)?;
                     match selection {
                         DeliveryChoice::Waiting => Err("composer_busy"),
                         DeliveryChoice::NoFit(reason) => Err(reason),
@@ -2226,12 +2216,10 @@ impl InputCoordinator {
     fn select_delivery(
         &self,
         observation: &ObservationController,
-        input: ComposerInput<'_>,
+        operation: ComposerOperation,
+        literal: &str,
     ) -> Result<DeliveryChoice> {
-        let ComposerInput { operation, literal } = input;
-        let backend =
-            coding_agent(&self.run.backend).ok_or_else(|| error("unknown input backend"))?;
-        let Some(plan) = self.services.catalog.composer_plan(backend, operation) else {
+        let Some(plan) = self.services.catalog.composer_plan(self.backend, operation) else {
             return Ok(DeliveryChoice::Ready(DeliverySelection {
                 method: storage::DeliveryMethod::Fallback,
                 reason: Some("submission_plan_unavailable"),
@@ -2251,14 +2239,14 @@ impl InputCoordinator {
             crate::coding_agent::catalog::LiteralFraming::Plain
         };
         let bracketed = framing == crate::coding_agent::catalog::LiteralFraming::BracketedPaste;
-        let require_visible_literal =
-            self.verified_composer(operation) && observation.require_visible_literal();
+        let verified = self.verified_composer(operation);
+        let require_visible_literal = verified && observation.require_visible_literal();
         if !bracketed && !plan.plain_literal_allowed(literal) {
             return Ok(DeliveryChoice::PlainLimit(
                 plan.plain_limit_refusal(literal, &self.run.backend),
             ));
         }
-        if self.verified_composer(operation) {
+        if verified {
             let Some(live) = observation.live_composer() else {
                 return Ok(DeliveryChoice::NoFit("composer_geometry_unavailable"));
             };
@@ -2942,7 +2930,6 @@ impl InputCoordinator {
         let Some(head) = self.queue.front() else {
             return Ok(());
         };
-        let operation = head.operation;
         let now = self.services.clock.now();
         let target = with_database_deadline(conn, now + DEFERRED_FINALIZATION, |conn| {
             self.deferred_target(conn)
@@ -2970,25 +2957,8 @@ impl InputCoordinator {
             Err(cause) => return Err(cause),
         }
         let blocker = ordinary_blocker(&observation.status());
-        let head = self
-            .queue
-            .front_mut()
-            .expect("the checked queue head remains");
-        if matches!(blocker, Some(OrdinaryBlocker::Interaction)) {
-            head.attempt_deadline = None;
-            return Ok(());
-        }
         if blocker.is_none() {
-            let literal = head.literal.clone();
-            let choice = self.select_delivery(
-                observation,
-                ComposerInput {
-                    operation,
-
-                    literal: &literal,
-                },
-            )?;
-            match choice {
+            match self.select_delivery(observation, head.operation, &head.literal)? {
                 DeliveryChoice::Ready(selection) => {
                     return self.attempt_deferred(conn, observation, deadline, now, selection);
                 }
@@ -3010,6 +2980,10 @@ impl InputCoordinator {
             .queue
             .front_mut()
             .expect("the blocked queue head remains");
+        if matches!(blocker, Some(OrdinaryBlocker::Interaction)) {
+            head.attempt_deadline = None;
+            return Ok(());
+        }
         head.obstacle = "observer_unavailable";
         let attempt_deadline = *head
             .attempt_deadline
@@ -3973,21 +3947,10 @@ impl InputCoordinator {
         if composer.started || pending.phase == InputPhase::Blocked {
             return Ok(None);
         }
-        let (operation, literal, deadline, id, deferred) = (
-            composer.operation,
-            composer.literal.clone(),
-            pending.deadline,
-            pending.attempt(),
-            composer.deferred.is_some(),
-        );
-        let choice = self.select_delivery(
-            observation,
-            ComposerInput {
-                operation,
-
-                literal: &literal,
-            },
-        )?;
+        let deadline = pending.deadline;
+        let id = pending.attempt();
+        let deferred = composer.deferred.is_some();
+        let choice = self.select_delivery(observation, composer.operation, &composer.literal)?;
         let selection = match choice {
             DeliveryChoice::Waiting | DeliveryChoice::NoFit(_) => {
                 if matches!(

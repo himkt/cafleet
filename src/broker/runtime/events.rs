@@ -259,16 +259,6 @@ fn result_delivery(
     Ok((input, delivery))
 }
 
-fn validate_result_stage(stage: &Value, field: &str) -> Result<(), CafleetError> {
-    require(
-        stage
-            .as_str()
-            .is_some_and(|stage| DELIVERY_RESULT_STAGES.contains(&stage)),
-        field,
-        "stage outside its domain",
-    )
-}
-
 fn result_stop_cause(input: &InputOperation, status: DeliveryStatus) -> Option<StopCause> {
     input
         .stop_cause
@@ -307,7 +297,6 @@ fn published_delivery(
         "payload_json.delivery",
         "delivery must match the input receipt's settled result",
     )?;
-    validate_result_stage(&payload["stage"], "payload_json.stage")?;
     Ok(DeliveryFields {
         input_id: Some(input_id),
         blocked_by_input_id: None,
@@ -815,9 +804,8 @@ fn stalled_delivery(
     };
     let waiting_since = record["waiting_since"]
         .as_str()
-        .ok_or_else(|| invalid("waiting_since", "timestamp required"))?
+        .expect("a validated stalled record carries its wait start")
         .to_owned();
-    rfc3339(&waiting_since, "waiting_since")?;
     Ok(DeliveryFields {
         input_id,
         blocked_by_input_id,
@@ -1028,7 +1016,6 @@ pub(crate) fn persist_transition_in_transaction(
                 .as_i64()
                 .expect("a validated delivery result names its input");
             let (input, delivery) = result_delivery(conn, run.run_id, input_id, "input_id")?;
-            validate_result_stage(&record["stage"], "cause_json.stage")?;
             Some(DeliveryFields {
                 input_id: Some(input_id),
                 blocked_by_input_id: None,

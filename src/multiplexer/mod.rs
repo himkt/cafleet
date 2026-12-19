@@ -353,37 +353,19 @@ impl BackendCore {
         }
     }
 
-    fn acknowledge(&self, output: &str, what: &str) -> Result<(), MultiplexerError> {
-        self.check_acknowledgment(output, what)
-            .map_err(MultiplexerError::after_write)
-    }
-
-    fn check_acknowledgment(&self, output: &str, what: &str) -> Result<(), MultiplexerError> {
-        if !output.trim().is_empty() {
-            return Err(MultiplexerError::new(format!(
-                "{} {what} acknowledgment was unreadable",
-                self.name
-            )));
-        }
-        Ok(())
-    }
-
     fn send_keys(
         &self,
         argv: &[String],
         deadline: crate::time::Deadline,
     ) -> Result<(), MultiplexerError> {
-        self.acknowledged_write(argv, deadline, "key")
-    }
-
-    fn acknowledged_write(
-        &self,
-        argv: &[String],
-        deadline: crate::time::Deadline,
-        what: &str,
-    ) -> Result<(), MultiplexerError> {
         let output = self.press_run(argv, deadline, true)?;
-        self.acknowledge(&output, what)
+        if output.trim().is_empty() {
+            return Ok(());
+        }
+        Err(
+            MultiplexerError::new(format!("{} key acknowledgment was unreadable", self.name))
+                .after_write(),
+        )
     }
 }
 

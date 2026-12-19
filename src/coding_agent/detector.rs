@@ -1899,51 +1899,40 @@ fn extract<'a>(
     (start, end, region): Candidate,
 ) -> Option<Matched<'a>> {
     let selected = &lines[start..=end];
-    let region_text = selected
-        .iter()
-        .map(|line| line.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let line_texts: Vec<_> = selected.iter().map(|line| line.text.as_str()).collect();
+    let region_text = line_texts.join("\n");
+    let joined = [region_text.as_str()];
     let mut values = BTreeMap::new();
     let mut focuses = BTreeMap::new();
     let mut matcher_lines = BTreeMap::new();
     let mut spans = BTreeMap::new();
     for matcher in &rule.matchers {
-        let texts = if matcher.scope == MatcherScope::Region {
-            vec![region_text.as_str()]
-        } else {
-            selected.iter().map(|line| line.text.as_str()).collect()
+        let texts = match matcher.scope {
+            MatcherScope::Line => line_texts.as_slice(),
+            MatcherScope::Region => &joined,
         };
-        let mut captured_values = Vec::new();
-        for (line_index, text) in texts.into_iter().enumerate() {
-            for captures in matcher.regex.captures_iter(text) {
-                let mut located = BTreeMap::new();
-                let named = matcher
-                    .regex
-                    .capture_names()
-                    .flatten()
-                    .filter_map(|name| {
-                        captures.name(name).map(|v| {
-                            located.insert(name.to_owned(), (line_index, v.start(), v.end()));
-                            (name.into(), v.as_str().into())
-                        })
-                    })
-                    .collect::<BTreeMap<String, String>>();
-                let full = captures
-                    .get(0)
-                    .expect("regex match has full capture")
-                    .as_str();
-                captured_values.push((named, full.to_owned(), located, line_index));
-            }
-        }
-        if captured_values.len() != 1 {
+        let mut matches = texts.iter().enumerate().flat_map(|(line, text)| {
+            matcher
+                .regex
+                .captures_iter(text)
+                .map(move |caps| (line, caps))
+        });
+        let (line_index, captures) = matches.next()?;
+        if matches.next().is_some() {
             return None;
         }
-        let (named, full, located, line_index) =
-            captured_values.pop().expect("single matcher capture");
+        let mut named = BTreeMap::new();
+        let mut located = BTreeMap::new();
+        for name in matcher.regex.capture_names().flatten() {
+            if let Some(value) = captures.name(name) {
+                located.insert(name.to_owned(), (line_index, value.start(), value.end()));
+                named.insert(name.to_owned(), value.as_str().to_owned());
+            }
+        }
+        let full = &captures[0];
         focuses.insert(
             matcher.id.clone(),
-            serde_json::to_string(&(&matcher.id, &full, &named)).expect("focus strings serialize"),
+            serde_json::to_string(&(&matcher.id, full, &named)).expect("focus strings serialize"),
         );
         if matcher.scope == MatcherScope::Line {
             spans.insert(matcher.id.clone(), located);

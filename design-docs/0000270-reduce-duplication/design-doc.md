@@ -1,7 +1,7 @@
 # Reduce duplication in CAFleet
 
 **Status**: In Progress
-**Progress**: 9/15 tasks complete
+**Progress**: 13/15 tasks complete
 **Last Updated**: 2026-12-19
 
 ## Overview
@@ -40,10 +40,12 @@ Rust paths below are relative to `src/`. Keep dependencies, CI, schema, executab
 
 ### Step 3: Remove redundant runtime work
 
-- [ ] In `broker/runtime/events.rs` retain `validate_transition` before persistence and after reconstruction. Remove downstream stage checks and the second `waiting_since` parse. Keep forged-payload rejection and receipt checks. Fold key acknowledgment into `multiplexer/mod.rs`’s `send_keys`, retaining whitespace success, exact errors and uncertainty after a possible write. <!-- completed: -->
-- [ ] In `runtime/input_client.rs` share locked target and association validation around health checks. Preserve binding, transaction, deadline and operation-specific errors. After exchange, both operations verify the typed reply identity, locked target and original run/event/interaction/Director association. `inspect` requires the original interaction to remain open. `respond` permits that same interaction to have closed. In `runtime/recovery.rs` share the host-injected held-lock path. Keep standalone acquisition in test support, contention coverage, original clock and all placement, binding and epoch rechecks. <!-- completed: -->
-- [ ] In `runtime/input.rs` borrow queued and pending literals and reuse the validated backend. Recheck live framing and fit before the first byte. In `coding_agent/detector.rs`’s `extract`, require exactly one match per matcher across selected logical lines or within joined region text. Reject zero or a second match and preserve named spans and focus. <!-- completed: -->
-- [ ] Trial only a predicate change in `broker/runtime/inputs.rs`’s `unpublished_delivery_results`. Compare the correlated lookup with one null-filtered set of published input IDs for the run, including archived events. Keep typed reads and transactional duplicate suppression. Retain only if simpler and the query plan avoids repeated scans. Require identical input-ID order, results, stop causes and errors across missing, null, duplicate, archived, cross-run and malformed cases. Otherwise keep the original. <!-- completed: -->
+- [x] In `broker/runtime/events.rs` retain `validate_transition` before persistence and after reconstruction. Remove downstream stage checks and the second `waiting_since` parse. Keep forged-payload rejection and receipt checks. Fold key acknowledgment into `multiplexer/mod.rs`’s `send_keys`, retaining whitespace success, exact errors and uncertainty after a possible write. <!-- completed: 2026-12-19T13:58 -->
+- [x] In `runtime/input_client.rs` share locked target and association validation around health checks. Preserve binding, transaction, deadline and operation-specific errors. After exchange, both operations verify the typed reply identity, locked target and original run/event/interaction/Director association. `inspect` requires the original interaction to remain open. `respond` permits that same interaction to have closed. In `runtime/recovery.rs` share the host-injected held-lock path. Keep standalone acquisition in test support, contention coverage, original clock and all placement, binding and epoch rechecks. <!-- completed: 2026-12-19T13:58 -->
+- [x] In `runtime/input.rs` borrow queued and pending literals and reuse the validated backend. Recheck live framing and fit before the first byte. In `coding_agent/detector.rs`’s `extract`, require exactly one match per matcher across selected logical lines or within joined region text. Reject zero or a second match and preserve named spans and focus. <!-- completed: 2026-12-19T13:58 -->
+- [x] Trial only a predicate change in `broker/runtime/inputs.rs`’s `unpublished_delivery_results`. Compare the correlated lookup with one null-filtered set of published input IDs for the run, including archived events. Keep typed reads and transactional duplicate suppression. Retain only if simpler and the query plan avoids repeated scans. Require identical input-ID order, results, stop causes and errors across missing, null, duplicate, archived, cross-run and malformed cases. Otherwise keep the original. <!-- completed: 2026-12-19T13:58 -->
+
+The trial kept the correlated query. A run-scoped list produced the same ordered IDs on valid histories. With a matching event for every input and a malformed JSON row last, SQLite 3.54.1 short-circuited the correlated lookup and returned no candidates. The list scanned the corrupt tail and failed.
 
 ### Step 4: Keep tests that distinguish outcomes
 
