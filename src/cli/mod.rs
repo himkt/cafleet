@@ -783,8 +783,6 @@ mod tests {
         let Command::Fleet(fleet::FleetCommand::Create {
             name,
             coding_agent,
-            pane,
-            mux_server,
             json,
         }) = parse(&[
             "fleet",
@@ -800,41 +798,7 @@ mod tests {
         };
         assert_eq!(name, "alpha");
         assert_eq!(coding_agent, crate::coding_agent::CodingAgent::Codex);
-        assert_eq!((pane, mux_server), (None, None));
         assert!(json);
-        let Command::Fleet(fleet::FleetCommand::Create {
-            pane, mux_server, ..
-        }) = parse(&[
-            "fleet",
-            "create",
-            "--name",
-            "alpha",
-            "--coding-agent",
-            "opencode",
-            "--pane",
-            "%3",
-            "--mux-server",
-            "/tmp/tmux-0/default",
-        ])
-        else {
-            panic!("expected fleet creation");
-        };
-        assert_eq!(pane.as_deref(), Some("%3"));
-        assert_eq!(mux_server.as_deref(), Some("/tmp/tmux-0/default"));
-        assert_error(
-            &[
-                "fleet",
-                "create",
-                "--name",
-                "alpha",
-                "--coding-agent",
-                "codex",
-                "--mux-server",
-                "/tmp/tmux-0/default",
-            ],
-            ErrorKind::MissingRequiredArgument,
-            "--pane",
-        );
     }
 
     #[test]

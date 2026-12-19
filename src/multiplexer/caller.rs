@@ -295,9 +295,6 @@ mod tests {
     const TMUX_SOCKET: &str = "/tmp/tmux-1000/default";
     const HERDR_SESSION: &str = "work";
     const UNREADABLE: &str = "cannot read /proc/412/stat: Permission denied (os error 13)";
-    const TMUX_GUIDANCE: &str = "the tmux command prompt (the user presses the tmux prefix key in the Director pane, then types :display-message -d 0 \"#{pane_id} #{socket_path}\" and Enter; the status line shows the pane ID, then the server socket)";
-    const HERDR_GUIDANCE: &str = "! env -u HERDR_PANE_ID herdr --session <session> pane current --current (typed by the user into the Director's composer while the Director pane is focused; <session> is the herdr session the user attached, default unless herdr was started with --session <name>, and herdr session list shows the running sessions; the pane ID is result.pane.pane_id and the server is <session>)";
-    const RERUN: &str = "then run cafleet fleet create with --pane <pane-id> --mux-server <server>";
 
     fn tmux_mux(runner: &Rc<FakeRunner>) -> TmuxMultiplexer {
         TmuxMultiplexer::for_server(runner.clone(), TMUX_SOCKET)
@@ -979,277 +976,6 @@ mod tests {
         }
     }
 
-    mod pane_form {
-        use crate::multiplexer::caller::tests::*;
-
-        #[test]
-        fn each_pane_id_form_selects_its_backend() {
-            for (name, pane, binary, server, backend) in [
-                (
-                    "percent and digits",
-                    "%12",
-                    "tmux",
-                    TMUX_SOCKET,
-                    MuxBackend::Tmux,
-                ),
-                (
-                    "workspace colon pane",
-                    "w4:p3N",
-                    "herdr",
-                    HERDR_SESSION,
-                    MuxBackend::Herdr,
-                ),
-            ] {
-                let caller = resolve_pane_mux(
-                    pane,
-                    Some(server.to_string()),
-                    &HashMap::new(),
-                    FakeRunner::with_binary(binary),
-                )
-                .unwrap();
-                assert_eq!(caller.backend, backend, "{name}");
-                assert_eq!(caller.server, server, "{name}");
-            }
-        }
-
-        #[test]
-        fn any_other_form_fails_before_server_resolution_or_availability() {
-            for pane in ["12", "%", "%1a", "a:b:c", ":p1", "w4:", "%1:2"] {
-                let runner = FakeRunner::without_binaries();
-                let error = match resolve_pane_mux(
-                    pane,
-                    None,
-                    &env(&[("TMUX", "/tmp/tmux-1000/default,123,0")]),
-                    runner.clone(),
-                ) {
-                    Ok(_) => panic!("{pane} is not a pane ID form"),
-                    Err(error) => error,
-                };
-                assert_eq!(
-                    error.to_string(),
-                    format!(
-                        "--pane {pane} is neither a tmux pane ID (%N) nor a herdr pane ID (<workspace>:<pane>)"
-                    )
-                );
-                assert_eq!(error.exit_code(), 1, "{pane}");
-                assert!(runner.events().is_empty(), "{pane}");
-            }
-        }
-    }
-
-    mod pane_server_selection {
-        use crate::multiplexer::caller::tests::*;
-
-        const AMBIGUOUS: &[(&str, &str)] = &[
-            ("HERDR_ENV", "1"),
-            ("HERDR_SESSION", "stale"),
-            ("TMUX", "/tmp/stale/default,1,0"),
-        ];
-
-        fn default_socket_argv() -> Vec<String> {
-            strings(&[
-                "env",
-                "-u",
-                "TMUX",
-                "tmux",
-                "display-message",
-                "-p",
-                "#{socket_path}",
-            ])
-        }
-
-        fn resolve(
-            pane: &str,
-            mux_server: Option<&str>,
-            pairs: &[(&str, &str)],
-            runner: &Rc<FakeRunner>,
-        ) -> Result<CallerMux, crate::error::CafleetError> {
-            resolve_pane_mux(
-                pane,
-                mux_server.map(str::to_owned),
-                &env(pairs),
-                runner.clone(),
-            )
-        }
-
-        #[test]
-        fn mux_server_wins_over_every_environment_and_targets_that_server() {
-            for pairs in [AMBIGUOUS, &[("TMUX", "/tmp/other/default,1,0")][..], &[]] {
-                let runner = FakeRunner::with_binary("tmux");
-                let caller = resolve("%5", Some("/tmp/tmux-0/default"), pairs, &runner).unwrap();
-                assert_eq!(
-                    (caller.backend, caller.server.as_str()),
-                    (MuxBackend::Tmux, "/tmp/tmux-0/default")
-                );
-                assert!(runner.run_argvs().is_empty(), "{pairs:?}");
-                answer_tmux(&runner, "%5", Some(77));
-                assert_eq!(caller.mux.pane_process("%5").unwrap(), Some(77));
-                assert_eq!(
-                    runner.run_argvs(),
-                    vec![strings(&[
-                        "tmux",
-                        "-S",
-                        "/tmp/tmux-0/default",
-                        "display-message",
-                        "-p",
-                        "-t",
-                        "%5",
-                        "#{pane_id}|#{pane_pid}",
-                    ])]
-                );
-            }
-            let runner = FakeRunner::with_binary("herdr");
-            let caller = resolve("w4:p1", Some("main"), AMBIGUOUS, &runner).unwrap();
-            assert_eq!(
-                (caller.backend, caller.server.as_str()),
-                (MuxBackend::Herdr, "main")
-            );
-            assert!(runner.run_argvs().is_empty());
-        }
-
-        #[test]
-        fn without_mux_server_the_derived_backend_environment_or_default_server_applies() {
-            let herdr_env: &[(&str, &str)] = &[("HERDR_ENV", "1"), ("HERDR_SESSION", "work")];
-            let tmux_env: &[(&str, &str)] = &[("TMUX", "/tmp/tmux-1000/default,123,0")];
-            for (name, pane, pairs, binary, default_reply, backend, server) in [
-                (
-                    "a tmux environment names the caller server",
-                    "%5",
-                    tmux_env,
-                    "tmux",
-                    None,
-                    MuxBackend::Tmux,
-                    "/tmp/tmux-1000/default",
-                ),
-                (
-                    "a herdr environment names the caller session",
-                    "w4:p1",
-                    herdr_env,
-                    "herdr",
-                    None,
-                    MuxBackend::Herdr,
-                    "work",
-                ),
-                (
-                    "a tmux pane in an ambiguous environment asks the default server",
-                    "%5",
-                    AMBIGUOUS,
-                    "tmux",
-                    Some("/tmp/tmux-0/default\n"),
-                    MuxBackend::Tmux,
-                    "/tmp/tmux-0/default",
-                ),
-                (
-                    "a tmux pane in a herdr environment asks the default server",
-                    "%5",
-                    herdr_env,
-                    "tmux",
-                    Some("/tmp/tmux-0/default\n"),
-                    MuxBackend::Tmux,
-                    "/tmp/tmux-0/default",
-                ),
-                (
-                    "a tmux pane without an environment asks the default server",
-                    "%5",
-                    &[],
-                    "tmux",
-                    Some("/tmp/tmux-0/default\n"),
-                    MuxBackend::Tmux,
-                    "/tmp/tmux-0/default",
-                ),
-                (
-                    "a herdr pane in an ambiguous environment uses the default session",
-                    "w4:p1",
-                    AMBIGUOUS,
-                    "herdr",
-                    None,
-                    MuxBackend::Herdr,
-                    "default",
-                ),
-                (
-                    "a herdr pane in a tmux environment uses the default session",
-                    "w4:p1",
-                    tmux_env,
-                    "herdr",
-                    None,
-                    MuxBackend::Herdr,
-                    "default",
-                ),
-                (
-                    "a herdr pane without an environment uses the default session",
-                    "w4:p1",
-                    &[],
-                    "herdr",
-                    None,
-                    MuxBackend::Herdr,
-                    "default",
-                ),
-            ] {
-                let runner = FakeRunner::with_binary(binary);
-                if let Some(reply) = default_reply {
-                    runner.respond(Ok(reply.to_string()));
-                }
-                let caller = resolve(pane, None, pairs, &runner).unwrap();
-                assert_eq!(
-                    (caller.backend, caller.server.as_str()),
-                    (backend, server),
-                    "{name}"
-                );
-                let asked: Vec<Vec<String>> = default_reply
-                    .map(|_| default_socket_argv())
-                    .into_iter()
-                    .collect();
-                assert_eq!(runner.run_argvs(), asked, "{name}");
-            }
-        }
-
-        #[test]
-        fn an_unresolved_default_server_or_a_missing_binary_fails_resolution() {
-            for (name, mux_server, reply, message, asked) in [
-                (
-                    "empty default server reply",
-                    None,
-                    Some(Ok("\n".to_string())),
-                    "no tmux server found; pass --mux-server <socket path>",
-                    true,
-                ),
-                (
-                    "failed default server reply",
-                    None,
-                    Some(Err(RunError::Failed {
-                        stderr: "no server running on /tmp/tmux-0/default".to_string(),
-                    })),
-                    "no tmux server found; pass --mux-server <socket path>",
-                    true,
-                ),
-                (
-                    "missing binary",
-                    Some(TMUX_SOCKET),
-                    None,
-                    "tmux binary not found on PATH",
-                    false,
-                ),
-            ] {
-                let runner = if reply.is_some() {
-                    FakeRunner::with_binary("tmux")
-                } else {
-                    FakeRunner::without_binaries()
-                };
-                if let Some(reply) = reply {
-                    runner.respond(reply);
-                }
-                let pairs = if asked { AMBIGUOUS } else { &[] };
-                let error = match resolve("%5", mux_server, pairs, &runner) {
-                    Ok(_) => panic!("{name}: resolution succeeded"),
-                    Err(error) => error,
-                };
-                assert_eq!(error.to_string(), message, "{name}");
-                let calls: Vec<Vec<String>> = asked.then(default_socket_argv).into_iter().collect();
-                assert_eq!(runner.run_argvs(), calls, "{name}");
-            }
-        }
-    }
-
     mod env_resolution {
         use crate::multiplexer::caller::tests::*;
 
@@ -1342,20 +1068,14 @@ mod tests {
         }
 
         #[test]
-        fn identification_guidance_names_the_user_run_command_per_multiplexer() {
-            assert_eq!(identification_guidance(MuxBackend::Tmux), TMUX_GUIDANCE);
-            assert_eq!(identification_guidance(MuxBackend::Herdr), HERDR_GUIDANCE);
-        }
-
-        #[test]
-        fn shared_server_message_names_both_guidances() {
+        fn shared_server_message_guides_launch_from_the_intended_pane() {
             let refusal = SharedServer {
                 label: "codex app-server".to_string(),
                 pid: 407596,
             };
             assert_eq!(
-                format!("cafleet fleet create {}", shared_server_message(&refusal)),
-                "cafleet fleet create cannot verify this session's pane: a shared codex app-server server (pid 407596) runs this command, so its multiplexer environment can belong to another pane; ask the user to read the Director pane ID and server with the tmux command prompt (the user presses the tmux prefix key in the Director pane, then types :display-message -d 0 \"#{pane_id} #{socket_path}\" and Enter; the status line shows the pane ID, then the server socket) in tmux, or with ! env -u HERDR_PANE_ID herdr --session <session> pane current --current (typed by the user into the Director's composer while the Director pane is focused; <session> is the herdr session the user attached, default unless herdr was started with --session <name>, and herdr session list shows the running sessions; the pane ID is result.pane.pane_id and the server is <session>) in herdr, then run cafleet fleet create with --pane <pane-id> --mux-server <server>"
+                shared_server_message(&refusal),
+                "cannot verify this session's pane: a shared codex app-server server (pid 407596) runs this command, so its multiplexer environment can belong to another pane; start cafleet launch from the intended Director pane"
             );
         }
 
@@ -1387,21 +1107,9 @@ mod tests {
                     ),
                 ]
             };
-            for (backend, server, variable, pane, guidance) in [
-                (
-                    MuxBackend::Tmux,
-                    TMUX_SOCKET,
-                    "TMUX_PANE",
-                    "%3",
-                    TMUX_GUIDANCE,
-                ),
-                (
-                    MuxBackend::Herdr,
-                    HERDR_SESSION,
-                    "HERDR_PANE_ID",
-                    "w5:p1",
-                    HERDR_GUIDANCE,
-                ),
+            for (backend, server, variable, pane) in [
+                (MuxBackend::Tmux, TMUX_SOCKET, "TMUX_PANE", "%3"),
+                (MuxBackend::Herdr, HERDR_SESSION, "HERDR_PANE_ID", "w5:p1"),
             ] {
                 let mux = caller_mux(backend, server);
                 let caller = caller_pane(variable, pane);
@@ -1409,7 +1117,7 @@ mod tests {
                     assert_eq!(
                         unverified_message(&caller, &refusal, &mux),
                         format!(
-                            "cannot verify that {variable}={pane} is this session's pane: {cause}; ask the user to read the Director pane ID and server with {guidance}, {RERUN}"
+                            "cannot verify that {variable}={pane} is this session's pane: {cause}; start cafleet launch from the intended Director pane"
                         )
                     );
                 }
@@ -1417,19 +1125,20 @@ mod tests {
         }
 
         #[test]
-        fn unset_message_names_the_backend_variable_and_its_guidance() {
-            assert_eq!(
-                unset_message(MuxBackend::Tmux),
-                format!(
-                    "cannot identify its tmux pane because TMUX_PANE is not set; ask the user to read the Director pane ID and server with {TMUX_GUIDANCE}, {RERUN}"
-                )
-            );
-            assert_eq!(
-                unset_message(MuxBackend::Herdr),
-                format!(
-                    "cannot identify its herdr pane because HERDR_PANE_ID is not set; ask the user to read the Director pane ID and server with {HERDR_GUIDANCE}, {RERUN}"
-                )
-            );
+        fn unset_message_guides_launch_from_the_intended_pane() {
+            for (backend, variable) in [
+                (MuxBackend::Tmux, "TMUX_PANE"),
+                (MuxBackend::Herdr, "HERDR_PANE_ID"),
+            ] {
+                assert_eq!(
+                    unset_message(backend),
+                    format!(
+                        "cannot identify its {} pane because {variable} is not set; start cafleet launch from the intended Director pane",
+                        backend.name()
+                    ),
+                    "{backend:?}"
+                );
+            }
         }
     }
 }

@@ -345,12 +345,13 @@ impl Registration {
 pub(crate) mod test_support {
     use super::*;
     use crate::runtime::test_support::FixtureProcessTable;
+    use std::cell::RefCell;
     use std::process::{Child, Command};
 
     pub(crate) struct Launch {
         pub(crate) session: Session,
         pub(crate) table: FixtureProcessTable,
-        child: Child,
+        child: RefCell<Child>,
     }
 
     impl Launch {
@@ -369,7 +370,21 @@ pub(crate) mod test_support {
             .unwrap()
         }
         pub(crate) fn new(conn: &Connection) -> Self {
-            let session = Self::starting(conn);
+            Self::published(conn, Self::starting(conn))
+        }
+
+        pub(crate) fn at(
+            conn: &Connection,
+            backend: &str,
+            server: &str,
+            context: MultiplexerContext,
+        ) -> Self {
+            let session =
+                Session::insert(conn, CodingAgent::Codex, backend, server.into(), context).unwrap();
+            Self::published(conn, session)
+        }
+
+        fn published(conn: &Connection, session: Session) -> Self {
             let child = Command::new("sleep").arg("60").spawn().unwrap();
             let native = ProcessIdentity::read(i64::from(child.id()))
                 .unwrap()
@@ -393,7 +408,15 @@ pub(crate) mod test_support {
             Self {
                 session,
                 table,
-                child,
+                child: RefCell::new(child),
+            }
+        }
+
+        pub(crate) fn stop_native(&self) {
+            let mut child = self.child.borrow_mut();
+            if child.try_wait().unwrap().is_none() {
+                child.kill().unwrap();
+                child.wait().unwrap();
             }
         }
 
@@ -404,7 +427,6 @@ pub(crate) mod test_support {
                 &self.table,
                 CodingAgent::Codex,
             )
-            .unwrap()
             .unwrap();
             broker::register_fleet(conn, "bound", |tx, fleet_id| {
                 reg.bind(tx, fleet_id)?;
@@ -427,8 +449,7 @@ pub(crate) mod test_support {
 
     impl Drop for Launch {
         fn drop(&mut self) {
-            self.child.kill().unwrap();
-            self.child.wait().unwrap();
+            self.stop_native();
         }
     }
 }
@@ -519,7 +540,6 @@ mod tests {
             &launch.table,
             CodingAgent::Codex,
         )
-        .unwrap()
         .unwrap();
         let bound = launch.bind(&mut conn);
         let conflict = broker::register_fleet(&mut other, "contender", |tx, _| {

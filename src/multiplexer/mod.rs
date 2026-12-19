@@ -1313,9 +1313,9 @@ mod tests {
             runner.respond(response);
             let failure =
                 caller_server(MuxBackend::Tmux, lookup(&[]), runner.as_ref()).unwrap_err();
-            assert_eq!(
-                failure.to_string(),
-                "no tmux server found; pass --mux-server <socket path>"
+            assert!(
+                failure.to_string().contains("no tmux server found"),
+                "{failure}"
             );
             assert_eq!(runner.run_argvs(), vec![default_socket.clone()]);
         }
