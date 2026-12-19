@@ -1,8 +1,8 @@
 # Compact delivery previews, delivery-time consumption and Claude bare-editor recognition
 
-**Status**: Approved
+**Status**: Complete
 **Progress**: 56/56 tasks complete
-**Last Updated**: 2026-12-09
+**Last Updated**: 2026-12-19
 
 ## Overview
 
@@ -10,16 +10,16 @@ Every CAFleet message preview typed into a recipient's pane spends about 117 cha
 
 ## Success Criteria
 
-- [ ] `src/runtime/preview.rs` produces exactly the literals in [Preview literals](#preview-literals) for every rung and for delivery fallback, and `SPEC.md` §6.5 Push notifications and `assets/skills/cafleet/reference/cli.md` § Push notifications quote the same literals.
-- [ ] With message ID 57, sender 15 and recipient 16, per-rung overhead drops as recorded in [Overhead](#overhead) (full 117 → 67 characters).
-- [ ] A `full` rung whose post-submit verification confirms submission leaves the message `completed` with `status_timestamp` equal to its `notified_at`; a later `message poll` does not return it.
-- [ ] Every other outcome — `compact`, `pointer`, `cue`, `minimal`, an uncertain typing, an abandoned message and every preview from a run without composer verification — leaves the message `input_required` for the recipient's poll.
-- [ ] The cafleet skill (core, `roles/member.md`, `roles/director.md`, `reference/cli.md`, `reference/coding-agents.md`), the design-doc workflow spawn lines and the documentation site state the [recipient rule](#recipient-rule): a `full` preview is recorded from the pane; every other form calls for one poll.
-- [ ] `grep -rn "cafleet msg" SPEC.md assets/skills docs/docs .claude` returns no line.
-- [ ] On tmux and herdr, the Claude Director classifier reports `ComposerEmpty` for every bare-editor fixture the [bare-editor rule](#claude-director-bare-editor-recognition) accepts and holds every fixture it rejects; the fixtures are provenance-validated screens in `assets/profiles/claude.json` cited by `director_delivery.fixture_ids`.
-- [ ] A scenario test pins what the Director sweep does with an idle spaces-only draft, and `SPEC.md` §6.9 states that outcome.
-- [ ] The Director delivery probe, with its updated pass conditions, passes on claude, codex and opencode × tmux and herdr on the implementation build, and `SPEC.md` § Role eligibility plus each backend's coding-agents.md Director Basis cell record the new build, native versions and check date.
-- [ ] `mise //:test`, `mise //:lint` and `mise //docs:build` pass.
+- [x] `src/runtime/preview.rs` produces exactly the literals in [Preview literals](#preview-literals) for every rung and for delivery fallback, and `SPEC.md` §6.5 Push notifications and `assets/skills/cafleet/reference/cli.md` § Push notifications quote the same literals.
+- [x] With message ID 57, sender 15 and recipient 16, per-rung overhead drops as recorded in [Overhead](#overhead) (full 117 → 67 characters).
+- [x] A `full` rung whose post-submit verification confirms submission leaves the message `completed` with `status_timestamp` equal to its `notified_at`; a later `message poll` does not return it.
+- [x] Every other outcome — `compact`, `pointer`, `cue`, `minimal`, an uncertain typing, an abandoned message and every preview from a run without composer verification — leaves the message `input_required` for the recipient's poll.
+- [x] The cafleet skill (core, `roles/member.md`, `roles/director.md`, `reference/cli.md`, `reference/coding-agents.md`), the design-doc workflow spawn lines and the documentation site state the [recipient rule](#recipient-rule): a `full` preview is recorded from the pane; every other form calls for one poll.
+- [x] `grep -rn "cafleet msg" SPEC.md assets/skills docs/docs .claude` returns no line.
+- [x] On tmux and herdr, the Claude Director classifier reports `ComposerEmpty` for every bare-editor fixture the [bare-editor rule](#claude-director-bare-editor-recognition) accepts and holds every fixture it rejects; the fixtures are provenance-validated screens in `assets/profiles/claude.json` cited by `director_delivery.fixture_ids`.
+- [x] A scenario test pins what the Director sweep does with an idle spaces-only draft, and `SPEC.md` §6.9 states that outcome.
+- [x] The Director delivery probe, with its updated pass conditions, passes on claude, codex and opencode × tmux and herdr on the implementation build, and `SPEC.md` § Role eligibility plus each backend's coding-agents.md Director Basis cell record the new build, native versions and check date.
+- [x] `mise //:test`, `mise //:lint` and `mise //docs:build` pass.
 
 ---
 
@@ -407,3 +407,4 @@ Place tests per `.claude/rules/code-quality.md` § Test placement; write related
 | 2026-12-09 | Review round 3: bare match is `❯` + U+00A0; footer hint style measured and matched independently of the glyph; foreground tool-call state measured, with `running-tool-*` fixtures and detector cases; split a fused Surfaces row |
 | 2026-12-10 | Scope addition from the Step 9 opencode probe: OpenCode 2.4.3 changed its default theme palette and the Director locator held every preview, so the locator reads the footer, menu and bare-editor padding through relative styling; a cursor-free spaces-only draft follows the Claude bare-editor outcome |
 | 2026-12-10 | Scope addition after review: the Claude and Codex Director locators and the OpenCode placeholder also read styles relative to the other native parts, so a theme palette change no longer holds Director delivery |
+| 2026-12-19 | Marked complete after reviewing PR #709 (`66943ed2`) and the Director delivery probe results recorded on 2026-12-10. The success criteria refer to the behavior at merge. [Design 0000264](../0000264-message-delivery/design-doc.md) later revised the notification format and delivery states. |
