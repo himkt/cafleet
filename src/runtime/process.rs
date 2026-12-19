@@ -676,7 +676,7 @@ pub(crate) struct SystemProcessTable;
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-fn process_executable(pid: i64) -> Result<PathBuf> {
+pub(crate) fn executable_path(pid: i64) -> Result<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
     let mut path = vec![0u8; 4096];
     // SAFETY: proc_pidpath receives a writable buffer of the declared length.
@@ -726,7 +726,7 @@ fn kernel_arguments(process: &ProcessIdentity, parent: i64) -> Result<Vec<String
             nix::unistd::geteuid().as_raw(),
             || {
                 Ok((
-                    process_executable(process.pid)?,
+                    executable_path(process.pid)?,
                     process_short_info(process.pid)?,
                 ))
             },
@@ -813,24 +813,24 @@ fn launch_candidate(same: bool, path: &std::path::Path, argv: &[String]) -> Resu
     Ok(launch)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn executable_path(pid: i64) -> Result<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/exe")).map_err(io_error)
+}
+
+pub(crate) fn executable_identity(pid: i64) -> Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(target_os = "macos")]
+    let metadata = executable_path(pid)?.metadata().map_err(io_error)?;
+    #[cfg(target_os = "linux")]
+    let metadata = std::fs::metadata(format!("/proc/{pid}/exe")).map_err(io_error)?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
 impl ProcessTable for SystemProcessTable {
     fn is_wrapper(&self, pid: i64, argv: &[String]) -> Result<bool> {
-        use std::os::unix::fs::MetadataExt;
-        #[cfg(target_os = "macos")]
-        let path = process_executable(pid)?;
-        #[cfg(not(target_os = "macos"))]
-        let path = std::fs::read_link(format!("/proc/{pid}/exe")).map_err(io_error)?;
-        #[cfg(target_os = "macos")]
-        let own = std::env::current_exe()
-            .and_then(std::fs::metadata)
-            .map_err(io_error)?;
-        #[cfg(not(target_os = "macos"))]
-        let own = std::fs::metadata("/proc/self/exe").map_err(io_error)?;
-        #[cfg(target_os = "macos")]
-        let other = path.metadata().map_err(io_error)?;
-        #[cfg(not(target_os = "macos"))]
-        let other = std::fs::metadata(format!("/proc/{pid}/exe")).map_err(io_error)?;
-        let same = (own.dev(), own.ino()) == (other.dev(), other.ino());
+        let path = executable_path(pid)?;
+        let same = executable_identity(self.own_pid())? == executable_identity(pid)?;
         launch_candidate(same, &path, argv)
     }
 

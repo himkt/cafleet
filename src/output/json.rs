@@ -117,11 +117,6 @@ pub(crate) fn fleet_summary(row: &FleetSummary) -> Value {
         "director_member_id":row.director_member_id, "member_count":row.member_count})
 }
 
-pub(crate) fn created_fleet(row: &CreatedFleet) -> Value {
-    json!({"fleet_id":row.fleet_id, "name":row.name, "created_at":row.created_at,
-        "director":member(&row.director)})
-}
-
 pub(crate) fn deleted_fleet(row: &DeletedFleet) -> Value {
     let members = row
         .members

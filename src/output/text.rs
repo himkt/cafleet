@@ -1,4 +1,3 @@
-use crate::broker::CreatedFleet;
 use crate::broker::DeletedFleet;
 use crate::broker::FleetRecord;
 use crate::broker::FleetSummary;
@@ -141,10 +140,6 @@ pub(crate) fn format_member_detail(member: &MemberRecord) -> String {
         text.push_str(&crate::output::format_runtime_snapshot(runtime));
     }
     text
-}
-
-pub(crate) fn format_fleet_create(fleet: &CreatedFleet) -> String {
-    format!("{} director={}", fleet.fleet_id, fleet.director.member_id)
 }
 
 pub(crate) fn format_fleet_delete(deleted: &DeletedFleet) -> String {
