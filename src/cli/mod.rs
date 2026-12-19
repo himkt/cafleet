@@ -1,4 +1,5 @@
 use crate::config::Settings;
+use crate::db::invocation_connection;
 use crate::error::CafleetError;
 use crate::output::format_json;
 use crate::runtime::system::read_stdin;
@@ -34,13 +35,14 @@ struct CliArgs {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run a native interactive Director in a PTY. Register a fleet later with fleet create.
+    /// Run a command in an interactive PTY.
     #[command(
-        after_help = "Example\n  cafleet launch -- codex --model MODEL\n\nAfter registration, messages wait for a verified empty editor. Automatic Enter requires the exact staged text to remain stable for one second."
+        override_usage = "cafleet launch [--database-url URL] -- COMMAND [ARG...]",
+        after_help = "Example\n  cafleet launch -- codex resume\n  cafleet launch -- codex --no-daemon --model MODEL\n\nDirector delivery waits for a verified empty chat editor. Only an unchanged message staged by this session is eligible for automatic Enter."
     )]
     Launch {
-        /// Native agent followed by optional model and resume arguments.
-        #[arg(last = true, required = true, num_args = 1.., value_name = "AGENT_AND_ARGS")]
+        /// Command followed by the arguments to forward literally.
+        #[arg(last = true, required = true, num_args = 1.., value_name = "COMMAND")]
         native: Vec<String>,
     },
     #[command(name = "__member-run", hide = true)]
@@ -84,8 +86,17 @@ pub(crate) fn is_launch_argv(argv: &[String]) -> crate::error::Result<bool> {
 
 fn run_args(args: impl IntoIterator<Item = OsString>) -> Result<(), CafleetError> {
     let args = CliArgs::parse_from(args);
-    let settings = Settings::new(args.database_url)?;
-    dispatch(&settings, args.command)
+    match args.command {
+        Command::Launch { native } => {
+            let code = crate::runtime::director::run(
+                args.database_url,
+                native,
+                &crate::runtime::SystemProcessTable,
+            )?;
+            std::process::exit(code)
+        }
+        command => dispatch(&Settings::new(args.database_url)?, command),
+    }
 }
 
 /// A Director-only command: its name, the query from its subject to the subject's fleet, the
@@ -181,35 +192,10 @@ fn require_director(
     )))
 }
 
-fn invocation_connection(
-    database_url: &str,
-    deadline: crate::time::Deadline,
-) -> Result<rusqlite::Connection, CafleetError> {
-    let missing_database = || CafleetError::App("no cafleet database; run 'cafleet setup'".into());
-    let validate = |conn: &mut rusqlite::Connection| {
-        crate::db::with_database_budget(conn, deadline, |conn| {
-            crate::db::classify_selected_schema(conn, database_url).require_current()
-        })
-    };
-    crate::db::classify_existing_schema(database_url, deadline).require_current()?;
-    let mut conn = crate::db::open_existing(database_url, false)?.ok_or_else(missing_database)?;
-    validate(&mut conn)?;
-    Ok(conn)
-}
-
 fn dispatch(settings: &Settings, command: Command) -> Result<(), CafleetError> {
     let director = director_only(&command);
     match command {
-        Command::Launch { native } => {
-            let (name, args) = native.split_first().expect("launch requires an agent");
-            let agent = crate::coding_agent::coding_agent(name)
-                .ok_or_else(|| CafleetError::Usage(format!("unknown coding agent '{name}'")))?;
-            let argv = crate::runtime::director::native_argv(agent, args)?;
-            let mut conn =
-                invocation_connection(&settings.database_url, crate::time::Deadline::new())?;
-            let code = crate::runtime::director::run(settings, &mut conn, agent, argv)?;
-            std::process::exit(code)
-        }
+        Command::Launch { .. } => unreachable!("launch dispatches before database settings"),
         Command::Setup(cmd) => setup::run(settings, cmd),
         Command::Doctor(cmd) => setup::doctor(settings, cmd),
         Command::MemberRun { descriptor } => {

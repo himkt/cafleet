@@ -1,7 +1,7 @@
 # Run arbitrary commands through `cafleet launch`
 
 **Status**: Approved
-**Progress**: 0/5 tasks complete
+**Progress**: 3/5 tasks complete
 **Last Updated**: 2026-12-19
 
 ## Overview
@@ -49,12 +49,12 @@ Replace the shipped Codex CAFleet-wide outside-sandbox allow and the recommended
 
 ### Step 1: Specify and wire literal PTY execution
 
-- [ ] Update the launch and host permission contracts in `SPEC.md` first, then the Director site guide, `docs/docs/quickstart.md`, the README first-fleet example through the `update-readme` procedure, and affected bundled skills. Verify first-fleet examples use eligible frontends. <!-- completed: -->
-- [ ] Update the `launch` CLI and reuse the existing PTY preparation, spawn, relay and cleanup for an executable plus its original argument vector. Defer database settings and connection work to Director attachment. <!-- completed: -->
+- [x] Update the launch and host permission contracts in `SPEC.md` first, then the Director site guide, `docs/docs/quickstart.md`, the README first-fleet example through the `update-readme` procedure, and affected bundled skills. Verify first-fleet examples use eligible frontends. <!-- completed: 2026-12-19T00:43 -->
+- [x] Update the `launch` CLI and reuse the existing PTY preparation, spawn, relay and cleanup for an executable plus its original argument vector. Defer database settings and connection work to Director attachment. <!-- completed: 2026-12-19T01:01 -->
 
 ### Step 2: Keep Director attachment optional
 
-- [ ] Remove `native_argv` and retain only positive Director frontend selection. Apply the ordered pre-spawn checks and share the relay and cleanup. Update the installed Codex rules and recommended Claude grants, preserving the independently enforced Director command guard. <!-- completed: -->
+- [x] Remove `native_argv` and retain only positive Director frontend selection. Apply the ordered pre-spawn checks and share the relay and cleanup. Update the installed Codex rules and recommended Claude grants, preserving the independently enforced Director command guard. <!-- completed: 2026-12-19T01:01 -->
 
 ### Step 3: Verify execution and registration
 

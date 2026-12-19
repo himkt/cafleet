@@ -52,6 +52,32 @@ fn is_executable_file(candidate: &Path) -> bool {
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
+pub(super) fn resolve_launch_executable(command: &str, cwd: &Path) -> super::Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if command.contains('/') {
+        let path = cwd.join(command);
+        let fail = |cause: &dyn std::fmt::Display| {
+            super::error(format!("cannot resolve executable {command:?}: {cause}"))
+        };
+        let metadata = path.metadata().map_err(|cause| fail(&cause))?;
+        if !metadata.is_file() {
+            return Err(fail(&"expected a regular file"));
+        }
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return Err(fail(&io::Error::from(io::ErrorKind::PermissionDenied)));
+        }
+        return Ok(path);
+    }
+    std::env::var_os("PATH")
+        .and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|dir| cwd.join(dir).join(command))
+                .find(|candidate| is_executable_file(candidate))
+        })
+        .ok_or_else(|| super::error(format!("executable {command:?} not found on PATH")))
+}
+
 pub(crate) struct SystemRunner;
 
 impl CommandRunner for SystemRunner {

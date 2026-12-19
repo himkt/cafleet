@@ -402,6 +402,18 @@ impl PtySession {
         })
     }
     pub(crate) fn spawn(&mut self, spec: &SpawnSpec) -> Result<ProcessIdentity> {
+        self.spawn_with_error_detail(spec, false)
+    }
+
+    pub(super) fn spawn_launch(&mut self, spec: &SpawnSpec) -> Result<ProcessIdentity> {
+        self.spawn_with_error_detail(spec, true)
+    }
+
+    fn spawn_with_error_detail(
+        &mut self,
+        spec: &SpawnSpec,
+        explain_spawn_error: bool,
+    ) -> Result<ProcessIdentity> {
         ensure(
             self.native.is_none() && self.child.is_none(),
             "native child spawn is single-use",
@@ -418,7 +430,13 @@ impl PtySession {
             .as_ref()
             .ok_or_else(|| error("prepared PTY slave required"))?
             .spawn_command(command)
-            .map_err(|_| error("native child spawn failed"))?;
+            .map_err(|cause| {
+                if explain_spawn_error {
+                    error(format!("native child spawn failed: {cause}"))
+                } else {
+                    error("native child spawn failed")
+                }
+            })?;
         let pid = i64::from(
             child
                 .process_id()

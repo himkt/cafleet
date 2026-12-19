@@ -41,14 +41,31 @@ pub(crate) fn connect_read_only(database_url: &str) -> Result<Connection, Caflee
     connect_with_flags(database_url, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
 }
 
+pub(crate) fn database_exists(database_url: &str) -> Result<bool, CafleetError> {
+    let path = database_path(database_url)?;
+    std::path::Path::new(path)
+        .try_exists()
+        .map_err(|cause| CafleetError::App(format!("cannot inspect database at '{path}': {cause}")))
+}
+
+pub(crate) fn invocation_connection(
+    database_url: &str,
+    deadline: Deadline,
+) -> Result<Connection, CafleetError> {
+    let missing_database = || CafleetError::App("no cafleet database; run 'cafleet setup'".into());
+    classify_existing_schema(database_url, deadline).require_current()?;
+    let mut conn = open_existing(database_url, false)?.ok_or_else(missing_database)?;
+    with_database_budget(&mut conn, deadline, |conn| {
+        classify_selected_schema(conn, database_url).require_current()
+    })?;
+    Ok(conn)
+}
+
 pub(crate) fn open_existing(
     database_url: &str,
     read_only: bool,
 ) -> Result<Option<Connection>, CafleetError> {
-    let path = database_path(database_url)?;
-    if !std::path::Path::new(path).try_exists().map_err(|cause| {
-        CafleetError::App(format!("cannot inspect database at '{path}': {cause}"))
-    })? {
+    if !database_exists(database_url)? {
         return Ok(None);
     }
     let conn = if read_only {

@@ -1,63 +1,40 @@
-use super::director_session::{Binding, Sample, Session};
+use super::director_session::{Binding, Sample, Session, launch_ancestry};
 use super::marker::Marker;
 use super::preview::{Delivery, MessagePty, Preview};
 use super::service::{NonblockingFile, SignalGuards};
 use super::*;
 use crate::coding_agent::catalog::DirectorPty;
 use crate::coding_agent::detector::ComposerSource;
-use crate::coding_agent::{CodingAgent, ComposerOperation, Detector, ProfileCatalog, SpawnProbe};
-use crate::config::Settings;
+use crate::coding_agent::{CodingAgent, ComposerOperation, Detector, ProfileCatalog};
+use crate::config::{Settings, process_env};
+use crate::db::{database_exists, invocation_connection};
+use crate::multiplexer::{MuxBackend, caller};
 use crate::pane_lock::PaneLock;
-use crate::time::{Clock, SystemClock};
+use crate::time::{Clock, Deadline, SystemClock};
 use filedescriptor::FileDescriptor;
 use rusqlite::Connection;
 use std::io::IsTerminal;
+use std::path::Path;
+use std::rc::Rc;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
 
-pub(crate) fn native_argv(agent: CodingAgent, args: &[String]) -> Result<Vec<String>> {
-    let usage = || {
-        CafleetError::Usage(format!(
-            "unsupported interactive arguments for {} (use --model MODEL or a native resume selector)",
-            agent.name()
-        ))
-    };
-    let mut argv = vec![agent.name().to_owned()];
-    match agent {
-        CodingAgent::Claude => {}
-        CodingAgent::Codex => argv.push("--no-daemon".into()),
-        CodingAgent::Opencode => argv.extend(["mini".into(), "--standalone".into()]),
-    }
-    let mut model = false;
-    let mut resume = false;
-    let mut tokens = args.iter().map(String::as_str);
-    let value = |s: &&str| !s.is_empty() && !s.starts_with('-');
-    while let Some(option) = tokens.next() {
-        match (agent, option) {
-            (_, "--model") if !model => {
-                agent.validate_model(Some(tokens.next().filter(value).ok_or_else(usage)?))?;
-                model = true;
-            }
-            (CodingAgent::Codex, "resume") if !model && !resume => {
-                let selector = tokens.next().ok_or_else(usage)?;
-                if selector != "--last" && !value(&selector) {
-                    return Err(usage());
-                }
-                resume = true;
-            }
-            (CodingAgent::Claude, "--resume") | (CodingAgent::Opencode, "--session") if !resume => {
-                tokens.next().filter(value).ok_or_else(usage)?;
-                resume = true;
-            }
-            (CodingAgent::Claude | CodingAgent::Opencode, "--continue") if !resume => resume = true,
-            _ => return Err(usage()),
+fn director_candidate(argv: &[String]) -> Option<CodingAgent> {
+    match argv {
+        [command] if command == "claude" => Some(CodingAgent::Claude),
+        [command, mode, ..] if command == "codex" && mode == "--no-daemon" => {
+            Some(CodingAgent::Codex)
         }
+        [command, frontend, mode, ..]
+            if command == "opencode" && frontend == "mini" && mode == "--standalone" =>
+        {
+            Some(CodingAgent::Opencode)
+        }
+        _ => None,
     }
-    argv.extend_from_slice(args);
-    Ok(argv)
 }
 
 fn director_profile(agent: CodingAgent, version: &str) -> Result<&'static DirectorPty> {
@@ -75,26 +52,28 @@ const SWEEP: Duration = Duration::from_millis(250);
 const SAMPLE: Duration = Duration::from_secs(1);
 
 pub(crate) fn run(
-    settings: &Settings,
-    conn: &mut Connection,
-    agent: CodingAgent,
+    database_url: Option<String>,
     mut argv: Vec<String>,
+    table: &dyn ProcessTable,
 ) -> Result<i32> {
+    let Some(command) = argv.first().filter(|command| !command.is_empty()) else {
+        return Err(CafleetError::Usage(
+            "cafleet launch requires a command after --".into(),
+        ));
+    };
     ensure(
         std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
         "cafleet launch requires interactive stdin and stdout",
     )?;
-    let clock = Arc::new(SystemClock);
-    let executable = system::SystemProbe
-        .resolve_binary(agent.name())
-        .ok_or_else(|| error(format!("binary {} not found on PATH", agent.name())))?;
-    argv[0] = executable
+    let cwd = std::env::current_dir().map_err(io_error)?;
+    let executable = system::resolve_launch_executable(command, &cwd)?;
+    let executable_arg = executable
         .to_str()
-        .ok_or_else(|| error("native executable path is not UTF-8"))?
-        .into();
-    let catalog = ProfileCatalog::bundled();
-    let version = agent.probe_native_version(&executable, clock.now() + Duration::from_secs(3))?;
-    let profile = director_profile(agent, &version)?;
+        .ok_or_else(|| error("native executable path is not UTF-8"))?;
+    let ancestry = launch_ancestry(table)?;
+    let candidate = director_candidate(&argv);
+    argv[0] = executable_arg.into();
+
     let terminal = FileDescriptor::dup(&std::io::stdin())
         .map_err(io_error)?
         .as_file()
@@ -102,37 +81,137 @@ pub(crate) fn run(
     let size = terminal_size(&terminal)?;
     let spec = SpawnSpec {
         argv,
-        cwd: std::env::current_dir().map_err(io_error)?,
+        cwd,
         environment: Vec::new(),
         size,
     };
-    let session = Session::register(conn, agent)?;
-    let mut director = Director::new(&session, settings, agent, &version, profile, clock.now());
+    let clock = Arc::new(SystemClock);
+    let mut attachment = match candidate {
+        Some(agent) => DirectorAttachment::prepare(
+            database_url,
+            &executable,
+            &ancestry,
+            table,
+            agent,
+            clock.as_ref(),
+        )?,
+        None => None,
+    };
     let result = (|| {
-        let mut relay = Relay::prepare(size, clock.clone())?;
-        if let Some(plan) = catalog.composer_plan(agent, ComposerOperation::Prompt) {
-            relay.transport.set_preview_submit(plan.submit());
-        }
+        let mut relay = Relay::prepare(size, clock)?;
         let _signals = SignalGuards::new(relay.terminate.clone(), relay.resize.clone())?;
         let mut guard = RawTerminalGuard::enter(&terminal)?;
         let result = (|| {
-            let child = relay.pty.spawn(&spec)?;
-            if let Err(cause) = session.publish_child(conn, &child)
-                && relay.pty.try_wait()?.is_none()
-            {
-                return Err(cause);
+            let child = relay.pty.spawn_launch(&spec)?;
+            match &mut attachment {
+                Some(attachment) => attachment.serve(&mut relay, &terminal, &child),
+                None => relay.serve(&terminal, |_, _| Ok(())),
             }
-            conn.busy_timeout(Duration::ZERO)?;
-            director.serve(&mut relay, conn, &terminal)
         })();
-        let cleanup = relay.shutdown();
-        let result = CafleetError::merge_cleanup(result, cleanup);
+        let result = CafleetError::merge_cleanup(result, relay.shutdown());
         CafleetError::merge_cleanup(result, guard.restore())
     })();
-    if let Err(cause) = session.remove(conn) {
+    if let Some(attachment) = attachment
+        && let Err(cause) = attachment.session.remove(&attachment.conn)
+    {
         eprintln!("Director session cleanup failed: {cause}");
     }
     result
+}
+
+struct DirectorAttachment {
+    session: Session,
+    conn: Connection,
+    settings: Settings,
+    agent: CodingAgent,
+    version: String,
+    profile: &'static DirectorPty,
+}
+
+impl DirectorAttachment {
+    fn prepare(
+        database_url: Option<String>,
+        executable: &Path,
+        ancestry: &caller::Ancestry,
+        table: &dyn ProcessTable,
+        agent: CodingAgent,
+        clock: &dyn Clock,
+    ) -> Result<Option<Self>> {
+        let tmux = process_env("TMUX")?.filter(|value| !value.is_empty());
+        let herdr = process_env("HERDR_ENV")?.filter(|value| !value.is_empty());
+        if tmux.is_none() && herdr.is_none() {
+            eprintln!(
+                "Director attachment unavailable outside a multiplexer; running terminal relay only."
+            );
+            return Ok(None);
+        }
+        MuxBackend::detect(|name| match name {
+            "TMUX" => tmux.clone(),
+            "HERDR_ENV" => herdr.clone(),
+            _ => unreachable!("multiplexer detection reads its own markers"),
+        })?;
+
+        let settings = Settings::new(database_url)?;
+        if !settings.database_url_explicit && !database_exists(&settings.database_url)? {
+            eprintln!(
+                "Director attachment unavailable because the default database is absent; run 'cafleet setup'. Running terminal relay only."
+            );
+            return Ok(None);
+        }
+        let conn = invocation_connection(&settings.database_url, Deadline::new())?;
+        let env = crate::multiplexer::caller_env()?;
+        let (target, pane) =
+            caller::verified_launch_pane(&env, Rc::new(system::SystemRunner), table, ancestry)?;
+        let context = target
+            .mux
+            .pane_context(&pane)?
+            .ok_or_else(|| error("Director pane disappeared during launch"))?;
+
+        let version =
+            agent.probe_native_version(executable, clock.now() + Duration::from_secs(3))?;
+        let profile = director_profile(agent, &version)?;
+        let session = Session::insert(&conn, agent, target.backend.name(), target.server, context)?;
+        Ok(Some(Self {
+            session,
+            conn,
+            settings,
+            agent,
+            version,
+            profile,
+        }))
+    }
+
+    fn serve(
+        &mut self,
+        relay: &mut Relay,
+        terminal: &std::fs::File,
+        child: &ProcessIdentity,
+    ) -> Result<i32> {
+        if let Err(cause) = self.session.publish_child(&self.conn, child) {
+            return match relay.pty.try_wait() {
+                Ok(Some(_)) => relay.serve(terminal, |_, _| Ok(())),
+                Ok(None) => Err(cause),
+                Err(probe) => Err(cause.with_diagnostic(format!("checking native exit: {probe}"))),
+            };
+        }
+        self.conn.busy_timeout(Duration::ZERO)?;
+        let mut director = Director::new(
+            &self.session,
+            &self.settings,
+            self.agent,
+            &self.version,
+            self.profile,
+            relay.clock.now(),
+        );
+        let plan = director
+            .catalog
+            .composer_plan(self.agent, ComposerOperation::Prompt)
+            .expect("validated Director prompt plan");
+        relay.transport.set_preview_submit(plan.submit());
+        relay.serve(terminal, |io, now| {
+            director.advance(io, &mut self.conn, now)
+        })
+    }
 }
 
 struct Relay<I = NonblockingFile, P = PtySession, D = NonblockingFile> {
@@ -188,6 +267,52 @@ impl Relay {
             NonblockingFile::new(&std::io::stdout())?,
         )
     }
+    fn serve(
+        &mut self,
+        terminal: &std::fs::File,
+        mut advance: impl FnMut(&mut Self, Instant) -> Result<()>,
+    ) -> Result<i32> {
+        let mut exit = None;
+        let mut until = None;
+        loop {
+            if self.resize.swap(false, Ordering::AcqRel) && exit.is_none() {
+                self.transport
+                    .resize(&mut self.pty, terminal_size(terminal)?)?;
+            }
+            let progress = self.tick()?;
+            let now = self.clock.now();
+            if exit.is_none() {
+                exit = self.pty.try_wait()?;
+            }
+            if exit.is_some() {
+                if progress.child_eof
+                    || now >= *until.get_or_insert(now + Duration::from_millis(250))
+                {
+                    break;
+                }
+            } else if self.stopping() || progress.outer_eof {
+                break;
+            } else if !progress.child_eof
+                && !self.observer.failed
+                && let Err(cause) = advance(self, now)
+            {
+                if let Some(status) = self.pty.try_wait()? {
+                    exit = Some(status);
+                    continue;
+                }
+                return Err(cause);
+            }
+            if progress.forwarded_bytes == 0 && progress.human_bytes == 0 {
+                self.clock.sleep(Duration::from_millis(2));
+            }
+        }
+        Ok(match exit {
+            Some(ChildExit::Code(code)) => code,
+            Some(ChildExit::Signal(signal)) => 128 + signal,
+            None => 1,
+        })
+    }
+
     fn shutdown(&mut self) -> Result<()> {
         let deadlines = ShutdownDeadlines::starting_now(self.clock.as_ref());
         let cleanup = self.pty.shutdown(deadlines);
@@ -298,55 +423,20 @@ impl<'a> Director<'a> {
         }
     }
 
-    fn serve(
-        &mut self,
-        io: &mut Relay<impl ByteInput, PtySession, impl Display>,
-        conn: &mut Connection,
-        terminal: &std::fs::File,
-    ) -> Result<i32> {
-        let mut exit = None;
-        let mut until = None;
-        loop {
-            if io.resize.swap(false, Ordering::AcqRel) && exit.is_none() {
-                io.transport.resize(&mut io.pty, terminal_size(terminal)?)?;
-            }
-            let progress = io.tick()?;
-            let now = io.clock.now();
-            if exit.is_none() {
-                exit = io.pty.try_wait()?;
-            }
-            if exit.is_some() {
-                if progress.child_eof
-                    || now >= *until.get_or_insert(now + Duration::from_millis(250))
-                {
-                    break;
-                }
-            } else if io.stopping() || progress.outer_eof {
-                break;
-            } else if now >= self.next_check && !progress.child_eof && !io.observer.failed {
-                self.next_check = now + Duration::from_millis(50);
-                if let Err(cause) = self.turn(io, conn, now) {
-                    if let Some(status) = io.pty.try_wait()? {
-                        exit = Some(status);
-                        continue;
-                    }
-                    if !cause.transient_storage() {
-                        return Err(cause);
-                    }
-                    self.next_check = now + SWEEP;
-                    self.reason = "storage_unavailable";
-                    self.marker.reset_quiet();
-                }
-            }
-            if progress.forwarded_bytes == 0 && progress.human_bytes == 0 {
-                io.clock.sleep(Duration::from_millis(2));
-            }
+    fn advance(&mut self, io: &mut Relay, conn: &mut Connection, now: Instant) -> Result<()> {
+        if now < self.next_check {
+            return Ok(());
         }
-        Ok(match exit {
-            Some(ChildExit::Code(code)) => code,
-            Some(ChildExit::Signal(signal)) => 128 + signal,
-            None => 1,
-        })
+        self.next_check = now + Duration::from_millis(50);
+        if let Err(cause) = self.turn(io, conn, now) {
+            if !cause.transient_storage() {
+                return Err(cause);
+            }
+            self.next_check = now + SWEEP;
+            self.reason = "storage_unavailable";
+            self.marker.reset_quiet();
+        }
+        Ok(())
     }
 
     fn turn(

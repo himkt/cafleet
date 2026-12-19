@@ -1,15 +1,10 @@
-use super::{
-    ProcessIdentity, ProcessTable, SystemProcessTable, TerminalSize, ensure, ensure_same_database,
-    error,
-};
+use super::{ProcessIdentity, ProcessTable, TerminalSize, ensure, ensure_same_database, error};
 use crate::broker::{self, Placement};
 use crate::coding_agent::CodingAgent;
 use crate::error::Result;
 use crate::multiplexer::{MultiplexerContext, caller};
-use crate::runtime::system::SystemRunner;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
-use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,28 +46,7 @@ fn executable_identity() -> Result<String> {
 }
 
 impl Session {
-    pub(crate) fn register(conn: &Connection, agent: CodingAgent) -> Result<Self> {
-        let env = crate::multiplexer::caller_env()?;
-        let ancestry = caller::walk(&SystemProcessTable);
-        require_complete(&ancestry)?;
-        ensure(
-            wrapper(&ancestry, &SystemProcessTable)?.is_none(),
-            "nested cafleet launch sessions are unsupported",
-        )?;
-        let (target, pane) = caller::verified_launch_pane(
-            &env,
-            Rc::new(SystemRunner),
-            &SystemProcessTable,
-            &ancestry,
-        )?;
-        let context = target
-            .mux
-            .pane_context(&pane)?
-            .ok_or_else(|| error("Director pane disappeared during launch"))?;
-        Self::insert(conn, agent, target.backend.name(), target.server, context)
-    }
-
-    fn insert(
+    pub(super) fn insert(
         conn: &Connection,
         agent: CodingAgent,
         backend: &str,
@@ -239,6 +213,16 @@ fn require_complete(ancestry: &caller::Ancestry) -> Result<()> {
             "cannot identify Director launch: ancestry stopped at pid {pid}"
         ))),
     }
+}
+
+pub(super) fn launch_ancestry(table: &dyn ProcessTable) -> Result<caller::Ancestry> {
+    let ancestry = caller::walk(table);
+    require_complete(&ancestry)?;
+    ensure(
+        wrapper(&ancestry, table)?.is_none(),
+        "nested cafleet launch sessions are unsupported",
+    )?;
+    Ok(ancestry)
 }
 
 pub(crate) struct Registration {
