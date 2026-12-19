@@ -268,18 +268,22 @@ mod tests {
         crate::broker::members::test_support::deregister_member(&mut conn, worker).unwrap();
         assert!(send_message(&mut conn, director, worker, "inactive recipient").is_err());
         assert!(send_message(&mut conn, worker, director, "inactive sender").is_err());
+        let sender = register(&mut conn, fleet, "sender", None);
+        let recipient = register(&mut conn, fleet, "recipient", None);
         conn.execute(
             "UPDATE members SET status='deregistered' WHERE member_id=?1",
             [director],
         )
         .unwrap();
-        assert!(send_message(&mut conn, director, director, "inactive root").is_err());
+        let error = send_message(&mut conn, sender, recipient, "inactive root").unwrap_err();
         assert_eq!(
-            conn.query_row("SELECT COUNT(*) FROM messages", [], |row| row
-                .get::<_, i64>(0))
-                .unwrap(),
-            0
+            error.message(),
+            format!("fleet {fleet}'s root Director (member {director}) is not active.")
         );
+        let messages: i64 = conn
+            .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(messages, 0);
     }
 
     #[test]

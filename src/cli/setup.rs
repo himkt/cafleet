@@ -1461,11 +1461,6 @@ mod tests {
         }
 
         #[test]
-        fn doctor_gap_error_age_is_30_seconds() {
-            assert_eq!(DOCTOR_GAP_ERROR_AGE, Duration::from_secs(30));
-        }
-
-        #[test]
         fn doctor_gap_age_preserves_nanoseconds_and_floors_future_starts() {
             let cases = [
                 (

@@ -67,9 +67,9 @@ See the [doctor checks](https://github.com/himkt/cafleet/blob/main/SPEC.md#cafle
 sqlite3 -readonly '/tmp/director-example.db' 'SELECT message_id, from_member_id, status_state, status_timestamp FROM messages WHERE to_member_id = 42 ORDER BY created_at DESC, message_id DESC LIMIT 20;'
 ```
 
-For `waiting_for_clear`, inspect the editor for the occupied message. After a resize, allow chat to repaint. Blanks before a submit keep the slot occupied and later messages and explicit input waiting. A qualifying submit followed by fresh, verified empty chat stable for one second releases the slot.
+For `waiting_for_clear`, inspect the editor for the staged message. If you resized the pane, wait for chat to repaint first. Compare the full draft with the stored message and check the native transcript for prior submission. Press Enter from verified chat only when you intend to send everything in the editor.
 
-For manual recovery, compare the full editor with the stored message and check the native transcript for prior submission. Press Enter from verified chat only when you intend to send everything in the editor. Clearing alone keeps the slot occupied, and later replacement text can qualify for [automatic submission](director.md#automatic-submission). Use a fresh PTY if the frontend supplies no usable release evidence.
+Clearing alone keeps the slot occupied. Replacement text can still be submitted. See [Automatic submission](director.md#automatic-submission) for submission and release timing. Use a fresh PTY if the frontend supplies no usable release evidence.
 
 After a possible write that storage could not record, the PTY holds automatic delivery for its remaining lifetime. The row can still be `queued`. If `storage_unavailable` persists after storage recovers, record the diagnostic ID, inspect the editor and transcript, and look up the stored state before replacing the session. A replacement member has a new recipient ID. A fresh Director launch registers a new fleet. Confirm prior submission before asking the sender to resend.
 

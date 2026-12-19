@@ -9,7 +9,7 @@ Own user decisions, Git and lifecycle under the [Director guide](../cafleet/dire
 3. **Clarify.** Relay each fresh Drafter clarification round through {decision_surface} and return the answers faithfully before drafting.
 4. **Review internally.** Route each complete draft to the Reviewer with `ready (doc)`, then route findings to the Drafter. Arbitrate specification decisions, report blockers immediately and repeat until the Reviewer approves.
 5. **Present to the user.** Present the reviewed document, its location and pending decisions through {decision_surface}. Capture approval as its own decision. Route feedback as [markers](SKILL.md#commentrole-marker) and obtain Reviewer approval for every revision before presenting it.
-6. **Finalize and clean up.** After user approval, send exactly `ready (doc) — user approved; finalize`. Verify the result and apply host Git and publication rules. If the user aborts, leave the design unapproved. Follow [Shutdown](../cafleet/director.md#shutdown) to delete owned members, verify the root-only roster and delete the fleet.
+6. **Finalize and clean up.** After user approval, send exactly `ready (doc) — user approved; finalize`. Verify the result and apply host Git and publication rules. If the user aborts, leave the design unapproved. In either case follow [Shutdown](../cafleet/director.md#shutdown) for the authorized fleet.
 
 ### Spawn delta
 

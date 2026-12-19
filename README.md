@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="https://www.himkt.dev/cafleet">himkt.dev/cafleet</a> · <a href="https://www.himkt.dev/cafleet/quickstart#install">install</a> · <a href="https://www.himkt.dev/cafleet/quickstart">quick start</a> · <a href="https://www.himkt.dev/cafleet/">docs</a>
+  <a href="https://www.himkt.dev/cafleet/">himkt.dev/cafleet</a> · <a href="#install">Install</a> · <a href="#documentation">Documentation</a>
 </p>
 
 <p align="center">
@@ -23,7 +23,7 @@ CAFleet multiplexes independent coding-agent sessions in tmux or herdr and coord
 
 ## Install
 
-Install the native coding agents you intend to use and choose any relocated configuration directories as described in the [Quickstart](https://himkt.github.io/cafleet/quickstart#install). Then install the CLI with Homebrew and run the shared setup:
+Install the native coding agents you intend to use and choose any relocated configuration directories as described in the [Quickstart](https://www.himkt.dev/cafleet/quickstart#install). Then install the CLI with Homebrew and run the shared setup.
 
 ```bash
 brew install himkt/tap/cafleet
@@ -48,7 +48,7 @@ Keep the chat editor clear for a standalone preview. CAFleet can insert a messag
 
 ## Documentation
 
-Follow the [Quickstart](https://himkt.github.io/cafleet/quickstart) to configure your backend and run your first fleet. Browse the [documentation site](https://www.himkt.dev/cafleet/) for guides and concepts, and read the [specification](SPEC.md) for the runtime, broker and CLI contracts.
+Follow the [Quickstart](https://www.himkt.dev/cafleet/quickstart) to configure your backend and run your first fleet. Read the [specification](SPEC.md) for the runtime, broker and CLI contracts.
 
 ## License
 

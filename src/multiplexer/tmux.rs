@@ -375,7 +375,8 @@ mod tests {
 
     #[test]
     fn pane_process_reads_the_pid_of_the_matching_pane_only() {
-        for (name, reply, expected) in [
+        let no_server = "no server running on /tmp/tmux-1000/default";
+        let cases = [
             ("matching pane", Ok("%3|400625\n"), Ok(Some(400625))),
             ("empty pane id and pid", Ok("|\n"), Ok(None)),
             ("empty pane id", Ok("|400625\n"), Ok(None)),
@@ -386,12 +387,9 @@ mod tests {
             ("zero pid", Ok("%3|0\n"), Err("%3|0")),
             ("negative pid", Ok("%3|-5\n"), Err("%3|-5")),
             ("pid with a suffix", Ok("%3|12x\n"), Err("%3|12x")),
-            (
-                "command failure",
-                Err("no server running on /tmp/tmux-1000/default"),
-                Err(""),
-            ),
-        ] {
+            ("command failure", Err(no_server), Err(no_server)),
+        ];
+        for (name, reply, expected) in cases {
             let runner = FakeRunner::with_binary("tmux");
             runner.respond(reply.map(String::from).map_err(failed_error));
             let result = on_server(runner.clone()).pane_process("%3");

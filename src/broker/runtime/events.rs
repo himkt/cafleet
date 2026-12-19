@@ -259,16 +259,6 @@ fn result_delivery(
     Ok((input, delivery))
 }
 
-fn validate_result_stage(stage: &Value, field: &str) -> Result<(), CafleetError> {
-    require(
-        stage
-            .as_str()
-            .is_some_and(|stage| DELIVERY_RESULT_STAGES.contains(&stage)),
-        field,
-        "stage outside its domain",
-    )
-}
-
 fn result_stop_cause(input: &InputOperation, status: DeliveryStatus) -> Option<StopCause> {
     input
         .stop_cause
@@ -307,7 +297,6 @@ fn published_delivery(
         "payload_json.delivery",
         "delivery must match the input receipt's settled result",
     )?;
-    validate_result_stage(&payload["stage"], "payload_json.stage")?;
     Ok(DeliveryFields {
         input_id: Some(input_id),
         blocked_by_input_id: None,
@@ -815,9 +804,8 @@ fn stalled_delivery(
     };
     let waiting_since = record["waiting_since"]
         .as_str()
-        .ok_or_else(|| invalid("waiting_since", "timestamp required"))?
+        .expect("a validated stalled record carries its wait start")
         .to_owned();
-    rfc3339(&waiting_since, "waiting_since")?;
     Ok(DeliveryFields {
         input_id,
         blocked_by_input_id,
@@ -1028,7 +1016,6 @@ pub(crate) fn persist_transition_in_transaction(
                 .as_i64()
                 .expect("a validated delivery result names its input");
             let (input, delivery) = result_delivery(conn, run.run_id, input_id, "input_id")?;
-            validate_result_stage(&record["stage"], "cause_json.stage")?;
             Some(DeliveryFields {
                 input_id: Some(input_id),
                 blocked_by_input_id: None,
@@ -1567,25 +1554,42 @@ mod tests {
         let original = opening(owner.run_id, 1, 1, metadata());
         storage::persist_transition(&mut fixture.conn, &owner, &original, PersistenceMode::Live)
             .unwrap();
-        for changed in ["time", "episode", "kind", "classification"] {
-            let mut conflict = original.clone();
-            match changed {
-                "time" => conflict.observed_at = "2026-10-26T10:00:01.000000+00:00".into(),
-                "episode" => conflict.episode_seq = Some(2),
-                "kind" => conflict.kind = RuntimeEventKind::InteractionClosed,
-                "classification" => conflict.classification = Some(InteractionClass::Question),
-                _ => unreachable!(),
-            }
-            let before = durable_state(&fixture.conn);
+        let before = durable_state(&fixture.conn);
+        let mut later = original.clone();
+        later.observed_at = "2026-10-26T10:00:01.000000+00:00".into();
+        let mut next_episode = original.clone();
+        next_episode.episode_seq = Some(2);
+        let mut question = original;
+        question.classification = Some(InteractionClass::Question);
+        let closed = closure(owner.run_id, 1, 1);
+        let mut missing_reason = closed.clone();
+        missing_reason.close_reason = None;
+        let conflict = ("event_seq", "conflicting original transition");
+        let cases = [
+            ("time", later, conflict),
+            ("episode", next_episode, conflict),
+            ("kind and reason", closed, conflict),
+            ("classification", question, conflict),
+            (
+                "closure without a reason",
+                missing_reason,
+                ("close_reason", "closure reason must match closure event"),
+            ),
+        ];
+        for (changed, transition, expected) in cases {
+            let result = storage::persist_transition(
+                &mut fixture.conn,
+                &owner,
+                &transition,
+                PersistenceMode::Live,
+            );
             assert!(
-                storage::persist_transition(
-                    &mut fixture.conn,
-                    &owner,
-                    &conflict,
-                    PersistenceMode::Live
-                )
-                .is_err(),
-                "{changed}"
+                matches!(
+                    &result,
+                    Err(crate::error::CafleetError::InvalidStoredValue { field, value })
+                        if (field.as_str(), value.as_str()) == expected
+                ),
+                "{changed}: {result:?}"
             );
             assert_eq!(durable_state(&fixture.conn), before, "{changed}");
         }

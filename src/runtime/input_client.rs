@@ -133,19 +133,6 @@ impl InputCommandHost for NativeInputHost {
     }
 }
 
-/// Probes the runner's health between two revalidations of the durable target.
-fn bracket_health(
-    conn: &mut Connection,
-    host: &mut impl InputCommandHost,
-    run: &RunRecord,
-    deadline: Instant,
-    validate: impl Fn(&mut Connection) -> Result<()>,
-) -> Result<()> {
-    validate(conn)?;
-    host.health(run, deadline)?;
-    validate(conn)
-}
-
 fn control_request(
     run: &RunRecord,
     expiration: &InputExpiration,
@@ -858,6 +845,55 @@ fn prepare_response(
     })
 }
 
+fn exchange_permission(
+    conn: &mut Connection,
+    settings: &Settings,
+    host: &mut impl InputCommandHost,
+    (run, placement, original): (&RunRecord, &Placement, &RuntimeEventView),
+    operation: InputControlOperation,
+    deadline: Deadline,
+    clock: &dyn crate::time::Clock,
+) -> Result<(PaneLock, InputControlReply)> {
+    let expiration = InputExpiration::capture(deadline.instant(), clock)?;
+    let held = host
+        .lock(settings, placement, deadline)?
+        .ok_or_else(|| error("permission pane input lock is busy"))?;
+    let (input, changed) = match &operation {
+        InputControlOperation::PermissionInspect(input) => {
+            (input.clone(), "permission inspection association changed")
+        }
+        InputControlOperation::PermissionRespond(input) => (
+            input.inspection(),
+            "permission response association changed",
+        ),
+        _ => unreachable!("permission exchange requires a permission operation"),
+    };
+    let validate_open = |conn: &mut Connection| -> Result<()> {
+        deadline.remaining_at(clock.now())?;
+        held.validate_binding(&settings.database_url, placement)?;
+        with_database_budget(conn, deadline, |conn| {
+            let tx = conn.transaction()?;
+            validate_submission_target(&tx, settings, run, placement)?;
+            let view = crate::runtime::input::inspection_association(&tx, run, &input)?;
+            ensure(same_association(&view, original), changed)?;
+            deadline.remaining_at(clock.now())?;
+            tx.commit().map_err(crate::error::CafleetError::from)
+        })
+    };
+    validate_open(conn)?;
+    host.health(run, deadline.instant())?;
+    validate_open(conn)?;
+    let request = control_request(run, &expiration, operation);
+    let reply = host.exchange(run, &request, deadline.instant())?;
+    if matches!(
+        request.operation,
+        InputControlOperation::PermissionInspect(_)
+    ) {
+        validate_open(conn)?;
+    }
+    Ok((held, reply))
+}
+
 fn validate_response_identity(
     reply: &PermissionResponseResult,
     run: &RunRecord,
@@ -890,33 +926,15 @@ pub(crate) fn respond_permission_with_host(
         let (run, original) = prepare_response(conn, input, deadline, clock.as_ref())?;
         let placement =
             with_database_budget(conn, deadline, |conn| permission_placement(conn, &run))?;
-        let expiration = InputExpiration::capture(deadline.instant(), clock.as_ref())?;
-        let held = host
-            .lock(settings, &placement, deadline)?
-            .ok_or_else(|| error("permission pane input lock is busy"))?;
-        let validate = |conn: &mut Connection| -> Result<()> {
-            deadline.remaining_at(clock.now())?;
-            held.validate_binding(&settings.database_url, &placement)?;
-            with_database_budget(conn, deadline, |conn| {
-                let tx = conn.transaction()?;
-                validate_submission_target(&tx, settings, &run, &placement)?;
-                let view =
-                    crate::runtime::input::inspection_association(&tx, &run, &input.inspection())?;
-                ensure(
-                    same_association(&view, &original),
-                    "permission response association changed",
-                )?;
-                deadline.remaining_at(clock.now())?;
-                tx.commit().map_err(crate::error::CafleetError::from)
-            })
-        };
-        bracket_health(conn, host, &run, deadline.instant(), validate)?;
-        let request = control_request(
-            &run,
-            &expiration,
+        let (held, reply) = exchange_permission(
+            conn,
+            settings,
+            host,
+            (&run, &placement, &original),
             InputControlOperation::PermissionRespond(input.clone()),
-        );
-        let reply = host.exchange(&run, &request, deadline.instant())?;
+            deadline,
+            clock.as_ref(),
+        )?;
         let InputControlReply::PermissionResponse(reply) = reply else {
             return Err(error("permission response requires its typed reply"));
         };
@@ -988,33 +1006,15 @@ fn inspect_permission_with_host(
             tx.commit()?;
             Ok((run, placement, view))
         })?;
-        let expiration = InputExpiration::capture(deadline.instant(), clock.as_ref())?;
-        let held = host
-            .lock(settings, &placement, deadline)?
-            .ok_or_else(|| error("permission pane input lock is busy"))?;
-        let validate = |conn: &mut Connection| -> Result<()> {
-            deadline.remaining_at(clock.now())?;
-            held.validate_binding(&settings.database_url, &placement)?;
-            with_database_budget(conn, deadline, |conn| {
-                let tx = conn.transaction()?;
-                validate_submission_target(&tx, settings, &run, &placement)?;
-                let view = crate::runtime::input::inspection_association(&tx, &run, input)?;
-                ensure(
-                    same_association(&view, &original),
-                    "permission inspection association changed",
-                )?;
-                deadline.remaining_at(clock.now())?;
-                tx.commit().map_err(crate::error::CafleetError::from)
-            })
-        };
-        bracket_health(conn, host, &run, deadline.instant(), validate)?;
-        let request = control_request(
-            &run,
-            &expiration,
+        let (_held, reply) = exchange_permission(
+            conn,
+            settings,
+            host,
+            (&run, &placement, &original),
             InputControlOperation::PermissionInspect(input.clone()),
-        );
-        let reply = host.exchange(&run, &request, deadline.instant())?;
-        validate(conn)?;
+            deadline,
+            clock.as_ref(),
+        )?;
         let InputControlReply::Inspection(reply) = reply else {
             return Err(error("permission inspection requires its typed reply"));
         };

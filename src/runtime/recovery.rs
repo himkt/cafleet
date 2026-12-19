@@ -9,7 +9,6 @@ use rusqlite::OptionalExtension;
 use rusqlite::params;
 use serde_json::json;
 use std::sync::Arc;
-use std::time::Duration;
 use std::time::Instant;
 
 #[derive(Debug)]
@@ -133,20 +132,33 @@ fn completion(run: RunRecord, outcome: RecoveryOutcome) -> Result<RecoveryComple
     })
 }
 
+struct RecoverySnapshot {
+    run: RunRecord,
+    pinned: Option<Placement>,
+    deadlines: ShutdownDeadlines,
+    until: Instant,
+}
+
 fn snapshot(
     conn: &mut Connection,
     member_id: i64,
     until: Instant,
-) -> Result<(RunRecord, Option<Placement>)> {
+    host: &impl RecoveryHost,
+) -> Result<RecoverySnapshot> {
+    let deadlines = ShutdownDeadlines::starting_now(&*host.clock()).clipped(until);
+    check_deadline(host.clock().now(), until)?;
+    ensure(member_id > 0, "positive recovery member ID required")?;
     with_database_deadline(conn, until, |conn| {
         let run = storage::member_runtime(conn, member_id)?
             .ok_or_else(|| crate::broker::members::missing_run(member_id))?
             .run;
         ensure_same_database(conn, &run.database_identity_json)?;
-        Ok((
+        Ok(RecoverySnapshot {
             run,
-            crate::runtime::artifacts::placement_of(conn, member_id)?,
-        ))
+            pinned: crate::runtime::artifacts::placement_of(conn, member_id)?,
+            deadlines,
+            until,
+        })
     })
 }
 fn check_snapshot(
@@ -187,46 +199,6 @@ pub(super) fn advance_recovery_owner(
     storage::get_run(conn, expected.run_id)
 }
 
-#[cfg(test)]
-pub(crate) fn recover_member_with_host(
-    conn: &mut Connection,
-    settings: &Settings,
-    member_id: i64,
-    deadline: Instant,
-    host: &mut impl RecoveryHost,
-) -> Result<RecoveryReport> {
-    recover(conn, settings, member_id, deadline, None, host).map(|value| value.report)
-}
-
-struct BorrowedPane<'a> {
-    run: &'a RunRecord,
-    placement: &'a Placement,
-    guard: &'a PaneLock,
-}
-#[cfg(test)]
-pub(crate) fn recover_member_with_held_pane_lock(
-    conn: &mut Connection,
-    settings: &Settings,
-    expected_run: &RunRecord,
-    expected_placement: &Placement,
-    deadline: Instant,
-    held: &PaneLock,
-    host: &mut impl RecoveryHost,
-) -> Result<RecoveryCompletion> {
-    let borrowed = BorrowedPane {
-        run: expected_run,
-        placement: expected_placement,
-        guard: held,
-    };
-    recover(
-        conn,
-        settings,
-        expected_run.member_id,
-        deadline,
-        Some(borrowed),
-        host,
-    )
-}
 pub(crate) fn recover_member_under_pane_lock(
     conn: &mut Connection,
     settings: &Settings,
@@ -235,70 +207,52 @@ pub(crate) fn recover_member_under_pane_lock(
     deadline: Instant,
     held: &PaneLock,
 ) -> Result<RecoveryCompletion> {
-    let borrowed = BorrowedPane {
-        run: expected_run,
-        placement: expected_placement,
-        guard: held,
-    };
-    recover(
+    recover_member_with_held_pane_lock(
         conn,
         settings,
-        expected_run.member_id,
+        expected_run,
+        expected_placement,
         deadline,
-        Some(borrowed),
+        held,
         &mut NativeRecoveryHost,
     )
 }
-fn recover(
+
+pub(crate) fn recover_member_with_held_pane_lock(
     conn: &mut Connection,
     settings: &Settings,
-    member_id: i64,
+    expected_run: &RunRecord,
+    expected_placement: &Placement,
     until: Instant,
-    borrowed: Option<BorrowedPane<'_>>,
+    held: &PaneLock,
     host: &mut impl RecoveryHost,
 ) -> Result<RecoveryCompletion> {
-    let deadlines = ShutdownDeadlines::starting_now(&*host.clock()).clipped(until);
-    check_deadline(host.clock().now(), until)?;
-    ensure(member_id > 0, "positive recovery member ID required")?;
-    let (run, pinned) = snapshot(conn, member_id, until)?;
-    if let Some(expected) = &borrowed {
-        ensure(
-            stable_run_identity(&run) == stable_run_identity(expected.run)
-                && pinned.as_ref() == Some(expected.placement),
-            "borrowed recovery starting identity mismatch",
-        )?;
-        expected
-            .guard
-            .validate_binding(&settings.database_url, expected.placement)?;
-    }
+    let snapshot = snapshot(conn, expected_run.member_id, until, host)?;
+    ensure(
+        stable_run_identity(&snapshot.run) == stable_run_identity(expected_run)
+            && snapshot.pinned.as_ref() == Some(expected_placement),
+        "borrowed recovery starting identity mismatch",
+    )?;
+    held.validate_binding(&settings.database_url, expected_placement)?;
     check_deadline(host.clock().now(), until)?;
     #[cfg(test)]
-    host.checkpoint(RecoveryBoundary::AfterSnapshot, &run, until)?;
-    let unborrowed_pane = pinned
-        .as_ref()
-        .filter(|item| borrowed.is_none() && item.mux_pane_id.is_some());
-    let acquired_pane = match unborrowed_pane {
-        Some(target) => loop {
-            check_deadline(host.clock().now(), until)?;
-            if let Some(guard) = PaneLock::try_acquire(&settings.database_url, target)? {
-                break Some(guard);
-            }
-            if matches!(
-                with_database_deadline(conn, until, |conn| RunLock::acquire(conn, &run.owner())),
-                Ok(None)
-            ) {
-                return completion(run, RecoveryOutcome::LiveOrUnreachable);
-            }
-            host.clock().sleep(
-                Duration::from_millis(5).min(until.saturating_duration_since(host.clock().now())),
-            );
-        },
-        None => None,
-    };
-    let pane_proof = borrowed
-        .as_ref()
-        .map(|value| value.guard)
-        .or(acquired_pane.as_ref());
+    host.checkpoint(RecoveryBoundary::AfterSnapshot, &snapshot.run, until)?;
+    recover_snapshot(conn, settings, snapshot, Some(held), host)
+}
+
+fn recover_snapshot(
+    conn: &mut Connection,
+    settings: &Settings,
+    snapshot: RecoverySnapshot,
+    pane_proof: Option<&PaneLock>,
+    host: &mut impl RecoveryHost,
+) -> Result<RecoveryCompletion> {
+    let RecoverySnapshot {
+        run,
+        pinned,
+        deadlines,
+        until,
+    } = snapshot;
     let check_pane = || -> Result<()> {
         if let Some(guard) = pane_proof {
             guard.validate_binding(
@@ -2185,6 +2139,7 @@ pub(crate) mod test_support {
     use crate::config::Settings;
     use crate::db::test_support::TableSnapshot;
     use crate::error::CafleetError;
+    use crate::pane_lock::PaneLock;
     use crate::runtime::test_support::*;
     use crate::runtime::*;
     use crate::time::Clock;
@@ -2196,6 +2151,42 @@ pub(crate) mod test_support {
     use std::time::Instant;
     pub(crate) type TestResult<T> = std::result::Result<T, CafleetError>;
     pub(crate) const NOW: &str = "2026-10-26T20:00:00.000000+00:00";
+
+    pub(super) fn recover_member_with_host(
+        conn: &mut Connection,
+        settings: &Settings,
+        member_id: i64,
+        until: Instant,
+        host: &mut impl RecoveryHost,
+    ) -> TestResult<RecoveryReport> {
+        let snapshot = super::snapshot(conn, member_id, until, host)?;
+        check_deadline(host.clock().now(), until)?;
+        host.checkpoint(RecoveryBoundary::AfterSnapshot, &snapshot.run, until)?;
+        let pane = match snapshot.pinned.as_ref().filter(|p| p.mux_pane_id.is_some()) {
+            Some(target) => loop {
+                check_deadline(host.clock().now(), until)?;
+                if let Some(guard) = PaneLock::try_acquire(&settings.database_url, target)? {
+                    break Some(guard);
+                }
+                if matches!(
+                    with_database_deadline(conn, until, |conn| {
+                        RunLock::acquire(conn, &snapshot.run.owner())
+                    }),
+                    Ok(None)
+                ) {
+                    return super::completion(snapshot.run, RecoveryOutcome::LiveOrUnreachable)
+                        .map(|value| value.report);
+                }
+                host.clock().sleep(
+                    Duration::from_millis(5)
+                        .min(until.saturating_duration_since(host.clock().now())),
+                );
+            },
+            None => None,
+        };
+        super::recover_snapshot(conn, settings, snapshot, pane.as_ref(), host)
+            .map(|value| value.report)
+    }
 
     pub(crate) struct Case {
         pub(crate) fixture: Fixture,

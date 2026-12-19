@@ -1733,52 +1733,40 @@ mod tests {
 
         #[test]
         fn window_name_reads_the_string_label_of_the_requested_tab() {
-            let labelled = |label: &str| json!({"tab_id": TAB, "label": label});
+            let with_label = |label: serde_json::Value| Ok(json!({"tab_id": TAB, "label": label}));
+            let with_id =
+                |id: serde_json::Value| Ok(json!({"tab_id": id, "label": "cafleet-42-0"}));
+            let missing_id = Err("herdr tab get missing 'tab_id' field");
+            let missing_label = Err("herdr tab get missing 'label' field");
             let cases = [
-                ("plain label", Ok(labelled("agents")), Ok("agents")),
-                ("empty label", Ok(labelled("")), Ok("")),
+                ("plain label", with_label(json!("agents")), Ok("agents")),
+                ("empty label", with_label(json!("")), Ok("")),
                 (
                     "label with separators and CR LF",
-                    Ok(labelled(" agents | left \r\n")),
+                    with_label(json!(" agents | left \r\n")),
                     Ok(" agents | left \r\n"),
                 ),
                 (
                     "fleet label",
-                    Ok(labelled("cafleet-42-0")),
+                    with_label(json!("cafleet-42-0")),
                     Ok("cafleet-42-0"),
                 ),
-                (
-                    "no label",
-                    Ok(json!({"tab_id": TAB})),
-                    Err("herdr tab get missing 'label' field"),
-                ),
+                ("no label", Ok(json!({"tab_id": TAB})), missing_label),
                 ("missing tab", Err("tab_not_found"), Err("tab_not_found")),
                 (
                     "other tab",
-                    Ok(json!({"tab_id": "other", "label": "cafleet-42-0"})),
-                    Err(""),
-                ),
-                ("no tab id", Ok(json!({"label": "cafleet-42-0"})), Err("")),
-                (
-                    "null tab id",
-                    Ok(json!({"tab_id": null, "label": "cafleet-42-0"})),
-                    Err(""),
+                    with_id(json!("other")),
+                    Err("herdr tab get returned tab \"other\""),
                 ),
                 (
-                    "integer tab id",
-                    Ok(json!({"tab_id": 1, "label": "cafleet-42-0"})),
-                    Err(""),
+                    "no tab id",
+                    Ok(json!({"label": "cafleet-42-0"})),
+                    missing_id,
                 ),
-                (
-                    "null label",
-                    Ok(json!({"tab_id": TAB, "label": null})),
-                    Err(""),
-                ),
-                (
-                    "integer label",
-                    Ok(json!({"tab_id": TAB, "label": 1})),
-                    Err(""),
-                ),
+                ("null tab id", with_id(json!(null)), missing_id),
+                ("integer tab id", with_id(json!(1)), missing_id),
+                ("null label", with_label(json!(null)), missing_label),
+                ("integer label", with_label(json!(1)), missing_label),
             ];
             for (name, tab, expected) in cases {
                 let runner = FakeRunner::with_binary("herdr");
@@ -1804,13 +1792,24 @@ mod tests {
 
         #[test]
         fn rename_window_targets_the_recorded_server_and_concrete_tab() {
-            for (name, reply, expected) in [
-                ("renamed", Ok(herdr_envelope(json!({}))), Ok(())),
+            let missing_result = Err("herdr output missing 'result' object");
+            let non_json = Err("herdr returned non-JSON output");
+            let cases = [
+                ("renamed", ok(), Ok(())),
                 ("refused", failed("rename denied"), Err("rename denied")),
-                ("non-JSON reply", Ok("not json".into()), Err("")),
-                ("reply without a result", Ok(r#"{"id":1}"#.into()), Err("")),
-                ("null result", Ok(r#"{"result":null}"#.into()), Err("")),
-            ] {
+                ("non-JSON reply", Ok("not json".into()), non_json),
+                (
+                    "reply without a result",
+                    Ok(r#"{"id":1}"#.into()),
+                    missing_result,
+                ),
+                (
+                    "null result",
+                    Ok(r#"{"result":null}"#.into()),
+                    missing_result,
+                ),
+            ];
+            for (name, reply, expected) in cases {
                 let runner = FakeRunner::with_binary("herdr");
                 runner.respond(reply);
                 let result = on_server(runner.clone()).rename_window(TAB, "cafleet-42-0");

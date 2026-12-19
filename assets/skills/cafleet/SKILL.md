@@ -14,7 +14,7 @@ Assigned members open the exact role heading from the spawn prompt first, using 
 
 ## Resolve your overlay
 
-Read your backend's Runtime bindings, applicable notes and role requirements in [coding-agents.md](coding-agents.md). Members read Role defaults and model catalogs only as assigned. Directors follow [model selection](director.md#model-selection) and check the selected backend's Role eligibility, catalog, Role defaults, effort and launch policy.
+Read [Role requirements](coding-agents.md#role-requirements), then Runtime bindings, applicable notes and Role eligibility under your backend heading. Members read Role defaults and catalogs only as assigned. Directors follow [model selection](director.md#model-selection) and check the selected backend's eligibility, catalog, defaults, effort and launch policy.
 
 Apply notes at their named instructions. Resolve every `{token}` before sending commands or messages, using your own runtime bindings and the selected backend's spawn values.
 

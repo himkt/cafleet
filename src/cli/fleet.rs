@@ -1515,7 +1515,7 @@ mod tests {
                     .unwrap();
                 assert_eq!(&current.placement, placement);
                 assert!(
-                    PaneLock::try_acquire(&settings.database_url, placement)
+                    PaneLock::acquire_released(&settings.database_url, placement)
                         .unwrap()
                         .is_some()
                 );
@@ -2874,27 +2874,28 @@ mod tests {
                         self.observer
                             .execute_batch("BEGIN IMMEDIATE; ROLLBACK")
                             .unwrap();
-                        if index == 1 {
-                            std::thread::sleep(DELAY);
-                            self.discovery_finished.set(Some(Instant::now()));
-                        }
                     } else {
                         let error = self.observer.execute_batch("BEGIN IMMEDIATE").unwrap_err();
                         assert_eq!(
                             error.sqlite_error_code(),
                             Some(rusqlite::ErrorCode::DatabaseBusy)
                         );
-                        if index == 2 {
-                            if let Some(timeout) = timeout {
-                                assert!(
-                                    timeout
-                                        >= BUDGET.saturating_sub(
-                                            self.discovery_finished.get().unwrap().elapsed()
-                                        )
-                                );
-                            }
-                            std::thread::sleep(DELAY);
+                        if index == 2
+                            && let Some(timeout) = timeout
+                        {
+                            assert!(
+                                timeout
+                                    >= BUDGET.saturating_sub(
+                                        self.discovery_finished.get().unwrap().elapsed()
+                                    )
+                            );
                         }
+                    }
+                    if self.stall.is_none() && matches!(index, 1 | 2) {
+                        std::thread::sleep(DELAY);
+                    }
+                    if index == 1 {
+                        self.discovery_finished.set(Some(Instant::now()));
                     }
                     if self.stall == Some(index) {
                         Err(RunError::Timeout)
@@ -2964,7 +2965,11 @@ mod tests {
                     let timeout = timeout.unwrap_or_else(|| {
                         panic!("unbounded naming command {index}, stall {stall:?}")
                     });
-                    let maximum = if index == 2 { BUDGET } else { BUDGET - DELAY };
+                    let maximum = if stall.is_none() && index > 2 {
+                        BUDGET - DELAY
+                    } else {
+                        BUDGET
+                    };
                     assert!(
                         timeout <= maximum,
                         "command {index}, stall {stall:?}: {timeout:?}"

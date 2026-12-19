@@ -336,25 +336,13 @@ mod tests {
     use crate::broker::MemberKind;
     use crate::broker::MemberStatus;
     use crate::broker::MessageStatus;
+    use crate::broker::runtime::DeliveryMethod;
+    use crate::broker::runtime::DeliveryStatus;
+    use crate::broker::runtime::test_support::projection;
     use crate::output::text::*;
 
     mod delivery_text {
-        use crate::broker::runtime::DeliveryMethod;
-        use crate::broker::runtime::DeliveryProjection;
-        use crate::broker::runtime::DeliveryStatus;
         use crate::output::text::tests::*;
-
-        fn projection(
-            status: DeliveryStatus,
-            method: Option<DeliveryMethod>,
-            reason: Option<&str>,
-        ) -> DeliveryProjection {
-            DeliveryProjection {
-                status,
-                method,
-                reason: reason.map(str::to_owned),
-            }
-        }
 
         #[test]
         fn delivery_text_submitted_prompt_and_exec_keep_their_success_lines_then_delivery_and_input()
@@ -417,9 +405,6 @@ mod tests {
     }
 
     mod quoted_text {
-        use crate::broker::runtime::DeliveryMethod;
-        use crate::broker::runtime::DeliveryProjection;
-        use crate::broker::runtime::DeliveryStatus;
         use crate::output::text::tests::*;
 
         const CASES: &[(&str, &str, &str)] = &[
@@ -466,11 +451,11 @@ mod tests {
 
         #[test]
         fn member_prompt_text_quotes_each_scalar_class_per_the_quoted_text_definition() {
-            let submitted = DeliveryProjection {
-                status: DeliveryStatus::Submitted,
-                method: Some(DeliveryMethod::Profile),
-                reason: None,
-            };
+            let submitted = projection(
+                DeliveryStatus::Submitted,
+                Some(DeliveryMethod::Profile),
+                None,
+            );
             for (name, scalar, quoted) in CASES {
                 let text = format_member_prompt(7, scalar, "worker", "%2", None, &submitted);
                 assert_eq!(

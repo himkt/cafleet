@@ -27,13 +27,13 @@ Read the selected roles before spawning. Follow the [Spawn protocol](../cafleet/
 
 ## Member startup
 
-Continue your assigned workflow in your assigned session. Open your named role section first and return to it when unsure of protocol. Use the [CAFleet Member](../cafleet/SKILL.md#member) startup and command protocol. Use the prompt's installed paths and backend loader for both skill loads and reuse sections already read. Read the coordination protocol below before the first substantive payload. Consult [guidelines](guidelines.md) when the assignment requires format, numbering, task-scope resolution or a completeness check.
+Continue in your assigned session. Open your named role first and revisit it when unsure. Follow [Required reading](../cafleet/SKILL.md#required-reading) for both installed skills and [Member](../cafleet/SKILL.md#member) for startup and commands. Read the coordination protocol before your first substantive payload. Consult [guidelines](guidelines.md) for format, numbering, task-scope resolution and completeness checks.
 
 Only the Director may spawn subagents, launch another coding-agent session (by backend binary or `cafleet member create`), write Git state or communicate with the user on the team's behalf. Members use role-authorized read-only Git checks and route requests and blockers through the Director using their own member broker commands.
 
 ## Coordination protocol
 
-This protocol applies to design-document teams and workflows that explicitly adopt it. Send one line as `<verb> (<pointer>)`, optionally followed by ` — <one-line summary>` (aim for ≤ 80 codepoints and at most three items). Put substantive feedback, reports and reasoning in markers at the pointer. Keep file lists and test inventories in the artifacts.
+This protocol applies to design-document teams and workflows that explicitly adopt it. Send one line as `<verb> (<pointer>)`, optionally followed by ` — <one-line summary>` (aim for ≤ 80 codepoints and at most three items). Put substantive feedback, reports and reasoning in markers at the pointer. Keep test inventories and file lists in artifacts except for paths in [TDD assignments](execute.md#per-step-tdd-cycle).
 
 | Verb | Direction | Use |
 |---|---|---|
@@ -74,7 +74,7 @@ Send full payloads for these exchanges using the [CAFleet send and receive rules
 
 - **Create clarification**: the Drafter's questions and Director's faithful answer relay before the fresh draft. The Drafter may keep clarification artifacts under hidden BASE paths.
 - **Execute tool discovery**: the Verifier's initial tool, MCP and skill inventory after the startup handshake.
-- **Execute evidence without writable BASE**: the Verifier's sanitized record of every criterion, command, result and observation. The Director passes the message ID and complete sanitized content to the fresh Reviewer.
+- **Execute evidence without writable BASE**: the Verifier sends the Director a sanitized record identifying the task and each criterion, command, result and observation for [verification](execute.md#verification).
 
 ### Anchorless status
 
