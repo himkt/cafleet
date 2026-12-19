@@ -592,8 +592,11 @@ impl Transport {
 
     pub(super) fn set_preview_submit(&mut self, key: &[u8]) {
         assert!(!key.is_empty());
-        assert_eq!(self.human_generation, 0);
         self.manual_submit.key = key.to_vec();
+        self.manual_submit.prefix.clear();
+        self.pending_submits.clear();
+        self.verified_manual_submit = None;
+        self.preview_chat.take();
     }
 
     pub(super) fn manual_submit_generation(&self) -> u64 {

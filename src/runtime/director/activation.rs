@@ -1,3 +1,470 @@
+use super::{Director, Relay};
+use crate::broker::runtime::database_identity;
+use crate::config::Settings;
+use crate::db::{
+    database_file_moved, database_path, invocation_connection, with_database_deadline,
+};
+use crate::error::{CafleetError, Result};
+use crate::multiplexer::{self, DeadlineRunner, caller};
+use crate::runtime::director_evidence::Native;
+use crate::runtime::director_session::{Session, registration_chain};
+use crate::runtime::registration::{self, Endpoint, Request};
+use crate::runtime::{
+    InputDrain, ProcessIdentity, ProcessTable, ScreenSnapshot, SystemProcessTable, SystemRunner,
+    ensure, error, executable_identity, io_error,
+};
+use crate::time::Deadline;
+use rusqlite::Connection;
+use serde_json::Value;
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
+use std::rc::Rc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+fn verify_database(conn: &Connection, settings: &Settings, expected: &Value) -> Result<()> {
+    let selected = std::fs::canonicalize(database_path(&settings.database_url)?)
+        .map_err(|cause| error(format!("cannot resolve Director database: {cause}")))?;
+    let claimed = expected["canonical_path"]
+        .as_str()
+        .ok_or_else(|| error("missing registration database path"))?;
+    if selected != std::path::Path::new(claimed)
+        || database_file_moved(conn)?
+        || database_identity(conn)? != *expected
+    {
+        return Err(error(format!(
+            "Director database identity mismatch: launch selected {:?}, fleet create selected {claimed:?}",
+            selected
+        )));
+    }
+    Ok(())
+}
+
+fn verify_descendant(
+    ancestry: &caller::Ancestry,
+    table: &dyn ProcessTable,
+    child: &ProcessIdentity,
+    deadline: Deadline,
+) -> Result<()> {
+    let (runner, native_pid) = registration_chain(ancestry, table, deadline)?;
+    ensure(
+        runner == ProcessIdentity::current()?,
+        "caller belongs to another cafleet launch",
+    )?;
+    ensure(
+        native_pid == child.pid && child.is_alive()?,
+        "caller is not descended from the live direct PTY child",
+    )
+}
+
+struct Attempt {
+    peer: ProcessIdentity,
+    child: ProcessIdentity,
+    deadline: Deadline,
+    stopping: Arc<AtomicBool>,
+}
+
+impl Attempt {
+    fn verify_caller(&self) -> Result<caller::Ancestry> {
+        self.deadline.remaining()?;
+        ensure(
+            !self.stopping.load(Ordering::Acquire),
+            "Director relay is shutting down",
+        )?;
+        let table = &SystemProcessTable;
+        ensure(
+            self.peer.is_alive()?
+                && executable_identity(self.peer.pid)? == executable_identity(table.own_pid())?,
+            "registration caller exited or changed its CAFleet executable",
+        )?;
+        let ancestry = caller::walk_from(table, self.peer.pid, Some(self.deadline));
+        verify_descendant(&ancestry, table, &self.child, self.deadline)?;
+        ensure(self.peer.is_alive()?, "registration caller exited")?;
+        Ok(ancestry)
+    }
+
+    fn register(
+        &self,
+        request: Request,
+        database_url: Option<String>,
+        snapshot: mpsc::Sender<SnapshotRequest>,
+        attachment: &mut Option<Attachment>,
+    ) -> Result<Vec<u8>> {
+        let deadline = self.deadline;
+        let ancestry = self.verify_caller()?;
+        let runner = DeadlineRunner::wrap(Rc::new(SystemRunner), deadline);
+        let outer = caller::walk_from(
+            &SystemProcessTable,
+            i64::from(std::process::id()),
+            Some(deadline),
+        );
+        let (target, pane) = caller::verified_launch_pane(
+            &multiplexer::caller_env()?,
+            runner.clone(),
+            &SystemProcessTable,
+            &outer,
+        )?;
+        let mux = target.mux;
+        let context = mux
+            .pane_context(&pane)?
+            .ok_or_else(|| error("Director pane disappeared during registration"))?;
+        let verify_pane = |ancestry: &caller::Ancestry| {
+            let result = caller::verify_pane(mux.as_ref(), &SystemProcessTable, ancestry, &pane)?;
+            ensure(
+                result == caller::Verification::Verified,
+                "cannot verify Director pane ownership",
+            )?;
+            ensure(
+                mux.pane_context(&pane)?.as_ref() == Some(&context),
+                "Director pane context changed",
+            )
+        };
+        verify_pane(&ancestry)?;
+        let settings = Settings::new(database_url)?;
+        let mut conn = invocation_connection(&settings.database_url, deadline)?;
+        with_database_deadline(&mut conn, deadline.instant(), |conn| {
+            verify_database(conn, &settings, &request.database_identity)
+        })?;
+        let native = Native::verify(&self.child, request.coding_agent, deadline)?;
+        let (reply, screen) = mpsc::channel();
+        snapshot
+            .send(SnapshotRequest { deadline, reply })
+            .map_err(|_| error("Director relay exited before frontend verification"))?;
+        let screen = screen.recv_timeout(deadline.remaining()?).map_err(|_| {
+            error("could not obtain a current Director screen before the deadline")
+        })??;
+        native.verify_screen(&screen)?;
+        let session = with_database_deadline(&mut conn, deadline.instant(), |conn| {
+            Session::new(
+                conn,
+                &self.child,
+                native.agent,
+                target.backend.name(),
+                target.server,
+                context.clone(),
+            )
+        })?;
+        let result = crate::cli::fleet::register_director(
+            &mut conn,
+            &request.name,
+            &session,
+            runner,
+            deadline,
+            |tx| {
+                let ancestry = self.verify_caller()?;
+                verify_pane(&ancestry)?;
+                verify_database(tx, &settings, &request.database_identity)?;
+                native.recheck()?;
+                deadline.remaining()?;
+                Ok(())
+            },
+        );
+        // Even a failed COMMIT or a lost reply can leave a durable binding.
+        *attachment = Some(Attachment {
+            conn,
+            session,
+            settings,
+            native,
+            identity: request.database_identity,
+            delivery: None,
+            retry_at: None,
+        });
+        result
+    }
+}
+
+struct SnapshotRequest {
+    deadline: Deadline,
+    reply: mpsc::Sender<Result<ScreenSnapshot>>,
+}
+
+impl SnapshotRequest {
+    fn capture(
+        &self,
+        relay: &mut Relay<impl super::RelayTerminal, impl super::PtyIo>,
+    ) -> Result<ScreenSnapshot> {
+        let (mut input, mut output) = relay.terminal.endpoints()?;
+        let drained = relay.transport.quiesce_for_input(
+            &mut input,
+            &mut relay.pty,
+            &mut output,
+            &mut relay.observer,
+            self.deadline.instant(),
+        )?;
+        ensure(
+            !relay.observer.failed,
+            "Director terminal parser is degraded",
+        )?;
+        ensure(
+            drained == InputDrain::Quiescent && !relay.resize.load(Ordering::Acquire),
+            "Director terminal is still changing; retry fleet create in verified chat",
+        )?;
+        Ok(relay.transport.snapshot())
+    }
+}
+
+struct Worker {
+    thread: JoinHandle<Option<Attachment>>,
+    snapshots: mpsc::Receiver<SnapshotRequest>,
+    socket: UnixStream,
+}
+
+impl Worker {
+    fn start(
+        mut stream: UnixStream,
+        child: ProcessIdentity,
+        database_url: Option<String>,
+        stopping: Arc<AtomicBool>,
+        refusal: Option<CafleetError>,
+    ) -> Result<Self> {
+        let initial = Deadline::new();
+        let socket = stream.try_clone().map_err(io_error)?;
+        let (snapshot, snapshots) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("director-registration".into())
+            .spawn(move || {
+                let mut attachment = None;
+                let mut deadline = initial;
+                let result = (|| {
+                    let (request, peer) = registration::receive_until(&mut stream, initial)?;
+                    deadline = request.deadline()?;
+                    let attempt = Attempt {
+                        peer,
+                        child,
+                        deadline,
+                        stopping,
+                    };
+                    if let Some(cause) = refusal {
+                        attempt.verify_caller()?;
+                        return Err(cause);
+                    }
+                    attempt.register(request, database_url, snapshot, &mut attachment)
+                })();
+                let response = result.unwrap_or_else(|cause| registration::refusal(&cause));
+                if let Err(cause) = registration::send(&mut stream, &response, deadline) {
+                    eprintln!("Director registration reply failed: {cause}");
+                }
+                attachment
+            })
+            .map_err(io_error)?;
+        Ok(Self {
+            thread,
+            snapshots,
+            socket,
+        })
+    }
+
+    fn finish(self) -> Option<Attachment> {
+        drop(self.snapshots);
+        self.thread
+            .join()
+            .expect("Director registration worker panicked")
+    }
+}
+
+struct Attachment {
+    conn: Connection,
+    session: Session,
+    settings: Settings,
+    native: Native,
+    identity: Value,
+    delivery: Option<Director>,
+    retry_at: Option<Instant>,
+}
+
+impl Attachment {
+    fn advance(&mut self, relay: &mut Relay, now: Instant) -> Result<bool> {
+        if self.retry_at.is_some_and(|until| now < until) {
+            return Ok(true);
+        }
+        if self.delivery.is_none() {
+            self.conn.busy_timeout(Duration::ZERO)?;
+            if !self.conn.is_autocommit() {
+                self.conn.execute_batch("ROLLBACK")?;
+            }
+            verify_database(&self.conn, &self.settings, &self.identity)?;
+            if !self.session.registered(&self.conn)? {
+                return Ok(false);
+            }
+            let native = &self.native;
+            native.recheck()?;
+            let director = Director::new(
+                &self.session,
+                &self.settings,
+                native.agent,
+                &native.version,
+                native.profile,
+                now,
+            );
+            let plan = director
+                .catalog
+                .composer_plan(native.agent, crate::coding_agent::ComposerOperation::Prompt)
+                .expect("validated Director prompt plan");
+            relay.transport.set_preview_submit(plan.submit());
+            self.delivery = Some(director);
+        }
+        let director = self
+            .delivery
+            .as_mut()
+            .expect("initialized Director delivery");
+        if relay.observer.failed {
+            director.marker.cancel();
+            return Ok(self.session.binding(&self.conn)?.is_some());
+        }
+        director.advance(relay, &mut self.conn, now)?;
+        Ok(!director.binding_available || director.binding.is_some())
+    }
+
+    fn refusal(&self) -> CafleetError {
+        match self
+            .delivery
+            .as_ref()
+            .and_then(|delivery| delivery.binding.as_ref())
+        {
+            Some(binding) => error(format!(
+                "cafleet launch already bound to fleet {} director={}",
+                binding.fleet_id, binding.director_id
+            )),
+            None => error(
+                "Director registration is awaiting binding confirmation; inspect 'cafleet fleet list'",
+            ),
+        }
+    }
+}
+
+pub(super) struct Registration {
+    endpoint: Option<Endpoint>,
+    database_url: Option<String>,
+    worker: Option<Worker>,
+    attachment: Option<Attachment>,
+    stopping: Arc<AtomicBool>,
+}
+
+impl Registration {
+    pub(super) fn listen(database_url: Option<String>) -> Self {
+        let endpoint = match Endpoint::bind() {
+            Ok(endpoint) => Some(endpoint),
+            Err(cause) => {
+                eprintln!("Director registration unavailable: {cause}");
+                None
+            }
+        };
+        Self {
+            endpoint,
+            database_url,
+            worker: None,
+            attachment: None,
+            stopping: Arc::default(),
+        }
+    }
+
+    fn join_worker(&mut self) {
+        if let Some(attachment) = self.worker.take().expect("registration worker").finish() {
+            assert!(self.attachment.is_none());
+            self.attachment = Some(attachment);
+        }
+    }
+
+    pub(super) fn advance(
+        &mut self,
+        relay: &mut Relay,
+        child: &ProcessIdentity,
+        now: Instant,
+    ) -> Result<()> {
+        if let Some(worker) = &self.worker {
+            if let Ok(request) = worker.snapshots.try_recv() {
+                let _ = request.reply.send(request.capture(relay));
+            }
+            if worker.thread.is_finished() {
+                self.join_worker();
+            }
+        }
+        if let Some(attachment) = self.attachment.as_mut() {
+            let result = attachment.advance(relay, now).and_then(|active| {
+                if !active {
+                    attachment.session.remove(&attachment.conn)?;
+                }
+                Ok(active)
+            });
+            match result {
+                Ok(true) => {
+                    if attachment.retry_at.is_some_and(|until| now >= until) {
+                        attachment.retry_at = None;
+                    }
+                }
+                Ok(false) => self.attachment = None,
+                Err(cause) => {
+                    if attachment.retry_at.is_none() {
+                        eprintln!("Director delivery held: {cause}");
+                    }
+                    if let Some(director) = &mut attachment.delivery {
+                        director.marker.reset_quiet();
+                        director.binding_available = false;
+                    }
+                    attachment.retry_at = Some(now + Duration::from_millis(250));
+                }
+            }
+        }
+        let Some(endpoint) = &self.endpoint else {
+            return Ok(());
+        };
+        let stream = match endpoint.accept() {
+            Ok(Some(stream)) => stream,
+            Ok(None) => return Ok(()),
+            Err(cause) => {
+                eprintln!("Director registration unavailable: {cause}");
+                self.endpoint = None;
+                return Ok(());
+            }
+        };
+        if self.worker.is_some() {
+            let mut stream = stream;
+            let reply = registration::refusal(&error("Director registration already in progress"));
+            if let Err(cause) = registration::send(
+                &mut stream,
+                &reply,
+                Deadline::until(now + Duration::from_millis(2)),
+            ) {
+                eprintln!("Director registration busy reply failed: {cause}");
+            }
+        } else {
+            match Worker::start(
+                stream,
+                child.clone(),
+                self.database_url.clone(),
+                self.stopping.clone(),
+                self.attachment.as_ref().map(Attachment::refusal),
+            ) {
+                Ok(worker) => self.worker = Some(worker),
+                Err(cause) => eprintln!("Director registration worker unavailable: {cause}"),
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn stop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
+        self.endpoint = None;
+        if let Some(worker) = &self.worker {
+            let _ = worker.socket.shutdown(Shutdown::Both);
+            self.join_worker();
+        }
+    }
+
+    pub(super) fn cleanup(&mut self) {
+        if let Some(attachment) = self.attachment.take()
+            && let Err(cause) = attachment.session.remove(&attachment.conn)
+        {
+            eprintln!("Director session cleanup failed: {cause}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{verify_database, verify_descendant};

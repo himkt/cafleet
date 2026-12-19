@@ -4,39 +4,22 @@ use super::preview::{Delivery, MessagePty, Preview, PreviewSchedule};
 use super::service::SignalGuards;
 use super::*;
 use crate::coding_agent::catalog::DirectorPty;
-use crate::coding_agent::detector::ComposerSource;
+use crate::coding_agent::detector::{ComposerSource, FrontendState};
 use crate::coding_agent::{CodingAgent, ComposerOperation, Detector, ProfileCatalog};
-use crate::config::{Settings, process_env};
-use crate::db::{database_exists, invocation_connection};
-use crate::multiplexer::{MuxBackend, caller};
+use crate::config::Settings;
 use crate::pane_lock::PaneLock;
-use crate::time::{Clock, Deadline, SystemClock};
+use crate::time::{Clock, SystemClock};
 use cafleet_terminal::attached::{self, AttachedTerminal};
 use rusqlite::Connection;
-use std::path::Path;
-use std::rc::Rc;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
 
-fn director_candidate(argv: &[String]) -> Option<CodingAgent> {
-    match argv {
-        [command] if command == "claude" => Some(CodingAgent::Claude),
-        [command, mode, ..] if command == "codex" && mode == "--no-daemon" => {
-            Some(CodingAgent::Codex)
-        }
-        [command, frontend, mode, ..]
-            if command == "opencode" && frontend == "mini" && mode == "--standalone" =>
-        {
-            Some(CodingAgent::Opencode)
-        }
-        _ => None,
-    }
-}
+mod activation;
 
-fn director_profile(agent: CodingAgent, version: &str) -> Result<&'static DirectorPty> {
+pub(super) fn director_profile(agent: CodingAgent, version: &str) -> Result<&'static DirectorPty> {
     ProfileCatalog::bundled()
         .director_pty(agent, version)
         .ok_or_else(|| {
@@ -68,23 +51,12 @@ pub(crate) fn run(
     let executable_arg = executable
         .to_str()
         .ok_or_else(|| error("native executable path is not UTF-8"))?;
-    let ancestry = launch_ancestry(table)?;
-    let candidate = director_candidate(&argv);
+    launch_ancestry(table)?;
     argv[0] = executable_arg.into();
 
     let terminal = AttachedTerminal::new(&std::io::stdin()).map_err(io_error)?;
     let clock = Arc::new(SystemClock);
-    let mut attachment = match candidate {
-        Some(agent) => DirectorAttachment::prepare(
-            database_url,
-            &executable,
-            &ancestry,
-            table,
-            agent,
-            clock.as_ref(),
-        )?,
-        None => None,
-    };
+    let mut registration = activation::Registration::listen(database_url);
     let result = (|| {
         let initial_size = terminal.size().map_err(io_error)?.into();
         let mut relay = Relay::prepare(initial_size, clock, terminal)?;
@@ -103,107 +75,14 @@ pub(crate) fn run(
                 size,
             };
             let child = relay.pty.spawn_launch(&spec)?;
-            match &mut attachment {
-                Some(attachment) => attachment.serve(&mut relay, &child),
-                None => relay.serve(|_, _| Ok(())),
-            }
+            let result = relay.serve(|io, now| registration.advance(io, &child, now));
+            registration.stop();
+            result
         })();
         CafleetError::merge_cleanup(result, relay.shutdown())
     })();
-    if let Some(attachment) = attachment
-        && let Err(cause) = attachment.session.remove(&attachment.conn)
-    {
-        eprintln!("Director session cleanup failed: {cause}");
-    }
+    registration.cleanup();
     result
-}
-
-struct DirectorAttachment {
-    session: Session,
-    conn: Connection,
-    settings: Settings,
-    agent: CodingAgent,
-    version: String,
-    profile: &'static DirectorPty,
-}
-
-impl DirectorAttachment {
-    fn prepare(
-        database_url: Option<String>,
-        executable: &Path,
-        ancestry: &caller::Ancestry,
-        table: &dyn ProcessTable,
-        agent: CodingAgent,
-        clock: &dyn Clock,
-    ) -> Result<Option<Self>> {
-        let tmux = process_env("TMUX")?.filter(|value| !value.is_empty());
-        let herdr = process_env("HERDR_ENV")?.filter(|value| !value.is_empty());
-        if tmux.is_none() && herdr.is_none() {
-            eprintln!(
-                "Director attachment unavailable outside a multiplexer; running terminal relay only."
-            );
-            return Ok(None);
-        }
-        MuxBackend::detect(|name| match name {
-            "TMUX" => tmux.clone(),
-            "HERDR_ENV" => herdr.clone(),
-            _ => unreachable!("multiplexer detection reads its own markers"),
-        })?;
-
-        let settings = Settings::new(database_url)?;
-        if !settings.database_url_explicit && !database_exists(&settings.database_url)? {
-            eprintln!(
-                "Director attachment unavailable because the default database is absent; run 'cafleet setup'. Running terminal relay only."
-            );
-            return Ok(None);
-        }
-        let conn = invocation_connection(&settings.database_url, Deadline::new())?;
-        let env = crate::multiplexer::caller_env()?;
-        let (target, pane) =
-            caller::verified_launch_pane(&env, Rc::new(system::SystemRunner), table, ancestry)?;
-        let context = target
-            .mux
-            .pane_context(&pane)?
-            .ok_or_else(|| error("Director pane disappeared during launch"))?;
-
-        let version =
-            agent.probe_native_version(executable, clock.now() + Duration::from_secs(3))?;
-        let profile = director_profile(agent, &version)?;
-        let session = Session::insert(&conn, agent, target.backend.name(), target.server, context)?;
-        Ok(Some(Self {
-            session,
-            conn,
-            settings,
-            agent,
-            version,
-            profile,
-        }))
-    }
-
-    fn serve(&mut self, relay: &mut Relay, child: &ProcessIdentity) -> Result<i32> {
-        if let Err(cause) = self.session.publish_child(&self.conn, child) {
-            return match relay.pty.try_wait() {
-                Ok(Some(_)) => relay.serve(|_, _| Ok(())),
-                Ok(None) => Err(cause),
-                Err(probe) => Err(cause.with_diagnostic(format!("checking native exit: {probe}"))),
-            };
-        }
-        self.conn.busy_timeout(Duration::ZERO)?;
-        let mut director = Director::new(
-            &self.session,
-            &self.settings,
-            self.agent,
-            &self.version,
-            self.profile,
-            relay.clock.now(),
-        );
-        let plan = director
-            .catalog
-            .composer_plan(self.agent, ComposerOperation::Prompt)
-            .expect("validated Director prompt plan");
-        relay.transport.set_preview_submit(plan.submit());
-        relay.serve(|io, now| director.advance(io, &mut self.conn, now))
-    }
 }
 
 trait RelayTerminal {
@@ -293,7 +172,6 @@ impl Relay {
             } else if self.stopping() || progress.outer_eof {
                 break;
             } else if !progress.child_eof
-                && !self.observer.failed
                 && let Err(cause) = advance(self, now)
             {
                 if let Some(status) = self.pty.try_wait()? {
@@ -377,15 +255,16 @@ impl<T: RelayTerminal, P: PtyIo> Relay<T, P> {
     }
 }
 
-struct Director<'a> {
-    session: &'a Session,
-    settings: &'a Settings,
+struct Director {
+    session: Session,
+    settings: Settings,
     agent: CodingAgent,
-    catalog: &'a ProfileCatalog,
-    profile: &'a DirectorPty,
+    catalog: &'static ProfileCatalog,
+    profile: &'static DirectorPty,
     detector: Detector,
     binding: Option<Binding>,
     binding_available: bool,
+    awaiting_chat: bool,
     marker: Marker,
     preview_schedule: PreviewSchedule,
     next_sample: Instant,
@@ -393,25 +272,26 @@ struct Director<'a> {
     last_error: Option<i64>,
 }
 
-impl<'a> Director<'a> {
+impl Director {
     fn new(
-        session: &'a Session,
-        settings: &'a Settings,
+        session: &Session,
+        settings: &Settings,
         agent: CodingAgent,
         version: &str,
-        profile: &'a DirectorPty,
+        profile: &'static DirectorPty,
         now: Instant,
     ) -> Self {
         let catalog = ProfileCatalog::bundled();
         Self {
-            session,
-            settings,
+            session: session.clone(),
+            settings: settings.clone(),
             agent,
             catalog,
             profile,
             detector: Detector::new(catalog, agent, Some(version)),
             binding: None,
             binding_available: false,
+            awaiting_chat: true,
             marker: Marker::new(),
             preview_schedule: PreviewSchedule::default(),
             next_sample: now,
@@ -516,17 +396,33 @@ impl<'a> Director<'a> {
         };
         let deadline = now + Duration::from_millis(200);
         io.drain(deadline)?;
+        let screen = io.transport.snapshot();
+        if self.awaiting_chat {
+            if io.observer.failed
+                || !io.transport.preview_screen_current()
+                || !matches!(
+                    self.detector
+                        .verify_director_frontend(self.profile, &screen),
+                    Ok(FrontendState::Idle)
+                )
+            {
+                self.reason = "composer_busy";
+                pane.release()?;
+                return Ok(());
+            }
+            self.awaiting_chat = false;
+        }
         let preview = Preview::inspect(
             &self.detector,
             ComposerSource::Director(self.profile),
-            io.transport.snapshot(),
+            screen,
             self.marker.busy(),
         )?;
         let plan = self
             .catalog
             .composer_plan(self.agent, ComposerOperation::Prompt)
             .expect("validated Director prompt plan");
-        let session = self.session;
+        let session = &self.session;
         let terminate = &io.terminate;
         let resize = &io.resize;
         let mut binding_lost = false;

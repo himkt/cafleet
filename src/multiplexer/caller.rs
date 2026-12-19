@@ -83,7 +83,7 @@ pub(crate) fn walk_from(
                 cause: cause.to_string(),
             };
         }
-        match table.entry(pid) {
+        match table.entry(pid, deadline) {
             Err(error) => {
                 break WalkEnd::Unreadable {
                     cause: error.to_string(),

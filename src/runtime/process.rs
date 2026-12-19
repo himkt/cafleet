@@ -667,7 +667,11 @@ pub(crate) trait ProcessTable {
     fn own_pid(&self) -> i64;
     fn is_wrapper(&self, pid: i64, argv: &[String]) -> Result<bool>;
     /// `None` when the process no longer exists.
-    fn entry(&self, pid: i64) -> Result<Option<ProcessEntry>>;
+    fn entry(
+        &self,
+        pid: i64,
+        deadline: Option<crate::time::Deadline>,
+    ) -> Result<Option<ProcessEntry>>;
     /// Whether this process runs in a PID namespace nested below the initial one.
     fn nested_pid_namespace(&self) -> Result<bool>;
 }
@@ -839,7 +843,7 @@ impl ProcessTable for SystemProcessTable {
     }
 
     #[cfg(target_os = "linux")]
-    fn entry(&self, pid: i64) -> Result<Option<ProcessEntry>> {
+    fn entry(&self, pid: i64, _: Option<crate::time::Deadline>) -> Result<Option<ProcessEntry>> {
         let read = |file: &str| match std::fs::read(format!("/proc/{pid}/{file}")) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -857,17 +861,44 @@ impl ProcessTable for SystemProcessTable {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn entry(&self, pid: i64) -> Result<Option<ProcessEntry>> {
+    fn entry(
+        &self,
+        pid: i64,
+        deadline: Option<crate::time::Deadline>,
+    ) -> Result<Option<ProcessEntry>> {
+        use crate::multiplexer::{CommandRunner, RunError};
         #[cfg(target_os = "macos")]
         let Some(process) = ProcessIdentity::read(pid)? else {
             return Ok(None);
         };
-        let output = std::process::Command::new("/bin/ps")
-            .args(["-o", "ppid=", "-o", "args=", "-p", &pid.to_string()])
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|error| CafleetError::App(format!("cannot run ps: {error}")))?;
-        let entry = parse_ps_output(pid, &String::from_utf8_lossy(&output.stdout))?;
+        let argv = [
+            "/bin/ps",
+            "-o",
+            "ppid=",
+            "-o",
+            "args=",
+            "-p",
+            &pid.to_string(),
+        ]
+        .map(String::from);
+        let output = match deadline {
+            Some(limit) => SystemRunner.run_for(&argv, limit.remaining()?),
+            None => SystemRunner.run(&argv),
+        };
+        let output = match output {
+            Ok(output) => output,
+            Err(RunError::Timeout) => return Err(CafleetError::DeadlineExceeded),
+            Err(RunError::Failed { stderr }) => {
+                if ProcessIdentity::read(pid)?.is_none() {
+                    return Ok(None);
+                }
+                return Err(error(format!("cannot run ps: {stderr}")));
+            }
+            Err(RunError::BinaryNotFound(cause) | RunError::NotStarted(cause)) => {
+                return Err(error(format!("cannot run ps: {cause}")));
+            }
+        };
+        let entry = parse_ps_output(pid, &output)?;
         #[cfg(target_os = "macos")]
         if let Some(mut entry) = entry {
             entry.argv = kernel_arguments(&process, entry.parent)?;
@@ -1053,7 +1084,11 @@ pub(crate) mod test_support {
             self.own_pid
         }
 
-        fn entry(&self, pid: i64) -> Result<Option<ProcessEntry>, CafleetError> {
+        fn entry(
+            &self,
+            pid: i64,
+            _: Option<crate::time::Deadline>,
+        ) -> Result<Option<ProcessEntry>, CafleetError> {
             if let Some(message) = self.errors.get(&pid) {
                 return Err(CafleetError::App(message.clone()));
             }
@@ -2266,7 +2301,7 @@ mod tests {
             fn entry_for_its_own_pid_reads_the_parent_and_a_non_empty_argv() {
                 let table = SystemProcessTable;
                 let entry = table
-                    .entry(table.own_pid())
+                    .entry(table.own_pid(), None)
                     .unwrap()
                     .expect("the running test process has an entry");
                 assert_eq!(entry.parent, i64::from(nix::unistd::getppid().as_raw()));
@@ -2281,7 +2316,7 @@ mod tests {
                     .unwrap();
                 let pid = i64::from(child.id());
                 assert!(child.wait().unwrap().success());
-                assert_eq!(SystemProcessTable.entry(pid).unwrap(), None);
+                assert_eq!(SystemProcessTable.entry(pid, None).unwrap(), None);
             }
 
             #[test]
