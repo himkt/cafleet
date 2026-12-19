@@ -579,8 +579,11 @@ mod tests {
             )
             .unwrap();
             let session = Launch::starting(&conn);
+            let agent = CodingAgent::Codex;
+            let version = "0.177.3";
+            let profile = director_profile(agent, version).unwrap();
             let mut director =
-                Director::new(&session, &settings, CodingAgent::Codex, None, clock.now());
+                Director::new(&session, &settings, agent, version, profile, clock.now());
             let child = io
                 .pty
                 .spawn(&SpawnSpec {
@@ -602,8 +605,38 @@ mod tests {
     }
 
     #[test]
-    fn manual_director_markers_stay_unsent_and_leave_self_sends_pollable() {
-        for version in ["0.177.3", "0.177.4"] {
+    fn director_waits_for_editor_release_before_delivering_a_self_send() {
+        use crate::broker::MessageStatus::{Queued, Sent};
+
+        with_delivery(|fixture, director| {
+            fixture.from = fixture.to;
+            let message = fixture.send("self-addressed");
+            assert_eq!(message.status, Queued);
+            fixture
+                .step(director, Some("an existing draft"), 0)
+                .unwrap();
+            fixture.step(director, None, 2000).unwrap();
+            assert!(fixture.io.pty.written.is_empty());
+            assert_eq!(fixture.read(&message), message);
+
+            let literal = fixture.literal(&message, "body: self-addressed");
+            fixture.step(director, Some(""), 300).unwrap();
+            fixture.step(director, None, 300).unwrap();
+            let mut written = format!("\x1b[200~{literal}\x1b[201~").into_bytes();
+            assert_eq!(fixture.io.pty.written, written);
+            let sent = fixture.read(&message);
+            assert_eq!(sent.status, Sent);
+            fixture.step(director, Some(&literal), 100).unwrap();
+            fixture.step(director, None, 1100).unwrap();
+            written.push(b'\r');
+            assert_eq!(fixture.io.pty.written, written);
+            assert_eq!(fixture.read(&message), sent);
+        });
+    }
+
+    #[test]
+    fn preexisting_preview_markers_keep_the_directors_editor_occupied() {
+        {
             let dir = tempfile::tempdir().unwrap();
             let mut conn = initialized_file_conn(&dir);
             let settings =
@@ -624,11 +657,15 @@ mod tests {
                 FakeDisplay::default(),
             )
             .unwrap();
+            let agent = CodingAgent::Codex;
+            let version = "0.177.3";
+            let profile = director_profile(agent, version).unwrap();
             let mut director = Director::new(
                 &launch.session,
                 &settings,
-                CodingAgent::Codex,
-                Some(version),
+                agent,
+                version,
+                profile,
                 clock.now(),
             );
             for (text, ms) in [
@@ -652,9 +689,119 @@ mod tests {
                 assert!(io.pty.written.is_empty(), "{version} {text}");
             }
             assert_eq!(
-                broker::poll_messages(&conn, to).unwrap()[0].message_id,
-                message.message_id
+                broker::get_message(&conn, message.message_id).unwrap(),
+                message
             );
+        }
+    }
+
+    #[test]
+    fn director_startup_selects_the_exact_bundled_profile() {
+        let agent = CodingAgent::Codex;
+        let version = "0.177.3";
+        let selected = director_profile(agent, version).unwrap();
+        let bundled = ProfileCatalog::bundled()
+            .director_pty(agent, version)
+            .unwrap();
+        assert!(std::ptr::eq(selected, bundled));
+    }
+
+    #[test]
+    #[ignore = "owned Director startup subprocess entry"]
+    fn director_startup_child() {
+        let database = std::env::var("CAFLEET_TEST_DIRECTOR_DATABASE").unwrap();
+        let settings = Settings::new(Some(database)).unwrap();
+        let mut conn = crate::db::connect(&settings.database_url).unwrap();
+        let agent = CodingAgent::Codex;
+        let argv = native_argv(agent, &[]).unwrap();
+        match run(&settings, &mut conn, agent, argv) {
+            Ok(code) => std::process::exit(code),
+            Err(cause) => {
+                eprintln!("{cause}");
+                std::process::exit(cause.exit_code());
+            }
+        }
+    }
+
+    #[test]
+    fn unsupported_or_failed_probes_stop_before_director_registration_and_spawn() {
+        use crate::coding_agent::test_support::executable_stub;
+
+        for (name, probe, expected) in [
+            (
+                "unsupported version",
+                "printf 'codex-cli 0.177.4\n'",
+                "0.177.4",
+            ),
+            ("failed probe", "exit 27", "27"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let conn = initialized_file_conn(&dir);
+            executable_stub(
+                dir.path(),
+                "codex",
+                &format!(
+                    "if [ \"$1\" = --version ]; then\n  printf 'probe' > probe\n  {probe}\nelse\n  printf 'spawn' > spawned\nfi"
+                ),
+            );
+            let clock = Arc::new(SystemClock);
+            let mut outer = PtySession::prepare(SIZE, clock).unwrap();
+            outer
+                .spawn(&SpawnSpec {
+                    argv: vec![
+                        std::env::current_exe().unwrap().to_str().unwrap().into(),
+                        "--ignored".into(),
+                        "--exact".into(),
+                        test_path!(director_startup_child).into(),
+                    ],
+                    size: SIZE,
+                    environment: vec![
+                        (
+                            "CAFLEET_TEST_DIRECTOR_DATABASE".into(),
+                            format!("sqlite:///{}", conn.path().unwrap()),
+                        ),
+                        ("PATH".into(), dir.path().to_str().unwrap().into()),
+                    ],
+                    cwd: dir.path().into(),
+                })
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut output = Vec::new();
+            let mut buffer = [0; 4096];
+            let exit = loop {
+                assert!(Instant::now() < deadline, "{name} timed out");
+                let exit = outer.try_wait().unwrap();
+                match outer.try_read(&mut buffer) {
+                    Ok(count @ 1..) => {
+                        output.extend_from_slice(&buffer[..count]);
+                        continue;
+                    }
+                    Ok(0) => {}
+                    Err(cause) if cause.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(cause) => panic!("{name}: {cause}"),
+                }
+                if let Some(exit) = exit {
+                    break exit;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let output = String::from_utf8(output).unwrap();
+            assert!(
+                matches!(exit, ChildExit::Code(1)),
+                "{name}: {exit:?}: {output}"
+            );
+            assert!(
+                output.contains("codex") && output.contains(expected),
+                "{name}: {output}"
+            );
+            assert!(dir.path().join("probe").is_file(), "{name}: {output}");
+            assert!(!dir.path().join("spawned").exists(), "{name}: {output}");
+            let sessions: i64 = conn
+                .query_row("SELECT COUNT(*) FROM director_sessions", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(sessions, 0, "{name}");
         }
     }
 
@@ -732,11 +879,15 @@ mod tests {
             FakeDisplay::default(),
         )
         .unwrap();
+        let agent = CodingAgent::Codex;
+        let version = "0.177.3";
+        let profile = director_profile(agent, version).unwrap();
         let mut director = Director::new(
             &launch.session,
             &settings,
-            CodingAgent::Codex,
-            Some("0.177.3"),
+            agent,
+            version,
+            profile,
             clock.now(),
         );
         let mut fixture = DeliveryFixture {
@@ -780,35 +931,40 @@ mod tests {
             assert_eq!(fixture.io.pty.written, written);
             assert_eq!(fixture.read(&next).status, Sent);
             assert!(
-                broker::poll_messages(&fixture.conn, fixture.to)
+                broker::messaging::oldest_queued_message(&fixture.conn, fixture.to)
                     .unwrap()
-                    .is_empty()
+                    .is_none()
             );
         });
     }
 
     #[test]
-    fn director_leaves_zero_byte_writes_queued_and_recovers_a_poll_winner() {
-        use crate::broker::MessageStatus::{Completed, Queued};
+    fn director_retries_zero_byte_writes_without_changing_the_queued_timestamp() {
+        use crate::broker::MessageStatus::Sent;
 
         with_delivery(|fixture, director| {
-            let message = fixture.send("poll wins");
+            let message = fixture.send("try again");
             fixture.io.pty.blocked = true;
             fixture.step(director, Some(""), 0).unwrap();
             assert!(fixture.io.pty.written.is_empty());
-            assert_eq!(fixture.read(&message).status, Queued);
-            let polled = broker::poll_messages(&fixture.conn, fixture.to).unwrap();
-            assert_eq!(polled[0].status, Completed);
+            assert_eq!(fixture.read(&message), message);
             fixture.io.pty.blocked = false;
             fixture.step(director, None, 2000).unwrap();
-            assert!(fixture.io.pty.written.is_empty());
-            assert_eq!(fixture.read(&message), polled[0]);
+            let literal = fixture.literal(&message, "body: try again");
+            assert_eq!(
+                fixture.io.pty.written,
+                format!("\x1b[200~{literal}\x1b[201~").as_bytes()
+            );
+            let sent = fixture.read(&message);
+            assert_eq!(sent.status, Sent);
+            assert_eq!(sent.created_at, message.created_at);
+            assert_eq!(sent.status_timestamp, fixture.clock.wall_stamp());
         });
     }
 
     #[test]
     fn director_commits_a_short_write_before_paste_cleanup() {
-        use crate::broker::MessageStatus::ManualOnly;
+        use crate::broker::MessageStatus::Uncertain;
 
         for (name, limit, fail_close) in [
             ("split opener", 2, false),
@@ -832,10 +988,15 @@ mod tests {
                     fixture.step(director, None, 2000).unwrap();
                     assert_eq!(fixture.io.pty.written, expected, "{name}");
                 }
-                assert_eq!(fixture.read(&message).status, ManualOnly, "{name}");
-                let recovery = broker::poll_messages(&fixture.conn, fixture.to).unwrap();
-                assert_eq!(recovery.len(), 1, "{name}");
-                assert_eq!(recovery[0].text, message.text, "{name}");
+                let recovery = fixture.read(&message);
+                assert_eq!(recovery.status, Uncertain, "{name}");
+                assert_eq!(recovery.text, message.text, "{name}");
+                assert!(
+                    broker::messaging::oldest_queued_message(&fixture.conn, fixture.to)
+                        .unwrap()
+                        .is_none(),
+                    "{name}"
+                );
             });
         }
     }

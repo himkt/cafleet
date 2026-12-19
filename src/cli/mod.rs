@@ -646,7 +646,7 @@ mod tests {
         );
         for args in [
             &["fleet", "list", "--json"][..],
-            &["message", "poll", "1"],
+            &["message", "show", "1"],
             &["member", "press", "1", "--from-member-id", "1", "Enter"],
             &[
                 "permission",
@@ -709,7 +709,7 @@ mod tests {
             (&["setup", "--unknown"], "--unknown"),
             (&["fleet", "list", "--unknown"], "--unknown"),
             (&["member", "show", "1", "--unknown"], "--unknown"),
-            (&["message", "poll", "1", "--unknown"], "--unknown"),
+            (&["message", "show", "1", "--unknown"], "--unknown"),
             (&["event", "show", "1", "--unknown"], "--unknown"),
             (&["input", "show", "1", "--unknown"], "--unknown"),
         ];
@@ -735,9 +735,9 @@ mod tests {
             })
         ));
         assert!(matches!(
-            parse(&["message", "poll", "43", "--json"]),
-            Command::Message(message::MessageCommand::Poll {
-                member_id: 43,
+            parse(&["message", "show", "43", "--json"]),
+            Command::Message(message::MessageCommand::Show {
+                message_id: 43,
                 json: true
             })
         ));
@@ -1377,7 +1377,7 @@ mod tests {
                     "2",
                     "hi",
                 ],
-                vec!["message", "poll", "1"],
+                vec!["message", "show", "1"],
                 vec!["member", "list", "1"],
                 vec!["member", "capture", "1"],
                 vec![

@@ -472,7 +472,9 @@ mod tests {
         let launch = Launch::new(&conn);
         assert!(launch.session.binding(&conn).unwrap().is_none());
         let bound = launch.bind(&mut conn);
-        broker::send_message(&mut conn, bound.director_id, bound.director_id, "retained").unwrap();
+        let retained =
+            broker::send_message(&mut conn, bound.director_id, bound.director_id, "retained")
+                .unwrap();
         for change in [
             "PRAGMA application_id=1128351289",
             "UPDATE cafleet_database SET cafleet_version='different'",
@@ -494,8 +496,8 @@ mod tests {
         launch.session.remove(&conn).unwrap();
         assert!(launch.session.binding(&conn).is_err());
         assert_eq!(
-            broker::poll_messages(&conn, bound.director_id).unwrap()[0].text,
-            "retained"
+            broker::get_message(&conn, retained.message_id).unwrap(),
+            retained
         );
         assert_eq!(
             broker::require_live_fleet(&conn, bound.fleet_id)

@@ -193,278 +193,23 @@ mod tests {
         crate::db::connect(&format!("sqlite:///{}", conn.path().unwrap())).unwrap()
     }
 
-    fn consumed(record: &MessageRecord, status_timestamp: &str) -> MessageRecord {
-        MessageRecord {
-            status: crate::broker::MessageStatus::Completed,
-            status_timestamp: status_timestamp.to_owned(),
-            ..record.clone()
-        }
-    }
-
     #[test]
-    fn send_poll_and_show_preserve_the_complete_body_and_poll_consumes_what_it_returns() {
+    fn send_and_show_preserve_the_complete_body_and_queued_state() {
         let mut conn = initialized_memory_conn();
         let (fleet, director) = create_fleet_fixture(&mut conn, "messages");
         let worker = register(&mut conn, fleet, "worker", Some("%2"));
-        let text = format!("Unicode 世界\n{}\n\"quoted\" \u{1b}", "界".repeat(4096));
-        let first = send_message(&mut conn, director, worker, &text).unwrap();
-        let second = send_message(&mut conn, director, worker, "next").unwrap();
-        assert_eq!(first.text, text);
+        let body = format!("Unicode 世界\n{}\n\"quoted\" \u{1b}", "界".repeat(4096));
+        let message = send_message(&mut conn, director, worker, &body).unwrap();
+        assert_eq!(message.text, body);
         assert_eq!(
-            (first.from_member_id, first.to_member_id),
+            (message.from_member_id, message.to_member_id),
             (director, worker)
         );
-        assert_eq!(first.status, MessageStatus::Queued);
-        assert_eq!(first.created_at, first.status_timestamp);
-        assert_eq!(get_message(&conn, first.message_id).unwrap(), first);
-
-        let polled = poll_messages(&conn, worker).unwrap();
-        assert_eq!(polled.len(), 2);
-        let consumed_at = polled[0].status_timestamp.clone();
-        assert!(consumed_at >= second.status_timestamp);
-        assert_eq!(
-            polled,
-            [
-                consumed(&second, &consumed_at),
-                consumed(&first, &consumed_at)
-            ],
-            "poll returns the post-consumption records newest first with one consumption time"
-        );
-        assert_eq!(polled[1].text, text);
-        for record in &polled {
-            assert_eq!(get_message(&conn, record.message_id).unwrap(), *record);
-        }
-        assert!(poll_messages(&conn, worker).unwrap().is_empty());
-
-        let later = send_message(&mut conn, director, worker, "after the poll").unwrap();
-        let next = poll_messages(&conn, worker).unwrap();
-        assert_eq!(next.len(), 1);
-        assert_eq!(next[0].message_id, later.message_id);
-        assert_eq!(next[0].status, crate::broker::MessageStatus::Completed);
+        assert_eq!(message.status, MessageStatus::Queued);
+        assert_eq!(message.created_at, message.status_timestamp);
+        assert_eq!(get_message(&conn, message.message_id).unwrap(), message);
+        assert_eq!(oldest_queued_message(&conn, worker).unwrap(), Some(message));
         assert!(get_message(&conn, 999).is_err());
-    }
-
-    #[test]
-    fn polling_an_unknown_or_inactive_member_fails_and_consumes_nothing() {
-        let mut conn = initialized_memory_conn();
-        let (fleet, director) = create_fleet_fixture(&mut conn, "unknown");
-        let worker = register(&mut conn, fleet, "worker", Some("%2"));
-        let message = send_message(&mut conn, director, worker, "held").unwrap();
-        let error = poll_messages(&conn, 999).unwrap_err();
-        assert_eq!(error.message(), "Member 999 not found");
-        assert_eq!(status_state(&conn, message.message_id), "queued");
-        conn.execute(
-            "UPDATE members SET status='deregistered' WHERE member_id=?1",
-            [worker],
-        )
-        .unwrap();
-        let error = poll_messages(&conn, worker).unwrap_err();
-        assert_eq!(error.message(), format!("Member {worker} not found"));
-        assert_eq!(status_state(&conn, message.message_id), "queued");
-        assert!(conn.is_autocommit());
-    }
-
-    #[test]
-    fn a_poll_that_fails_before_commit_rolls_back_and_consumes_nothing() {
-        let mut conn = initialized_memory_conn();
-        let (fleet, director) = create_fleet_fixture(&mut conn, "rollback");
-        let worker = register(&mut conn, fleet, "worker", Some("%2"));
-        let mut first = send_message(&mut conn, director, worker, "first").unwrap();
-        let second = send_message(&mut conn, director, worker, "second").unwrap();
-        assert!(first.message_id < second.message_id);
-        first.status_timestamp.clone_from(&second.status_timestamp);
-        conn.execute(
-            "UPDATE messages SET status_timestamp=?1 WHERE message_id=?2",
-            params![first.status_timestamp, first.message_id],
-        )
-        .unwrap();
-        conn.execute_batch(&format!(
-            "CREATE TRIGGER reject_second_consumption BEFORE UPDATE OF status_state ON messages
-             WHEN NEW.message_id={} AND NEW.status_state='completed'
-              AND EXISTS (SELECT 1 FROM messages WHERE message_id={} AND status_state='completed')
-             BEGIN SELECT RAISE(ABORT, 'injected consumption failure'); END;",
-            first.message_id, second.message_id,
-        ))
-        .unwrap();
-        let error = poll_messages(&conn, worker).unwrap_err();
-        assert!(
-            error.message().contains("injected consumption failure"),
-            "{error}"
-        );
-        assert!(
-            conn.is_autocommit(),
-            "the failed poll releases its transaction"
-        );
-        for message in [&first, &second] {
-            assert_eq!(get_message(&conn, message.message_id).unwrap(), *message);
-        }
-        conn.execute_batch("DROP TRIGGER reject_second_consumption")
-            .unwrap();
-        let retried = poll_messages(&conn, worker).unwrap();
-        assert_eq!(
-            retried.iter().map(|row| row.message_id).collect::<Vec<_>>(),
-            [second.message_id, first.message_id]
-        );
-    }
-
-    #[test]
-    fn a_poll_holds_the_write_lock_and_removes_the_queued_head() {
-        use rusqlite::hooks::AuthAction;
-        use rusqlite::hooks::AuthContext;
-        use rusqlite::hooks::Authorization;
-        use std::sync::Arc;
-        use std::sync::Mutex;
-
-        let dir = TempDir::new().unwrap();
-        let mut conn = initialized_file_conn(&dir);
-        let (fleet, director) = create_fleet_fixture(&mut conn, "poll-race");
-        let worker = register(&mut conn, fleet, "worker", Some("%2"));
-        let message = send_message(&mut conn, director, worker, "only once").unwrap();
-        let mut other = second_connection(&conn);
-        other.busy_timeout(std::time::Duration::ZERO).unwrap();
-        assert_eq!(
-            oldest_queued_message(&other, worker).unwrap(),
-            Some(message.clone())
-        );
-        let rival = Arc::new(Mutex::new(None));
-        let observed = Arc::clone(&rival);
-        let mut intercepted = false;
-        conn.authorizer(Some(move |context: AuthContext<'_>| {
-            if !intercepted
-                && matches!(
-                    context.action,
-                    AuthAction::Read {
-                        table_name: "messages",
-                        ..
-                    }
-                )
-            {
-                intercepted = true;
-                *observed.lock().unwrap() = Some(
-                    other
-                        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                        .map(|_| ()),
-                );
-            }
-            Authorization::Allow
-        }))
-        .unwrap();
-        let polled = poll_messages(&conn, worker).unwrap();
-        conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
-            .unwrap();
-        let rival = rival.lock().unwrap().take().expect("the rival writer ran");
-        assert_eq!(
-            rival.unwrap_err().sqlite_error_code(),
-            Some(rusqlite::ErrorCode::DatabaseBusy)
-        );
-        assert_eq!(
-            polled.iter().map(|m| m.message_id).collect::<Vec<_>>(),
-            [message.message_id]
-        );
-        assert_eq!(status_state(&conn, message.message_id), "completed");
-        let mut writer = second_connection(&conn);
-        let tx = writer
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .unwrap();
-        assert!(oldest_queued_message(&tx, worker).unwrap().is_none());
-    }
-
-    #[test]
-    fn poll_rechecks_recovery_eligibility_after_a_write_transaction_commits() {
-        let dir = TempDir::new().unwrap();
-        let mut conn = initialized_file_conn(&dir);
-        let (fleet, director) = create_fleet_fixture(&mut conn, "write-race");
-        let worker = register(&mut conn, fleet, "worker", Some("%2"));
-        let poller = second_connection(&conn);
-        poller.busy_timeout(std::time::Duration::ZERO).unwrap();
-
-        for (disposition, recoverable) in [
-            (MessageStatus::Sent, false),
-            (MessageStatus::ManualOnly, true),
-        ] {
-            let message = send_message(&mut conn, director, worker, disposition.as_str()).unwrap();
-            let tx = conn
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .unwrap();
-            assert_eq!(
-                oldest_queued_message(&tx, worker).unwrap(),
-                Some(message.clone()),
-                "{disposition:?}"
-            );
-            record_message_write(
-                &tx,
-                message.message_id,
-                disposition,
-                "2026-01-01T00:00:02+00:00",
-            )
-            .unwrap();
-            assert!(poll_messages(&poller, worker).is_err(), "{disposition:?}");
-            tx.commit().unwrap();
-            let records = poll_messages(&poller, worker).unwrap();
-            if recoverable {
-                assert_eq!(records.len(), 1, "{disposition:?}");
-                assert_eq!(
-                    records[0],
-                    consumed(&message, &records[0].status_timestamp),
-                    "{disposition:?}"
-                );
-            } else {
-                assert!(records.is_empty(), "{disposition:?}");
-                let record = get_message(&poller, message.message_id).unwrap();
-                assert_eq!(record.status, MessageStatus::Sent, "{disposition:?}");
-                assert_eq!(
-                    record.status_timestamp, "2026-01-01T00:00:02+00:00",
-                    "{disposition:?}"
-                );
-                assert_eq!(record.text, message.text, "{disposition:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn concurrent_polls_on_separate_connections_return_disjoint_sets_covering_the_pending_set() {
-        let dir = TempDir::new().unwrap();
-        let mut conn = initialized_file_conn(&dir);
-        let (fleet, director) = create_fleet_fixture(&mut conn, "concurrent");
-        let worker = register(&mut conn, fleet, "worker", Some("%2"));
-        for round in 0..20 {
-            let mut expected = std::collections::BTreeSet::new();
-            for index in 0..10 {
-                expected.insert(
-                    send_message(&mut conn, director, worker, &format!("{round}-{index}"))
-                        .unwrap()
-                        .message_id,
-                );
-            }
-            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-            let pollers = (0..2)
-                .map(|_| {
-                    let reader = second_connection(&conn);
-                    let barrier = std::sync::Arc::clone(&barrier);
-                    std::thread::spawn(move || {
-                        barrier.wait();
-                        poll_messages(&reader, worker)
-                            .unwrap()
-                            .into_iter()
-                            .map(|message| {
-                                assert_eq!(message.status, crate::broker::MessageStatus::Completed);
-                                message.message_id
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect::<Vec<_>>();
-            let results = pollers
-                .into_iter()
-                .map(|poller| poller.join().unwrap())
-                .collect::<Vec<_>>();
-            let mut union = std::collections::BTreeSet::new();
-            for id in results.iter().flatten() {
-                assert!(union.insert(*id), "message {id} returned by both polls");
-            }
-            assert_eq!(union, expected, "round {round}");
-            assert!(poll_messages(&conn, worker).unwrap().is_empty());
-        }
     }
 
     #[test]
@@ -524,28 +269,25 @@ mod tests {
     }
 
     #[test]
-    fn self_sends_are_manual_only_and_pending_placement_messages_are_queued() {
+    fn self_sends_and_pending_placement_messages_are_queued() {
         let mut conn = initialized_memory_conn();
         let (fleet, director) = create_fleet_fixture(&mut conn, "placement");
         let pending = register(&mut conn, fleet, "pending", None);
-        let own = send_message(&mut conn, director, director, "self").unwrap();
-        let assignment = send_message(&mut conn, director, pending, "pending").unwrap();
-        assert_eq!(own.created_at, own.status_timestamp);
-        assert_eq!(own.status, MessageStatus::ManualOnly);
-        assert_eq!(assignment.status, MessageStatus::Queued);
-        assert_eq!(assignment.created_at, assignment.status_timestamp);
-        assert_eq!(get_message(&conn, own.message_id).unwrap(), own);
-        assert!(oldest_queued_message(&conn, director).unwrap().is_none());
-        let own_poll = poll_messages(&conn, director).unwrap();
-        assert_eq!(own_poll, [consumed(&own, &own_poll[0].status_timestamp)]);
-        assert_eq!(
-            poll_messages(&conn, pending)
-                .unwrap()
-                .iter()
-                .map(|m| m.message_id)
-                .collect::<Vec<_>>(),
-            [assignment.message_id]
-        );
+        for (name, recipient) in [("self", director), ("pending", pending)] {
+            let message = send_message(&mut conn, director, recipient, name).unwrap();
+            assert_eq!(message.created_at, message.status_timestamp, "{name}");
+            assert_eq!(message.status, MessageStatus::Queued, "{name}");
+            assert_eq!(
+                get_message(&conn, message.message_id).unwrap(),
+                message,
+                "{name}"
+            );
+            assert_eq!(
+                oldest_queued_message(&conn, recipient).unwrap(),
+                Some(message),
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -618,62 +360,17 @@ mod tests {
         assert!(
             matches!(get_message(&conn, message.message_id), Err(CafleetError::InvalidStoredValue { field, value }) if field == "messages.status_state" && value == "corrupt")
         );
-        assert!(poll_messages(&conn, director).unwrap().is_empty());
         conn.execute(
-            "UPDATE messages SET status_state='manual_only', text=X'00' WHERE message_id=?1",
+            "UPDATE messages SET status_state='queued', text=X'00' WHERE message_id=?1",
             [message.message_id],
         )
         .unwrap();
         conn.pragma_update(None, "ignore_check_constraints", false)
             .unwrap();
         assert!(get_message(&conn, message.message_id).is_err());
-        assert!(poll_messages(&conn, director).is_err());
-        assert_eq!(status_state(&conn, message.message_id), "manual_only");
+        assert!(oldest_queued_message(&conn, director).is_err());
+        assert_eq!(status_state(&conn, message.message_id), "queued");
         assert!(conn.is_autocommit());
-    }
-
-    #[test]
-    fn poll_scopes_by_recipient_and_orders_by_status_timestamp_then_descending_id() {
-        let mut conn = initialized_memory_conn();
-        let (fleet, director) = create_fleet_fixture(&mut conn, "ordering");
-        let worker = register(&mut conn, fleet, "worker", None);
-        let peer = register(&mut conn, fleet, "peer", None);
-        let mut ids = Vec::new();
-        for text in ["first", "second", "third"] {
-            ids.push(
-                broker::send_message(&mut conn, director, worker, text)
-                    .unwrap()
-                    .message_id,
-            );
-        }
-        broker::send_message(&mut conn, director, peer, "other inbox").unwrap();
-        broker::send_message(&mut conn, worker, director, "outgoing").unwrap();
-        conn.execute("UPDATE messages SET status_timestamp='2026-02-01T00:00:00+00:00',created_at='2020-01-01T00:00:00+00:00' WHERE message_id IN (?1,?2)",
-            rusqlite::params![ids[0], ids[1]]).unwrap();
-        conn.execute("UPDATE messages SET status_timestamp='2026-01-01T00:00:00+00:00',created_at='2099-01-01T00:00:00+00:00' WHERE message_id=?1", [ids[2]]).unwrap();
-        conn.execute(
-            "UPDATE messages SET status_state='manual_only' WHERE message_id=?1",
-            [ids[1]],
-        )
-        .unwrap();
-        let rows = broker::poll_messages(&conn, worker).unwrap();
-        assert_eq!(
-            rows.iter().map(|row| row.message_id).collect::<Vec<_>>(),
-            [ids[1], ids[0], ids[2]],
-            "the order is evaluated on the pre-consumption timestamps"
-        );
-        assert!(rows.iter().all(|row| row.to_member_id == worker));
-        assert!(
-            rows.iter()
-                .all(|row| row.status == crate::broker::MessageStatus::Completed
-                    && row.status_timestamp == rows[0].status_timestamp)
-        );
-        assert!(rows[0].status_timestamp.as_str() > "2026-02-01T00:00:00+00:00");
-        for (member, text) in [(peer, "other inbox"), (director, "outgoing")] {
-            let untouched = broker::poll_messages(&conn, member).unwrap();
-            assert_eq!(untouched.len(), 1, "{text}");
-            assert_eq!(untouched[0].text, text);
-        }
     }
 
     #[test]
@@ -707,30 +404,24 @@ mod tests {
         let mut conn = initialized_memory_conn();
         let (fleet, director) = create_fleet_fixture(&mut conn, "queue");
         let worker = register(&mut conn, fleet, "worker", None);
-        let mut ids = vec![
-            broker::send_message(&mut conn, director, worker, "consumed")
+        let peer = register(&mut conn, fleet, "peer", None);
+        let other = send_message(&mut conn, director, peer, "other recipient").unwrap();
+        let ids = ["sent", "uncertain", "newest", "oldest", "tied"].map(|text| {
+            send_message(&mut conn, director, worker, text)
                 .unwrap()
-                .message_id,
-        ];
-        assert_eq!(broker::poll_messages(&conn, worker).unwrap().len(), 1);
-        for text in ["sent", "manual only", "newest", "oldest", "tied"] {
-            ids.push(
-                broker::send_message(&mut conn, director, worker, text)
-                    .unwrap()
-                    .message_id,
-            );
-        }
+                .message_id
+        });
         conn.execute(
-            "UPDATE messages SET status_state=CASE message_id WHEN ?1 THEN 'sent' ELSE 'manual_only' END
+            "UPDATE messages SET status_state=CASE message_id WHEN ?1 THEN 'sent' ELSE 'uncertain' END
              WHERE message_id IN (?1,?2)",
-            params![ids[1], ids[2]],
+            params![ids[0], ids[1]],
         )
         .unwrap();
         conn.execute(
             "UPDATE messages SET created_at=CASE WHEN message_id IN (?1,?2,?3) THEN '2020-01-01T00:00:00+00:00'
                 WHEN message_id=?4 THEN '2026-02-01T00:00:00+00:00' ELSE '2026-01-01T00:00:00+00:00' END,
              status_timestamp=CASE WHEN message_id=?5 THEN '2099-01-01T00:00:00+00:00' ELSE '2020-01-01T00:00:00+00:00' END",
-            params![ids[0], ids[1], ids[2], ids[3], ids[4]],
+            params![other.message_id, ids[0], ids[1], ids[2], ids[3]],
         )
         .unwrap();
         assert_eq!(
@@ -738,7 +429,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .message_id,
-            ids[4]
+            ids[3]
         );
     }
 }
