@@ -99,6 +99,8 @@ impl Preview {
         screen: ScreenSnapshot,
         literal: Option<&str>,
     ) -> Result<Self> {
+        #[cfg(test)]
+        test_support::record_inspection();
         let expected = literal.map(|text| [text]);
         let inspection = detector.inspect_composer(
             &screen,
@@ -360,8 +362,508 @@ impl Delivery<'_> {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub(crate) struct Counts {
+        pub(crate) inspections: usize,
+        pub(crate) head_reads: usize,
+    }
+
+    thread_local! {
+        static COUNTS: Cell<Counts> = const { Cell::new(Counts { inspections: 0, head_reads: 0 }) };
+    }
+
+    pub(super) fn record_inspection() {
+        COUNTS.update(|mut counts| {
+            counts.inspections += 1;
+            counts
+        });
+    }
+
+    pub(super) fn record_head_read() {
+        COUNTS.update(|mut counts| {
+            counts.head_reads += 1;
+            counts
+        });
+    }
+
+    pub(crate) fn take_counts() -> Counts {
+        COUNTS.take()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coding_agent::{CodingAgent, ProfileCatalog};
+    use crate::runtime::observation::{InputEligibility, ObservationHealth, Visibility};
+    use crate::runtime::service::test_support::scenario::codex_composer_frame;
+    use crate::runtime::transport::ScreenObserver;
+    use crate::runtime::transport::test_support::{FakeDisplay, FakeInput, FakePty};
+    use crate::runtime::{TerminalSize, TransportLimits};
+    use crate::time::test_support::TestClock;
+    use std::sync::Arc;
+
+    #[derive(Default)]
+    struct ReplayObserver {
+        gap_count: u64,
+    }
+
+    impl ScreenObserver for ReplayObserver {
+        fn observe(&mut self, _: &ScreenSnapshot) -> Result<()> {
+            Ok(())
+        }
+
+        fn input_health(&self) -> ObservationHealth {
+            ObservationHealth {
+                visibility: Visibility::NotVisible,
+                eligibility: InputEligibility::ComposerEmpty,
+                degraded: false,
+                diagnostic: None,
+                gap_count: self.gap_count,
+                pending_count: 0,
+                writer_diagnostic: None,
+                gap_open_since: None,
+                geometry: None,
+            }
+        }
+
+        fn parser_failure(&mut self) -> Result<()> {
+            panic!("the replay bytes must parse successfully");
+        }
+    }
+
+    struct Replay<'a> {
+        clock: Arc<TestClock>,
+        conn: Connection,
+        marker: Marker,
+        transport: Transport,
+        pty: FakePty,
+        outer: FakeInput,
+        display: FakeDisplay,
+        observer: ReplayObserver,
+        detector: Detector,
+        plan: ComposerPlan,
+        source: ComposerSource<'a>,
+        framing: LiteralFraming,
+    }
+
+    impl<'a> Replay<'a> {
+        fn new(
+            agent: CodingAgent,
+            version: &str,
+            source: ComposerSource<'a>,
+            size: TerminalSize,
+            literal: &str,
+            framing: LiteralFraming,
+        ) -> Self {
+            let catalog = ProfileCatalog::bundled();
+            let clock = crate::runtime::test_support::virtual_clock();
+            let transport = Transport::new(
+                size,
+                TransportLimits {
+                    input_bytes: 65536,
+                    display_bytes: 65536,
+                    bytes_per_tick: 65536,
+                },
+                clock.clone(),
+            )
+            .unwrap();
+            let mut marker = Marker::new();
+            marker.stage(42, literal, &transport, framing);
+            Self {
+                clock,
+                conn: crate::db::test_support::initialized_memory_conn(),
+                marker,
+                transport,
+                pty: FakePty::new(b"", 65536),
+                outer: FakeInput::default(),
+                display: FakeDisplay::default(),
+                observer: ReplayObserver::default(),
+                detector: Detector::new(catalog, agent, Some(version)),
+                plan: catalog
+                    .composer_plan(agent, ComposerOperation::Prompt)
+                    .unwrap(),
+                source,
+                framing,
+            }
+        }
+
+        fn resize(&mut self, size: TerminalSize) {
+            self.transport.resize(&mut self.pty, size).unwrap();
+        }
+
+        fn drain(&mut self, advance: u64, bytes: &[u8]) -> (Preview, Instant) {
+            self.clock.advance(Duration::from_millis(advance));
+            if !bytes.is_empty() {
+                self.pty.output.chunks.push_back(bytes.to_vec());
+            }
+            let deadline = self.clock.now() + Duration::from_millis(200);
+            let drain = self
+                .transport
+                .quiesce_for_input(
+                    &mut self.outer,
+                    &mut self.pty,
+                    &mut self.display,
+                    &mut self.observer,
+                    deadline,
+                )
+                .unwrap();
+            assert!(matches!(
+                drain,
+                crate::runtime::transport::InputDrain::Quiescent
+            ));
+            let preview = Preview::inspect(
+                &self.detector,
+                self.source,
+                self.transport.snapshot(),
+                self.marker.expected(),
+            )
+            .unwrap();
+            (preview, deadline)
+        }
+
+        fn deliver(
+            &mut self,
+            preview: &Preview,
+            deadline: Instant,
+            halted: bool,
+        ) -> DeliveryReport {
+            Delivery {
+                recipient: 42,
+                marker: &mut self.marker,
+                plan: &self.plan,
+                framing: self.framing,
+                allow_stage: false,
+                deadline,
+            }
+            .drive(
+                &mut self.conn,
+                MessagePty {
+                    transport: &mut self.transport,
+                    outer: &mut self.outer,
+                    pty: &mut self.pty,
+                    clock: self.clock.as_ref(),
+                },
+                preview,
+                |_| true,
+                |_| Ok(true),
+                || halted,
+            )
+            .unwrap()
+        }
+
+        fn step(
+            &mut self,
+            advance: u64,
+            bytes: &[u8],
+            halted: bool,
+        ) -> (Option<String>, &'static str) {
+            let (preview, deadline) = self.drain(advance, bytes);
+            let report = self.deliver(&preview, deadline, halted);
+            (preview.inspection.chat_text(), report.reason)
+        }
+    }
+
+    #[test]
+    fn preview_schedule_advances_independent_deadlines_from_due_turns() {
+        use std::time::Duration;
+
+        let clock = crate::runtime::test_support::virtual_clock();
+        let mut schedule = PreviewSchedule::default();
+        for (name, advance, occupied, inbox, draft) in [
+            ("first live turn", 0, false, true, false),
+            ("first occupied turn", 1, true, false, true),
+            ("49 ms since draft inspection", 49, true, false, false),
+            ("50 ms since draft inspection", 1, true, false, true),
+            ("249 ms since inbox admission", 198, true, false, true),
+            ("250 ms since inbox admission", 1, true, true, false),
+            ("late coincident turn", 750, true, true, true),
+            ("no catch-up at same instant", 0, true, false, false),
+            ("next draft inspection", 50, true, false, true),
+        ] {
+            clock.advance(Duration::from_millis(advance));
+            let due = schedule.due(clock.now(), occupied);
+            assert_eq!((due.inbox, due.draft), (inbox, draft), "{name}");
+        }
+    }
+
+    #[test]
+    fn preview_schedule_makes_a_restaged_draft_due_even_after_immediate_restage() {
+        use std::time::Duration;
+
+        let clock = crate::runtime::test_support::virtual_clock();
+        let mut schedule = PreviewSchedule::default();
+        let due = schedule.due(clock.now(), true);
+        assert!(due.inbox && due.draft);
+        schedule.released();
+        let due = schedule.due(clock.now(), true);
+        assert!(!due.inbox && due.draft);
+        clock.advance(Duration::from_millis(1));
+        let due = schedule.due(clock.now(), false);
+        assert!(!due.inbox && !due.draft);
+        let due = schedule.due(clock.now(), true);
+        assert!(!due.inbox && due.draft);
+    }
+
+    fn native_wrap_frame(agent: CodingAgent, fixture: &str, cols: u16, body: &str) -> Vec<u8> {
+        use crate::coding_agent::catalog::test_support::bundled_fixture_value;
+        use crate::coding_agent::detector::test_support::fixture_bytes;
+
+        let mut screen = bundled_fixture_value(fixture).clone();
+        let width = usize::from(cols);
+        let (first_row, first_prefix, continuation_prefix) = match agent {
+            CodingAgent::Claude => (34, "❯\u{a0}Reply OK. ", "  "),
+            CodingAgent::Opencode => (4, "┃ ", "┃ "),
+            CodingAgent::Codex => unreachable!("Codex uses a synthetic composer frame"),
+        };
+        let (first, second) = body.split_at(width - first_prefix.chars().count() - 2);
+        let first = format!("{first_prefix}{first}");
+        let second = format!("{continuation_prefix}{second}");
+        screen["cols"] = cols.into();
+        screen["cursor_col"] = second.chars().count().into();
+        let lines = screen["lines"].as_array_mut().unwrap();
+        for line in lines.iter_mut() {
+            *line = line
+                .as_str()
+                .unwrap()
+                .chars()
+                .take(width)
+                .collect::<String>()
+                .into();
+        }
+        lines[first_row] = first.into();
+        lines[first_row + 1] = second.into();
+        let styles = screen["cell_styles"].as_array_mut().unwrap();
+        styles.retain(|run| run["start_col"].as_u64().unwrap() < u64::from(cols));
+        for run in styles {
+            run["end_col"] = run["end_col"].as_u64().unwrap().min(u64::from(cols)).into();
+        }
+        fixture_bytes(
+            &screen,
+            |_| {},
+            screen["alternate_screen"].as_bool().unwrap(),
+            None,
+        )
+    }
+
+    #[test]
+    fn wrapped_replays_submit_once_after_the_latest_resize_repaint_is_quiet() {
+        let catalog = ProfileCatalog::bundled();
+        let wide = TerminalSize {
+            rows: 39,
+            cols: 120,
+        };
+        for &agent in CodingAgent::all() {
+            let narrow = TerminalSize {
+                rows: wide.rows,
+                cols: if agent == CodingAgent::Codex {
+                    105
+                } else {
+                    115
+                },
+            };
+            let (version, literal, frame, resized) = match agent {
+                CodingAgent::Claude | CodingAgent::Opencode => {
+                    let (version, fixture) = if agent == CodingAgent::Claude {
+                        ("2.1.325", "claude-2.1.325-director-wrap-tmux-120-1")
+                    } else {
+                        ("2.3.0", "opencode-2.3.0-director-wrap-tmux-120-1")
+                    };
+                    let body = format!("{}Z", "a".repeat(199));
+                    (
+                        version,
+                        format!("Reply OK. {body}"),
+                        native_wrap_frame(agent, fixture, wide.cols, &body),
+                        native_wrap_frame(agent, fixture, narrow.cols, &body),
+                    )
+                }
+                CodingAgent::Codex => {
+                    let literal = format!("{}end", "wrapped draft ".repeat(12));
+                    let frame = codex_composer_frame(wide, &literal);
+                    let resized = codex_composer_frame(narrow, &literal);
+                    ("0.177.3", literal, frame, resized)
+                }
+            };
+            let profile = catalog.director_profile(agent).unwrap();
+            for (source_name, source) in [
+                ("Director", ComposerSource::Director(profile)),
+                ("member", ComposerSource::Member),
+            ] {
+                for (kind, delay, restore) in [
+                    ("coalesced", None, false),
+                    ("split", Some(2000), false),
+                    ("delayed", Some(60_000), false),
+                    ("restored before quiet", Some(2000), true),
+                ] {
+                    let name = format!("{} {source_name} {kind}", agent.name());
+                    let mut replay = Replay::new(
+                        agent,
+                        version,
+                        source,
+                        wide,
+                        &literal,
+                        LiteralFraming::Plain,
+                    );
+                    let (text, _) = replay.step(0, &frame, false);
+                    assert_eq!(text.as_deref(), Some(literal.as_str()), "{name}");
+                    assert!(
+                        replay.pty.written.is_empty() && replay.marker.busy(),
+                        "{name}"
+                    );
+                    replay.resize(narrow);
+                    if let Some(delay) = delay {
+                        let (clipped, _) = replay.step(900, b"\x1b[0m", false);
+                        assert!(
+                            clipped
+                                .as_ref()
+                                .is_some_and(|text| !literal.starts_with(text)),
+                            "{name}: SGR-only text {clipped:?}"
+                        );
+                        assert!(
+                            replay.pty.written.is_empty() && replay.marker.busy(),
+                            "{name}"
+                        );
+                        let (text, _) = replay.step(delay, b"", false);
+                        assert_eq!(text, clipped, "{name}");
+                        assert!(
+                            replay.pty.written.is_empty() && replay.marker.busy(),
+                            "{name}"
+                        );
+                    }
+                    let repaint_advance = if delay.is_none() { 900 } else { 0 };
+                    let (text, _) = replay.step(repaint_advance, &resized, false);
+                    assert_eq!(text.as_deref(), Some(literal.as_str()), "{name}");
+                    assert!(
+                        replay.pty.written.is_empty() && replay.marker.busy(),
+                        "{name}"
+                    );
+                    replay.step(999, b"", false);
+                    assert!(replay.pty.written.is_empty(), "{name}");
+                    if restore {
+                        replay.resize(wide);
+                        let (text, _) = replay.step(1, &frame, false);
+                        assert_eq!(text.as_deref(), Some(literal.as_str()), "{name}");
+                        replay.step(999, b"", false);
+                        assert!(replay.pty.written.is_empty(), "{name}");
+                    }
+                    replay.step(1, b"", false);
+                    assert_eq!(replay.pty.written, replay.plan.submit(), "{name}");
+                    replay.step(2000, b"", false);
+                    assert_eq!(replay.pty.written, replay.plan.submit(), "{name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resize_release_requires_fresh_quiet_after_eligibility_loss_or_recovered_gap() {
+        let wide = TerminalSize {
+            rows: 39,
+            cols: 120,
+        };
+        let narrow = TerminalSize {
+            rows: 39,
+            cols: 115,
+        };
+        let literal = "a staged message";
+        let visible = [
+            codex_composer_frame(wide, literal).as_slice(),
+            b"\x1b[?2004h",
+        ]
+        .concat();
+        let empty = codex_composer_frame(narrow, "");
+
+        for (name, stopped_bytes, halted, gap_count, reason) in [
+            (
+                "paste disabled",
+                b"\x1b[?2004l".as_slice(),
+                false,
+                0,
+                "paste_disabled",
+            ),
+            ("turn halted", b"".as_slice(), true, 0, "draining"),
+            (
+                "recovered observation gap",
+                b"".as_slice(),
+                false,
+                1,
+                "composer_busy",
+            ),
+        ] {
+            let mut replay = Replay::new(
+                CodingAgent::Codex,
+                "0.177.3",
+                ComposerSource::Member,
+                wide,
+                literal,
+                LiteralFraming::BracketedPaste,
+            );
+            assert_eq!(
+                replay.step(0, &visible, false).0.as_deref(),
+                Some(literal),
+                "{name}"
+            );
+            replay.resize(narrow);
+            assert_eq!(
+                replay.step(0, &empty, false).0.as_deref(),
+                Some(""),
+                "{name}"
+            );
+            replay.step(999, b"", false);
+            assert!(replay.marker.busy(), "{name}");
+
+            replay.observer.gap_count = gap_count;
+            assert_eq!(replay.step(1, stopped_bytes, halted).1, reason, "{name}");
+            assert!(replay.marker.busy(), "{name}");
+            if gap_count == 0 {
+                replay.step(2000, b"", halted);
+                assert!(replay.marker.busy(), "{name}");
+                replay.step(0, b"\x1b[?2004h", false);
+                assert!(replay.marker.busy(), "{name}");
+            }
+            replay.step(999, b"", false);
+            assert!(replay.marker.busy(), "{name}");
+            replay.step(1, b"", false);
+            assert!(!replay.marker.busy(), "{name}");
+            assert!(replay.pty.written.is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn late_manual_input_invalidates_the_final_write_proof_after_resize() {
+        let wide = TerminalSize {
+            rows: 39,
+            cols: 120,
+        };
+        let narrow = TerminalSize {
+            rows: 39,
+            cols: 105,
+        };
+        let literal = "a staged message";
+        let mut replay = Replay::new(
+            CodingAgent::Codex,
+            "0.177.3",
+            ComposerSource::Member,
+            wide,
+            literal,
+            LiteralFraming::Plain,
+        );
+        replay.resize(narrow);
+        let frame = codex_composer_frame(narrow, literal);
+        assert_eq!(replay.step(0, &frame, false).0.as_deref(), Some(literal));
+        let (preview, deadline) = replay.drain(1000, b"");
+        replay.outer.chunks.push_back(b"x".to_vec());
+        replay.deliver(&preview, deadline, false);
+        assert!(replay.pty.written.is_empty());
+        assert!(replay.marker.busy());
+        replay.step(0, &frame, false);
+        replay.step(1000, b"", false);
+        assert_eq!(replay.pty.written, b"x");
+        assert!(replay.marker.busy());
+    }
 
     #[test]
     fn folded_message_bodies_make_line_breaks_controls_and_trailing_whitespace_visible() {

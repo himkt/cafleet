@@ -289,16 +289,31 @@ mod tests {
                 .unwrap();
         }
 
+        fn stage(&mut self) {
+            self.marker
+                .stage(42, LITERAL, &self.io, LiteralFraming::Plain);
+        }
+
+        fn resize(&mut self, cols: u16) {
+            self.io
+                .resize(&mut FakePty::new(b"", 128), TerminalSize { rows: 20, cols })
+                .unwrap();
+        }
+
         fn manual_enter(&mut self) {
+            self.forward(b"\r", &mut FakePty::new(b"", 128));
+            assert_eq!(self.io.manual_submit_generation(), 1);
+        }
+
+        fn forward(&mut self, bytes: &[u8], pty: &mut FakePty) {
             self.io
                 .tick(
-                    &mut FakeInput::new(b"\r", 128),
-                    &mut FakePty::new(b"", 128),
+                    &mut FakeInput::new(bytes, 128),
+                    pty,
                     &mut FakeDisplay::default(),
                     &mut Observer::default(),
                 )
                 .unwrap();
-            assert_eq!(self.io.manual_submit_generation(), 1);
         }
 
         fn observe(&mut self, text: Option<&str>, millis: u64) -> bool {
@@ -389,6 +404,186 @@ mod tests {
             editor.paint();
             assert!(!editor.observe(Some(""), 0), "{name}");
             assert_eq!(editor.marker.busy(), !verify_chat, "{name}");
+        }
+    }
+
+    #[test]
+    fn resize_ambiguity_holds_ownership_until_the_restored_draft_is_quiet() {
+        let mut editor = Editor::new();
+        editor.stage();
+        editor.paint();
+        assert!(!editor.observe(Some(LITERAL), 0));
+        editor.resize(65);
+        editor.paint();
+        assert!(!editor.observe(Some("clipped non-prefix"), 900));
+        assert!(!editor.observe(Some("clipped non-prefix"), 60_000));
+        assert!(editor.marker.busy());
+        editor.paint();
+        assert!(!editor.observe(Some(""), 0));
+        assert!(!editor.observe(Some(""), 999));
+        assert!(editor.marker.busy());
+        editor.paint();
+        assert!(!editor.observe(Some(LITERAL), 0));
+        assert!(!editor.observe(Some(LITERAL), 999));
+        editor.resize(80);
+        assert!(!editor.observe(Some(LITERAL), 1));
+        editor.paint();
+        assert!(!editor.observe(Some(LITERAL), 0));
+        assert!(!editor.observe(Some(LITERAL), 999));
+        assert!(editor.observe(Some(LITERAL), 1));
+        editor.marker.attempt(&editor.io, false);
+        assert!(!editor.observe(Some(""), 1000));
+        assert!(editor.marker.busy());
+        editor.paint();
+        assert!(!editor.observe(Some(""), 0));
+        assert!(!editor.marker.busy());
+    }
+
+    #[test]
+    fn resize_release_requires_a_full_quiet_second_of_verified_empty_output() {
+        let mut editor = Editor::new();
+        editor.stage();
+        editor.paint();
+        assert!(!editor.observe(Some(LITERAL), 0));
+        editor.resize(65);
+        assert!(!editor.observe(Some(""), 2000));
+        assert!(editor.marker.busy());
+        editor.paint();
+        assert!(!editor.observe(Some(""), 0));
+        assert!(!editor.observe(Some(""), 999));
+        assert!(editor.marker.busy());
+        assert!(!editor.observe(None, 1));
+        assert!(!editor.observe(Some(""), 0));
+        assert!(!editor.observe(Some(""), 999));
+        assert!(editor.marker.busy());
+        assert!(!editor.observe(Some(""), 1));
+        assert!(!editor.marker.busy());
+        editor.paint();
+        assert!(!editor.observe(Some(LITERAL), 2000));
+    }
+
+    #[test]
+    fn split_manual_submit_uses_the_screen_at_the_last_forwarded_byte() {
+        for (name, resize_before_last_byte) in [
+            ("short write completes before resize", false),
+            ("short write completes after resize", true),
+        ] {
+            let mut editor = Editor::new();
+            let mut pty = FakePty::new(b"", 128);
+            editor.io.set_preview_submit(b"xyx");
+            editor.stage();
+            editor.paint();
+            assert!(!editor.observe(Some(""), 0), "{name}");
+            let verified_seq = editor.io.screen_seq();
+            editor.forward(b"x", &mut pty);
+            assert_eq!(pty.written, b"x", "{name}");
+            assert_eq!(editor.io.manual_submit_generation(), 0, "{name}");
+
+            pty.blocked = true;
+            editor.forward(b"yx", &mut pty);
+            assert_eq!(editor.io.manual_submit_generation(), 1, "{name}");
+            assert_eq!(editor.io.verified_manual_submit(), None, "{name}");
+            assert_eq!(pty.written, b"x", "{name}");
+            pty.blocked = false;
+            pty.max_write = 1;
+            editor.forward(b"", &mut pty);
+            assert_eq!(pty.written, b"xy", "{name}");
+            assert_eq!(editor.io.verified_manual_submit(), None, "{name}");
+
+            if resize_before_last_byte {
+                editor.resize(65);
+            }
+            editor.forward(b"", &mut pty);
+            assert_eq!(pty.written, b"xyx", "{name}");
+            if !resize_before_last_byte {
+                editor.resize(65);
+            }
+            editor.paint();
+            assert!(!editor.observe(None, 0), "{name}");
+            assert_eq!(
+                editor.io.verified_manual_submit(),
+                (!resize_before_last_byte).then_some((1, verified_seq)),
+                "{name}"
+            );
+            editor.paint();
+            assert!(!editor.observe(Some(""), 0), "{name}");
+            assert!(!editor.observe(Some(""), 999), "{name}");
+            assert!(editor.marker.busy(), "{name}");
+            assert!(!editor.observe(Some(""), 1), "{name}");
+            assert_eq!(editor.marker.busy(), resize_before_last_byte, "{name}");
+        }
+    }
+
+    #[test]
+    fn manual_enter_on_an_unseen_draft_uses_chat_proof_from_its_resize_generation() {
+        for (name, resize_first, verify_after_resize, releases) in [
+            ("verified Enter then resize", false, false, true),
+            ("resize then unverified Enter", true, false, false),
+            ("resize then verified Enter", true, true, true),
+        ] {
+            let mut editor = Editor::new();
+            editor.io.set_preview_submit(b"\r");
+            editor.stage();
+            editor.paint();
+            assert!(!editor.observe(Some(""), 0), "{name}");
+            if resize_first {
+                editor.resize(65);
+                if verify_after_resize {
+                    editor.paint();
+                    assert!(!editor.observe(Some(""), 0), "{name}");
+                }
+            }
+            editor.manual_enter();
+            if !resize_first {
+                editor.resize(65);
+            }
+            editor.paint();
+            assert!(!editor.observe(None, 2000), "{name}");
+            assert!(editor.marker.busy(), "{name}");
+            editor.paint();
+            assert!(!editor.observe(Some(""), 0), "{name}");
+            assert!(!editor.observe(Some(""), 999), "{name}");
+            assert!(editor.marker.busy(), "{name}");
+            assert!(!editor.observe(Some(""), 1), "{name}");
+            assert_eq!(editor.marker.busy(), !releases, "{name}");
+        }
+    }
+
+    #[test]
+    fn resize_preserves_cancellation_and_the_enter_attempt_budget() {
+        for (name, retry) in [
+            ("replacement", false),
+            ("ownership loss", false),
+            ("storage fence", false),
+            ("possible write", false),
+            ("zero-byte write", true),
+        ] {
+            let mut editor = Editor::new();
+            editor.stage();
+            editor.paint();
+            assert!(!editor.observe(Some(LITERAL), 0), "{name}");
+            assert!(editor.observe(Some(LITERAL), 1000), "{name}");
+            match name {
+                "replacement" => assert!(!editor.observe(Some("replacement draft"), 0)),
+                "ownership loss" => editor.marker.cancel(),
+                "storage fence" => editor.marker.fence(),
+                _ => editor.marker.attempt(&editor.io, retry),
+            }
+            editor.resize(65);
+            editor.paint();
+            assert!(!editor.observe(Some("clipped non-prefix"), 0), "{name}");
+            editor.paint();
+            assert!(!editor.observe(Some(LITERAL), 0), "{name}");
+            assert!(!editor.observe(Some(LITERAL), 999), "{name}");
+            assert_eq!(editor.observe(Some(LITERAL), 1), retry, "{name}");
+            if retry {
+                editor.marker.attempt(&editor.io, true);
+                editor.resize(80);
+                editor.paint();
+                assert!(!editor.observe(Some(LITERAL), 0), "{name}");
+                assert!(!editor.observe(Some(LITERAL), 1000), "{name}");
+            }
+            assert!(editor.marker.busy(), "{name}");
         }
     }
 }
