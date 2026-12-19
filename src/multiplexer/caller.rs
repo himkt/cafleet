@@ -276,7 +276,6 @@ pub(crate) fn unset_message(backend: MuxBackend) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::rc::Rc;
 
     use crate::multiplexer::HerdrMultiplexer;
