@@ -1657,9 +1657,10 @@ pub(crate) mod test_support {
     use std::time::Instant;
 
     use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
+    use nix::libc::tcflag_t;
     use nix::sys::signal::Signal;
     use nix::sys::signal::kill;
-    use nix::sys::termios::{self, ControlFlags, InputFlags, LocalFlags, OutputFlags, SetArg};
+    use nix::sys::termios::{self, LocalFlags, SetArg};
     use nix::sys::wait::WaitPidFlag;
     use nix::sys::wait::WaitStatus;
     use nix::sys::wait::waitpid;
@@ -1733,7 +1734,6 @@ pub(crate) mod test_support {
 
     #[expect(
         clippy::disallowed_methods,
-        clippy::disallowed_types,
         reason = "the runner test allocates its independent outer terminal"
     )]
     fn pty_files(rows: u16, cols: u16) -> (File, File) {
@@ -1770,6 +1770,7 @@ pub(crate) mod test_support {
 
     #[expect(
         clippy::disallowed_methods,
+        clippy::disallowed_types,
         reason = "the native input fixture manages its terminal mode independently"
     )]
     fn disable_echo_and_canonical_input(fd: &impl AsFd) {
@@ -1783,7 +1784,6 @@ pub(crate) mod test_support {
 
     #[expect(
         clippy::disallowed_methods,
-        clippy::disallowed_types,
         reason = "the independent outer terminal fixture injects raw sizes before SIGWINCH"
     )]
     fn set_raw_window_size(fd: &impl AsFd, rows: u16, cols: u16) {
@@ -1802,10 +1802,10 @@ pub(crate) mod test_support {
     #[derive(Debug, Eq, PartialEq)]
     pub(crate) struct FixtureTerminalState {
         status: OFlag,
-        input: InputFlags,
-        output: OutputFlags,
-        control: ControlFlags,
-        local: LocalFlags,
+        input: tcflag_t,
+        output: tcflag_t,
+        control: tcflag_t,
+        local: tcflag_t,
         control_chars: [nix::libc::cc_t; nix::libc::NCCS],
         input_speed: u64,
         output_speed: u64,
@@ -1819,15 +1819,14 @@ pub(crate) mod test_support {
     )]
     pub(crate) fn terminal_state(fd: &impl AsFd) -> FixtureTerminalState {
         let attributes = termios::tcgetattr(fd).expect("read fixture terminal attributes");
+        let local = attributes.local_flags.bits();
         #[cfg(target_os = "macos")]
-        let local = attributes.local_flags - LocalFlags::PENDIN;
-        #[cfg(target_os = "linux")]
-        let local = attributes.local_flags;
+        let local = local & !nix::libc::PENDIN;
         FixtureTerminalState {
             status: status(fd) & (OFlag::O_NONBLOCK | OFlag::O_APPEND | OFlag::O_ASYNC),
-            input: attributes.input_flags,
-            output: attributes.output_flags,
-            control: attributes.control_flags,
+            input: attributes.input_flags.bits(),
+            output: attributes.output_flags.bits(),
+            control: attributes.control_flags.bits(),
             local,
             control_chars: attributes.control_chars,
             input_speed: termios::cfgetispeed(&attributes) as u64,

@@ -6,6 +6,8 @@ Use `mise //:<task>` for root tasks and `mise //<package>:<task>` for package ta
 
 Use the pinned build and installation tasks to embed skills, presets and extensions. Reinstall the CLI when the installed binary should reflect Rust changes. Preserve an active fleet's installed runtime and assets during implementation. The release CI workflow owns publication.
 
+Run `mise //:typecheck` to check the workspace and the portable terminal library in separate Cargo invocations. Use `cafleet-terminal` for VT parsing, input classification, PTYs, and attached terminals. Keep independent terminal fixture operations inline with the CAFleet tests that exercise them and scope terminal lint exceptions to those operations. `mise //:lint` checks the dependency and source boundaries.
+
 ## Bash tool
 
 Run one command per shell invocation, pass literal IDs and use a file writer for output. Work within the assigned role's scope and the executing backend's host rules. The Director owns lifecycle and Git operations.

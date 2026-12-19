@@ -1,7 +1,7 @@
 # Extract terminal observation into a Rust crate
 
 **Status**: In Progress
-**Progress**: 10/12 tasks complete
+**Progress**: 12/12 tasks complete
 **Last Updated**: 2026-12-19
 
 ## Overview
@@ -10,10 +10,10 @@ Add `cafleet-terminal` to the Cargo workspace so CAFleet and other Rust programs
 
 ## Success Criteria
 
-- [ ] Consumers can use path and Git dependencies. The screen model and input classifier build without PTY dependencies, and CAFleet and standalone sessions use one PTY implementation on Linux and macOS.
-- [ ] Existing runner and Director scenarios preserve observation boundaries, input accounting, process ownership checks, and exact child status. Startup and cleanup tests cover aliased stdin and stdout.
-- [ ] A standalone client can spawn a local TUI, send bytes, resize, obtain a snapshot, and wait for a screen predicate. Tests distinguish timeout, final-screen match, EOF, and I/O failure and verify direct-child cleanup.
-- [ ] Workspace validation exercises all workspace members, rejects direct terminal dependencies and known terminal API calls in CAFleet production and ordinary test code, and verifies that the portable build excludes PTY dependencies. Review covers generic descriptor APIs and the inline outer-terminal fixture.
+- [x] Consumers can use path and Git dependencies. The screen model and input classifier build without PTY dependencies, and CAFleet and standalone sessions use one PTY implementation on Linux and macOS.
+- [x] Existing runner and Director scenarios preserve observation boundaries, input accounting, process ownership checks, and exact child status. Startup and cleanup tests cover aliased stdin and stdout.
+- [x] A standalone client can spawn a local TUI, send bytes, resize, obtain a snapshot, and wait for a screen predicate. Tests distinguish timeout, final-screen match, EOF, and I/O failure and verify direct-child cleanup.
+- [x] Workspace validation exercises all workspace members, rejects direct terminal dependencies and known terminal API calls in CAFleet production and ordinary test code, and verifies that the portable build excludes PTY dependencies. Review covers generic descriptor APIs and the inline outer-terminal fixture.
 
 ## Background
 
@@ -220,5 +220,12 @@ Run Clippy over all targets of the root package with a scoped configuration that
 
 ### Step 5: Enforce the boundary in workspace validation
 
-- [ ] Wire workspace validation, portable and PTY checks, and the source-boundary check into mise and CI. Verify external path and Git dependency resolution. <!-- completed: -->
-- [ ] Run workspace tests and lint on Linux and macOS and verify CLI build and path install behavior. <!-- completed: -->
+- [x] Wire workspace validation, portable and PTY checks, and the source-boundary check into mise and CI. Verify external path and Git dependency resolution. <!-- completed: 2026-12-19T17:08 -->
+- [x] Run workspace tests and lint on Linux and macOS and verify CLI build and path install behavior. <!-- completed: 2026-12-19T17:08 -->
+
+## Verification
+
+- `mise //:test -- -- --quiet` passed on macOS and Linux with Rust 1.100.1. CAFleet passed 1,561 and 1,562 tests respectively, with 13 ignored on each platform. Both ran 41 terminal unit tests and three API examples successfully. Coverage includes runner and Director restoration with aliased descriptors, a zero-size window, input accounting, retained final output and exact process status. The descendant case timed out before EOF on Linux. macOS also permits immediate EOF when the controlling process exits.
+- `mise //:lint` and `mise //:typecheck` passed on both platforms, including a standalone portable library check. The default normal dependency graph excludes PTY dependencies. Review of generic descriptor calls found socket, pipe and file operations in production and independent outer-terminal operations in the inline fixture.
+- In the isolated Linux checkout, `mise //:lint-cafleet` rejected `IsTerminal::is_terminal` in both the binary and an inline test. `mise //:terminal-boundary` rejected a normal PTY dependency, a dev dependency on `filedescriptor`, a renamed target-specific build dependency on `vt100`, a forwarded `nix/term` feature and a direct `rustix/termios` request. The clean sources passed after both checks.
+- Cargo resolved the path dependency and a local Git dependency at `90eef349` with `pty` using `cargo add --dry-run -p cafleet`. The workspace builds use the path dependency. `mise //:build` on macOS and `mise //:install -- --locked --offline` in the Linux container each produced a CLI reporting `cafleet 0.39.1`. `mise //docs:build` passed on macOS. The CI matrix was checked locally.

@@ -7,6 +7,7 @@ Develop changes through reviewed designs and the bundled CAFleet workflows, runn
 | Entry | Responsibility |
 |---|---|
 | `src/` | Rust CLI, typed synchronous SQLite broker and multiplexer/process adapters. The root build embeds the `assets/` tree and compiles the SQL from [SPEC §8](https://github.com/himkt/cafleet/blob/main/SPEC.md#8-database-schema). |
+| `crates/cafleet-terminal/` | Portable VT screen model and terminal input classifier. The `pty` feature adds Unix PTYs, attached terminals, and synchronous sessions on Linux and macOS. |
 | `assets/` | The binary embeds installed skills and references in `assets/skills/`, permission presets in `assets/presets/`, Director goal tools in `assets/extensions/` and runner profiles with native screen fixtures in `assets/profiles/`. |
 | `docs/` | Independent operator documentation and its Node/pnpm site tooling |
 | `design-docs/` | Numbered design documents and local evidence |
@@ -16,6 +17,10 @@ Develop changes through reviewed designs and the bundled CAFleet workflows, runn
 Broker queries return typed records; CLI presenters construct wire output. Shared diagnosis validates database identity and schema. Keep durable storage separate from synchronous notification, runner-owned preview retries, input ownership and multiplexer I/O. Required state fails at its read boundary. Preserve process pipe draining, owned-child cleanup, pane ownership compensation and layout cleanup.
 
 Follow the [test placement rule](https://github.com/himkt/cafleet/blob/main/.claude/rules/code-quality.md#test-placement) when adding unit tests or choosing a runner harness.
+
+Use `cafleet-terminal` for terminal modeling and I/O. Keep child identity, process-group supervision and scheduling in CAFleet. Independent outer-terminal fixture operations live inline in the runner tests. Use dev-dependency features and item-scoped Clippy expectations for those operations.
+
+Other Rust projects can depend on `cafleet-terminal` by path or from the CAFleet Git repository. Use default features for portable observation and input classification, or enable `pty` for terminal I/O. The crate's API documentation includes examples for screen observation, low-level PTY I/O, and synchronous sessions.
 
 ## Development
 
@@ -33,7 +38,7 @@ mise //:install
 cafleet setup
 ```
 
-Run `mise //:test` and `mise //:lint` to validate Rust changes and `mise //:coverage` for line coverage. The [command rule](https://github.com/himkt/cafleet/blob/main/.claude/rules/commands.md) explains argument forwarding and task discovery with `mise tasks --all`. CI runs Clippy and the tests on Linux and macOS, and checks formatting on Linux. CI sets `CARGO_PROFILE_TEST_OPT_LEVEL=1` for tests. Local tests use opt-level 0 for faster incremental rebuilds. Reinstall the binary to use Rust changes.
+Run `mise //:test`, `mise //:lint`, and `mise //:typecheck` to validate Rust changes. These tasks run workspace tests and formatting checks, enforce terminal dependency and API boundaries, and check the portable library in a separate Cargo invocation. CI runs the same tasks on Linux and macOS. CI sets `CARGO_PROFILE_TEST_OPT_LEVEL=1` for tests. Local tests use opt-level 0 for faster incremental rebuilds. Run `mise //:coverage` for CAFleet line coverage and reinstall the binary to use Rust changes. The [command rule](https://github.com/himkt/cafleet/blob/main/.claude/rules/commands.md) explains argument forwarding and task discovery.
 
 ### Installing the skills from your checkout
 
@@ -76,7 +81,7 @@ These herdr references, pinned to commit `5608de0608918aba2f9d501e7793b984a0ca9c
 
 Map herdr’s broad `blocked` state into CAFleet’s typed interaction classes, returned-result observations and input-eligibility states. Questions, trust and update screens retain their own classes; a permission request needs the live operation and choice/input region together. Conflicting strongest rules produce an unknown interaction and preserve the native surface. CAFleet owns its runner, profiles, classification, persistence and notification; herdr APIs remain diagnostic, not runtime detection dependencies.
 
-Use safe PTY/terminal APIs behind deterministic transport traits; the crate sets `unsafe_code = "deny"`. The single exception is the macOS `kern.proc` sysctl helper: one `sysctl(CTL_KERN, KERN_PROC, …)` call that serves `KERN_PROC_PID` and `KERN_PROC_PGRP` into size-checked `kinfo_proc` buffers, carrying an item-scoped `#[allow(unsafe_code)]` with its safety invariants stated inline; add no other unsafe code. The selected PTY and terminal-screen crates are `portable-pty` and `vt100`; resolve compatible versions through Cargo and retain the lockfile. Separate terminal transport, classification and event storage, and preserve bounded shutdown independently of SQLite waits.
+Use safe terminal APIs behind deterministic transport traits. The CAFleet package denies unsafe code and scopes its macOS `kern.proc` exception to the helper that reads `KERN_PROC_PID` and `KERN_PROC_PGRP` into size-checked `kinfo_proc` buffers. Keep its safety invariants beside the call. Preserve bounded shutdown independently of SQLite waits.
 
 Open a candidate design with a `## Role evaluation` section. Record the findings in a table with this format:
 
