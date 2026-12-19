@@ -3193,6 +3193,88 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    mod director_registration {
+        use super::super::Detector;
+        use crate::coding_agent::CodingAgent::{Claude, Codex, Opencode};
+        use crate::coding_agent::catalog::ProfileCatalog;
+        use crate::coding_agent::catalog::test_support::bundled_fixture_value;
+        use crate::coding_agent::detector::test_support::{replay_as_captured, screen_of};
+
+        #[test]
+        fn registration_accepts_live_idle_composers_for_the_exact_frontend() {
+            let catalog = ProfileCatalog::bundled();
+            for (agent, fixture) in [
+                (Claude, "claude-2.1.337-composer-259-herdr-director-warm-119"),
+                (Codex, "codex-0.177.3-composer-259-tmux-member-clear-120"),
+                (Opencode, "opencode-2.4.5-composer-259-tmux-member-clear-120"),
+            ] {
+                let version = bundled_fixture_value(fixture)["native_version"]
+                    .as_str()
+                    .expect("an exact native version in the live capture");
+                let profile = catalog.director_pty(agent, version).expect(fixture);
+                let detector = Detector::new(catalog, agent, Some(version));
+                let screen = replay_as_captured(fixture, |_| {}, None);
+                let result = detector.verify_director_frontend(profile, &screen);
+                assert!(result.is_ok(), "{fixture}: {result:?}");
+            }
+        }
+
+        #[test]
+        fn registration_refuses_startup_pickers_and_unframed_busy_labels() {
+            let catalog = ProfileCatalog::bundled();
+            for (agent, version, case, output) in [
+                (
+                    Claude,
+                    "2.1.337",
+                    "theme picker",
+                    "Welcome to Claude Code v2.1.337\r\n\r\n \
+                     Choose the text style that looks best with your terminal\r\n \
+                     To change this later, run /theme\r\n\r\n \
+                     ❯ ✔ Auto (match terminal)\r\n     Dark mode\r\n     Light mode",
+                ),
+                (
+                    Codex,
+                    "0.177.3",
+                    "folder trust picker",
+                    "  Folder access\r\n\r\n  Trust this folder?\r\n\r\n\
+                     \x1b[1;7m› 1. Trust and continue\x1b[0m\r\n  \
+                     2. Back to Agent Command Center\r\n\r\n  enter continue · esc back · ⌃c quit",
+                ),
+                (
+                    Opencode,
+                    "2.4.5",
+                    "command picker",
+                    "▪ oc mini v2.4.5 · ~/work/cafleet\r\n\r\n\r\n  Commands\r\n\r\n  \
+                     Search\r\n\r\n  Session\r\n  Open editor   /editor\r\n  Show status   /status",
+                ),
+                (
+                    Claude,
+                    "2.1.337",
+                    "unframed busy label",
+                    "Claude Code\r\n* Working… (13s · ↓ 313 tokens)",
+                ),
+                (
+                    Codex,
+                    "0.177.3",
+                    "unframed busy label",
+                    "OpenAI Codex\r\n• Working (2s • esc to interrupt)",
+                ),
+                (
+                    Opencode,
+                    "2.4.5",
+                    "unframed busy label",
+                    "oc mini\r\nesc interrupt · Build · ctrl+p menu",
+                ),
+            ] {
+                let profile = catalog.director_pty(agent, version).unwrap();
+                let detector = Detector::new(catalog, agent, Some(version));
+                let screen = screen_of(output.as_bytes());
+                let result = detector.verify_director_frontend(profile, &screen);
+                assert!(result.is_err(), "{agent:?}: {case}");
+            }
+        }
+    }
+
     mod director_localization {
         use super::super::{Detector, DirectorComposerObservation, ObservationKind, ScreenRegion};
         use super::{codex_form, native_screen};
