@@ -1119,6 +1119,148 @@ mod tests {
         }
     }
 
+    fn opencode_editor_frame(cols: u16, drafts: &[&str]) -> Vec<u8> {
+        use std::fmt::Write;
+
+        let width = usize::from(cols);
+        let mut frame = format!("\x1b[2J\x1b[1;1H\x1b[38;2;255;255;255m{:width$}", "");
+        for (index, text) in drafts.iter().enumerate() {
+            let row = index + 2;
+            let inner = width - 2;
+            write!(
+                frame,
+                "\x1b[{row};1H\x1b[38;2;239;108;108m┃\x1b[38;2;255;255;255m {text:inner$}"
+            )
+            .unwrap();
+        }
+        let bottom = drafts.len() + 2;
+        write!(frame, "\x1b[{bottom};1H{:width$}", "").unwrap();
+        write!(
+            frame,
+            concat!(
+                "\x1b[{};1H\x1b[38;2;239;108;108mcafleet-ask\x1b[38;2;128;128;128m · ",
+                "\x1b[38;2;255;255;255mGPT-6 Luna\x1b[38;2;128;128;128m · 10.9K (1%) · OpenCode Go · ",
+                "\x1b[38;2;255;255;255mctrl+p\x1b[38;2;128;128;128m menu\x1b[0m\x1b[{};{}H"
+            ),
+            bottom + 1,
+            bottom - 1,
+            drafts.last().expect("frame contains an editor row").len() + 3
+        )
+        .unwrap();
+        frame.into_bytes()
+    }
+
+    #[test]
+    fn full_opencode_window_holds_both_enter_paths_without_start_evidence() {
+        let size = TerminalSize {
+            rows: 40,
+            cols: 120,
+        };
+        let catalog = ProfileCatalog::bundled();
+        let profile = catalog.director_profile(CodingAgent::Opencode).unwrap();
+        for (name, start, quiet_ms) in [
+            ("matching header", HEADER, 1000),
+            ("different draft", "visible continuation", 600_000),
+        ] {
+            let first = format!("{start}{}", " tail".repeat((116 - start.len()) / 5));
+            let continuation = "rest ".repeat(23);
+            let partial = opencode_editor_frame(
+                size.cols,
+                &[
+                    &first,
+                    &continuation,
+                    &continuation,
+                    &continuation,
+                    &continuation,
+                    "end",
+                ],
+            );
+            let verified = opencode_editor_frame(size.cols, &[start]);
+            for (role, source) in [
+                ("Director", ComposerSource::Director(profile)),
+                ("member", ComposerSource::Member),
+            ] {
+                let mut replay = Replay::new(
+                    CodingAgent::Opencode,
+                    "2.4.5",
+                    source,
+                    size,
+                    LiteralFraming::Plain,
+                );
+                let (preview, deadline) = replay.drain(0, &partial);
+                let region = preview
+                    .inspection
+                    .editor
+                    .as_ref()
+                    .expect("the native frame is located")
+                    .editable;
+                assert_eq!(region.bottom - region.top, 6, "{role}: {name}");
+                replay.deliver(&preview, deadline, false);
+                replay.step(quiet_ms, b"", false);
+                replay.step(50, b"", false);
+                assert!(replay.pty.written.is_empty(), "{role}: {name}");
+                assert!(replay.marker.busy(), "{role}: {name}");
+
+                let (text, _) = replay.step(0, &verified, false);
+                assert_eq!(text.as_deref(), Some(start), "{role}: {name}");
+                replay.step(quiet_ms - 1, b"", false);
+                assert!(replay.pty.written.is_empty(), "{role}: {name}");
+                replay.step(1, b"", false);
+                assert_eq!(replay.pty.written, replay.plan.submit(), "{role}: {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn opencode_selects_fetch_before_a_body_would_fill_the_editor_window() {
+        let size = TerminalSize { rows: 40, cols: 80 };
+        let draft = "human draft ".repeat(4) + "end";
+        let frame = opencode_editor_frame(size.cols, &[&draft]);
+        let catalog = ProfileCatalog::bundled();
+        let profile = catalog.director_profile(CodingAgent::Opencode).unwrap();
+        for (role, source) in [
+            ("Director", ComposerSource::Director(profile)),
+            ("member", ComposerSource::Member),
+        ] {
+            for (name, words, uses_fetch) in [("five rows", 42, false), ("six rows", 57, true)] {
+                let mut replay = Replay::new(
+                    CodingAgent::Opencode,
+                    "2.4.5",
+                    source,
+                    size,
+                    LiteralFraming::Plain,
+                );
+                let body = "body ".repeat(words);
+                let queued = replay.queue(body.trim_end());
+                let (_, reason) = replay.step(0, &frame, false);
+                let head = format!(
+                    " [cafleet #{} from #{}] resume your work if something was running",
+                    queued.message_id, queued.from_member_id
+                );
+                let expected = if uses_fetch {
+                    format!(
+                        "{head} | fetch: cafleet message show {} --json",
+                        queued.message_id
+                    )
+                } else {
+                    format!("{head} | body: {}", body.trim_end())
+                };
+                assert_eq!(
+                    replay.pty.written,
+                    expected.as_bytes(),
+                    "{role}: {name}: {reason}"
+                );
+                assert_eq!(
+                    broker::get_message(&replay.conn, queued.message_id)
+                        .unwrap()
+                        .status,
+                    MessageStatus::Sent,
+                    "{role}: {name}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn combined_geometry_uses_fetch_when_only_the_shorter_insert_fits() {
         let size = TerminalSize { rows: 14, cols: 80 };
