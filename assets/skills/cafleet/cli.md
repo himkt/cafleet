@@ -57,7 +57,7 @@ Text output truncates message bodies at 200 codepoints; `--json` returns compact
 
 | Record | JSON fields |
 |---|---|
-| Message | `message_id,from_member_id,to_member_id,created_at,status_state,status_timestamp,text`; send and show wrap it as `message`, poll returns an array |
+| Message | `message_id,from_member_id,to_member_id,created_at,status_state,status_timestamp,text`; `message send` and `message show` return this record under the `message` key |
 | Fleet create | `fleet_id,name,created_at,director` |
 | Fleet list | Array of `fleet_id,name,created_at,director_member_id,member_count`; active members include the Director |
 | Fleet show | `fleet_id,name,created_at,deleted_at,director_member_id`; `deleted_at` is nullable |
