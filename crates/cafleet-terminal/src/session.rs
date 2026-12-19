@@ -497,6 +497,30 @@ mod tests {
         }
     }
 
+    fn read_pending(session: &mut Session, expected: &[u8]) {
+        let pending = &mut session.core.pending;
+        let end = pending.start + expected.len();
+        let until = deadline();
+        while pending.end < end {
+            let unread = &mut session.core.buffer[pending.end..end];
+            match session.core.io.try_read(unread) {
+                Ok(0) => panic!("fixture reached EOF before its pending output"),
+                Ok(count) => pending.end += count,
+                Err(cause)
+                    if matches!(
+                        cause.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    assert!(Instant::now() < until, "fixture output did not arrive");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(cause) => panic!("reading fixture output: {cause}"),
+            }
+        }
+        assert_eq!(&session.core.buffer[pending.clone()], expected);
+    }
+
     #[test]
     fn current_checks_the_existing_screen_while_next_output_waits_for_a_new_step() {
         let mut session = shell(
@@ -625,7 +649,7 @@ mod tests {
         let initial = Size { rows: 4, cols: 12 };
         let resized = Size { rows: 6, cols: 24 };
         let mut session = shell(
-            "stty -echo; printf 'ready\\rabcdefghijklZ'; IFS= read -r line; printf '\\r\\n'; stty size; printf '%s' \"$line\"",
+            "stty -echo; printf 'ready'; IFS= read -r line; printf '\\rabcdefghijklZ'; IFS= read -r line; printf '\\r\\n'; stty size; printf '%s' \"$line\"",
             initial,
         );
         let ready = session
@@ -635,6 +659,8 @@ mod tests {
             .unwrap();
         assert_eq!(ready.view().cursor_position(), (0, 5));
         assert_eq!(session.snapshot().view().contents(), "ready");
+        session.send(b"draw\n", deadline()).unwrap();
+        read_pending(&mut session, b"\rabcdefghijklZ");
 
         session.resize(resized).unwrap();
         let snapshot = session.snapshot();
@@ -661,17 +687,19 @@ mod tests {
 
     #[test]
     fn final_screen_can_match_and_remains_available_after_eof() {
-        let mut session = shell("printf 'begin\\rfinal'; exit 7", SIZE);
+        let mut session = shell(
+            "stty -echo; printf 'begin'; IFS= read -r line; printf '\\rfinal'; exit 7",
+            SIZE,
+        );
         let initial = session
             .wait_for(WaitFrom::NextOutput, deadline(), |view| {
                 view.contents() == "begin"
             })
             .unwrap();
         assert_eq!(initial.view().cursor_position(), (0, 5));
-        assert_eq!(
-            &session.core.buffer[session.core.pending.clone()],
-            b"\rfinal"
-        );
+        session.send(b"finish\n", deadline()).unwrap();
+        // macOS can keep the child in close until the master drains its output.
+        read_pending(&mut session, b"\rfinal");
         assert_eq!(reap_direct_child(&mut session), Exit::Code(7));
         let matched = session
             .wait_for(WaitFrom::NextOutput, deadline(), |view| {

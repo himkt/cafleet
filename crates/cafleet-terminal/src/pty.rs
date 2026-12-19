@@ -44,7 +44,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::ExitStatusExt;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use filedescriptor::FileDescriptor;
 use portable_pty::{CommandBuilder, MasterPty, PtySize, SlavePty, native_pty_system};
@@ -118,7 +118,15 @@ impl Command {
                 ),
             ));
         }
-        let mut builder = CommandBuilder::new(&self.executable);
+        let executable = Path::new(&self.executable);
+        // portable-pty searches PATH when a relative path starts with a named component.
+        let mut builder = if matches!(executable.components().next(), Some(Component::Normal(_)))
+            && self.executable.as_bytes().contains(&b'/')
+        {
+            CommandBuilder::new(directory.join(executable))
+        } else {
+            CommandBuilder::new(executable)
+        };
         for argument in &self.arguments {
             validate(argument)?;
             builder.arg(argument);
