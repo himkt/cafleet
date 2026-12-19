@@ -105,7 +105,6 @@ name = "cafleet"
 version = "0.39.1"
 dependencies = [
  "cafleet-terminal",
- "cafleet-terminal-test-support",
  "clap",
  "jiff",
  "nix 0.32.0",
@@ -130,14 +129,6 @@ dependencies = [
  "portable-pty",
  "rustix",
  "vt100",
-]
-
-[[package]]
-name = "cafleet-terminal-test-support"
-version = "0.1.0"
-dependencies = [
- "nix 0.32.0",
- "rustix",
 ]
 
 [[package]]

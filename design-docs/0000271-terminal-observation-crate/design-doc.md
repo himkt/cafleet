@@ -13,7 +13,7 @@ Add `cafleet-terminal` to the Cargo workspace so CAFleet and other Rust programs
 - [ ] Consumers can use path and Git dependencies. The screen model and input classifier build without PTY dependencies, and CAFleet and standalone sessions use one PTY implementation on Linux and macOS.
 - [ ] Existing runner and Director scenarios preserve observation boundaries, input accounting, process ownership checks, and exact child status. Startup and cleanup tests cover aliased stdin and stdout.
 - [ ] A standalone client can spawn a local TUI, send bytes, resize, obtain a snapshot, and wait for a screen predicate. Tests distinguish timeout, final-screen match, EOF, and I/O failure and verify direct-child cleanup.
-- [ ] Workspace validation exercises all workspace members, rejects direct terminal dependencies and known terminal API calls in CAFleet production and test code, and verifies that the portable build excludes PTY dependencies. Review covers terminal operations through generic descriptor APIs.
+- [ ] Workspace validation exercises all workspace members, rejects direct terminal dependencies and known terminal API calls in CAFleet production and ordinary test code, and verifies that the portable build excludes PTY dependencies. Review covers generic descriptor APIs and the inline outer-terminal fixture.
 
 ## Background
 
@@ -180,7 +180,7 @@ For example, flush after receiving `ESC [`, then read `200~ ESC [ I ESC [ 201~ C
 
 Keep Rust tests inline in the module owning the entry point. Move screen, classifier, PTY, and attached terminal tests into the crate, including syscall-level attribute and flag assertions. Keep agent conformance vectors, injected-clock scheduling tests, and runner and Director lifecycle scenarios in CAFleet.
 
-Put the terminal operations those scenarios require in a `publish = false` workspace package at `crates/cafleet-terminal/test-support`. Use it only as a CAFleet dev-dependency. It allocates fixture terminal pairs as owned files, sets terminal modes and descriptor flags, inspects restoration, and applies raw window sizes. Keep scenario setup and assertions inline in CAFleet. `ServiceFixture` retains `std::process::Command`, `TestChild`, piped stderr, its retained slave, and explicit SIGWINCH after resizing. Keep the shell children under test.
+Keep the outer-terminal setup and assertions inline in the existing CAFleet service fixture. Use dev-only `nix/term` and `rustix/termios` for the fixture's independent PTY allocation, raw window sizes, terminal modes and restoration checks. Share the restoration observation with the Director test. `ServiceFixture` retains `std::process::Command`, `TestChild`, piped stderr, its retained slave, and explicit SIGWINCH after resizing. Keep the shell children under test.
 
 For the live-child failure scenario, set a raw zero window size on the fixture's outer PTY before sending SIGWINCH so validation fails in the runner. Assert degradation before reap, the invalid-dimensions diagnostic, exit status 137, and the existing cleanup and child-identity outcomes.
 
@@ -188,9 +188,9 @@ Keep mixed paste and submit cases in the CAFleet adapter tests. Replace `Transpo
 
 Make `mise //:test` run workspace tests with the existing forwarding of filters and harness flags. The root dependency enables `cafleet-terminal/pty`, so that run includes the PTY and session tests. Use `cargo check -p cafleet-terminal --lib` in a separate invocation to verify the portable default build. Make lint, formatting and typecheck workspace-wide. Run the same checks in Linux and macOS CI. Keep binary build, install, and release paths rooted at the CAFleet package.
 
-Use Cargo metadata to check direct dependencies of the root package across dependency kinds, targets, and aliases. Reject direct `vt100`, `portable-pty`, and `filedescriptor` dependencies and direct requests for terminal features such as `nix/term` and `rustix/termios`. Verify the fixture helper appears only in root dev-dependencies. With only the portable crate selected at default features, verify its normal dependency graph excludes PTY dependencies.
+Use Cargo metadata to check direct dependencies of the root package across dependency kinds, targets, and aliases. Reject direct `vt100`, `portable-pty`, and `filedescriptor` dependencies. Reject requests for `nix/term` and `rustix/termios` outside dev-dependencies. With only the portable crate selected at default features, verify its normal dependency graph excludes PTY dependencies.
 
-Run Clippy over all targets of the root package with a scoped configuration that denies `disallowed_methods` and `disallowed_types`. Cover `IsTerminal::is_terminal`, platform terminal detection, PTY allocation, termios and winsize getters and setters, and their terminal types. Verify the lint rejects representative calls in ordinary code and inline tests. Run ordinary Clippy over the other workspace members. Review remaining platform calls and feature changes for terminal operations through generic APIs such as `ioctl` and `fcntl`. Use those generic APIs in CAFleet for nonterminal work.
+Run Clippy over all targets of the root package with a scoped configuration that denies `disallowed_methods` and `disallowed_types`. Cover `IsTerminal::is_terminal`, platform terminal detection, PTY allocation, termios and winsize getters and setters, and their terminal types. Scope any lint exceptions to the individual inline fixture operations identified above. Verify the lint rejects representative calls in ordinary code and inline tests. Run ordinary Clippy over the other workspace members. Review remaining platform calls and feature changes for terminal operations through generic APIs such as `ioctl` and `fcntl`. Use those generic APIs in CAFleet for nonterminal work.
 
 ---
 
@@ -211,7 +211,7 @@ Run Clippy over all targets of the root package with a scoped configuration that
 
 - [x] Move PTY preparation, literal spawn, descriptor I/O, resize, close and exact reap into the crate. Preserve CAFleet process supervision. Test default working directory outside home, missing working directory before spawn, close before reap, and capture of code or signal. <!-- completed: 2026-12-19T16:53 -->
 - [x] Move attached terminal operations into the crate. Preserve both startup sequences and restore state in reverse order, with coverage for aliased streams, partial setup and explicit restore. <!-- completed: 2026-12-19T16:53 -->
-- [x] Migrate production terminal call sites and move fixture operations behind the private dev-dependency. Verify zero-size injection and remove direct root terminal dependencies and dependency features. <!-- completed: 2026-12-19T16:53 -->
+- [x] Migrate production terminal call sites. Keep the outer PTY fixture inline, verify zero-size injection and restrict root terminal feature requests to dev-dependencies. <!-- completed: 2026-12-19T17:00 -->
 
 ### Step 4: Provide and verify standalone sessions
 

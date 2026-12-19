@@ -803,7 +803,7 @@ mod tests {
             1,
             &["cafleet", "launch", "--", "fixture"],
         );
-        use cafleet_terminal_test_support::terminal_state;
+        use crate::runtime::service::test_support::terminal_state;
 
         let stdin = std::io::stdin();
         let stdout = std::io::stdout();

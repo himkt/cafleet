@@ -1646,6 +1646,7 @@ pub(crate) mod test_support {
     use std::io::ErrorKind;
     use std::io::Read;
     use std::io::Write;
+    use std::os::fd::AsFd;
     use std::os::unix::net::UnixStream;
     use std::path::Path;
     use std::process::Command;
@@ -1655,8 +1656,10 @@ pub(crate) mod test_support {
     use std::time::Duration;
     use std::time::Instant;
 
+    use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
     use nix::sys::signal::Signal;
     use nix::sys::signal::kill;
+    use nix::sys::termios::{self, ControlFlags, InputFlags, LocalFlags, OutputFlags, SetArg};
     use nix::sys::wait::WaitPidFlag;
     use nix::sys::wait::WaitStatus;
     use nix::sys::wait::waitpid;
@@ -1728,6 +1731,112 @@ pub(crate) mod test_support {
         }
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        reason = "the runner test allocates its independent outer terminal"
+    )]
+    fn pty_files(rows: u16, cols: u16) -> (File, File) {
+        let pair = nix::pty::openpty(
+            Some(&nix::pty::Winsize {
+                ws_row: rows,
+                ws_col: cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            }),
+            None,
+        )
+        .expect("open the fixture PTY");
+        for fd in [&pair.master, &pair.slave] {
+            fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).expect("set fixture descriptor flags");
+        }
+        (File::from(pair.master), File::from(pair.slave))
+    }
+
+    fn status(fd: &impl AsFd) -> OFlag {
+        OFlag::from_bits_retain(
+            fcntl(fd, FcntlArg::F_GETFL).expect("read fixture file status flags"),
+        )
+    }
+
+    fn set_nonblocking(fd: &impl AsFd) {
+        fcntl(fd, FcntlArg::F_SETFL(status(fd) | OFlag::O_NONBLOCK))
+            .expect("set fixture file status flags");
+    }
+
+    fn is_nonblocking(fd: &impl AsFd) -> bool {
+        status(fd).contains(OFlag::O_NONBLOCK)
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the native input fixture manages its terminal mode independently"
+    )]
+    fn disable_echo_and_canonical_input(fd: &impl AsFd) {
+        let mut attributes = termios::tcgetattr(fd).expect("read fixture terminal attributes");
+        attributes
+            .local_flags
+            .remove(LocalFlags::ECHO | LocalFlags::ICANON);
+        termios::tcsetattr(fd, SetArg::TCSANOW, &attributes)
+            .expect("set fixture terminal attributes");
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        reason = "the independent outer terminal fixture injects raw sizes before SIGWINCH"
+    )]
+    fn set_raw_window_size(fd: &impl AsFd, rows: u16, cols: u16) {
+        rustix::termios::tcsetwinsize(
+            fd,
+            rustix::termios::Winsize {
+                ws_row: rows,
+                ws_col: cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            },
+        )
+        .expect("set the fixture terminal window size");
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct FixtureTerminalState {
+        status: OFlag,
+        input: InputFlags,
+        output: OutputFlags,
+        control: ControlFlags,
+        local: LocalFlags,
+        control_chars: [nix::libc::cc_t; nix::libc::NCCS],
+        input_speed: u64,
+        output_speed: u64,
+        #[cfg(target_os = "linux")]
+        line_discipline: nix::libc::cc_t,
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "runner and Director tests independently observe restored terminal attributes"
+    )]
+    pub(crate) fn terminal_state(fd: &impl AsFd) -> FixtureTerminalState {
+        let attributes = termios::tcgetattr(fd).expect("read fixture terminal attributes");
+        #[cfg(target_os = "macos")]
+        let local = attributes.local_flags - LocalFlags::PENDIN;
+        #[cfg(target_os = "linux")]
+        let local = attributes.local_flags;
+        FixtureTerminalState {
+            status: status(fd) & (OFlag::O_NONBLOCK | OFlag::O_APPEND | OFlag::O_ASYNC),
+            input: attributes.input_flags,
+            output: attributes.output_flags,
+            control: attributes.control_flags,
+            local,
+            control_chars: attributes.control_chars,
+            input_speed: termios::cfgetispeed(&attributes) as u64,
+            output_speed: termios::cfgetospeed(&attributes) as u64,
+            #[cfg(target_os = "linux")]
+            line_discipline: attributes.line_discipline,
+        }
+    }
+
     pub(crate) struct ServiceFixture {
         pub(crate) fixture: Fixture,
         pub(crate) _artifacts: RunArtifacts,
@@ -1735,7 +1844,7 @@ pub(crate) mod test_support {
         pub(crate) process: Option<ProcessIdentity>,
         pub(crate) master: File,
         pub(crate) _slave: File,
-        pub(super) initial_terminal_state: cafleet_terminal_test_support::TerminalState,
+        pub(super) initial_terminal_state: FixtureTerminalState,
         pub(crate) creator: Option<Wire>,
         pub(crate) prepared: Option<ControlIdentity>,
         pub(crate) output: Vec<u8>,
@@ -1859,8 +1968,8 @@ pub(crate) mod test_support {
             artifacts
                 .write_descriptor(&LaunchDescriptor::new(&fixture.run, spec).unwrap())
                 .unwrap();
-            let (master, slave) = cafleet_terminal_test_support::pty_files(24, 80);
-            cafleet_terminal_test_support::set_nonblocking(&master);
+            let (master, slave) = pty_files(24, 80);
+            set_nonblocking(&master);
             let capture_config = fixture._dir.path().join("capture-config.json");
             let capture = capture_config.exists();
             let collector_entry = fixture._dir.path().join("collector-review-entry");
@@ -1904,7 +2013,7 @@ pub(crate) mod test_support {
                     .env("CAFLEET_NATIVE_CAPTURE_CONFIG", &capture_config);
             }
             assert!(Instant::now() < until, "original fixture startup deadline");
-            let initial_terminal_state = cafleet_terminal_test_support::terminal_state(&slave);
+            let initial_terminal_state = terminal_state(&slave);
             let child = TestChild::new(
                 command
                     .env(DESCRIPTOR_ENV, &artifacts.paths.descriptor)
@@ -2035,7 +2144,7 @@ pub(crate) mod test_support {
 
         /// Resizes the outer terminal and signals the runner the way a terminal emulator does.
         pub(crate) fn resize(&self, rows: u16, cols: u16) {
-            cafleet_terminal_test_support::set_raw_window_size(&self.master, rows, cols);
+            set_raw_window_size(&self.master, rows, cols);
             nix::sys::signal::kill(
                 nix::unistd::Pid::from_raw(i32::try_from(self.child.id()).unwrap()),
                 nix::sys::signal::Signal::SIGWINCH,
@@ -2528,9 +2637,7 @@ pub(crate) mod test_support {
                 .collect()
         }
         pub(crate) fn failure_diagnostic(fixture: &mut ServiceFixture, stage: &str) -> String {
-            assert!(cafleet_terminal_test_support::is_nonblocking(
-                &fixture.master
-            ));
+            assert!(is_nonblocking(&fixture.master));
             let mut bytes = Vec::new();
             let outer_read = (&mut fixture.master)
                 .take(64 * 1024)
@@ -2713,8 +2820,8 @@ pub(crate) mod test_support {
                 let conn = crate::db::connect(config["database_url"].as_str().unwrap()).unwrap();
                 conn.busy_timeout(Duration::ZERO).unwrap();
                 let stdin = std::io::stdin();
-                cafleet_terminal_test_support::disable_echo_and_canonical_input(&stdin);
-                cafleet_terminal_test_support::set_nonblocking(&stdin);
+                disable_echo_and_canonical_input(&stdin);
+                set_nonblocking(&stdin);
                 let mut journal = OpenOptions::new()
                     .write(true)
                     .create_new(true)
@@ -5166,6 +5273,7 @@ mod tests {
         use crate::runtime::service::test_support::injected_failures::*;
         use crate::runtime::service::test_support::observation_services::count;
         use crate::runtime::service::test_support::observation_services::synthetic;
+        use crate::runtime::service::test_support::terminal_state;
         use crate::runtime::service::tests::*;
         #[test]
         fn runner_failure_with_a_live_native_child_persists_degraded_before_owned_cleanup_confirms_exit()
@@ -5181,7 +5289,7 @@ mod tests {
                 storage::get_run(&fixture.fixture.conn, fixture.fixture.run.run_id).unwrap();
             assert_eq!(before.status, RunStatus::Running);
             assert_ne!(
-                cafleet_terminal_test_support::terminal_state(&fixture._slave),
+                terminal_state(&fixture._slave),
                 fixture.initial_terminal_state,
                 "the runner configured the shared terminal before starting its child"
             );
@@ -5228,7 +5336,7 @@ mod tests {
             assert_eq!(run.cleanup_state, CleanupState::Incomplete);
             assert_eq!(exit.code(), Some(137));
             assert_eq!(
-                cafleet_terminal_test_support::terminal_state(&fixture._slave),
+                terminal_state(&fixture._slave),
                 fixture.initial_terminal_state,
                 "runner cleanup restores the shared terminal after a resize failure"
             );

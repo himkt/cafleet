@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/cafleet-terminal", "crates/cafleet-terminal/test-support"]
+members = ["crates/cafleet-terminal"]
 default-members = ["."]
 resolver = "3"
 
@@ -28,8 +28,9 @@ tempfile = "3"
 unicode-width = "0.2"
 
 [dev-dependencies]
-cafleet-terminal-test-support = { path = "crates/cafleet-terminal/test-support" }
+nix = { version = "0.32", features = ["term"] }
 rusqlite = { version = "0.43", features = ["trace"] }
+rustix = { version = "1", features = ["termios"] }
 
 [profile.dev.package."*"]
 opt-level = 2
