@@ -1,7 +1,7 @@
 # PTY-only message delivery
 
 **Status**: Approved
-**Progress**: 6/8 tasks complete
+**Progress**: 7/8 tasks complete
 **Last Updated**: 2026-12-19
 
 ## Overview
@@ -80,5 +80,5 @@ Link the Director page to the subsection. Use its published URL in installed ski
 
 ### Step 4: Verify the integrated workflow
 
-- [ ] Run `mise //:test`, `mise //:lint` and `mise //docs:build`. Verify help and the recipient-scoped read-only query. Drive zero-byte retry, short or uncertain writes, editor release, and storage recovery after a fenced write through the PTY harness. Confirm the fenced PTY attempts no further message writes after storage recovers. <!-- completed: -->
+- [x] Run `mise //:test`, `mise //:lint` and `mise //docs:build`. Verify help and the recipient-scoped read-only query. Drive zero-byte retry, short or uncertain writes, editor release, and storage recovery after a fenced write through the PTY harness. Confirm the fenced PTY attempts no further message writes after storage recovers. <!-- completed: 2026-12-19T00:37 -->
 - [ ] Isolate candidate setup, the binary, database and installed assets from the active fleet. Probe wrapped registration, held delivery, self-send and non-default-database fetch on tmux and herdr. If bundled fixture evidence changes, refresh native captures and recheck both roles for each affected backend under [Coding-agent overlay](../../.claude/rules/documentation-maintenance.md#coding-agent-overlay). Include exact-version Director probes on both multiplexers and live extension goal checks where applicable. Record dated evidence here and reconcile the verdicts in SPEC and the installed overlay before release. <!-- completed: -->
