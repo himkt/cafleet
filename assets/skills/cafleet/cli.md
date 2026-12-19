@@ -81,22 +81,16 @@ Use recorded broker invocations with a trailing `--database-url URL` to match th
 
 ## Launch
 
-Run `cafleet launch [--database-url URL] -- COMMAND [ARG...]` with terminal stdin and stdout. The command and arguments must be UTF-8. CAFleet resolves a bare command through `PATH` and a token containing `/` as an executable path. The command receives the supplied arguments literally, including a second `--` and empty tokens. Missing syntax or invalid UTF-8 arguments exit 2. An unusable terminal, unresolved executable or enclosing launch exits 1. The relay returns the child's status, 128 plus its terminating signal, or 1 if it stops before observing an exit.
+Run `cafleet launch [--database-url URL] -- COMMAND [ARG...]` with terminal stdin and stdout. The command and arguments must be UTF-8. CAFleet resolves a bare command through `PATH` and a token containing `/` as an executable path. The command receives the supplied arguments literally, including a second `--` and empty tokens. Missing syntax or invalid UTF-8 arguments exit 2. An unusable terminal or unresolved executable exits 1. The relay returns the child's status, 128 plus its terminating signal, or 1 if it stops before observing an exit.
 
-| Native launch example | Director frontend |
-|---|---|
-| `cafleet launch -- claude` or `cafleet launch -- claude --resume` | Claude Code. Select the conversation before registering. |
-| `cafleet launch -- codex --no-daemon` | Codex with session-local tools. |
-| `cafleet launch -- opencode mini --standalone` | OpenCode Mini with session-local tools. |
-
-Every launch uses the terminal relay. The relay opens no fleet database, queries no multiplexer and runs no native version probe until registration. The database option before `--` supplies the relay's selection for registration. After the child exits, any fleet and stored messages remain. Use the original database and message ID for lookup.
+Launch opens a PTY and forwards input, output and resizes. The database selector applies when you request registration.
 
 ## Fleet commands
 
 The CLI derives `--coding-agent` choices for `fleet create`, `member create` and `setup` from the backend registry. An unsupported value exits 2 during argument parsing, before database or multiplexer access.
-`cafleet fleet create --name NAME --coding-agent AGENT [--json]` registers the running [`cafleet launch`](#launch) in place. Run it through the launched frontend's session-local tool. CAFleet verifies the caller and direct child, pane ownership, database identity, requested backend, exact supported native version and interactive frontend. The CLI and relay each resolve their own database selection against their own working directory. Use the same existing database for setup, launch, registration and subsequent commands. With no relay, the command exits 1 with `cafleet fleet create requires a verified cafleet launch session. Start the Director with cafleet launch and retry from inside it.`
+`cafleet fleet create --name NAME --coding-agent AGENT [--json]` registers a running interactive agent inside [`cafleet launch`](#launch). For example, start `cafleet launch -- claude --resume`, select a conversation and register with `--coding-agent claude`. Use the same database for setup, launch and registration. CAFleet verifies the direct child, caller ancestry, supported version, chat editor, database and pane. Each session can host one active fleet. With no wrapper, it exits 1 with `cafleet fleet create requires a verified cafleet launch session. Start the Director with cafleet launch and retry from inside it.` Check `fleet list` for an existing binding before retrying a failed registration.
 
-One five-second deadline covers discovery through commit. Registration renames the Director's window or tab to `cafleet-<fleet_id>-0`, verifies the name and pane location, then commits the session and fleet together. A refusal exits 1 with no success payload, even under `--json`, and leaves the conversation running. After a naming attempt the diagnostic identifies the target and the window or tab name may have changed. Inspect with `fleet list` and the reported multiplexer command. If the request times out or disconnects with an uncertain result, inspect `fleet list` in the selected database before retrying. An active binding reports its fleet and Director IDs. Fleet deletion releases the relay for another registration. Automatic delivery requires a committed binding and fresh verified chat.
+Registration renames the Director's window or tab to `cafleet-<fleet_id>-0`, verifies the name and pane location, then commits. The rename and both verification calls share five seconds. A naming, verification or registration failure exits 1 with no success payload, even under `--json`, and rolls back. Its diagnostic names the attempted IDs and cause and says the terminal name may have changed. Inspect with `fleet list` and explicit-server multiplexer commands.
 
 `cafleet fleet list [--json]` reads the registry. `cafleet fleet show FLEET_ID [--json]` includes deleted fleets; unknown IDs give `fleet 'X' not found.`, exit 1.
 
@@ -396,7 +390,7 @@ Geometry detail starts with `run=<run_id>` for members or `director=<member_id>`
 | Below minimum | `warn` | `rows=<r> columns=<c> below the <backend> minimum <min_rows>x<min_columns>; previews shorten or hold until the pane grows`. Directors use `Director previews`. |
 | Otherwise | `ok` | `rows=<r> columns=<c>` |
 
-`multiplexer` reports `ok` `<backend> server=<server>`; the following `multiplexer.caller_pane` reports the current caller's pane verification using the checks described under [fleet commands](#fleet-commands).
+`multiplexer` reports `ok` `<backend> server=<server>`; the following `multiplexer.caller_pane` reports the caller's pane verification for [launch](#launch).
 
 | Situation | `multiplexer` | `multiplexer.caller_pane` |
 |---|---|---|

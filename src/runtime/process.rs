@@ -228,7 +228,7 @@ impl ProcessObservations for NativeProcessObservations {
 }
 
 /// Sends `signal` to `pid`; a process that is already gone counts as signalled.
-fn signal_pid(pid: i64, signal: nix::sys::signal::Signal) -> Result<()> {
+pub(super) fn signal_pid(pid: i64, signal: nix::sys::signal::Signal) -> Result<()> {
     let pid = nix::unistd::Pid::from_raw(i32::try_from(pid).map_err(io_error)?);
     match nix::sys::signal::kill(pid, signal) {
         Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok(()),
@@ -667,11 +667,7 @@ pub(crate) trait ProcessTable {
     fn own_pid(&self) -> i64;
     fn is_wrapper(&self, pid: i64, argv: &[String]) -> Result<bool>;
     /// `None` when the process no longer exists.
-    fn entry(
-        &self,
-        pid: i64,
-        deadline: Option<crate::time::Deadline>,
-    ) -> Result<Option<ProcessEntry>>;
+    fn entry(&self, pid: i64) -> Result<Option<ProcessEntry>>;
     /// Whether this process runs in a PID namespace nested below the initial one.
     fn nested_pid_namespace(&self) -> Result<bool>;
 }
@@ -680,7 +676,7 @@ pub(crate) struct SystemProcessTable;
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-pub(crate) fn executable_path(pid: i64) -> Result<PathBuf> {
+fn process_executable(pid: i64) -> Result<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
     let mut path = vec![0u8; 4096];
     // SAFETY: proc_pidpath receives a writable buffer of the declared length.
@@ -730,7 +726,7 @@ fn kernel_arguments(process: &ProcessIdentity, parent: i64) -> Result<Vec<String
             nix::unistd::geteuid().as_raw(),
             || {
                 Ok((
-                    executable_path(process.pid)?,
+                    process_executable(process.pid)?,
                     process_short_info(process.pid)?,
                 ))
             },
@@ -817,15 +813,10 @@ fn launch_candidate(same: bool, path: &std::path::Path, argv: &[String]) -> Resu
     Ok(launch)
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn executable_path(pid: i64) -> Result<PathBuf> {
-    std::fs::read_link(format!("/proc/{pid}/exe")).map_err(io_error)
-}
-
-pub(crate) fn executable_identity(pid: i64) -> Result<(u64, u64)> {
+pub(super) fn executable_identity(pid: i64) -> Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     #[cfg(target_os = "macos")]
-    let metadata = executable_path(pid)?.metadata().map_err(io_error)?;
+    let metadata = process_executable(pid)?.metadata().map_err(io_error)?;
     #[cfg(target_os = "linux")]
     let metadata = std::fs::metadata(format!("/proc/{pid}/exe")).map_err(io_error)?;
     Ok((metadata.dev(), metadata.ino()))
@@ -833,7 +824,10 @@ pub(crate) fn executable_identity(pid: i64) -> Result<(u64, u64)> {
 
 impl ProcessTable for SystemProcessTable {
     fn is_wrapper(&self, pid: i64, argv: &[String]) -> Result<bool> {
-        let path = executable_path(pid)?;
+        #[cfg(target_os = "macos")]
+        let path = process_executable(pid)?;
+        #[cfg(not(target_os = "macos"))]
+        let path = std::fs::read_link(format!("/proc/{pid}/exe")).map_err(io_error)?;
         let same = executable_identity(self.own_pid())? == executable_identity(pid)?;
         launch_candidate(same, &path, argv)
     }
@@ -843,7 +837,7 @@ impl ProcessTable for SystemProcessTable {
     }
 
     #[cfg(target_os = "linux")]
-    fn entry(&self, pid: i64, _: Option<crate::time::Deadline>) -> Result<Option<ProcessEntry>> {
+    fn entry(&self, pid: i64) -> Result<Option<ProcessEntry>> {
         let read = |file: &str| match std::fs::read(format!("/proc/{pid}/{file}")) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -861,44 +855,17 @@ impl ProcessTable for SystemProcessTable {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn entry(
-        &self,
-        pid: i64,
-        deadline: Option<crate::time::Deadline>,
-    ) -> Result<Option<ProcessEntry>> {
-        use crate::multiplexer::{CommandRunner, RunError};
+    fn entry(&self, pid: i64) -> Result<Option<ProcessEntry>> {
         #[cfg(target_os = "macos")]
         let Some(process) = ProcessIdentity::read(pid)? else {
             return Ok(None);
         };
-        let argv = [
-            "/bin/ps",
-            "-o",
-            "ppid=",
-            "-o",
-            "args=",
-            "-p",
-            &pid.to_string(),
-        ]
-        .map(String::from);
-        let output = match deadline {
-            Some(limit) => SystemRunner.run_for(&argv, limit.remaining()?),
-            None => SystemRunner.run(&argv),
-        };
-        let output = match output {
-            Ok(output) => output,
-            Err(RunError::Timeout) => return Err(CafleetError::DeadlineExceeded),
-            Err(RunError::Failed { stderr }) => {
-                if ProcessIdentity::read(pid)?.is_none() {
-                    return Ok(None);
-                }
-                return Err(error(format!("cannot run ps: {stderr}")));
-            }
-            Err(RunError::BinaryNotFound(cause) | RunError::NotStarted(cause)) => {
-                return Err(error(format!("cannot run ps: {cause}")));
-            }
-        };
-        let entry = parse_ps_output(pid, &output)?;
+        let output = std::process::Command::new("/bin/ps")
+            .args(["-o", "ppid=", "-o", "args=", "-p", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|error| CafleetError::App(format!("cannot run ps: {error}")))?;
+        let entry = parse_ps_output(pid, &String::from_utf8_lossy(&output.stdout))?;
         #[cfg(target_os = "macos")]
         if let Some(mut entry) = entry {
             entry.argv = kernel_arguments(&process, entry.parent)?;
@@ -1084,11 +1051,7 @@ pub(crate) mod test_support {
             self.own_pid
         }
 
-        fn entry(
-            &self,
-            pid: i64,
-            _: Option<crate::time::Deadline>,
-        ) -> Result<Option<ProcessEntry>, CafleetError> {
+        fn entry(&self, pid: i64) -> Result<Option<ProcessEntry>, CafleetError> {
             if let Some(message) = self.errors.get(&pid) {
                 return Err(CafleetError::App(message.clone()));
             }
@@ -2301,7 +2264,7 @@ mod tests {
             fn entry_for_its_own_pid_reads_the_parent_and_a_non_empty_argv() {
                 let table = SystemProcessTable;
                 let entry = table
-                    .entry(table.own_pid(), None)
+                    .entry(table.own_pid())
                     .unwrap()
                     .expect("the running test process has an entry");
                 assert_eq!(entry.parent, i64::from(nix::unistd::getppid().as_raw()));
@@ -2316,7 +2279,7 @@ mod tests {
                     .unwrap();
                 let pid = i64::from(child.id());
                 assert!(child.wait().unwrap().success());
-                assert_eq!(SystemProcessTable.entry(pid, None).unwrap(), None);
+                assert_eq!(SystemProcessTable.entry(pid).unwrap(), None);
             }
 
             #[test]

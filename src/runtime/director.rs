@@ -4,22 +4,24 @@ use super::preview::{Delivery, MessagePty, Preview, PreviewSchedule};
 use super::service::SignalGuards;
 use super::*;
 use crate::coding_agent::catalog::DirectorPty;
-use crate::coding_agent::detector::{ComposerSource, FrontendState};
+use crate::coding_agent::detector::ComposerSource;
 use crate::coding_agent::{CodingAgent, ComposerOperation, Detector, ProfileCatalog};
 use crate::config::Settings;
+use crate::db::invocation_connection;
+use crate::multiplexer::caller;
 use crate::pane_lock::PaneLock;
-use crate::time::{Clock, SystemClock};
+use crate::time::{Clock, Deadline, SystemClock};
 use cafleet_terminal::attached::{self, AttachedTerminal};
 use rusqlite::Connection;
+use std::os::unix::fs::MetadataExt;
+use std::rc::Rc;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
 
-mod activation;
-
-pub(super) fn director_profile(agent: CodingAgent, version: &str) -> Result<&'static DirectorPty> {
+fn director_profile(agent: CodingAgent, version: &str) -> Result<&'static DirectorPty> {
     ProfileCatalog::bundled()
         .director_pty(agent, version)
         .ok_or_else(|| {
@@ -51,38 +53,144 @@ pub(crate) fn run(
     let executable_arg = executable
         .to_str()
         .ok_or_else(|| error("native executable path is not UTF-8"))?;
-    launch_ancestry(table)?;
     argv[0] = executable_arg.into();
 
     let terminal = AttachedTerminal::new(&std::io::stdin()).map_err(io_error)?;
     let clock = Arc::new(SystemClock);
-    let mut registration = activation::Registration::listen(database_url);
+    let initial_size = terminal.size().map_err(io_error)?.into();
+    let mut relay = Relay::prepare(initial_size, clock, terminal)?;
+    let mut signals = SignalGuards::new(relay.terminate.clone(), relay.resize.clone())?;
+    let requested = Arc::new(AtomicBool::new(false));
+    signals.register(nix::libc::SIGURG, requested.clone())?;
+    relay.terminal.enter_raw().map_err(io_error)?;
     let result = (|| {
-        let initial_size = terminal.size().map_err(io_error)?.into();
-        let mut relay = Relay::prepare(initial_size, clock, terminal)?;
-        let _signals = SignalGuards::new(relay.terminate.clone(), relay.resize.clone())?;
-        relay.terminal.enter_raw().map_err(io_error)?;
-        let result = (|| {
-            relay.resize.store(false, Ordering::Release);
-            let size = relay.terminal.size().map_err(io_error)?.into();
-            if size != initial_size {
-                relay.transport.resize(&mut relay.pty, size)?;
-            }
-            let spec = SpawnSpec {
-                argv,
-                cwd,
-                environment: Vec::new(),
-                size,
-            };
-            let child = relay.pty.spawn_launch(&spec)?;
-            let result = relay.serve(|io, now| registration.advance(io, &child, now));
-            registration.stop();
-            result
-        })();
-        CafleetError::merge_cleanup(result, relay.shutdown())
+        relay.resize.store(false, Ordering::Release);
+        let size = relay.terminal.size().map_err(io_error)?.into();
+        if size != initial_size {
+            relay.transport.resize(&mut relay.pty, size)?;
+        }
+        let spec = SpawnSpec {
+            argv,
+            cwd,
+            environment: Vec::new(),
+            size,
+        };
+        let child = relay.pty.spawn_launch(&spec)?;
+        relay.serve_pty(child, requested, database_url, table)
     })();
-    registration.cleanup();
-    result
+    CafleetError::merge_cleanup(result, relay.shutdown())
+}
+
+impl Relay {
+    fn serve_pty(
+        &mut self,
+        child: ProcessIdentity,
+        requested: Arc<AtomicBool>,
+        database_url: Option<String>,
+        table: &dyn ProcessTable,
+    ) -> Result<i32> {
+        let mut delivery = None;
+        let result = self.serve(|io, now| {
+            if requested.swap(false, Ordering::AcqRel) {
+                let request = super::director_session::receive_request(|agent, database| {
+                    io.attach(
+                        &child,
+                        table,
+                        database_url.clone(),
+                        agent,
+                        database,
+                        &mut delivery,
+                    )
+                });
+                if let Err(cause) = request {
+                    eprintln!("PTY request failed: {cause}");
+                }
+            }
+            if !io.observer.failed
+                && let Some((director, conn)) = &mut delivery
+            {
+                director.advance(io, conn, now)?;
+            }
+            Ok(())
+        });
+        if let Some((director, conn)) = delivery
+            && let Err(cause) = director.session.remove(&conn)
+        {
+            eprintln!("Director session cleanup failed: {cause}");
+        }
+        result
+    }
+
+    fn attach(
+        &mut self,
+        child: &ProcessIdentity,
+        table: &dyn ProcessTable,
+        database_url: Option<String>,
+        agent: CodingAgent,
+        database: serde_json::Value,
+        delivery: &mut Option<(Director, Connection)>,
+    ) -> Result<()> {
+        let executable = system::resolve_launch_executable(
+            agent.name(),
+            &std::env::current_dir().map_err(io_error)?,
+        )?;
+        let expected = executable.metadata().map_err(io_error)?;
+        ensure(
+            process::executable_identity(child.pid)? == (expected.dev(), expected.ino()),
+            "PTY child does not match the requested coding agent",
+        )?;
+        let version =
+            agent.probe_native_version(&executable, self.clock.now() + Duration::from_secs(3))?;
+        let profile = director_profile(agent, &version)?;
+        self.drain(self.clock.now() + Duration::from_millis(200))?;
+        let detector = Detector::new(ProfileCatalog::bundled(), agent, Some(&version));
+        let preview = Preview::inspect(
+            &detector,
+            ComposerSource::Director(profile),
+            self.transport.snapshot(),
+            false,
+        )?;
+        ensure(
+            !self.observer.failed
+                && self.transport.preview_screen_current()
+                && preview.chat_editor(),
+            "fleet create requires an interactive chat editor",
+        )?;
+        if let Some((_, conn)) = delivery.as_ref() {
+            return ensure_same_database(conn, &database);
+        }
+        let settings = Settings::new(database_url)?;
+        let mut conn = invocation_connection(&settings.database_url, Deadline::new())?;
+        ensure_same_database(&conn, &database)?;
+        let ancestry = launch_ancestry(table)?;
+        let env = crate::multiplexer::caller_env()?;
+        let (target, pane) =
+            caller::verified_launch_pane(&env, Rc::new(system::SystemRunner), table, &ancestry)?;
+        let context = target
+            .mux
+            .pane_context(&pane)?
+            .ok_or_else(|| error("Director pane disappeared during registration"))?;
+        conn.busy_timeout(Duration::ZERO)?;
+        let tx = conn.transaction()?;
+        let session = Session::insert(&tx, agent, target.backend.name(), target.server, context)?;
+        session.publish_child(&tx, child)?;
+        tx.commit()?;
+        let director = Director::new(
+            session,
+            settings,
+            agent,
+            &version,
+            profile,
+            self.clock.now(),
+        );
+        let plan = director
+            .catalog
+            .composer_plan(agent, ComposerOperation::Prompt)
+            .expect("validated Director prompt plan");
+        self.transport.set_preview_submit(plan.submit());
+        *delivery = Some((director, conn));
+        Ok(())
+    }
 }
 
 trait RelayTerminal {
@@ -103,7 +211,6 @@ struct Relay<T = AttachedTerminal, P = PtySession> {
     terminate: Arc<AtomicBool>,
     resize: Arc<AtomicBool>,
     observer: RelayObserver,
-    marker: Marker,
 }
 
 #[derive(Default)]
@@ -233,7 +340,6 @@ impl<T: RelayTerminal, P: PtyIo> Relay<T, P> {
             terminate: Arc::default(),
             resize: Arc::default(),
             observer: RelayObserver::default(),
-            marker: Marker::new(),
         })
     }
     fn stopping(&self) -> bool {
@@ -266,7 +372,7 @@ struct Director {
     detector: Detector,
     binding: Option<Binding>,
     binding_available: bool,
-    awaiting_chat: bool,
+    marker: Marker,
     preview_schedule: PreviewSchedule,
     next_sample: Instant,
     reason: &'static str,
@@ -275,8 +381,8 @@ struct Director {
 
 impl Director {
     fn new(
-        session: &Session,
-        settings: &Settings,
+        session: Session,
+        settings: Settings,
         agent: CodingAgent,
         version: &str,
         profile: &'static DirectorPty,
@@ -284,15 +390,15 @@ impl Director {
     ) -> Self {
         let catalog = ProfileCatalog::bundled();
         Self {
-            session: session.clone(),
-            settings: settings.clone(),
+            session,
+            settings,
             agent,
             catalog,
             profile,
             detector: Detector::new(catalog, agent, Some(version)),
             binding: None,
             binding_available: false,
-            awaiting_chat: true,
+            marker: Marker::new(),
             preview_schedule: PreviewSchedule::default(),
             next_sample: now,
             reason: "unbound",
@@ -306,7 +412,7 @@ impl Director {
                 return Err(cause);
             }
             self.reason = "storage_unavailable";
-            io.marker.reset_quiet();
+            self.marker.reset_quiet();
         }
         Ok(())
     }
@@ -317,12 +423,12 @@ impl Director {
         conn: &mut Connection,
         now: Instant,
     ) -> Result<()> {
-        io.marker.track(&io.transport);
+        self.marker.track(&io.transport);
         if io.terminate.load(Ordering::Acquire) {
-            io.marker.reset_quiet();
+            self.marker.reset_quiet();
         }
-        let occupied = io.marker.busy();
-        let due = self.preview_schedule.due(now, occupied);
+        let staged = self.marker.message_id();
+        let due = self.preview_schedule.due(now, staged.is_some());
         if due.inbox {
             self.binding_available = false;
             let tx = conn.transaction()?;
@@ -331,16 +437,16 @@ impl Director {
             self.binding_available = true;
             if binding != self.binding {
                 self.binding = binding;
-                io.marker.cancel();
+                self.marker.cancel();
                 self.last_error = None;
             }
         }
         let Some(binding) = self.binding.clone().filter(|_| self.binding_available) else {
             return Ok(());
         };
-        if due.draft || (due.inbox && !occupied) {
+        if due.draft || (due.inbox && staged.is_none()) {
             self.drive(io, conn, &binding, now, due.inbox)?;
-            if io.marker.busy() != occupied {
+            if self.marker.message_id() != staged {
                 self.preview_schedule.released();
             }
         }
@@ -368,7 +474,7 @@ impl Director {
                             .map(|(rows, cols)| TerminalSize { rows, cols }),
                         state,
                         reason: self.reason,
-                        message_id: io.marker.message_id(),
+                        message_id: self.marker.message_id(),
                         uncertain_message_id: self.last_error,
                     },
                 )
@@ -390,33 +496,17 @@ impl Director {
     ) -> Result<()> {
         let Some(pane) = PaneLock::try_acquire(&self.settings.database_url, &binding.placement)?
         else {
-            io.marker.reset_quiet();
+            self.marker.reset_quiet();
             self.reason = "pane_busy";
             return Ok(());
         };
         let deadline = now + Duration::from_millis(200);
         io.drain(deadline)?;
-        let screen = io.transport.snapshot();
-        if self.awaiting_chat {
-            if io.observer.failed
-                || !io.transport.preview_screen_current()
-                || !matches!(
-                    self.detector
-                        .verify_director_frontend(self.profile, &screen),
-                    Ok(FrontendState::Idle)
-                )
-            {
-                self.reason = "composer_busy";
-                pane.release()?;
-                return Ok(());
-            }
-            self.awaiting_chat = false;
-        }
         let preview = Preview::inspect(
             &self.detector,
             ComposerSource::Director(self.profile),
-            screen,
-            io.marker.busy(),
+            io.transport.snapshot(),
+            self.marker.busy(),
         )?;
         let plan = self
             .catalog
@@ -429,7 +519,7 @@ impl Director {
         let (mut input, _) = io.terminal.endpoints()?;
         let report = Delivery {
             recipient: binding.director_id,
-            marker: &mut io.marker,
+            marker: &mut self.marker,
             plan: &plan,
             framing: self.profile.literal_framing(),
             allow_stage,
@@ -453,13 +543,13 @@ impl Director {
             || terminate.load(Ordering::Acquire),
         );
         if binding_lost {
-            io.marker.cancel();
+            self.marker.cancel();
             self.binding_available = false;
         }
         let report = report?;
         pane.release()?;
         self.reason = match report.reason {
-            "ready" | "composer_busy" if io.marker.busy() => "waiting_for_clear",
+            "ready" | "composer_busy" if self.marker.busy() => "waiting_for_clear",
             reason => reason,
         };
         if let Some((id, diagnostic)) = report.diagnostic {
@@ -600,59 +690,6 @@ mod tests {
                 assert_eq!(fixture.io.pty.written, staged, "{reason}");
             });
         }
-    }
-
-    #[test]
-    fn director_holds_the_first_message_on_a_busy_codex_composer_until_fresh_idle() {
-        with_delivery(|fixture, director| {
-            let size = TerminalSize {
-                rows: 50,
-                cols: 160,
-            };
-            fixture
-                .io
-                .transport
-                .resize(&mut fixture.io.pty, size)
-                .unwrap();
-            let message = fixture.send("ready for the next turn");
-            let composer = concat!(
-                "\x1b[47;1H\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m",
-                "\x1b[49;1H  GPT-6.3-Astra high fast · /private/tmp/capture · Context 0% used",
-                "\x1b[50;1H  \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts",
-                "\x1b[47;3H",
-            );
-            let busy = concat!(
-                "\x1b[?1049h\x1b[2J",
-                "\x1b[27;1H\x1b[2m    ▸ Running /bin/sleep 25\x1b[0m",
-                "\x1b[44;1H\x1b[2m◦ Working (5s • \x1b[0;1mesc\x1b[0;2m to interrupt) · ",
-                "1 background terminal running · /ps to view · /stop to close\x1b[0m",
-            );
-            fixture
-                .io
-                .pty
-                .output
-                .chunks
-                .push_back([busy.as_bytes(), composer.as_bytes()].concat());
-            fixture.step(director, None, 0).unwrap();
-            assert!(fixture.io.pty.written.is_empty(), "the first turn is busy");
-            assert_eq!(fixture.read(&message), message);
-            fixture.step(director, None, 1500).unwrap();
-            assert!(fixture.io.pty.written.is_empty(), "stale busy frame");
-            assert_eq!(fixture.read(&message), message);
-
-            let finished = "\x1b[27;1H\x1b[2K• \x1b[1mRan\x1b[0m /bin/sleep 25\x1b[44;1H\x1b[2K";
-            fixture
-                .io
-                .pty
-                .output
-                .chunks
-                .push_back([finished.as_bytes(), composer.as_bytes()].concat());
-            fixture.step(director, None, 250).unwrap();
-            let literal = fixture.literal(&message, "body: ready for the next turn");
-            let staged = format!("\x1b[200~{literal}\x1b[201~");
-            assert_eq!(fixture.io.pty.written, staged.as_bytes());
-            assert_eq!(fixture.read(&message).status, broker::MessageStatus::Sent);
-        });
     }
 
     #[test]
@@ -806,7 +843,7 @@ mod tests {
             } else {
                 ""
             };
-            let process = outer
+            let runner = outer
                 .spawn(&SpawnSpec {
                     argv: vec![
                         std::env::current_exe().unwrap().to_str().unwrap().into(),
@@ -834,9 +871,9 @@ mod tests {
                 })
                 .unwrap();
             RunningLaunch {
+                runner,
                 outer,
                 output: Vec::new(),
-                pid: process.pid,
             }
         }
 
@@ -846,9 +883,9 @@ mod tests {
     }
 
     struct RunningLaunch {
+        runner: ProcessIdentity,
         outer: PtySession,
         output: Vec<u8>,
-        pid: i64,
     }
 
     impl RunningLaunch {
@@ -906,7 +943,7 @@ mod tests {
     }
 
     #[test]
-    fn relay_only_launch_preserves_exact_argv_working_directory_and_environment() {
+    fn launch_preserves_exact_argv_working_directory_and_environment() {
         let mut harness = LaunchHarness::new();
         harness.tmux("2147483647");
         let body = "printf '%s\\000' \"$@\" > argv\npwd -P > cwd\nprintf '%s' \"$CAFLEET_TEST_LAUNCH_VALUE\" > environment\nstty -icanon -echo min 0 time 1\ndd bs=1 count=1 of=unexpected-input 2>/dev/null";
@@ -925,6 +962,7 @@ mod tests {
             ("relative executable path", "./wrapper space", &[][..]),
             ("absolute executable path", path.to_str().unwrap(), &[][..]),
             ("Codex session picker", "codex", &["resume"][..]),
+            ("Claude resume", "claude", &["--resume"][..]),
             ("Claude print", "claude", &["-p"][..]),
         ] {
             let mut cli = vec![
@@ -1002,69 +1040,6 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_registration_is_refused_while_the_worker_waits_and_the_pty_stays_responsive() {
-        use std::io::{ErrorKind, Read, Write};
-        use std::os::unix::net::UnixStream;
-
-        let harness = LaunchHarness::new();
-        let conn = initialized_file_conn(&harness.dir);
-        let database_url = format!("sqlite:///{}", conn.path().unwrap());
-        harness.stub(
-            "relay",
-            "printf 'ready for input\\n'\nIFS= read -r input\nprintf 'child received <%s>\\n' \"$input\"\nIFS= read -r input\n[ \"$input\" = exit ]",
-        );
-        let mut launch = harness.runtime(&database_url, &["relay"]);
-        launch.wait_for("ready for input");
-        let uid = nix::unistd::geteuid().as_raw();
-        let socket =
-            std::path::PathBuf::from(format!("/tmp/cafleet-director-{uid}/{}.sock", launch.pid));
-
-        let mut first = UnixStream::connect(&socket).unwrap();
-        first.write_all(&2_u32.to_be_bytes()).unwrap();
-        first.write_all(b"{").unwrap();
-        first
-            .set_read_timeout(Some(Duration::from_millis(100)))
-            .unwrap();
-
-        let mut second = UnixStream::connect(&socket).unwrap();
-        second
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let mut length = [0; 4];
-        second.read_exact(&mut length).unwrap();
-        let length = u32::from_be_bytes(length);
-        assert!((1..=65_536).contains(&length), "{length}");
-        let mut body = vec![0; length as usize];
-        second.read_exact(&mut body).unwrap();
-        let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(reply["status"], "refused");
-        assert!(
-            reply["error"]
-                .as_str()
-                .unwrap()
-                .contains("registration already in progress"),
-            "{reply}"
-        );
-
-        let input = b"human input\n";
-        assert_eq!(launch.outer.try_write(input).unwrap(), input.len());
-        launch.wait_for("child received <human input>");
-        let pending = first.read(&mut [0]).unwrap_err();
-        assert!(
-            matches!(pending.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
-            "{pending}"
-        );
-
-        let exit = b"exit\n";
-        assert_eq!(launch.outer.try_write(exit).unwrap(), exit.len());
-        let output = launch.finish(0);
-        assert!(output.contains("outer terminal restored"), "{output}");
-        assert!(!socket.exists(), "the relay socket survives shutdown");
-        assert_eq!(director_session_count(&conn), 0);
-        assert!(crate::broker::list_fleets(&conn).unwrap().is_empty());
-    }
-
-    #[test]
     fn launch_returns_the_conventional_signal_status_and_restores_the_terminal() {
         let harness = LaunchHarness::new();
         harness.stub("signals", "kill -TERM $$");
@@ -1121,85 +1096,36 @@ mod tests {
     }
 
     #[test]
-    fn native_launches_relay_with_an_absent_database_without_mux_queries_or_probes() {
-        for (name, use_tmux, explicit_database, command, args) in [
-            ("plain Claude", false, true, "claude", &[][..]),
-            ("resumed Claude", true, true, "claude", &["--resume"][..]),
-            (
-                "standalone Codex",
-                true,
-                false,
-                "codex",
-                &["--no-daemon"][..],
-            ),
-            (
-                "standalone OpenCode",
-                true,
-                true,
-                "opencode",
-                &["mini", "--standalone"][..],
-            ),
-        ] {
-            let mut harness = LaunchHarness::new();
-            if use_tmux {
-                harness.tmux("2147483647");
-            }
-            harness.stub(
-                command,
-                "if [ \"$1\" = --version ]; then\n  printf 'probe\\n' >> attempts\n  exit 27\nfi\nprintf '%s' \"$#\" > argc\nif [ \"$#\" -gt 0 ]; then printf '%s\\000' \"$@\"; fi > argv\nexit 37",
-            );
-            let database = harness.dir.path().join("absent.db");
-            let database_url = format!("sqlite:///{}", database.display());
-            let mut cli = vec!["launch"];
-            if explicit_database {
-                cli.extend(["--database-url", &database_url]);
-            }
-            cli.extend(["--", command]);
-            cli.extend(args);
-            harness.cli(&cli).finish(37);
-
-            let expected = args
-                .iter()
-                .flat_map(|arg| arg.bytes().chain([0]))
-                .collect::<Vec<_>>();
-            assert_eq!(
-                harness.read("argc"),
-                args.len().to_string().as_bytes(),
-                "{name}"
-            );
-            assert_eq!(harness.read("argv"), expected, "{name}");
-            assert!(!harness.dir.path().join("attempts").exists(), "{name}");
-            assert!(!database.exists(), "{name}");
-            assert!(
-                !harness.dir.path().join(".local/share/cafleet").exists(),
-                "{name}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_running_unregistered_frontend_leaves_the_database_empty_of_director_sessions() {
+    fn launch_waits_for_registration_and_keeps_relaying_after_refusal() {
         let mut harness = LaunchHarness::new();
         harness.tmux("$PPID");
         let conn = initialized_file_conn(&harness.dir);
         let database_url = format!("sqlite:///{}", conn.path().unwrap());
-        harness.stub(
-            "codex",
-            "if [ \"$1\" = --version ]; then\n  printf 'probe\\n' >> attempts\n  printf 'codex-cli 0.177.3\\n'\n  exit 0\nfi\nprintf 'native waiting\\n'\nIFS= read -r input\nprintf 'native received <%s>\\n' \"$input\"\nexit 23",
-        );
-        let mut launch = harness.runtime(&database_url, &["codex", "--no-daemon"]);
-        launch.wait_for("native waiting");
-        assert_eq!(director_session_count(&conn), 0);
-        let input = b"keep running\n";
-        assert_eq!(launch.outer.try_write(input).unwrap(), input.len());
-        let output = launch.finish(23);
-        assert!(
-            output.contains("native received <keep running>"),
-            "{output}"
-        );
-        assert!(output.contains("outer terminal restored"), "{output}");
-        assert_eq!(director_session_count(&conn), 0);
-        assert!(!harness.dir.path().join("attempts").exists());
+        harness.stub("claude", "printf 'native %s\\n' \"$1\"\nIFS= read -r input\nprintf 'received <%s>\\n' \"$input\"\nexit 23");
+        for args in [&["claude"][..], &["claude", "--resume"]] {
+            let mut launch = harness.runtime(&database_url, args);
+            launch.wait_for(if args.len() == 1 {
+                "native "
+            } else {
+                "native --resume"
+            });
+            assert_eq!(director_session_count(&conn), 0);
+            let cause = crate::runtime::director_session::request_attachment(
+                &launch.runner,
+                CodingAgent::Claude,
+                &conn,
+            )
+            .unwrap_err();
+            assert!(
+                cause.message().contains("PTY child does not match"),
+                "{cause}"
+            );
+            assert_eq!(director_session_count(&conn), 0);
+            assert!(!harness.dir.path().join("attempts").exists());
+            let input = b"continue\n";
+            assert_eq!(launch.outer.try_write(input).unwrap(), input.len());
+            assert!(launch.finish(23).contains("received <continue>"));
+        }
     }
 
     const SIZE: TerminalSize = TerminalSize {
@@ -1297,8 +1223,8 @@ mod tests {
         let version = "0.177.3";
         let profile = director_profile(agent, version).unwrap();
         let mut director = Director::new(
-            &launch.session,
-            &settings,
+            launch.session.clone(),
+            settings,
             agent,
             version,
             profile,
@@ -1563,7 +1489,7 @@ mod tests {
                 .push_back(codex_composer_frame(resized, ""));
             fixture.step(director, None, 50).unwrap();
             fixture.step(director, None, 600_000).unwrap();
-            assert!(fixture.io.marker.busy());
+            assert!(director.marker.busy());
             assert_eq!(fixture.read(&next), next);
             assert_eq!(fixture.io.pty.written, initial_bytes);
 
@@ -1572,7 +1498,7 @@ mod tests {
             fixture.step(director, None, 2000).unwrap();
             let submitted = [initial_bytes.as_slice(), b"\r"].concat();
             assert_eq!(fixture.io.pty.written, submitted);
-            assert!(fixture.io.marker.busy());
+            assert!(director.marker.busy());
             fixture
                 .io
                 .pty
@@ -1644,7 +1570,7 @@ mod tests {
                 assert_eq!(fixture.io.pty.written, submitted_a.as_bytes(), "{name}");
                 fixture.step(director, Some(""), 250).unwrap();
                 fixture.step(director, None, 1000).unwrap();
-                assert_eq!(fixture.io.marker.message_id(), None, "{name}");
+                assert_eq!(director.marker.message_id(), None, "{name}");
 
                 let second = fixture.send("B");
                 let second_literal = fixture.literal(&second, "body: B");
@@ -1750,7 +1676,7 @@ mod tests {
                 assert_eq!(director.binding_available, !draft_only, "{name}");
                 assert_eq!(fixture.io.pty.written, staged_bytes, "{name}");
                 assert_eq!(
-                    fixture.io.marker.message_id(),
+                    director.marker.message_id(),
                     Some(first.message_id),
                     "{name}"
                 );
@@ -1788,7 +1714,7 @@ mod tests {
 
                 assert_eq!(fixture.io.pty.written, staged_bytes, "{name}");
                 assert_eq!(
-                    fixture.io.marker.message_id(),
+                    director.marker.message_id(),
                     Some(first.message_id),
                     "{name}"
                 );
@@ -1870,119 +1796,6 @@ mod tests {
             assert_eq!(fixture.io.pty.written, staged);
             fixture.step(director, None, 150).unwrap();
             assert_eq!(fixture.io.pty.written, [staged.as_slice(), b"\r"].concat());
-        });
-    }
-
-    #[test]
-    fn director_rebind_waits_for_manual_submit_and_quiet_blank_before_staging_again() {
-        use crate::broker::MessageStatus::{Queued, Sent};
-        use crate::broker::fleets::test_support::register_fleet_fixture;
-
-        with_delivery(|fixture, director| {
-            let first = fixture.send("keep this draft through deletion");
-            let literal = fixture.literal(&first, "body: keep this draft through deletion");
-            fixture.step(director, Some(""), 0).unwrap();
-            fixture.step(director, Some(&literal), 50).unwrap();
-            let staged = format!("\x1b[200~{literal}\x1b[201~").into_bytes();
-            assert_eq!(fixture.io.pty.written, staged);
-            let first_sent = fixture.read(&first);
-            assert_eq!(first_sent.status, Sent);
-
-            let previous = director.binding.as_ref().unwrap();
-            let child = fixture
-                .conn
-                .query_row(
-                    "SELECT native_pid, native_started_at FROM director_sessions WHERE fleet_id=?1",
-                    [previous.fleet_id],
-                    |row| {
-                        Ok(ProcessIdentity {
-                            pid: row.get(0)?,
-                            start_identity: row.get(1)?,
-                        })
-                    },
-                )
-                .unwrap();
-            let tx = fixture.conn.transaction().unwrap();
-            broker::delete_fleet_rows(&tx, previous.fleet_id).unwrap();
-            tx.commit().unwrap();
-            super::activation::Registration::release(
-                &mut fixture.io.marker,
-                &director.session,
-                &fixture.conn,
-            )
-            .unwrap();
-            assert!(!director.session.registered(&fixture.conn).unwrap());
-
-            let session = Session::new(
-                &fixture.conn,
-                &child,
-                director.agent,
-                &director.session.backend,
-                director.session.server.clone(),
-                director.session.context.clone(),
-            )
-            .unwrap();
-            let fleet = register_fleet_fixture(&mut fixture.conn, "rebound", |tx, fleet_id| {
-                session.insert_bound(tx, fleet_id)?;
-                Ok(broker::NewPlacement::director(
-                    session.backend.clone(),
-                    session.context.session.clone(),
-                    session.agent.name().into(),
-                    session.server.clone(),
-                    broker::PlacementPane {
-                        mux_window_id: session.context.window_id.clone(),
-                        mux_window_name: "rebound".into(),
-                        mux_pane_id: session.context.pane_id.clone(),
-                    },
-                ))
-            })
-            .unwrap();
-            assert_ne!(fleet.fleet_id, previous.fleet_id);
-            fixture.from = fleet.director.member_id;
-            fixture.to = fleet.director.member_id;
-            let mut rebound = Director::new(
-                &session,
-                &director.settings,
-                director.agent,
-                "0.177.3",
-                director.profile,
-                fixture.clock.now(),
-            );
-            let next = fixture.send("wait for the rebound editor");
-
-            for (name, text) in [
-                ("old draft", literal.as_str()),
-                ("blank without submit", ""),
-            ] {
-                fixture.step(&mut rebound, Some(text), 250).unwrap();
-                fixture.step(&mut rebound, None, 1500).unwrap();
-                assert_eq!(fixture.io.pty.written, staged, "{name}");
-                assert_eq!(fixture.read(&next).status, Queued, "{name}");
-            }
-
-            fixture.step(&mut rebound, Some(&literal), 250).unwrap();
-            fixture.io.terminal.0.chunks.push_back(b"\r".to_vec());
-            fixture.step(&mut rebound, None, 50).unwrap();
-            fixture.step(&mut rebound, None, 1500).unwrap();
-            let manually_submitted = [staged.as_slice(), b"\r"].concat();
-            assert_eq!(fixture.io.pty.written, manually_submitted);
-            assert_eq!(fixture.read(&next).status, Queued);
-
-            fixture.step(&mut rebound, Some(""), 250).unwrap();
-            fixture.step(&mut rebound, None, 950).unwrap();
-            assert_eq!(fixture.io.pty.written, manually_submitted);
-            assert_eq!(fixture.read(&next).status, Queued);
-
-            fixture.step(&mut rebound, None, 100).unwrap();
-            fixture.step(&mut rebound, None, 250).unwrap();
-            let next_literal = fixture.literal(&next, "body: wait for the rebound editor");
-            let next_bytes = format!("\x1b[200~{next_literal}\x1b[201~");
-            assert_eq!(
-                fixture.io.pty.written,
-                [manually_submitted.as_slice(), next_bytes.as_bytes()].concat()
-            );
-            assert_eq!(fixture.read(&next).status, Sent);
-            assert_eq!(fixture.read(&first), first_sent);
         });
     }
 }

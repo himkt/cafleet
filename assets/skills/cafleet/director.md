@@ -8,7 +8,7 @@ Resolve your executing [backend](coding-agents.md) and [CAFleet core](SKILL.md),
 
 ## Supervision
 
-Start a [Director frontend](cli.md#launch) through `cafleet launch` in the intended tmux or herdr pane. For Claude resume, open the conversation in the native picker before registration. Use the same database for setup, launch, fleet creation and subsequent commands. Register one fleet at a time from inside the live conversation.
+Start a [Director frontend](cli.md#launch) through `cafleet launch` in a verified tmux or herdr pane. Use the same database for setup, launch, fleet creation and subsequent commands. Register one fleet at a time from the running chat.
 
 ### Spawn Protocol
 
@@ -19,7 +19,7 @@ Start a [Director frontend](cli.md#launch) through `cafleet launch` in the inten
 
 ### Director launch recovery
 
-Use the [registration diagnostic](cli.md#fleet-commands) to resolve the reported condition. Keep the live conversation open and retry from its session-local tool after correcting the backend argument, entering interactive chat or making the selected database available. If the relay started from the wrong pane or with the wrong database selector, ask the operator through {decision_surface} to start `cafleet launch` with the intended pane and selector and resume the conversation there. After a naming error or an uncertain reply, inspect `cafleet fleet list` in the selected database before retrying. Recover IDs from an existing binding.
+Verify the executable, database, backend and placement against the launch. When CAFleet cannot verify the pane, ask the operator through {decision_surface} to start `cafleet launch` from the intended tmux or herdr pane. Register from inside the verified session. Check `cafleet fleet list` before retrying after a naming error.
 
 ### Director wake
 

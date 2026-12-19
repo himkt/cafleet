@@ -1,10 +1,10 @@
 use crate::broker;
+use crate::broker::CreatedFleet;
 use crate::broker::DeletedFleet;
 use crate::broker::DeletedMember;
 use crate::broker::MemberRecord;
 use crate::broker::PLACEMENT_COLUMNS;
 use crate::broker::Placement;
-use crate::broker::fleets::RegistrationFailure;
 use crate::broker::members::NewPlacement;
 use crate::broker::members::PlacementPane;
 use crate::broker::members::active_member;
@@ -17,15 +17,20 @@ use crate::multiplexer::CommandRunner;
 use crate::multiplexer::Multiplexer;
 use crate::multiplexer::MultiplexerContext;
 use crate::multiplexer::MuxBackend;
+use crate::multiplexer::caller;
+use crate::multiplexer::caller::Verification;
 use crate::multiplexer::layout::fleet_window_name;
+use crate::output::format_fleet_create;
 use crate::output::format_fleet_delete;
 use crate::output::format_fleet_list;
 use crate::output::format_fleet_show;
 use crate::pane_lock::PaneLock;
 use crate::pane_lock::lock_deletion;
 use crate::pane_lock::lock_path;
-use crate::runtime::director_session::Session;
-use crate::runtime::registration;
+use crate::runtime::ProcessTable;
+use crate::runtime::SystemProcessTable;
+use crate::runtime::director_session::Registration;
+use crate::runtime::system::SystemRunner;
 use crate::time::Deadline;
 use clap::Subcommand;
 use rusqlite::Connection;
@@ -75,7 +80,18 @@ pub(crate) fn run(
     deadline: crate::time::Deadline,
 ) -> Result<(), CafleetError> {
     match command {
-        FleetCommand::Create { .. } => unreachable!("fleet create uses the registration channel"),
+        FleetCommand::Create {
+            name,
+            coding_agent,
+            json,
+        } => create(
+            conn,
+            CreateRequest {
+                name: &name,
+                agent: coding_agent,
+            },
+            json,
+        ),
         FleetCommand::List { json } => {
             let fleets = broker::list_fleets(conn)?;
             emit(
@@ -110,6 +126,24 @@ pub(crate) fn run(
     }
 }
 
+pub(crate) struct CreateRequest<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) agent: CodingAgent,
+}
+
+fn create(
+    conn: &mut Connection,
+    request: CreateRequest<'_>,
+    json: bool,
+) -> Result<(), CafleetError> {
+    let fleet = create_with(conn, request, Rc::new(SystemRunner), &SystemProcessTable)?;
+    emit(
+        json,
+        || crate::output::json::created_fleet(&fleet),
+        || format_fleet_create(&fleet),
+    )
+}
+
 fn pane_context_text(context: Option<&MultiplexerContext>) -> String {
     match context {
         Some(context) => format!(
@@ -120,76 +154,69 @@ fn pane_context_text(context: Option<&MultiplexerContext>) -> String {
     }
 }
 
-pub(crate) fn register_director(
-    conn: &mut Connection,
-    name: &str,
-    session: &Session,
-    runner: Rc<dyn CommandRunner>,
-    deadline: Deadline,
-    verify: impl Fn(&Connection) -> crate::error::Result<()>,
-) -> Result<Vec<u8>, RegistrationFailure> {
-    use RegistrationFailure::{Reconcile, RolledBack};
+fn refusal(body: String) -> CafleetError {
+    CafleetError::App(format!("cafleet fleet create {body}"))
+}
 
-    deadline.remaining().map_err(RolledBack)?;
-    let backend = MuxBackend::parse(&session.backend).map_err(|error| RolledBack(error.into()))?;
-    let mux = backend
-        .for_server(&session.server, runner)
-        .bounded(deadline);
-    mux.ensure_available()
-        .map_err(|error| RolledBack(error.into()))?;
+/// Every external read is injected; tests call this directly.
+pub(crate) fn create_with(
+    conn: &mut Connection,
+    request: CreateRequest<'_>,
+    runner: Rc<dyn CommandRunner>,
+    table: &dyn ProcessTable,
+) -> Result<CreatedFleet, CafleetError> {
+    let ancestry = caller::walk(table);
+    let registration = Registration::discover(conn, &ancestry, table, request.agent)?;
+    let session = &registration.session;
+    let backend = MuxBackend::parse(&session.backend)?;
+    let mux = backend.for_server(&session.server, runner);
+    mux.ensure_available()?;
     let context = &session.context;
     let pane = &context.pane_id;
+    if mux.pane_context(pane)?.as_ref() != Some(context) {
+        return Err(refusal("pane context does not match cafleet launch".into()));
+    }
+    if !matches!(
+        caller::verify_pane(mux.as_ref(), table, &ancestry, pane)?,
+        Verification::Verified
+    ) {
+        return Err(refusal("cannot verify cafleet launch pane".into()));
+    }
     let mut attempted_fleet_id = None;
-    let mut reconcile = false;
-    let result = with_database_budget(conn, deadline, |conn| {
-        let result = broker::register_fleet(
-            conn,
-            name,
-            |tx, fleet_id| {
-                verify(tx)?;
-                let window_name = fleet_window_name(fleet_id, 0);
-                deadline.remaining()?;
-                attempted_fleet_id = Some(fleet_id);
-                mux.rename_window(&context.window_id, &window_name)?;
-                let actual_name = mux.window_name(&context.window_id)?;
-                if actual_name != window_name {
-                    return Err(CafleetError::App(format!(
-                        "Director window name verification failed: expected {window_name:?}, found {actual_name:?}"
-                    )));
-                }
-                let actual_context = mux.pane_context(pane)?;
-                if actual_context.as_ref() != Some(context) {
-                    return Err(CafleetError::App(format!(
-                        "Director pane context changed during window naming: expected {}, found {}",
-                        pane_context_text(Some(context)),
-                        pane_context_text(actual_context.as_ref())
-                    )));
-                }
-                deadline.remaining()?;
-                session.insert_bound(tx, fleet_id)?;
-                Ok(NewPlacement::director(
-                    backend.name().into(),
-                    context.session.clone(),
-                    session.agent.name().into(),
-                    session.server.clone(),
-                    PlacementPane {
-                        mux_window_id: context.window_id.clone(),
-                        mux_window_name: window_name,
-                        mux_pane_id: context.pane_id.clone(),
-                    },
-                ))
+    let result = broker::register_fleet(conn, request.name, |tx, fleet_id| {
+        registration.require_unbound(tx)?;
+        let window_name = fleet_window_name(fleet_id, 0);
+        attempted_fleet_id = Some(fleet_id);
+        let mux = mux.bounded(Deadline::new());
+        mux.rename_window(&context.window_id, &window_name)?;
+        let actual_name = mux.window_name(&context.window_id)?;
+        if actual_name != window_name {
+            return Err(CafleetError::App(format!(
+                "Director window name verification failed: expected {window_name:?}, found {actual_name:?}"
+            )));
+        }
+        let actual_context = mux.pane_context(pane)?;
+        if actual_context.as_ref() != Some(context) {
+            return Err(CafleetError::App(format!(
+                "Director pane context changed during window naming: expected {}, found {}",
+                pane_context_text(Some(context)),
+                pane_context_text(actual_context.as_ref())
+            )));
+        }
+        registration.bind(tx, fleet_id)?;
+        Ok(NewPlacement::director(
+            backend.name().into(),
+            context.session.clone(),
+            request.agent.name().into(),
+            session.server.clone(),
+            PlacementPane {
+                mux_window_id: context.window_id.clone(),
+                mux_window_name: window_name,
+                mux_pane_id: context.pane_id.clone(),
             },
-            |tx, created| {
-                let reply = registration::success(&created)?;
-                deadline.remaining()?;
-                verify(tx)?;
-                Ok(reply)
-            },
-        );
-        reconcile = !matches!(&result, Err(RolledBack(_)));
-        result.map_err(RegistrationFailure::into_error)
+        ))
     });
-    let result = result.map_err(|error| {
+    result.map_err(|error| {
         let Some(fleet_id) = attempted_fleet_id else {
             return error;
         };
@@ -203,6 +230,14 @@ pub(crate) fn register_director(
                 session.server, context.window_id
             ),
         };
+        let error = match session.binding(conn) {
+            Ok(Some(binding)) => error.with_diagnostic(format!(
+                "cafleet launch is bound to fleet {} director={}; inspect 'cafleet fleet list' before retrying",
+                binding.fleet_id,binding.director_id
+            )),
+            Ok(None) => error,
+            Err(cause) => error.with_diagnostic(format!("cannot confirm registration: {cause}; check 'cafleet fleet list' with the selected database")),
+        };
         error.with_diagnostic(format!(
             "fleet create naming attempt: fleet_id={fleet_id} backend={} server={:?} window_id={:?} pane_id={:?} requested_name={:?}; the terminal name may have changed. Inspect 'cafleet fleet list' and `{inspection}`. The attempted fleet ID can be reused after rollback.",
             backend.name(),
@@ -211,12 +246,7 @@ pub(crate) fn register_director(
             context.pane_id,
             fleet_window_name(fleet_id, 0)
         ))
-    });
-    if reconcile {
-        result.map_err(Reconcile)
-    } else {
-        result.map_err(RolledBack)
-    }
+    })
 }
 
 #[derive(PartialEq, Eq)]
@@ -2192,14 +2222,17 @@ mod tests {
         }
     }
 
-    mod registration {
+    mod create {
         use std::rc::Rc;
 
         use rusqlite::Connection;
         use tempfile::TempDir;
 
-        use crate::broker::fleets::RegistrationFailure;
-        use crate::cli::fleet::register_director;
+        use crate::broker::CreatedFleet;
+        use crate::broker::Placement;
+        use crate::cli::fleet::CreateRequest;
+        use crate::cli::fleet::create_with;
+        use crate::coding_agent::CodingAgent;
         use crate::db::test_support::initialized_file_conn;
         use crate::error::CafleetError;
         use crate::multiplexer::layout::ColumnSide;
@@ -2207,11 +2240,12 @@ mod tests {
         use crate::multiplexer::test_support::argv;
         use crate::multiplexer::test_support::herdr_envelope;
         use crate::multiplexer::{CommandRunner, MultiplexerContext, MuxBackend, RunError};
+        use crate::runtime::ProcessTable;
         use crate::runtime::director_session::test_support::Launch;
-        use crate::time::Deadline;
-        use serde_json::Value;
+        use crate::runtime::test_support::FixtureProcessTable;
 
         const CONTEXT_FORMAT: &str = "#{session_name}|#{window_id}|#{pane_id}";
+        const PROCESS_FORMAT: &str = "#{pane_id}|#{pane_pid}";
         const WINDOW_NAME_FORMAT: &str = "#{window_id}|#{window_name}";
 
         fn tab_label(tab: &str, label: &str) -> String {
@@ -2224,15 +2258,26 @@ mod tests {
             }))
         }
 
-        struct NamingTarget<'a> {
+        fn assert_stored_placement(conn: &Connection, fleet: &CreatedFleet) {
+            assert_eq!(
+                crate::broker::fleets::director_placement(conn, fleet.fleet_id).unwrap(),
+                *director_placement(fleet)
+            );
+            assert_eq!(fleet.director.name, "Director");
+            assert_eq!(director_placement(fleet).window_ordinal, 0);
+            assert_eq!(director_placement(fleet).column_side, ColumnSide::Left);
+            assert!(conn.is_autocommit());
+        }
+
+        struct NamingTarget {
             backend: MuxBackend,
             server: &'static str,
-            session: &'a str,
+            session: &'static str,
             pane: &'static str,
             window: &'static str,
         }
 
-        impl NamingTarget<'_> {
+        impl NamingTarget {
             fn new(backend: MuxBackend) -> Self {
                 match backend {
                     MuxBackend::Tmux => Self {
@@ -2254,8 +2299,8 @@ mod tests {
 
             fn context(&self) -> String {
                 match self.backend {
-                    MuxBackend::Tmux => format!("{}|{}|{}\n", self.session, self.window, self.pane),
-                    MuxBackend::Herdr => herdr_context(self.session, self.window, self.pane),
+                    MuxBackend::Tmux => "main|@1|%5\n".into(),
+                    MuxBackend::Herdr => herdr_context("w4", self.window, self.pane),
                 }
             }
 
@@ -2272,12 +2317,20 @@ mod tests {
                 )
             }
 
-            fn runner(&self) -> Rc<FakeRunner> {
-                FakeRunner::with_binary(self.backend.name())
+            fn verified_context(&self) -> Rc<FakeRunner> {
+                let runner = FakeRunner::with_binary(self.backend.name());
+                runner.respond(Ok(self.context()));
+                runner.respond(Ok(match self.backend {
+                    MuxBackend::Tmux => format!("{}|{}\n", self.pane, std::process::id()),
+                    MuxBackend::Herdr => herdr_envelope(serde_json::json!({
+                        "process_info": {"shell_pid": std::process::id()}
+                    })),
+                }));
+                runner
             }
 
             fn naming_replies(&self, name: &str) -> Rc<FakeRunner> {
-                let runner = self.runner();
+                let runner = self.verified_context();
                 runner.respond(Ok(self.renamed()));
                 runner.respond(Ok(self.name_reply(name)));
                 runner.respond(Ok(self.context()));
@@ -2301,6 +2354,14 @@ mod tests {
             fn calls(&self, name: &str) -> Vec<Vec<String>> {
                 match self.backend {
                     MuxBackend::Tmux => vec![
+                        tmux(
+                            &["display-message", "-p", "-t", self.pane, CONTEXT_FORMAT],
+                            self.server,
+                        ),
+                        tmux(
+                            &["display-message", "-p", "-t", self.pane, PROCESS_FORMAT],
+                            self.server,
+                        ),
                         tmux(&["rename-window", "-t", self.window, name], self.server),
                         tmux(
                             &[
@@ -2324,6 +2385,8 @@ mod tests {
                             command
                         };
                         vec![
+                            command(&["pane", "current", "--pane", self.pane]),
+                            command(&["pane", "process-info", "--pane", self.pane]),
                             command(&["tab", "rename", self.window, name]),
                             command(&["tab", "get", self.window]),
                             command(&["pane", "current", "--pane", self.pane]),
@@ -2360,45 +2423,55 @@ mod tests {
             (dir, conn)
         }
 
-        fn register(
-            conn: &mut Connection,
-            launch: &Launch,
-            runner: Rc<dyn CommandRunner>,
-        ) -> Result<Vec<u8>, CafleetError> {
-            register_director(
-                conn,
-                "alpha",
-                &launch.session,
-                runner,
-                Deadline::new(),
-                |_| Ok(()),
-            )
-            .map_err(RegistrationFailure::into_error)
+        fn request() -> CreateRequest<'static> {
+            CreateRequest {
+                name: "alpha",
+                agent: CodingAgent::Codex,
+            }
         }
 
-        fn assert_empty_registration(conn: &Connection) {
-            for table in [
-                "director_sessions",
-                "fleets",
-                "members",
-                "member_placements",
-            ] {
-                let count: i64 = conn
-                    .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-                        row.get(0)
-                    })
-                    .unwrap();
-                assert_eq!(count, 0, "{table}");
-            }
+        fn fleet_rows(conn: &Connection) -> (i64, i64) {
+            let count = |table: &str| {
+                conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+            };
+            (count("fleets"), count("members"))
+        }
+
+        fn director_placement(fleet: &CreatedFleet) -> &Placement {
+            &fleet.director.placement
+        }
+
+        /// `30 → 20 → 10 → 1`; pid 20 is the Director pane's process.
+        fn plain_chain() -> FixtureProcessTable {
+            FixtureProcessTable::new(30)
+                .process(30, 20, &["cafleet", "fleet", "create"])
+                .process(20, 10, &["/bin/sh"])
+                .process(10, 1, &["tmux", "new-session"])
         }
 
         fn refused(
             conn: &mut Connection,
-            launch: &Launch,
+            request: CreateRequest<'_>,
             runner: Rc<dyn CommandRunner>,
+            table: &dyn ProcessTable,
         ) -> CafleetError {
-            let error = register(conn, launch, runner).unwrap_err();
-            assert_empty_registration(conn);
+            let error = match create_with(conn, request, runner, table) {
+                Ok(fleet) => panic!("fleet create registered {fleet:?}"),
+                Err(error) => error,
+            };
+            assert_eq!(error.exit_code(), 1, "{error}");
+            assert_eq!(fleet_rows(conn), (0, 0), "{error}");
+            assert_eq!(
+                conn.query_row("SELECT COUNT(*) FROM member_placements", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap(),
+                0,
+                "{error}"
+            );
             assert!(conn.is_autocommit(), "{error}");
             error
         }
@@ -2410,347 +2483,316 @@ mod tests {
         }
 
         #[test]
-        fn successful_registration_returns_the_committed_session_and_placement() {
-            for backend in [MuxBackend::Tmux, MuxBackend::Herdr] {
+        fn fleet_creation_requires_a_complete_wrapped_ancestry_before_mux_calls() {
+            for (name, table, expected) in [
+                (
+                    "direct",
+                    plain_chain(),
+                    "cafleet fleet create requires a verified cafleet launch session. Start the Director with cafleet launch and retry from inside it.",
+                ),
+                (
+                    "stopped",
+                    FixtureProcessTable::new(30).process(30, 20, &["cafleet"]),
+                    "cannot identify Director launch: ancestry stopped at pid 20",
+                ),
+                (
+                    "unreadable",
+                    FixtureProcessTable::new(30)
+                        .process(30, 20, &["cafleet"])
+                        .unreadable(20, "ancestry probe denied"),
+                    "cannot identify Director launch: ancestry probe denied",
+                ),
+            ] {
                 let (_dir, mut conn) = database();
-                let (legacy, _) =
-                    crate::broker::fleets::test_support::create_fleet_fixture(&mut conn, "legacy");
-                let previous = crate::broker::director_placement(&conn, legacy).unwrap();
-                let target = NamingTarget::new(backend);
-                let launch = target.launch(&conn);
-                let name = "cafleet-2-0";
-                let runner = target.naming_replies(name);
-                let reply = register(&mut conn, &launch, runner.clone()).unwrap();
-
-                let observer = Connection::open(conn.path().unwrap()).unwrap();
-                let binding = launch.session.binding(&observer).unwrap().unwrap();
-                let fleet = crate::broker::require_fleet(&observer, binding.fleet_id).unwrap();
-                let director =
-                    crate::broker::get_member(&observer, binding.director_id, binding.fleet_id)
-                        .unwrap()
-                        .unwrap();
-                assert_eq!(fleet.name, "alpha");
-                assert_eq!(fleet.director_member_id, binding.director_id);
-                assert_eq!(director.name, "Director");
-                assert_eq!(binding.placement.mux_window_name.as_deref(), Some(name));
-                assert_eq!(binding.placement.mux_server, target.server);
-                assert_eq!(binding.placement.mux_pane_id.as_deref(), Some(target.pane));
-                assert_eq!(binding.placement.window_ordinal, 0);
-                assert_eq!(binding.placement.column_side, ColumnSide::Left);
-                assert_eq!(binding.placement, director.placement);
-                assert_eq!(
-                    crate::broker::director_placement(&observer, legacy).unwrap(),
-                    previous
-                );
-                assert_eq!(runner.run_argvs(), target.calls(name));
-                assert!(conn.is_autocommit());
-
-                let payload_size = u32::from_be_bytes(reply[..4].try_into().unwrap()) as usize;
-                assert_eq!(payload_size, reply.len() - 4);
-                let payload: Value = serde_json::from_slice(&reply[4..]).unwrap();
-                assert_eq!(payload["version"], 1);
-                assert_eq!(payload["status"], "created");
-                assert_eq!(payload["fleet_id"], fleet.fleet_id);
-                assert_eq!(payload["created_at"], fleet.created_at);
-                assert_eq!(payload["director"], crate::output::json::member(&director));
+                let runner = FakeRunner::with_binary("tmux");
+                let error = refused(&mut conn, request(), runner.clone(), &table);
+                assert_eq!(error.message(), expected, "{name}");
+                assert!(runner.run_argvs().is_empty(), "{name}");
             }
         }
 
         #[test]
-        fn verification_refusal_before_naming_creates_no_registry_rows() {
+        fn a_relay_only_wrapper_descendant_cannot_register_or_name_a_fleet() {
             let (_dir, mut conn) = database();
-            let target = NamingTarget::new(MuxBackend::Tmux);
-            let launch = target.launch(&conn);
-            let runner = target.runner();
-            let error = register_director(
-                &mut conn,
-                "alpha",
-                &launch.session,
-                runner.clone(),
-                Deadline::new(),
-                |_| Err(CafleetError::App("pane ownership lost".into())),
-            )
-            .unwrap_err()
-            .into_error();
-            assert!(error.message().contains("pane ownership lost"), "{error}");
-            assert!(runner.run_argvs().is_empty());
-            assert_empty_registration(&conn);
-        }
-
-        #[test]
-        fn child_loss_in_final_verification_rolls_back_every_row_and_reports_the_rename() {
-            let (_dir, mut conn) = database();
-            let observer = Connection::open(conn.path().unwrap()).unwrap();
-            let target = NamingTarget::new(MuxBackend::Tmux);
-            let launch = target.launch(&conn);
-            let runner = target.naming_replies("cafleet-1-0");
-            let checks = std::cell::Cell::new(0);
-            let result = register_director(
-                &mut conn,
-                "alpha",
-                &launch.session,
-                runner.clone(),
-                Deadline::new(),
-                |tx| {
-                    checks.set(checks.get() + 1);
-                    assert_empty_registration(&observer);
-                    if checks.get() == 1 {
-                        assert!(runner.run_argvs().is_empty());
-                        return Ok(());
-                    }
-                    assert_eq!(runner.run_argvs(), target.calls("cafleet-1-0"));
-                    let binding = launch.session.binding(tx)?.expect("staged binding");
-                    assert_eq!(
-                        binding.placement.mux_window_name.as_deref(),
-                        Some("cafleet-1-0")
-                    );
-                    launch.stop_native();
-                    Err(launch.session.binding(tx).unwrap_err())
-                },
+            let wrapper = i64::from(std::process::id());
+            let ancestry = FixtureProcessTable::new(2_000_000)
+                .process(2_000_000, wrapper, &["cafleet", "fleet", "create"])
+                .process(wrapper, 1, &["cafleet", "launch", "--", "bash"]);
+            let runner = FakeRunner::with_binary("tmux");
+            let error = refused(&mut conn, request(), runner.clone(), &ancestry);
+            assert!(
+                error.message().contains("Director launch not found"),
+                "{error}"
             );
-
-            let error = result.unwrap_err().into_error();
-            assert_eq!(checks.get(), 2);
-            target.assert_diagnostic(&error, None);
-            assert!(conn.is_autocommit());
-            assert_empty_registration(&observer);
-            assert!(!launch.session.registered(&conn).unwrap());
+            assert!(runner.run_argvs().is_empty());
         }
 
         #[test]
-        fn database_replacement_during_final_validation_rolls_back_and_allows_retry() {
-            use crate::broker::runtime::database_identity;
-            use crate::runtime::{ProcessIdentity, director_session::Session};
-            use std::cell::OnceCell;
-            use std::path::PathBuf;
+        fn launch_uses_its_recorded_placement_and_binds_only_on_commit() {
+            for backend in [MuxBackend::Tmux, MuxBackend::Herdr] {
+                let (_dir, mut conn) = database();
+                let target = NamingTarget::new(backend);
+                let launch = target.launch(&conn);
+                let invalid_name = target.naming_replies("unexpected");
+                let error = refused(&mut conn, request(), invalid_name.clone(), &launch.table);
+                target.assert_diagnostic(&error, Some("window name verification failed"));
+                assert_eq!(invalid_name.run_argvs(), target.calls("cafleet-1-0")[..4]);
+                assert!(launch.session.binding(&conn).unwrap().is_none());
 
-            let (dir, mut conn) = database();
-            conn.execute_batch("PRAGMA journal_mode=DELETE").unwrap();
-            let selected = PathBuf::from(conn.path().unwrap());
-            let replacement = dir.path().join("replacement.db");
-            std::fs::copy(&selected, &replacement).unwrap();
-            let original = database_identity(&conn).unwrap();
-            let target = NamingTarget::new(MuxBackend::Tmux);
-            let launch = target.launch(&conn);
-            let runner = target.naming_replies("cafleet-1-0");
-            let child = OnceCell::new();
+                let runner = target.naming_replies("cafleet-1-0");
+                let fleet =
+                    create_with(&mut conn, request(), runner.clone(), &launch.table).unwrap();
+                let bound = launch.session.binding(&conn).unwrap().unwrap();
+                assert_eq!(bound.fleet_id, fleet.fleet_id);
+                assert_eq!(bound.director_id, fleet.director.member_id);
+                assert_eq!(bound.placement, fleet.director.placement);
+                assert_eq!(bound.placement.mux_server, target.server);
+                assert_eq!(bound.placement.mux_pane_id.as_deref(), Some(target.pane));
+                assert_eq!(fleet.name, request().name);
+                assert_eq!(bound.placement.coding_agent, request().agent.name());
+                assert_eq!(runner.run_argvs(), target.calls("cafleet-1-0"));
+                assert_stored_placement(&conn, &fleet);
 
-            let failure = register_director(
-                &mut conn,
-                "alpha",
-                &launch.session,
-                runner.clone(),
-                Deadline::new(),
-                |tx| {
-                    if runner.run_argvs().is_empty() {
-                        assert_eq!(database_identity(tx)?, original);
-                        return Ok(());
-                    }
-                    assert_eq!(runner.run_argvs(), target.calls("cafleet-1-0"));
-                    let native = tx.query_row(
-                        "SELECT native_pid,native_started_at FROM director_sessions",
-                        [],
-                        |row| {
-                            Ok(ProcessIdentity {
-                                pid: row.get(0)?,
-                                start_identity: row.get(1)?,
-                            })
-                        },
-                    )?;
-                    child.set(native).unwrap();
-                    std::fs::rename(&replacement, &selected).unwrap();
-                    assert!(crate::db::database_file_moved(tx)?);
-                    launch.session.binding(tx).map(|_| ())
-                },
-            )
-            .unwrap_err();
-            let RegistrationFailure::RolledBack(error) = failure else {
-                panic!("a refusal before COMMIT must roll back: {failure:?}");
-            };
-            target.assert_diagnostic(&error, Some("database"));
-            assert!(conn.is_autocommit());
-            assert_empty_registration(&conn);
-            drop(conn);
-
-            let url = format!("sqlite:///{}", selected.display());
-            let mut replacement = crate::db::connect(&url).unwrap();
-            let current = database_identity(&replacement).unwrap();
-            assert_eq!(current["canonical_path"], original["canonical_path"]);
-            assert_eq!(current["instance_id"], original["instance_id"]);
-            assert_ne!(current["inode"], original["inode"]);
-            assert_empty_registration(&replacement);
-
-            let retry = Session::new(
-                &replacement,
-                child
-                    .get()
-                    .expect("final validation observed the original child"),
-                launch.session.agent,
-                &launch.session.backend,
-                launch.session.server.clone(),
-                launch.session.context.clone(),
-            )
-            .unwrap();
-            register_director(
-                &mut replacement,
-                "alpha",
-                &retry,
-                target.naming_replies("cafleet-1-0"),
-                Deadline::new(),
-                |tx| {
-                    assert_eq!(database_identity(tx)?, current);
-                    Ok(())
-                },
-            )
-            .unwrap();
-            assert_eq!(retry.binding(&replacement).unwrap().unwrap().fleet_id, 1);
+                let duplicate = FakeRunner::with_binary(backend.name());
+                let error = create_with(&mut conn, request(), duplicate.clone(), &launch.table)
+                    .unwrap_err();
+                assert!(
+                    error.message().contains(&format!(
+                        "cafleet launch already bound to fleet {} director={}",
+                        bound.fleet_id, bound.director_id
+                    )),
+                    "{error}"
+                );
+                assert!(duplicate.run_argvs().is_empty());
+                assert_eq!(fleet_rows(&conn), (1, 1));
+            }
         }
 
         #[test]
-        fn aborted_commit_reconciles_as_rollback_and_allows_retry() {
+        fn launch_rollback_after_unconfirmed_commit_allows_a_verified_retry() {
             let (_dir, mut conn) = database();
             let target = NamingTarget::new(MuxBackend::Tmux);
             let launch = target.launch(&conn);
             conn.commit_hook(Some(|| true)).unwrap();
             let runner = target.naming_replies("cafleet-1-0");
-            let failure = register_director(
-                &mut conn,
-                "alpha",
-                &launch.session,
-                runner.clone(),
-                Deadline::new(),
-                |_| Ok(()),
-            )
-            .unwrap_err();
+            let error = refused(&mut conn, request(), runner.clone(), &launch.table);
             conn.commit_hook(None::<fn() -> bool>).unwrap();
-            let RegistrationFailure::Reconcile(error) = failure else {
-                panic!("the failed commit needs reconciliation: {failure:?}");
-            };
             target.assert_diagnostic(&error, Some("unconfirmed"));
-            assert_empty_registration(&conn);
-            assert!(!launch.session.registered(&conn).unwrap());
             assert_eq!(runner.run_argvs(), target.calls("cafleet-1-0"));
+            assert!(launch.session.binding(&conn).unwrap().is_none());
 
-            register(&mut conn, &launch, target.naming_replies("cafleet-1-0")).unwrap();
-            assert_eq!(launch.session.binding(&conn).unwrap().unwrap().fleet_id, 1);
-        }
-
-        #[test]
-        fn an_oversized_success_response_rolls_back_before_final_verification() {
-            let (_dir, mut conn) = database();
-            let session = "x".repeat(65_536);
-            let target = NamingTarget {
-                session: &session,
-                ..NamingTarget::new(MuxBackend::Tmux)
-            };
-            let launch = target.launch(&conn);
-            let runner = target.naming_replies("cafleet-1-0");
-            let checks = std::cell::Cell::new(0);
-            register_director(
+            let fleet = create_with(
                 &mut conn,
-                "alpha",
-                &launch.session,
-                runner.clone(),
-                Deadline::new(),
-                |_| {
-                    assert_eq!(checks.replace(checks.get() + 1), 0);
-                    Ok(())
-                },
+                request(),
+                target.naming_replies("cafleet-1-0"),
+                &launch.table,
             )
-            .unwrap_err();
-            assert_eq!(checks.get(), 1);
-            assert_eq!(runner.run_argvs(), target.calls("cafleet-1-0"));
-            assert_empty_registration(&conn);
+            .unwrap();
+            assert_eq!(fleet.fleet_id, 1);
+            assert_eq!(
+                launch.session.binding(&conn).unwrap().unwrap().fleet_id,
+                fleet.fleet_id
+            );
         }
 
         #[test]
-        fn expiry_in_final_verification_rolls_back_and_reports_the_applied_rename() {
-            use std::time::{Duration, Instant};
-
+        fn launch_preflight_rejects_backend_database_and_generation_mismatches_before_mux_calls() {
             let (_dir, mut conn) = database();
-            let target = NamingTarget::new(MuxBackend::Herdr);
+            let (_other_dir, mut other) = database();
+            let target = NamingTarget::new(MuxBackend::Tmux);
             let launch = target.launch(&conn);
-            let runner = target.naming_replies("cafleet-1-0");
-            let deadline = Deadline::until(Instant::now() + Duration::from_secs(1));
-            let error = register_director(
+            let runner = FakeRunner::with_binary("tmux");
+
+            let error = refused(&mut other, request(), runner.clone(), &launch.table);
+            assert!(
+                error
+                    .message()
+                    .contains("select the same database as cafleet launch"),
+                "{error}"
+            );
+            let error = refused(
                 &mut conn,
-                "alpha",
-                &launch.session,
-                runner.clone(),
-                deadline,
-                |_| {
-                    if !runner.run_argvs().is_empty() {
-                        std::thread::sleep(deadline.remaining()? + Duration::from_millis(1));
-                    }
-                    Ok(())
+                CreateRequest {
+                    agent: CodingAgent::Claude,
+                    ..request()
                 },
-            )
-            .unwrap_err()
-            .into_error();
-            assert_eq!(runner.run_argvs(), target.calls("cafleet-1-0"));
-            target.assert_diagnostic(&error, Some("deadline"));
-            assert_empty_registration(&conn);
-            assert!(conn.is_autocommit());
+                runner.clone(),
+                &launch.table,
+            );
+            assert!(
+                error
+                    .message()
+                    .contains("coding agent does not match cafleet launch"),
+                "{error}"
+            );
+
+            let unrelated = FixtureProcessTable::new(2_000_000)
+                .process(
+                    2_000_000,
+                    i64::from(std::process::id()),
+                    &["cafleet", "fleet", "create"],
+                )
+                .process(
+                    i64::from(std::process::id()),
+                    1,
+                    &["cafleet", "launch", "--", "codex"],
+                );
+            let error = refused(&mut conn, request(), runner.clone(), &unrelated);
+            assert!(
+                error
+                    .message()
+                    .contains("caller is not descended from the native Director"),
+                "{error}"
+            );
+
+            launch.stop_native();
+            let error = refused(&mut conn, request(), runner.clone(), &launch.table);
+            assert!(
+                error.message().contains("Director launch identity changed"),
+                "{error}"
+            );
+            assert!(runner.run_argvs().is_empty());
         }
 
         #[test]
-        fn each_naming_command_uses_the_remaining_registration_budget() {
-            use std::time::{Duration, Instant};
+        fn an_unpublished_native_child_refuses_registration_before_mux_calls() {
+            let (_dir, mut conn) = database();
+            let _session = Launch::starting(&conn);
+            let wrapper = i64::from(std::process::id());
+            let table = FixtureProcessTable::new(2_000_000)
+                .process(2_000_000, wrapper, &["cafleet", "fleet", "create"])
+                .process(wrapper, 1, &["cafleet", "launch", "--", "codex"]);
+            let runner = FakeRunner::with_binary("tmux");
+            let error = refused(&mut conn, request(), runner.clone(), &table);
+            assert!(
+                error
+                    .message()
+                    .contains("cafleet launch is still starting; retry fleet create"),
+                "{error}"
+            );
+            assert!(runner.run_argvs().is_empty());
+        }
 
-            struct NamingProbe {
-                runner: Rc<FakeRunner>,
-                deadline: Deadline,
-                observer: Connection,
+        #[test]
+        fn launch_preflight_rejects_changed_or_unverified_panes_before_naming() {
+            for (name, context, process, expected, reads) in [
+                (
+                    "changed pane",
+                    "main|@2|%5\n",
+                    None,
+                    "pane context does not match cafleet launch",
+                    1,
+                ),
+                (
+                    "inaccessible pane",
+                    "main|@1|%5\n",
+                    Some("|\n"),
+                    "cannot verify cafleet launch pane",
+                    2,
+                ),
+                (
+                    "unrelated pane",
+                    "main|@1|%5\n",
+                    Some("%5|2147483647\n"),
+                    "cannot verify cafleet launch pane",
+                    2,
+                ),
+            ] {
+                let (_dir, mut conn) = database();
+                let target = NamingTarget::new(MuxBackend::Tmux);
+                let launch = target.launch(&conn);
+                let runner = FakeRunner::with_binary("tmux");
+                runner.respond(Ok(context.into()));
+                if let Some(process) = process {
+                    runner.respond(Ok(process.into()));
+                }
+                let error = refused(&mut conn, request(), runner.clone(), &launch.table);
+                assert!(error.message().contains(expected), "{name}: {error}");
+                assert_eq!(
+                    runner.run_argvs(),
+                    target.calls("cafleet-1-0")[..reads],
+                    "{name}"
+                );
+                assert!(launch.session.binding(&conn).unwrap().is_none(), "{name}");
+            }
+        }
+
+        #[test]
+        fn a_generation_change_at_fleet_id_allocation_rolls_back_before_naming() {
+            let (_dir, mut conn) = database();
+            let target = NamingTarget::new(MuxBackend::Tmux);
+            let launch = target.launch(&conn);
+            conn.execute_batch(
+                "CREATE TRIGGER change_native_generation AFTER INSERT ON fleets
+                 BEGIN UPDATE director_sessions SET native_started_at='different generation'; END;",
+            )
+            .unwrap();
+
+            let runner = target.verified_context();
+            let error = refused(&mut conn, request(), runner.clone(), &launch.table);
+            assert!(
+                error.message().contains("Director launch identity changed"),
+                "{error}"
+            );
+            assert_eq!(runner.run_argvs(), target.calls("cafleet-1-0")[..2]);
+            assert!(launch.session.binding(&conn).unwrap().is_none());
+        }
+
+        #[test]
+        fn native_generation_loss_during_naming_rolls_back_the_binding_and_rows() {
+            struct GenerationChange {
+                launch: Rc<Launch>,
+                replies: Rc<FakeRunner>,
+                verify_context: Vec<String>,
+                context_reads: std::cell::Cell<u8>,
             }
 
-            impl CommandRunner for NamingProbe {
+            impl CommandRunner for GenerationChange {
                 fn binary_exists(&self, name: &str) -> bool {
-                    self.runner.binary_exists(name)
+                    self.replies.binary_exists(name)
                 }
 
                 fn run(&self, argv: &[String]) -> Result<String, RunError> {
-                    panic!("unbounded naming command: {argv:?}");
+                    let reply = self.replies.run(argv)?;
+                    if argv == self.verify_context {
+                        let count = self.context_reads.get() + 1;
+                        self.context_reads.set(count);
+                        if count == 2 {
+                            self.launch.stop_native();
+                        }
+                    }
+                    Ok(reply)
                 }
 
-                fn run_for(&self, argv: &[String], timeout: Duration) -> Result<String, RunError> {
-                    assert!(
-                        timeout <= self.deadline.remaining().unwrap() + Duration::from_millis(10)
-                    );
-                    assert_empty_registration(&self.observer);
-                    let error = self.observer.execute_batch("BEGIN IMMEDIATE").unwrap_err();
-                    assert_eq!(
-                        error.sqlite_error_code(),
-                        Some(rusqlite::ErrorCode::DatabaseBusy)
-                    );
-                    self.runner.run(argv)
+                fn run_for(
+                    &self,
+                    argv: &[String],
+                    _: std::time::Duration,
+                ) -> Result<String, RunError> {
+                    self.run(argv)
                 }
             }
 
             let (_dir, mut conn) = database();
-            let observer = Connection::open(conn.path().unwrap()).unwrap();
-            observer.busy_timeout(Duration::ZERO).unwrap();
-            let target = NamingTarget::new(MuxBackend::Herdr);
-            let launch = target.launch(&conn);
-            let deadline = Deadline::until(Instant::now() + Duration::from_secs(2));
-            let runner = Rc::new(NamingProbe {
-                runner: target.naming_replies("cafleet-1-0"),
-                deadline,
-                observer,
+            let target = NamingTarget::new(MuxBackend::Tmux);
+            let launch = Rc::new(target.launch(&conn));
+            let calls = target.calls("cafleet-1-0");
+            let runner = Rc::new(GenerationChange {
+                launch: launch.clone(),
+                replies: target.naming_replies("cafleet-1-0"),
+                verify_context: calls.last().unwrap().clone(),
+                context_reads: std::cell::Cell::new(0),
             });
-            register_director(
-                &mut conn,
-                "alpha",
-                &launch.session,
-                runner.clone(),
-                deadline,
-                |_| Ok(()),
-            )
-            .unwrap();
-            assert_eq!(runner.runner.run_argvs(), target.calls("cafleet-1-0"));
-            runner
-                .observer
-                .execute_batch("BEGIN IMMEDIATE; ROLLBACK")
+            let error = refused(&mut conn, request(), runner.clone(), &launch.table);
+            target.assert_diagnostic(&error, Some("Director launch identity changed"));
+            assert_eq!(runner.context_reads.get(), 2);
+            assert_eq!(runner.replies.run_argvs(), calls);
+            let persisted: Option<i64> = conn
+                .query_row("SELECT fleet_id FROM director_sessions", [], |row| {
+                    row.get(0)
+                })
                 .unwrap();
+            assert_eq!(persisted, None);
         }
 
         #[test]
@@ -2759,17 +2801,17 @@ mod tests {
                 let (_dir, mut conn) = database();
                 let target = NamingTarget::new(MuxBackend::Tmux);
                 let launch = target.launch(&conn);
-                let runner = target.runner();
+                let runner = target.verified_context();
                 runner.succeed(1);
                 runner.respond(Ok(reply.to_string()));
-                let error = refused(&mut conn, &launch, runner.clone());
+                let error = refused(&mut conn, request(), runner.clone(), &launch.table);
                 assert!(
                     error
                         .to_string()
                         .contains("unexpected tmux display-message output: "),
                     "{reply:?}: {error}"
                 );
-                assert_eq!(runner.run_argvs().len(), 2, "{reply:?}");
+                assert_eq!(runner.run_argvs().len(), 4, "{reply:?}");
             }
         }
 
@@ -2794,29 +2836,189 @@ mod tests {
                 let (_dir, mut conn) = database();
                 let target = NamingTarget::new(MuxBackend::Herdr);
                 let launch = target.launch(&conn);
-                let runner = target.runner();
+                let runner = target.verified_context();
                 runner.respond(Ok(target.renamed()));
                 runner.respond(reply);
-                let error = refused(&mut conn, &launch, runner.clone());
+                let error = refused(&mut conn, request(), runner.clone(), &launch.table);
                 assert!(error.to_string().contains(expected), "{error}");
+            }
+        }
+
+        #[test]
+        fn post_insert_naming_shares_one_budget_and_releases_the_writer_after_each_stall() {
+            use std::cell::RefCell;
+            use std::time::{Duration, Instant};
+
+            const DELAY: Duration = Duration::from_millis(80);
+            const BUDGET: Duration = Duration::from_secs(5);
+
+            struct NamingProbe {
+                replies: Rc<FakeRunner>,
+                observer: Connection,
+                stall: Option<usize>,
+                budgets: RefCell<Vec<Option<Duration>>>,
+                discovery_finished: std::cell::Cell<Option<Instant>>,
+            }
+
+            impl NamingProbe {
+                fn call(
+                    &self,
+                    argv: &[String],
+                    timeout: Option<Duration>,
+                ) -> Result<String, RunError> {
+                    let index = self.budgets.borrow().len();
+                    self.budgets.borrow_mut().push(timeout);
+                    let reply = self.replies.run(argv)?;
+                    assert_eq!(fleet_rows(&self.observer), (0, 0));
+                    if index < 2 {
+                        self.observer
+                            .execute_batch("BEGIN IMMEDIATE; ROLLBACK")
+                            .unwrap();
+                    } else {
+                        let error = self.observer.execute_batch("BEGIN IMMEDIATE").unwrap_err();
+                        assert_eq!(
+                            error.sqlite_error_code(),
+                            Some(rusqlite::ErrorCode::DatabaseBusy)
+                        );
+                        if index == 2
+                            && let Some(timeout) = timeout
+                        {
+                            assert!(
+                                timeout
+                                    >= BUDGET.saturating_sub(
+                                        self.discovery_finished.get().unwrap().elapsed()
+                                    )
+                            );
+                        }
+                    }
+                    if self.stall.is_none() && matches!(index, 1 | 2) {
+                        std::thread::sleep(DELAY);
+                    }
+                    if index == 1 {
+                        self.discovery_finished.set(Some(Instant::now()));
+                    }
+                    if self.stall == Some(index) {
+                        Err(RunError::Timeout)
+                    } else {
+                        Ok(reply)
+                    }
+                }
+            }
+
+            impl CommandRunner for NamingProbe {
+                fn binary_exists(&self, name: &str) -> bool {
+                    self.replies.binary_exists(name)
+                }
+                fn run(&self, argv: &[String]) -> Result<String, RunError> {
+                    self.call(argv, None)
+                }
+                fn run_for(&self, argv: &[String], timeout: Duration) -> Result<String, RunError> {
+                    self.call(argv, Some(timeout))
+                }
+            }
+
+            for stall in [Some(2), Some(3), Some(4), None] {
+                let (_dir, mut conn) = database();
+                let observer = Connection::open(conn.path().unwrap()).unwrap();
+                observer.busy_timeout(Duration::ZERO).unwrap();
+                let target = NamingTarget::new(MuxBackend::Herdr);
+                let launch = target.launch(&conn);
+                let replies = target.naming_replies("cafleet-1-0");
+                let probe = Rc::new(NamingProbe {
+                    replies,
+                    observer,
+                    stall,
+                    budgets: RefCell::default(),
+                    discovery_finished: Default::default(),
+                });
+                let result = create_with(&mut conn, request(), probe.clone(), &launch.table);
+                probe
+                    .observer
+                    .execute_batch("BEGIN IMMEDIATE; ROLLBACK")
+                    .unwrap();
+                let count = stall.map_or(5, |index| index + 1);
+                assert_eq!(
+                    probe.replies.run_argvs(),
+                    target.calls("cafleet-1-0")[..count],
+                    "stall {stall:?}"
+                );
+                match stall {
+                    Some(_) => {
+                        target.assert_diagnostic(&result.unwrap_err(), Some("timed out"));
+                        assert_eq!(fleet_rows(&probe.observer), (0, 0), "stall {stall:?}");
+                        let placements: i64 = probe
+                            .observer
+                            .query_row("SELECT COUNT(*) FROM member_placements", [], |row| {
+                                row.get(0)
+                            })
+                            .unwrap();
+                        assert_eq!(placements, 0, "stall {stall:?}");
+                        assert!(
+                            launch.session.binding(&probe.observer).unwrap().is_none(),
+                            "stall {stall:?}"
+                        );
+                    }
+                    None => assert_stored_placement(&probe.observer, &result.unwrap()),
+                }
+                let budgets = probe.budgets.borrow();
+                for (index, timeout) in budgets.iter().enumerate().skip(2) {
+                    let timeout = timeout.unwrap_or_else(|| {
+                        panic!("unbounded naming command {index}, stall {stall:?}")
+                    });
+                    let maximum = if stall.is_none() && index > 2 {
+                        BUDGET - DELAY
+                    } else {
+                        BUDGET
+                    };
+                    assert!(
+                        timeout <= maximum,
+                        "command {index}, stall {stall:?}: {timeout:?}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn naming_uses_the_allocated_fleet_id_and_leaves_existing_placements_unchanged() {
+            for backend in [MuxBackend::Tmux, MuxBackend::Herdr] {
+                let (_dir, mut conn) = database();
+                let (legacy, _) =
+                    crate::broker::fleets::test_support::create_fleet_fixture(&mut conn, "legacy");
+                let previous = crate::broker::fleets::director_placement(&conn, legacy).unwrap();
+                let target = NamingTarget::new(backend);
+                let launch = target.launch(&conn);
+                let runner = target.naming_replies("cafleet-2-0");
+                let fleet =
+                    create_with(&mut conn, request(), runner.clone(), &launch.table).unwrap();
+                assert_eq!(fleet.fleet_id, 2);
+                assert_eq!(
+                    director_placement(&fleet).mux_window_name.as_deref(),
+                    Some("cafleet-2-0")
+                );
+                assert_stored_placement(&conn, &fleet);
+                assert_eq!(
+                    crate::broker::fleets::director_placement(&conn, legacy).unwrap(),
+                    previous
+                );
+                assert_eq!(runner.run_argvs(), target.calls("cafleet-2-0"));
             }
         }
 
         #[test]
         fn rename_and_readback_command_failures_roll_back_and_stop_immediately() {
             for backend in [MuxBackend::Tmux, MuxBackend::Herdr] {
-                for (failed_call, cause) in [(1, "rename denied"), (2, "readback denied")] {
+                for (failed_call, cause) in [(3, "rename denied"), (4, "readback denied")] {
                     let (_dir, mut conn) = database();
                     let target = NamingTarget::new(backend);
                     let launch = target.launch(&conn);
-                    let runner = target.runner();
-                    if failed_call == 2 {
+                    let runner = target.verified_context();
+                    if failed_call == 4 {
                         runner.respond(Ok(target.renamed()));
                     }
                     runner.respond(Err(crate::multiplexer::RunError::Failed {
                         stderr: cause.into(),
                     }));
-                    let error = refused(&mut conn, &launch, runner.clone());
+                    let error = refused(&mut conn, request(), runner.clone(), &launch.table);
                     target.assert_diagnostic(&error, Some(cause));
                     assert_eq!(
                         runner.run_argvs(),
@@ -2840,14 +3042,14 @@ mod tests {
                     let (_dir, mut conn) = database();
                     let target = NamingTarget::new(backend);
                     let launch = target.launch(&conn);
-                    let runner = target.runner();
+                    let runner = target.verified_context();
                     runner.respond(Ok(target.renamed()));
                     runner.respond(Ok(target.name_reply(name)));
-                    let error = refused(&mut conn, &launch, runner.clone());
+                    let error = refused(&mut conn, request(), runner.clone(), &launch.table);
                     target.assert_diagnostic(&error, None);
                     assert_eq!(
                         runner.run_argvs(),
-                        target.calls("cafleet-1-0")[..2],
+                        target.calls("cafleet-1-0")[..4],
                         "{name:?}"
                     );
                 }
@@ -2885,11 +3087,11 @@ mod tests {
                     let (_dir, mut conn) = database();
                     let target = NamingTarget::new(backend);
                     let launch = target.launch(&conn);
-                    let runner = target.runner();
+                    let runner = target.verified_context();
                     runner.respond(Ok(target.renamed()));
                     runner.respond(Ok(target.name_reply("cafleet-1-0")));
                     runner.respond(reply);
-                    let error = refused(&mut conn, &launch, runner.clone());
+                    let error = refused(&mut conn, request(), runner.clone(), &launch.table);
                     let cause = if index == 4 {
                         "context denied"
                     } else {
@@ -2897,7 +3099,7 @@ mod tests {
                     };
                     target.assert_diagnostic(&error, Some(cause));
                     assert_eq!(runner.run_argvs(), target.calls("cafleet-1-0"));
-                    assert!(!launch.session.registered(&conn).unwrap(), "{error}");
+                    assert!(launch.session.binding(&conn).unwrap().is_none(), "{error}");
                 }
             }
         }
@@ -2906,7 +3108,6 @@ mod tests {
         fn registration_insert_failures_leave_the_applied_name_and_director_pane_in_place() {
             for backend in [MuxBackend::Tmux, MuxBackend::Herdr] {
                 for trigger in [
-                    "BEFORE INSERT ON director_sessions",
                     "BEFORE INSERT ON members",
                     "BEFORE INSERT ON member_placements",
                     "BEFORE UPDATE OF director_member_id ON fleets",
@@ -2915,13 +3116,13 @@ mod tests {
                     conn.execute_batch(&format!("CREATE TRIGGER fail_registration {trigger} BEGIN SELECT RAISE(ABORT, 'registration failure'); END;")).unwrap();
                     let target = NamingTarget::new(backend);
                     let launch = target.launch(&conn);
-                    let runner = target.runner();
+                    let runner = target.verified_context();
                     runner.respond(Ok(target.renamed()));
                     runner.respond(Ok(target.name_reply("cafleet-1-0")));
                     runner.respond(Ok(target.context()));
-                    let error = refused(&mut conn, &launch, runner.clone());
+                    let error = refused(&mut conn, request(), runner.clone(), &launch.table);
                     target.assert_diagnostic(&error, Some("registration failure"));
-                    assert_eq!(runner.run_argvs(), target.calls("cafleet-1-0"), "{trigger}");
+                    assert_eq!(runner.run_argvs(), target.calls("cafleet-1-0"));
                 }
             }
         }
@@ -2933,13 +3134,13 @@ mod tests {
                 conn.execute_batch("CREATE TRIGGER fail_registration BEFORE INSERT ON fleets BEGIN SELECT RAISE(ABORT, 'fleet insertion failure'); END;").unwrap();
                 let target = NamingTarget::new(backend);
                 let launch = target.launch(&conn);
-                let runner = target.runner();
-                let error = refused(&mut conn, &launch, runner.clone());
+                let runner = target.verified_context();
+                let error = refused(&mut conn, request(), runner.clone(), &launch.table);
                 assert!(
                     error.message().contains("fleet insertion failure"),
                     "{error}"
                 );
-                assert!(runner.run_argvs().is_empty());
+                assert_eq!(runner.run_argvs(), target.calls("cafleet-1-0")[..2]);
             }
         }
     }

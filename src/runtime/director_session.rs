@@ -1,3 +1,4 @@
+use super::io_error;
 use super::{ProcessIdentity, ProcessTable, TerminalSize, ensure, ensure_same_database, error};
 use crate::broker::{self, Placement};
 use crate::coding_agent::CodingAgent;
@@ -5,6 +6,10 @@ use crate::error::Result;
 use crate::multiplexer::{MultiplexerContext, caller};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Binding {
@@ -22,29 +27,31 @@ pub(crate) struct Sample {
     pub(crate) uncertain_message_id: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Session {
     id: String,
     database: Value,
     runner: ProcessIdentity,
-    executable: String,
-    native: ProcessIdentity,
-    native_executable: (u64, u64),
-    pub(crate) agent: CodingAgent,
+    native: std::cell::OnceCell<ProcessIdentity>,
+    agent: String,
     pub(crate) backend: String,
     pub(crate) server: String,
     pub(crate) context: MultiplexerContext,
 }
 
-fn executable_identity(pid: i64) -> Result<String> {
-    let (device, inode) = super::process::executable_identity(pid)?;
-    Ok(format!("{device}:{inode}"))
+fn executable_identity() -> Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(target_os = "linux")]
+    let path = std::path::PathBuf::from("/proc/self/exe");
+    #[cfg(not(target_os = "linux"))]
+    let path = std::env::current_exe().map_err(super::io_error)?;
+    let metadata = path.metadata().map_err(super::io_error)?;
+    Ok(format!("{}:{}", metadata.dev(), metadata.ino()))
 }
 
 impl Session {
-    pub(crate) fn new(
+    pub(super) fn insert(
         conn: &Connection,
-        child: &ProcessIdentity,
         agent: CodingAgent,
         backend: &str,
         server: String,
@@ -52,93 +59,89 @@ impl Session {
     ) -> Result<Self> {
         let database = broker::runtime::database_identity(conn)?;
         let runner = ProcessIdentity::current()?;
-        let executable = executable_identity(runner.pid)?;
-        let native_executable = super::process::executable_identity(child.pid)?;
-        ensure(
-            child.is_alive()?,
-            "native Director exited during registration",
+        let id = conn.query_row(
+            "INSERT INTO director_sessions(runner_pid,runner_started_at,database_identity,coding_agent,mux_backend,mux_server,mux_session,mux_window_id,mux_pane_id,executable_identity)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) RETURNING session_id",
+            params![runner.pid,runner.start_identity,database.to_string(),agent.name(),backend,server,context.session,context.window_id,context.pane_id,executable_identity()?],
+            |row| row.get(0),
         )?;
-        let id = conn.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?;
         Ok(Self {
             id,
             database,
             runner,
-            executable,
-            native: child.clone(),
-            native_executable,
-            agent,
+            native: std::cell::OnceCell::new(),
+            agent: agent.name().into(),
             backend: backend.into(),
             server,
             context,
         })
     }
 
-    pub(crate) fn insert_bound(&self, conn: &Connection, fleet_id: i64) -> Result<()> {
-        ensure(
-            !conn.is_autocommit(),
-            "Director registration requires a transaction",
-        )?;
+    pub(crate) fn publish_child(&self, conn: &Connection, child: &ProcessIdentity) -> Result<()> {
         ensure_same_database(conn, &self.database)?;
+        ensure(child.is_alive()?, "native Director exited during launch")?;
         let changed = conn.execute(
-            "INSERT INTO director_sessions(session_id,runner_pid,runner_started_at,executable_identity,native_pid,native_started_at,
-             database_identity,coding_agent,mux_backend,mux_server,mux_session,mux_window_id,mux_pane_id,fleet_id)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
-            params![
-                self.id, self.runner.pid, self.runner.start_identity, self.executable,
-                self.native.pid, self.native.start_identity, self.database.to_string(),
-                self.agent.name(), self.backend, self.server, self.context.session,
-                self.context.window_id, self.context.pane_id, fleet_id,
-            ],
+            "UPDATE director_sessions SET native_pid=?2,native_started_at=?3 WHERE session_id=?1 AND native_pid IS NULL",
+            params![self.id, child.pid, child.start_identity],
         )?;
-        ensure(
-            changed == 1,
-            "Director session must be inserted with the fleet",
-        )
+        ensure(changed == 1, "Director launch already published or missing")?;
+        self.native
+            .set(child.clone())
+            .map_err(|_| error("native Director already published"))
     }
 
-    pub(crate) fn registered(&self, conn: &Connection) -> Result<bool> {
-        ensure(
-            conn.is_autocommit(),
-            "Director registration outcome is unconfirmed: transaction still open",
-        )?;
-        ensure_same_database(conn, &self.database)?;
-        Ok(conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM director_sessions
-             WHERE session_id=?1 AND runner_pid=?2 AND runner_started_at=?3)",
-            params![self.id, self.runner.pid, self.runner.start_identity],
-            |row| row.get(0),
-        )?)
+    fn read(conn: &Connection, runner: &ProcessIdentity) -> Result<(Self, Option<i64>)> {
+        let (id, database, agent, backend, server, context, native, fleet_id, executable) = conn.query_row(
+            "SELECT session_id,database_identity,coding_agent,mux_backend,mux_server,mux_session,mux_window_id,mux_pane_id,native_pid,native_started_at,fleet_id,executable_identity
+             FROM director_sessions WHERE runner_pid=?1 AND runner_started_at=?2",
+            params![runner.pid,runner.start_identity],
+            |row| Ok((
+                row.get(0)?, row.get::<_,String>(1)?, row.get(2)?, row.get(3)?, row.get(4)?,
+                MultiplexerContext {session:row.get(5)?,window_id:row.get(6)?,pane_id:row.get(7)?},
+                match row.get::<_, Option<i64>>(8)? {
+                    Some(pid) => Some(ProcessIdentity {pid,start_identity:row.get(9)?}),
+                    None => None,
+                },
+                row.get(10)?,row.get::<_,String>(11)?,
+            )),
+        ).optional()?.ok_or_else(|| error("Director launch not found; select the same database as cafleet launch"))?;
+        if runner.pid != i64::from(std::process::id()) {
+            ensure(
+                executable_identity()? == executable,
+                "Director launch executable changed",
+            )?;
+        }
+        let database = serde_json::from_str(&database)
+            .map_err(|cause| error(format!("invalid Director database identity: {cause}")))?;
+        ensure_same_database(conn, &database)?;
+        Ok((
+            Self {
+                id,
+                database,
+                runner: runner.clone(),
+                native: match native {
+                    Some(child) => std::cell::OnceCell::from(child),
+                    None => std::cell::OnceCell::new(),
+                },
+                agent,
+                backend,
+                server,
+                context,
+            },
+            fleet_id,
+        ))
     }
 
     pub(crate) fn binding(&self, conn: &Connection) -> Result<Option<Binding>> {
-        ensure_same_database(conn, &self.database)?;
-        ensure(self.native.is_alive()?, "native Director exited")?;
         ensure(
-            super::process::executable_identity(self.native.pid)? == self.native_executable,
-            "native Director executable changed",
+            self.native
+                .get()
+                .ok_or_else(|| error("missing native Director"))?
+                .is_alive()?,
+            "native Director exited",
         )?;
-        ensure(
-            self.runner.is_alive()? && executable_identity(self.runner.pid)? == self.executable,
-            "Director launch identity changed",
-        )?;
-        let stored: Option<(Option<i64>, bool)> = conn.query_row(
-            "SELECT fleet_id,
-                    session_id=?3 AND executable_identity=?4 AND native_pid IS ?5 AND native_started_at IS ?6
-                    AND database_identity=?7 AND coding_agent=?8 AND mux_backend=?9 AND mux_server=?10
-                    AND mux_session=?11 AND mux_window_id=?12 AND mux_pane_id=?13
-             FROM director_sessions WHERE runner_pid=?1 AND runner_started_at=?2",
-            params![
-                self.runner.pid, self.runner.start_identity, self.id, self.executable,
-                self.native.pid, self.native.start_identity, self.database.to_string(),
-                self.agent.name(), self.backend, self.server, self.context.session,
-                self.context.window_id, self.context.pane_id,
-            ],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ).optional()?;
-        let Some((fleet, matches)) = stored else {
-            return Ok(None);
-        };
-        ensure(matches, "Director session identity changed")?;
+        let (session, fleet) = Self::read(conn, &self.runner)?;
+        ensure(self == &session, "Director session identity changed")?;
         let Some(fleet_id) = fleet else {
             return Ok(None);
         };
@@ -147,7 +150,7 @@ impl Session {
         ensure(
             placement.backend == self.backend
                 && placement.mux_server == self.server
-                && placement.coding_agent == self.agent.name()
+                && placement.coding_agent == self.agent
                 && placement.mux_session == self.context.session
                 && placement.mux_window_id.as_ref() == Some(&self.context.window_id)
                 && placement.mux_pane_id.as_ref() == Some(&self.context.pane_id),
@@ -186,8 +189,8 @@ impl Session {
     pub(crate) fn remove(&self, conn: &Connection) -> Result<()> {
         ensure_same_database(conn, &self.database)?;
         conn.execute(
-            "DELETE FROM director_sessions WHERE session_id=?1 AND runner_pid=?2 AND runner_started_at=?3",
-            params![self.id, self.runner.pid, self.runner.start_identity],
+            "DELETE FROM director_sessions WHERE session_id=?1",
+            [&self.id],
         )?;
         Ok(())
     }
@@ -226,64 +229,190 @@ pub(super) fn launch_ancestry(table: &dyn ProcessTable) -> Result<caller::Ancest
     Ok(ancestry)
 }
 
-pub(crate) fn launch_parent(
-    table: &dyn ProcessTable,
-    deadline: crate::time::Deadline,
-) -> Result<ProcessIdentity> {
-    let ancestry = caller::walk_from(table, table.own_pid(), Some(deadline));
-    let (runner, _) = registration_chain(&ancestry, table, deadline)?;
-    Ok(runner)
+fn request_name(runner: &ProcessIdentity) -> String {
+    format!(
+        "cafleet-{}-{}-{}",
+        nix::unistd::geteuid(),
+        runner.pid,
+        runner.start_identity
+    )
 }
 
-pub(super) fn registration_chain(
-    ancestry: &caller::Ancestry,
-    table: &dyn ProcessTable,
-    deadline: crate::time::Deadline,
-) -> Result<(ProcessIdentity, i64)> {
-    require_complete(ancestry)?;
-    deadline.remaining()?;
-    let launch = wrapper(ancestry, table)?;
-    let outside = caller::Ancestry {
-        entries: ancestry.entries[launch.unwrap_or(0)..].to_vec(),
-        end: caller::WalkEnd::Complete,
-    };
-    if let Some(shared) = caller::shared_server(&outside) {
-        return Err(error(format!(
-            "cafleet fleet create {}",
-            caller::shared_server_message(&shared)
-        )));
+pub(super) fn request_attachment(
+    runner: &ProcessIdentity,
+    agent: CodingAgent,
+    conn: &Connection,
+) -> Result<()> {
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    use std::os::fd::AsFd;
+    let dir = tempfile::Builder::new()
+        .prefix(&request_name(runner))
+        .rand_bytes(0)
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .map_err(io_error)?;
+    let listener = UnixListener::bind(dir.path().join("pty")).map_err(io_error)?;
+    let deadline = crate::time::Deadline::new();
+    super::process::signal_pid(runner.pid, nix::sys::signal::Signal::SIGURG)?;
+    let mut sockets = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
+    let timeout = PollTimeout::try_from(deadline.remaining()?).map_err(io_error)?;
+    ensure(
+        poll(&mut sockets, timeout).map_err(io_error)? > 0,
+        "PTY did not answer the registration request",
+    )?;
+    let (stream, _) = listener.accept().map_err(io_error)?;
+    stream
+        .set_read_timeout(Some(deadline.remaining()?))
+        .map_err(io_error)?;
+    serde_json::to_writer(
+        &stream,
+        &(agent.name(), broker::runtime::database_identity(conn)?),
+    )
+    .map_err(io_error)?;
+    stream
+        .shutdown(std::net::Shutdown::Write)
+        .map_err(io_error)?;
+    let mut reply = String::new();
+    stream
+        .take(8192)
+        .read_to_string(&mut reply)
+        .map_err(io_error)?;
+    match reply.as_str() {
+        "ok" => Ok(()),
+        "" => Err(error("PTY closed during registration")),
+        _ => Err(error(reply)),
     }
-    let index = launch.ok_or_else(|| error("cafleet fleet create requires a verified cafleet launch session. Start the Director with cafleet launch and retry from inside it."))?;
-    deadline.remaining()?;
-    let runner = ProcessIdentity::read(ancestry.entries[index].0)?
-        .ok_or_else(|| error("cafleet launch ancestor exited"))?;
-    Ok((runner, ancestry.entries[index - 1].0))
+}
+
+pub(super) fn receive_request(attach: impl FnOnce(CodingAgent, Value) -> Result<()>) -> Result<()> {
+    let dir = std::path::Path::new("/tmp").join(request_name(&ProcessIdentity::current()?));
+    super::private_metadata(&dir, nix::unistd::geteuid().as_raw(), 0o700, true)?;
+    let mut stream = UnixStream::connect(dir.join("pty")).map_err(io_error)?;
+    stream
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .map_err(io_error)?;
+    let (agent, database) = serde_json::from_reader((&stream).take(8192)).map_err(io_error)?;
+    match attach(agent, database) {
+        Ok(()) => stream.write_all(b"ok"),
+        Err(cause) => stream.write_all(cause.to_string().as_bytes()),
+    }
+    .map_err(io_error)
+}
+
+pub(crate) struct Registration {
+    pub(crate) session: Session,
+}
+
+impl Registration {
+    pub(crate) fn discover(
+        conn: &Connection,
+        ancestry: &caller::Ancestry,
+        table: &dyn ProcessTable,
+        agent: CodingAgent,
+    ) -> Result<Self> {
+        require_complete(ancestry)?;
+        let index = wrapper(ancestry, table)?.ok_or_else(|| {
+            error("cafleet fleet create requires a verified cafleet launch session. Start the Director with cafleet launch and retry from inside it.")
+        })?;
+        let pid = ancestry.entries[index].0;
+        let runner =
+            ProcessIdentity::read(pid)?.ok_or_else(|| error("cafleet launch ancestor exited"))?;
+        if runner.pid != i64::from(std::process::id()) {
+            request_attachment(&runner, agent, conn)?;
+        }
+        let (session, _) = Session::read(conn, &runner)?;
+        let native = session
+            .native
+            .get()
+            .ok_or_else(|| error("cafleet launch is still starting; retry fleet create"))?;
+        ensure(
+            session.agent == agent.name(),
+            "coding agent does not match cafleet launch",
+        )?;
+        ensure(
+            ancestry.entries[index - 1].0 == native.pid,
+            "caller is not descended from the native Director",
+        )?;
+        let outer = caller::Ancestry {
+            entries: ancestry.entries[index..].to_vec(),
+            end: caller::WalkEnd::Complete,
+        };
+        if let Some(shared) = caller::shared_server(&outer) {
+            return Err(error(format!(
+                "cafleet fleet create {}",
+                caller::shared_server_message(&shared)
+            )));
+        }
+        let result = Self { session };
+        result.require_unbound(conn)?;
+        Ok(result)
+    }
+
+    pub(crate) fn require_unbound(&self, conn: &Connection) -> Result<()> {
+        let (actual, fleet) = Session::read(conn, &self.session.runner)?;
+        ensure(
+            actual == self.session
+                && self.session.runner.is_alive()?
+                && self
+                    .session
+                    .native
+                    .get()
+                    .expect("native generation published")
+                    .is_alive()?,
+            "Director launch identity changed",
+        )?;
+        if let Some(id) = fleet {
+            let director = broker::require_live_fleet(conn, id)?.director_member_id;
+            return Err(error(format!(
+                "cafleet launch already bound to fleet {id} director={director}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn bind(&self, conn: &Connection, fleet_id: i64) -> Result<()> {
+        self.require_unbound(conn)?;
+        let changed = conn.execute(
+            "UPDATE director_sessions SET fleet_id=?2 WHERE session_id=?1 AND fleet_id IS NULL",
+            params![self.session.id, fleet_id],
+        )?;
+        ensure(
+            changed == 1,
+            "cafleet launch binding changed during registration",
+        )
+    }
 }
 
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
-    use crate::broker::fleets::test_support::register_fleet_fixture;
+    use crate::runtime::test_support::FixtureProcessTable;
     use std::cell::RefCell;
     use std::process::{Child, Command};
 
     pub(crate) struct Launch {
         pub(crate) session: Session,
+        pub(crate) table: FixtureProcessTable,
         child: RefCell<Child>,
     }
 
     impl Launch {
-        pub(crate) fn new(conn: &Connection) -> Self {
-            Self::at(
+        pub(crate) fn starting(conn: &Connection) -> Session {
+            Session::insert(
                 conn,
+                CodingAgent::Codex,
                 "tmux",
-                "/tmp/test.sock",
+                "/tmp/test.sock".into(),
                 MultiplexerContext {
                     session: "main".into(),
                     window_id: "@1".into(),
                     pane_id: "%5".into(),
                 },
             )
+            .unwrap()
+        }
+        pub(crate) fn new(conn: &Connection) -> Self {
+            Self::published(conn, Self::starting(conn))
         }
 
         pub(crate) fn at(
@@ -292,25 +421,35 @@ pub(crate) mod test_support {
             server: &str,
             context: MultiplexerContext,
         ) -> Self {
-            let mut child = Command::new("sleep").arg("60").spawn().unwrap();
-            let session = (|| {
-                let native = ProcessIdentity::read(i64::from(child.id()))?
-                    .expect("the test child is running");
-                Session::new(
-                    conn,
-                    &native,
-                    CodingAgent::Codex,
-                    backend,
-                    server.into(),
-                    context,
-                )
-            })();
-            if session.is_err() {
-                child.kill().unwrap();
-                child.wait().unwrap();
-            }
+            let session =
+                Session::insert(conn, CodingAgent::Codex, backend, server.into(), context).unwrap();
+            Self::published(conn, session)
+        }
+
+        fn published(conn: &Connection, session: Session) -> Self {
+            let child = Command::new("sleep").arg("60").spawn().unwrap();
+            let native = ProcessIdentity::read(i64::from(child.id()))
+                .unwrap()
+                .unwrap();
+            session.publish_child(conn, &native).unwrap();
+            let table = FixtureProcessTable::new(2_000_000)
+                .process(2_000_000, native.pid, &["cafleet", "fleet", "create"])
+                .process(native.pid, session.runner.pid, &["codex", "app-server"])
+                .process(
+                    session.runner.pid,
+                    1,
+                    &[
+                        "cafleet",
+                        "launch",
+                        "--database-url",
+                        "sqlite:////tmp/selected database",
+                        "--",
+                        "codex",
+                    ],
+                );
             Self {
-                session: session.unwrap(),
+                session,
+                table,
                 child: RefCell::new(child),
             }
         }
@@ -324,16 +463,23 @@ pub(crate) mod test_support {
         }
 
         pub(crate) fn bind(&self, conn: &mut Connection) -> Binding {
-            register_fleet_fixture(conn, "bound", |tx, fleet_id| {
-                self.session.insert_bound(tx, fleet_id)?;
+            let reg = Registration::discover(
+                conn,
+                &caller::walk(&self.table),
+                &self.table,
+                CodingAgent::Codex,
+            )
+            .unwrap();
+            broker::register_fleet(conn, "bound", |tx, fleet_id| {
+                reg.bind(tx, fleet_id)?;
                 Ok(broker::NewPlacement::director(
-                    self.session.backend.clone(),
-                    self.session.context.session.clone(),
+                    "tmux".into(),
+                    "main".into(),
                     "codex".into(),
                     self.session.server.clone(),
                     broker::PlacementPane {
-                        mux_window_id: self.session.context.window_id.clone(),
-                        mux_pane_id: self.session.context.pane_id.clone(),
+                        mux_window_id: "@1".into(),
+                        mux_pane_id: "%5".into(),
                         mux_window_name: "window".into(),
                     },
                 ))
@@ -354,7 +500,6 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::Launch;
     use super::*;
-    use crate::broker::fleets::test_support::register_fleet_fixture;
     use crate::db::test_support::initialized_file_conn;
     use crate::runtime::test_support::FixtureProcessTable;
 
@@ -388,16 +533,23 @@ mod tests {
     }
 
     #[test]
-    fn session_rejects_copied_and_replaced_files_even_with_the_same_instance() {
+    fn discovery_rejects_copied_and_replaced_files_even_with_the_same_instance() {
         let dir = tempfile::tempdir().unwrap();
-        let mut conn = initialized_file_conn(&dir);
+        let conn = initialized_file_conn(&dir);
         let launch = Launch::new(&conn);
-        launch.bind(&mut conn);
         let original = std::path::PathBuf::from(conn.path().unwrap());
         let copy = dir.path().join("copied.db");
         std::fs::copy(&original, &copy).unwrap();
         let prove_refusal = |db: &Connection| {
-            assert!(launch.session.registered(db).is_err());
+            assert!(
+                Registration::discover(
+                    db,
+                    &caller::walk(&launch.table),
+                    &launch.table,
+                    CodingAgent::Codex
+                )
+                .is_err()
+            );
             assert!(launch.session.binding(db).is_err());
         };
         prove_refusal(&Connection::open(&copy).unwrap());
@@ -407,83 +559,80 @@ mod tests {
     }
 
     #[test]
-    fn binding_rechecks_process_executable_database_and_placement_evidence() {
+    fn publication_fences_process_generations_and_detach_preserves_inbox() {
         let dir = tempfile::tempdir().unwrap();
         let mut conn = initialized_file_conn(&dir);
         let launch = Launch::new(&conn);
-        assert!(!launch.session.registered(&conn).unwrap());
-        let bound = launch.bind(&mut conn);
-        assert!(launch.session.registered(&conn).unwrap());
-        let session = launch.session.clone();
-        for change in [
-            "PRAGMA application_id=1128351289",
-            "UPDATE cafleet_database SET cafleet_version='different'",
-            "UPDATE director_sessions SET native_started_at='another-generation'",
-            "UPDATE director_sessions SET executable_identity='another-image'",
-            "UPDATE member_placements SET mux_pane_id='%6'",
-        ] {
-            let tx = conn.transaction().unwrap();
-            tx.execute_batch(change).unwrap();
-            assert!(session.binding(&tx).is_err(), "{change}");
-            tx.rollback().unwrap();
-        }
-        assert_eq!(session.binding(&conn).unwrap(), Some(bound));
-        launch.stop_native();
-        assert!(session.binding(&conn).is_err());
-        assert!(session.registered(&conn).unwrap());
-    }
-
-    #[test]
-    fn a_second_session_for_the_same_runner_cannot_publish_another_binding() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut conn = initialized_file_conn(&dir);
-        let launch = Launch::new(&conn);
-        let contender = Launch::new(&conn);
-        let bound = launch.bind(&mut conn);
-        let mut observer = Connection::open(conn.path().unwrap()).unwrap();
-        let failure = register_fleet_fixture(&mut observer, "contender", |tx, fleet_id| {
-            contender.session.insert_bound(tx, fleet_id)?;
-            panic!("the runner already has a bound session");
-        });
-        assert!(failure.is_err());
-        assert!(observer.is_autocommit());
-        assert!(!contender.session.registered(&observer).unwrap());
-        assert_eq!(launch.session.binding(&observer).unwrap(), Some(bound));
-        assert_eq!(broker::list_fleets(&observer).unwrap().len(), 1);
-    }
-
-    #[test]
-    fn deletion_and_generation_matched_cleanup_release_the_relay_and_preserve_the_inbox() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut conn = initialized_file_conn(&dir);
-        let launch = Launch::new(&conn);
+        assert!(launch.session.binding(&conn).unwrap().is_none());
         let bound = launch.bind(&mut conn);
         let retained =
             broker::send_message(&mut conn, bound.director_id, bound.director_id, "retained")
                 .unwrap();
+        for change in [
+            "PRAGMA application_id=1128351289",
+            "UPDATE cafleet_database SET cafleet_version='different'",
+        ] {
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(change).unwrap();
+            assert!(launch.session.binding(&tx).is_err());
+            tx.rollback().unwrap();
+        }
+        let tx = conn.transaction().unwrap();
+        tx.execute(
+            "UPDATE director_sessions SET native_started_at='another-generation'",
+            [],
+        )
+        .unwrap();
+        assert!(launch.session.binding(&tx).is_err());
+        tx.rollback().unwrap();
+        assert_eq!(launch.session.binding(&conn).unwrap(), Some(bound.clone()));
+        launch.session.remove(&conn).unwrap();
+        assert!(launch.session.binding(&conn).is_err());
+        assert_eq!(
+            broker::get_message(&conn, retained.message_id).unwrap(),
+            retained
+        );
+        assert_eq!(
+            broker::require_live_fleet(&conn, bound.fleet_id)
+                .unwrap()
+                .director_member_id,
+            bound.director_id
+        );
+    }
+
+    #[test]
+    fn competing_registration_rechecks_the_binding_under_the_writer_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = initialized_file_conn(&dir);
+        let launch = Launch::new(&conn);
+        let mut other = Connection::open(conn.path().unwrap()).unwrap();
+        let contender = Registration::discover(
+            &other,
+            &caller::walk(&launch.table),
+            &launch.table,
+            CodingAgent::Codex,
+        )
+        .unwrap();
+        let bound = launch.bind(&mut conn);
+        let conflict = broker::register_fleet(&mut other, "contender", |tx, _| {
+            contender.require_unbound(tx)?;
+            panic!("another fleet cannot be named")
+        })
+        .unwrap_err();
+        assert!(conflict.to_string().contains(&format!(
+            "fleet {} director={}",
+            bound.fleet_id, bound.director_id
+        )));
+        assert_eq!(broker::list_fleets(&other).unwrap().len(), 1);
         let tx = conn.transaction().unwrap();
         broker::delete_fleet_rows(&tx, bound.fleet_id).unwrap();
         assert!(launch.session.binding(&tx).unwrap().is_none());
         tx.rollback().unwrap();
         assert_eq!(launch.session.binding(&conn).unwrap(), Some(bound.clone()));
-
         let tx = conn.transaction().unwrap();
         broker::delete_fleet_rows(&tx, bound.fleet_id).unwrap();
         tx.commit().unwrap();
         assert!(launch.session.binding(&conn).unwrap().is_none());
-        assert!(launch.session.registered(&conn).unwrap());
-        launch.session.remove(&conn).unwrap();
-        assert!(!launch.session.registered(&conn).unwrap());
-
-        let replacement = Launch::new(&conn);
-        let rebound = replacement.bind(&mut conn);
-        assert_ne!(rebound.fleet_id, bound.fleet_id);
-        launch.session.remove(&conn).unwrap();
-        assert!(!launch.session.registered(&conn).unwrap());
-        assert_eq!(replacement.session.binding(&conn).unwrap(), Some(rebound));
-        assert_eq!(
-            broker::get_message(&conn, retained.message_id).unwrap(),
-            retained
-        );
+        assert_ne!(launch.bind(&mut conn).fleet_id, bound.fleet_id);
     }
 }

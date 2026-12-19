@@ -95,37 +95,6 @@ fn run_args(args: impl IntoIterator<Item = OsString>) -> Result<(), CafleetError
             )?;
             std::process::exit(code)
         }
-        Command::Fleet(fleet::FleetCommand::Create {
-            name,
-            coding_agent,
-            json,
-        }) => {
-            let deadline = crate::time::Deadline::new();
-            let created = crate::runtime::registration::register(
-                args.database_url,
-                &name,
-                coding_agent,
-                &crate::runtime::SystemProcessTable,
-                deadline,
-            )?;
-            emit(
-                json,
-                || {
-                    serde_json::json!({
-                        "fleet_id": created.fleet_id,
-                        "name": name,
-                        "created_at": created.created_at,
-                        "director": created.director,
-                    })
-                },
-                || {
-                    format!(
-                        "{} director={}",
-                        created.fleet_id, created.director_member_id
-                    )
-                },
-            )
-        }
         command => dispatch(&Settings::new(args.database_url)?, command),
     }
 }
@@ -227,9 +196,6 @@ fn dispatch(settings: &Settings, command: Command) -> Result<(), CafleetError> {
     let director = director_only(&command);
     match command {
         Command::Launch { .. } => unreachable!("launch dispatches before database settings"),
-        Command::Fleet(fleet::FleetCommand::Create { .. }) => {
-            unreachable!("fleet create dispatches through the registration channel")
-        }
         Command::Setup(cmd) => setup::run(settings, cmd),
         Command::Doctor(cmd) => setup::doctor(settings, cmd),
         Command::MemberRun { descriptor } => {

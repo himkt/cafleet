@@ -44,14 +44,15 @@ impl SignalGuards {
     pub(super) fn new(terminate: Arc<AtomicBool>, resize: Arc<AtomicBool>) -> Result<Self> {
         let mut guard = Self { ids: Vec::new() };
         for signal in [nix::libc::SIGTERM, nix::libc::SIGINT, nix::libc::SIGHUP] {
-            guard
-                .ids
-                .push(signal_hook::flag::register(signal, terminate.clone()).map_err(io_error)?);
+            guard.register(signal, terminate.clone())?;
         }
-        guard
-            .ids
-            .push(signal_hook::flag::register(nix::libc::SIGWINCH, resize).map_err(io_error)?);
+        guard.register(nix::libc::SIGWINCH, resize)?;
         Ok(guard)
+    }
+    pub(super) fn register(&mut self, signal: i32, flag: Arc<AtomicBool>) -> Result<()> {
+        self.ids
+            .push(signal_hook::flag::register(signal, flag).map_err(io_error)?);
+        Ok(())
     }
 }
 impl Drop for SignalGuards {

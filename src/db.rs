@@ -1,5 +1,4 @@
 mod wal_preflight;
-pub(crate) use wal_preflight::database_file_moved;
 
 use crate::error::CafleetError;
 use crate::time::Deadline;

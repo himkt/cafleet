@@ -59,15 +59,8 @@ pub(crate) enum Verification {
 }
 
 pub(crate) fn walk(table: &dyn ProcessTable) -> Ancestry {
-    walk_from(table, table.own_pid(), None)
-}
-
-pub(crate) fn walk_from(
-    table: &dyn ProcessTable,
-    mut pid: i64,
-    deadline: Option<crate::time::Deadline>,
-) -> Ancestry {
     let mut entries: Vec<(i64, Vec<String>)> = Vec::new();
+    let mut pid = table.own_pid();
     let end = loop {
         if pid == 1 {
             break WalkEnd::Complete;
@@ -76,14 +69,7 @@ pub(crate) fn walk_from(
             let (last, _) = entries.last().expect("a capped walk has recorded entries");
             break WalkEnd::Stopped { pid: *last };
         }
-        if let Some(limit) = deadline
-            && let Err(cause) = limit.remaining()
-        {
-            break WalkEnd::Unreadable {
-                cause: cause.to_string(),
-            };
-        }
-        match table.entry(pid, deadline) {
+        match table.entry(pid) {
             Err(error) => {
                 break WalkEnd::Unreadable {
                     cause: error.to_string(),
@@ -152,14 +138,12 @@ pub(crate) fn verified_launch_pane(
     table: &dyn ProcessTable,
     ancestry: &Ancestry,
 ) -> Result<(CallerMux, String), CafleetError> {
-    let refusal = |body| CafleetError::App(format!("cafleet fleet create {body}"));
+    let refusal = |body| CafleetError::App(format!("cafleet launch {body}"));
     if let Some(shared) = shared_server(ancestry) {
         return Err(refusal(shared_server_message(&shared)));
     }
     let backend = MuxBackend::detect(lookup(env)).map_err(|_| {
-        CafleetError::App(
-            "cafleet fleet create requires a relay inside a tmux or herdr session".into(),
-        )
+        CafleetError::App("cafleet launch must be run inside a tmux or herdr session".into())
     })?;
     let pane = env_pane(backend, env).ok_or_else(|| refusal(unset_message(backend)))?;
     let server = caller_server(backend, lookup(env), runner.as_ref())?;

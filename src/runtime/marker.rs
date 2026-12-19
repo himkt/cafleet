@@ -75,7 +75,8 @@ pub(super) struct Marker {
 }
 
 struct Staged {
-    message: Option<(i64, i64)>,
+    message_id: i64,
+    sender_id: i64,
     framing: LiteralFraming,
     phase: SlotPhase,
     chat_proof: Option<Arc<()>>,
@@ -110,10 +111,7 @@ impl Staged {
         }
         match self.phase {
             SlotPhase::AwaitingEnter if !editor.text.is_empty() => {
-                let (id, sender) = self
-                    .message
-                    .expect("only an attached message can await Enter");
-                let header = notification_header(id, sender);
+                let header = notification_header(self.message_id, self.sender_id);
                 if editor.text.starts_with(&header) {
                     Some(Candidate::LeadingHeader)
                 } else if editor.complete || !header.starts_with(&editor.text) {
@@ -141,7 +139,7 @@ impl Marker {
     }
 
     pub(super) fn message_id(&self) -> Option<i64> {
-        self.staged.as_ref()?.message.map(|(id, _)| id)
+        self.staged.as_ref().map(|draft| draft.message_id)
     }
 
     pub(super) fn busy(&self) -> bool {
@@ -200,7 +198,8 @@ impl Marker {
         let chat_proof = Arc::new(());
         transport.verify_preview_chat(transport.screen_seq(), &chat_proof);
         self.staged = Some(Staged {
-            message: Some((message_id, sender_id)),
+            message_id,
+            sender_id,
             framing,
             phase,
             chat_proof: Some(chat_proof),
@@ -211,13 +210,6 @@ impl Marker {
             quiet: None,
             attempts: 0,
         });
-    }
-
-    pub(super) fn detach(&mut self) {
-        self.cancel();
-        if let Some(draft) = self.staged.as_mut() {
-            draft.message = None;
-        }
     }
 
     pub(super) fn cancel(&mut self) {

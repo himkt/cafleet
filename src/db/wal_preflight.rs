@@ -305,10 +305,6 @@ fn optional_stamp(path: &Path) -> io::Result<Option<FileStamp>> {
     }
 }
 
-pub(crate) fn database_file_moved(connection: &Connection) -> Result<bool, CafleetError> {
-    DatabaseFile::for_connection(connection)?.has_moved()
-}
-
 // Reopening and closing the database inode outside SQLite would release this process's POSIX
 // database locks. Reading through the VFS keeps file ownership and close sequencing in SQLite.
 struct DatabaseFile<'a> {

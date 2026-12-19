@@ -293,14 +293,14 @@ enum DirectorCoverage {
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum DirectorFrontend {
+enum DirectorFrontend {
     Claude,
     CodexNoDaemon,
     OpencodeMiniStandalone,
 }
 
 impl DirectorFrontend {
-    pub(super) fn backend(self) -> CodingAgent {
+    fn backend(self) -> CodingAgent {
         match self {
             Self::Claude => CodingAgent::Claude,
             Self::CodexNoDaemon => CodingAgent::Codex,
@@ -1821,7 +1821,6 @@ impl ComposerText {
 
 #[derive(Clone)]
 pub(crate) struct DirectorPty {
-    frontend: DirectorFrontend,
     composer_locator: DirectorComposerLocator,
     native_versions: Vec<crate::coding_agent::NativeVersion>,
     rule_ids: Vec<String>,
@@ -1848,15 +1847,6 @@ impl DirectorComposerLocator {
 }
 
 impl DirectorPty {
-    pub(super) fn frontend(&self) -> DirectorFrontend {
-        self.frontend
-    }
-
-    pub(super) fn supports_version(&self, version: &str) -> bool {
-        crate::coding_agent::NativeVersion::parse(version)
-            .is_some_and(|version| self.native_versions.contains(&version))
-    }
-
     pub(crate) fn composer_locator(&self) -> DirectorComposerLocator {
         self.composer_locator
     }
@@ -2745,7 +2735,6 @@ fn director_pty(
         "Director PTY requires a prompt submission plan",
     )?;
     Ok(DirectorPty {
-        frontend: raw.frontend,
         composer_locator: raw.composer_locator,
         native_versions: raw.native_versions,
         rule_ids: raw.rule_ids.0,
@@ -2821,9 +2810,11 @@ impl ProfileCatalog {
         backend: CodingAgent,
         native_version: &str,
     ) -> Option<&DirectorPty> {
+        let version = crate::coding_agent::NativeVersion::parse(native_version)?;
         let capability = self.profile(backend)?.director_pty.as_ref()?;
         capability
-            .supports_version(native_version)
+            .native_versions
+            .contains(&version)
             .then_some(capability)
     }
 

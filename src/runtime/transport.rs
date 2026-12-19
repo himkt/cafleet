@@ -592,14 +592,8 @@ impl Transport {
 
     pub(super) fn set_preview_submit(&mut self, key: &[u8]) {
         assert!(!key.is_empty());
-        if self.manual_submit.key == key {
-            return;
-        }
+        assert!(self.manual_submit.key.is_empty());
         self.manual_submit.key = key.to_vec();
-        self.manual_submit.prefix.clear();
-        self.pending_submits.clear();
-        self.verified_manual_submit = None;
-        self.preview_chat.take();
     }
 
     pub(super) fn manual_submit_generation(&self) -> u64 {
@@ -2514,48 +2508,6 @@ mod tests {
             assert_eq!(transport.manual_input_pending(), pending, "{chunk:?}");
             assert_eq!(transport.manual_submit_generation(), submits, "{chunk:?}");
         }
-    }
-
-    #[test]
-    fn preview_submit_configuration_preserves_live_manual_input_classification() {
-        let mut transport = transport();
-        let mut pty = FakePty::new(b"", 64);
-        let mut human = FakeInput::new(b"typed\r", 64);
-        one_tick(&mut transport, &mut human, &mut pty);
-        assert_eq!(transport.human_generation(), 6);
-        assert_eq!(transport.manual_submit_generation(), 0);
-
-        transport.set_preview_submit(b"abx");
-        human.chunks.push_back(b"abxab\x1b[1;3".to_vec());
-        one_tick(&mut transport, &mut human, &mut pty);
-        assert_eq!(transport.manual_submit_generation(), 1);
-        assert_eq!(transport.human_generation(), 11);
-        assert!(transport.manual_input_pending());
-        let editor_generation = transport.editor_input_generation();
-
-        transport.set_preview_submit(b"aby");
-        assert!(transport.manual_input_pending());
-        human.chunks.push_back(b"R".to_vec());
-        one_tick(&mut transport, &mut human, &mut pty);
-        assert_eq!(transport.human_generation(), 11);
-        assert_eq!(transport.editor_input_generation(), editor_generation);
-        assert!(!transport.manual_input_pending());
-
-        let cases = [
-            ("suffix of the previous key prefix", "y", 1),
-            ("previous key", "abx", 1),
-            ("paste containing the new key", "\x1b[200~aby\x1b[201~", 1),
-            ("new key", "aby", 2),
-        ];
-        for (name, input, submits) in cases {
-            human.chunks.push_back(input.as_bytes().to_vec());
-            one_tick(&mut transport, &mut human, &mut pty);
-            assert_eq!(transport.manual_submit_generation(), submits, "{name}");
-        }
-        assert_eq!(
-            pty.written,
-            b"typed\rabxab\x1b[1;3Ryabx\x1b[200~aby\x1b[201~aby"
-        );
     }
 
     #[test]
