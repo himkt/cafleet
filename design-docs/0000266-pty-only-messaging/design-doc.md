@@ -87,15 +87,34 @@ Link the Director page to the subsection. Use its published URL in installed ski
 
 The release build used a private binary, setup directories, installed assets and non-default SQLite file per run. Native clients used existing sign-in. OpenCode used its native data directory and the candidate plugin in a separate configuration directory. No installation targeted the working fleet. The candidate rejected the previous application ID with the current release marker without changing the file. The documented SQLite query returned only the latest 20 metadata rows for the selected recipient, including tied timestamps.
 
-| Backend and role | Eligible | Evidence |
-|---|---|---|
-| Codex 0.177.3 Director | Yes | Native goal controls. The no-daemon frontend bound on tmux 3.8 and herdr 0.9.5. Refreshed the 12×80 and 12×120 idle and one-line herdr screens. |
-| Codex 0.177.3 Member | Yes | Default `approve-for-me` on both multiplexers. Member 2 sent message 1, ran the local echo probe and returned to the editor. |
-| OpenCode 2.4.5 Director | Yes | Standalone mini with `opencode-go/gpt-6-luna` on both multiplexers. The goal extension completed the live objective. Refreshed the 39×120 tmux post-turn preview. |
-| OpenCode 2.4.5 Member | Yes | Default `cafleet-ask` on herdr. The runner detected separate visible requests for `/bin/echo probe-ok`. Request-bound denial interrupted the first turn. Approval on a fresh request produced `probe-ok`. |
+| Role | Requirement | Source | Eligible | Evidence |
+|---|---|---|---|---|
+| Codex Director | Goal | Native | Yes | Codex 0.177.3 thread goal controls, also used by the implementation host. |
+| Codex Director | PTY delivery | `director_pty` | Yes | No-daemon frontend on tmux 3.8 and herdr 0.9.5. Refreshed 12×80 and 12×120 idle and one-line herdr captures. |
+| Codex Director | Verdict | — | Yes | Goal and PTY checks passed. Delivery can wait for streaming to finish. |
+| Codex Member | Verdict | Bundled Codex profile | Yes | Default `approve-for-me` on both multiplexers. Member 2 sent message 1, ran the local echo and returned to its editor. In separate runs a private forbidden prefix for a harmless echo produced denial reports to Director 1 on both multiplexers. |
+| OpenCode Director | Goal | Extension | Yes | OpenCode 2.4.5 mini standalone with `opencode-go/gpt-6-luna`. Live lifecycle and persistence results below. |
+| OpenCode Director | PTY delivery | `director_pty` | Yes | Exact-version delivery on both multiplexers. Refreshed the 39×120 tmux post-turn preview. |
+| OpenCode Director | Verdict | — | Yes | Goal and PTY checks passed. |
+| OpenCode Member | Verdict | Bundled OpenCode profile | Yes | With default `cafleet-ask` on herdr, separate requests for `/bin/echo probe-ok` produced a submitted denial and a submitted approval. The first turn ended with `Step interrupted` and the second produced `probe-ok`. |
 
 Each Director probe refused direct registration and bound fleet 1 to Director 1 inside the wrapper. The tmux pane was 39×120 and the herdr pane layout measured 45×124. Self-send 1 stayed queued behind a draft and became sent after clearing. Message 2 carried 4,837 Unicode scalars. The editor displayed the ID-based fetch notice. Repeated JSON reads with the explicit URL preserved the complete body and state. Text output truncated after 200 scalars. The roster reported both directions of activity.
 
 The PTY harness verified zero-byte retry, short writes, marker release and no further writes on a fenced PTY after storage recovery. Catalog replay, Rust tests, lint and documentation build passed. The backend verdicts and coverage limits in SPEC and the installed overlay remain applicable.
+
+### Additional native checks on 2026-12-19
+
+After implementing 0000267, the private release probes used the explicit selectors. An input recorder between the PTY and native client recorded framing and submit bytes. On both multiplexers a repeated registration left one binding. With a Member in the adjacent pane, the tmux Director measured 39×120 and herdr reported 43×120 for Codex and 43×119 for OpenCode. Each disposable fleet used Director 1 and Member 2.
+
+- IDs 1–3 queued behind a draft and reached the native client in FIFO order. The Codex model picker held ID 4. Separate fresh runs held ID 1 in the Codex resume picker and the OpenCode command palette until dismissal.
+- During streaming, Codex held ID 5, finished with `STREAMDONE`, received the bracketed payload and replied `BUSYACK`. Input traces on both multiplexers showed `ESC [ 200 ~` and `ESC [ 201 ~` framing with no standalone Escape during that turn. Separate Codex runs held ID 2 across a split human paste until the draft cleared. OpenCode showed pending input during the busy turn.
+- Editing staged ID 6 kept its state at `sent` and withheld Enter. After resize, the Director rows of `doctor` reported ready at 33×112 on tmux and 40×113 or 40×112 on herdr. The observer shell ran outside the multiplexer, so its own caller check was unavailable.
+- ID 7 stayed queued across deletion of the last ordinary Member. Clearing the draft delivered it ahead of exit notice 8. The native transcript showed `LAST`. After wrapper exit, `message show 7 --json` returned the original sender, body and sent timestamp.
+
+### Member coverage and provenance
+
+The Codex default uses automatic review. No interactive permission form appeared under this policy. The private rule exercised refusal routing independently of the automatic reviewer's decisions. The older automatic-review cases in [0000197](../0000197-member-auto-approval-modes/design-doc.md) and the explicit on-request dialog cases in [0000259](../0000259-composer-detection-and-submit-verification/design-doc.md) remain separate evidence. This run makes no new claim about an escalated form or an unavailable reviewer.
+
+On tmux with OpenCode 2.4.5, the 39-row Member pane exposed a visible request with both decisions at widths 36, 37 and 60. Request-bound approval at 37 and 60 produced `probe-ok`. Denial at 36 produced `Step interrupted`. At 35 columns the native prompt appeared with wrapped choices and no interaction event. The successful runs waited for the request itself after earlier attempts waited for a separate readiness message. These targeted checks supplement full runner acceptance on herdr. Wrapped and clipped command limits retain the [0000205 evidence](../0000205-opencode-narrow-pane-permission-forms/design-doc.md) and bundled fixture replay. A clipped command needs manual handling. A separate narrow Codex run at 39×59 held the second queued row after the first reply. The wider FIFO evidence above applies to the recorded layouts.
 
 The OpenCode extension trial on tmux kept the original fleet available and supplied the Director ID and database URL to the goal tools. After setting and pausing a goal, `/compact` and a restart with `--continue` preserved the paused state and objective. Resuming reached `complete`, and clearing returned `null`. An earlier trial that deleted the fleet before the status call returned a missing-member diagnostic.
