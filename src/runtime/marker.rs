@@ -1,5 +1,6 @@
 use super::{PtyIo, Result, ScreenSnapshot, Transport, ensure, error, io_error, nap_until};
 use crate::coding_agent::catalog::LiteralFraming;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const QUIET: Duration = Duration::from_secs(1);
@@ -29,8 +30,14 @@ impl Activity {
 struct Cursor {
     rows: u16,
     cols: u16,
-    position: (u16, u16),
+    position: Option<(u16, u16)>,
     alternate: Option<bool>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Candidate {
+    Exact,
+    Empty,
 }
 
 pub(super) struct Marker {
@@ -44,10 +51,13 @@ struct Staged {
     framing: LiteralFraming,
     armed: bool,
     can_release: bool,
-    verified_chat_seq: Option<u64>,
+    chat_proof: Option<Arc<()>>,
     after_output: u64,
+    submit_at_stage: u64,
     activity: Activity,
-    quiet: Option<(Cursor, Instant)>,
+    recovering: bool,
+    observation_gap_count: Option<u64>,
+    quiet: Option<(Candidate, Cursor, Instant)>,
     attempts: u8,
 }
 
@@ -85,15 +95,20 @@ impl Marker {
         framing: LiteralFraming,
     ) {
         assert!(!self.busy(), "message would overlap an occupied editor");
+        let chat_proof = Arc::new(());
+        transport.verify_preview_chat(transport.screen_seq(), &chat_proof);
         self.staged = Some(Staged {
             message_id,
             literal: literal.into(),
             framing,
             armed: true,
             can_release: false,
-            verified_chat_seq: Some(transport.screen_seq()),
+            chat_proof: Some(chat_proof),
             after_output: transport.screen_seq(),
+            submit_at_stage: transport.manual_submit_generation(),
             activity: Activity::read(transport),
+            recovering: false,
+            observation_gap_count: None,
             quiet: None,
             attempts: 0,
         });
@@ -108,7 +123,52 @@ impl Marker {
 
     pub(super) fn reset_quiet(&mut self) {
         if let Some(draft) = self.staged.as_mut() {
-            draft.verified_chat_seq = None;
+            draft.quiet = None;
+            draft.chat_proof = None;
+        }
+    }
+
+    pub(super) fn track_observation_gaps(&mut self, count: u64) {
+        if let Some(draft) = self.staged.as_mut()
+            && draft
+                .observation_gap_count
+                .replace(count)
+                .is_some_and(|previous| previous != count)
+        {
+            self.reset_quiet();
+        }
+    }
+
+    pub(super) fn track(&mut self, transport: &Transport) {
+        let Some(draft) = self.staged.as_mut() else {
+            return;
+        };
+        if let Some((submit, boundary)) = transport.verified_manual_submit()
+            && submit > draft.submit_at_stage
+        {
+            draft.can_release = true;
+            draft.after_output = draft.after_output.max(boundary);
+        }
+        let activity = Activity::read(transport);
+        if draft.activity != activity {
+            draft.quiet = None;
+            if draft.activity.editor != activity.editor || draft.activity.submit != activity.submit
+            {
+                draft.armed = false;
+            }
+            if draft.activity.resize != activity.resize {
+                draft.recovering = true;
+                draft.after_output = draft.after_output.max(activity.resize);
+            }
+            draft.activity = activity;
+        }
+        if transport.manual_input_pending() || !transport.preview_screen_current() {
+            draft.quiet = None;
+        }
+        if !transport.observation_complete()
+            || (draft.framing == LiteralFraming::BracketedPaste && !transport.bracketed_paste())
+        {
+            draft.chat_proof = None;
             draft.quiet = None;
         }
     }
@@ -144,67 +204,71 @@ impl Marker {
         screen: &ScreenSnapshot,
         text: Option<&str>,
     ) -> bool {
+        self.track(transport);
         let Some(draft) = self.staged.as_mut() else {
             return false;
         };
-        let activity = Activity::read(transport);
-        if draft.activity != activity {
-            draft.quiet = None;
-            if draft.activity.editor != activity.editor || draft.activity.submit != activity.submit
-            {
-                draft.armed = false;
-            }
-            if draft.activity.submit != activity.submit
-                && text.is_some()
-                && draft.verified_chat_seq.is_some()
-                && draft.verified_chat_seq == transport.manual_output_boundary()
-            {
-                draft.can_release = true;
-            }
-            draft.activity = activity;
+        if transport.manual_input_pending() {
+            return false;
         }
-        let Some(text) = text
-            .filter(|_| !transport.manual_input_pending() && transport.preview_screen_current())
-        else {
-            draft.verified_chat_seq = None;
+        let Some(text) = text.filter(|_| {
+            transport.preview_screen_current()
+                && transport.observation_complete()
+                && (draft.framing != LiteralFraming::BracketedPaste || transport.bracketed_paste())
+        }) else {
+            draft.chat_proof = None;
             draft.quiet = None;
             return false;
         };
-        draft.verified_chat_seq = Some(screen.screen_seq);
+        let chat_proof = draft.chat_proof.get_or_insert_with(|| Arc::new(()));
+        transport.verify_preview_chat(screen.screen_seq, chat_proof);
         if screen.screen_seq <= draft.after_output {
             return false;
         }
-        if text.is_empty() {
-            draft.quiet = None;
-            if draft.can_release {
+        let candidate = if text == draft.literal {
+            draft.can_release = true;
+            Candidate::Exact
+        } else if text.is_empty() && draft.can_release {
+            if !draft.recovering {
                 self.staged = None;
+                return false;
             }
-            return false;
-        }
-        draft.can_release = true;
-        if draft.literal != text {
-            if !draft.literal.starts_with(text) {
-                draft.armed = false;
+            Candidate::Empty
+        } else {
+            if !draft.recovering && !text.is_empty() {
+                draft.can_release = true;
+                if !draft.literal.starts_with(text) {
+                    draft.armed = false;
+                }
             }
-            draft.quiet = None;
-            return false;
-        }
-        let Some(position) = screen.cursor.filter(|_| draft.armed) else {
             draft.quiet = None;
             return false;
         };
+        if candidate == Candidate::Exact && screen.cursor.is_none() {
+            draft.quiet = None;
+            return false;
+        }
         let cursor = Cursor {
             rows: screen.rows,
             cols: screen.cols,
-            position,
+            position: screen.cursor,
             alternate: screen.alternate_screen,
         };
-        if let Some((previous, since)) = &draft.quiet
-            && *previous == cursor
+        if let Some((previous_candidate, previous_cursor, since)) = &draft.quiet
+            && *previous_candidate == candidate
+            && *previous_cursor == cursor
         {
-            return now.duration_since(*since) >= QUIET;
+            if now.duration_since(*since) < QUIET {
+                return false;
+            }
+            if candidate == Candidate::Empty {
+                self.staged = None;
+                return false;
+            }
+            draft.recovering = false;
+            return draft.armed;
         }
-        draft.quiet = Some((cursor, now));
+        draft.quiet = Some((candidate, cursor, now));
         false
     }
 }
@@ -289,16 +353,31 @@ mod tests {
                 .unwrap();
         }
 
+        fn stage(&mut self) {
+            self.marker
+                .stage(42, LITERAL, &self.io, LiteralFraming::Plain);
+        }
+
+        fn resize(&mut self, cols: u16) {
+            self.io
+                .resize(&mut FakePty::new(b"", 128), TerminalSize { rows: 20, cols })
+                .unwrap();
+        }
+
         fn manual_enter(&mut self) {
+            self.forward(b"\r", &mut FakePty::new(b"", 128));
+            assert_eq!(self.io.manual_submit_generation(), 1);
+        }
+
+        fn forward(&mut self, bytes: &[u8], pty: &mut FakePty) {
             self.io
                 .tick(
-                    &mut FakeInput::new(b"\r", 128),
-                    &mut FakePty::new(b"", 128),
+                    &mut FakeInput::new(bytes, 128),
+                    pty,
                     &mut FakeDisplay::default(),
                     &mut Observer::default(),
                 )
                 .unwrap();
-            assert_eq!(self.io.manual_submit_generation(), 1);
         }
 
         fn observe(&mut self, text: Option<&str>, millis: u64) -> bool {
@@ -389,6 +468,186 @@ mod tests {
             editor.paint();
             assert!(!editor.observe(Some(""), 0), "{name}");
             assert_eq!(editor.marker.busy(), !verify_chat, "{name}");
+        }
+    }
+
+    #[test]
+    fn resize_ambiguity_holds_ownership_until_the_restored_draft_is_quiet() {
+        let mut editor = Editor::new();
+        editor.stage();
+        editor.paint();
+        assert!(!editor.observe(Some(LITERAL), 0));
+        editor.resize(65);
+        editor.paint();
+        assert!(!editor.observe(Some("clipped non-prefix"), 900));
+        assert!(!editor.observe(Some("clipped non-prefix"), 60_000));
+        assert!(editor.marker.busy());
+        editor.paint();
+        assert!(!editor.observe(Some(""), 0));
+        assert!(!editor.observe(Some(""), 999));
+        assert!(editor.marker.busy());
+        editor.paint();
+        assert!(!editor.observe(Some(LITERAL), 0));
+        assert!(!editor.observe(Some(LITERAL), 999));
+        editor.resize(80);
+        assert!(!editor.observe(Some(LITERAL), 1));
+        editor.paint();
+        assert!(!editor.observe(Some(LITERAL), 0));
+        assert!(!editor.observe(Some(LITERAL), 999));
+        assert!(editor.observe(Some(LITERAL), 1));
+        editor.marker.attempt(&editor.io, false);
+        assert!(!editor.observe(Some(""), 1000));
+        assert!(editor.marker.busy());
+        editor.paint();
+        assert!(!editor.observe(Some(""), 0));
+        assert!(!editor.marker.busy());
+    }
+
+    #[test]
+    fn resize_release_requires_a_full_quiet_second_of_verified_empty_output() {
+        let mut editor = Editor::new();
+        editor.stage();
+        editor.paint();
+        assert!(!editor.observe(Some(LITERAL), 0));
+        editor.resize(65);
+        assert!(!editor.observe(Some(""), 2000));
+        assert!(editor.marker.busy());
+        editor.paint();
+        assert!(!editor.observe(Some(""), 0));
+        assert!(!editor.observe(Some(""), 999));
+        assert!(editor.marker.busy());
+        assert!(!editor.observe(None, 1));
+        assert!(!editor.observe(Some(""), 0));
+        assert!(!editor.observe(Some(""), 999));
+        assert!(editor.marker.busy());
+        assert!(!editor.observe(Some(""), 1));
+        assert!(!editor.marker.busy());
+        editor.paint();
+        assert!(!editor.observe(Some(LITERAL), 2000));
+    }
+
+    #[test]
+    fn split_manual_submit_uses_the_screen_at_the_last_forwarded_byte() {
+        for (name, resize_before_last_byte) in [
+            ("short write completes before resize", false),
+            ("short write completes after resize", true),
+        ] {
+            let mut editor = Editor::new();
+            let mut pty = FakePty::new(b"", 128);
+            editor.io.set_preview_submit(b"xyx");
+            editor.stage();
+            editor.paint();
+            assert!(!editor.observe(Some(""), 0), "{name}");
+            let verified_seq = editor.io.screen_seq();
+            editor.forward(b"x", &mut pty);
+            assert_eq!(pty.written, b"x", "{name}");
+            assert_eq!(editor.io.manual_submit_generation(), 0, "{name}");
+
+            pty.blocked = true;
+            editor.forward(b"yx", &mut pty);
+            assert_eq!(editor.io.manual_submit_generation(), 1, "{name}");
+            assert_eq!(editor.io.verified_manual_submit(), None, "{name}");
+            assert_eq!(pty.written, b"x", "{name}");
+            pty.blocked = false;
+            pty.max_write = 1;
+            editor.forward(b"", &mut pty);
+            assert_eq!(pty.written, b"xy", "{name}");
+            assert_eq!(editor.io.verified_manual_submit(), None, "{name}");
+
+            if resize_before_last_byte {
+                editor.resize(65);
+            }
+            editor.forward(b"", &mut pty);
+            assert_eq!(pty.written, b"xyx", "{name}");
+            if !resize_before_last_byte {
+                editor.resize(65);
+            }
+            editor.paint();
+            assert!(!editor.observe(None, 0), "{name}");
+            assert_eq!(
+                editor.io.verified_manual_submit(),
+                (!resize_before_last_byte).then_some((1, verified_seq)),
+                "{name}"
+            );
+            editor.paint();
+            assert!(!editor.observe(Some(""), 0), "{name}");
+            assert!(!editor.observe(Some(""), 999), "{name}");
+            assert!(editor.marker.busy(), "{name}");
+            assert!(!editor.observe(Some(""), 1), "{name}");
+            assert_eq!(editor.marker.busy(), resize_before_last_byte, "{name}");
+        }
+    }
+
+    #[test]
+    fn manual_enter_on_an_unseen_draft_uses_chat_proof_from_its_resize_generation() {
+        for (name, resize_first, verify_after_resize, releases) in [
+            ("verified Enter then resize", false, false, true),
+            ("resize then unverified Enter", true, false, false),
+            ("resize then verified Enter", true, true, true),
+        ] {
+            let mut editor = Editor::new();
+            editor.io.set_preview_submit(b"\r");
+            editor.stage();
+            editor.paint();
+            assert!(!editor.observe(Some(""), 0), "{name}");
+            if resize_first {
+                editor.resize(65);
+                if verify_after_resize {
+                    editor.paint();
+                    assert!(!editor.observe(Some(""), 0), "{name}");
+                }
+            }
+            editor.manual_enter();
+            if !resize_first {
+                editor.resize(65);
+            }
+            editor.paint();
+            assert!(!editor.observe(None, 2000), "{name}");
+            assert!(editor.marker.busy(), "{name}");
+            editor.paint();
+            assert!(!editor.observe(Some(""), 0), "{name}");
+            assert!(!editor.observe(Some(""), 999), "{name}");
+            assert!(editor.marker.busy(), "{name}");
+            assert!(!editor.observe(Some(""), 1), "{name}");
+            assert_eq!(editor.marker.busy(), !releases, "{name}");
+        }
+    }
+
+    #[test]
+    fn resize_preserves_cancellation_and_the_enter_attempt_budget() {
+        for (name, retry) in [
+            ("replacement", false),
+            ("ownership loss", false),
+            ("storage fence", false),
+            ("possible write", false),
+            ("zero-byte write", true),
+        ] {
+            let mut editor = Editor::new();
+            editor.stage();
+            editor.paint();
+            assert!(!editor.observe(Some(LITERAL), 0), "{name}");
+            assert!(editor.observe(Some(LITERAL), 1000), "{name}");
+            match name {
+                "replacement" => assert!(!editor.observe(Some("replacement draft"), 0)),
+                "ownership loss" => editor.marker.cancel(),
+                "storage fence" => editor.marker.fence(),
+                _ => editor.marker.attempt(&editor.io, retry),
+            }
+            editor.resize(65);
+            editor.paint();
+            assert!(!editor.observe(Some("clipped non-prefix"), 0), "{name}");
+            editor.paint();
+            assert!(!editor.observe(Some(LITERAL), 0), "{name}");
+            assert!(!editor.observe(Some(LITERAL), 999), "{name}");
+            assert_eq!(editor.observe(Some(LITERAL), 1), retry, "{name}");
+            if retry {
+                editor.marker.attempt(&editor.io, true);
+                editor.resize(80);
+                editor.paint();
+                assert!(!editor.observe(Some(LITERAL), 0), "{name}");
+                assert!(!editor.observe(Some(LITERAL), 1000), "{name}");
+            }
+            assert!(editor.marker.busy(), "{name}");
         }
     }
 }

@@ -43,6 +43,10 @@ impl DrainedInput {
     pub(super) fn resize_seq(&self) -> u64 {
         self.resize_seq
     }
+
+    pub(super) fn observation_gap_count(&self) -> u64 {
+        self.health.gap_count
+    }
 }
 
 pub(crate) enum ProgrammaticWrite {
@@ -91,6 +95,11 @@ pub(crate) struct Transport {
     outer_eof: bool,
     child_eof: bool,
     manual_output_boundary: Option<u64>,
+    // The marker can revoke chat verification without changing already forwarded submit evidence.
+    preview_chat: std::cell::RefCell<Option<(u64, std::sync::Weak<()>)>>,
+    forwarded_input_bytes: usize,
+    pending_submits: VecDeque<(usize, u64)>,
+    verified_manual_submit: Option<(u64, u64)>,
     escape_boundary: Option<u64>,
     manual_queued: bool,
     editor_input_generation: u64,
@@ -190,6 +199,10 @@ impl Transport {
             outer_eof: false,
             child_eof: false,
             manual_output_boundary: None,
+            preview_chat: std::cell::RefCell::new(None),
+            forwarded_input_bytes: 0,
+            pending_submits: VecDeque::new(),
+            verified_manual_submit: None,
             escape_boundary: None,
             manual_queued: false,
             editor_input_generation: 0,
@@ -296,7 +309,7 @@ impl Transport {
         );
         self.observation_remainder = Some(unobserved.to_vec());
     }
-    fn observation_complete(&self) -> bool {
+    pub(super) fn observation_complete(&self) -> bool {
         !self.observation_fenced && self.observation_remainder.is_none()
     }
     /// One outer-terminal read returns at most the line discipline's buffer, so
@@ -376,6 +389,7 @@ impl Transport {
         let ends_in_escape = self.input.back() == Some(&ESC);
         let written = write_pending(&mut self.input, limit, |bytes| pty.try_write(bytes))?;
         if written > 0 {
+            self.record_forwarded_submits(written);
             self.escape_boundary =
                 (ends_in_escape && self.input.is_empty()).then(|| self.screen_seq());
         }
@@ -386,8 +400,39 @@ impl Transport {
         Ok(written)
     }
 
+    fn record_forwarded_submits(&mut self, written: usize) {
+        self.forwarded_input_bytes = self
+            .forwarded_input_bytes
+            .checked_add(written)
+            .expect("forwarded input byte count fits usize");
+        let boundary = self.screen_seq();
+        let chat_verified = self
+            .preview_chat
+            .borrow()
+            .as_ref()
+            .is_some_and(|(sequence, proof)| *sequence == boundary && proof.upgrade().is_some());
+        while self
+            .pending_submits
+            .front()
+            .is_some_and(|&(end, _)| end <= self.forwarded_input_bytes)
+        {
+            let (_, submit) = self.pending_submits.pop_front().expect("forwarded submit");
+            if chat_verified {
+                self.verified_manual_submit = Some((submit, boundary));
+            }
+        }
+    }
+
     fn retain_human(&mut self, bytes: Vec<u8>) {
-        let classified = self.replies.feed(&bytes, self.clock.now());
+        let classified = self
+            .replies
+            .feed_with_submits(&bytes, self.clock.now(), |end, submit| {
+                let end = self
+                    .forwarded_input_bytes
+                    .checked_add(self.input.len() + end)
+                    .expect("submit byte offset fits usize");
+                self.pending_submits.push_back((end, submit));
+            });
         self.manual_queued |= classified.affects_editor();
         self.count_input(classified);
         self.input.extend(bytes);
@@ -451,8 +496,13 @@ impl Transport {
         self.replies.submit.generation
     }
 
-    pub(super) fn manual_output_boundary(&self) -> Option<u64> {
-        self.manual_output_boundary
+    pub(super) fn verify_preview_chat(&self, sequence: u64, proof: &Arc<()>) {
+        self.preview_chat
+            .replace(Some((sequence, Arc::downgrade(proof))));
+    }
+
+    pub(super) fn verified_manual_submit(&self) -> Option<(u64, u64)> {
+        self.verified_manual_submit
     }
 
     pub(super) fn manual_input_pending(&self) -> bool {
@@ -1046,6 +1096,12 @@ pub(super) struct Classified {
 }
 
 impl Classified {
+    fn add(&mut self, next: Self) {
+        self.manual += next.manual;
+        self.pointer += next.pointer;
+        self.pointer_action |= next.pointer_action;
+    }
+
     fn affects_editor(&self) -> bool {
         self.manual > 0 || self.pointer_action
     }
@@ -1074,13 +1130,25 @@ fn buttonless_motion(code: u8) -> bool {
 }
 
 impl ReplyClassifier {
+    #[cfg(test)]
     pub(super) fn feed(&mut self, bytes: &[u8], now: Instant) -> Classified {
+        self.feed_with_submits(bytes, now, |_, _| {})
+    }
+
+    fn feed_with_submits(
+        &mut self,
+        bytes: &[u8],
+        now: Instant,
+        mut on_submit: impl FnMut(usize, u64),
+    ) -> Classified {
         let mut total = Classified::default();
-        for &byte in bytes {
-            let classified = self.classify(byte, now);
-            total.manual += classified.manual;
-            total.pointer += classified.pointer;
-            total.pointer_action |= classified.pointer_action;
+        for (index, &byte) in bytes.iter().enumerate() {
+            let before = self.submit.generation;
+            total.add(self.classify(byte, now));
+            let submit = self.submit.generation;
+            if before != submit {
+                on_submit(index + 1, submit);
+            }
         }
         total
     }

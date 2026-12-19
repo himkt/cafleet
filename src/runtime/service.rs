@@ -1288,7 +1288,7 @@ pub(crate) trait InputTurnIo {
 /// immediate attempt, deferred retries and message delivery.
 pub(crate) struct InputTurns {
     pending: Option<PendingAttempt>,
-    preview_sweep: PreviewSweep,
+    preview_schedule: super::preview::PreviewSchedule,
     deferred_retry: DeferredRetry,
     queue_housekeeping_at: Option<Instant>,
 }
@@ -1297,7 +1297,7 @@ impl InputTurns {
     pub(crate) fn new() -> Self {
         Self {
             pending: None,
-            preview_sweep: PreviewSweep::default(),
+            preview_schedule: super::preview::PreviewSchedule::default(),
             deferred_retry: DeferredRetry::default(),
             queue_housekeeping_at: None,
         }
@@ -1322,8 +1322,17 @@ impl InputTurns {
         io: &mut impl InputTurnIo,
     ) -> Result<InputTurnOutcome> {
         self.housekeep_queue(coordinator, conn, io)?;
-        let allow_stage = self.preview_sweep.due(io.clock().now());
-        if let Some(pane) = coordinator.message_pane(allow_stage)? {
+        coordinator.track_message_eligibility(
+            io.controller(),
+            io.terminate_requested() || io.resize_requested(),
+        );
+        let staged = coordinator.staged_message_id();
+        let due = self
+            .preview_schedule
+            .due(io.clock().now(), staged.is_some());
+        if (due.draft || (due.inbox && staged.is_none()))
+            && let Some(pane) = coordinator.message_pane(due.inbox)?
+        {
             let deadline = io.clock().now() + Duration::from_millis(200);
             match io.quiesce(coordinator, deadline) {
                 Ok(_) => {
@@ -1333,7 +1342,10 @@ impl InputTurns {
                     if let Some(deadlines) = io.observe_exit(coordinator, conn)? {
                         return Ok(InputTurnOutcome::Shutdown(deadlines));
                     }
-                    io.advance_message(coordinator, conn, allow_stage, deadline)?;
+                    io.advance_message(coordinator, conn, due.inbox, deadline)?;
+                    if coordinator.staged_message_id() != staged {
+                        self.preview_schedule.released();
+                    }
                 }
                 Err(failure) if failure.source.transient_storage() => {
                     coordinator.reset_message_quiet();
@@ -1487,7 +1499,7 @@ impl InputTurns {
     /// sweep.
     pub(crate) fn without_sweep() -> Self {
         Self {
-            preview_sweep: PreviewSweep::disabled(),
+            preview_schedule: super::preview::PreviewSchedule::without_inbox(),
             ..Self::new()
         }
     }
@@ -1497,11 +1509,9 @@ impl InputTurns {
         self.pending.is_none()
     }
 
-    pub(crate) fn wakes(&self, now: Instant) -> [Option<Instant>; 2] {
-        [
-            Some(self.preview_sweep.next_at.unwrap_or(now)),
-            self.queue_housekeeping_at,
-        ]
+    pub(crate) fn wakes(&self, now: Instant) -> [Option<Instant>; 3] {
+        let [inbox, draft] = self.preview_schedule.wakes(now);
+        [inbox, draft, self.queue_housekeeping_at]
     }
 }
 
@@ -1658,39 +1668,7 @@ fn enqueue_stopped_results(
 
 const IDLE_TICK_SLEEP: Duration = Duration::from_millis(2);
 const DEFERRED_RETRY_INTERVAL: Duration = Duration::from_millis(100);
-pub(crate) const PREVIEW_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 const QUEUE_HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(1);
-#[derive(Default)]
-struct PreviewSweep {
-    next_at: Option<Instant>,
-    #[cfg(test)]
-    disabled: bool,
-}
-
-impl PreviewSweep {
-    fn due(&mut self, now: Instant) -> bool {
-        #[cfg(test)]
-        if self.disabled {
-            return false;
-        }
-        if self.next_at.is_some_and(|next| now < next) {
-            return false;
-        }
-        self.next_at = Some(now + PREVIEW_SWEEP_INTERVAL);
-        true
-    }
-}
-
-#[cfg(test)]
-impl PreviewSweep {
-    /// A sweep that never comes due, so a runner fixture's own preview delivery races no sweep.
-    fn disabled() -> Self {
-        Self {
-            disabled: true,
-            ..Self::default()
-        }
-    }
-}
 
 /// Paces queued-input retries on the 100 ms timer, waking early when the observed gate changes,
 /// such as an interaction closing or a candidate clearing, or when an active input completes.
@@ -5589,15 +5567,11 @@ mod tests {
             runner
         }
 
-        #[test]
-        fn the_inbox_sweep_is_due_once_per_second() {
-            let clock = crate::runtime::test_support::virtual_clock();
-            let now = crate::time::Clock::now(clock.as_ref());
-            let mut sweep = crate::runtime::service::PreviewSweep::default();
-            assert!(sweep.due(now));
-            assert!(!sweep.due(now + Duration::from_millis(999)));
-            assert!(sweep.due(now + Duration::from_secs(1)));
-            assert!(!sweep.due(now + Duration::from_millis(1999)));
+        fn draw_synthetic_literal(runner: &mut Runner, literal: &str) {
+            runner.child.draw(
+                format!("\x1b[23;1H\x1b[2KSynthetic input: {literal}\r\n\x1b[2KState end")
+                    .into_bytes(),
+            );
         }
 
         #[test]
@@ -5610,6 +5584,135 @@ mod tests {
             assert_eq!(runner.child.written, literal.as_bytes());
             runner.run_for(Duration::from_millis(200));
             assert_eq!(runner.child.written, format!("{literal}\r").as_bytes());
+        }
+
+        #[test]
+        fn member_inspects_once_on_coincident_turns_and_admits_only_at_inbox_deadlines() {
+            use crate::runtime::preview::test_support::{Counts, take_counts};
+
+            for (release, reads_at_release) in [(1100, 0), (1250, 1)] {
+                let mut runner = Runner::message_runner(Paint::Empty);
+                runner.step(Step::Message(BODY));
+                runner.step(Step::Message(NEXT));
+                let literal = runner.message_line(BODY);
+                let start = runner.clock.now() + Duration::from_millis(500);
+                take_counts();
+                let step = |runner: &mut Runner, elapsed, inspections, head_reads| {
+                    let due = start + Duration::from_millis(elapsed);
+                    runner.clock.advance(due.duration_since(runner.clock.now()));
+                    runner.turn();
+                    assert_eq!(
+                        take_counts(),
+                        Counts {
+                            inspections,
+                            head_reads
+                        },
+                        "{release}: at {elapsed} ms"
+                    );
+                };
+                step(&mut runner, 0, 1, 1);
+                let sent = runner.message(BODY);
+                assert_eq!(sent.status, Sent, "{release}");
+                runner.repaint(Paint::Whole);
+                step(&mut runner, 50, 1, 0);
+                step(&mut runner, 75, 0, 0);
+                step(&mut runner, 100, 1, 0);
+                step(&mut runner, 250, 1, 0);
+                step(&mut runner, 1000, 1, 0);
+                assert_eq!(runner.child.written, literal.as_bytes(), "{release}");
+                step(&mut runner, 1050, 1, 0);
+                let submitted = format!("{literal}\r");
+                assert_eq!(runner.child.written, submitted.as_bytes(), "{release}");
+                step(&mut runner, release, 1, reads_at_release);
+                if reads_at_release == 0 {
+                    assert_eq!(runner.child.written, submitted.as_bytes(), "{release}");
+                    assert_eq!(runner.message_status(NEXT), Queued, "{release}");
+                    step(&mut runner, 1250, 1, 1);
+                }
+                assert_eq!(runner.message(BODY), sent, "{release}");
+                assert_eq!(runner.message_status(NEXT), Sent, "{release}");
+                assert_eq!(
+                    runner.child.written,
+                    format!("{submitted}{}", runner.message_line(NEXT)).as_bytes(),
+                    "{release}"
+                );
+            }
+        }
+
+        #[test]
+        fn member_resize_holds_both_waiting_writers_through_a_transient_empty_frame() {
+            use crate::runtime::TerminalSize;
+
+            let mut runner = staged(Paint::Whole);
+            let first = runner.message(BODY);
+            let literal = runner.message_line(BODY);
+            runner.run_for(Duration::from_millis(300));
+            runner.step(Step::Prompt {
+                key: "prompt:after-resize",
+                literal: "waiting prompt",
+            });
+            runner.step(Step::Message(NEXT));
+            let next = runner.message(NEXT);
+            runner
+                .transport
+                .resize(
+                    &mut runner.child,
+                    TerminalSize {
+                        rows: 24,
+                        cols: 145,
+                    },
+                )
+                .unwrap();
+            runner.repaint(Paint::Empty);
+            runner.run_for(Duration::from_millis(900));
+            assert_eq!(runner.child.written, literal.as_bytes());
+            assert_eq!(runner.message(NEXT), next);
+            runner.repaint(Paint::Whole);
+            runner.run_for(Duration::from_millis(900));
+            assert_eq!(runner.child.written, literal.as_bytes());
+            assert_eq!(runner.message(NEXT), next);
+            runner.run_for(Duration::from_secs(4));
+            assert_eq!(
+                runner.child.written,
+                format!("{literal}\rwaiting prompt\r{}\r", runner.message_line(NEXT)).as_bytes()
+            );
+            assert_eq!(runner.message(BODY), first);
+            assert_eq!(runner.message_status(NEXT), Sent);
+        }
+
+        #[test]
+        fn member_resize_releases_after_stable_empty_and_leaves_the_old_literal_disarmed() {
+            use crate::runtime::TerminalSize;
+
+            let mut runner = staged(Paint::Whole);
+            let first = runner.message(BODY);
+            let literal = runner.message_line(BODY);
+            runner.run_for(Duration::from_millis(300));
+            runner
+                .transport
+                .resize(
+                    &mut runner.child,
+                    TerminalSize {
+                        rows: 24,
+                        cols: 145,
+                    },
+                )
+                .unwrap();
+            runner.repaint(Paint::Empty);
+            runner.step(Step::Message(NEXT));
+            runner.run_for(Duration::from_millis(900));
+            assert_eq!(runner.child.written, literal.as_bytes());
+            assert_eq!(runner.message_status(NEXT), Queued);
+            runner.run_for(Duration::from_millis(500));
+            let next = runner.message(NEXT);
+            let written = format!("{literal}{}", runner.message_line(NEXT));
+            assert_eq!(next.status, Sent);
+            assert_eq!(runner.child.written, written.as_bytes());
+            draw_synthetic_literal(&mut runner, &literal);
+            runner.run_for(Duration::from_secs(2));
+            assert_eq!(runner.child.written, written.as_bytes());
+            assert_eq!(runner.message(BODY), first);
+            assert_eq!(runner.message(NEXT), next);
         }
 
         #[test]
@@ -5782,16 +5885,36 @@ mod tests {
 
         #[test]
         fn an_edit_disarms_enter_and_occupies_the_editor_until_it_clears() {
+            use crate::runtime::TerminalSize;
+            use crate::runtime::preview::test_support::take_counts;
+
             let mut runner = staged(Paint::Whole);
             let literal = runner.message_line(BODY);
+            runner.clock.advance(Duration::from_millis(100));
+            runner.turn();
+            take_counts();
             runner.step(Step::Type(b"x"));
+            runner.turn();
+            assert_eq!(take_counts().inspections, 0);
+            assert_eq!(runner.child.written, format!("{literal}x").as_bytes());
+            runner
+                .transport
+                .resize(
+                    &mut runner.child,
+                    TerminalSize {
+                        rows: 24,
+                        cols: 145,
+                    },
+                )
+                .unwrap();
+            draw_synthetic_literal(&mut runner, &literal);
             runner.step(Step::Message(NEXT));
             runner.run_for(Duration::from_secs(4));
             assert_eq!(runner.child.written, format!("{literal}x").as_bytes());
             assert_eq!(runner.message_status(BODY), Sent);
             assert_eq!(runner.message_status(NEXT), Queued);
             runner.repaint(Paint::Empty);
-            runner.run_for(Duration::from_millis(1200));
+            runner.run_for(Duration::from_millis(1500));
             assert_eq!(runner.message_status(NEXT), Sent);
             assert_eq!(runner.typed(&runner.message_line(NEXT)), 1);
         }

@@ -211,7 +211,7 @@ struct BlockedWait {
 #[cfg(test)]
 impl InputCoordinator {
     pub(super) fn message_staged(&self) -> bool {
-        self.marker.busy()
+        self.staged_message_id().is_some()
     }
 
     pub(super) fn set_stall_bound(&mut self, stall_bound: Duration) {
@@ -2299,6 +2299,27 @@ impl InputCoordinator {
         self.marker.reset_quiet();
     }
 
+    pub(super) fn staged_message_id(&self) -> Option<i64> {
+        self.marker.message_id()
+    }
+
+    pub(super) fn track_message_eligibility(
+        &mut self,
+        observation: &ObservationController,
+        halted: bool,
+    ) {
+        if self.input_fenced {
+            self.marker.cancel();
+        }
+        if halted
+            || self.pending.is_some()
+            || self.finalization.is_some()
+            || ordinary_blocker(&observation.status()).is_some()
+        {
+            self.marker.reset_quiet();
+        }
+    }
+
     pub(super) fn message_pane(&mut self, allow_stage: bool) -> Result<Option<PaneLock>> {
         if self.pending.is_some()
             || self.finalization.is_some()
@@ -2331,8 +2352,9 @@ impl InputCoordinator {
     ) -> Result<()> {
         let clock = self.services.clock.clone();
         let screen = transport.snapshot();
+        self.marker.track(transport);
         if halted() || ordinary_blocker(&observation.status()).is_some() {
-            self.marker.observe(clock.now(), transport, &screen, None);
+            self.marker.reset_quiet();
             return Ok(());
         }
         let preview = Preview::inspect(
@@ -5542,6 +5564,7 @@ impl InputCoordinator {
     ) -> Result<()> {
         self.output_seq = transport.screen_seq();
         self.bracketed_paste = transport.bracketed_paste();
+        self.marker.track(transport);
         self.observation_blocker = transport.drain_blocker().map(str::to_owned);
         let accounting = transport
             .human_generation()
