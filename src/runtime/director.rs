@@ -445,7 +445,7 @@ impl<'a> Director<'a> {
         now: Instant,
     ) -> Result<()> {
         self.marker.track(&io.transport);
-        if io.terminate.load(Ordering::Acquire) || io.resize.load(Ordering::Acquire) {
+        if io.terminate.load(Ordering::Acquire) {
             self.marker.reset_quiet();
         }
         let staged = self.marker.message_id();
@@ -527,7 +527,7 @@ impl<'a> Director<'a> {
             &self.detector,
             ComposerSource::Director(self.profile),
             io.transport.snapshot(),
-            self.marker.expected(),
+            self.marker.busy(),
         )?;
         let plan = self
             .catalog
@@ -544,6 +544,7 @@ impl<'a> Director<'a> {
             framing: self.profile.literal_framing(),
             allow_stage,
             deadline,
+            resize_pending: &|| resize.load(Ordering::Acquire),
         }
         .drive(
             conn,
@@ -559,7 +560,7 @@ impl<'a> Director<'a> {
                 binding_lost = session.binding(tx)?.as_ref() != Some(binding);
                 Ok(!binding_lost)
             },
-            || terminate.load(Ordering::Acquire) || resize.load(Ordering::Acquire),
+            || terminate.load(Ordering::Acquire),
         );
         if binding_lost {
             self.marker.cancel();
@@ -568,8 +569,7 @@ impl<'a> Director<'a> {
         let report = report?;
         pane.release()?;
         self.reason = match report.reason {
-            "storage_unavailable" => "storage_unavailable",
-            _ if self.marker.busy() => "waiting_for_clear",
+            "ready" | "composer_busy" if self.marker.busy() => "waiting_for_clear",
             reason => reason,
         };
         if let Some((id, diagnostic)) = report.diagnostic {
@@ -620,94 +620,162 @@ mod tests {
     }
 
     #[test]
-    fn director_waits_for_editor_release_before_delivering_a_self_send() {
+    fn director_inserts_a_self_send_at_the_native_caret() {
         use crate::broker::MessageStatus::{Queued, Sent};
 
-        with_delivery(|fixture, director| {
-            fixture.from = fixture.to;
-            let message = fixture.send("self-addressed");
-            assert_eq!(message.status, Queued);
-            fixture
-                .step(director, Some("an existing draft"), 0)
-                .unwrap();
-            fixture.step(director, None, 2000).unwrap();
-            assert!(fixture.io.pty.written.is_empty());
-            assert_eq!(fixture.read(&message), message);
+        for (name, left, right, quiet_ms) in [
+            ("start", "", "draft text", 1000),
+            ("middle", "draft", "text", 600_000),
+            ("end", "draft text", "", 600_000),
+        ] {
+            with_delivery(|fixture, director| {
+                fixture.from = fixture.to;
+                let message = fixture.send("self-addressed");
+                let next = fixture.send("wait for release");
+                assert_eq!(message.status, Queued, "{name}");
+                let draft = format!("{left}{right}");
+                let mut frame = codex_composer_frame(SIZE, &draft);
+                let position = format!("\x1b[{};{}H", SIZE.rows - 2, left.len() + 3);
+                frame.extend_from_slice(position.as_bytes());
+                fixture.io.pty.output.chunks.push_back(frame);
+                fixture.step(director, None, 0).unwrap();
 
-            let literal = fixture.literal(&message, "body: self-addressed");
-            fixture.step(director, Some(""), 300).unwrap();
-            fixture.step(director, None, 300).unwrap();
-            let mut written = format!("\x1b[200~{literal}\x1b[201~").into_bytes();
-            assert_eq!(fixture.io.pty.written, written);
-            let sent = fixture.read(&message);
-            assert_eq!(sent.status, Sent);
-            fixture.step(director, Some(&literal), 100).unwrap();
-            fixture.step(director, None, 1100).unwrap();
-            written.push(b'\r');
-            assert_eq!(fixture.io.pty.written, written);
-            assert_eq!(fixture.read(&message), sent);
-        });
+                let literal = fixture.literal(&message, "body: self-addressed");
+                let before = if left.is_empty() { "" } else { " " };
+                let after = if right.is_empty() { "" } else { " " };
+                let inserted = format!("{before}{literal}{after}");
+                let staged = format!("\x1b[200~{inserted}\x1b[201~");
+                assert_eq!(fixture.io.pty.written, staged.as_bytes(), "{name}");
+                let sent = fixture.read(&message);
+                assert_eq!(sent.status, Sent, "{name}");
+                assert_eq!(sent.status_timestamp, fixture.clock.wall_stamp(), "{name}");
+                assert_eq!(fixture.read(&next), next, "{name}");
+                let sample = fixture
+                    .conn
+                    .query_row(
+                        "SELECT delivery_state,reason,message_id FROM director_sessions",
+                        [],
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, i64>(2)?,
+                            ))
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(
+                    sample,
+                    (
+                        "held".to_owned(),
+                        "waiting_for_clear".to_owned(),
+                        message.message_id
+                    ),
+                    "{name}"
+                );
+                let combined = format!("{left}{inserted}{right}");
+                fixture.step(director, Some(&combined), 50).unwrap();
+                fixture.step(director, None, quiet_ms - 50).unwrap();
+                assert_eq!(fixture.io.pty.written, staged.as_bytes(), "{name}");
+                fixture.step(director, None, 50).unwrap();
+                assert_eq!(
+                    fixture.io.pty.written,
+                    [staged.as_bytes(), b"\r"].concat(),
+                    "{name}"
+                );
+                assert_eq!(fixture.read(&message), sent, "{name}");
+                assert_eq!(fixture.read(&next), next, "{name}");
+            });
+        }
     }
 
     #[test]
-    fn preexisting_preview_markers_keep_the_directors_editor_occupied() {
-        {
-            let dir = tempfile::tempdir().unwrap();
-            let mut conn = initialized_file_conn(&dir);
-            let settings =
-                Settings::new(Some(format!("sqlite:///{}", conn.path().unwrap()))).unwrap();
-            let launch = Launch::new(&conn);
-            let to = launch.bind(&mut conn).director_id;
-            let message = broker::send_message(&mut conn, to, to, "private").unwrap();
-            let clock = virtual_clock();
-            let size = TerminalSize {
-                rows: 40,
-                cols: 120,
-            };
-            let mut io = Relay::new(
-                size,
-                clock.clone(),
-                FakeInput::default(),
-                FakePty::new(b"\x1b[?2004h", 32),
-                FakeDisplay::default(),
-            )
-            .unwrap();
-            let agent = CodingAgent::Codex;
-            let version = "0.177.3";
-            let profile = director_profile(agent, version).unwrap();
-            let mut director = Director::new(
-                &launch.session,
-                &settings,
-                agent,
-                version,
-                profile,
-                clock.now(),
-            );
-            for (text, ms) in [
-                ("[cafleet #preexisting", 0),
-                ("[cafleet #preexisting", 1100),
-                ("", 100),
-                ("> [cafleet #quoted", 100),
-                ("> [cafleet #quoted", 1100),
-                ("[cafleet #example", 50),
-                ("[cafleet #example", 1000),
-                ("[cafleet #retained", 100),
-                ("[cafleet #retained", 2000),
-            ] {
-                clock.advance(Duration::from_millis(ms));
-                io.pty
-                    .output
-                    .chunks
-                    .push_back(codex_composer_frame(size, text));
-                io.tick().unwrap();
-                director.turn(&mut io, &mut conn, clock.now()).unwrap();
-                assert!(io.pty.written.is_empty(), "{version} {text}");
-            }
-            assert_eq!(
-                broker::get_message(&conn, message.message_id).unwrap(),
-                message
-            );
+    fn director_sample_keeps_the_occupied_message_id_with_a_higher_priority_reason() {
+        for (reason, child_output, stopping) in [
+            ("paste_disabled", b"\x1b[?2004l".as_slice(), false),
+            ("draining", b"".as_slice(), true),
+        ] {
+            with_delivery(|fixture, director| {
+                let message = fixture.send("notification awaiting Enter");
+                let literal = fixture.literal(&message, "body: notification awaiting Enter");
+                fixture.step(director, Some(""), 0).unwrap();
+                assert_eq!(
+                    fixture.read(&message).status,
+                    broker::MessageStatus::Sent,
+                    "{reason}"
+                );
+                let staged = fixture.io.pty.written.clone();
+                assert_eq!(
+                    staged,
+                    format!("\x1b[200~{literal}\x1b[201~").as_bytes(),
+                    "{reason}"
+                );
+
+                fixture.io.terminate.store(stopping, Ordering::Release);
+                if !child_output.is_empty() {
+                    fixture
+                        .io
+                        .pty
+                        .output
+                        .chunks
+                        .push_back(child_output.to_vec());
+                }
+                fixture.step(director, Some(&literal), 1000).unwrap();
+
+                let (state, reported, id): (String, String, i64) = fixture
+                    .conn
+                    .query_row(
+                        "SELECT delivery_state,reason,message_id FROM director_sessions",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    (state.as_str(), reported.as_str(), id),
+                    ("held", reason, message.message_id),
+                    "{reason}"
+                );
+                assert_eq!(fixture.io.pty.written, staged, "{reason}");
+            });
         }
+    }
+
+    #[test]
+    fn director_queue_hint_blocks_admission_and_allows_pending_enter() {
+        with_delivery(|fixture, director| {
+            let first = fixture.send("wait for chat");
+            let next = fixture.send("stay queued");
+            let literal = fixture.literal(&first, "body: wait for chat");
+            let mut frame = codex_composer_frame(SIZE, &literal);
+            let hint = format!(
+                "\x1b[{};1H  \x1b[1mtab\x1b[0m to queue message\x1b[{};{}H",
+                SIZE.rows,
+                SIZE.rows - 2,
+                literal.len() + 3
+            );
+            frame.extend_from_slice(hint.as_bytes());
+            fixture.io.pty.output.chunks.push_back(frame.clone());
+            fixture.step(director, None, 0).unwrap();
+            fixture.step(director, None, 1500).unwrap();
+            assert!(fixture.io.pty.written.is_empty());
+            assert_eq!(fixture.read(&first), first);
+
+            fixture.step(director, Some(""), 250).unwrap();
+            let staged = format!("\x1b[200~{literal}\x1b[201~");
+            assert_eq!(fixture.io.pty.written, staged.as_bytes());
+            let sent = fixture.read(&first);
+            fixture.io.pty.output.chunks.push_back(frame);
+            fixture.step(director, None, 50).unwrap();
+            fixture.step(director, None, 999).unwrap();
+            assert_eq!(fixture.io.pty.written, staged.as_bytes());
+            fixture.step(director, None, 50).unwrap();
+            let submitted = [staged.as_bytes(), b"\r"].concat();
+            assert_eq!(fixture.io.pty.written, submitted);
+            fixture.step(director, None, 1000).unwrap();
+            assert_eq!(fixture.io.pty.written, submitted);
+            assert_eq!(fixture.read(&first), sent);
+            assert_eq!(fixture.read(&next), next);
+        });
     }
 
     #[test]
@@ -1364,7 +1432,7 @@ mod tests {
         .unwrap()
         .member_id;
         let clock = virtual_clock();
-        let io = Relay::new(
+        let mut io = Relay::new(
             SIZE,
             clock.clone(),
             FakeInput::default(),
@@ -1372,6 +1440,7 @@ mod tests {
             FakeDisplay::default(),
         )
         .unwrap();
+        io.transport.set_preview_submit(b"\r");
         let agent = CodingAgent::Codex;
         let version = "0.177.3";
         let profile = director_profile(agent, version).unwrap();
@@ -1419,6 +1488,9 @@ mod tests {
             assert_eq!(fixture.read(&first), staged);
             fixture.step(director, Some(""), 300).unwrap();
             fixture.step(director, None, 300).unwrap();
+            assert_eq!(fixture.io.pty.written, written);
+            assert_eq!(fixture.read(&next), next);
+            fixture.step(director, None, 750).unwrap();
             let second_literal = fixture.literal(&next, "body: next message");
             written.extend_from_slice(format!("\x1b[200~{second_literal}\x1b[201~").as_bytes());
             assert_eq!(fixture.io.pty.written, written);
@@ -1436,7 +1508,10 @@ mod tests {
         use crate::broker::MessageStatus::{Queued, Sent};
         use crate::runtime::preview::test_support::{Counts, take_counts};
 
-        for (release, reads_at_release) in [(1100, 0), (1250, 1)] {
+        for (name, empty_at, early_check, released_at, reads_at_release) in [
+            ("slot-only release", 1100, Some(2099), 2149, 0),
+            ("coincident release", 1250, None, 2250, 1),
+        ] {
             with_delivery(|fixture, director| {
                 let first = fixture.send("first message");
                 let next = fixture.send("next message");
@@ -1452,41 +1527,42 @@ mod tests {
                                 inspections,
                                 head_reads
                             },
-                            "{release}: {advance} ms advance"
+                            "{name}: {advance} ms advance"
                         );
                     };
                 step(fixture, Some(""), 0, 1, 1);
                 let sent = fixture.read(&first);
-                assert_eq!(sent.status, Sent, "{release}");
-                assert_eq!(
-                    sent.status_timestamp,
-                    fixture.clock.wall_stamp(),
-                    "{release}"
-                );
+                assert_eq!(sent.status, Sent, "{name}");
+                assert_eq!(sent.status_timestamp, fixture.clock.wall_stamp(), "{name}");
                 step(fixture, Some(&literal), 50, 1, 0);
                 step(fixture, None, 49, 0, 0);
                 step(fixture, None, 1, 1, 0);
                 step(fixture, None, 150, 1, 0);
                 step(fixture, None, 750, 1, 0);
                 step(fixture, None, 49, 0, 0);
-                assert_eq!(fixture.io.pty.written, expected.as_bytes(), "{release}");
+                assert_eq!(fixture.io.pty.written, expected.as_bytes(), "{name}");
                 step(fixture, None, 1, 1, 0);
                 let submitted = [expected.as_bytes(), b"\r"].concat();
-                assert_eq!(fixture.io.pty.written, submitted, "{release}");
-                step(fixture, Some(""), release - 1050, 1, reads_at_release);
-                if reads_at_release == 0 {
-                    assert_eq!(fixture.io.pty.written, submitted, "{release}");
-                    assert_eq!(fixture.read(&next).status, Queued, "{release}");
-                    step(fixture, None, 150, 1, 1);
+                assert_eq!(fixture.io.pty.written, submitted, "{name}");
+                step(fixture, Some(""), empty_at - 1050, 1, 0);
+                if let Some(early) = early_check {
+                    step(fixture, None, early - empty_at, 1, 0);
+                    assert_eq!(fixture.io.pty.written, submitted, "{name}");
+                    assert_eq!(fixture.read(&next).status, Queued, "{name}");
+                    step(fixture, None, released_at - early, 1, reads_at_release);
+                    assert_eq!(fixture.read(&next).status, Queued, "{name}");
+                    step(fixture, None, 200, 1, 1);
+                } else {
+                    step(fixture, None, released_at - empty_at, 1, reads_at_release);
                 }
-                assert_eq!(fixture.read(&first), sent, "{release}");
-                assert_eq!(fixture.read(&next).status, Sent, "{release}");
+                assert_eq!(fixture.read(&first), sent, "{name}");
+                assert_eq!(fixture.read(&next).status, Sent, "{name}");
                 let next_literal = fixture.literal(&next, "body: next message");
                 let next_framed = format!("\x1b[200~{next_literal}\x1b[201~");
                 assert_eq!(
                     fixture.io.pty.written,
                     [submitted.as_slice(), next_framed.as_bytes()].concat(),
-                    "{release}"
+                    "{name}"
                 );
             });
         }
@@ -1578,7 +1654,7 @@ mod tests {
     }
 
     #[test]
-    fn director_cancels_enter_when_the_draft_is_edited() {
+    fn director_restarts_quiet_time_after_keyboard_activity() {
         use crate::broker::MessageStatus::{Queued, Sent};
         use crate::runtime::preview::test_support::take_counts;
 
@@ -1594,21 +1670,20 @@ mod tests {
             fixture.step(director, None, 10).unwrap();
             assert_eq!(take_counts().inspections, 0);
             assert_eq!(fixture.io.pty.written, [before.as_slice(), b"x"].concat());
-            fixture
-                .io
-                .transport
-                .resize(&mut fixture.io.pty, SIZE)
-                .unwrap();
-            fixture.step(director, Some(&literal), 1100).unwrap();
-            fixture.step(director, None, 3000).unwrap();
+            fixture.step(director, None, 1000).unwrap();
             assert_eq!(fixture.io.pty.written, [before.as_slice(), b"x"].concat());
+            fixture.step(director, Some(&literal), 1100).unwrap();
+            fixture.step(director, None, 950).unwrap();
+            assert_eq!(fixture.io.pty.written, [before.as_slice(), b"x"].concat());
+            fixture.step(director, None, 50).unwrap();
+            assert_eq!(fixture.io.pty.written, [before.as_slice(), b"x\r"].concat());
             assert_eq!(fixture.read(&first).status, Sent);
             assert_eq!(fixture.read(&next).status, Queued);
         });
     }
 
     #[test]
-    fn director_keeps_fifo_through_stable_empty_resize_release() {
+    fn director_waits_for_a_submit_before_releasing_a_permanent_blank() {
         use crate::broker::MessageStatus::{Queued, Sent};
 
         with_delivery(|fixture, director| {
@@ -1619,31 +1694,140 @@ mod tests {
             let sent = fixture.read(&first);
             let initial_bytes = fixture.io.pty.written.clone();
             fixture.step(director, Some(&literal), 50).unwrap();
+            let resized = TerminalSize {
+                rows: SIZE.rows,
+                cols: SIZE.cols - 5,
+            };
+            fixture
+                .io
+                .transport
+                .resize(&mut fixture.io.pty, resized)
+                .unwrap();
+            fixture
+                .io
+                .pty
+                .output
+                .chunks
+                .push_back(codex_composer_frame(resized, ""));
+            fixture.step(director, None, 50).unwrap();
+            fixture.step(director, None, 600_000).unwrap();
+            assert!(director.marker.busy());
+            assert_eq!(fixture.read(&next), next);
+            assert_eq!(fixture.io.pty.written, initial_bytes);
+
+            fixture.io.input.chunks.push_back(b"\r".to_vec());
+            fixture.step(director, None, 50).unwrap();
+            fixture.step(director, None, 2000).unwrap();
+            let submitted = [initial_bytes.as_slice(), b"\r"].concat();
+            assert_eq!(fixture.io.pty.written, submitted);
+            assert!(director.marker.busy());
+            fixture
+                .io
+                .pty
+                .output
+                .chunks
+                .push_back(codex_composer_frame(resized, ""));
+            fixture.step(director, None, 250).unwrap();
+            fixture.step(director, None, 999).unwrap();
+            assert_eq!(fixture.io.pty.written, submitted);
+            assert_eq!(fixture.read(&next).status, Queued);
+            fixture.step(director, None, 50).unwrap();
+            fixture.step(director, None, 250).unwrap();
+            let next_sent = fixture.read(&next);
+            assert_eq!(next_sent.status, Sent);
+            let next_literal = fixture.literal(&next, "body: next message");
+            let next_bytes = format!("\x1b[200~{next_literal}\x1b[201~");
+            let expected = [submitted.as_slice(), next_bytes.as_bytes()].concat();
+            assert_eq!(fixture.io.pty.written, expected);
+            assert_eq!(fixture.read(&first), sent);
+            assert_eq!(fixture.read(&next), next_sent);
+        });
+    }
+
+    #[test]
+    fn director_reuses_elapsed_quiet_time_after_a_pending_duplicate_resize() {
+        with_delivery(|fixture, director| {
+            let message = fixture.send("resize while due");
+            let literal = fixture.literal(&message, "body: resize while due");
+            fixture.step(director, Some(""), 0).unwrap();
+            let staged = fixture.io.pty.written.clone();
+            let sent = fixture.read(&message);
+            fixture.step(director, Some(&literal), 50).unwrap();
+            fixture.step(director, None, 950).unwrap();
+            assert_eq!(fixture.io.pty.written, staged);
+
+            fixture.io.resize.store(true, Ordering::Release);
+            fixture.step(director, None, 50).unwrap();
+            assert_eq!(fixture.io.pty.written, staged);
+            let sequence = fixture.io.transport.screen_seq();
+            fixture.io.resize.store(false, Ordering::Release);
             fixture
                 .io
                 .transport
                 .resize(&mut fixture.io.pty, SIZE)
                 .unwrap();
-            fixture.step(director, Some(""), 50).unwrap();
-            fixture.step(director, None, 950).unwrap();
-            assert!(director.marker.busy());
-            assert_eq!(fixture.read(&next), next);
-            assert_eq!(fixture.io.pty.written, initial_bytes);
+            assert_eq!(fixture.io.transport.screen_seq(), sequence);
             fixture.step(director, None, 50).unwrap();
-            assert!(!director.marker.busy());
-            assert_eq!(fixture.read(&next).status, Queued);
-            fixture.step(director, None, 200).unwrap();
-            let next_sent = fixture.read(&next);
-            assert_eq!(next_sent.status, Sent);
-            let next_literal = fixture.literal(&next, "body: next message");
-            let next_bytes = format!("\x1b[200~{next_literal}\x1b[201~");
-            let expected = [initial_bytes.as_slice(), next_bytes.as_bytes()].concat();
-            fixture.step(director, Some(&literal), 50).unwrap();
-            fixture.step(director, None, 2000).unwrap();
-            assert_eq!(fixture.io.pty.written, expected);
-            assert_eq!(fixture.read(&first), sent);
-            assert_eq!(fixture.read(&next), next_sent);
+            let submitted = [staged.as_slice(), b"\r"].concat();
+            assert_eq!(fixture.io.pty.written, submitted);
+            fixture.step(director, None, 2500).unwrap();
+            assert_eq!(fixture.io.pty.written, submitted);
+            assert_eq!(fixture.read(&message), sent);
         });
+    }
+
+    #[test]
+    fn director_keeps_the_new_slots_accounting_when_a_released_message_reappears() {
+        use crate::broker::MessageStatus::Sent;
+
+        for (name, before_second_write) in [("before staging", true), ("after staging", false)] {
+            with_delivery(|fixture, director| {
+                let first = fixture.send("A");
+                let first_literal = fixture.literal(&first, "body: A");
+                fixture.step(director, Some(""), 0).unwrap();
+                let first_sent = fixture.read(&first);
+                fixture.step(director, Some(&first_literal), 50).unwrap();
+                fixture.step(director, None, 1000).unwrap();
+                let submitted_a = format!("\x1b[200~{first_literal}\x1b[201~\r");
+                assert_eq!(fixture.io.pty.written, submitted_a.as_bytes(), "{name}");
+                fixture.step(director, Some(""), 250).unwrap();
+                fixture.step(director, None, 1000).unwrap();
+                assert_eq!(director.marker.message_id(), None, "{name}");
+
+                let second = fixture.send("B");
+                let second_literal = fixture.literal(&second, "body: B");
+                let head_frame = if before_second_write {
+                    first_literal.as_str()
+                } else {
+                    ""
+                };
+                fixture.step(director, Some(head_frame), 250).unwrap();
+                let space = if before_second_write { " " } else { "" };
+                let staged = format!("{submitted_a}\x1b[200~{space}{second_literal}\x1b[201~");
+                assert_eq!(fixture.io.pty.written, staged.as_bytes(), "{name}");
+                let second_sent = fixture.read(&second);
+                assert_eq!(second_sent.status, Sent, "{name}");
+
+                let shown = if before_second_write {
+                    format!("{first_literal} {second_literal}")
+                } else {
+                    fixture.step(director, Some(&second_literal), 50).unwrap();
+                    first_literal.clone()
+                };
+                fixture.step(director, Some(&shown), 50).unwrap();
+                fixture.step(director, None, 599_999).unwrap();
+                assert_eq!(fixture.io.pty.written, staged.as_bytes(), "{name}");
+                fixture.step(director, None, 50).unwrap();
+                let submitted_b = format!("{staged}\r");
+                assert_eq!(fixture.io.pty.written, submitted_b.as_bytes(), "{name}");
+                fixture
+                    .step(director, Some(&first_literal), 600_000)
+                    .unwrap();
+                assert_eq!(fixture.io.pty.written, submitted_b.as_bytes(), "{name}");
+                assert_eq!(fixture.read(&first), first_sent, "{name}");
+                assert_eq!(fixture.read(&second), second_sent, "{name}");
+            });
+        }
     }
 
     #[test]

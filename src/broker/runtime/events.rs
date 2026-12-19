@@ -849,7 +849,7 @@ fn reconcile_uncertain_input_action(run: &RunRecord, blocker: i64) -> Result<Val
         "instruction":RECONCILE_UNCERTAIN_INPUT_INSTRUCTION,"inspect_argv":argv}))
 }
 
-const RECONCILE_UNCERTAIN_INPUT_INSTRUCTION: &str = "Inspect the uncertain input and the member's pane, then settle the input with input reconcile from that evidence. Queued input and message previews resume once it settles.";
+const RECONCILE_UNCERTAIN_INPUT_INSTRUCTION: &str = "Inspect the uncertain input and the member's pane, then settle the input with input reconcile from that evidence. The next eligible writer can proceed once the receipt and its independent write protections allow it.";
 
 fn member_capture_argv(run: &RunRecord) -> Result<Value, CafleetError> {
     let mut argv = vec![
@@ -2614,7 +2614,7 @@ mod tests {
             },
         ];
 
-        const RECONCILE_INSTRUCTION: &str = "Inspect the uncertain input and the member's pane, then settle the input with input reconcile from that evidence. Queued input and message previews resume once it settles.";
+        const RECONCILE_INSTRUCTION: &str = "Inspect the uncertain input and the member's pane, then settle the input with input reconcile from that evidence. The next eligible writer can proceed once the receipt and its independent write protections allow it.";
 
         fn blocked_transition(
             owner: &RunOwner,

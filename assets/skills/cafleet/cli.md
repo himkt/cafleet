@@ -140,9 +140,11 @@ The [launched](#launch) Director checks for pending messages oldest first every 
 
 ### Automatic submission
 
-Both roles require a verified empty chat editor. Drafts, dialogs, unverified editors and pending human input hold delivery. CAFleet presses Enter only for its own unchanged text after a quiet second with stable cursor and geometry. Resizing and pointer activity restart the interval. Edits or manual submission cancel automatic submission. Only a proven zero-byte Enter allows one retry. Follow [Director wake](director.md#director-wake) for resize and retained-draft recovery.
+Both roles stage one notification at a time in verified chat. In a draft, CAFleet inserts at the native caret with a space on each side that borders text on the same line. With a committed pending write, a matching leading message and sender header qualifies for Enter after one quiet second, even with a clipped tail. Other verified nonempty chat with a known, different start qualifies after ten unchanged minutes. Empty, unreadable or blocked chat holds Enter. Input activity, visible edits and real size changes restart timing. A proven zero-byte Enter allows one retry after a new full interval.
 
-A staged preview finishes first. [Explicit input](#delivery-reporting) drains before new previews. Holds keep previews pending, and uncertain input blocks both until reconciliation.
+Automatic Enter submits the whole editor, including any draft or replacement text. Keep unfinished or private text outside the editor until you intend to submit it. Follow [Director wake](director.md#director-wake) for release and recovery.
+
+Earlier [explicit input](#delivery-reporting) takes priority over new previews. Later prompt and exec requests wait for the occupied slot to release. Reconcile uncertain explicit input, and wait for fresh, verified empty chat after any possible explicit literal write before preview admission.
 
 ## Member commands
 
@@ -279,7 +281,7 @@ Member show appends, after `child_start_identity`:
 
 Prompt and exec report `delivery` with `status,method,reason`. A measured `profile` plan avoids Escape. Without a plan, `fallback` (`submission_plan_unavailable`) sends Escape, the literal (exec includes `! `) and Enter. Escape can interrupt work or dismiss a form, and text can merge with drafts. [Inspect before dispatch](director.md#director-side-dispatch). The method is null before selection.
 
-Verified composers require an empty editor. A native suggestion can count as empty. A busy agent with an empty editor can queue submitted text natively behind its turn. Use [Member Press](director.md#member-press) to interrupt. Bracketed paste requires a declared plan and an enabled child. Above the profile's plain limit without paste, the runner refuses before writing or cancels queued work with `plain_limit_exceeded`.
+Verified prompt and exec delivery requires an empty editor. A native suggestion can count as empty. A busy agent with an empty editor can queue submitted text natively behind its turn. Use [Member Press](director.md#member-press) to interrupt. Bracketed paste requires a declared plan and an enabled child. Above the profile's plain limit without paste, the runner refuses before writing or cancels queued work with `plain_limit_exceeded`.
 
 | Status | Outcome | Exit |
 |---|---|---|

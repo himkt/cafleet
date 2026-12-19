@@ -35,11 +35,15 @@ Each launch can host one active fleet at a time. If registration fails, check th
 
 ## Automatic submission
 
-The Director and each live member check for new messages every 250 ms when the editor is free. While a staged message occupies the editor, they check the draft every 50 ms. The Director continues receiving messages after the last member exits.
+The Director and each live member check for new messages every 250 ms while their notification slot is free. They inspect an occupied slot every 50 ms. The Director continues receiving messages after the last member exits.
 
-Directors and members stage the oldest queued message in a verified empty chat editor as a [body or fetch notice](members.md#pane-size). The message becomes `sent` as soon as the complete text is written, before Enter.
+Both roles stage the oldest queued message as a [body or fetch notice](members.md#pane-size) in verified chat. With a draft present, CAFleet inserts at the native caret and adds a space wherever the notice borders draft text on the same line. The complete, committed write marks the message `sent` before Enter.
 
-CAFleet presses Enter for the unchanged text it wrote after one second with stable text, cursor and geometry. Dialogs and mouse motion restart the wait. After resizing, the full draft must reappear in the new geometry and stay stable for a fresh second. Editing or manually submitting the draft cancels automatic submission. If the first Enter wrote zero bytes, CAFleet retries once after another quiet second. Follow [Missing replies](members.md#missing-replies) for held, uncertain or unavailable delivery.
+While the write awaits Enter, a matching message and sender header at the very start of the editor qualifies after one quiet second, even if the body is clipped or changed. Other verified nonempty chat with a known, different start qualifies after ten unchanged minutes. Empty or unreadable chat and dialogs hold Enter. Keyboard or pointer activity, visible edits and actual size changes restart timing. A proven zero-byte Enter allows one retry after another full interval.
+
+**Enter submits the whole editor.** A notice inserted before a draft can submit both after one quiet second. If you replace the notice with unrelated text, the ten-minute rule can submit that text alone. Leave the editor clear when you want a standalone preview, and keep unfinished or private text outside the editor until you are ready to submit it.
+
+Later messages and explicit prompts or commands wait for release. After an automatic Enter that may have written bytes or a verified manual submit, CAFleet releases the slot once fresh, verified empty chat stays stable for one second. Follow [Missing replies](members.md#missing-replies) for held or uncertain delivery.
 
 ## Session exit
 

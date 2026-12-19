@@ -6,15 +6,15 @@ use rusqlite::{Connection, TransactionBehavior};
 use crate::broker::{self, MessageRecord, MessageStatus};
 use crate::coding_agent::catalog::{ComposerPlan, LiteralFraming};
 use crate::coding_agent::detector::{
-    ComposerContext, ComposerInspection, ComposerPhase, ComposerSource, ExpectedComposer,
+    ComposerContext, ComposerInspection, ComposerPhase, ComposerSource,
 };
-use crate::coding_agent::geometry::Headroom;
 use crate::coding_agent::{ComposerOperation, Detector};
 use crate::db::with_database_budget;
 use crate::error::CafleetError;
 use crate::time::{Clock, Deadline};
 
-use super::marker::{Marker, close_paste};
+use super::marker::{Marker, close_paste, notification_header};
+use super::transport::PreviewReadiness;
 use super::{ByteInput, ProgrammaticWrite, PtyIo, Result, ScreenSnapshot, Transport};
 
 #[derive(Default)]
@@ -104,24 +104,15 @@ fn fold_body(text: &str) -> Option<String> {
     Some(folded)
 }
 
-fn header(message: &MessageRecord) -> String {
-    format!(
-        "[cafleet #{} from #{}] resume your work if something was running",
-        message.message_id, message.from_member_id,
-    )
-}
-
 fn select_literal(
     message: &MessageRecord,
     inspection: &ComposerInspection,
     plan: &ComposerPlan,
     framing: LiteralFraming,
     plain_allowed: impl Fn(&str) -> bool,
-) -> Result<Option<(String, Vec<u8>)>> {
-    let Some(live) = inspection.live_composer() else {
-        return Ok(None);
-    };
-    let head = header(message);
+) -> Result<Option<Vec<u8>>> {
+    let header = notification_header(message.message_id, message.from_member_id);
+    let head = format!("{header} resume your work if something was running");
     let body = fold_body(&message.text).map(|body| format!("{head} | body: {body}"));
     let fetch = std::iter::once_with(|| {
         format!(
@@ -130,12 +121,11 @@ fn select_literal(
         )
     });
     for literal in body.into_iter().chain(fetch) {
-        if literal.len() <= plan.max_literal_bytes(framing)
+        if let Some(literal) = inspection.insertion(&literal, framing)
+            && literal.len() <= plan.max_literal_bytes(framing)
             && (framing != LiteralFraming::Plain || plain_allowed(&literal))
-            && live.fits_visible(&literal, framing, Headroom::Zero)
         {
-            let bytes = plan.literal_stage(&literal, framing)?;
-            return Ok(Some((literal, bytes)));
+            return Ok(Some(plan.literal_stage(&literal, framing)?));
         }
     }
     Ok(None)
@@ -151,29 +141,31 @@ impl Preview {
         detector: &Detector,
         source: ComposerSource<'_>,
         screen: ScreenSnapshot,
-        literal: Option<&str>,
+        occupied: bool,
     ) -> Result<Self> {
         #[cfg(test)]
         test_support::record_inspection();
-        let expected = literal.map(|text| [text]);
         let inspection = detector.inspect_composer(
             &screen,
             ComposerContext {
                 source,
-                phase: if expected.is_some() {
+                phase: if occupied {
                     ComposerPhase::PreSubmit
                 } else {
                     ComposerPhase::Admission
                 },
                 operation: ComposerOperation::Prompt,
                 fit_cols: screen.cols,
-                expected: expected.as_ref().map(|chunks| ExpectedComposer {
-                    chunks,
-                    require_visible_literal: true,
-                }),
+                expected: None,
             },
         )?;
         Ok(Self { screen, inspection })
+    }
+
+    pub(super) fn verified_empty(&self) -> bool {
+        self.inspection
+            .notification()
+            .is_some_and(|editor| editor.complete && editor.text.is_empty())
     }
 }
 
@@ -202,7 +194,7 @@ enum Action {
     Enter,
     Literal {
         id: i64,
-        text: String,
+        sender: i64,
         bytes: Vec<u8>,
     },
 }
@@ -214,6 +206,7 @@ pub(super) struct Delivery<'a> {
     pub(super) framing: LiteralFraming,
     pub(super) allow_stage: bool,
     pub(super) deadline: Instant,
+    pub(super) resize_pending: &'a dyn Fn() -> bool,
 }
 
 impl Delivery<'_> {
@@ -233,6 +226,7 @@ impl Delivery<'_> {
             framing,
             allow_stage,
             deadline,
+            resize_pending,
         } = self;
         marker.track(io.transport);
         let Some(proof) = io.transport.take_input_drain() else {
@@ -250,7 +244,7 @@ impl Delivery<'_> {
         if !io.transport.preview_screen_current() || io.transport.manual_input_pending() {
             return Ok(DeliveryReport::held("draining"));
         }
-        let text = inspection.chat_text();
+        let editor = inspection.notification();
         let requires_paste = if marker.busy() {
             marker.requires_paste()
         } else {
@@ -260,17 +254,20 @@ impl Delivery<'_> {
             marker.reset_quiet();
             return Ok(DeliveryReport::held("paste_disabled"));
         }
-        let enter = marker.observe(io.clock.now(), io.transport, screen, text.as_deref());
+        let enter = marker.observe(io.clock.now(), io.transport, screen, editor);
         if marker.fenced() {
             return Ok(DeliveryReport::held("storage_unavailable"));
         }
         let action = if enter {
             Action::Enter
-        } else if marker.busy() || text.as_deref() != Some("") || !allow_stage {
+        } else if marker.busy() || !allow_stage || !editor.is_some_and(|editor| editor.admission) {
             return Ok(DeliveryReport::held("composer_busy"));
         } else {
             if framing == LiteralFraming::BracketedPaste && !io.transport.bracketed_paste() {
                 return Ok(DeliveryReport::held("paste_disabled"));
+            }
+            if resize_pending() {
+                return Ok(DeliveryReport::held("draining"));
             }
             let queued = with_database_budget(conn, Deadline::until(deadline), |conn| {
                 conn.busy_handler(Some(|_| false))?;
@@ -287,14 +284,13 @@ impl Delivery<'_> {
             }) else {
                 return Ok(DeliveryReport::held("ready"));
             };
-            let Some((text, bytes)) =
-                select_literal(&message, inspection, plan, framing, plain_allowed)?
+            let Some(bytes) = select_literal(&message, inspection, plan, framing, plain_allowed)?
             else {
                 return Ok(DeliveryReport::held("composer_too_small"));
             };
             Action::Literal {
                 id: message.message_id,
-                text,
+                sender: message.from_member_id,
                 bytes,
             }
         };
@@ -319,12 +315,26 @@ impl Delivery<'_> {
                     bytes
                 }
             };
-            if halted()
-                || !io
-                    .transport
-                    .preview_ready(&proof, io.outer, io.pty, deadline)?
-                || halted()
-            {
+            if halted() {
+                marker.reset_quiet();
+                return Ok(());
+            }
+            if resize_pending() {
+                report.reason = "draining";
+                return Ok(());
+            }
+            let readiness = io
+                .transport
+                .preview_ready(&proof, io.outer, io.pty, deadline)?;
+            if halted() || matches!(readiness, PreviewReadiness::Changed) {
+                marker.reset_quiet();
+                return Ok(());
+            }
+            if resize_pending() {
+                report.reason = "draining";
+                return Ok(());
+            }
+            if matches!(readiness, PreviewReadiness::Interrupted) {
                 marker.reset_quiet();
                 return Ok(());
             }
@@ -355,16 +365,14 @@ impl Delivery<'_> {
                             diagnostic,
                         ));
                     }
-                    return Ok(());
+                    Ok(())
                 }
-                Action::Literal { .. } if unwritten => return Ok(()),
-                Action::Literal { id, text, .. } => {
+                Action::Literal { .. } if unwritten => Ok(()),
+                Action::Literal { id, sender, .. } => {
                     may_have_written = true;
-                    marker.stage(*id, text, io.transport, framing);
                     let status = match write {
                         Ok(ProgrammaticWrite::Complete { .. }) => MessageStatus::Sent,
                         outcome => {
-                            marker.cancel();
                             let diagnostic = match outcome {
                                 Ok(ProgrammaticWrite::Partial { bytes }) => {
                                     short = Some(bytes);
@@ -382,11 +390,18 @@ impl Delivery<'_> {
                             MessageStatus::Uncertain
                         }
                     };
-                    broker::record_message_write(&tx, *id, status, &io.clock.wall_stamp())?;
+                    let complete = status == MessageStatus::Sent;
+                    let recorded =
+                        broker::record_message_write(&tx, *id, status, &io.clock.wall_stamp())
+                            .and_then(|()| tx.commit().map_err(Into::into));
+                    if complete && recorded.is_ok() {
+                        marker.stage(*id, *sender, io.transport, framing);
+                    } else {
+                        marker.hold_possible_write(*id, *sender, io.transport, framing);
+                    }
+                    recorded
                 }
             }
-            tx.commit()?;
-            Ok(())
         });
 
         let cleanup = match (&action, short) {
@@ -472,7 +487,10 @@ mod tests {
     use crate::runtime::transport::test_support::{FakeDisplay, FakeInput, FakePty};
     use crate::runtime::{TerminalSize, TransportLimits};
     use crate::time::test_support::TestClock;
+    use std::cell::Cell;
     use std::sync::Arc;
+
+    const HEADER: &str = "[cafleet #42 from #2]";
 
     #[derive(Default)]
     struct ReplayObserver {
@@ -516,6 +534,8 @@ mod tests {
         plan: ComposerPlan,
         source: ComposerSource<'a>,
         framing: LiteralFraming,
+        resize_pending: Cell<bool>,
+        recipient: Option<i64>,
     }
 
     impl<'a> Replay<'a> {
@@ -524,7 +544,6 @@ mod tests {
             version: &str,
             source: ComposerSource<'a>,
             size: TerminalSize,
-            literal: &str,
             framing: LiteralFraming,
         ) -> Self {
             let catalog = ProfileCatalog::bundled();
@@ -540,7 +559,7 @@ mod tests {
             )
             .unwrap();
             let mut marker = Marker::new();
-            marker.stage(42, literal, &transport, framing);
+            marker.stage(42, 2, &transport, framing);
             Self {
                 clock,
                 conn: crate::db::test_support::initialized_memory_conn(),
@@ -556,11 +575,24 @@ mod tests {
                     .unwrap(),
                 source,
                 framing,
+                resize_pending: Cell::new(false),
+                recipient: None,
             }
         }
 
         fn resize(&mut self, size: TerminalSize) {
             self.transport.resize(&mut self.pty, size).unwrap();
+        }
+
+        fn queue(&mut self, body: &str) -> MessageRecord {
+            use crate::broker::fleets::test_support::create_fleet_fixture;
+            use crate::broker::members::test_support::register;
+
+            let (fleet, sender) = create_fleet_fixture(&mut self.conn, "preview replay");
+            let recipient = register(&mut self.conn, fleet, "recipient", Some("%1"));
+            self.recipient = Some(recipient);
+            self.marker = Marker::new();
+            broker::send_message(&mut self.conn, sender, recipient, body).unwrap()
         }
 
         fn drain(&mut self, advance: u64, bytes: &[u8]) -> (Preview, Instant) {
@@ -587,7 +619,7 @@ mod tests {
                 &self.detector,
                 self.source,
                 self.transport.snapshot(),
-                self.marker.expected(),
+                self.marker.busy(),
             )
             .unwrap();
             (preview, deadline)
@@ -599,13 +631,25 @@ mod tests {
             deadline: Instant,
             halted: bool,
         ) -> DeliveryReport {
+            self.deliver_with_validation(preview, deadline, halted, |_| Ok(true))
+        }
+
+        fn deliver_with_validation(
+            &mut self,
+            preview: &Preview,
+            deadline: Instant,
+            halted: bool,
+            valid: impl FnOnce(&Cell<bool>) -> Result<bool>,
+        ) -> DeliveryReport {
+            let resize_pending = &self.resize_pending;
             Delivery {
-                recipient: 42,
+                recipient: self.recipient.unwrap_or(42),
                 marker: &mut self.marker,
                 plan: &self.plan,
                 framing: self.framing,
-                allow_stage: false,
+                allow_stage: self.recipient.is_some(),
                 deadline,
+                resize_pending: &|| resize_pending.get(),
             }
             .drive(
                 &mut self.conn,
@@ -617,7 +661,7 @@ mod tests {
                 },
                 preview,
                 |_| true,
-                |_| Ok(true),
+                |_| valid(resize_pending),
                 || halted,
             )
             .unwrap()
@@ -631,7 +675,13 @@ mod tests {
         ) -> (Option<String>, &'static str) {
             let (preview, deadline) = self.drain(advance, bytes);
             let report = self.deliver(&preview, deadline, halted);
-            (preview.inspection.chat_text(), report.reason)
+            (
+                preview
+                    .inspection
+                    .notification()
+                    .map(|draft| draft.text.clone()),
+                report.reason,
+            )
         }
     }
 
@@ -683,14 +733,15 @@ mod tests {
         let mut screen = bundled_fixture_value(fixture).clone();
         let width = usize::from(cols);
         let (first_row, first_prefix, continuation_prefix) = match agent {
-            CodingAgent::Claude => (34, "❯\u{a0}Reply OK. ", "  "),
-            CodingAgent::Opencode => (4, "┃ ", "┃ "),
+            CodingAgent::Claude => (34, "❯\u{a0}", "  "),
+            CodingAgent::Opencode => (3, "┃ ", "┃ "),
             CodingAgent::Codex => unreachable!("Codex uses a synthetic composer frame"),
         };
         let (first, second) = body.split_at(width - first_prefix.chars().count() - 2);
         let first = format!("{first_prefix}{first}");
         let second = format!("{continuation_prefix}{second}");
         screen["cols"] = cols.into();
+        screen["cursor_row"] = (first_row + 1).into();
         screen["cursor_col"] = second.chars().count().into();
         let lines = screen["lines"].as_array_mut().unwrap();
         for line in lines.iter_mut() {
@@ -733,26 +784,25 @@ mod tests {
                     115
                 },
             };
-            let (version, literal, frame, resized) = match agent {
+            let (version, frame, resized) = match agent {
                 CodingAgent::Claude | CodingAgent::Opencode => {
                     let (version, fixture) = if agent == CodingAgent::Claude {
                         ("2.1.325", "claude-2.1.325-director-wrap-tmux-120-1")
                     } else {
                         ("2.3.0", "opencode-2.3.0-director-wrap-tmux-120-1")
                     };
-                    let body = format!("{}Z", "a".repeat(199));
+                    let body = format!("{HEADER} {}Z", "a".repeat(170));
                     (
                         version,
-                        format!("Reply OK. {body}"),
                         native_wrap_frame(agent, fixture, wide.cols, &body),
                         native_wrap_frame(agent, fixture, narrow.cols, &body),
                     )
                 }
                 CodingAgent::Codex => {
-                    let literal = format!("{}end", "wrapped draft ".repeat(12));
+                    let literal = format!("{HEADER} {}end", "wrapped draft ".repeat(12));
                     let frame = codex_composer_frame(wide, &literal);
                     let resized = codex_composer_frame(narrow, &literal);
-                    ("0.177.3", literal, frame, resized)
+                    ("0.177.3", frame, resized)
                 }
             };
             let profile = catalog.director_profile(agent).unwrap();
@@ -760,50 +810,42 @@ mod tests {
                 ("Director", ComposerSource::Director(profile)),
                 ("member", ComposerSource::Member),
             ] {
-                for (kind, delay, restore) in [
-                    ("coalesced", None, false),
-                    ("split", Some(2000), false),
-                    ("delayed", Some(60_000), false),
-                    ("restored before quiet", Some(2000), true),
+                for (kind, split, restore) in [
+                    ("coalesced", false, false),
+                    ("split", true, false),
+                    ("restored before quiet", true, true),
                 ] {
                     let name = format!("{} {source_name} {kind}", agent.name());
-                    let mut replay = Replay::new(
-                        agent,
-                        version,
-                        source,
-                        wide,
-                        &literal,
-                        LiteralFraming::Plain,
-                    );
+                    let mut replay =
+                        Replay::new(agent, version, source, wide, LiteralFraming::Plain);
                     let (text, _) = replay.step(0, &frame, false);
-                    assert_eq!(text.as_deref(), Some(literal.as_str()), "{name}");
+                    assert!(
+                        text.as_deref().is_some_and(|text| text.starts_with(HEADER)),
+                        "{name}: {text:?}"
+                    );
                     assert!(
                         replay.pty.written.is_empty() && replay.marker.busy(),
                         "{name}"
                     );
                     replay.resize(narrow);
-                    if let Some(delay) = delay {
-                        let (clipped, _) = replay.step(900, b"\x1b[0m", false);
-                        assert!(
-                            clipped
-                                .as_ref()
-                                .is_some_and(|text| !literal.starts_with(text)),
-                            "{name}: SGR-only text {clipped:?}"
-                        );
+                    if split {
+                        replay.step(900, b"\x1b[0m", false);
                         assert!(
                             replay.pty.written.is_empty() && replay.marker.busy(),
                             "{name}"
                         );
-                        let (text, _) = replay.step(delay, b"", false);
-                        assert_eq!(text, clipped, "{name}");
+                        replay.step(999, b"", false);
                         assert!(
                             replay.pty.written.is_empty() && replay.marker.busy(),
                             "{name}"
                         );
                     }
-                    let repaint_advance = if delay.is_none() { 900 } else { 0 };
+                    let repaint_advance = if split { 0 } else { 900 };
                     let (text, _) = replay.step(repaint_advance, &resized, false);
-                    assert_eq!(text.as_deref(), Some(literal.as_str()), "{name}");
+                    assert!(
+                        text.as_deref().is_some_and(|text| text.starts_with(HEADER)),
+                        "{name}: {text:?}"
+                    );
                     assert!(
                         replay.pty.written.is_empty() && replay.marker.busy(),
                         "{name}"
@@ -813,7 +855,10 @@ mod tests {
                     if restore {
                         replay.resize(wide);
                         let (text, _) = replay.step(1, &frame, false);
-                        assert_eq!(text.as_deref(), Some(literal.as_str()), "{name}");
+                        assert!(
+                            text.as_deref().is_some_and(|text| text.starts_with(HEADER)),
+                            "{name}: {text:?}"
+                        );
                         replay.step(999, b"", false);
                         assert!(replay.pty.written.is_empty(), "{name}");
                     }
@@ -822,6 +867,79 @@ mod tests {
                     replay.step(2000, b"", false);
                     assert_eq!(replay.pty.written, replay.plan.submit(), "{name}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_changed_tail_after_split_resize_submits_once_without_a_full_repaint() {
+        let catalog = ProfileCatalog::bundled();
+        let wide = TerminalSize {
+            rows: 39,
+            cols: 120,
+        };
+        for &agent in CodingAgent::all() {
+            let narrow = TerminalSize {
+                rows: wide.rows,
+                cols: 115,
+            };
+            let (version, frame, first_row) = match agent {
+                CodingAgent::Claude => (
+                    "2.1.337",
+                    native_wrap_frame(
+                        agent,
+                        "claude-2.1.325-director-wrap-tmux-120-1",
+                        wide.cols,
+                        &format!("{HEADER} {}", "a".repeat(170)),
+                    ),
+                    35,
+                ),
+                CodingAgent::Opencode => (
+                    "2.4.5",
+                    native_wrap_frame(
+                        agent,
+                        "opencode-2.3.0-director-wrap-tmux-120-1",
+                        wide.cols,
+                        &format!("{HEADER} {}", "a".repeat(170)),
+                    ),
+                    4,
+                ),
+                CodingAgent::Codex => (
+                    "0.177.3",
+                    codex_composer_frame(wide, &format!("{HEADER} {}", "aa ".repeat(60))),
+                    wide.rows - 3,
+                ),
+            };
+            let profile = catalog.director_profile(agent).unwrap();
+            for (role, source) in [
+                ("Director", ComposerSource::Director(profile)),
+                ("member", ComposerSource::Member),
+            ] {
+                let name = format!("{} {role}", agent.name());
+                let mut replay = Replay::new(agent, version, source, wide, LiteralFraming::Plain);
+                replay.step(0, &frame, false);
+                replay.resize(narrow);
+                replay.step(500, b"\x1b[0m", false);
+                let (row, col) = replay.transport.snapshot().cursor.expect("painted cursor");
+                let tail_col = HEADER.len() + 4;
+                let update = format!("\x1b[{first_row};{tail_col}HX\x1b[{};{}H", row + 1, col + 1);
+                let (preview, deadline) = replay.drain(400, update.as_bytes());
+                let visible = &preview
+                    .inspection
+                    .notification()
+                    .unwrap_or_else(|| panic!("{name}: valid header after a tail-only repaint"))
+                    .text;
+                assert!(
+                    visible.starts_with(&format!("{HEADER} X")),
+                    "{name}: {visible:?}"
+                );
+                replay.deliver(&preview, deadline, false);
+                replay.step(999, b"", false);
+                assert!(replay.pty.written.is_empty(), "{name}");
+                replay.step(1, b"", false);
+                assert_eq!(replay.pty.written, replay.plan.submit(), "{name}");
+                replay.step(1000, b"", false);
+                assert_eq!(replay.pty.written, replay.plan.submit(), "{name}");
             }
         }
     }
@@ -836,7 +954,7 @@ mod tests {
             rows: 39,
             cols: 115,
         };
-        let literal = "a staged message";
+        let literal = HEADER;
         let visible = [
             codex_composer_frame(wide, literal).as_slice(),
             b"\x1b[?2004h",
@@ -866,7 +984,6 @@ mod tests {
                 "0.177.3",
                 ComposerSource::Member,
                 wide,
-                literal,
                 LiteralFraming::BracketedPaste,
             );
             assert_eq!(
@@ -874,6 +991,8 @@ mod tests {
                 Some(literal),
                 "{name}"
             );
+            replay.step(1000, b"", false);
+            assert_eq!(replay.pty.written, replay.plan.submit(), "{name}");
             replay.resize(narrow);
             assert_eq!(
                 replay.step(0, &empty, false).0.as_deref(),
@@ -896,7 +1015,7 @@ mod tests {
             assert!(replay.marker.busy(), "{name}");
             replay.step(1, b"", false);
             assert!(!replay.marker.busy(), "{name}");
-            assert!(replay.pty.written.is_empty(), "{name}");
+            assert_eq!(replay.pty.written, replay.plan.submit(), "{name}");
         }
     }
 
@@ -910,13 +1029,12 @@ mod tests {
             rows: 39,
             cols: 105,
         };
-        let literal = "a staged message";
+        let literal = HEADER;
         let mut replay = Replay::new(
             CodingAgent::Codex,
             "0.177.3",
             ComposerSource::Member,
             wide,
-            literal,
             LiteralFraming::Plain,
         );
         replay.resize(narrow);
@@ -927,10 +1045,354 @@ mod tests {
         replay.deliver(&preview, deadline, false);
         assert!(replay.pty.written.is_empty());
         assert!(replay.marker.busy());
-        replay.step(0, &frame, false);
+        replay.step(0, b"", false);
+        assert_eq!(replay.pty.written, b"x");
         replay.step(1000, b"", false);
         assert_eq!(replay.pty.written, b"x");
+        replay.step(0, &frame, false);
+        replay.step(999, b"", false);
+        assert_eq!(replay.pty.written, b"x");
+        replay.step(1, b"", false);
+        assert_eq!(
+            replay.pty.written,
+            [b"x".as_slice(), replay.plan.submit()].concat()
+        );
         assert!(replay.marker.busy());
+    }
+
+    #[test]
+    fn clipped_whitespace_holds_enter_until_a_repaint_verifies_ordinary_chat() {
+        let size = TerminalSize {
+            rows: 39,
+            cols: 120,
+        };
+        let row = size.rows - 2;
+        let mut clipped = codex_composer_frame(size, "   ");
+        clipped.extend(format!("\x1b[{row};{}H\x1b[2m↓\x1b[0m\x1b[{row};6H", size.cols).as_bytes());
+        let catalog = ProfileCatalog::bundled();
+        let profile = catalog.director_profile(CodingAgent::Codex).unwrap();
+        for (role, source) in [
+            ("Director", ComposerSource::Director(profile)),
+            ("member", ComposerSource::Member),
+        ] {
+            let mut free = Replay::new(
+                CodingAgent::Codex,
+                "0.177.3",
+                source,
+                size,
+                LiteralFraming::Plain,
+            );
+            let queued = free.queue("notification waiting for verified chat");
+            free.step(0, &clipped, false);
+            free.step(600_001, b"", false);
+            assert!(free.pty.written.is_empty(), "{role}");
+            assert!(!free.marker.busy(), "{role}");
+            assert_eq!(
+                broker::get_message(&free.conn, queued.message_id).unwrap(),
+                queued,
+                "{role}"
+            );
+            for (name, draft, submits) in [
+                ("slash command", "   /status", false),
+                ("bang command", "   !echo", false),
+                ("ordinary chat", "   sample draft", true),
+            ] {
+                let mut replay = Replay::new(
+                    CodingAgent::Codex,
+                    "0.177.3",
+                    source,
+                    size,
+                    LiteralFraming::Plain,
+                );
+                replay.step(0, &clipped, false);
+                replay.step(600_001, b"", false);
+                assert!(replay.pty.written.is_empty(), "{role}: {name}");
+                assert!(replay.marker.busy(), "{role}: {name}");
+
+                replay.step(0, &codex_composer_frame(size, draft), false);
+                replay.step(599_999, b"", false);
+                assert!(replay.pty.written.is_empty(), "{role}: {name}");
+                replay.step(1, b"", false);
+                let expected = if submits { replay.plan.submit() } else { b"" };
+                assert_eq!(replay.pty.written, expected, "{role}: {name}");
+            }
+        }
+    }
+
+    fn opencode_editor_frame(cols: u16, drafts: &[&str]) -> Vec<u8> {
+        use std::fmt::Write;
+
+        let width = usize::from(cols);
+        let mut frame = format!("\x1b[2J\x1b[1;1H\x1b[38;2;255;255;255m{:width$}", "");
+        for (index, text) in drafts.iter().enumerate() {
+            let row = index + 2;
+            let inner = width - 2;
+            write!(
+                frame,
+                "\x1b[{row};1H\x1b[38;2;239;108;108m┃\x1b[38;2;255;255;255m {text:inner$}"
+            )
+            .unwrap();
+        }
+        let bottom = drafts.len() + 2;
+        write!(frame, "\x1b[{bottom};1H{:width$}", "").unwrap();
+        write!(
+            frame,
+            concat!(
+                "\x1b[{};1H\x1b[38;2;239;108;108mcafleet-ask\x1b[38;2;128;128;128m · ",
+                "\x1b[38;2;255;255;255mGPT-6 Luna\x1b[38;2;128;128;128m · 10.9K (1%) · OpenCode Go · ",
+                "\x1b[38;2;255;255;255mctrl+p\x1b[38;2;128;128;128m menu\x1b[0m\x1b[{};{}H"
+            ),
+            bottom + 1,
+            bottom - 1,
+            drafts.last().expect("frame contains an editor row").len() + 3
+        )
+        .unwrap();
+        frame.into_bytes()
+    }
+
+    #[test]
+    fn full_opencode_window_holds_both_enter_paths_without_start_evidence() {
+        let size = TerminalSize {
+            rows: 40,
+            cols: 120,
+        };
+        let catalog = ProfileCatalog::bundled();
+        let profile = catalog.director_profile(CodingAgent::Opencode).unwrap();
+        for (name, start, quiet_ms) in [
+            ("matching header", HEADER, 1000),
+            ("different draft", "visible continuation", 600_000),
+        ] {
+            let first = format!("{start}{}", " tail".repeat((116 - start.len()) / 5));
+            let continuation = "rest ".repeat(23);
+            let partial = opencode_editor_frame(
+                size.cols,
+                &[
+                    &first,
+                    &continuation,
+                    &continuation,
+                    &continuation,
+                    &continuation,
+                    "end",
+                ],
+            );
+            let verified = opencode_editor_frame(size.cols, &[start]);
+            for (role, source) in [
+                ("Director", ComposerSource::Director(profile)),
+                ("member", ComposerSource::Member),
+            ] {
+                let mut replay = Replay::new(
+                    CodingAgent::Opencode,
+                    "2.4.5",
+                    source,
+                    size,
+                    LiteralFraming::Plain,
+                );
+                let (preview, deadline) = replay.drain(0, &partial);
+                let region = preview
+                    .inspection
+                    .editor
+                    .as_ref()
+                    .expect("the native frame is located")
+                    .editable;
+                assert_eq!(region.bottom - region.top, 6, "{role}: {name}");
+                replay.deliver(&preview, deadline, false);
+                replay.step(quiet_ms, b"", false);
+                replay.step(50, b"", false);
+                assert!(replay.pty.written.is_empty(), "{role}: {name}");
+                assert!(replay.marker.busy(), "{role}: {name}");
+
+                let (text, _) = replay.step(0, &verified, false);
+                assert_eq!(text.as_deref(), Some(start), "{role}: {name}");
+                replay.step(quiet_ms - 1, b"", false);
+                assert!(replay.pty.written.is_empty(), "{role}: {name}");
+                replay.step(1, b"", false);
+                assert_eq!(replay.pty.written, replay.plan.submit(), "{role}: {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn opencode_selects_fetch_before_a_body_would_fill_the_editor_window() {
+        let size = TerminalSize { rows: 40, cols: 80 };
+        let draft = "human draft ".repeat(4) + "end";
+        let frame = opencode_editor_frame(size.cols, &[&draft]);
+        let catalog = ProfileCatalog::bundled();
+        let profile = catalog.director_profile(CodingAgent::Opencode).unwrap();
+        for (role, source) in [
+            ("Director", ComposerSource::Director(profile)),
+            ("member", ComposerSource::Member),
+        ] {
+            for (name, words, uses_fetch) in [("five rows", 42, false), ("six rows", 57, true)] {
+                let mut replay = Replay::new(
+                    CodingAgent::Opencode,
+                    "2.4.5",
+                    source,
+                    size,
+                    LiteralFraming::Plain,
+                );
+                let body = "body ".repeat(words);
+                let queued = replay.queue(body.trim_end());
+                let (_, reason) = replay.step(0, &frame, false);
+                let head = format!(
+                    " [cafleet #{} from #{}] resume your work if something was running",
+                    queued.message_id, queued.from_member_id
+                );
+                let expected = if uses_fetch {
+                    format!(
+                        "{head} | fetch: cafleet message show {} --json",
+                        queued.message_id
+                    )
+                } else {
+                    format!("{head} | body: {}", body.trim_end())
+                };
+                assert_eq!(
+                    replay.pty.written,
+                    expected.as_bytes(),
+                    "{role}: {name}: {reason}"
+                );
+                assert_eq!(
+                    broker::get_message(&replay.conn, queued.message_id)
+                        .unwrap()
+                        .status,
+                    MessageStatus::Sent,
+                    "{role}: {name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn combined_geometry_uses_fetch_when_only_the_shorter_insert_fits() {
+        let size = TerminalSize { rows: 14, cols: 80 };
+        let body = "body ".repeat(87);
+        let draft = "synthetic draft ".repeat(4) + "end";
+        for (name, editor, uses_fetch) in [
+            ("empty composer", "", false),
+            ("nonempty composer", draft.as_str(), true),
+        ] {
+            let mut replay = Replay::new(
+                CodingAgent::Codex,
+                "0.177.3",
+                ComposerSource::Member,
+                size,
+                LiteralFraming::Plain,
+            );
+            let queued = replay.queue(&body);
+            let (_, reason) = replay.step(0, &codex_composer_frame(size, editor), false);
+            let head = format!(
+                "[cafleet #{} from #{}] resume your work if something was running",
+                queued.message_id, queued.from_member_id
+            );
+            let expected = if uses_fetch {
+                format!(
+                    " {head} | fetch: cafleet message show {} --json",
+                    queued.message_id
+                )
+            } else {
+                format!("{head} | body: {}␠", body.trim_end())
+            };
+            assert_eq!(replay.pty.written, expected.as_bytes(), "{name}: {reason}");
+            assert!(replay.marker.busy(), "{name}");
+            assert_eq!(
+                broker::get_message(&replay.conn, queued.message_id)
+                    .unwrap()
+                    .status,
+                MessageStatus::Sent,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_queue_hint_only_allows_an_occupied_slot_to_submit() {
+        let size = TerminalSize {
+            rows: 39,
+            cols: 120,
+        };
+        let mut frame = codex_composer_frame(size, HEADER);
+        frame
+            .extend_from_slice(b"\x1b[39;1H\x1b[2K  \x1b[1mtab\x1b[0m to queue message\x1b[37;24H");
+        let catalog = ProfileCatalog::bundled();
+        let profile = catalog.director_profile(CodingAgent::Codex).unwrap();
+        for (role, source) in [
+            ("Director", ComposerSource::Director(profile)),
+            ("member", ComposerSource::Member),
+        ] {
+            let mut free = Replay::new(
+                CodingAgent::Codex,
+                "0.177.3",
+                source,
+                size,
+                LiteralFraming::Plain,
+            );
+            let queued = free.queue("queued behind the native hint");
+            free.step(0, &frame, false);
+            free.step(600_001, b"", false);
+            assert!(free.pty.written.is_empty(), "{role}");
+            assert!(!free.marker.busy(), "{role}");
+            assert_eq!(
+                broker::get_message(&free.conn, queued.message_id).unwrap(),
+                queued,
+                "{role}"
+            );
+
+            let mut occupied = Replay::new(
+                CodingAgent::Codex,
+                "0.177.3",
+                source,
+                size,
+                LiteralFraming::Plain,
+            );
+            occupied.step(0, &frame, false);
+            occupied.step(999, b"", false);
+            assert!(occupied.pty.written.is_empty(), "{role}");
+            occupied.step(1, b"", false);
+            assert_eq!(occupied.pty.written, occupied.plan.submit(), "{role}");
+            occupied.step(600_001, b"", false);
+            assert_eq!(occupied.pty.written, occupied.plan.submit(), "{role}");
+        }
+    }
+
+    #[test]
+    fn duplicate_size_at_the_final_write_check_preserves_the_quiet_interval() {
+        let wide = TerminalSize {
+            rows: 39,
+            cols: 120,
+        };
+        let narrow = TerminalSize {
+            rows: 39,
+            cols: 105,
+        };
+        let catalog = ProfileCatalog::bundled();
+        let profile = catalog.director_profile(CodingAgent::Codex).unwrap();
+        for (name, source) in [
+            ("Director", ComposerSource::Director(profile)),
+            ("member", ComposerSource::Member),
+        ] {
+            let mut replay = Replay::new(
+                CodingAgent::Codex,
+                "0.177.3",
+                source,
+                wide,
+                LiteralFraming::Plain,
+            );
+            replay.resize(narrow);
+            replay.step(0, &codex_composer_frame(narrow, HEADER), false);
+            let (preview, deadline) = replay.drain(1000, b"");
+            replay.deliver_with_validation(&preview, deadline, false, |pending| {
+                pending.set(true);
+                Ok(true)
+            });
+            assert!(replay.resize_pending.get(), "{name}");
+            assert!(replay.pty.written.is_empty(), "{name}");
+            replay.resize(narrow);
+            replay.resize(narrow);
+            replay.resize_pending.set(false);
+            replay.step(50, b"", false);
+            assert_eq!(replay.pty.written, replay.plan.submit(), "{name}");
+            replay.step(600_000, b"", false);
+            assert_eq!(replay.pty.written, replay.plan.submit(), "{name}");
+        }
     }
 
     #[test]

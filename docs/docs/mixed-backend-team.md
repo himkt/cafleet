@@ -49,7 +49,7 @@ Send ready as your first operational broker command. Run each command separately
 cafleet message send --from-member-id {member_id} --to-member-id {director_member_id} "ready"
 
 If the role file or heading is unavailable, complete the handshake, send role-unavailable path=<absolute-path> heading=<title> and hold work until the Director resolves it.
-Keep the editor clear for automatic delivery of your assignment.
+Keep the editor clear to receive your assignment as a standalone message.
 ```
 
 ```bash

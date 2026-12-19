@@ -178,7 +178,7 @@ Example
   cafleet launch -- codex resume
   cafleet launch -- codex --no-daemon --model MODEL
 
-Director delivery waits for a verified empty chat editor. Only an unchanged message staged by this session is eligible for automatic Enter.
+Director delivery can insert a message into a verified chat draft. Automatic Enter submits the whole editor.
 ```
 
 #### Output shapes
@@ -1193,7 +1193,7 @@ No database statement runs while a writer waits for the lock.
 |---|---|
 | `member prompt`, `member exec` | Exit 1 with the runner input failure and recorded runtime context (§6.3 Runtime presentation) |
 | `member press` | Exit 1 with the primary and zero-dispatch diagnostics (§6.3 `member press`) |
-| Verified previews and marker submission | Try once per write boundary. A busy lock defers delivery |
+| Verified notification literals and Enter | Try once per write boundary. A busy lock defers delivery |
 
 Process exit releases ownership. Read-only capture needs no input lock. Deletion locking follows §6.3 `member delete` and `fleet delete`.
 
@@ -1266,13 +1266,13 @@ Use the recipient's verified chat editor (§6.9 Recipient PTY delivery). Format 
 [cafleet #MESSAGE_ID from #SENDER_ID] resume your work if something was running | fetch: cafleet message show MESSAGE_ID --json
 ```
 
-Preserve the stored body exactly. For display, fold CRLF, LF and CR to `⏎`, tabs to `␉`, and other C0/DEL controls to `\xNN` with two lowercase hexadecimal digits. In the original body's trailing Unicode White_Space run, display spaces as `␠`. Escape remaining control characters and other trailing whitespace as `\u{hex}` with lowercase unpadded hexadecimal digits. Use the bytes, scalars and cell widths of the complete rendered line for fit. Wait without writing if neither line fits.
+Preserve the stored body exactly. For display, fold CRLF, LF and CR to `⏎`, tabs to `␉`, and other C0/DEL controls to `\xNN` with two lowercase hexadecimal digits. In the original body's trailing Unicode White_Space run, display spaces as `␠`. Escape remaining control characters and other trailing whitespace as `\u{hex}` with lowercase unpadded hexadecimal digits. Apply framing and payload limits to the inserted literal, including any separators, and fit the projected combined editor text under §6.9 Recipient PTY delivery. Wait without writing if neither form fits.
 
 Read the tag immediately after the first ` | `. Treat everything after `body: ` as text, including embedded separators. For `fetch:` or exact text, use `cafleet message show MESSAGE_ID --json` with the ID in the header and the recipient's database option where applicable.
 
 ##### Held delivery
 
-Both roles hold messages behind a draft or interaction. Apply §6.9 Recipient PTY delivery for timing and eligibility.
+Both roles stage one queued message at a time in eligible verified chat, including into a draft. An interaction holds delivery. Automatic Enter submits the whole editor, which can include unfinished or private text, a changed notification tail, or a replacement draft. Apply §6.9 Recipient PTY delivery for timing, release and recovery.
 
 ##### Accepted trade-offs
 
@@ -1749,7 +1749,7 @@ Verified member preview, prompt and exec delivery and verified Director previews
 
 Inspect the same frame for requests, continuations, menus and incompatible mode. These guards take precedence for writes while extraction still supplies evidence about retained text. A menu veto is independent of tracked interaction evidence. A menu alone opens no interaction episode, and only a positively identified ordinary editor supplies composer evidence that can close a tracked request. Preserve request rule identity, fingerprint and match evidence from actual interaction matches. Project a rejected or ambiguous idle match as an unverified hold. Project a verified draft as composer text, with positive noninteraction evidence only in an ordinary editor free of guards.
 
-Locate the complete editable region from native framing, placement, known cursor and mode. Merge compatible candidates with identical editable bounds and hold competing or unsupported regions. Keep geometry, clipping and scroll evidence for those same bounds. Inspect editable rows above and below the cursor. Exclude borders, insets and footer rows. A candidate admission requires one complete unclipped, unscrolled editable row with a known cursor immediately after the ordinary prompt when available. A complete blank row with the measured idle evidence, or a nonblank entirely native-styled suggestion with no typed cells, projects as `composer_empty` under existing interaction and health guards. Any visible draft, distinguishable typed spaces or additional editable row holds; a known cursor beyond the prompt is draft evidence.
+Locate the editable region from native framing, placement, known cursor and mode. Merge compatible candidates with identical editable bounds and hold competing or unsupported regions. Keep geometry, clipping and scroll evidence for those same bounds. Inspect editable rows above and below the cursor. Exclude borders, insets and footer rows. Verified empty admission requires one complete unclipped, unscrolled editable row with a known cursor immediately after the ordinary prompt when available. A complete blank row with the measured idle evidence, or a nonblank entirely native-styled suggestion with no typed cells, projects as `composer_empty` under existing interaction and health guards. Visible draft text, distinguishable typed spaces, additional editable rows or a known cursor beyond the prompt supply draft evidence. For automatic notifications, track the verified logical start and visible extent independently of whole-draft readability. Admission into a draft requires unambiguous native caret mapping and a known projected fit.
 
 | Layout | Editor and guard evidence |
 |---|---|
@@ -1759,13 +1759,13 @@ Locate the complete editable region from native framing, placement, known cursor
 
 Claude Code can render a named opening border when the native session has a name. The named format is a run of at least two U+2500 glyphs, a space, the name, a space and one final U+2500 glyph. The name is nonempty, has no leading or trailing whitespace, and contains a character other than U+2500. Every cell in the opening border, including the name and separators, carries the same foreground. Pair it with a solid closing rule of the same painted cell width and foreground. A default-foreground pair spans `painted_cols` and requires a recognizable native mode footer. A theme-coloured pair can be up to two columns shorter than `painted_cols`. Apply the same prompt, continuation and clipping checks as for the solid opening border.
 
-Codex accepts the measured paired blank insets and paired horizontal rules. For the inset variant preserve measured clipped-edge evidence, and accept a blank status slot before visible shortcuts only when independent native styling, cursor or layout evidence resolves the editable boundary. For the rule variant require a row of U+2500 at column zero immediately before and after the editor. Both rules consist of exactly `painted_cols` glyphs of uniform native style and the same foreground. Ignore cells beyond that width. In either layout, an ordinary chat footer can end with one blank viewport row when shortcuts are absent and recognized nonblank status items precede the blank. The footer still requires complete native evidence. Interior blanks and invalid footer items invalidate that evidence. Select variants by structure regardless of native version.
+Codex accepts the measured paired blank insets and paired horizontal rules. For the inset variant preserve measured clipped-edge evidence, and accept a blank status slot before visible shortcuts only when independent native styling, cursor or layout evidence resolves the editable boundary. For the rule variant require a row of U+2500 at column zero immediately before and after the editor. Both rules consist of exactly `painted_cols` glyphs of uniform native style and the same foreground. Ignore cells beyond that width. In either layout, an ordinary chat footer can end with one blank viewport row when shortcuts are absent and recognized nonblank status items precede the blank. A wrapped session title can continue a status row containing a GPT model, a path and the title before the native shortcut, warning or queue row. Require a two-column indent and the same distinct foreground and normal styling as the final item of the preceding status row. Interior blanks and invalid footer items invalidate the footer evidence. Select variants by structure regardless of native version.
 
 The Codex paired-rule shell editor uses a bold `!` prompt with a non-default accent foreground and a final `Shell mode` footer row after recognized native status items. The status block preserves the normal wrapped-status checks and precedes the label without a shortcut, warning or queue anchor. The label ends one cell inside `painted_cols` and every label cell uses the prompt accent, default background and normal intensity without inverse video. The paired-rule shell editor can compare an already staged member exec. Ordinary chat admission and post-exec clear evidence require the ordinary chat editor. The legacy blank-inset shell shape continues to use its measured footer.
 
 An OpenCode idle chat footer can omit `ctrl+p menu` at a painted width of at most 57 columns. In this compact layout, the footer must match the native chat pattern and contain exactly four nonempty fields in order, separated by ` · `. The agent uses the editor gutter foreground, and the model uses a uniform foreground distinct from the gutter and separator. The usage field is a decimal count with optional fractional part and optional `K`, `M` or `B` suffix, followed by a space and an integer percent in parentheses. The separators, usage and provider use one secondary foreground distinct from the gutter. The usual framing, editor and native menu guards apply. Busy footers use their own measured interrupt, pending and chat evidence.
 
-An otherwise eligible bare editor admits input when spaces are indistinguishable from terminal padding, including captures with no cursor and drafts whose cursor has returned to the prompt. Require a completely visible staged literal for an admitted ambiguous preview, prompt or exec. For automatic previews apply the expanded geometry and headroom and reject bracketed candidates at or above a declared `collapsed_paste.min_scalars` threshold. A null threshold uses expanded fit and an unexpected collapse can hold submission. Choose the first eligible form (§6.5 Push notifications). If none fits, hold `composer_too_small` with zero bytes. Re-evaluate the policy during zero-byte selection, pin it on the first byte, and carry it through staging. Distinguishable extra text contradicts the comparison. When rendering erases the distinction between trailing typed spaces and terminal padding, the complete visible preview is the evidence boundary. Preserve any independently observable trailing cells and leave the editor contents intact when the comparison fails.
+An otherwise eligible bare editor admits input when spaces are indistinguishable from terminal padding, including captures with no cursor and drafts whose cursor has returned to the prompt. For an admitted ambiguous prompt or exec, require a completely visible staged literal. Distinguishable extra text contradicts the comparison. Preserve independently observable trailing cells and leave the editor contents intact when the comparison fails. Automatic notification admission and Enter use § Recipient PTY delivery, including its live cursor and logical-start checks.
 
 ###### Composer-text extraction
 
@@ -1810,7 +1810,7 @@ A cut region supplies partial evidence only where native placement and visible b
 
 A cursorless multiplexer capture locates the Codex gutter at the edge of its widest painted row. The layout rectangle can be wider than the PTY that produced those rows.
 
-Compare the written literal, consisting of the operation prefix when present and the rendered preview, prompt or command without paste markers. Compare exact visible text first, including literal text that resembles a paste token. Interpret a remaining token as a placeholder only in its profile-measured native context. An unrecognized, truncated or ambiguous placeholder is unreadable. Counts must parse and be checked against the remaining input before arithmetic advances the comparison. The match walks the staged literal in order:
+For explicit prompt and exec, compare the written literal, consisting of the operation prefix when present and the rendered prompt or command without paste markers. Compare exact visible text first, including literal text that resembles a paste token. Interpret a remaining token as a placeholder only in its profile-measured native context. An unrecognized, truncated or ambiguous placeholder is unreadable. Counts must parse and be checked against the remaining input before arithmetic advances the comparison. The match walks the staged literal in order:
 
 | Segment | Consumes from the literal |
 |---|---|
@@ -1836,7 +1836,7 @@ A region that is both clipped and scrolled is classified as scrolled. Only a com
 
 ###### Composer geometry and fit
 
-`capabilities.composer.geometry` is required whenever the composer object declares an executable submission plan. It describes how much text the native composer shows at a pane size, so delivery types only a literal the pre-submit comparison can see whole. Every composer is fitted as bottom-bounded: once the transcript fills the screen, each native keeps a measured set of rows between its composer and the screen bottom and grows the composer upward.
+`capabilities.composer.geometry` is required whenever the composer object declares an executable submission plan. It describes how much text the native composer shows at a pane size. Explicit input fits the staged literal for exact comparison. Automatic notification admission fits the projected combined text. Every composer is fitted as bottom-bounded. Once the transcript fills the screen, each native keeps a measured set of rows between its composer and the screen bottom and grows the composer upward.
 
 ```json
 {
@@ -1882,22 +1882,23 @@ Catalog loading rejects a profile file that:
 | Has an executable composer plan and no `composer.geometry` | `composer plan for <backend> requires composer geometry` |
 | Has a geometry field outside its type or form, or `min_rows` or `min_columns` inside a `text_geometry` | `composer geometry of <backend> is invalid: <field>`, where `<field>` is the field's path inside the geometry object, such as `text_window.steps` |
 
-**Fit.** Both roles read live dimensions from their own PTY screen model. The fit fields are the effective geometry of the one `composer.text` rule that extraction selects for the verified editor. When no rule, or more than one, matches a screen that observation verifies empty, delivery holds with zero bytes under `composer_geometry_unavailable`.
+**Fit.** Both roles read live dimensions from their own PTY screen model. The fit fields are the effective geometry of the one `composer.text` rule that extraction selects for the verified editor. When no rule, or more than one, matches a verified empty screen, explicit delivery holds with zero bytes under `composer_geometry_unavailable`. Notification admission holds with zero bytes when geometry is unknown.
 
 - Text columns: `T = cols − margin_columns`, and the first text row holds `T − first_row_margin_columns` cells; nothing fits when either is below 1.
 - Visible text rows with headroom `h`: `V = min(W(rows), rows − reserved_rows(rows) − h)`; nothing fits when `V < 1`. `V₀` is `V` with `h = 0`.
 - Required rows `R(literal)` for the rendered literal, the operation prefix included, wrapped by the effective `fit_wrap`. A bracketed literal at or above `collapsed_paste.min_scalars` takes `collapsed_paste.rows`. `char` wrap fills cells greedily, each scalar taking its display width and a wide scalar that does not fit starting the next row. `word` wrap breaks greedily at the last space that fits, hard-breaks a word longer than its row, and adds `wrap_slack_rows`; with `carried_space`, a row that follows a word ending exactly at the last text column starts with the separating space and holds one cell less.
 - A literal fits when `R ≤ V`.
 
-Reserve `transient_rows` for explicit input. Message delivery uses the visible editor with zero additional headroom and requires the expanded literal to fit. If clipping hides part of the staged line, wait for a fully visible editor.
+Reserve `transient_rows` for explicit input. Notification admission uses the visible editor with zero additional headroom and fits the projected combined text expanded. A bracketed notification candidate at or above a declared `collapsed_paste.min_scalars` threshold is ineligible. A null threshold uses expanded fit. After the write, evaluate the observed start and visible extent under § Recipient PTY delivery.
 
-When the Claude composer shows its closing border, delivery counts through the last visible nonblank row below that border and adds both border rows. The portion of that total above the profile's reserved rows reduces the visible fit budget. This lets visible custom status rows shorten a preview before typing. A closing border outside the capture leaves the measured profile budget in effect. The pre-submit check still verifies the whole literal against the current screen.
+When the Claude composer shows its closing border, delivery counts through the last visible nonblank row below that border and adds both border rows. The portion of that total above the profile's reserved rows reduces the visible fit budget. This lets visible custom status rows shorten a preview before typing. A closing border outside the capture leaves the measured profile budget in effect. Explicit pre-submit comparison still verifies the whole literal against the current screen.
 
 **Geometry hold.**
 
 | Condition | Observation eligibility | Delivery |
 |---|---|---|
 | Composer verified empty, but the chosen input cannot fit | `composer_empty` | Zero bytes; a preview stays pending and a prompt or exec queues with `defer_reason` `composer_too_small` |
+| Verified draft with known caret and geometry, but neither notification form fits | Existing draft classification | Zero bytes; the head stays queued |
 | No composer or interaction rule matches, and `rows < min_rows` or `cols < min_columns` | `hold:geometry` | Zero bytes, as above |
 | No rule matches at or above the minimum | `hold:unknown` | Ordinary composer hold with its stall wait |
 | Any other hold while the pane is below the minimum | Unchanged | Ordinary composer hold, with the stall wait suspended |
@@ -2641,10 +2642,10 @@ Capture the member's pane. When the composer holds text, submit or clear it with
 A blocker event's `director_action` is `{"kind":"reconcile_uncertain_input","instruction":INSTRUCTION,"inspect_argv":["cafleet","input","show","BLOCKER_ID","--json"]}`, where `BLOCKER_ID` is `blocked_by_input_id`. Use this exact instruction.
 
 ```text
-Inspect the uncertain input and the member's pane, then settle the input with input reconcile from that evidence. Queued input and message previews resume once it settles.
+Inspect the uncertain input and the member's pane, then settle the input with input reconcile from that evidence. The next eligible writer can proceed once the receipt and its independent write protections allow it.
 ```
 
-A verified empty composer resumes delivery on the next queue turn or sweep once any staged message releases the editor (§ Recipient PTY delivery). Settling a blocker resumes queued input and previews. A composer that stays unverified after clearing indicates a profile composer-rule defect. Orderly shutdown and recovery preserve deduplication of head events.
+A verified empty composer lets queued explicit input resume on its next eligible queue turn once any notification slot releases (§ Recipient PTY delivery). Fresh verified empty chat after a possible explicit literal write also satisfies the notification admission protection for that literal. A composer that stays unverified after clearing indicates a profile composer-rule defect. Orderly shutdown and recovery preserve deduplication of head events.
 
 #### CLI presentation contract
 
@@ -2819,7 +2820,7 @@ Apply these rules in order to `member prompt` and `member exec`. Use § Recipien
 1. Validate target/run identity, reachability, writer ownership, storage and receipt history. An uncertain prior attempt under this operation's own key is an operational failure; while another prompt or exec of this run is uncertain, the FIFO is stopped (§ Runner-owned deferred delivery). Unknown detection coverage is valid capability absence.
 2. A candidate or open detected interaction queues ordinary input with zero bytes. An obscured interaction remains preserved, and `permission_request`, `question` and `unknown_interaction` are all blocking interactions.
 3. A verified empty composer with the operation's executable plan uses profile delivery without Escape (§ Measured submission plans and settle intervals). The literal must fit the live composer: a prompt or exec queues with zero bytes under `composer_too_small`, or `composer_geometry_unavailable` when the screen selects no single `composer.text` rule, until it fits (§ Composer geometry and fit). This includes a working member whose composer row is empty: the native CLI queues the submitted input behind its current turn without interrupting it.
-4. With an executable plan and a busy composer, queue with zero bytes under `composer_busy` and drain by profile delivery when verified empty. On a verified-composer run every preview and queued input waits for a verified empty composer.
+4. With an executable plan and a busy composer, queue explicit input with zero bytes under `composer_busy` and drain by profile delivery when verified empty. Apply § Recipient PTY delivery for automatic notification admission.
 5. With no executable plan for this operation, including when the profile is absent, use delivery fallback. Send Escape, settle 500 ms, write the literal prefix and text, wait for the fallback literal settle interval, then send Enter (`0d`).
 
 | Selection | Bytes | `delivery.method` | Selection reason |
@@ -2892,13 +2893,13 @@ Deferred preflight retries pending finalization. Dispatch separately checks for 
 
 ##### Runner pending-preview sweep
 
-Each live runner uses the schedule in § Recipient PTY delivery while its native child is running. Stage a new message only when eligible and after earlier explicit input. A stopped FIFO, active attempt or occupied editor defers staging. A later queued prompt or exec waits for the staged message to release the editor.
+Each live runner uses the shared schedule in § Recipient PTY delivery while its native child is running. An earlier explicit operation takes priority, including one waiting for an empty editor. A stopped FIFO, unresolved explicit attempt or occupied notification slot defers staging. Later prompt and exec requests wait for slot release.
 
 Keep messages queued while the runner is unavailable (§6.2 Messaging).
 
 ##### Director delivery samples
 
-Read the launch binding on each due inbox turn (§ Recipient PTY delivery). A binding change cancels automatic Enter and preserves any occupied editor on the same PTY until release. While bound, use the shared schedule for automatic previews. Defer on storage errors. An unbound launch relays the terminal without sampling.
+Read the launch binding on each due inbox turn (§ Recipient PTY delivery). A binding change disarms Enter and preserves the occupied slot on the same PTY until release. While bound, use the shared schedule. Defer on storage errors. An unbound launch relays the terminal without sampling.
 
 Publish at most once per second, starting at the first eligible turn. Require the same database identity and update only the matching session and fleet. Record the UTC observation time, current rows and columns, the selected profile's minimum pair when available and the current preview ID if any. Store no editor text. A failed sample update leaves the relay running and retains unpublished uncertainty for the next attempt.
 
@@ -2907,39 +2908,55 @@ Publish at most once per second, starting at the first eligible turn. Require th
 | Storage unavailable | `storage_unavailable` | `unavailable` |
 | Pane lock held by another writer | `pane_busy` | `held` |
 | Bounded drain did not establish quiescence | `draining` | `held` |
-| Eligible empty chat editor and free marker, but no preview form fits | `composer_too_small` | `held` |
-| Eligible empty chat editor and free marker | `ready` | `ready` |
+| Eligible chat editor and free slot, but neither form of the head fits | `composer_too_small` | `held` |
+| Eligible empty or nonempty chat editor and free slot | `ready` | `ready` |
 | Required bracketed paste disabled | `paste_disabled` | `held` |
-| Marker blocked pending release | `waiting_for_clear` | `held` |
+| Occupied notification slot, with its message ID | `waiting_for_clear` | `held` |
 | Remaining editor holds | `composer_busy` | `held` |
 
 Record the last uncertain write with the affected message ID and publication time. §6.3 Director session checks defines the public projection.
 
 ##### Recipient PTY delivery
 
-The bound Director and ordinary member use a shared delivery procedure on their own PTYs. Require a live owner, verified profile, healthy observation and a verified empty chat editor. Open or candidate interactions, ambiguous geometry, stale output, pending human input and earlier explicit input defer staging.
+The bound Director and ordinary member use the same delivery procedure, with one in-memory slot per PTY. Pin the slot to its original binding or run and record the message and sender IDs, framing, write boundary, Enter attempt count and submit evidence.
 
-**Schedule.** Use independent monotonic deadlines for inbox admission and occupied-marker inspection. Inbox admission is due on the first live delivery turn and every 250 ms thereafter. Marker inspection is due on the first turn that starts occupied and every 50 ms while occupied. Release clears the marker deadline. Advance each due deadline from the current turn, even when eligibility blocks the work. A late turn runs each due task once.
+**Schedule.** Check the inbox on the first live delivery turn and every 250 ms thereafter. Inspect an occupied slot on its first occupied turn and every 50 ms thereafter. Advance each due monotonic deadline from the current turn, even when work is held. Inspect once on a coincident turn and handle the occupied slot first. Only a due inbox turn with a free slot can read the queued head. Release clears the occupied deadline. Continue transport forwarding, activity tracking and invalidation between inspections.
 
-On coincident deadlines, inspect once under the existing guards and handle the marker before considering inbox admission. Admit the oldest queued row only on a due inbox turn when the editor is free and eligible. A marker-only turn can submit or release without reading the inbox head. Keep forwarding, resize and activity tracking, and ownership invalidation live across timer skips. A skip by itself preserves quiet evidence. Detected ineligibility and observation gaps reset it. Measure quiet time from the first eligible observation and evaluate the transition on a due inspection.
+**Admission.** Require a live binding or run owner, healthy observation, a current unambiguous profile-verified chat editor and no pending human input. Verified empty and nonempty editors qualify under the profile guards for modes, menus, permission requests, questions and candidate interactions. A Codex native queue hint vetoes literal admission. With an occupied slot awaiting Enter, the same hint permits comparison and Enter at the ordinary threshold for an independently verified editor.
 
-Select the recipient's queued head under §6.2 Messaging. Apply §6.5 Push notifications using the live geometry and the profile's framing. Require bracketed paste mode through Enter when the selected plan requires it. Never send Escape for messages. Existing drafts stay under manual control.
+Before literal admission or either Enter timer, require a verified empty editor, a complete whitespace-only draft or the first non-whitespace character from a verified logical start. A leading `/` or `!` at that position requires validated profile evidence that it is literal chat, including after a command menu closes. Hold when the start is unknown or clipping hides the first non-whitespace character. A leading space can establish a header mismatch while the command guard still holds. OpenCode Mini uses the same gutter for the first row and continuations. Require a draft shorter than the native text window to establish its start. Apply the same limit to the projected editor when selecting the body or fetch notice.
 
-**Write boundary.** For each payload and Enter attempt, take the pane input lock nonblockingly. Drain input and output and inspect the current screen before starting a short immediate SQLite transaction with zero busy wait. Inside it revalidate the database identity, owner, placement and shutdown state. For text, recheck the queued head. Consume the single-use drain proof, checking keyboard, pointer, child output, resize and current readiness of both input sources. Defer on contention, stale proof or late activity. Make one nonblocking write and commit the result before waiting or cleaning up. No SQLite rollback can retract PTY bytes.
+A possibly written explicit prompt or exec literal blocks notification admission until fresh profile-verified empty chat after that write boundary or PTY termination. Keep this protection independent of unresolved explicit attempts, edits, observation acknowledgement and receipt reconciliation. Give earlier explicit input priority. Hold later explicit prompts and exec requests until slot release. Preserve native human input and request-bound permission answers on their existing paths.
 
-###### Marker submission
+**Placement.** Select the recipient's oldest queued row under §6.2 Messaging. For an empty editor use the selected literal as-is. In a draft, require the profile to map the native caret to a unique boundary for fit and separator selection. Add one ASCII space on each side that borders existing text on the same logical line. Test the body first and then the fetch notice. Apply framing, payload and collapse limits to the insert and verify the projected combined text fits the live geometry. An ambiguous caret, unknown fit or two forms that fail fit leave the head queued with zero written bytes. Validate profile coverage for nonempty insertion. Use one literal write with the selected framing at the native caret, with no caret movement, deletion or Escape. Reserve the submit key for the occupied slot.
 
-Occupy the editor as soon as any payload bytes might have crossed. Only a complete committed write can arm automatic Enter. Hold the exact expected text in memory for this binding. Require fresh child output and the completely visible, verified chat draft that exactly matches the staged text for one quiet second. Text, cursor, rows, columns and screen mode remain stable for the interval. A fresh frame can be rechecked to complete it. Give manual input, active explicit writes, permission handling and unresolved explicit input priority. Check eligibility before accepting a candidate or completing a transition, including required paste mode and whether the current turn is halted.
+**Write boundary.** For each literal and Enter attempt, take the pane input lock nonblockingly. Drain input and output within the existing bounds and inspect the current screen before starting a short immediate SQLite transaction with zero busy wait. Revalidate database identity, owner, placement, explicit-input blockers, shutdown and the original deadlines at the existing boundaries. For a literal, recheck the queued head in the transaction. Consume the single-use drain proof, checking keyboard, pointer, child output, pending resize and readiness of both input sources. Defer on contention, stale proof or late activity. Make one nonblocking write and commit the result before waiting or cleaning up. No SQLite rollback can retract PTY bytes.
 
-Reset quiet evidence on input activity, resize, a candidate or cursor change, loss of eligibility or an observation gap. Buttonless mouse motion resets the interval without requiring a redraw. Editor-affecting input, manual submit, a confirmed replacement, binding or ownership loss, and a storage fence permanently cancel automatic authority. Outside resize recovery, a verified nonempty draft that is neither exact nor a prefix confirms replacement. Manual input follows the native path. Send only the profile's submit key under the same write boundary. Retry once after another quiet second and fresh verification only when zero bytes were accepted. A possibly accepted key disarms further automatic submission.
+###### Notification submission and release
 
-**Resize recovery.** On a new terminal resize generation, enter recovery and discard the exact or empty quiet interval. Fresh child output must be newer than the latest resize boundary and the applicable stage, submit and manual-input boundaries. Track recovery independently of occupancy and automatic authority. Apply cancellations even when observed on the same turn as a resize. Retain existing cancellations and Enter attempt counts.
+| Slot | Transition |
+|---|---|
+| Free | A complete committed literal starts Awaiting Enter. A possible write without a complete commit starts Awaiting clearance, disarmed. A proven zero-byte write leaves the slot free. |
+| Awaiting Enter | A complete or possibly written automatic Enter, a recognized manual submit, binding or run loss, storage fencing or attempt budget exhaustion moves the slot to Awaiting clearance. |
+| Awaiting clearance | Hold disarmed until the release evidence below qualifies or the PTY ends. |
 
-During recovery, accept the fully visible verified exact draft as an exact candidate and as evidence of visibility. Incomplete, nonmatching, clipped, scrolled or unverified frames keep the editor occupied and clear quiet evidence. A nonmatching frame during recovery can be an intermediate redraw. An exact quiet second ends recovery and permits Enter if authority and the attempt budget remain. Another resize starts recovery again.
+**Enter.** Require a committed pending write, a verified active chat editor with a known cursor, and child output newer than the literal or applicable input boundary. Apply the chat guards, prioritize pending human input and require any selected paste mode to remain enabled. Read the leading cells at logical offset zero from the profile's prompt boundary through verified soft-wrap joins. Match the exact brackets, spaces and unpadded IDs of `[cafleet #MESSAGE_ID from #SENDER_ID]`.
 
-**Release.** Require fresh, verified empty output after a visible draft, a manual submit in verified chat or an automatic Enter that may have written bytes. Record complete manual submission against the verified chat screen sequence at the input forwarding boundary. The sequences must match and the chat verification must belong to the input's resize generation. Retain valid evidence across later resizes and unverified frames. Output used to release after submission must be newer than the submit boundary. An unseen draft stays occupied through empty frames until qualifying submit evidence permits release or a fresh PTY starts with a free editor.
+| Verified editor evidence | Enter threshold |
+|---|---|
+| Complete matching leading header, including when its tail is clipped or altered | 1 second |
+| Proven different start or verified end of a shorter nonempty draft, including when the header appears later in the draft | 10 minutes |
+| Empty, unreadable or indeterminate start or header classification | Hold |
 
-In resize recovery, an otherwise releasable empty composer must complete its own quiet second. A return to the literal starts the exact interval again. Release on the due inspection that verifies the stable empty composer at or after the deadline. Release returns control to waiting writers under the existing arbitration. A later repaint of the old literal carries no automatic Enter authority.
+Measure monotonic time from the first eligible observation. Require unchanged classification, verified visible editor text, visible extent and wrap or clipping boundaries, cursor, dimensions and screen mode. Keyboard or pointer activity, a change in evidence, an observation gap or lost eligibility restarts the interval. A due check may use the same frame at or after the deadline. A skipped inspection preserves the interval. Edits and replacements can qualify for a new interval while the write remains pending. Keep draft comparisons in memory only for the active interval. Samples, diagnostics and stored evidence carry outcomes and message metadata without editor text.
+
+Veto writes while a resize signal is pending. Compare the reported dimensions to the effective size, including the initial PTY size. An identical report preserves the screen sequence, resize generation and quiet interval. Once it clears, the next due inspection can obtain a new write proof without new child output. A genuine resize invalidates timing and requires current output under the same rules as other redraws.
+
+Both timer paths use the profile submit key and the same guarded write. Pre-write deferrals preserve the attempt budget. A proven zero-byte Enter permits one retry after a new full interval for the current candidate.
+
+**Release.** Hold the slot through blank or unreadable frames. Require a complete or possibly written automatic Enter, or complete manual submission forwarded against verified active chat, then a fresh verified empty editor newer than that boundary. Keep it eligible and empty for one quiet second under the same activity, geometry and observation resets. Verify manual submission against the forwarding screen sequence and resize generation, and retain that evidence through later redraws. A manual submit without that proof disarms automatic Enter and requires a subsequent verified submit for ordinary release. A return to nonempty chat keeps the slot occupied and disarmed after submission.
+
+Clearing or replacing the draft alone keeps the slot occupied. Use a verified native submit followed by stable empty chat, or a fresh PTY when the frontend supplies no usable release evidence. After release, resume writer arbitration and treat any reappearing notification as ordinary draft text. The next notification is staged once. If old text leads or replaces it while awaiting Enter, the ten-minute rule applies to the resulting editor. While awaiting clearance, the slot stays disarmed.
 
 ###### Message accounting
 
@@ -2970,11 +2987,11 @@ Every Claude Director style test compares the colours of native parts with one a
 | Default foreground | Idle | Always, including an idle spaces-only draft that the cursor condition admits |
 | A theme foreground | Running turn, during model output or a foreground tool call | The native footer row carries the interrupt hint segment in the glyph's foreground; otherwise the sweep holds `composer_busy` |
 
-The native footer row is the last captured row below the editor's closing border that begins with the native permission-mode line: the two-space margin and either the `⏵⏵ … mode on` indicator, optionally followed by ` (shift+tab to cycle)`, or the `⏸ … mode on` indicator Claude Code renders in its `default` permission mode. Only that row certifies a running-turn bare editor; text in Claude's custom status slots, between the closing border and the footer row, never certifies, even when it contains `esc to interrupt`. The interrupt hint segment is `· esc to interrupt`, matched as a `·`-separated segment of the footer row whose cells all carry the prompt glyph's foreground. Claude Code draws the running-turn glyph and the footer hints in one secondary colour of its theme, so every theme palette is read the same way. A capture taken inside Claude's repaint window can still show the hint just after a keystroke; the 1 s settle-and-recheck before Enter and the complete pre-submit comparison cover that race.
+The native footer row is the last captured row below the editor's closing border that begins with the native permission-mode line: the two-space margin and either the `⏵⏵ … mode on` indicator, optionally followed by ` (shift+tab to cycle)`, or the `⏸ … mode on` indicator Claude Code renders in its `default` permission mode. Only that row certifies a running-turn bare editor; text in Claude's custom status slots, between the closing border and the footer row, never certifies, even when it contains `esc to interrupt`. The interrupt hint segment is `· esc to interrupt`, matched as a `·`-separated segment of the footer row whose cells all carry the prompt glyph's foreground. Claude Code draws the running-turn glyph and the footer hints in one secondary colour of its theme, so every theme palette is read the same way. A capture taken inside Claude's repaint window can still show the hint just after a keystroke. Apply each operation's final write guards to current observations and pending input.
 
 A cursor beyond column 2 distinguishes an idle spaces-only draft from a bare editor. Moving the cursor back can make such a draft indistinguishable from padding.
 
-**OpenCode bare editor.** An `opencode_mini` Director editor that the locator guards admit, whose text is exactly `┃`, counts as empty when every painted cell from column 2 to the row's painted width is blank and carries the foreground of the column-1 margin cell, and its cursor, when the capture carries one, is at column 2. An editor showing the native placeholder after `┃ ` counts as empty when every placeholder cell carries the footer's secondary foreground. The gutter glyph carries a theme foreground, and the chat-mode footer certifies the editor through relative styling, so every OpenCode theme palette is read the same way. The footer's mode name carries the gutter glyph's foreground, every `·` separator and hint shares one secondary foreground that differs from the gutter's, and each key (`ctrl+p`, `esc interrupt` or `esc stop`, `ctrl+x q`) carries one foreground that differs from the secondary one. A native menu is a bold `Commands` or `Select model` title on a non-default background. A theme that draws typed text in the margin's foreground renders an idle spaces-only draft exactly like an empty editor. The cursor and pre-submit comparison rules of the Claude bare editor apply to that draft: a cursor after the spaces holds `composer_busy`, and a cursor-free capture, as on herdr, admits it and ends in `literal_mismatch` with the literal left in the composer.
+**OpenCode bare editor.** An `opencode_mini` Director editor that the locator guards admit, whose text is exactly `┃`, counts as empty when every painted cell from column 2 to the row's painted width is blank and carries the foreground of the column-1 margin cell, and its cursor, when the capture carries one, is at column 2. An editor showing the native placeholder after `┃ ` counts as empty when every placeholder cell carries the footer's secondary foreground. The gutter glyph carries a theme foreground, and the chat-mode footer certifies the editor through relative styling, so every OpenCode theme palette is read the same way. The footer's mode name carries the gutter glyph's foreground, every `·` separator and hint shares one secondary foreground that differs from the gutter's, and each key (`ctrl+p`, `esc interrupt` or `esc stop`, `ctrl+x q`) carries one foreground that differs from the secondary one. A native menu is a bold `Commands` or `Select model` title on a non-default background. A theme that draws typed text in the margin's foreground renders an idle spaces-only draft exactly like an empty editor. Apply the Claude bare editor cursor rule to distinguish visible spaces. Use § Recipient PTY delivery for notification admission and submission.
 
 ##### Composer diagnostics
 
@@ -3121,7 +3138,7 @@ A routed request that arrives with no event follows the refusal route above.
 
 A run whose backend has no bundled profile, and a capability its bundled profile does not declare, retain explicit `unknown` coverage and manual operation; fixed-policy launch modes use the backend's bundled profile like every other mode.
 
-With a live member runner and available storage, the latency target is two seconds from a stable prompt to inbox commit and, while the verified Director wrapper is bound, the Director composer is verified empty and no older Director message is held, another two seconds from commit to the start of a Director delivery attempt (§ Recipient PTY delivery); while delivery is held, the preview waits until the hold clears.
+With a live member runner and available storage, the latency target is two seconds from a stable prompt to inbox commit. While the verified Director wrapper is bound and the editor and notification slot permit admission, the target is another two seconds from commit to the start of a Director delivery attempt (§ Recipient PTY delivery).
 
 #### Runtime failure texts
 

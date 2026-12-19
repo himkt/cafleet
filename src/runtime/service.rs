@@ -1150,18 +1150,21 @@ impl RunnerLoop<'_> {
         )?;
         let native = &mut self.native;
         if self.resize.swap(false, Ordering::AcqRel) {
+            let generation = native.transport.resize_generation();
             native
                 .transport
                 .resize(native.pty, terminal_size(self.terminal)?)?;
-            #[cfg(test)]
-            let mut observer = native.controller.observer_for(
-                native.writer,
-                native.clock,
-                ObservationPhase::Resize,
-            );
-            #[cfg(not(test))]
-            let mut observer = native.controller.observer(native.writer, native.clock);
-            observer.observe(&native.transport.snapshot())?;
+            if native.transport.resize_generation() != generation {
+                #[cfg(test)]
+                let mut observer = native.controller.observer_for(
+                    native.writer,
+                    native.clock,
+                    ObservationPhase::Resize,
+                );
+                #[cfg(not(test))]
+                let mut observer = native.controller.observer(native.writer, native.clock);
+                observer.observe(&native.transport.snapshot())?;
+            }
         }
         let coordinator = started(&mut self.coordinator);
         let progress = coordinator.progress_with_manual(native.transport, |transport| {
@@ -1322,10 +1325,7 @@ impl InputTurns {
         io: &mut impl InputTurnIo,
     ) -> Result<InputTurnOutcome> {
         self.housekeep_queue(coordinator, conn, io)?;
-        coordinator.track_message_eligibility(
-            io.controller(),
-            io.terminate_requested() || io.resize_requested(),
-        );
+        coordinator.track_message_eligibility(io.controller(), io.terminate_requested());
         let staged = coordinator.staged_message_id();
         let due = self
             .preview_schedule
@@ -1572,7 +1572,8 @@ impl InputTurnIo for LoopIo<'_, '_> {
             self.native.controller,
             allow_stage,
             deadline,
-            || terminate.load(Ordering::Acquire) || resize.load(Ordering::Acquire),
+            || terminate.load(Ordering::Acquire),
+            || resize.load(Ordering::Acquire),
         )
     }
     fn terminate_requested(&self) -> bool {
@@ -2341,7 +2342,8 @@ pub(crate) mod test_support {
             crate::runtime::service::test_support::input_service::native::run(path);
         }
         pub(crate) const NATIVE_ENV: &str = "CAFLEET_REVIEW_SERVICE_INPUT_NATIVE";
-        pub(crate) const SYNTHETIC_EMPTY: &[u8] = b"\x1b[2J\x1b[23;1HSynthetic state\r\nState end";
+        pub(crate) const SYNTHETIC_EMPTY: &[u8] =
+            b"\x1b[2J\x1b[23;1HSynthetic state\r\nState end\x1b[23;3H";
         /// A manual line that makes the native child show a detected permission form instead of
         /// journaling it; the next journaled line restores the composer screen.
         pub(crate) const FORM_LINE: &str = "show-permission-form";
@@ -3640,6 +3642,7 @@ pub(crate) mod test_support {
             child: &'a mut NativeChild,
             display: &'a mut FakeDisplay,
             drain_probe: &'a mut Option<DrainProbe>,
+            resize_requested: bool,
         }
 
         #[derive(Default)]
@@ -3704,6 +3707,7 @@ pub(crate) mod test_support {
                 deadline: Instant,
             ) -> Result<()> {
                 self.child.programmatic = true;
+                let resize_requested = self.resize_requested;
                 let advanced = coordinator.advance_message(
                     conn,
                     self.transport,
@@ -3713,6 +3717,7 @@ pub(crate) mod test_support {
                     allow_stage,
                     deadline,
                     || false,
+                    || resize_requested,
                 );
                 self.child.programmatic = false;
                 advanced
@@ -3721,7 +3726,7 @@ pub(crate) mod test_support {
                 false
             }
             fn resize_requested(&self) -> bool {
-                false
+                self.resize_requested
             }
             fn shutdown_deadlines(&self) -> ShutdownDeadlines {
                 ShutdownDeadlines::starting_now(self.clock)
@@ -3747,6 +3752,7 @@ pub(crate) mod test_support {
             pub(crate) child: NativeChild,
             pub(crate) display: FakeDisplay,
             pub(crate) drain_probe: Option<DrainProbe>,
+            pub(crate) resize_requested: bool,
             pub(crate) replies: Vec<std::result::Result<InputControlReply, CafleetError>>,
             pub(crate) held_pane: Option<crate::pane_lock::PaneLock>,
             writer_hooks: Arc<ScenarioWriterHooks>,
@@ -3773,7 +3779,8 @@ pub(crate) mod test_support {
             use crate::coding_agent::catalog::test_support::synthetic_composer_line;
             match paint {
                 Paint::Whole if typed.starts_with("[cafleet #") => {
-                    format!("\x1b[23;1H\x1b[2KSynthetic input: {typed}\r\n\x1b[2KState end")
+                    let col = "Synthetic input: ".len() + typed.chars().count() + 1;
+                    format!("\x1b[23;1H\x1b[2KSynthetic input: {typed}\r\n\x1b[2KState end\x1b[23;{col}H")
                         .into_bytes()
                 }
                 Paint::Whole => synthetic_composer_echo(typed),
@@ -4040,6 +4047,7 @@ pub(crate) mod test_support {
                     child,
                     display: FakeDisplay::default(),
                     drain_probe: None,
+                    resize_requested: false,
                     replies: Vec::new(),
                     held_pane: None,
                     writer_hooks,
@@ -4177,6 +4185,7 @@ pub(crate) mod test_support {
                     child: &mut self.child,
                     display: &mut self.display,
                     drain_probe: &mut self.drain_probe,
+                    resize_requested: self.resize_requested,
                 };
                 match self.turns.turn(
                     &mut self.coordinator,
@@ -5544,6 +5553,7 @@ mod tests {
         const BODY: &str = "first message";
         const NEXT: &str = "next message";
         const LONG: &str = "日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語\nsecond line \x1b \"quoted\"";
+        const CODEX_IDLE: &str = "codex-0.177.3-composer-259-tmux-member-clear-120";
 
         fn fetch_line(message: &crate::broker::MessageRecord) -> String {
             format!(
@@ -5568,10 +5578,60 @@ mod tests {
         }
 
         fn draw_synthetic_literal(runner: &mut Runner, literal: &str) {
+            let col = "Synthetic input: ".len() + literal.chars().count() + 1;
             runner.child.draw(
-                format!("\x1b[23;1H\x1b[2KSynthetic input: {literal}\r\n\x1b[2KState end")
-                    .into_bytes(),
+                format!(
+                    "\x1b[23;1H\x1b[2KSynthetic input: {literal}\r\n\x1b[2KState end\x1b[23;{col}H"
+                )
+                .into_bytes(),
             );
+        }
+
+        #[test]
+        fn a_member_stages_at_a_nonempty_native_caret_before_the_slow_submit() {
+            const DRAFT: &str = "private-text stand-in";
+
+            let mut runner = Runner::new(CODEX_IDLE, Some(CODEX_IDLE));
+            runner.settle();
+            let screen = runner.transport.snapshot();
+            let size = crate::runtime::TerminalSize {
+                rows: screen.rows,
+                cols: screen.cols,
+            };
+            runner.child.draw(codex_composer_frame(size, DRAFT));
+            runner.step(Step::Message(BODY));
+            runner.step(Step::Message(NEXT));
+            for _ in 0..200 {
+                runner.clock.advance(Duration::from_millis(5));
+                runner.turn();
+                if runner.message_status(BODY) == Sent {
+                    break;
+                }
+            }
+            let literal = runner.message_line(BODY);
+            let inserted = format!(" {literal}");
+            let sent = runner.message(BODY);
+            let queued = runner.message(NEXT);
+            assert_eq!(sent.status, Sent);
+            assert_eq!(queued.status, Queued);
+            assert_eq!(runner.child.written, inserted.as_bytes());
+
+            runner
+                .child
+                .draw(codex_composer_frame(size, &format!("{DRAFT}{inserted}")));
+            runner.clock.advance(Duration::from_millis(50));
+            let observed_at = runner.clock.now();
+            runner.turn();
+            runner
+                .clock
+                .advance((observed_at + Duration::from_millis(599_999)) - runner.clock.now());
+            runner.turn();
+            assert_eq!(runner.child.written, inserted.as_bytes());
+            runner.clock.advance(Duration::from_millis(50));
+            runner.turn();
+            assert_eq!(runner.child.written, format!("{inserted}\r").as_bytes());
+            assert_eq!(runner.message(BODY), sent);
+            assert_eq!(runner.message(NEXT), queued);
         }
 
         #[test]
@@ -5590,7 +5650,10 @@ mod tests {
         fn member_inspects_once_on_coincident_turns_and_admits_only_at_inbox_deadlines() {
             use crate::runtime::preview::test_support::{Counts, take_counts};
 
-            for (release, reads_at_release) in [(1100, 0), (1250, 1)] {
+            for (name, empty_at, early_check, released_at, reads_at_release) in [
+                ("slot-only release", 1100, Some(2099), 2149, 0),
+                ("coincident release", 1250, None, 2250, 1),
+            ] {
                 let mut runner = Runner::message_runner(Paint::Empty);
                 runner.step(Step::Message(BODY));
                 runner.step(Step::Message(NEXT));
@@ -5607,34 +5670,39 @@ mod tests {
                             inspections,
                             head_reads
                         },
-                        "{release}: at {elapsed} ms"
+                        "{name}: at {elapsed} ms"
                     );
                 };
                 step(&mut runner, 0, 1, 1);
                 let sent = runner.message(BODY);
-                assert_eq!(sent.status, Sent, "{release}");
+                assert_eq!(sent.status, Sent, "{name}");
                 runner.repaint(Paint::Whole);
                 step(&mut runner, 50, 1, 0);
                 step(&mut runner, 75, 0, 0);
                 step(&mut runner, 100, 1, 0);
                 step(&mut runner, 250, 1, 0);
                 step(&mut runner, 1000, 1, 0);
-                assert_eq!(runner.child.written, literal.as_bytes(), "{release}");
+                assert_eq!(runner.child.written, literal.as_bytes(), "{name}");
                 step(&mut runner, 1050, 1, 0);
                 let submitted = format!("{literal}\r");
-                assert_eq!(runner.child.written, submitted.as_bytes(), "{release}");
-                step(&mut runner, release, 1, reads_at_release);
-                if reads_at_release == 0 {
-                    assert_eq!(runner.child.written, submitted.as_bytes(), "{release}");
-                    assert_eq!(runner.message_status(NEXT), Queued, "{release}");
-                    step(&mut runner, 1250, 1, 1);
+                assert_eq!(runner.child.written, submitted.as_bytes(), "{name}");
+                step(&mut runner, empty_at, 1, 0);
+                if let Some(early) = early_check {
+                    step(&mut runner, early, 1, 0);
+                    assert_eq!(runner.child.written, submitted.as_bytes(), "{name}");
+                    assert_eq!(runner.message_status(NEXT), Queued, "{name}");
+                    step(&mut runner, released_at, 1, reads_at_release);
+                    assert_eq!(runner.message_status(NEXT), Queued, "{name}");
+                    step(&mut runner, early + 250, 1, 1);
+                } else {
+                    step(&mut runner, released_at, 1, reads_at_release);
                 }
-                assert_eq!(runner.message(BODY), sent, "{release}");
-                assert_eq!(runner.message_status(NEXT), Sent, "{release}");
+                assert_eq!(runner.message(BODY), sent, "{name}");
+                assert_eq!(runner.message_status(NEXT), Sent, "{name}");
                 assert_eq!(
                     runner.child.written,
                     format!("{submitted}{}", runner.message_line(NEXT)).as_bytes(),
-                    "{release}"
+                    "{name}"
                 );
             }
         }
@@ -5681,7 +5749,7 @@ mod tests {
         }
 
         #[test]
-        fn member_resize_releases_after_stable_empty_and_leaves_the_old_literal_disarmed() {
+        fn member_resize_keeps_a_stably_empty_editor_occupied_until_manual_submit() {
             use crate::runtime::TerminalSize;
 
             let mut runner = staged(Paint::Whole);
@@ -5703,9 +5771,16 @@ mod tests {
             runner.run_for(Duration::from_millis(900));
             assert_eq!(runner.child.written, literal.as_bytes());
             assert_eq!(runner.message_status(NEXT), Queued);
-            runner.run_for(Duration::from_millis(500));
+            runner.run_for(Duration::from_secs(3));
+            assert_eq!(runner.child.written, literal.as_bytes());
+            assert_eq!(runner.message_status(NEXT), Queued);
+            runner.step(Step::Type(b"\r"));
+            runner.run_for(Duration::from_millis(900));
+            assert_eq!(runner.child.written, format!("{literal}\r").as_bytes());
+            assert_eq!(runner.message_status(NEXT), Queued);
+            runner.run_for(Duration::from_millis(600));
             let next = runner.message(NEXT);
-            let written = format!("{literal}{}", runner.message_line(NEXT));
+            let written = format!("{literal}\r{}", runner.message_line(NEXT));
             assert_eq!(next.status, Sent);
             assert_eq!(runner.child.written, written.as_bytes());
             draw_synthetic_literal(&mut runner, &literal);
@@ -5713,6 +5788,32 @@ mod tests {
             assert_eq!(runner.child.written, written.as_bytes());
             assert_eq!(runner.message(BODY), first);
             assert_eq!(runner.message(NEXT), next);
+        }
+
+        #[test]
+        fn member_uses_existing_quiet_time_after_pending_size_is_reported_unchanged() {
+            use crate::runtime::TerminalSize;
+
+            let mut runner = staged(Paint::Empty);
+            let literal = runner.message_line(BODY);
+            let sent = runner.message(BODY);
+            runner.repaint(Paint::Whole);
+            runner.run_for(Duration::from_millis(800));
+            runner.resize_requested = true;
+            runner.run_for(Duration::from_millis(500));
+            assert_eq!(runner.child.written, literal.as_bytes());
+            runner.resize_requested = false;
+            let screen = runner.transport.snapshot();
+            let size = TerminalSize {
+                rows: screen.rows,
+                cols: screen.cols,
+            };
+            let sequence = runner.transport.screen_seq();
+            runner.transport.resize(&mut runner.child, size).unwrap();
+            assert_eq!(runner.transport.screen_seq(), sequence);
+            runner.run_for(Duration::from_millis(100));
+            assert_eq!(runner.child.written, format!("{literal}\r").as_bytes());
+            assert_eq!(runner.message(BODY), sent);
         }
 
         #[test]
@@ -5884,8 +5985,7 @@ mod tests {
         }
 
         #[test]
-        fn an_edit_disarms_enter_and_occupies_the_editor_until_it_clears() {
-            use crate::runtime::TerminalSize;
+        fn a_replacement_after_a_clear_submits_only_after_ten_quiet_minutes() {
             use crate::runtime::preview::test_support::take_counts;
 
             let mut runner = staged(Paint::Whole);
@@ -5897,38 +5997,40 @@ mod tests {
             runner.turn();
             assert_eq!(take_counts().inspections, 0);
             assert_eq!(runner.child.written, format!("{literal}x").as_bytes());
-            runner
-                .transport
-                .resize(
-                    &mut runner.child,
-                    TerminalSize {
-                        rows: 24,
-                        cols: 145,
-                    },
-                )
-                .unwrap();
-            draw_synthetic_literal(&mut runner, &literal);
             runner.step(Step::Message(NEXT));
+            runner.repaint(Paint::Empty);
             runner.run_for(Duration::from_secs(4));
             assert_eq!(runner.child.written, format!("{literal}x").as_bytes());
-            assert_eq!(runner.message_status(BODY), Sent);
-            assert_eq!(runner.message_status(NEXT), Queued);
-            runner.repaint(Paint::Empty);
-            runner.run_for(Duration::from_millis(1500));
-            assert_eq!(runner.message_status(NEXT), Sent);
-            assert_eq!(runner.typed(&runner.message_line(NEXT)), 1);
+            let sent = runner.message(BODY);
+            let queued = runner.message(NEXT);
+            draw_synthetic_literal(&mut runner, "private-text stand-in");
+            runner.clock.advance(Duration::from_millis(50));
+            let observed_at = runner.clock.now();
+            runner.turn();
+            runner
+                .clock
+                .advance((observed_at + Duration::from_millis(599_999)) - runner.clock.now());
+            runner.turn();
+            assert_eq!(runner.child.written, format!("{literal}x").as_bytes());
+            runner.clock.advance(Duration::from_millis(50));
+            runner.turn();
+            assert_eq!(runner.child.written, format!("{literal}x\r").as_bytes());
+            assert_eq!(runner.message(BODY), sent);
+            assert_eq!(runner.message(NEXT), queued);
         }
 
         #[test]
-        fn a_manual_submit_releases_an_unseen_message_without_a_second_enter() {
+        fn a_manual_submit_releases_an_unseen_message_after_stable_empty() {
             let mut runner = staged(Paint::Empty);
             let literal = runner.message_line(BODY);
+            runner.step(Step::Message(NEXT));
+            runner.run_for(Duration::from_millis(250));
             runner.step(Step::Type(b"\r"));
-            runner.run_for(Duration::from_secs(2));
+            runner.run_for(Duration::from_millis(850));
             assert_eq!(runner.child.written, format!("{literal}\r").as_bytes());
             assert_eq!(runner.message_status(BODY), Sent);
+            assert_eq!(runner.message_status(NEXT), Queued);
             runner.set_paint(Paint::Whole);
-            runner.step(Step::Message(NEXT));
             runner.run_for(Duration::from_secs(4));
             assert_eq!(
                 runner.child.written,
@@ -7049,13 +7151,17 @@ mod tests {
         fn an_obstacle_defers_the_sweep_with_zero_bytes_until_it_clears() {
             const CASES: &[Scenario] = &[
                 Scenario {
-                    name: "a non-empty composer blocks delivery until it verifies empty",
+                    name: "an earlier explicit writer holds the nonempty composer",
                     screen: IDLE,
                     redraw: Some(IDLE),
                     interrupt: None,
                     steps: &[
                         Step::Screen(DRAFT),
                         Step::Run(Duration::from_millis(100)),
+                        Step::Prompt {
+                            key: "prompt:before-notification",
+                            literal: "earlier explicit operation",
+                        },
                         Step::Message("blocked preview"),
                         Step::Run(SWEEP_WINDOW),
                     ],
@@ -7090,6 +7196,11 @@ mod tests {
                 runner.step(Step::Run(Duration::from_secs(10)));
                 let line = runner.message_line("blocked preview");
                 assert_eq!(runner.typed(&line), 1, "{name}");
+                if name == "an earlier explicit writer holds the nonempty composer" {
+                    let prompt = "earlier explicit operation";
+                    assert_eq!(runner.typed(prompt), 1, "{name}");
+                    assert!(runner.typed_at(prompt) < runner.typed_at(&line), "{name}");
+                }
                 assert_eq!(
                     runner.message_status("blocked preview"),
                     crate::broker::MessageStatus::Sent,
@@ -7326,6 +7437,57 @@ mod tests {
                 "the FIFO drains before the sweep"
             );
             runner.finish();
+        }
+
+        #[test]
+        fn reconciled_explicit_input_keeps_preview_admission_blocked_until_fresh_empty_chat() {
+            const KEY: &str = "prompt:retained-after-reconcile";
+            const LITERAL: &str = "explicit draft FORM_MID_WRITE";
+            const NOTICE: &str = "message behind the retained explicit draft";
+            const RETAINED: Scenario = Scenario {
+                name: "reconcile an explicit literal with a visible draft",
+                screen: IDLE,
+                redraw: Some(IDLE),
+                interrupt: Some(MID_WRITE),
+                steps: &[
+                    Step::Prompt {
+                        key: KEY,
+                        literal: LITERAL,
+                    },
+                    Step::Run(Duration::from_secs(3)),
+                ],
+                events: &["input_delivery_result", "interaction_opened"],
+            };
+            let mut runner = RETAINED.run();
+            assert_eq!(
+                submission(&runner.replies[0]).status,
+                SubmissionStatus::Uncertain
+            );
+            let written = runner.child.written.clone();
+            assert_eq!(runner.typed(LITERAL), 1);
+            let screen = runner.transport.snapshot();
+            runner.child.draw(codex_composer_frame(
+                crate::runtime::TerminalSize {
+                    rows: screen.rows,
+                    cols: screen.cols,
+                },
+                LITERAL,
+            ));
+            runner.run_for(Duration::from_secs(1));
+            runner.step(Step::Message(NOTICE));
+            let queued = runner.message(NOTICE);
+            runner.step(Step::Reconcile(KEY));
+            runner.run_for(SWEEP_WINDOW);
+            assert_eq!(runner.child.written, written);
+            assert_eq!(runner.message(NOTICE), queued);
+
+            runner.step(Step::Screen(IDLE));
+            runner.run_for(Duration::from_secs(4));
+            assert_eq!(
+                runner.message_status(NOTICE),
+                crate::broker::MessageStatus::Sent
+            );
+            assert_eq!(runner.typed(&runner.message_line(NOTICE)), 1);
         }
 
         #[test]

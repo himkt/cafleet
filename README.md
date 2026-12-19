@@ -44,7 +44,7 @@ For automatic previews, start your agent inside tmux or herdr. For example, to u
 cafleet launch -- codex --no-daemon
 ```
 
-Keep the chat editor clear for automatic delivery. CAFleet waits while you have a draft or an open dialog. See [Director sessions](https://www.himkt.dev/cafleet/concepts/director) for submission checks, supported launch options and delivery recovery.
+Keep the chat editor clear for a standalone preview. CAFleet can insert a message into an existing draft, and automatic Enter submits the whole editor. See [Director sessions](https://www.himkt.dev/cafleet/concepts/director) for submission timing and recovery.
 
 ## Documentation
 

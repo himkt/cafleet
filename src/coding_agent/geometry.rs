@@ -85,11 +85,24 @@ impl LiveComposer {
         framing: LiteralFraming,
         headroom: Headroom,
     ) -> bool {
+        self.fits_visible_insertion(literal, literal, framing, headroom, None)
+    }
+
+    pub(super) fn fits_visible_insertion(
+        &self,
+        literal: &str,
+        combined: &str,
+        framing: LiteralFraming,
+        headroom: Headroom,
+        row_cap: Option<usize>,
+    ) -> bool {
+        let available_rows = self.available_rows(headroom);
+        let available_rows = row_cap.map_or(available_rows, |cap| available_rows.min(cap));
         self.geometry.collapsed_rows(literal, framing).is_none()
             && self
                 .geometry
-                .expanded_rows(literal, self.fit_columns())
-                .is_some_and(|rows| rows <= self.available_rows(headroom))
+                .expanded_rows(combined, self.fit_columns())
+                .is_some_and(|rows| rows <= available_rows)
     }
 
     fn fit_columns(&self) -> u16 {
@@ -140,7 +153,7 @@ impl ComposerGeometry {
     }
 
     /// The composer window `W(rows)`, or `None` when it is unbounded.
-    fn window(&self, rows: u16) -> Option<usize> {
+    pub(super) fn window(&self, rows: u16) -> Option<usize> {
         match &self.text_window {
             TextWindow::Unbounded => None,
             TextWindow::Fraction {

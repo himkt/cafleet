@@ -806,7 +806,10 @@ pub(super) struct EditorTextEvidence {
 struct MeasuredEditor {
     mode: ComposerMode,
     visible: Vec<Segment>,
+    rows: Vec<EditorRow>,
+    wrap: TextWrap,
     collapsed: Option<Vec<Segment>>,
+    opaque_offset: Option<usize>,
     trailing_blank_rows: usize,
     cursor_suffix: usize,
     painted_suffix: bool,
@@ -815,16 +818,43 @@ struct MeasuredEditor {
     has_unproven_wrap: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct EditorRow {
     payload: String,
+    payload_offset: usize,
     remaining: usize,
     painted_remaining: usize,
     first_cell_width: usize,
     first_word_width: usize,
     terminal_wrap: bool,
+    caret: Option<usize>,
     cursor_suffix: usize,
     painted_suffix: bool,
     uncertain_suffix: bool,
+}
+
+impl EditorRow {
+    fn notification_join(&self, next: &Self, wrap: TextWrap) -> Option<&'static str> {
+        if self.payload.is_empty() || next.payload.is_empty() {
+            Some("\n")
+        } else if self.terminal_wrap {
+            Some("")
+        } else if wrap == TextWrap::Char && self.painted_remaining >= next.first_cell_width {
+            Some("\n")
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct NotificationRows(Vec<EditorRow>);
+
+pub(super) struct NotificationDraft {
+    pub(super) text: String,
+    pub(super) complete: bool,
+    pub(super) caret: Option<usize>,
+    pub(super) rows: NotificationRows,
 }
 
 fn paint_style(cell: &vt100::Cell) -> (vt100::Color, vt100::Color, bool, bool, bool, bool, bool) {
@@ -1013,7 +1043,7 @@ impl ComposerTextSpec {
             .text_columns(screen.painted_cols)
             .map_or(width, |painted| painted.min(width));
         let prefixes = rule.text_prefixes.as_ref().unwrap_or(&self.prefixes);
-        let rows = (editable.top..editable.bottom)
+        let mut rows = (editable.top..editable.bottom)
             .map(|row| {
                 let first = row == editable.top;
                 let inset = usize::from(geometry.first_row_margin_columns) * usize::from(first);
@@ -1042,7 +1072,7 @@ impl ComposerTextSpec {
         let mut joined = String::new();
         let mut breaks = BTreeMap::new();
         let mut previous: Option<&EditorRow> = None;
-        for row in &rows {
+        for row in &mut rows {
             if let Some(previous) = previous {
                 if previous.payload.is_empty() || row.payload.is_empty() {
                     joined.push('\n');
@@ -1067,6 +1097,7 @@ impl ComposerTextSpec {
                     );
                 }
             }
+            row.payload_offset = joined.len();
             joined.push_str(&row.payload);
             previous = Some(row);
         }
@@ -1077,9 +1108,14 @@ impl ComposerTextSpec {
             .count()
             .min(rows.len() - 1);
         let final_row = rows.last().expect("editable region contains a row");
+        let cursor_suffix = final_row.cursor_suffix;
+        let painted_suffix = final_row.painted_suffix;
+        let uncertain_suffix = rows.iter().any(|row| row.uncertain_suffix);
+        let has_unproven_wrap = painted_width < width && rows.len() > 1;
         let visible = vec![Segment::Text(text_items(&joined, &breaks).collect())];
         let collapsed = self.segments(&joined, &breaks);
         let unreadable_placeholder = collapsed.is_none();
+        let opaque_offset = self.opaque_offset(&joined, collapsed.as_deref());
         Some(ComposerText {
             #[cfg(test)]
             region: editable,
@@ -1097,15 +1133,40 @@ impl ComposerTextSpec {
             measured: Some(MeasuredEditor {
                 mode: evidence.mode,
                 visible,
+                rows,
+                wrap: self.wrap_of(rule),
                 collapsed,
+                opaque_offset,
                 trailing_blank_rows,
-                cursor_suffix: final_row.cursor_suffix,
-                painted_suffix: final_row.painted_suffix,
-                uncertain_suffix: rows.iter().any(|row| row.uncertain_suffix),
+                cursor_suffix,
+                painted_suffix,
+                uncertain_suffix,
                 unreadable_placeholder,
-                has_unproven_wrap: painted_width < width && rows.len() > 1,
+                has_unproven_wrap,
             }),
         })
+    }
+
+    fn opaque_offset(&self, joined: &str, segments: Option<&[Segment]>) -> Option<usize> {
+        if self.placeholders.is_empty() {
+            return None;
+        }
+        let marker = joined.find("[Pasted ");
+        let segment = match segments {
+            Some([Segment::Text(items), _, ..]) => Some(
+                items
+                    .iter()
+                    .filter_map(|item| match item {
+                        TextItem::Char(ch) => Some(ch.len_utf8()),
+                        _ => None,
+                    })
+                    .sum(),
+            ),
+            Some([Segment::Scalars(_) | Segment::Lines(_), ..]) => Some(0),
+            Some(_) => None,
+            None => Some(marker.unwrap_or(0)),
+        };
+        marker.into_iter().chain(segment).min()
     }
 
     fn codex_inset_padding(
@@ -1235,13 +1296,28 @@ impl ComposerTextSpec {
             });
         let mut payload = content.to_owned();
         payload.extend(std::iter::repeat_n(' ', proven_end - rendered_end));
+        let caret = screen.cursor.and_then(|(cursor_row, col)| {
+            let col = usize::from(col);
+            if cursor_row != row || !(payload_start..=proven_end).contains(&col) {
+                return None;
+            }
+            if col > rendered_end {
+                return Some(content.len() + col - rendered_end);
+            }
+            boundaries[start_boundary..]
+                .iter()
+                .find(|&&(_, end)| end == col)
+                .map(|&(byte, _)| byte - offset)
+        });
         Some(EditorRow {
             payload,
+            payload_offset: 0,
             remaining: text_end.saturating_sub(proven_end),
             painted_remaining: (payload_start + painted_width).saturating_sub(proven_end),
             first_cell_width,
             first_word_width,
             terminal_wrap: screen.screen.row_wrapped(row),
+            caret,
             cursor_suffix: cursor_end.saturating_sub(styled_end),
             painted_suffix: styled_end > rendered_end,
             uncertain_suffix,
@@ -1438,44 +1514,54 @@ impl ComposerText {
 }
 
 impl ComposerText {
-    pub(super) fn chat_text(&self) -> Option<String> {
-        let measured = self.measured.as_ref()?;
-        if measured.mode != ComposerMode::Chat
-            || self.clipped
-            || self.scrolled
-            || measured.uncertain_suffix
-            || measured.has_unproven_wrap
-        {
+    pub(super) fn into_notification_draft(self) -> Option<NotificationDraft> {
+        let measured = self.measured?;
+        if measured.mode != ComposerMode::Chat {
             return None;
         }
-        let [Segment::Text(items)] = measured.collapsed.as_deref()? else {
-            return None;
-        };
+
         let mut text = String::new();
-        for item in items {
-            match *item {
-                TextItem::Char(ch) => text.push(ch),
-                TextItem::RowJoin {
-                    terminal_wrap: true,
-                    ..
-                } => {}
-                TextItem::RowJoin {
-                    remaining,
-                    next_cell_width,
-                    ..
-                } if remaining < next_cell_width => {}
-                TextItem::RowJoin {
-                    remaining,
-                    word_width,
-                    word_wrap: true,
-                    ..
-                } if word_width >= remaining => text.push(' '),
-                TextItem::RowJoin { .. } => text.push('\n'),
-                #[cfg(test)]
-                TextItem::Break => return None,
+        let mut caret = None;
+        let mut complete = !self.clipped && !self.scrolled && !measured.has_unproven_wrap;
+        let mut previous: Option<&EditorRow> = None;
+        for row in &measured.rows {
+            if let Some(previous) = previous {
+                let Some(join) = previous
+                    .notification_join(row, measured.wrap)
+                    .filter(|_| !measured.has_unproven_wrap)
+                else {
+                    complete = false;
+                    break;
+                };
+                text.push_str(join);
             }
+            if let Some(offset) = row.caret {
+                caret = Some(text.len() + offset);
+            }
+            if let Some(offset) = measured.opaque_offset
+                && offset <= row.payload_offset + row.payload.len()
+            {
+                text.push_str(&row.payload[..offset.saturating_sub(row.payload_offset)]);
+                complete = false;
+                break;
+            }
+            text.push_str(&row.payload);
+            if row.uncertain_suffix {
+                complete = false;
+                break;
+            }
+            previous = Some(row);
         }
-        (!text.is_empty()).then_some(text)
+        complete &= measured
+            .rows
+            .last()
+            .is_some_and(|row| row.painted_remaining > 0 && !row.terminal_wrap);
+        Some(NotificationDraft {
+            text,
+            complete,
+            caret: caret.filter(|_| complete),
+            rows: NotificationRows(measured.rows),
+        })
     }
 
     #[cfg(test)]

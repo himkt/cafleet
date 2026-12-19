@@ -13,15 +13,17 @@ use crate::coding_agent::catalog::DirectorComposerLocator;
 use crate::coding_agent::catalog::DirectorPty;
 use crate::coding_agent::catalog::EditorTextEvidence;
 use crate::coding_agent::catalog::FocusStyle;
+use crate::coding_agent::catalog::LiteralFraming;
 use crate::coding_agent::catalog::MarginRows;
 use crate::coding_agent::catalog::MatcherScope;
+use crate::coding_agent::catalog::NotificationDraft;
+use crate::coding_agent::catalog::NotificationRows;
 use crate::coding_agent::catalog::Profile;
 use crate::coding_agent::catalog::ProfileCatalog;
 use crate::coding_agent::catalog::Region;
 use crate::coding_agent::catalog::Rule;
 use crate::coding_agent::catalog::ScreenSelector;
 use crate::coding_agent::catalog::SuggestionStyle;
-#[cfg(test)]
 use crate::coding_agent::geometry::Headroom;
 use crate::coding_agent::geometry::LiveComposer;
 use crate::error::CafleetError;
@@ -182,19 +184,74 @@ pub(crate) struct ComposerInspection {
     reason: Option<ComposerReason>,
     cursor_known: bool,
     structural_bare_clear: bool,
-    chat_text: Option<String>,
+    notification: Option<NotificationText>,
+    notification_rows_cap: Option<usize>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct NotificationText {
+    pub(crate) text: String,
+    pub(crate) complete: bool,
+    pub(crate) caret: Option<usize>,
+    pub(crate) admission: bool,
+    extent: Option<NotificationExtent>,
+    rows: Option<NotificationRows>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct NotificationExtent {
+    editable: ScreenRegion,
+    layout: ComposerLayout,
+    painted_cols: u16,
+    clipped: bool,
+    scrolled: bool,
+}
+
+impl NotificationText {
+    #[cfg(test)]
+    pub(crate) fn for_test(text: &str) -> Self {
+        Self {
+            text: text.to_owned(),
+            complete: true,
+            caret: Some(text.len()),
+            admission: true,
+            extent: None,
+            rows: None,
+        }
+    }
 }
 
 impl ComposerInspection {
-    pub(crate) fn chat_text(&self) -> Option<String> {
-        if self.guard != ComposerGuard::Clear || self.live_composer().is_none() {
-            return None;
-        }
-        match self.occupancy {
-            ComposerOccupancy::Empty | ComposerOccupancy::Suggestion => Some(String::new()),
-            ComposerOccupancy::Draft => self.chat_text.clone(),
-            ComposerOccupancy::Unknown => None,
-        }
+    pub(crate) fn notification(&self) -> Option<&NotificationText> {
+        self.notification.as_ref()
+    }
+
+    pub(crate) fn insertion(&self, literal: &str, framing: LiteralFraming) -> Option<String> {
+        let draft = self.notification().filter(|draft| draft.admission)?;
+        let (before, after) = draft
+            .text
+            .split_at(draft.caret.expect("admission certifies a caret"));
+        let leading = if before.is_empty() || before.ends_with('\n') {
+            ""
+        } else {
+            " "
+        };
+        let trailing = if after.is_empty() || after.starts_with('\n') {
+            ""
+        } else {
+            " "
+        };
+        let insertion = [leading, literal, trailing].concat();
+        let combined = [before, &insertion, after].concat();
+        self.live_composer()?
+            .fits_visible_insertion(
+                &insertion,
+                &combined,
+                framing,
+                Headroom::Zero,
+                self.notification_rows_cap,
+            )
+            .then_some(insertion)
     }
 
     pub(crate) fn live_composer(&self) -> Option<&LiveComposer> {
@@ -670,11 +727,16 @@ impl<'a> DirectorRows<'a> {
     }
 
     fn scroll_gutter(&self, row: u16) -> bool {
+        self.scroll_arrow(row).is_some()
+    }
+
+    fn scroll_arrow(&self, row: u16) -> Option<&str> {
         self.screen
             .painted_cols
             .checked_sub(1)
             .and_then(|col| self.screen.screen.cell(row, col))
-            .is_some_and(|cell| cell.dim() && matches!(cell.contents(), "↑" | "↓"))
+            .filter(|cell| cell.dim() && matches!(cell.contents(), "↑" | "↓"))
+            .map(vt100::Cell::contents)
     }
 
     fn claude_border(&self, row: u16, marker: bool) -> bool {
@@ -967,18 +1029,21 @@ impl<'a> DirectorRows<'a> {
     }
 
     fn codex_status_items(&self, row: u16) -> bool {
-        self.at(row).strip_prefix("  ").is_some_and(|text| {
-            text.split(" · ").any(|item| {
-                item.starts_with("GPT-")
-                    || item.starts_with("gpt-")
-                    || item.starts_with("Context ")
-                    || item.starts_with('/')
-                    || item.starts_with("~/")
-                    || item.contains("% context left")
-                    || item.contains("% used")
-                    || item.contains(" tokens")
-            })
-        }) || self.at(row).contains("% context left")
+        self.at(row)
+            .strip_prefix("  ")
+            .is_some_and(|text| text.split(" · ").any(Self::codex_status_item))
+            || self.at(row).contains("% context left")
+    }
+
+    fn codex_status_item(item: &str) -> bool {
+        item.starts_with("GPT-")
+            || item.starts_with("gpt-")
+            || item.starts_with("Context ")
+            || item.starts_with('/')
+            || item.starts_with("~/")
+            || item.contains("% context left")
+            || item.contains("% used")
+            || item.contains(" tokens")
     }
 
     fn codex_status_continuation(&self, row: u16) -> bool {
@@ -990,6 +1055,66 @@ impl<'a> DirectorRows<'a> {
                 && continued
                     .bytes()
                     .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+    }
+
+    fn codex_footer_anchor(&self, row: u16) -> Option<bool> {
+        self.codex_queue_hint(row).or_else(|| {
+            (self.codex_shortcuts(row) || self.codex_warning_footer(row)).then_some(true)
+        })
+    }
+
+    fn codex_wrapped_status_title(&self, row: u16) -> bool {
+        const SEPARATOR: &str = " · ";
+        let next = row + 1;
+        if !self.range().contains(&next) || self.codex_footer_anchor(next) != Some(true) {
+            return false;
+        }
+        let previous_row = row - 1;
+        let previous = self.at(previous_row);
+        let Some((model, remainder)) = previous
+            .strip_prefix("  ")
+            .and_then(|status| status.split_once(SEPARATOR))
+        else {
+            return false;
+        };
+        let Some((path, title)) = remainder.split_once(SEPARATOR) else {
+            return false;
+        };
+        let Some(continued) = self
+            .at(row)
+            .strip_prefix("  ")
+            .filter(|title| !title.is_empty() && !title.starts_with(char::is_whitespace))
+        else {
+            return false;
+        };
+        if !(model.starts_with("gpt-") || model.starts_with("GPT-"))
+            || !(path.starts_with('/') || path.starts_with("~/"))
+            || title.is_empty()
+            || Self::codex_status_item(title)
+        {
+            return false;
+        }
+        let title_prefix = &previous[..previous.len() - title.len()];
+        let status = title_prefix
+            .strip_suffix(SEPARATOR)
+            .expect("title follows its separator");
+        let Some(foreground) = self.uniform_foreground(previous_row, title_prefix, title) else {
+            return false;
+        };
+        self.text_cells(previous_row, status, SEPARATOR)
+            .all(|cell| cell.fgcolor() != foreground)
+            && self
+                .text_cells(previous_row, title_prefix, title)
+                .chain(self.text_cells(row, "  ", continued))
+                .all(|cell| {
+                    cell.fgcolor() == foreground
+                        && cell.bgcolor() == vt100::Color::Default
+                        && !cell.bold()
+                        && !cell.dim()
+                        && !cell.inverse()
+                        && !cell.italic()
+                        && !cell.underline()
+                })
     }
 
     fn codex_footer(&self, first: u16, shell_prompt: Option<&vt100::Cell>) -> bool {
@@ -1005,16 +1130,18 @@ impl<'a> DirectorRows<'a> {
             if items && !anchor && row + 1 == self.range().end && self.at(row).is_empty() {
                 break;
             }
-            if let Some(verified) = self.codex_queue_hint(row) {
+            if let Some(verified) = self.codex_footer_anchor(row) {
                 if !verified {
                     return false;
                 }
                 anchor = true;
-            } else if self.codex_shortcuts(row) || self.codex_warning_footer(row) {
-                anchor = true;
             } else if !anchor && self.codex_status_items(row) {
                 items = true;
-            } else if anchor || !items || row == first || !self.codex_status_continuation(row) {
+            } else if anchor
+                || !items
+                || row == first
+                || !(self.codex_status_continuation(row) || self.codex_wrapped_status_title(row))
+            {
                 return false;
             }
         }
@@ -2051,7 +2178,8 @@ impl Detector {
             reason: Some(ComposerReason::UnsupportedLayout),
             cursor_known: screen.cursor.is_some(),
             structural_bare_clear: false,
-            chat_text: None,
+            notification: None,
+            notification_rows_cap: None,
         };
         if inspection.observation.kind != ObservationKind::Unknown
             || inspection.observation.match_evidence == MatchEvidence::Conflicting
@@ -2245,14 +2373,13 @@ impl Detector {
             && matches!(context.phase, ComposerPhase::PreSubmit)
             && context.operation == ComposerOperation::Exec
             && context.expected.is_some();
+        let queue_hint = locator == DirectorComposerLocator::CodexEditor
+            && (editable.bottom + 1..screen.covered_rows.end)
+                .any(|row| rows.codex_queue_hint(row) == Some(true));
         if inspection.guard == ComposerGuard::Clear {
             if mode == ComposerMode::Shell && !comparing_shell {
                 inspection.guard = ComposerGuard::Mode;
-            } else if locator == DirectorComposerLocator::CodexEditor
-                && inspection.occupancy != ComposerOccupancy::Draft
-                && (editable.bottom + 1..screen.covered_rows.end)
-                    .any(|row| rows.codex_queue_hint(row) == Some(true))
-            {
+            } else if queue_hint && inspection.occupancy != ComposerOccupancy::Draft {
                 inspection.guard = ComposerGuard::Queue;
             }
         }
@@ -2297,6 +2424,55 @@ impl Detector {
             live,
             require_visible_literal: empty && inspection.guard == ComposerGuard::Clear,
         };
+        let notification_chat = matches!(
+            inspection.guard,
+            ComposerGuard::Clear | ComposerGuard::Queue
+        ) && mode == ComposerMode::Chat
+            && screen.cursor.is_some()
+            && rows.cursor_inside(editable);
+        if layout == ComposerLayout::OpencodeMini {
+            inspection.notification_rows_cap = editor
+                .live
+                .as_ref()
+                .and_then(|live| live.geometry.window(live.rows))
+                .map(|window| window.saturating_sub(1));
+        }
+        let known_start = match layout {
+            ComposerLayout::CodexBlankInsets | ComposerLayout::CodexHorizontalRules => {
+                rows.codex_prompt(editable.top)
+                    && !(editable.top..editable.bottom)
+                        .any(|row| rows.scroll_arrow(row) == Some("↑"))
+            }
+            ComposerLayout::ClaudeFrame => !clipped,
+            ComposerLayout::OpencodeMini => inspection
+                .notification_rows_cap
+                .is_none_or(|cap| usize::from(editable.bottom - editable.top) <= cap),
+            #[cfg(test)]
+            ComposerLayout::Synthetic => true,
+        };
+        let extent = NotificationExtent {
+            editable,
+            layout,
+            painted_cols: screen.painted_cols,
+            clipped: editor.clipped,
+            scrolled: editor.scrolled,
+        };
+        if notification_chat
+            && editor.live.is_some()
+            && matches!(
+                inspection.occupancy,
+                ComposerOccupancy::Empty | ComposerOccupancy::Suggestion
+            )
+        {
+            inspection.notification = Some(NotificationText {
+                text: String::new(),
+                complete: true,
+                caret: Some(0),
+                admission: !queue_hint,
+                extent: Some(extent.clone()),
+                rows: None,
+            });
+        }
         if let Some(live) = &editor.live
             && inspection.occupancy == ComposerOccupancy::Draft
             && (editor.mode == ComposerMode::Chat || comparing_shell)
@@ -2313,18 +2489,35 @@ impl Detector {
                 },
             )
         {
-            inspection.chat_text = text.chat_text();
             if let Some(expected) = context.expected {
                 inspection.comparison = text.compare_operation(
                     expected.chunks,
                     context.operation,
                     expected.require_visible_literal,
                 );
-                if expected.require_visible_literal
-                    && inspection.comparison == CompareOutcome::Complete
-                {
-                    inspection.chat_text = Some(expected.chunks.concat());
+            }
+            if notification_chat
+                && known_start
+                && let Some(NotificationDraft {
+                    text,
+                    complete,
+                    caret,
+                    rows,
+                }) = text.into_notification_draft()
+                && match text.chars().find(|ch| !ch.is_whitespace()) {
+                    Some('/' | '!') => false,
+                    Some(_) => true,
+                    None => complete && !text.is_empty(),
                 }
+            {
+                inspection.notification = Some(NotificationText {
+                    text,
+                    complete,
+                    caret,
+                    admission: !queue_hint && complete && caret.is_some(),
+                    extent: Some(extent),
+                    rows: Some(rows),
+                });
             }
         }
 
@@ -3232,7 +3425,11 @@ mod tests {
                             },
                         )
                         .unwrap();
-                    assert_eq!(result.chat_text().as_deref(), Some(text), "{text:?}");
+                    assert_eq!(
+                        result.notification().map(|draft| draft.text.as_str()),
+                        Some(text),
+                        "{text:?}"
+                    );
                     assert_eq!(
                         result.comparison == CompareOutcome::Complete,
                         text == literal
@@ -3412,7 +3609,7 @@ mod tests {
         }
 
         #[test]
-        fn chat_text_uses_only_the_active_editor_and_preserves_prefix_boundaries() {
+        fn notification_text_uses_the_active_editor_and_preserves_prefix_boundaries() {
             use super::super::{ComposerContext, ComposerPhase, ComposerSource};
             use crate::coding_agent::catalog::ComposerOperation;
             let backend = CodingAgent::Codex;
@@ -3447,7 +3644,148 @@ mod tests {
                             },
                         )
                         .unwrap();
-                    assert_eq!(inspection.chat_text().as_deref(), expected, "{name}");
+                    assert_eq!(
+                        inspection.notification().map(|draft| draft.text.as_str()),
+                        expected,
+                        "{name}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn codex_notification_insertion_obeys_native_caret_and_line_boundaries() {
+            use super::super::{ComposerContext, ComposerPhase, ComposerSource};
+            use crate::coding_agent::catalog::ComposerOperation;
+
+            let catalog = ProfileCatalog::bundled();
+            let detector = Detector::new(catalog, CodingAgent::Codex, Some("0.177.3"));
+            let profile = catalog.director_profile(CodingAgent::Codex).unwrap();
+            let literal = "[cafleet #42 from #2]";
+            let mut rows = vec![String::new(); 44];
+            rows[43] = codex_footer();
+            for (name, draft, cursor, expected) in [
+                ("start", "abc", 2, Some("[cafleet #42 from #2] ")),
+                ("middle", "abc", 3, Some(" [cafleet #42 from #2] ")),
+                ("end", "abc", 5, Some(" [cafleet #42 from #2]")),
+                ("after wide text", "猫", 4, Some(" [cafleet #42 from #2]")),
+                ("inside a wide cell", "猫", 3, None),
+                (
+                    "start of empty chat",
+                    "\x1b[2mAsk Codex\x1b[0m",
+                    2,
+                    Some(literal),
+                ),
+            ] {
+                rows[41] = format!("\x1b[1m›\x1b[0m {draft}");
+                let screen = replay(&rows, 44, 0, Some((41, cursor)), Some(true));
+                for (role, source) in [
+                    ("Director", ComposerSource::Director(profile)),
+                    ("member", ComposerSource::Member),
+                ] {
+                    let inspection = detector
+                        .inspect_composer(
+                            &screen,
+                            ComposerContext {
+                                source,
+                                phase: ComposerPhase::Admission,
+                                operation: ComposerOperation::Prompt,
+                                fit_cols: screen.cols,
+                                expected: None,
+                            },
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        inspection
+                            .insertion(literal, LiteralFraming::Plain)
+                            .as_deref(),
+                        expected,
+                        "{role}: {name}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn codex_notification_start_requires_visible_noncommand_chat_evidence() {
+            use super::super::{ComposerContext, ComposerPhase, ComposerSource};
+            use crate::coding_agent::catalog::ComposerOperation;
+
+            let catalog = ProfileCatalog::bundled();
+            let detector = Detector::new(catalog, CodingAgent::Codex, Some("0.177.3"));
+            let profile = catalog.director_profile(CodingAgent::Codex).unwrap();
+            let mut rows = vec![String::new(); 44];
+            rows[43] = codex_footer();
+            for (name, prefix, draft, cursor, gutter, expected) in [
+                (
+                    "clipped tail",
+                    "›",
+                    "[cafleet #42 from #2] short",
+                    29,
+                    Some('↓'),
+                    Some(false),
+                ),
+                ("unknown start", " ", "continuation", 14, Some('↑'), None),
+                (
+                    "whitespace before clipped text",
+                    "›",
+                    "   ",
+                    5,
+                    Some('↓'),
+                    None,
+                ),
+                ("slash after spaces", "›", "   /status", 12, None, None),
+                ("bang after spaces", "›", "   !echo", 10, None, None),
+                (
+                    "ordinary chat after spaces",
+                    "›",
+                    "   ordinary",
+                    13,
+                    None,
+                    Some(true),
+                ),
+            ] {
+                let left = format!("\x1b[1m{prefix}\x1b[0m {draft}");
+                rows[41] = if let Some(arrow) = gutter {
+                    let padding = 117 - draft.len();
+                    format!("{left}{:padding$}\x1b[2m{arrow}\x1b[0m", "")
+                } else {
+                    left
+                };
+                let screen = replay(&rows, 44, 0, Some((41, cursor)), Some(true));
+                for (role, source) in [
+                    ("Director", ComposerSource::Director(profile)),
+                    ("member", ComposerSource::Member),
+                ] {
+                    for phase in [ComposerPhase::Admission, ComposerPhase::PreSubmit] {
+                        let inspection = detector
+                            .inspect_composer(
+                                &screen,
+                                ComposerContext {
+                                    source,
+                                    phase,
+                                    operation: ComposerOperation::Prompt,
+                                    fit_cols: screen.cols,
+                                    expected: None,
+                                },
+                            )
+                            .unwrap();
+                        assert_eq!(
+                            inspection.notification().map(|draft| draft.complete),
+                            expected,
+                            "{role}: {name}"
+                        );
+                        if let Some(notification) = inspection.notification() {
+                            assert_eq!(notification.text, draft, "{role}: {name}");
+                        }
+                        assert_eq!(
+                            inspection
+                                .insertion("sample", LiteralFraming::Plain)
+                                .is_some(),
+                            expected == Some(true),
+                            "{role}: {name}"
+                        );
+                    }
                 }
             }
         }
@@ -3725,6 +4063,126 @@ mod tests {
                             .then_some(CompareOutcome::Complete),
                         "{name}: {source}"
                     );
+                }
+            }
+        }
+
+        #[test]
+        fn codex_wrapped_startup_title_keeps_verified_chat_available() {
+            use super::super::{ComposerContext, ComposerPhase, ComposerSource};
+            use crate::coding_agent::catalog::ComposerOperation;
+
+            let catalog = ProfileCatalog::bundled();
+            let detector = Detector::new(catalog, CodingAgent::Codex, Some("0.177.3"));
+            let profile = catalog.director_profile(CodingAgent::Codex).unwrap();
+            let rail = "─".repeat(120);
+            let mut rows = vec![String::new(); 40];
+            rows[34].clone_from(&rail);
+            rows[36] = rail;
+            let status = concat!(
+                "  \x1b[38;2;246;226;183mgpt-5.4-mini default\x1b[39m · ",
+                "\x1b[38;2;171;223;167m/private/tmp/xxxxxxxxxxxxxx/workspace\x1b[39m",
+            );
+            let shortcuts = format!(
+                "{}{:63}⚠ \x1b[38;2;196;167;103m1 warning\x1b[39m · \x1b[1mf2\x1b[0m to view",
+                codex_footer(),
+                ""
+            );
+            let literal = "[cafleet #42 from #2] body: sample";
+            for (phase_name, phase, painted, expected) in [
+                (
+                    "idle",
+                    ComposerPhase::Admission,
+                    "\x1b[2mAsk Codex to do anything\x1b[0m",
+                    "",
+                ),
+                ("awaiting Enter", ComposerPhase::PreSubmit, literal, literal),
+                (
+                    "awaiting clearance",
+                    ComposerPhase::PreSubmit,
+                    "\x1b[2mAsk Codex to do anything\x1b[0m",
+                    "",
+                ),
+            ] {
+                rows[35] = format!("\x1b[1m›\x1b[0m {painted}");
+                for (role, source, rgb, title, tail) in [
+                    (
+                        "Director",
+                        ComposerSource::Director(profile),
+                        "148;226;213",
+                        "[cafleet #1 from #2] resume your work if something was",
+                        "runn…",
+                    ),
+                    (
+                        "member",
+                        ComposerSource::Member,
+                        "243;139;168",
+                        "Synthetic startup probe. Use no tools.",
+                        "sqlite:////private/t…",
+                    ),
+                ] {
+                    let titled = format!("{status} · \x1b[38;2;{rgb}m{title}\x1b[39m");
+                    let wrapped = format!("  \x1b[38;2;{rgb}m{tail}\x1b[39m");
+                    let foreign = format!("  \x1b[38;2;244;139;168m{tail}\x1b[39m");
+                    for (footer, preceding, continued, anchor, accepted) in [
+                        (
+                            "wrapped title",
+                            titled.as_str(),
+                            wrapped.as_str(),
+                            shortcuts.as_str(),
+                            true,
+                        ),
+                        (
+                            "different foreground",
+                            titled.as_str(),
+                            foreign.as_str(),
+                            shortcuts.as_str(),
+                            false,
+                        ),
+                        (
+                            "no title field",
+                            status,
+                            "  \x1b[38;2;171;223;167mforeign status\x1b[39m",
+                            shortcuts.as_str(),
+                            false,
+                        ),
+                        (
+                            "foreign footer",
+                            titled.as_str(),
+                            wrapped.as_str(),
+                            "  foreign footer",
+                            false,
+                        ),
+                    ] {
+                        rows[37] = preceding.into();
+                        rows[38] = continued.into();
+                        rows[39] = anchor.into();
+                        let screen = replay(&rows, 40, 0, Some((35, 2)), Some(true));
+                        let inspection = detector
+                            .inspect_composer(
+                                &screen,
+                                ComposerContext {
+                                    source,
+                                    phase,
+                                    operation: ComposerOperation::Prompt,
+                                    fit_cols: screen.cols,
+                                    expected: None,
+                                },
+                            )
+                            .unwrap();
+                        assert_eq!(
+                            inspection.notification().map(|draft| draft.text.as_str()),
+                            accepted.then_some(expected),
+                            "{role}: {phase_name}, {footer}"
+                        );
+                        assert_eq!(
+                            inspection
+                                .insertion(literal, LiteralFraming::Plain)
+                                .is_some(),
+                            accepted,
+                            "{role}: {phase_name}, {footer}"
+                        );
+                    }
                 }
             }
         }
