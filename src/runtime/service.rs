@@ -1799,6 +1799,7 @@ pub(crate) mod test_support {
         pub(crate) process: Option<ProcessIdentity>,
         pub(crate) master: File,
         pub(crate) _slave: File,
+        pub(super) initial_terminal_state: cafleet_terminal_test_support::TerminalState,
         pub(crate) creator: Option<Wire>,
         pub(crate) prepared: Option<ControlIdentity>,
         pub(crate) output: Vec<u8>,
@@ -1992,6 +1993,7 @@ pub(crate) mod test_support {
                     .env("CAFLEET_NATIVE_CAPTURE_CONFIG", &capture_config);
             }
             assert!(Instant::now() < until, "original fixture startup deadline");
+            let initial_terminal_state = cafleet_terminal_test_support::terminal_state(&slave);
             let child = TestChild::new(
                 command
                     .env(DESCRIPTOR_ENV, &artifacts.paths.descriptor)
@@ -2012,6 +2014,7 @@ pub(crate) mod test_support {
                 process: None,
                 master,
                 _slave: slave,
+                initial_terminal_state,
                 creator: None,
                 prepared: None,
                 output: Vec::new(),
@@ -5288,6 +5291,11 @@ mod tests {
             let before =
                 storage::get_run(&fixture.fixture.conn, fixture.fixture.run.run_id).unwrap();
             assert_eq!(before.status, RunStatus::Running);
+            assert_ne!(
+                cafleet_terminal_test_support::terminal_state(&fixture._slave),
+                fixture.initial_terminal_state,
+                "the runner configured the shared terminal before starting its child"
+            );
             fixture.resize(0, 0);
             let until = Instant::now() + Duration::from_secs(5);
             let during = loop {
@@ -5330,6 +5338,11 @@ mod tests {
             assert_eq!(run.owner_epoch, before.owner_epoch);
             assert_eq!(run.cleanup_state, CleanupState::Incomplete);
             assert_eq!(exit.code(), Some(137));
+            assert_eq!(
+                cafleet_terminal_test_support::terminal_state(&fixture._slave),
+                fixture.initial_terminal_state,
+                "runner cleanup restores the shared terminal after a resize failure"
+            );
             assert!(!started.child.matches().unwrap());
         }
         #[test]

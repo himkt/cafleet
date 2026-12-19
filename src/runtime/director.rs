@@ -809,14 +809,31 @@ mod tests {
             1,
             &["cafleet", "launch", "--", "fixture"],
         );
+        use cafleet_terminal_test_support::terminal_state;
+
         let stdin = std::io::stdin();
-        let before = (!cli_entry).then(|| nix::sys::termios::tcgetattr(&stdin).unwrap());
+        let stdout = std::io::stdout();
+        let before = (!cli_entry).then(|| {
+            let input = terminal_state(&stdin);
+            assert_eq!(
+                terminal_state(&stdout),
+                input,
+                "the launch fixture shares terminal settings"
+            );
+            input
+        });
         let result = run(database_url, argv, &table);
         if let Some(before) = before {
-            let after = nix::sys::termios::tcgetattr(&stdin).unwrap();
-            let flags = nix::sys::termios::LocalFlags::ICANON | nix::sys::termios::LocalFlags::ECHO;
-            assert_eq!(before.local_flags & flags, flags);
-            assert_eq!(after.local_flags & flags, before.local_flags & flags);
+            assert_eq!(
+                terminal_state(&stdin),
+                before,
+                "Director restores attached stdin"
+            );
+            assert_eq!(
+                terminal_state(&stdout),
+                before,
+                "Director restores attached stdout"
+            );
             println!("outer terminal restored");
         }
         match result {

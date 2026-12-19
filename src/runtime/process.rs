@@ -1365,63 +1365,6 @@ mod tests {
             assert_eq!(status, ChildExit::Signal(15));
         }
 
-        fn assert_terminal_settings_restored(
-            terminal: &File,
-            expected: &nix::sys::termios::Termios,
-        ) {
-            let actual = nix::sys::termios::tcgetattr(terminal).unwrap();
-            #[cfg(target_os = "macos")]
-            {
-                // macOS sets PENDIN when TCSANOW restores canonical input.
-                let mut actual: nix::libc::termios = actual.into();
-                let mut expected: nix::libc::termios = expected.clone().into();
-                actual.c_lflag &= !nix::libc::PENDIN;
-                expected.c_lflag &= !nix::libc::PENDIN;
-                assert_eq!(actual, expected);
-            }
-            #[cfg(not(target_os = "macos"))]
-            assert_eq!(&actual, expected);
-        }
-
-        #[test]
-        fn runner_real_raw_terminal_guard_restores_only_its_owned_fixture_terminal() {
-            let pty = nix::pty::openpty(None, None).unwrap();
-            for end in [&pty.master, &pty.slave] {
-                nix::fcntl::fcntl(
-                    end,
-                    nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC),
-                )
-                .unwrap();
-            }
-            let terminal = File::from(pty.slave);
-            let before = nix::sys::termios::tcgetattr(&terminal).unwrap();
-            let mut guard = RawTerminalGuard::enter(&terminal).unwrap();
-            let raw = nix::sys::termios::tcgetattr(&terminal).unwrap();
-            assert!(
-                !raw.local_flags
-                    .contains(nix::sys::termios::LocalFlags::ICANON)
-            );
-            assert!(
-                !raw.local_flags
-                    .contains(nix::sys::termios::LocalFlags::ECHO)
-            );
-            guard.restore().unwrap();
-            assert_terminal_settings_restored(&terminal, &before);
-            guard.restore().unwrap();
-            assert_terminal_settings_restored(&terminal, &before);
-            {
-                let _guard = RawTerminalGuard::enter(&terminal).unwrap();
-            }
-            assert_terminal_settings_restored(&terminal, &before);
-            let unwound = std::panic::catch_unwind(|| {
-                let _guard = RawTerminalGuard::enter(&terminal).unwrap();
-                panic!("fixture unwind");
-            });
-            assert!(unwound.is_err());
-            assert_terminal_settings_restored(&terminal, &before);
-            drop(pty.master);
-        }
-
         #[test]
         fn runner_real_shutdown_kills_and_reaps_a_term_ignoring_owned_child_within_the_shared_deadline()
          {
