@@ -5183,7 +5183,21 @@ A *typeable* cell is a captured size and state at which the empty composer verif
 | tmux | 9×80, 9×120, 12×80, 12×120, `min_rows`×`min_columns`, 5×40 and 2×10 |
 | herdr | 9×80, 9×120, 12×80, 12×120 and the smallest size a rendered client split reaches |
 
-At a typeable cell the fixtures are an `empty` screen with `geometry`, and pre-submit screens with `geometry` and `unsubmitted_literal`: `one`, a one-row literal; `v0`, a wrapped literal of exactly `V₀` rows, required only when `V₀` exceeds 1; and `partial`, a literal of `V₀ + 1` or more rows, or an unreadable partial screen. Every other cell has one empty `hold` screen with `geometry_hold`. A missing citation fails with `composer geometry for <backend> requires measured fixtures on <multiplexer>`. Accept a herdr primary-screen fixture one column narrower than its axis size. Geometry fixtures use `<backend>-<version>-composer-geometry-<state>-<kind>-<mux>-<rows>x<cols>-<n>`, where `<state>` is `idle` or `working` and `<kind>` names the screen.
+Classify a matrix cell using required rows `R(expected_literal)` separately from visible `text_rows`. Match each measurement to its prompt operation, multiplexer, dimensions and scenario. Each typeable cell cites an `empty` editor with `geometry` and the following pre-submit evidence with `geometry` and `unsubmitted_literal`.
+
+| Scenario | Required evidence |
+|---|---|
+| `one` | One required row and one visible text row. |
+| `v0` | A wrapped literal with exactly `V₀` required rows. Required when `V₀` exceeds one. |
+| `partial` | More than `V₀` required rows or an unreadable partial screen as defined above. |
+
+The OpenCode 2.3.2 recordings on tmux at 4×40 and 5×40 and on herdr at 3×39 and 4×39 show one extra editable row relative to the fit budget. For these measurements only, use `V₀ + 1` as the boundary for the `v0` and `partial` scenarios. Both show `V₀ + 1` text rows. At 5×40 the fit budget is two rows, the `v0` literal requires three and the `partial` literal requires four. Keep the original `V₀` for live delivery and for checking the recorded geometry.
+
+Every other cell has one empty `hold` screen with `geometry_hold`. A missing citation fails with `composer geometry for <backend> requires measured fixtures on <multiplexer>`. Accept a herdr primary-screen fixture one column narrower than its axis size. Geometry fixtures use `<backend>-<version>-composer-geometry-<state>-<kind>-<mux>-<rows>x<cols>-<n>`, where `<state>` is `idle` or `working` and `<kind>` names the screen.
+
+Validate each `post_submit` claim against unmasked empty-editor evidence before counting it for either role. A verified idle editor or native suggestion qualifies. When whole-editor admission holds on a historical capture, require a matching raw idle or suggestion rule over the unmasked input region. This evidence establishes the recorded post-submit state only. Live admission still requires the full checks in §6.9.
+
+The unstyled Codex 0.167.0 post-submit recordings preserve the suggestion through their text and layout. Require the alternate screen, the exact line `› Ask Codex to do anything` with the cursor at column 2, a blank row on each side, a masked status row and a final `← for agents · ? for shortcuts` footer with the warning count and `f2 to view`. The suggestion, both blank rows and the footer must be unmasked.
 
 A *pre-submit fixture* is a screen with an `unsubmitted_literal` record: the literal is typed and the submit key is not. `expected_literal` is the exact literal written before the screen was captured, including the operation prefix such as `! `, as a JSON string; fixture literals are synthetic measurement text. The object `{"repeat": "<unit>", "count": N, "prefix": "<text>"}` stands for a long literal: `prefix` followed by `unit` repeated `count` times. Provenance validation rejects an `unsubmitted_literal` record without `expected_literal`, an `expected_literal` on a `framing`, `plain_limit` or `post_submit` record, a malformed repeat object, and a pre-submit fixture whose composer region (the rows its `composer_text` rule bounds, § Composer-text extraction) overlaps a masked row. Every pre-submit fixture's extracted composer text matches its `expected_literal` under § Composer-text extraction.
 

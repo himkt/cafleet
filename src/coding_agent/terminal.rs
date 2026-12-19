@@ -1542,8 +1542,8 @@ pub(crate) mod test_support {
 
     use crate::coding_agent::detector::test_support::replay_captured_value;
     use crate::coding_agent::detector::{
-        ComposerContext, ComposerGuard, ComposerPhase, ComposerSource, ExpectedComposer,
-        MatchEvidence, ObservationKind, ScreenObservation,
+        ComposerContext, ComposerGuard, ComposerOccupancy, ComposerPhase, ComposerSource,
+        ExpectedComposer, MatchEvidence, ObservationKind, ScreenObservation,
     };
     use crate::coding_agent::geometry::Headroom;
     use crate::coding_agent::{Detector, NativeVersion};
@@ -2449,9 +2449,129 @@ pub(crate) mod test_support {
         }
     }
 
+    fn legacy_codex_post_submit(
+        screen: &Value,
+        snapshot: &ScreenSnapshot,
+    ) -> Option<[ScreenRegion; 2]> {
+        let (row, 2) = snapshot.cursor? else {
+            return None;
+        };
+        let footer = row.checked_add(3)?;
+        if screen["native_version"] != "0.167.0"
+            || snapshot.alternate_screen != Some(true)
+            || row == 0
+            || footer != snapshot.rows - 1
+        {
+            return None;
+        }
+        let lines = screen["lines"].as_array()?;
+        let line = |row| lines[usize::from(row)].as_str().unwrap().trim_end();
+        let status = row + 2;
+        let warnings = line(footer)
+            .strip_prefix("  ← for agents · ? for shortcuts")?
+            .trim_start()
+            .strip_prefix("⚠ ")?
+            .strip_suffix(" warnings · f2 to view")?;
+        (line(row) == "› Ask Codex to do anything"
+            && line(row - 1).is_empty()
+            && line(row + 1).is_empty()
+            && line(status).is_empty()
+            && screen["masked_rows"]
+                .as_array()?
+                .iter()
+                .any(|mask| mask["row"] == status)
+            && screen["cell_styles"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .all(|style| style["row"] != row)
+            && !warnings.is_empty()
+            && warnings.bytes().all(|byte| byte.is_ascii_digit()))
+        .then_some([
+            ScreenRegion {
+                top: row - 1,
+                bottom: status,
+            },
+            ScreenRegion {
+                top: footer,
+                bottom: footer + 1,
+            },
+        ])
+    }
+
+    fn validate_post_submit(
+        backend: CodingAgent,
+        detector: &Detector,
+        id: &str,
+        screen: &Value,
+        operation: ComposerOperation,
+        cited_by_director: bool,
+    ) -> Result<()> {
+        let snapshot = replay_captured_value(screen);
+        let member = snapshot.cursor.is_some().then_some(ComposerSource::Member);
+        let director = (member.is_none()
+            || (cited_by_director && operation == ComposerOperation::Prompt))
+            .then(|| ComposerSource::Director(backend.native_director_pty()));
+        let label = format!(
+            "post-submit fixture {} / {id} / {}",
+            backend.name(),
+            operation_name(operation)
+        );
+        for source in member.into_iter().chain(director) {
+            let inspected = detector.inspect_composer(
+                &snapshot,
+                ComposerContext {
+                    source,
+                    phase: ComposerPhase::Verify,
+                    operation,
+                    fit_cols: snapshot.cols,
+                    expected: None,
+                },
+            )?;
+            let observed = inspected.observation;
+            let held = observed.kind == ObservationKind::Unknown
+                && inspected.guard == ComposerGuard::Clear
+                && inspected.occupancy != ComposerOccupancy::Draft;
+            let region = if observed.kind == ObservationKind::ComposerEmpty
+                && observed.verified_noninteraction
+            {
+                observed.matched_region
+            } else if held {
+                backend
+                    .native_empty_matches(&snapshot)?
+                    .into_iter()
+                    .filter(|matched| {
+                        inspected.editor.as_ref().is_none_or(|editor| {
+                            (matched.region.top..matched.region.bottom)
+                                .contains(&editor.editable.top)
+                        })
+                    })
+                    .map(|matched| matched.region)
+                    .max_by_key(|region| region.top)
+            } else {
+                None
+            };
+            if let Some(region) = region {
+                verify_unmasked_composer(&label, screen, region)?;
+            } else if held
+                && backend == CodingAgent::Codex
+                && let Some(regions) = legacy_codex_post_submit(screen, &snapshot)
+            {
+                for region in regions {
+                    verify_unmasked_composer(&label, screen, region)?;
+                }
+            } else {
+                return Err(invalid(format!("{label} requires empty editor evidence")));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate_provenance(files: &[(CodingAgent, Value)]) -> Result<()> {
         for (backend, file) in files {
             let name = backend.name();
+            let detector = Detector::new(*backend, None);
+            let director_citations = array(&file["citations"]["director_pty"])?;
             let screens = BTreeMap::<String, ProvenanceScreen>::deserialize(&file["screens"])
                 .map_err(|cause| invalid(format!("{name}: {cause}")))?;
             for (id, screen) in &screens {
@@ -2468,6 +2588,16 @@ pub(crate) mod test_support {
                                 "{name} / {id}: duplicate operation/multiplexer/evidence kind"
                             ),
                         )?;
+                        if let ComposerEvidence::PostSubmit { operation, .. } = record {
+                            validate_post_submit(
+                                *backend,
+                                &detector,
+                                id,
+                                &file["screens"][id],
+                                *operation,
+                                director_citations.iter().any(|cited| cited == id),
+                            )?;
+                        }
                     }
                     let kinds = claims
                         .iter()
@@ -2555,14 +2685,14 @@ pub(crate) mod test_support {
         )
     }
 
-    fn verify_unmasked_composer(id: &str, screen: &Value, region: ScreenRegion) -> Result<()> {
+    fn verify_unmasked_composer(label: &str, screen: &Value, region: ScreenRegion) -> Result<()> {
         for mask in array(&screen["masked_rows"])? {
             let row = mask["row"]
                 .as_u64()
                 .ok_or_else(|| invalid("masked row index required"))?;
             require(
                 !(u64::from(region.top)..u64::from(region.bottom)).contains(&row),
-                &format!("pre-submit fixture {id} masks a composer row"),
+                &format!("{label} masks a composer row"),
             )?;
         }
         Ok(())
@@ -2592,7 +2722,11 @@ pub(crate) mod test_support {
                         let inspected =
                             pre_submit_inspection(&detector, &snapshot, source, &record)?;
                         if let Some(editor) = &inspected.editor {
-                            verify_unmasked_composer(id, screen, editor.editable)?;
+                            verify_unmasked_composer(
+                                &format!("pre-submit fixture {id}"),
+                                screen,
+                                editor.editable,
+                            )?;
                         }
                         let fits = literal_fits(backend, inspected.live_composer(), &record)?;
                         let clipped = inspected
@@ -2614,7 +2748,7 @@ pub(crate) mod test_support {
                                 .native_draft_match(&snapshot)?
                                 .expect("extracted text has a native draft match");
                             verify_unmasked_composer(
-                                id,
+                                &format!("pre-submit fixture {id}"),
                                 screen,
                                 ScreenRegion {
                                     top: draft.region.top,
@@ -3097,6 +3231,7 @@ pub(crate) mod test_support {
             text_rows,
             visible_text_rows,
             typed_literal,
+            rule_id,
             ..
         }) = matching(ComposerEvidenceKind::Geometry)
         else {
@@ -3125,6 +3260,45 @@ pub(crate) mod test_support {
             return Err(failure(
                 "recorded geometry and literal must support the named scenario",
             ));
+        }
+        if matches!(cell.kind.as_str(), "one" | "v0" | "partial") {
+            let geometry = match rule_id {
+                Some(rule) => geometry_for_rule(backend, &rule.0),
+                None => detector
+                    .composer_geometry(&replay_captured_value(screen))?
+                    .map(|live| live.geometry),
+            }
+            .ok_or_else(|| failure("requires a measured composer rule for literal fit"))?;
+            let literal = literal
+                .and_then(ComposerEvidence::expected_literal)
+                .or(typed_literal.as_ref())
+                .ok_or_else(|| failure("requires a recorded literal"))?;
+            let framing = literal_framing(backend, ComposerOperation::Prompt)?;
+            let fitted = geometry
+                .fit_rows(&literal.text(), cell.cols, framing)
+                .ok_or_else(|| failure("requires usable text columns"))?;
+            let visible = geometry.visible_text_rows(cell.rows, Headroom::Zero);
+            let legacy_narrow_window = backend == CodingAgent::Opencode
+                && screen["native_version"] == "2.3.2"
+                && matches!(
+                    (multiplexer, cell.rows, cell.cols),
+                    (EvidenceMultiplexer::Tmux, 4 | 5, 40)
+                        | (EvidenceMultiplexer::Herdr, 3 | 4, 39)
+                );
+            let boundary = visible + usize::from(legacy_narrow_window);
+            let fit_matches = match cell.kind.as_str() {
+                "one" => fitted == 1,
+                "v0" => fitted == boundary,
+                "partial" => fitted > boundary,
+                _ => unreachable!("only literal matrix scenarios reach the fit check"),
+            };
+            let shown = usize::try_from(*text_rows).expect("recorded rows fit in usize");
+            if !fit_matches || (legacy_narrow_window && cell.kind != "one" && shown != boundary) {
+                return Err(invalid(format!(
+                    "geometry matrix fixture {id}: {} scenario disagrees with literal fit R={fitted}, V0={visible}, boundary={boundary}, text_rows={shown}",
+                    cell.kind
+                )));
+            }
         }
         Ok(())
     }
@@ -6290,8 +6464,140 @@ mod tests {
         }
     }
 
+    mod submission_provenance {
+        use super::*;
+
+        #[test]
+        fn post_submit_measurement_rejects_a_masked_legacy_inset() {
+            let backend = CodingAgent::Codex;
+            let (_, file) = bundled_corpus()
+                .iter()
+                .find(|(name, _)| *name == backend)
+                .unwrap();
+            let id = file["citations"]["composer"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|id| id.as_str().unwrap())
+                .find(|id| {
+                    let screen = &file["screens"][id];
+                    screen["native_version"] == "0.167.0"
+                        && screen.get("cell_styles").is_none()
+                        && screen["composer_evidence"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|record| {
+                                record["kind"] == "post_submit" && record["operation"] == "prompt"
+                            })
+                })
+                .expect("the corpus includes an unstyled legacy post-submit suggestion");
+            let mut changed = file.clone();
+            let screen = &mut changed["screens"][id];
+            let inset = usize::try_from(screen["cursor_row"].as_u64().unwrap() + 1).unwrap();
+            assert!(screen["lines"][inset].as_str().unwrap().trim().is_empty());
+            screen["lines"][inset] = json!("");
+            screen["masked_rows"].as_array_mut().unwrap().push(json!({
+                "row": inset, "reason": "reviewed_privacy",
+            }));
+            verify_bundled_screen(screen).unwrap();
+            let error = validate_provenance(&[(backend, changed)]).unwrap_err();
+            assert!(
+                error.message().contains(&format!(
+                    "post-submit fixture codex / {id} / prompt masks a composer row"
+                )),
+                "{error}",
+            );
+        }
+
+        #[test]
+        fn post_submit_measurement_rejects_a_cited_draft() {
+            let backend = CodingAgent::Claude;
+            let (_, file) = bundled_corpus()
+                .iter()
+                .find(|(name, _)| *name == backend)
+                .unwrap();
+            let id =
+                file["citations"]["submission/prompt"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|id| id.as_str().unwrap())
+                    .find(|id| {
+                        let screen = &file["screens"][id];
+                        screen["expected_observation"]["observe"]["kind"] == "composer_text"
+                            && screen["composer_evidence"].as_array().unwrap().iter().any(
+                                |record| {
+                                    record["kind"] == "unsubmitted_literal"
+                                        && record["operation"] == "prompt"
+                                        && record["multiplexer"] == "tmux"
+                                },
+                            )
+                    })
+                    .expect("the prompt citations contain a verified tmux draft");
+            let mut changed = file.clone();
+            changed["screens"][id]["composer_evidence"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({
+                    "kind": "post_submit",
+                    "operation": "prompt",
+                    "multiplexer": "tmux",
+                }));
+            let error = validate_provenance(&[(backend, changed)]).unwrap_err();
+            assert!(
+                error.message().contains(&format!(
+                    "post-submit fixture claude / {id} / prompt requires empty editor evidence"
+                )),
+                "{error}",
+            );
+        }
+    }
+
     mod pre_submit_fixtures {
         use super::*;
+
+        #[test]
+        fn the_matrix_rejects_swapping_a_filled_window_and_an_overflowing_literal() {
+            let backend = CodingAgent::Opencode;
+            let (_, file) = bundled_corpus()
+                .iter()
+                .find(|(name, _)| *name == backend)
+                .unwrap();
+            let fixture_for = |kind| {
+                file["citations"]["submission/prompt"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|id| id.as_str().unwrap())
+                    .find(|id| {
+                        matrix_cell(id).is_some_and(|cell| {
+                            cell.state == "idle"
+                                && cell.kind == kind
+                                && cell.multiplexer == "tmux"
+                                && cell.rows == 12
+                                && cell.cols == 120
+                        })
+                    })
+                    .expect("a measured OpenCode tmux matrix cell")
+            };
+            let v0 = fixture_for("v0");
+            let partial = fixture_for("partial");
+            let mut changed = file.clone();
+            changed["screens"][v0] = file["screens"][partial].clone();
+            changed["screens"][partial] = file["screens"][v0].clone();
+            let error = validate_geometry_matrix(&[(backend, changed)]).unwrap_err();
+            assert!(
+                error.message().contains(v0) || error.message().contains(partial),
+                "{error}",
+            );
+            assert!(
+                error
+                    .message()
+                    .contains("scenario disagrees with literal fit R="),
+                "{error}"
+            );
+        }
 
         #[test]
         fn a_held_exec_record_still_has_to_render_the_recorded_literal() {
