@@ -3197,6 +3197,805 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    mod native_conformance {
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::sync::LazyLock;
+
+        use serde_json::Value;
+
+        use super::super::{
+            ComposerContext, ComposerInspection, ComposerPhase, ComposerSource, Detector,
+            ExpectedComposer, ObservationKind, ScreenLines, ScreenObservation, match_rule,
+        };
+        use crate::coding_agent::CodingAgent;
+        use crate::coding_agent::catalog::test_support::{
+            bundled_files, composer_text_value, expected_observation,
+            expected_observation_difference, parse_bundled_text, validate_geometry_fixtures,
+            validate_geometry_matrix, validate_pre_submit_fixtures, validate_provenance,
+            verify_bundled_screen,
+        };
+        use crate::coding_agent::catalog::{ComposerOperation, LiteralFraming, ProfileCatalog};
+        use crate::coding_agent::detector::test_support::{
+            fixture_alternate, fixture_cursor, replay_captured_value, replay_fixture_value,
+        };
+        use crate::runtime::ScreenSnapshot;
+
+        const SPEC: &str = include_str!("../../SPEC.md");
+        const SCREEN_FILES: [(CodingAgent, &str); 3] = [
+            (
+                CodingAgent::Claude,
+                include_str!("../../assets/conformance/screens/claude.json"),
+            ),
+            (
+                CodingAgent::Codex,
+                include_str!("../../assets/conformance/screens/codex.json"),
+            ),
+            (
+                CodingAgent::Opencode,
+                include_str!("../../assets/conformance/screens/opencode.json"),
+            ),
+        ];
+        static CORPUS: LazyLock<Vec<(CodingAgent, Value)>> = LazyLock::new(|| {
+            assert_eq!(
+                SCREEN_FILES
+                    .iter()
+                    .map(|(backend, _)| *backend)
+                    .collect::<Vec<_>>(),
+                CodingAgent::all(),
+            );
+            SCREEN_FILES
+                .into_iter()
+                .map(|(backend, source)| {
+                    let file = parse_bundled_text(source)
+                        .unwrap_or_else(|error| panic!("{}: {error}", backend.name()));
+                    (backend, file)
+                })
+                .collect()
+        });
+
+        fn section<'a>(document: &'a str, heading: &str) -> &'a str {
+            let start = document
+                .lines()
+                .find(|line| *line == heading)
+                .unwrap_or_else(|| panic!("SPEC section {heading}"));
+            let body = document.split_once(start).unwrap().1;
+            let level = heading.bytes().take_while(|&byte| byte == b'#').count();
+            body.split_inclusive('\n')
+                .scan(0, |length, line| {
+                    let hashes = line.bytes().take_while(|&byte| byte == b'#').count();
+                    if (1..=level).contains(&hashes) && line.as_bytes().get(hashes) == Some(&b' ') {
+                        return None;
+                    }
+                    *length += line.len();
+                    Some(*length)
+                })
+                .last()
+                .map(|length| &body[..length])
+                .expect("SPEC sections contain a body")
+        }
+
+        fn table_rows<'a>(section: &'a str, header: &str) -> Vec<&'a str> {
+            section
+                .match_indices(header)
+                .flat_map(|(index, _)| {
+                    section[index..]
+                        .lines()
+                        .skip(2)
+                        .take_while(|line| line.starts_with("| "))
+                })
+                .collect()
+        }
+
+        fn cells(row: &str) -> impl Iterator<Item = &str> {
+            row.trim_matches('|').split(" | ").map(str::trim)
+        }
+
+        fn code(cell: &str) -> &str {
+            cell.split_once('`').unwrap().1.split_once('`').unwrap().0
+        }
+
+        fn behavior(backend: CodingAgent) -> &'static str {
+            let heading = format!("###### {} observations and answers", backend.name());
+            let heading = SPEC
+                .lines()
+                .find(|line| line.eq_ignore_ascii_case(&heading))
+                .expect("each backend has a SPEC observation table");
+            section(SPEC, heading)
+        }
+
+        fn citation_subjects(backend: CodingAgent) -> BTreeMap<String, bool> {
+            let behavior = behavior(backend);
+            let mut subjects = BTreeMap::new();
+            for row in table_rows(behavior, "| Rule ID | Observation and priority |") {
+                let mut cells = cells(row);
+                let rule = code(cells.next().unwrap());
+                let kind = code(cells.next().unwrap());
+                assert!(
+                    subjects
+                        .insert(format!("rule/{rule}"), kind == "permission_continuation")
+                        .is_none(),
+                    "duplicate SPEC rule {rule}",
+                );
+                if matches!(
+                    kind,
+                    "permission_request" | "permission_continuation" | "question"
+                ) {
+                    subjects.insert("detection".into(), true);
+                }
+                if matches!(kind, "composer_empty" | "composer_text") {
+                    subjects.insert("composer".into(), true);
+                }
+            }
+            for row in table_rows(behavior, "| Request rule ID | Answer rule ID |") {
+                let answer = code(cells(row).nth(1).unwrap());
+                assert!(subjects.insert(format!("answer/{answer}"), true).is_none());
+            }
+            let member_plans =
+                table_rows(SPEC, "| Backend | Member framing | Plain prompt limit |");
+            if member_plans.iter().any(|row| {
+                cells(row)
+                    .next()
+                    .unwrap()
+                    .eq_ignore_ascii_case(backend.name())
+            }) {
+                subjects.insert("submission/prompt".into(), true);
+                subjects.insert("submission/exec".into(), true);
+            }
+            let frontends = section(SPEC, "##### PTY delivery requirement");
+            if table_rows(frontends, "| Backend | Supported Director frontend |")
+                .iter()
+                .any(|row| code(cells(row).next().unwrap()) == backend.name())
+            {
+                subjects.insert("director_pty".into(), true);
+            }
+            assert!(!subjects.is_empty(), "{} has SPEC behavior", backend.name());
+            subjects
+        }
+
+        fn validate_citations(files: &[(CodingAgent, Value)]) -> Result<(), String> {
+            let mut screen_ids = BTreeSet::new();
+            for (backend, file) in files {
+                let name = backend.name();
+                let object = file
+                    .as_object()
+                    .ok_or_else(|| format!("{name}: expected object"))?;
+                if object.len() != 3 || file["backend"] != name {
+                    return Err(format!(
+                        "{name}: expected fields backend, screens and citations with matching backend identity"
+                    ));
+                }
+                let screens = file["screens"]
+                    .as_object()
+                    .ok_or_else(|| format!("{name}: expected screens object"))?;
+                let citations = file["citations"]
+                    .as_object()
+                    .ok_or_else(|| format!("{name}: expected citations object"))?;
+                for id in screens.keys() {
+                    if id.trim().is_empty() || !screen_ids.insert(id.as_str()) {
+                        return Err(format!("{name}: blank or duplicate screen ID {id:?}"));
+                    }
+                }
+                let subjects = citation_subjects(*backend);
+                for (subject, required) in &subjects {
+                    if *required && !citations.contains_key(subject) {
+                        return Err(format!("{name}: missing required citation {subject}"));
+                    }
+                }
+                for (subject, ids) in citations {
+                    if !subjects.contains_key(subject) {
+                        return Err(format!("{name}: unknown citation subject {subject}"));
+                    }
+                    let ids = ids
+                        .as_array()
+                        .filter(|ids| !ids.is_empty())
+                        .ok_or_else(|| {
+                            format!("{name}: {subject} needs a nonempty screen array")
+                        })?;
+                    let mut unique = BTreeSet::new();
+                    for id in ids {
+                        let id = id
+                            .as_str()
+                            .ok_or_else(|| format!("{name}: {subject} needs string screen IDs"))?;
+                        if !screens.contains_key(id) || !unique.insert(id) {
+                            return Err(format!(
+                                "{name}: {subject} cites missing or repeated screen {id}"
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn measured_baseline(files: &[(CodingAgent, Value)]) -> Value {
+            let mut legacy = bundled_files().clone();
+            for (backend, file) in files {
+                let entry = &mut legacy[backend.name()];
+                entry["screens"] = file["screens"].clone();
+                let profile = &mut entry["profile"];
+                let citations = &file["citations"];
+                for rule in profile["rules"].as_array_mut().unwrap() {
+                    let subject = format!("rule/{}", rule["id"].as_str().unwrap());
+                    let rule = rule.as_object_mut().unwrap();
+                    rule.remove("fixture_ids");
+                    if let Some(ids) = citations.get(subject) {
+                        rule.insert("fixture_ids".into(), ids.clone());
+                    }
+                }
+                let capabilities = &mut profile["capabilities"];
+                for capability in ["detection", "composer", "director_pty"] {
+                    if let Some(ids) = citations.get(capability) {
+                        capabilities[capability]["fixture_ids"] = ids.clone();
+                    }
+                }
+                for operation in ["prompt", "exec"] {
+                    if let Some(ids) = citations.get(format!("submission/{operation}")) {
+                        capabilities["composer"]["submission"][operation]["fixture_ids"] =
+                            ids.clone();
+                    }
+                }
+                for answer in capabilities["answers"].as_array_mut().unwrap() {
+                    let subject = format!("answer/{}", answer["answer_rule_id"].as_str().unwrap());
+                    answer["fixture_ids"] = citations[subject].clone();
+                }
+            }
+            legacy
+        }
+
+        #[test]
+        fn migrated_screens_replay_every_recorded_entry_point() {
+            let catalog = ProfileCatalog::bundled();
+            for (backend, file) in CORPUS.iter() {
+                for (id, screen) in file["screens"].as_object().unwrap() {
+                    let context = format!("{} / {id}", backend.name());
+                    verify_bundled_screen(screen)
+                        .unwrap_or_else(|error| panic!("{context}: {error}"));
+                    let actual = expected_observation(catalog, *backend, screen)
+                        .unwrap_or_else(|error| panic!("{context}: {error}"));
+                    if let Some(field) =
+                        expected_observation_difference(&screen["expected_observation"], &actual)
+                    {
+                        panic!("{context}: {field} differs");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn migrated_citations_preserve_independent_subjects_and_measurements() {
+            validate_citations(&CORPUS).unwrap();
+            let baseline = measured_baseline(&CORPUS);
+            let catalog = ProfileCatalog::bundled();
+            validate_provenance(&baseline).unwrap();
+            validate_pre_submit_fixtures(&baseline, catalog).unwrap();
+            validate_geometry_fixtures(&baseline, catalog).unwrap();
+            validate_geometry_matrix(&baseline, catalog).unwrap();
+        }
+
+        #[test]
+        fn declared_answers_preserve_staged_bytes_and_cite_each_gate() {
+            let catalog = ProfileCatalog::bundled();
+            for (backend, file) in CORPUS.iter() {
+                let detector = Detector::new(catalog, *backend, None);
+                for row in table_rows(behavior(*backend), "| Request rule ID | Answer rule ID |") {
+                    let mut cells = cells(row);
+                    let request = code(cells.next().unwrap());
+                    let answer = code(cells.next().unwrap());
+                    let choice = code(cells.next().unwrap());
+                    let stages = cells.next().unwrap().split(", ").collect::<Vec<_>>();
+                    let plan = detector
+                        .answer_plans(request)
+                        .into_iter()
+                        .find(|plan| plan.capability().answer_rule_id() == answer)
+                        .unwrap_or_else(|| panic!("{} / {answer}: missing plan", backend.name()));
+                    assert_eq!(plan.choice_id(), choice, "{answer}");
+                    assert_eq!(plan.stages().len(), stages.len(), "{answer}");
+                    let citations = file["citations"][format!("answer/{answer}")]
+                        .as_array()
+                        .unwrap();
+                    let mut request_focus = Vec::new();
+                    let mut continuation_rules = BTreeSet::new();
+                    for id in citations {
+                        let id = id.as_str().unwrap();
+                        let screen = &file["screens"][id];
+                        let snapshot = replay_captured_value(screen);
+                        let observed = detector.observe(&snapshot).unwrap();
+                        if observed.rule_id == request {
+                            let matched = detector
+                                .match_answers(&snapshot, &observed, std::slice::from_ref(&plan))
+                                .unwrap();
+                            assert_eq!(matched.len(), 1, "{answer} / {id}");
+                            request_focus.push(matched[0].focused_choice_id().map(str::to_owned));
+                        } else if observed.kind == ObservationKind::PermissionContinuation {
+                            assert_eq!(
+                                observed.continues_rule_id.as_deref(),
+                                Some(request),
+                                "{answer} / {id}"
+                            );
+                            continuation_rules.insert(observed.rule_id);
+                        } else {
+                            assert_eq!(
+                                observed.kind,
+                                ObservationKind::ComposerEmpty,
+                                "{answer} / {id}"
+                            );
+                            assert!(observed.verified_noninteraction, "{answer} / {id}");
+                        }
+                    }
+                    assert!(!request_focus.is_empty(), "{answer}: missing cited request");
+                    for (index, (stage, declared)) in plan.stages().iter().zip(stages).enumerate() {
+                        let label = format!("{answer}, stage {}", index + 1);
+                        let bytes = code(declared);
+                        assert_eq!(bytes.len() % 2, 0, "{label}");
+                        let expected = (0..bytes.len())
+                            .step_by(2)
+                            .map(|index| u8::from_str_radix(&bytes[index..index + 2], 16).unwrap())
+                            .collect::<Vec<_>>();
+                        assert_eq!(stage.bytes(), expected, "{label}");
+                        let focus = declared.split_once(" at ").map(|(_, choice)| code(choice));
+                        let screen = declared.split_once(" on ").map(|(_, rule)| code(rule));
+                        assert_eq!(stage.required_focus_choice_id(), focus, "{label}");
+                        assert_eq!(stage.required_screen_rule_id(), screen, "{label}");
+                        if let Some(focus) = focus {
+                            assert!(
+                                request_focus
+                                    .iter()
+                                    .any(|found| found.as_deref() == Some(focus)),
+                                "{label}: missing cited focus {focus}"
+                            );
+                        }
+                        if let Some(screen) = screen {
+                            assert!(
+                                continuation_rules.remove(screen),
+                                "{label}: missing cited continuation {screen}"
+                            );
+                        }
+                    }
+                    assert!(
+                        continuation_rules.is_empty(),
+                        "{answer}: unexpected cited continuations {continuation_rules:?}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn declared_observation_citations_match_their_raw_rules() {
+            let catalog = ProfileCatalog::bundled();
+            for (backend, file) in CORPUS.iter() {
+                let profile = catalog.profile(*backend).unwrap();
+                for (subject, ids) in file["citations"].as_object().unwrap() {
+                    let Some(rule_id) = subject.strip_prefix("rule/") else {
+                        continue;
+                    };
+                    let rule = profile
+                        .rules
+                        .iter()
+                        .find(|rule| rule.id == rule_id)
+                        .unwrap();
+                    for id in ids.as_array().unwrap() {
+                        let id = id.as_str().unwrap();
+                        let snapshot = replay_captured_value(&file["screens"][id]);
+                        let lines = ScreenLines::new(&snapshot, profile).unwrap();
+                        assert!(
+                            match_rule(rule, &snapshot, lines.of(rule)).is_some(),
+                            "{} / {id}: {rule_id}",
+                            backend.name()
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn declared_submission_plans_preserve_literal_and_submit_bytes() {
+            let catalog = ProfileCatalog::bundled();
+            let literal = "echo 日本語";
+            for &backend in CodingAgent::all() {
+                for (operation, prefix) in [
+                    (ComposerOperation::Prompt, ""),
+                    (ComposerOperation::Exec, "! "),
+                ] {
+                    let label = format!("{} / {operation:?}", backend.name());
+                    let plan = catalog.composer_plan(backend, operation).unwrap();
+                    let framing = if backend == CodingAgent::Codex {
+                        LiteralFraming::BracketedPaste
+                    } else {
+                        LiteralFraming::Plain
+                    };
+                    assert_eq!(plan.literal_framing(), framing, "{label}");
+                    let [staged, submit] = plan.stages(literal, LiteralFraming::Plain).unwrap();
+                    assert_eq!(staged, format!("{prefix}{literal}").as_bytes(), "{label}");
+                    assert_eq!(submit, b"\r", "{label}");
+                    if framing == LiteralFraming::BracketedPaste {
+                        let [staged, submit] = plan.stages(literal, framing).unwrap();
+                        assert_eq!(
+                            staged,
+                            format!("{prefix}\x1b[200~{literal}\x1b[201~").as_bytes(),
+                            "{label}"
+                        );
+                        assert_eq!(submit, b"\r", "{label}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn migrated_citations_require_a_declared_answer_even_with_all_screens_present() {
+            let mut files = CORPUS.clone();
+            let (_, codex) = files
+                .iter_mut()
+                .find(|(backend, _)| *backend == CodingAgent::Codex)
+                .unwrap();
+            let subject = "answer/codex-exec-allow-y";
+            let ids = codex["citations"]
+                .as_object_mut()
+                .unwrap()
+                .remove(subject)
+                .unwrap();
+            assert!(
+                ids.as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|id| codex["screens"].get(id.as_str().unwrap()).is_some())
+            );
+            assert_eq!(
+                validate_citations(&files),
+                Err(format!("codex: missing required citation {subject}")),
+            );
+        }
+
+        fn assert_observation_parity(
+            case: &str,
+            baseline: &ScreenObservation,
+            native: &ScreenObservation,
+        ) {
+            assert_eq!(baseline.kind, native.kind, "{case}: kind");
+            assert_eq!(baseline.rule_id, native.rule_id, "{case}: rule_id");
+            assert_eq!(
+                baseline.match_evidence, native.match_evidence,
+                "{case}: match_evidence"
+            );
+            assert_eq!(
+                baseline.matched_region, native.matched_region,
+                "{case}: matched_region"
+            );
+            assert_eq!(
+                baseline.raw_evidence, native.raw_evidence,
+                "{case}: raw_evidence"
+            );
+            assert!(
+                baseline.fingerprint == native.fingerprint,
+                "{case}: fingerprint"
+            );
+            assert_eq!(
+                baseline.verified_noninteraction, native.verified_noninteraction,
+                "{case}: verified_noninteraction"
+            );
+            assert_eq!(baseline.output_seq, native.output_seq, "{case}: output_seq");
+            assert_eq!(
+                baseline.continues_rule_id, native.continues_rule_id,
+                "{case}: continues_rule_id"
+            );
+        }
+
+        fn assert_inspection_parity(
+            case: &str,
+            baseline: &ComposerInspection,
+            native: &ComposerInspection,
+        ) {
+            assert_observation_parity(case, &baseline.observation, &native.observation);
+            assert_eq!(baseline.occupancy, native.occupancy, "{case}: occupancy");
+            assert_eq!(baseline.guard, native.guard, "{case}: guard");
+            assert_eq!(baseline.comparison, native.comparison, "{case}: comparison");
+            assert_eq!(baseline.reason, native.reason, "{case}: hold reason");
+            assert_eq!(
+                baseline.live_composer(),
+                native.live_composer(),
+                "{case}: live geometry"
+            );
+            assert!(
+                baseline.notification() == native.notification(),
+                "{case}: notification draft"
+            );
+            let editor = |inspection: &ComposerInspection| {
+                inspection.editor.as_ref().map(|editor| {
+                    (
+                        editor.layout,
+                        editor.editable,
+                        editor.rule_id.clone(),
+                        editor.mode,
+                        editor.clipped,
+                        editor.scrolled,
+                        editor.require_visible_literal,
+                    )
+                })
+            };
+            assert_eq!(editor(baseline), editor(native), "{case}: editor");
+        }
+
+        fn assert_screen_parity(
+            backend: CodingAgent,
+            version: Option<&str>,
+            case: &str,
+            screen: &ScreenSnapshot,
+        ) {
+            let catalog = ProfileCatalog::bundled();
+            let baseline = Detector::new(catalog, backend, version);
+            let native = Detector::native(backend, version);
+            let observed_before = baseline.observe(screen).unwrap();
+            let observed_after = native.observe(screen).unwrap();
+            assert_observation_parity(case, &observed_before, &observed_after);
+            let plans_before = baseline.answer_plans(&observed_before.rule_id);
+            let plans_after = native.answer_plans(&observed_after.rule_id);
+            assert!(
+                plans_before == plans_after,
+                "{case}: answer IDs, scope, stages and bytes"
+            );
+            assert!(
+                baseline
+                    .match_answers(screen, &observed_before, &plans_before)
+                    .unwrap()
+                    == native
+                        .match_answers(screen, &observed_after, &plans_after)
+                        .unwrap(),
+                "{case}: bound answers and focus",
+            );
+            let text = |detector: &Detector| {
+                detector
+                    .composer_text(screen)
+                    .unwrap()
+                    .as_ref()
+                    .map(composer_text_value)
+            };
+            assert_eq!(text(&baseline), text(&native), "{case}: composer text");
+            let context = ComposerContext {
+                source: ComposerSource::Member,
+                phase: ComposerPhase::Admission,
+                operation: ComposerOperation::Prompt,
+                fit_cols: screen.cols,
+                expected: None,
+            };
+            assert_inspection_parity(
+                case,
+                &baseline.inspect_composer(screen, context).unwrap(),
+                &native.inspect_composer(screen, context).unwrap(),
+            );
+            let pty = section(SPEC, "##### PTY delivery requirement");
+            let version = table_rows(pty, "| Backend | Supported Director frontend |")
+                .into_iter()
+                .find_map(|row| {
+                    let mut cells = cells(row);
+                    (code(cells.next().unwrap()) == backend.name())
+                        .then(|| code(cells.nth(1).unwrap()))
+                })
+                .expect("a Director version is specified for this backend");
+            let baseline_pty = catalog.director_profile(backend).unwrap();
+            let native_pty = backend.director_pty(version).unwrap();
+            assert_inspection_parity(
+                case,
+                &baseline
+                    .inspect_composer(
+                        screen,
+                        ComposerContext {
+                            source: ComposerSource::Director(baseline_pty),
+                            ..context
+                        },
+                    )
+                    .unwrap(),
+                &native
+                    .inspect_composer(
+                        screen,
+                        ComposerContext {
+                            source: ComposerSource::Director(native_pty),
+                            ..context
+                        },
+                    )
+                    .unwrap(),
+            );
+            let context = ComposerContext {
+                phase: ComposerPhase::PreSubmit,
+                fit_cols: screen.cols.saturating_sub(4),
+                expected: Some(ExpectedComposer {
+                    chunks: &["! ", "echo 日本語"],
+                    require_visible_literal: true,
+                }),
+                operation: ComposerOperation::Exec,
+                ..context
+            };
+            assert_inspection_parity(
+                case,
+                &baseline.inspect_composer(screen, context).unwrap(),
+                &native.inspect_composer(screen, context).unwrap(),
+            );
+        }
+
+        #[test]
+        fn native_and_legacy_detectors_agree_on_every_capture() {
+            for (backend, file) in CORPUS.iter() {
+                for (id, screen) in file["screens"].as_object().unwrap() {
+                    assert_screen_parity(
+                        *backend,
+                        screen["native_version"].as_str(),
+                        &format!("{} / {id}", backend.name()),
+                        &replay_captured_value(screen),
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn native_and_legacy_detectors_agree_on_changed_terminal_frames() {
+            for (backend, file) in CORPUS.iter() {
+                let permission = file["citations"]["detection"][0].as_str().unwrap();
+                let permission = &file["screens"][permission];
+                let composer = file["screens"]
+                    .as_object()
+                    .unwrap()
+                    .values()
+                    .find(|screen| {
+                        screen["expected_observation"]["director"]["kind"] == "composer_text"
+                            && fixture_cursor(screen).is_some()
+                    })
+                    .expect("a cursor-aware native draft capture");
+                let baseline = replay_captured_value(permission);
+                let footer = baseline
+                    .view()
+                    .rows(0, baseline.cols)
+                    .enumerate()
+                    .filter(|(_, row)| !row.trim().is_empty())
+                    .map(|(index, _)| index)
+                    .last()
+                    .unwrap();
+                let rows = permission["rows"].as_u64().unwrap() as usize;
+                let position = fixture_cursor(permission).unwrap_or((rows as u16 - 1, 0));
+                for (case, snapshot) in [
+                    (
+                        "permission footer replaced",
+                        replay_fixture_value(
+                            permission,
+                            |lines| {
+                                lines[footer] = "changed footer".into();
+                            },
+                            fixture_alternate(permission),
+                            None,
+                        ),
+                    ),
+                    (
+                        "permission focus restyled",
+                        replay_fixture_value(
+                            permission,
+                            |lines| {
+                                for line in lines {
+                                    *line = line.replace("❯ ", "  ").replace("› ", "  ");
+                                }
+                            },
+                            fixture_alternate(permission),
+                            Some(position),
+                        ),
+                    ),
+                    (
+                        "permission mode flipped",
+                        replay_fixture_value(
+                            permission,
+                            |_| {},
+                            !fixture_alternate(permission),
+                            Some(position),
+                        ),
+                    ),
+                    (
+                        "draft cursor moved",
+                        replay_fixture_value(
+                            composer,
+                            |_| {},
+                            fixture_alternate(composer),
+                            Some((0, 0)),
+                        ),
+                    ),
+                ] {
+                    assert_screen_parity(
+                        *backend,
+                        None,
+                        &format!("{} / {case}", backend.name()),
+                        &snapshot,
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn native_and_legacy_capabilities_agree_at_version_and_payload_boundaries() {
+            let catalog = ProfileCatalog::bundled();
+            let pty = section(SPEC, "##### PTY delivery requirement");
+            for row in table_rows(pty, "| Backend | Supported Director frontend |") {
+                let mut cells = cells(row);
+                let name = code(cells.next().unwrap());
+                let backend = crate::coding_agent::coding_agent(name).unwrap();
+                let version = code(cells.nth(1).unwrap());
+                assert_eq!(
+                    backend.detection_coverage(),
+                    catalog.detection_coverage(backend),
+                    "{name}"
+                );
+                assert_eq!(
+                    backend.composer_minimum(),
+                    catalog.composer_minimum(backend),
+                    "{name}"
+                );
+                for candidate in [
+                    version,
+                    "1.0.0",
+                    "broken",
+                    &format!("{version}-beta.1"),
+                    &format!("{version}+build.1"),
+                ] {
+                    let before = catalog.director_pty(backend, candidate);
+                    let after = backend.director_pty(candidate);
+                    assert_eq!(before.is_some(), after.is_some(), "{name} / {candidate}");
+                    if let (Some(before), Some(after)) = (before, after) {
+                        assert_eq!(
+                            before.composer_locator(),
+                            after.composer_locator(),
+                            "{name} / {candidate}"
+                        );
+                        assert_eq!(
+                            before.literal_framing(),
+                            after.literal_framing(),
+                            "{name} / {candidate}"
+                        );
+                        for length in [0, 379, 380, 381, 455, 456, 457, 4000] {
+                            let literal = "é".repeat(length);
+                            assert_eq!(
+                                before.plain_literal_allowed(&literal),
+                                after.plain_literal_allowed(&literal),
+                                "{name} / {candidate} / {length}"
+                            );
+                        }
+                    }
+                }
+                for operation in [ComposerOperation::Prompt, ComposerOperation::Exec] {
+                    let before = catalog.composer_plan(backend, operation).unwrap();
+                    let after = backend.composer_plan(operation).unwrap();
+                    let case = format!("{name} / {operation:?}");
+                    assert_eq!(before.literal_framing(), after.literal_framing(), "{case}");
+                    for scalar in ["a", "é"] {
+                        for length in [
+                            0, 378, 379, 380, 381, 454, 455, 456, 457, 998, 999, 1000, 1001, 1023,
+                            1024, 1025,
+                        ] {
+                            let literal = scalar.repeat(length);
+                            assert_eq!(
+                                before.plain_literal_allowed(&literal),
+                                after.plain_literal_allowed(&literal),
+                                "{case} / {scalar} × {length}"
+                            );
+                        }
+                    }
+                    for framing in [LiteralFraming::Plain, LiteralFraming::BracketedPaste] {
+                        let max = before.max_literal_bytes(framing);
+                        assert_eq!(
+                            max,
+                            after.max_literal_bytes(framing),
+                            "{case} / {framing:?}"
+                        );
+                        for size in [7, max, max + 1] {
+                            let literal = "x".repeat(size);
+                            let result = |plan: &crate::coding_agent::catalog::ComposerPlan| {
+                                plan.stages(&literal, framing)
+                                    .map_err(|error| error.to_string())
+                            };
+                            assert_eq!(
+                                result(&before),
+                                result(&after),
+                                "{case} / {framing:?} / {size}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     mod director_localization {
         use super::super::{Detector, DirectorComposerObservation, ObservationKind, ScreenRegion};
         use super::{codex_form, native_screen};

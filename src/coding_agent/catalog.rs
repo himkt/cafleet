@@ -3311,7 +3311,7 @@ pub(crate) mod test_support {
         )
     }
 
-    fn verify_bundled_screen(screen: &Value) -> Result<()> {
+    pub(in crate::coding_agent) fn verify_bundled_screen(screen: &Value) -> Result<()> {
         let optional = [
             "composer_evidence",
             "cell_backgrounds",
@@ -3549,7 +3549,7 @@ pub(crate) mod test_support {
     }
 
     /// Consecutive characters of a text segment form one string item.
-    fn composer_text_value(text: &ComposerText) -> Value {
+    pub(in crate::coding_agent) fn composer_text_value(text: &ComposerText) -> Value {
         let segments = text
             .segments
             .iter()
