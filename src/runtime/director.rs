@@ -1,6 +1,6 @@
 use super::director_session::{Binding, Sample, Session, launch_ancestry};
 use super::marker::Marker;
-use super::preview::{Delivery, MessagePty, Preview};
+use super::preview::{Delivery, MessagePty, Preview, PreviewSchedule};
 use super::service::{NonblockingFile, SignalGuards};
 use super::*;
 use crate::coding_agent::catalog::DirectorPty;
@@ -48,7 +48,6 @@ fn director_profile(agent: CodingAgent, version: &str) -> Result<&'static Direct
         })
 }
 
-const SWEEP: Duration = Duration::from_millis(250);
 const SAMPLE: Duration = Duration::from_secs(1);
 
 pub(crate) fn run(
@@ -393,10 +392,10 @@ struct Director<'a> {
     profile: &'a DirectorPty,
     detector: Detector,
     binding: Option<Binding>,
+    binding_available: bool,
     marker: Marker,
-    next_sweep: Instant,
+    preview_schedule: PreviewSchedule,
     next_sample: Instant,
-    next_check: Instant,
     reason: &'static str,
     last_error: Option<i64>,
 }
@@ -419,25 +418,20 @@ impl<'a> Director<'a> {
             profile,
             detector: Detector::new(catalog, agent, Some(version)),
             binding: None,
+            binding_available: false,
             marker: Marker::new(),
-            next_sweep: now,
+            preview_schedule: PreviewSchedule::default(),
             next_sample: now,
-            next_check: now,
             reason: "unbound",
             last_error: None,
         }
     }
 
     fn advance(&mut self, io: &mut Relay, conn: &mut Connection, now: Instant) -> Result<()> {
-        if now < self.next_check {
-            return Ok(());
-        }
-        self.next_check = now + Duration::from_millis(50);
         if let Err(cause) = self.turn(io, conn, now) {
             if !cause.transient_storage() {
                 return Err(cause);
             }
-            self.next_check = now + SWEEP;
             self.reason = "storage_unavailable";
             self.marker.reset_quiet();
         }
@@ -450,23 +444,33 @@ impl<'a> Director<'a> {
         conn: &mut Connection,
         now: Instant,
     ) -> Result<()> {
-        let sweep = now >= self.next_sweep;
-        if sweep {
-            self.next_sweep = now + SWEEP;
+        self.marker.track(&io.transport);
+        if io.terminate.load(Ordering::Acquire) || io.resize.load(Ordering::Acquire) {
+            self.marker.reset_quiet();
+        }
+        let staged = self.marker.message_id();
+        let due = self.preview_schedule.due(now, staged.is_some());
+        if due.inbox {
+            self.binding_available = false;
             let tx = conn.transaction()?;
             let binding = self.session.binding(&tx)?;
             tx.commit()?;
+            self.binding_available = true;
             if binding != self.binding {
                 self.binding = binding;
                 self.marker.cancel();
                 self.last_error = None;
             }
         }
-        let Some(binding) = self.binding.clone() else {
-            self.next_check = self.next_sweep;
+        let Some(binding) = self.binding.clone().filter(|_| self.binding_available) else {
             return Ok(());
         };
-        self.drive(io, conn, &binding, now, sweep)?;
+        if due.draft || (due.inbox && staged.is_none()) {
+            self.drive(io, conn, &binding, now, due.inbox)?;
+            if self.marker.message_id() != staged {
+                self.preview_schedule.released();
+            }
+        }
         if now >= self.next_sample {
             self.next_sample = now + SAMPLE;
             let screen = io.transport.snapshot();
@@ -509,11 +513,8 @@ impl<'a> Director<'a> {
         conn: &mut Connection,
         binding: &Binding,
         now: Instant,
-        sweep: bool,
+        allow_stage: bool,
     ) -> Result<()> {
-        if !sweep && !self.marker.busy() {
-            return Ok(());
-        }
         let Some(pane) = PaneLock::try_acquire(&self.settings.database_url, &binding.placement)?
         else {
             self.marker.reset_quiet();
@@ -535,12 +536,13 @@ impl<'a> Director<'a> {
         let session = self.session;
         let terminate = &io.terminate;
         let resize = &io.resize;
+        let mut binding_lost = false;
         let report = Delivery {
             recipient: binding.director_id,
             marker: &mut self.marker,
             plan: &plan,
             framing: self.profile.literal_framing(),
-            allow_stage: sweep,
+            allow_stage,
             deadline,
         }
         .drive(
@@ -553,9 +555,17 @@ impl<'a> Director<'a> {
             },
             &preview,
             |literal| self.profile.plain_literal_allowed(literal),
-            |tx| Ok(session.binding(tx)?.as_ref() == Some(binding)),
+            |tx| {
+                binding_lost = session.binding(tx)?.as_ref() != Some(binding);
+                Ok(!binding_lost)
+            },
             || terminate.load(Ordering::Acquire) || resize.load(Ordering::Acquire),
-        )?;
+        );
+        if binding_lost {
+            self.marker.cancel();
+            self.binding_available = false;
+        }
+        let report = report?;
         pane.release()?;
         self.reason = match report.reason {
             "storage_unavailable" => "storage_unavailable",

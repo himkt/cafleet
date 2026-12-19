@@ -1,5 +1,6 @@
 use super::{PtyIo, Result, ScreenSnapshot, Transport, ensure, error, io_error, nap_until};
 use crate::coding_agent::catalog::LiteralFraming;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const QUIET: Duration = Duration::from_secs(1);
@@ -29,8 +30,14 @@ impl Activity {
 struct Cursor {
     rows: u16,
     cols: u16,
-    position: (u16, u16),
+    position: Option<(u16, u16)>,
     alternate: Option<bool>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Candidate {
+    Exact,
+    Empty,
 }
 
 pub(super) struct Marker {
@@ -44,10 +51,13 @@ struct Staged {
     framing: LiteralFraming,
     armed: bool,
     can_release: bool,
-    verified_chat_seq: Option<u64>,
+    chat_proof: Option<Arc<()>>,
     after_output: u64,
+    submit_at_stage: u64,
     activity: Activity,
-    quiet: Option<(Cursor, Instant)>,
+    recovering: bool,
+    observation_gap_count: Option<u64>,
+    quiet: Option<(Candidate, Cursor, Instant)>,
     attempts: u8,
 }
 
@@ -85,15 +95,20 @@ impl Marker {
         framing: LiteralFraming,
     ) {
         assert!(!self.busy(), "message would overlap an occupied editor");
+        let chat_proof = Arc::new(());
+        transport.verify_preview_chat(transport.screen_seq(), &chat_proof);
         self.staged = Some(Staged {
             message_id,
             literal: literal.into(),
             framing,
             armed: true,
             can_release: false,
-            verified_chat_seq: Some(transport.screen_seq()),
+            chat_proof: Some(chat_proof),
             after_output: transport.screen_seq(),
+            submit_at_stage: transport.manual_submit_generation(),
             activity: Activity::read(transport),
+            recovering: false,
+            observation_gap_count: None,
             quiet: None,
             attempts: 0,
         });
@@ -108,7 +123,52 @@ impl Marker {
 
     pub(super) fn reset_quiet(&mut self) {
         if let Some(draft) = self.staged.as_mut() {
-            draft.verified_chat_seq = None;
+            draft.quiet = None;
+            draft.chat_proof = None;
+        }
+    }
+
+    pub(super) fn track_observation_gaps(&mut self, count: u64) {
+        if let Some(draft) = self.staged.as_mut()
+            && draft
+                .observation_gap_count
+                .replace(count)
+                .is_some_and(|previous| previous != count)
+        {
+            self.reset_quiet();
+        }
+    }
+
+    pub(super) fn track(&mut self, transport: &Transport) {
+        let Some(draft) = self.staged.as_mut() else {
+            return;
+        };
+        if let Some((submit, boundary)) = transport.verified_manual_submit()
+            && submit > draft.submit_at_stage
+        {
+            draft.can_release = true;
+            draft.after_output = draft.after_output.max(boundary);
+        }
+        let activity = Activity::read(transport);
+        if draft.activity != activity {
+            draft.quiet = None;
+            if draft.activity.editor != activity.editor || draft.activity.submit != activity.submit
+            {
+                draft.armed = false;
+            }
+            if draft.activity.resize != activity.resize {
+                draft.recovering = true;
+                draft.after_output = draft.after_output.max(activity.resize);
+            }
+            draft.activity = activity;
+        }
+        if transport.manual_input_pending() || !transport.preview_screen_current() {
+            draft.quiet = None;
+        }
+        if !transport.observation_complete()
+            || (draft.framing == LiteralFraming::BracketedPaste && !transport.bracketed_paste())
+        {
+            draft.chat_proof = None;
             draft.quiet = None;
         }
     }
@@ -144,67 +204,71 @@ impl Marker {
         screen: &ScreenSnapshot,
         text: Option<&str>,
     ) -> bool {
+        self.track(transport);
         let Some(draft) = self.staged.as_mut() else {
             return false;
         };
-        let activity = Activity::read(transport);
-        if draft.activity != activity {
-            draft.quiet = None;
-            if draft.activity.editor != activity.editor || draft.activity.submit != activity.submit
-            {
-                draft.armed = false;
-            }
-            if draft.activity.submit != activity.submit
-                && text.is_some()
-                && draft.verified_chat_seq.is_some()
-                && draft.verified_chat_seq == transport.manual_output_boundary()
-            {
-                draft.can_release = true;
-            }
-            draft.activity = activity;
+        if transport.manual_input_pending() {
+            return false;
         }
-        let Some(text) = text
-            .filter(|_| !transport.manual_input_pending() && transport.preview_screen_current())
-        else {
-            draft.verified_chat_seq = None;
+        let Some(text) = text.filter(|_| {
+            transport.preview_screen_current()
+                && transport.observation_complete()
+                && (draft.framing != LiteralFraming::BracketedPaste || transport.bracketed_paste())
+        }) else {
+            draft.chat_proof = None;
             draft.quiet = None;
             return false;
         };
-        draft.verified_chat_seq = Some(screen.screen_seq);
+        let chat_proof = draft.chat_proof.get_or_insert_with(|| Arc::new(()));
+        transport.verify_preview_chat(screen.screen_seq, chat_proof);
         if screen.screen_seq <= draft.after_output {
             return false;
         }
-        if text.is_empty() {
-            draft.quiet = None;
-            if draft.can_release {
+        let candidate = if text == draft.literal {
+            draft.can_release = true;
+            Candidate::Exact
+        } else if text.is_empty() && draft.can_release {
+            if !draft.recovering {
                 self.staged = None;
+                return false;
             }
-            return false;
-        }
-        draft.can_release = true;
-        if draft.literal != text {
-            if !draft.literal.starts_with(text) {
-                draft.armed = false;
+            Candidate::Empty
+        } else {
+            if !draft.recovering && !text.is_empty() {
+                draft.can_release = true;
+                if !draft.literal.starts_with(text) {
+                    draft.armed = false;
+                }
             }
-            draft.quiet = None;
-            return false;
-        }
-        let Some(position) = screen.cursor.filter(|_| draft.armed) else {
             draft.quiet = None;
             return false;
         };
+        if candidate == Candidate::Exact && screen.cursor.is_none() {
+            draft.quiet = None;
+            return false;
+        }
         let cursor = Cursor {
             rows: screen.rows,
             cols: screen.cols,
-            position,
+            position: screen.cursor,
             alternate: screen.alternate_screen,
         };
-        if let Some((previous, since)) = &draft.quiet
-            && *previous == cursor
+        if let Some((previous_candidate, previous_cursor, since)) = &draft.quiet
+            && *previous_candidate == candidate
+            && *previous_cursor == cursor
         {
-            return now.duration_since(*since) >= QUIET;
+            if now.duration_since(*since) < QUIET {
+                return false;
+            }
+            if candidate == Candidate::Empty {
+                self.staged = None;
+                return false;
+            }
+            draft.recovering = false;
+            return draft.armed;
         }
-        draft.quiet = Some((cursor, now));
+        draft.quiet = Some((candidate, cursor, now));
         false
     }
 }

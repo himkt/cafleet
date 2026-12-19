@@ -1,5 +1,5 @@
 use std::fmt::Write;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, TransactionBehavior};
 
@@ -16,6 +16,60 @@ use crate::time::{Clock, Deadline};
 
 use super::marker::{Marker, close_paste};
 use super::{ByteInput, ProgrammaticWrite, PtyIo, Result, ScreenSnapshot, Transport};
+
+#[derive(Default)]
+pub(super) struct PreviewSchedule {
+    inbox_at: Option<Instant>,
+    draft_at: Option<Instant>,
+    #[cfg(test)]
+    inbox_disabled: bool,
+}
+
+pub(super) struct PreviewDue {
+    pub(super) inbox: bool,
+    pub(super) draft: bool,
+}
+
+impl PreviewSchedule {
+    pub(super) fn due(&mut self, now: Instant, occupied: bool) -> PreviewDue {
+        if !occupied {
+            self.released();
+        }
+        #[cfg(not(test))]
+        let inbox_enabled = true;
+        #[cfg(test)]
+        let inbox_enabled = !self.inbox_disabled;
+        let inbox = inbox_enabled && self.inbox_at.is_none_or(|at| now >= at);
+        let draft = occupied && self.draft_at.is_none_or(|at| now >= at);
+        if inbox {
+            self.inbox_at = Some(now + Duration::from_millis(250));
+        }
+        if draft {
+            self.draft_at = Some(now + Duration::from_millis(50));
+        }
+        PreviewDue { inbox, draft }
+    }
+
+    pub(super) fn released(&mut self) {
+        self.draft_at = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn without_inbox() -> Self {
+        Self {
+            inbox_disabled: true,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn wakes(&self, now: Instant) -> [Option<Instant>; 2] {
+        [
+            (!self.inbox_disabled).then_some(self.inbox_at.unwrap_or(now)),
+            self.draft_at,
+        ]
+    }
+}
 
 fn fold_body(text: &str) -> Option<String> {
     if text.len() > ComposerPlan::MAX_PAYLOAD_BYTES {
@@ -180,16 +234,23 @@ impl Delivery<'_> {
             allow_stage,
             deadline,
         } = self;
+        marker.track(io.transport);
         let Some(proof) = io.transport.take_input_drain() else {
-            marker.reset_quiet();
+            if !io.transport.manual_input_pending() {
+                marker.reset_quiet();
+            }
             return Ok(DeliveryReport::held("draining"));
         };
+        marker.track_observation_gaps(proof.observation_gap_count());
         let Preview { screen, inspection } = preview;
-        let text = inspection.chat_text();
-        let enter = marker.observe(io.clock.now(), io.transport, screen, text.as_deref());
-        if marker.fenced() {
-            return Ok(DeliveryReport::held("storage_unavailable"));
+        if halted() {
+            marker.reset_quiet();
+            return Ok(DeliveryReport::held("draining"));
         }
+        if !io.transport.preview_screen_current() || io.transport.manual_input_pending() {
+            return Ok(DeliveryReport::held("draining"));
+        }
+        let text = inspection.chat_text();
         let requires_paste = if marker.busy() {
             marker.requires_paste()
         } else {
@@ -199,15 +260,22 @@ impl Delivery<'_> {
             marker.reset_quiet();
             return Ok(DeliveryReport::held("paste_disabled"));
         }
-        let action = if enter && !halted() {
+        let enter = marker.observe(io.clock.now(), io.transport, screen, text.as_deref());
+        if marker.fenced() {
+            return Ok(DeliveryReport::held("storage_unavailable"));
+        }
+        let action = if enter {
             Action::Enter
         } else if marker.busy() || text.as_deref() != Some("") || !allow_stage {
             return Ok(DeliveryReport::held("composer_busy"));
-        } else if halted() {
-            return Ok(DeliveryReport::held("draining"));
         } else {
+            if framing == LiteralFraming::BracketedPaste && !io.transport.bracketed_paste() {
+                return Ok(DeliveryReport::held("paste_disabled"));
+            }
             let queued = with_database_budget(conn, Deadline::until(deadline), |conn| {
                 conn.busy_handler(Some(|_| false))?;
+                #[cfg(test)]
+                test_support::record_head_read();
                 broker::oldest_queued_message(conn, recipient)
             });
             let Some(message) = (match queued {

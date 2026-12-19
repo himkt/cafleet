@@ -1288,7 +1288,7 @@ pub(crate) trait InputTurnIo {
 /// immediate attempt, deferred retries and message delivery.
 pub(crate) struct InputTurns {
     pending: Option<PendingAttempt>,
-    preview_sweep: PreviewSweep,
+    preview_schedule: super::preview::PreviewSchedule,
     deferred_retry: DeferredRetry,
     queue_housekeeping_at: Option<Instant>,
 }
@@ -1297,7 +1297,7 @@ impl InputTurns {
     pub(crate) fn new() -> Self {
         Self {
             pending: None,
-            preview_sweep: PreviewSweep::default(),
+            preview_schedule: super::preview::PreviewSchedule::default(),
             deferred_retry: DeferredRetry::default(),
             queue_housekeeping_at: None,
         }
@@ -1322,8 +1322,17 @@ impl InputTurns {
         io: &mut impl InputTurnIo,
     ) -> Result<InputTurnOutcome> {
         self.housekeep_queue(coordinator, conn, io)?;
-        let allow_stage = self.preview_sweep.due(io.clock().now());
-        if let Some(pane) = coordinator.message_pane(allow_stage)? {
+        coordinator.track_message_eligibility(
+            io.controller(),
+            io.terminate_requested() || io.resize_requested(),
+        );
+        let staged = coordinator.staged_message_id();
+        let due = self
+            .preview_schedule
+            .due(io.clock().now(), staged.is_some());
+        if (due.draft || (due.inbox && staged.is_none()))
+            && let Some(pane) = coordinator.message_pane(due.inbox)?
+        {
             let deadline = io.clock().now() + Duration::from_millis(200);
             match io.quiesce(coordinator, deadline) {
                 Ok(_) => {
@@ -1333,7 +1342,10 @@ impl InputTurns {
                     if let Some(deadlines) = io.observe_exit(coordinator, conn)? {
                         return Ok(InputTurnOutcome::Shutdown(deadlines));
                     }
-                    io.advance_message(coordinator, conn, allow_stage, deadline)?;
+                    io.advance_message(coordinator, conn, due.inbox, deadline)?;
+                    if coordinator.staged_message_id() != staged {
+                        self.preview_schedule.released();
+                    }
                 }
                 Err(failure) if failure.source.transient_storage() => {
                     coordinator.reset_message_quiet();
@@ -1487,7 +1499,7 @@ impl InputTurns {
     /// sweep.
     pub(crate) fn without_sweep() -> Self {
         Self {
-            preview_sweep: PreviewSweep::disabled(),
+            preview_schedule: super::preview::PreviewSchedule::without_inbox(),
             ..Self::new()
         }
     }
@@ -1497,11 +1509,9 @@ impl InputTurns {
         self.pending.is_none()
     }
 
-    pub(crate) fn wakes(&self, now: Instant) -> [Option<Instant>; 2] {
-        [
-            Some(self.preview_sweep.next_at.unwrap_or(now)),
-            self.queue_housekeeping_at,
-        ]
+    pub(crate) fn wakes(&self, now: Instant) -> [Option<Instant>; 3] {
+        let [inbox, draft] = self.preview_schedule.wakes(now);
+        [inbox, draft, self.queue_housekeeping_at]
     }
 }
 
@@ -1658,39 +1668,7 @@ fn enqueue_stopped_results(
 
 const IDLE_TICK_SLEEP: Duration = Duration::from_millis(2);
 const DEFERRED_RETRY_INTERVAL: Duration = Duration::from_millis(100);
-pub(crate) const PREVIEW_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 const QUEUE_HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(1);
-#[derive(Default)]
-struct PreviewSweep {
-    next_at: Option<Instant>,
-    #[cfg(test)]
-    disabled: bool,
-}
-
-impl PreviewSweep {
-    fn due(&mut self, now: Instant) -> bool {
-        #[cfg(test)]
-        if self.disabled {
-            return false;
-        }
-        if self.next_at.is_some_and(|next| now < next) {
-            return false;
-        }
-        self.next_at = Some(now + PREVIEW_SWEEP_INTERVAL);
-        true
-    }
-}
-
-#[cfg(test)]
-impl PreviewSweep {
-    /// A sweep that never comes due, so a runner fixture's own preview delivery races no sweep.
-    fn disabled() -> Self {
-        Self {
-            disabled: true,
-            ..Self::default()
-        }
-    }
-}
 
 /// Paces queued-input retries on the 100 ms timer, waking early when the observed gate changes,
 /// such as an interaction closing or a candidate clearing, or when an active input completes.
