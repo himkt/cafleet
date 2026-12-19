@@ -126,7 +126,7 @@ impl RequestRegion {
         Self {
             top,
             rows: screen
-                .screen
+                .view()
                 .rows(0, screen.cols)
                 .skip(top)
                 .take(usize::from(bottom) - top)
@@ -135,7 +135,7 @@ impl RequestRegion {
     }
     fn unchanged(&self, screen: &ScreenSnapshot) -> bool {
         screen
-            .screen
+            .view()
             .rows(0, screen.cols)
             .skip(self.top)
             .take(self.rows.len())
@@ -1785,7 +1785,7 @@ pub(crate) mod native_capture {
                 capture_deadline(clock, deadline)?;
                 for col in 0..screen.cols {
                     let cell = screen
-                        .screen
+                        .view()
                         .cell(row, col)
                         .ok_or_else(|| error("missing in-range capture cell"))?;
                     source_bytes = source_bytes
@@ -1796,7 +1796,7 @@ pub(crate) mod native_capture {
                         })
                         .ok_or_else(|| error("capture text size overflow"))?;
                 }
-                if !screen.screen.row_wrapped(row) {
+                if !screen.view().row_wrapped(row) {
                     line_feeds = capture_size(&[line_feeds, 1])?;
                 }
             }
@@ -1875,7 +1875,7 @@ pub(crate) mod native_capture {
                         let index = usize::from(row) * usize::from(screen.cols) + usize::from(col);
                         if masked[index] {
                             let cell = screen
-                                .screen
+                                .view()
                                 .cell(row, col)
                                 .expect("validated capture cell");
                             if cell.is_wide() && col + 1 < screen.cols {
@@ -1894,7 +1894,7 @@ pub(crate) mod native_capture {
                     let mut complete = true;
                     for col in 0..screen.cols {
                         let cell = screen
-                            .screen
+                            .view()
                             .cell(row, col)
                             .expect("validated capture cell");
                         let masked =
@@ -1944,7 +1944,7 @@ pub(crate) mod native_capture {
                     rows.push(ProjectedRow {
                         row,
                         row_wrapped: if complete {
-                            Some(screen.screen.row_wrapped(row))
+                            Some(screen.view().row_wrapped(row))
                         } else {
                             None
                         },
@@ -2001,11 +2001,12 @@ pub(crate) mod native_capture {
     fn capture_deadline(clock: &dyn crate::time::Clock, until: Instant) -> Result<()> {
         check_deadline(clock.now(), until)
     }
-    fn color(color: vt100::Color) -> ProjectedColor {
+    fn color(color: cafleet_terminal::screen::Color) -> ProjectedColor {
+        use cafleet_terminal::screen::Color;
         match color {
-            vt100::Color::Default => ProjectedColor::Default,
-            vt100::Color::Idx(index) => ProjectedColor::Indexed { index },
-            vt100::Color::Rgb(r, g, b) => ProjectedColor::Rgb { r, g, b },
+            Color::Default => ProjectedColor::Default,
+            Color::Indexed(index) => ProjectedColor::Indexed { index },
+            Color::Rgb(r, g, b) => ProjectedColor::Rgb { r, g, b },
         }
     }
     struct BoundedWriter {
@@ -6146,9 +6147,10 @@ pub(crate) mod native_capture {
             )
         }
 
-        fn driver_panel_separator_column(screen: &vt100::Screen) -> Option<u16> {
-            let (rows, cols) = screen.size();
-            let (rows, cols) = (rows.get(), cols.get());
+        fn driver_panel_separator_column(
+            screen: cafleet_terminal::screen::ScreenView<'_>,
+        ) -> Option<u16> {
+            let cafleet_terminal::Size { rows, cols } = screen.size();
             let mut shared = None;
             for row in 0..rows {
                 let background = |col: u16| {
@@ -6180,26 +6182,15 @@ pub(crate) mod native_capture {
             until: Instant,
         ) -> Result<()> {
             let text = driver_tmux(case, &["capture-pane", "-p", "-e", "-N", "-t", pane], until)?;
-            let mut parser = vt100::Parser::new(
-                approved
-                    .size
-                    .rows
-                    .try_into()
-                    .expect("reviewed case rows are nonzero"),
-                approved
-                    .size
-                    .cols
-                    .try_into()
-                    .expect("reviewed case cols are nonzero"),
-                0,
-            );
-            parser.process(
+            let mut model = cafleet_terminal::screen::ScreenModel::new(approved.size.into())
+                .map_err(|cause| error(cause.to_string()))?;
+            model.feed(
                 text.strip_suffix('\n')
                     .unwrap_or(&text)
                     .replace('\n', "\r\n")
                     .as_bytes(),
             );
-            let column = driver_panel_separator_column(parser.screen());
+            let column = driver_panel_separator_column(model.view());
             driver_publish(
                 &case.cwd.join("panel-separator.json"),
                 &json!({"schema_version":1,"case_id":approved.id,"separator_column":column}),

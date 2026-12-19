@@ -146,6 +146,24 @@ impl TerminalSize {
     }
 }
 
+impl From<TerminalSize> for cafleet_terminal::Size {
+    fn from(size: TerminalSize) -> Self {
+        Self {
+            rows: size.rows,
+            cols: size.cols,
+        }
+    }
+}
+
+impl From<cafleet_terminal::Size> for TerminalSize {
+    fn from(size: cafleet_terminal::Size) -> Self {
+        Self {
+            rows: size.rows,
+            cols: size.cols,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct SpawnSpec {
     pub(crate) argv: Vec<String>,

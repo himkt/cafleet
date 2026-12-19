@@ -104,6 +104,7 @@ dependencies = [
 name = "cafleet"
 version = "0.39.1"
 dependencies = [
+ "cafleet-terminal",
  "clap",
  "filedescriptor",
  "jiff",
@@ -119,6 +120,12 @@ dependencies = [
  "signal-hook",
  "tempfile",
  "unicode-width",
+]
+
+[[package]]
+name = "cafleet-terminal"
+version = "0.1.0"
+dependencies = [
  "vt100",
 ]
 

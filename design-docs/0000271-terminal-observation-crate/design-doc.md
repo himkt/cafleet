@@ -1,7 +1,7 @@
 # Extract terminal observation into a Rust crate
 
-**Status**: Approved
-**Progress**: 0/12 tasks complete
+**Status**: In Progress
+**Progress**: 3/12 tasks complete
 **Last Updated**: 2026-12-19
 
 ## Overview
@@ -198,9 +198,9 @@ Run Clippy over all targets of the root package with a scoped configuration that
 
 ### Step 1: Add the workspace member and portable screen model
 
-- [ ] Add the workspace member, feature split, dependency edges, and root defaults. Preserve release version and binary paths. <!-- completed: -->
-- [ ] Move VT parsing, borrowed views and owned snapshots into the crate. Verify step offsets and early stop, fragmented UTF-8 and ANSI, resize, title events, wide cells and alternate screens. <!-- completed: -->
-- [ ] Adapt the CAFleet transport, capture replay, detectors, and conformance fixtures. Verify lazy snapshots with step progress and title, ordered retry, duplicate size handling, and the one-to-two-column resize. <!-- completed: -->
+- [x] Add the workspace member, feature split, dependency edges, and root defaults. Preserve release version and binary paths. <!-- completed: 2026-12-19T16:30 -->
+- [x] Move VT parsing, borrowed views and owned snapshots into the crate. Verify step offsets and early stop, fragmented UTF-8 and ANSI, resize, title events, wide cells and alternate screens. <!-- completed: 2026-12-19T16:30 -->
+- [x] Adapt the CAFleet transport, capture replay, detectors, and conformance fixtures. Verify lazy snapshots with step progress and title, ordered retry, duplicate size handling, and the one-to-two-column resize. <!-- completed: 2026-12-19T16:30 -->
 
 ### Step 2: Extract input classification
 

@@ -8554,7 +8554,7 @@ mod tests {
                             .iter()
                             .map(|offer| String::from_utf8_lossy(offer).into_owned())
                             .collect::<Vec<_>>(),
-                        host.transport.snapshot().screen.contents()
+                        host.transport.snapshot().view().contents()
                     );
                     housekeep(host);
                     host.drain();

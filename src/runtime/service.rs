@@ -6177,7 +6177,7 @@ mod tests {
                 "the exact draft reaches Enter at {:?} with eligibility {:?} and screen {:?}",
                 runner.clock.elapsed(),
                 runner.eligibility(),
-                runner.transport.snapshot().screen.contents()
+                runner.transport.snapshot().view().contents()
             );
             assert!(!runner.child.written.ends_with(b"\r"));
             runner.run_for(Duration::from_millis(600));

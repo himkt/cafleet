@@ -1,5 +1,6 @@
 use crate::runtime::input::InputGuard;
 use crate::runtime::*;
+use cafleet_terminal::screen::{ScreenModel, ScreenSnapshot as ModelSnapshot, ScreenView};
 use nix::sys::termios;
 use nix::sys::termios::SetArg;
 use nix::sys::termios::Termios;
@@ -7,6 +8,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
 use std::io::ErrorKind;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -119,7 +121,7 @@ pub(crate) struct Transport {
     input_instance: Arc<()>,
     input_drain: Option<DrainedInput>,
     drain_blocker: Option<String>,
-    observation_fenced: bool,
+    observation_fence: ObservationFence,
     observation_remainder: Option<Vec<u8>>,
     clock: Arc<dyn crate::time::Clock>,
     #[cfg(test)]
@@ -129,6 +131,14 @@ pub(crate) struct Transport {
     deferred_child_bytes: Option<Vec<u8>>,
     preview_turn: Option<u64>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ObservationFence {
+    Intact,
+    DiscardedOutput,
+    ParserFailed,
+}
+
 enum AvailableRead {
     Skipped,
     WouldBlock,
@@ -224,7 +234,7 @@ impl Transport {
             input_instance: Arc::new(()),
             input_drain: None,
             drain_blocker: None,
-            observation_fenced: false,
+            observation_fence: ObservationFence::Intact,
             observation_remainder: None,
             clock,
             #[cfg(test)]
@@ -255,12 +265,13 @@ impl Transport {
             self.child_eof = bytes.is_empty();
             self.display.extend(bytes.iter().copied());
             #[cfg(test)]
-            if !bytes.is_empty()
+            if self.observation_fence != ObservationFence::ParserFailed
+                && !bytes.is_empty()
                 && let Some(hooks) = &self.observation_hooks
                 && let Err(cause) =
                     hooks.before(self.observation_phase, ObservationOperation::Parser)
             {
-                self.observation_fenced = true;
+                self.observation_fence = ObservationFence::ParserFailed;
                 observer.parser_failure()?;
                 return Err(cause);
             }
@@ -297,6 +308,9 @@ impl Transport {
         bytes: &[u8],
         observer: &mut impl ScreenObserver,
     ) -> std::result::Result<(), TerminalObservationError> {
+        if self.observation_fence == ObservationFence::ParserFailed {
+            return Ok(());
+        }
         let observed = if bytes.is_empty() {
             observer
                 .observe_step(|| self.terminal.snapshot())
@@ -309,7 +323,9 @@ impl Transport {
             Err(TerminalObservationError::Observer { consumed, .. }) => {
                 self.retain_observation_remainder(&bytes[*consumed..]);
             }
-            Err(TerminalObservationError::Parser(_)) => self.observation_fenced = true,
+            Err(TerminalObservationError::Parser(_)) => {
+                self.observation_fence = ObservationFence::ParserFailed;
+            }
         }
         observed
     }
@@ -321,7 +337,7 @@ impl Transport {
         self.observation_remainder = Some(unobserved.to_vec());
     }
     pub(super) fn observation_complete(&self) -> bool {
-        !self.observation_fenced && self.observation_remainder.is_none()
+        self.observation_fence == ObservationFence::Intact && self.observation_remainder.is_none()
     }
     /// One outer-terminal read returns at most the line discipline's buffer, so
     /// a longer terminal reply must reach the child within the same tick: a
@@ -388,9 +404,14 @@ impl Transport {
         }
         self.invalidate_input_drain();
         size.validate()?;
+        let sequence = self.terminal.sequence_after(1).inspect_err(|_| {
+            self.observation_fence = ObservationFence::ParserFailed;
+        })?;
         pty.resize(size)?;
-        self.terminal.resize(size)?;
         self.size = size;
+        self.terminal.resize_at(size, sequence).inspect_err(|_| {
+            self.observation_fence = ObservationFence::ParserFailed;
+        })?;
         Ok(())
     }
     fn invalidate_input_drain(&mut self) {
@@ -767,7 +788,7 @@ impl Transport {
         self.terminal.sequence
     }
     pub(crate) fn bracketed_paste(&self) -> bool {
-        self.terminal.parser.screen().bracketed_paste()
+        self.terminal.model.view().bracketed_paste()
     }
     #[cfg(test)]
     pub(super) fn set_observation_hooks(
@@ -794,7 +815,9 @@ impl Transport {
     pub(crate) fn discard_display_tail(&mut self) -> usize {
         self.invalidate_input_drain();
         if let Some(bytes) = self.deferred_child_bytes.take() {
-            self.observation_fenced = true;
+            if self.observation_fence == ObservationFence::Intact {
+                self.observation_fence = ObservationFence::DiscardedOutput;
+            }
             self.display.extend(bytes);
         }
         let count = self.display.len();
@@ -1014,9 +1037,11 @@ impl Transport {
             return Err(cause);
         }
         #[cfg(test)]
-        if let Some(hooks) = &self.observation_hooks {
+        if self.observation_fence != ObservationFence::ParserFailed
+            && let Some(hooks) = &self.observation_hooks
+        {
             if let Err(cause) = hooks.before(self.observation_phase, ObservationOperation::Parser) {
-                self.observation_fenced = true;
+                self.observation_fence = ObservationFence::ParserFailed;
                 return Err(cause);
             }
             if let Err(cause) = check_deadline(self.clock.now(), deadline) {
@@ -1443,18 +1468,6 @@ impl ReplyClassifier {
     }
 }
 
-#[cfg(test)]
-#[derive(Default)]
-struct Callbacks {
-    title: String,
-}
-#[cfg(test)]
-impl vt100::Callbacks for Callbacks {
-    fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
-        self.title = String::from_utf8_lossy(title).into_owned();
-    }
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct ScreenSnapshot {
     #[cfg(test)]
@@ -1469,14 +1482,19 @@ pub(crate) struct ScreenSnapshot {
     /// `None` for a capture whose source exposes no screen mode.
     pub(crate) alternate_screen: Option<bool>,
     pub(crate) screen_seq: u64,
-    pub(crate) screen: vt100::Screen,
+    screen: ModelSnapshot,
+}
+
+impl ScreenSnapshot {
+    pub(crate) fn view(&self) -> ScreenView<'_> {
+        self.screen.view()
+    }
 }
 
 pub(crate) struct TerminalState {
+    model: ScreenModel,
     #[cfg(test)]
-    parser: vt100::Parser<Callbacks>,
-    #[cfg(not(test))]
-    parser: vt100::Parser,
+    title: Arc<std::sync::Mutex<String>>,
     sequence: u64,
     child_output_seq: u64,
     resize_seq: u64,
@@ -1489,44 +1507,42 @@ pub(crate) enum TerminalObservationError {
     },
 }
 
-/// vt100 panics when a wide or combining scalar lands on a one-column grid, so the
-/// screen model never drops below two columns; the PTY keeps the pane's own size.
-const MIN_SCREEN_COLS: std::num::NonZeroU16 = std::num::NonZeroU16::new(2).unwrap();
-
-fn screen_cols(size: TerminalSize) -> std::num::NonZeroU16 {
-    std::num::NonZeroU16::new(size.cols)
-        .expect("validated cols")
-        .max(MIN_SCREEN_COLS)
-}
-
 impl TerminalState {
     pub(crate) fn new(size: TerminalSize) -> Result<Self> {
         size.validate()?;
-        let rows = size.rows.try_into().expect("validated rows");
-        let cols = screen_cols(size);
         #[cfg(test)]
-        let parser = vt100::Parser::new_with_callbacks(rows, cols, 0, Callbacks::default());
+        let (model, title) = {
+            let title = Arc::new(std::sync::Mutex::new(String::new()));
+            let current_title = Arc::clone(&title);
+            let model = ScreenModel::with_title_handler(size.into(), move |bytes| {
+                *current_title.lock().expect("title lock is available") =
+                    String::from_utf8_lossy(bytes).into_owned();
+            });
+            (model, title)
+        };
         #[cfg(not(test))]
-        let parser = vt100::Parser::new(rows, cols, 0);
+        let model = ScreenModel::new(size.into());
         Ok(Self {
-            parser,
+            model: model.map_err(|cause| error(cause.to_string()))?,
+            #[cfg(test)]
+            title,
             sequence: 0,
             child_output_seq: 0,
             resize_seq: 0,
         })
     }
-    fn advance_sequence(&mut self, by: u64) -> Result<()> {
-        self.sequence = self
-            .sequence
+    fn sequence_after(&self, by: u64) -> Result<u64> {
+        self.sequence
             .checked_add(by)
-            .ok_or_else(|| error("terminal sequence exhausted"))?;
-        Ok(())
+            .ok_or_else(|| error("terminal sequence exhausted"))
     }
+    #[cfg(test)]
     pub(crate) fn feed(&mut self, bytes: &[u8]) -> Result<()> {
-        self.advance_sequence(bytes.len() as u64)?;
-        self.parser.process(bytes);
+        let sequence = self.sequence_after(bytes.len() as u64)?;
+        self.model.feed(bytes);
         if !bytes.is_empty() {
-            self.child_output_seq = self.sequence;
+            self.sequence = sequence;
+            self.child_output_seq = sequence;
         }
         Ok(())
     }
@@ -1547,43 +1563,44 @@ impl TerminalState {
         bytes: &[u8],
         observer: &mut impl ScreenObserver,
     ) -> std::result::Result<(), TerminalObservationError> {
-        let mut start = 0;
-        for (index, byte) in bytes.iter().enumerate() {
-            if byte.is_ascii_control() {
-                if index > start {
-                    self.step(bytes, start..index, observer)?;
-                }
-                self.step(bytes, index..index + 1, observer)?;
-                start = index + 1;
+        self.sequence_after(bytes.len() as u64)
+            .map_err(TerminalObservationError::Parser)?;
+        let start = self.sequence;
+        let observed = self.model.feed_observed(bytes, |view, consumed| {
+            let sequence = start + consumed as u64;
+            self.sequence = sequence;
+            self.child_output_seq = sequence;
+            match observer.observe_step(|| {
+                Self::capture_view(
+                    view,
+                    sequence,
+                    #[cfg(test)]
+                    &self.title,
+                )
+            }) {
+                Ok(()) => ControlFlow::Continue(()),
+                Err(cause) => ControlFlow::Break(cause),
+            }
+        });
+        match observed {
+            ControlFlow::Continue(()) => Ok(()),
+            ControlFlow::Break((consumed, cause)) => {
+                Err(TerminalObservationError::Observer { cause, consumed })
             }
         }
-        if start < bytes.len() {
-            self.step(bytes, start..bytes.len(), observer)?;
-        }
-        Ok(())
     }
-    /// An observer failure reports the step's end as consumed: its bytes reached the parser.
-    fn step(
-        &mut self,
-        bytes: &[u8],
-        range: std::ops::Range<usize>,
-        observer: &mut impl ScreenObserver,
-    ) -> std::result::Result<(), TerminalObservationError> {
-        let consumed = range.end;
-        self.feed(&bytes[range])
-            .map_err(TerminalObservationError::Parser)?;
-        observer
-            .observe_step(|| self.snapshot())
-            .map_err(|cause| TerminalObservationError::Observer { cause, consumed })
-    }
+    #[cfg(test)]
     pub(crate) fn resize(&mut self, size: TerminalSize) -> Result<()> {
         size.validate()?;
-        self.advance_sequence(1)?;
-        self.resize_seq = self.sequence;
-        self.parser.set_size(
-            size.rows.try_into().expect("validated rows"),
-            screen_cols(size),
-        );
+        self.resize_at(size, self.sequence_after(1)?)
+    }
+
+    fn resize_at(&mut self, size: TerminalSize, sequence: u64) -> Result<()> {
+        self.model
+            .resize(size.into())
+            .map_err(|cause| error(cause.to_string()))?;
+        self.sequence = sequence;
+        self.resize_seq = sequence;
         Ok(())
     }
     /// A fresh terminal of the capture's size with each captured row written at its row
@@ -1634,21 +1651,33 @@ impl TerminalState {
     }
 
     pub(crate) fn snapshot(&self) -> ScreenSnapshot {
-        let screen = self.parser.screen();
+        Self::capture_view(
+            self.model.view(),
+            self.sequence,
+            #[cfg(test)]
+            &self.title,
+        )
+    }
+
+    fn capture_view(
+        view: ScreenView<'_>,
+        sequence: u64,
+        #[cfg(test)] title: &std::sync::Mutex<String>,
+    ) -> ScreenSnapshot {
         #[cfg(test)]
         test_support::SNAPSHOT_COUNT.with(|count| count.set(count.get() + 1));
-        let (rows, cols) = screen.size();
+        let TerminalSize { rows, cols } = view.size().into();
         ScreenSnapshot {
             #[cfg(test)]
-            title: self.parser.callbacks().title.clone(),
-            rows: rows.get(),
-            cols: cols.get(),
-            covered_rows: 0..rows.get(),
-            painted_cols: cols.get(),
-            cursor: Some(screen.cursor_position()),
-            alternate_screen: Some(screen.alternate_screen()),
-            screen_seq: self.sequence,
-            screen: screen.clone(),
+            title: title.lock().expect("title lock is available").clone(),
+            rows,
+            cols,
+            covered_rows: 0..rows,
+            painted_cols: cols,
+            cursor: Some(view.cursor_position()),
+            alternate_screen: Some(view.alternate_screen()),
+            screen_seq: sequence,
+            screen: view.snapshot(),
         }
     }
 }
@@ -1728,7 +1757,7 @@ mod tests {
             .unwrap();
         let resized = terminal.snapshot();
         assert_eq!((resized.rows, resized.cols), (40, 120));
-        assert!(resized.screen.contents().contains("choice"));
+        assert!(resized.view().contents().contains("choice"));
         assert_eq!(resized.screen_seq, before.screen_seq + 1);
     }
 
@@ -1863,7 +1892,7 @@ mod tests {
         }
 
         fn rows_of(snapshot: &ScreenSnapshot) -> Vec<String> {
-            snapshot.screen.rows(0, snapshot.cols).collect()
+            snapshot.view().rows(0, snapshot.cols).collect()
         }
 
         #[test]
@@ -1885,7 +1914,7 @@ mod tests {
                 assert_eq!(snapshot.cursor, Some((3, 8)), "{alternate}");
                 assert_eq!(snapshot.alternate_screen, Some(alternate));
                 assert_eq!(
-                    snapshot.screen.alternate_screen(),
+                    snapshot.view().alternate_screen(),
                     alternate,
                     "the replay enters the alternate screen exactly when the capture is on it"
                 );
@@ -1917,13 +1946,13 @@ mod tests {
             assert_eq!((snapshot.rows, snapshot.cols), (3, 30));
             assert_eq!(rows_of(&snapshot), ["› Ask anything", "", "status line"]);
             assert!(
-                snapshot.screen.cell(0, 2).unwrap().dim(),
+                snapshot.view().cell(0, 2).unwrap().dim(),
                 "the replay keeps the captured cell styles"
             );
-            assert!(!snapshot.screen.cell(2, 0).unwrap().dim());
+            assert!(!snapshot.view().cell(2, 0).unwrap().dim());
             assert_eq!(snapshot.cursor, None);
             assert_eq!(snapshot.alternate_screen, None);
-            assert!(!snapshot.screen.alternate_screen());
+            assert!(!snapshot.view().alternate_screen());
         }
 
         #[test]
@@ -2088,8 +2117,8 @@ mod tests {
         assert!(transport.observation_remainder.is_none());
         assert_eq!(transport.screen_seq(), before.screen_seq);
         assert_eq!(
-            transport.snapshot().screen.contents(),
-            before.screen.contents()
+            transport.snapshot().view().contents(),
+            before.view().contents()
         );
         assert_eq!(transport.terminal.child_output_seq, previous_child);
         assert_eq!(transport.terminal.resize_seq, previous_resize);
@@ -2664,7 +2693,7 @@ mod tests {
                     if ready { b"\r" } else { outer.as_bytes() },
                     "{name}"
                 );
-                assert_eq!(transport.snapshot().screen.contents(), child, "{name}");
+                assert_eq!(transport.snapshot().view().contents(), child, "{name}");
             }
         });
     }
@@ -2893,7 +2922,7 @@ mod tests {
             assert!(
                 drain_transport
                     .snapshot()
-                    .screen
+                    .view()
                     .contents()
                     .contains("child")
             );
@@ -3451,7 +3480,7 @@ mod tests {
             }
             self.records.borrow_mut().push(CallbackRecord {
                 sequence: screen.screen_seq,
-                contents: screen.screen.contents(),
+                contents: screen.view().contents(),
                 entered,
                 returned: self.trace.clock.now(),
             });
@@ -3601,8 +3630,8 @@ mod tests {
         let reference = reference_screen(&all);
         assert_eq!(drain_transport.snapshot().screen_seq, reference.screen_seq);
         assert_eq!(
-            drain_transport.snapshot().screen.contents(),
-            reference.screen.contents()
+            drain_transport.snapshot().view().contents(),
+            reference.view().contents()
         );
         assert_eq!(output.bytes, all);
         assert_eq!(drain_transport.pending_display_bytes(), 0);
@@ -3659,7 +3688,7 @@ mod tests {
             assert_eq!(io.pty.reader.bytes, child_bytes);
             assert_eq!(drain_transport.pending_display_bytes(), child_bytes.len());
             assert_eq!(drain_transport.snapshot().screen_seq, 0);
-            assert_eq!(drain_transport.snapshot().screen.contents(), "");
+            assert_eq!(drain_transport.snapshot().view().contents(), "");
             assert!(h.observations.screens.borrow().is_empty());
             assert_eq!(
                 *h.trace.borrow(),
@@ -3733,7 +3762,7 @@ mod tests {
             assert_eq!(drain_transport.drained(), Some((5, 17)));
             assert_eq!(io.output.bytes, CONTROL_SEPARATED_CHILD);
             assert_eq!(drain_transport.pending_display_bytes(), 0);
-            assert_eq!(drain_transport.snapshot().screen.contents(), "TAIL\nsuffix");
+            assert_eq!(drain_transport.snapshot().view().contents(), "TAIL\nsuffix");
             assert_eq!(drain_transport.snapshot().screen_seq, 17);
             assert_eq!(*h.observations.screens.borrow(), vec![4, 5, 9, 10, 11, 17]);
             let observed = records.borrow();
@@ -3798,7 +3827,7 @@ mod tests {
             assert_eq!(output.flushes, 0);
             assert_eq!(h.observations.health_reads.get(), 0);
             assert_eq!(drain_transport.snapshot().screen_seq, 5);
-            assert_eq!(drain_transport.snapshot().screen.contents(), "head");
+            assert_eq!(drain_transport.snapshot().view().contents(), "head");
             assert_eq!(drain_transport.snapshot().cursor, Some((0, 0)));
             assert_eq!(*h.observations.screens.borrow(), vec![4, 5]);
             assert_eq!(
@@ -3911,8 +3940,8 @@ mod tests {
             let reference = reference_screen(&all);
             assert_eq!(drain_transport.snapshot().screen_seq, reference.screen_seq);
             assert_eq!(
-                drain_transport.snapshot().screen.contents(),
-                reference.screen.contents()
+                drain_transport.snapshot().view().contents(),
+                reference.view().contents()
             );
             assert_eq!(io.output.bytes, all);
             let result = h.drain_with(&mut drain_transport, &mut io);
@@ -3964,7 +3993,7 @@ mod tests {
             );
             assert_eq!(*h.observations.screens.borrow(), vec![4, 5]);
             assert_eq!(records.borrow().len(), 2);
-            assert_eq!(drain_transport.snapshot().screen.contents(), "head");
+            assert_eq!(drain_transport.snapshot().view().contents(), "head");
             assert!(output.bytes.is_empty() && output.offered.is_empty());
             assert_eq!(
                 drain_transport.pending_display_bytes(),
@@ -4162,7 +4191,7 @@ mod tests {
                     );
                     assert_eq!(drain_transport.human_generation(), 5);
                     assert_eq!(drain_transport.snapshot().screen_seq, 17);
-                    assert_eq!(drain_transport.snapshot().screen.contents(), "TAIL\nsuffix");
+                    assert_eq!(drain_transport.snapshot().view().contents(), "TAIL\nsuffix");
                     assert_eq!(*h.observations.screens.borrow(), vec![4, 5, 9, 10, 11, 17]);
                     assert_eq!(drain_transport.pending_display_bytes(), 17);
                     assert!(io.output.bytes.is_empty());
@@ -6095,7 +6124,7 @@ mod tests {
             let row = u16::try_from(expected["row"].as_u64().unwrap()).unwrap();
             let col = u16::try_from(expected["col"].as_u64().unwrap()).unwrap();
             let cell = screen
-                .screen
+                .view()
                 .cell(row, col)
                 .unwrap_or_else(|| panic!("{id}: cell ({row},{col}) is inside the screen"));
             let actual = json!({
@@ -6174,10 +6203,10 @@ mod tests {
             let screen = terminal.snapshot();
             let actual = json!({
                 "lines": (0..screen.rows).map(|row| row_text(&screen, row, id)).collect::<Vec<_>>(),
-                "wrapped": (0..screen.rows).filter(|row| screen.screen.row_wrapped(*row)).collect::<Vec<_>>(),
+                "wrapped": (0..screen.rows).filter(|row| screen.view().row_wrapped(*row)).collect::<Vec<_>>(),
                 "cursor": screen.cursor.map(|(row, col)| json!([row, col])),
                 "alternate_screen": screen.alternate_screen,
-                "bracketed_paste": screen.screen.bracketed_paste(),
+                "bracketed_paste": screen.view().bracketed_paste(),
                 "screen_seq": screen.screen_seq,
             });
             for (key, value) in expect.as_object().unwrap() {
@@ -6241,7 +6270,7 @@ pub(crate) mod test_support {
                 ordering.borrow_mut().push("observe");
             }
             self.screens
-                .push((screen.screen_seq, screen.screen.contents()));
+                .push((screen.screen_seq, screen.view().contents()));
             if self.fail {
                 Err(CafleetError::App(
                     "fixture observation queue unavailable".into(),
