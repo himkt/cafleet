@@ -78,13 +78,6 @@ pub(crate) fn run(
         .map_err(io_error)?
         .as_file()
         .map_err(io_error)?;
-    let size = terminal_size(&terminal)?;
-    let spec = SpawnSpec {
-        argv,
-        cwd,
-        environment: Vec::new(),
-        size,
-    };
     let clock = Arc::new(SystemClock);
     let mut attachment = match candidate {
         Some(agent) => DirectorAttachment::prepare(
@@ -98,10 +91,22 @@ pub(crate) fn run(
         None => None,
     };
     let result = (|| {
-        let mut relay = Relay::prepare(size, clock)?;
+        let initial_size = terminal_size(&terminal)?;
+        let mut relay = Relay::prepare(initial_size, clock)?;
         let _signals = SignalGuards::new(relay.terminate.clone(), relay.resize.clone())?;
         let mut guard = RawTerminalGuard::enter(&terminal)?;
         let result = (|| {
+            relay.resize.store(false, Ordering::Release);
+            let size = terminal_size(&terminal)?;
+            if size != initial_size {
+                relay.transport.resize(&mut relay.pty, size)?;
+            }
+            let spec = SpawnSpec {
+                argv,
+                cwd,
+                environment: Vec::new(),
+                size,
+            };
             let child = relay.pty.spawn_launch(&spec)?;
             match &mut attachment {
                 Some(attachment) => attachment.serve(&mut relay, &terminal, &child),

@@ -53,29 +53,49 @@ fn is_executable_file(candidate: &Path) -> bool {
 }
 
 pub(super) fn resolve_launch_executable(command: &str, cwd: &Path) -> super::Result<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-
     if command.contains('/') {
         let path = cwd.join(command);
-        let fail = |cause: &dyn std::fmt::Display| {
+        launch_execute_access(&path).map_err(|cause| {
             super::error(format!("cannot resolve executable {command:?}: {cause}"))
-        };
-        let metadata = path.metadata().map_err(|cause| fail(&cause))?;
-        if !metadata.is_file() {
-            return Err(fail(&"expected a regular file"));
-        }
-        if metadata.permissions().mode() & 0o111 == 0 {
-            return Err(fail(&io::Error::from(io::ErrorKind::PermissionDenied)));
-        }
+        })?;
         return Ok(path);
     }
-    std::env::var_os("PATH")
-        .and_then(|path| {
-            std::env::split_paths(&path)
-                .map(|dir| cwd.join(dir).join(command))
-                .find(|candidate| is_executable_file(candidate))
-        })
-        .ok_or_else(|| super::error(format!("executable {command:?} not found on PATH")))
+    let mut denied = None;
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let candidate = cwd.join(dir).join(command);
+            match launch_execute_access(&candidate) {
+                Ok(()) => return Ok(candidate),
+                Err(cause) => match cause.kind() {
+                    io::ErrorKind::NotFound
+                    | io::ErrorKind::NotADirectory
+                    | io::ErrorKind::InvalidInput => {}
+                    io::ErrorKind::PermissionDenied => {
+                        denied.get_or_insert(cause);
+                    }
+                    _ => {
+                        return Err(super::error(format!(
+                            "cannot access executable {candidate:?}: {cause}"
+                        )));
+                    }
+                },
+            }
+        }
+    }
+    Err(match denied {
+        Some(cause) => super::error(format!("cannot execute {command:?} from PATH: {cause}")),
+        None => super::error(format!("executable {command:?} not found on PATH")),
+    })
+}
+
+fn launch_execute_access(path: &Path) -> io::Result<()> {
+    if !path.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    nix::unistd::access(path, nix::unistd::AccessFlags::X_OK).map_err(io::Error::from)
 }
 
 pub(crate) struct SystemRunner;
