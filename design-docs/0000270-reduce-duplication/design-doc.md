@@ -1,7 +1,7 @@
 # Reduce duplication in CAFleet
 
 **Status**: In Progress
-**Progress**: 3/15 tasks complete
+**Progress**: 6/15 tasks complete
 **Last Updated**: 2026-12-19
 
 ## Overview
@@ -34,9 +34,9 @@ Rust paths below are relative to `src/`. Keep dependencies, CI, schema, executab
 
 ### Step 2: Shorten agent procedures
 
-- [ ] Delegate Create, `clean-docs` and `skill-author` teardown, including role instructions, to CAFleet Director Shutdown. Retain approvals, reports, ownership limits, failure inspection, retry and absence verification. Consolidate clean-docs reading and review rules. Exempt binaries and captured screens from prose judgment while keeping full eligible reads, residue sweeps, P4 acceptance and both review gates. <!-- completed: -->
-- [ ] Scope member overlay reads by backend heading, retaining requirements, bindings, eligibility and applicable notes. In Execute without writable BASE, pass authorized evidence IDs and expected sender. Fetch each via `cafleet message show ID --json` on the original database. Block on identity mismatch or missing criterion, command, result or observation. Keep the file handoff. <!-- completed: -->
-- [ ] In Execute pass the approved test commit and paths to the Programmer. Review worktree, staged scope and step changes including inline tests. Keep separate test and implementation commits. Recover cumulative history on resume, incomplete context or uncertain ancestry. Retain fresh independent full-branch review. <!-- completed: -->
+- [x] Delegate Create, `clean-docs` and `skill-author` teardown, including role instructions, to CAFleet Director Shutdown. Retain approvals, reports, ownership limits, failure inspection, retry and absence verification. Consolidate clean-docs reading and review rules. Exempt binaries and captured screens from prose judgment while keeping full eligible reads, residue sweeps, P4 acceptance and both review gates. <!-- completed: 2026-12-19T13:54 -->
+- [x] Scope member overlay reads by backend heading, retaining requirements, bindings, eligibility and applicable notes. In Execute without writable BASE, pass authorized evidence IDs and expected sender. Fetch each via `cafleet message show ID --json` on the original database. Block on identity mismatch or missing criterion, command, result or observation. Keep the file handoff. <!-- completed: 2026-12-19T13:54 -->
+- [x] In Execute pass the approved test commit and paths to the Programmer. Review worktree, staged scope and step changes including inline tests. Keep separate test and implementation commits. Recover cumulative history on resume, incomplete context or uncertain ancestry. Retain fresh independent full-branch review. <!-- completed: 2026-12-19T13:54 -->
 
 ### Step 3: Remove redundant runtime work
 

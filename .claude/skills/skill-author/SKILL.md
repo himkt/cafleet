@@ -19,7 +19,7 @@ Use CAFleet when independent investigation, implementation or review calls for s
 | Rendering prompts | [Canonical skeleton](../../../assets/skills/cafleet/director.md#canonical-spawn-prompt-skeleton) and [audit convention](../../../assets/skills/cafleet/director.md#member-create--scratch-and-audit-files) | Verify the installed absolute role path and exact heading. Supply core and backend paths, identity, BASE, host prerequisites and verbatim role constraints |
 | For workflows using design-document coordination | [Coordination](../../../assets/skills/cafleet-design-doc/SKILL.md#coordination-protocol) | Adopt this protocol explicitly for workflows that need artifact pointers and paired issue markers. Other teams use ordinary text. |
 | Receiving | [Director wake](../../../assets/skills/cafleet/director.md#director-wake) and [backend notes](../../../assets/skills/cafleet/coding-agents.md) | Record inline bodies and fetch exact text by message ID. Keep the editor clear for delivery. |
-| Recovery / finish | [Recovery](../../../assets/skills/cafleet/director.md#recovery) / [Shutdown](../../../assets/skills/cafleet/director.md#shutdown) | Preserve context and tear down owned members before the fleet |
+| Recovery / finish | [Recovery](../../../assets/skills/cafleet/director.md#recovery) / [Director Shutdown](../../../assets/skills/cafleet/director.md#shutdown) | Preserve context on replacement. After approvals and reports, follow Shutdown for the task's authorized fleet. |
 
 ## Integration decisions
 
@@ -35,4 +35,4 @@ Follow [Phase prerequisites](#phase-prerequisites) for bootstrap, launch and tea
 2. Render the canonical skeleton for `summarizer` with the verified `Summarizer` heading. Give the member read-only access to the diff and one deliverable, `/repo/researches/pr-1234/summary.md`, limited to 200 words including three risks. Reserve Git writes and user communication for the Director.
 3. Launch with the selected backend’s other-member model and effort policy. Dispatch after ready and diff availability. Record the report under [Director wake](../../../assets/skills/cafleet/director.md#director-wake), inspect the summary and present it.
 4. For revisions, put actionable markers at the summary’s `doc` pointer and send `ready (doc)`. The member revises, removes resolved markers and sends `addressed (doc)`. Handle wakes throughout review.
-5. After the authorized outcome, delete the fleet and confirm its absence from the active list. Preserve artifacts and immutable prompt inputs.
+5. After the authorized outcome, follow [Director Shutdown](../../../assets/skills/cafleet/director.md#shutdown). Preserve artifacts and immutable prompt inputs.

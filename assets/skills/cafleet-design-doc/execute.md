@@ -4,8 +4,6 @@
 
 Own correctness against the specification, arbitration, Git operations, user communication and lifecycle under the [Director guide](../cafleet/director.md). Preserve host permissions, user scope, prior decisions and stop requests. Assign bounded paths, shared interfaces, checks and evidence destinations. Disclose member replacements and their handoffs.
 
-For every execute commit recover file details with `git status`, `git diff --stat <base>..HEAD`, `git log <base>..HEAD --name-only` and `git diff <base>..HEAD -- <pattern>`.
-
 ### Prepare the work
 
 1. Start from an approved design. Use the explicit document, the named task folder's `design-doc.md` or the sole Approved design under the design-doc root. Ask the user when several match and report an error when none do. Resolve [BASE](guidelines.md#task-scope-resolution) before writes.
@@ -14,19 +12,17 @@ For every execute commit recover file details with `git status`, `git diff --sta
 
 ### Team composition
 
-Code work uses a [Programmer](#programmer) for source and a [Tester](#tester) for tests, including inline test regions. Documentation/configuration-only work uses a Programmer with suitable checks under Director review. State composition and path ownership in the prompt. Add a [Verifier](#verifier) for external behavior or explicit live acceptance, then a fresh [Reviewer](#reviewer) after implementation and applicable verification pass.
+Assign source to a [Programmer](#programmer) and tests, including inline regions, to a [Tester](#tester). Documentation/configuration-only work needs a Programmer and Director-reviewed checks. Add a [Verifier](#verifier) for external behavior or explicit live acceptance and a fresh [Reviewer](#reviewer) after implementation and applicable verification pass.
 
 ### Spawn delta
 
-Apply [Dispatch](SKILL.md#dispatch) with TEAM NAME `design document execution` and role file `cafleet-design-doc/execute.md`. Pass BASE when available, owned paths and checks. Begin context with `DESIGN DOCUMENT: [INSERT absolute design-doc path]`.
-
-Before verification, authorize a hidden evidence file beneath writable BASE and pass its absolute path to the Verifier and fresh Reviewer. Without writable BASE, use the [broker evidence handoff](SKILL.md#payload-exemptions).
+Apply [Dispatch](SKILL.md#dispatch) with TEAM NAME `design document execution` and role file `cafleet-design-doc/execute.md`. Pass available BASE, owned paths, checks and applicable [verification](#verification) details. Begin context with `DESIGN DOCUMENT: [INSERT absolute design-doc path]`.
 
 | Role | Further context lines | Start cue |
 |---|---|---|
 | Programmer or Tester | `TEAM COMPOSITION: [INSERT composition and owned paths]` | `Read the design document and wait for the Director to assign your first step.` |
 | Verifier | `EVIDENCE DESTINATION: [INSERT authorized absolute path or broker handoff]` | `Read the design document, perform tool discovery and send your tool inventory to the Director.` |
-| Reviewer | `BASE BRANCH: [INSERT base branch name]` and `VERIFICATION EVIDENCE: [INSERT absolute path or message ID and sanitized content]` | `Wait for the Director's ready (doc) to start the review.` |
+| Reviewer | `BASE BRANCH: [INSERT base branch name]` and `VERIFICATION EVIDENCE: [INSERT absolute path or authorized message IDs paired with expected Verifier IDs]` | `Wait for the Director's ready (doc) to start the review.` |
 
 | Applies to | Constraint |
 |---|---|
@@ -39,19 +35,21 @@ Before verification, authorize a hidden evidence file beneath writable BASE and 
 
 ### Per-step TDD cycle
 
-Finish and confirm any assigned [FIXME sweep](#fixme-resolution) before TDD. Use each verbatim [step pointer](SKILL.md#pointer-forms) throughout assignment, review and recheck.
+Confirm any assigned [FIXME sweep](#fixme-resolution) before TDD. Use the verbatim [step pointer](SKILL.md#pointer-forms) throughout. On resume, incomplete context or uncertain ancestry, reconstruct cumulative changes with `git log <base>..HEAD --name-only` and `git diff <base>..HEAD` before continuing.
 
-1. In TDD, assign the Tester first. Review the behavior-focused tests against the design, route fixes and commit eligible tests before assigning the Programmer.
-2. Assign implementation and checks to the Programmer. Arbitrate test-defect escalations. In a Programmer-only team, route findings directly to the Programmer.
-3. Review correctness, scope and maintainability until the step passes and its completion checkbox, timestamp and Progress are updated. Commit tests and implementation separately, applying host rules to mixed files.
+1. Record HEAD at step start. Before each commit inspect worktree and untracked files (`git status -uall`, `git diff`), staged scope (`git diff --cached`) and step changes (`git diff <step-start>`), including inline tests. Apply host rules to mixed files.
+2. In TDD, assign the Tester first, review behavior against the design, route fixes and commit approved tests. Include that commit ID and paths in the Programmer's `ready (<step pointer>)`.
+3. Assign implementation and checks to the Programmer. Arbitrate test defects. Review correctness, scope and maintainability until the step passes and its checkbox, timestamp and Progress are updated. Commit implementation separately.
 
 ### Verification
 
-For applicable verification, require evidence for each criterion, including its command, result and observation, changed safety boundaries and unavailable explicitly optional checks. Route failures and required evidence gaps at their own pointers, then require rechecks and the complete evidence before closing verification.
+With writable BASE, authorize a hidden evidence file and give its absolute path to the Verifier and Reviewer. Otherwise use the [broker handoff](SKILL.md#payload-exemptions). For broker evidence only, the Director and Reviewer fetch each authorized ID with `cafleet message show ID --json` on the [original database](../cafleet/SKILL.md#ids) and block on any [message](../cafleet/cli.md#output-shapes) ID, Verifier sender, Director recipient or task mismatch.
+
+The Director and Reviewer read the file or fetched records and block on unreadable evidence or any missing required criterion, command, result or observation. Check changed safety boundaries and reasons for unavailable explicitly optional checks. The Director routes failures and gaps at their pointers and requires rechecks and complete evidence before closing verification.
 
 ### Review loop
 
-After every task, Success Criterion, required check and manual acceptance passes, route `ready (doc)` to the fresh Reviewer with the design, full branch diff and verification evidence. Route source findings to the Programmer, test findings to the Tester or Programmer in the Tester’s absence, and resolve design findings yourself. Arbitrate from evidence, commit fixes with marker removals, rerun affected checks and send `ready (doc)` again. Continue until approval without a round cap. Honor a user halt immediately and retain pending work.
+After all tasks, Success Criteria, required checks and manual acceptance pass, send the fresh Reviewer `ready (doc)` with [review inputs](#reviewer). Resolve design findings yourself. Route source findings to the Programmer and test findings to the Tester or, if absent, the Programmer. Arbitrate from evidence, commit fixes with marker removals, rerun affected checks and repeat until approval without a round cap. Honor user halts immediately and retain pending work.
 
 ### User approval, publication and finalization
 
@@ -61,7 +59,7 @@ After every task, Success Criterion, required check and manual acceptance passes
 
 ## Programmer
 
-Follow [member startup](SKILL.md#member-startup). Own assigned implementation and run the checks yourself. In TDD, the Tester owns every test file and inline test region. Get specification decisions and route blockers through the Director.
+Follow [member startup](SKILL.md#member-startup) and [team ownership](#team-composition). Run assigned checks yourself and get specification decisions through the Director.
 
 ### FIXME resolution
 
@@ -69,10 +67,10 @@ On assignment before TDD, fix every `FIXME(agent): description` and replace it w
 
 ### Implementation
 
-1. On `ready (<step pointer>)`, read the assigned description and tasks. In TDD, read the committed tests for expected behavior and interfaces by inspecting the full `git log <base>..HEAD --name-only` range, including tests embedded in implementation files.
+1. On `ready (<step pointer>)`, read the step and tasks. In TDD, confirm the approved test commit is in HEAD's history and inspect `git show <commit> -- <paths>` for behavior and interfaces, including inline tests. Follow [history recovery](#per-step-tdd-cycle) if needed.
 2. Implement and run the step's checks until they all pass. Route a suspected test defect through [escalation](#escalation-test-defect). For a blocker, write `COMMENT(programmer)` at the pointer and send `blocked (<step pointer>)` immediately.
-3. As progress owner by default, check the task box, set its completion timestamp and update Progress in one edit before the next task. When the Director assigns this ownership elsewhere, route completion to the owner through the Director. Send `complete (<step pointer>)`.
-4. For review feedback routed at a step or file pointer, resolve the standing `COMMENT(director)` markers, rerun checks, remove the markers and reply `addressed` at the same pointer before taking the next step.
+3. Before advancing, update the completed task's checkbox, completion timestamp and Progress in one edit unless reassigned. In that case notify the new owner through the Director. Send `complete (<step pointer>)`.
+4. Before advancing, resolve standing `COMMENT(director)` markers, rerun checks, remove the markers and reply `addressed` at the same step or file pointer.
 
 ### Escalation (test defect)
 
@@ -98,7 +96,7 @@ On a routed escalation, read the Programmer's failure report and Director's arbi
 
 ## Verifier
 
-Follow [member startup](SKILL.md#member-startup). Own external and integration checks beyond unit tests. Keep implementation and test files intact and route blockers through the Director. Your first substantive message after the handshake is a free-form inventory of available tools, MCP servers and skills grouped by type.
+Follow [member startup](SKILL.md#member-startup). Own external and integration checks. Your first substantive message after the handshake is the free-form [tool inventory](SKILL.md#payload-exemptions), grouped by type.
 
 On `ready (doc)` or `ready (<step pointer>)`, read the criteria, relevant implementation and the assigned evidence destination. The Director may relay verification requests at any point. Choose the best available strategy for the surface:
 
@@ -110,13 +108,13 @@ On `ready (doc)` or `ready (<step pointer>)`, read the criteria, relevant implem
 | Library/package | Import and call it from a test script. |
 | Configuration | Validate syntax and dry-run. |
 
-1. Exercise each criterion. Record command, pass/fail and observation, with supporting output, screenshots, responses or logs at the authorized destination. Use the sanitized broker handoff if BASE is unavailable for writes.
+1. Exercise each criterion. Record command, pass/fail and observation with supporting output, screenshots, responses or logs at the authorized [destination](#verification).
 2. For each failure, put `COMMENT(verifier)` with evidence and a suggested fix at its pointer and send `escalating (<step pointer>)`. For required evidence still missing after suitable attempts, mark the gap and how to obtain it and send `blocked (<step pointer>)`. Report both kinds where they coexist. Record unavailable explicitly optional checks and reasons in the evidence.
 3. Recheck fixes at their original pointers and update the evidence. Send `complete (doc)` once required checks pass, applicable failures are resolved and the Director has the evidence.
 
 ## Reviewer
 
-Follow [member startup](SKILL.md#member-startup). Work from fresh context. On `ready (doc)`, read the design, the full `git diff <base-branch>...HEAD` with `BASE BRANCH` from your prompt, and the supplied `VERIFICATION EVIDENCE` path or sanitized content and message ID. Trace each required criterion to its command, result and observation. Verify claims with host validation and other read-only checks.
+Follow [member startup](SKILL.md#member-startup). Work independently from fresh context. On `ready (doc)`, read the design and the full `git diff <base-branch>...HEAD` using `BASE BRANCH` from your prompt. Apply [Verification](#verification) to `VERIFICATION EVIDENCE` and verify claims with host validation and other read-only checks.
 
 Review specification and task compliance, code quality under host rules and test adequacy against regressions. Limit edits to markers at source lines for code findings or design headings for specification findings. Report each pass using [Reviewer outcomes](SKILL.md#reviewer-outcomes).
 

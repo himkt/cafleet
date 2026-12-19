@@ -18,44 +18,35 @@ description: >
 
 # Clean-Docs Skill (CAFleet-orchestrated)
 
-Run one workflow from [Dispatch](#dispatch) using the shared orchestration
-below. Each workflow section defines its scan mechanics, classes and checks;
-[Review format](#review-format) owns the shared judgment-review rules. Member
-roles are defined in [roles.md](roles.md).
-
 ## Required reading
 
-Identify the executing backend (members use `CODING AGENT`), resolve its
-[runtime bindings](../../../assets/skills/cafleet/coding-agents.md), and load
-`cafleet` for BASE, member startup or Director orchestration. Read
-[coordination](../../../assets/skills/cafleet-design-doc/SKILL.md#coordination-protocol) for
-verbs, pointers and marker pairing, then this shared spine once. Read the
-selected workflow section and its required references before scanning or
-reviewing. For a spawn, follow the CAFleet Director's model-selection policy using the selected member backend's Model catalog, Role defaults, effort and launch capabilities. Use documented defaults only in their allowed cases. Apply supplied session equivalents for absent optional host-rule files and route essential unknown prerequisites to the Director before dependent work.
+Members open the assigned [role](roles.md) first. Use the spawn prompt's
+installed paths and backend loader for CAFleet and clean-docs. Follow
+[Member](../../../assets/skills/cafleet/SKILL.md#member) for startup, BASE and broker commands.
+Directors resolve their [overlay](../../../assets/skills/cafleet/SKILL.md#resolve-your-overlay)
+and follow [model selection](../../../assets/skills/cafleet/director.md#model-selection) for each spawn.
+
+Read the shared sections through Spawn deltas and the selected workflow with
+its references before scanning or reviewing. For affirmative and simplification,
+also read [Findings](#findings). Reuse supplied sections and host-rule equivalents.
+Route missing essential prerequisites to the Director before dependent work.
 
 ## Dispatch
 
-Route the user's phrasing to exactly one workflow section and run its full
-process through the spine below. When a request names families from more than
-one workflow, the Director asks the user which single workflow to run via
-`{decision_surface}`.
+Run one workflow. For a mixed request, the Director asks the user to select
+one via `{decision_surface}`.
 
 ### Class-to-workflow split
 
-Each candidate belongs to exactly one workflow, selected by its fix:
+Classify by the fix. A change to prohibition structure, voice or behavior
+takes precedence over shortening. Record candidates outside the selected
+workflow as Observations.
 
-| Workflow | Owns | Fix character |
+| Workflow | Fix | Merged artifact / run pointer |
 |---|---|---|
-| [Residue](#residue) | (a) sentinel framing, (b) narration/citation/trajectory, (c) keep + known-benign | Remove historical framing; preserve current absence tests and reword narration to present tense. Strictly zero behavior change. |
-| [Affirmative](#affirmative) | **P1** prohibition-pile, **P2** unpaired prohibition (including negatively-phrased instructions rewritable in affirmative voice), **P4** meaningless fallback / swallowed error | Changes prohibition structure, voice, or code behavior. Approved P4 rows are the sole permitted behavior change (invariant 1). |
-| [Simplification](#simplification) | **P3** redundant prose, **P5** verbose phrasing | Deletes redundancy or reduces words with voice and behavior unchanged; P5 uses the 30%+ word-reduction baseline. |
-
-A fix that changes prohibition structure, voice or code behavior belongs to
-affirmative even when also verbose; the affirmative rewrite subsumes the
-tightening. Word-only reductions with unchanged voice belong to simplification.
-Past-tense narration belongs to residue. Record another workflow's candidates
-in Observations for the Director to report, so the user can schedule that
-workflow.
+| [Residue](#residue) | Classify historical framing and narration, including KEEP matches, under the residue rubric. | `inventory.md` / `inventory` |
+| [Affirmative](#affirmative) | Rewrite prohibitions (P1, P2) or expose a masked invariant violation (P4). | `findings.md` / `findings` |
+| [Simplification](#simplification) | Remove redundancy (P3) or tighten wording (P5) with voice and behavior unchanged. | `findings.md` / `findings` |
 
 ## Three invariants (every workflow, every run)
 
@@ -70,9 +61,13 @@ workflow.
 
 ## Scope and exempt set
 
-Scan the whole tracked tree except `design-docs/`, `researches/` and lock files;
-these exempt paths remain untouched. The design/research folders are the
-historical record.
+Partition the tracked tree except `design-docs/`, `researches/` and lock files.
+Leave those exempt paths untouched. For affirmative and simplification,
+scanners read every file in their slice in full for judgment, skipping only
+binaries and immutable captured screens (the `screens` data in
+[bundled profiles](../../../SPEC.md#bundled-profiles-and-native-screen-fixtures)).
+Read the rest of each profile. These prose exceptions leave
+[residue sweeps](#sweep-pattern-catalog) and [detection conformance](../../../SPEC.md#93-detection-conformance) intact.
 
 | Surface | In scope | Untouchable |
 |---|---|---|
@@ -82,71 +77,64 @@ historical record.
 
 ## Coordination
 
-Use the [design-document coordination protocol](../../../assets/skills/cafleet-design-doc/SKILL.md#coordination-protocol) with these extensions.
-
-- Scanners send `complete (<run pointer>)` for the partial artifact and after
-  verification. Use the workflow's reporting format below. Keep post-apply
-  summaries within 80 codepoints and leave file lists to the Director's Git checks.
-- Reviewers send `approved (<run pointer>)` only after all checks pass.
-  For unresolved issues, tag the offending row with `COMMENT(reviewer)` and
-  send `blocked (<run pointer>)`. Follow the workflow's post-apply reporting rules.
-- Use the [workflow pointer](#workflow-parameter-table) for the merged artifact
-  and `<file>:<line>` for individual rows. Scanners mark blockers with
-  `COMMENT(scanner)` and send `blocked (<file>:<line>)`.
+Use the [design-document coordination protocol](../../../assets/skills/cafleet-design-doc/SKILL.md#coordination-protocol)
+with the [run pointer](#class-to-workflow-split) for the merged artifact
+and `<file>:<line>` for a row. Scanners mark blockers at the row with
+`COMMENT(scanner)` and send `blocked (<file>:<line>)`. Keep post-apply
+summaries within 80 codepoints and leave file lists to the Director's Git checks.
 
 ## Per-run process
 
-1. **Resolve `${BASE}`** per [BASE convention](#base-convention).
-2. **Bootstrap** through the [Spawn Protocol](../../../assets/skills/cafleet/director.md#spawn-protocol).
-   Follow [Director wake](../../../assets/skills/cafleet/director.md#director-wake) through teardown.
-3. **Spawn** scanners and a reviewer using [Spawn deltas](#spawn-deltas)
-   and their respective model and effort defaults. Partition tracked files
-   into disjoint slices. One scanner owns all edits to each file across classes.
-4. **Scan** — each scanner follows its workflow's scan mechanics over its slice
-   and writes a partial artifact with a separate Observations section.
-5. **Merge + review** — the Director merges partials into the canonical
-   artifact and sends the reviewer `ready (<run pointer>)`. Repository edits
-   remain gated on the reviewer's `approved (<run pointer>)`.
-6. **Apply** — the Director relays approval; scanners apply only their slice's
-   approved rows exactly as written, including reviewer REVISE wording. Use
-   full-file staging for a denied write.
-7. **Verify** the applied diff. Each scanner checks its own rows. The Director
-   requests post-apply review and ensures the [Rust validation tasks](../../rules/commands.md)
-   and selected workflow checks pass.
-8. **Report + teardown** — report the applied set and escalated observations,
-   commit only when the user asks, close owned ordinary members, verify the
-   root-only roster and deregister the fleet.
+1. Resolve [BASE](#base-convention) and follow the [Spawn Protocol](../../../assets/skills/cafleet/director.md#spawn-protocol)
+   and [Director wake](../../../assets/skills/cafleet/director.md#director-wake) through teardown.
+2. Use [Spawn deltas](#spawn-deltas) for a reviewer and scanners with disjoint
+   slices. One scanner owns each file across classes.
+3. Scanners follow the selected workflow and report their partial artifacts.
+   Keep a separate Observations section for other workflows' candidates and
+   content drift, including broken references and conflicting surfaces.
+   Record these without fixes.
+4. The Director merges partials and Observations under `${BASE}` and sends
+   `ready (<run pointer>)` for the [first review](#review-gates).
+5. After the Director relays approval, scanners apply only their own approved
+   rows verbatim, including REVISE wording. Use [full-file staging](#full-file-staging)
+   for denied writes.
+6. Scanners verify their slice's diff against approved rows and report results.
+   The Director requests the [second review](#review-gates) and ensures the
+   [Rust validation tasks](../../rules/commands.md) pass.
+7. After approval and verification, the Director reports the applied diff
+   and Observations, keeps the merged artifact as the audit record,
+   commits only on user request and follows
+   [Director Shutdown](../../../assets/skills/cafleet/director.md#shutdown) for the task's authorized fleet.
+
+### Review gates
+
+At each gate the reviewer sends `approved (<run pointer>)` if all checks pass.
+Tag issues at the offending row with `COMMENT(reviewer)` and the coordination
+review taxonomy. Send `blocked (<run pointer>)` for unresolved issues or
+`blocked (<file>:<line>)` for a post-apply regression.
+
+1. **Before application**, independently judge each row in its actual file
+   context against the [invariants](#three-invariants-every-workflow-every-run),
+   [scope](#scope-and-exempt-set) and selected rubric. Apply the
+   [inventory checks](#inventory-checks) or [findings verdicts](#findings-verdicts).
+2. **After application**, compare the diff with approved rows. Confirm only
+   approved changes, intact assertions and contract surfaces, and current-state
+   wording. Perform the selected workflow's post-apply checks. Repeat
+   approval before the Director reports success.
 
 ### Full-file staging
 
-Every scanner reads this protocol before application. For a harness-denied
-target write, stage the **complete replacement file** under `${BASE}/.apply/`,
-retaining its relative target path. Compare it with the current repository
-file: the diff must contain exactly the Director-relayed approved rows,
-including reviewer REVISE text. Send the Director the target and staged paths;
-continue independent approved work in the rest of your slice.
+For a harness-denied target write, stage the **complete replacement file**
+under `${BASE}/.apply/`, retaining its relative target path. Check that the
+diff against the current repository file contains exactly the approved rows,
+including reviewer REVISE text. Send the Director the target and staged paths
+and continue independent approved work in the rest of your slice.
 
 The Director reads the staged file and diff, checks both against approved rows
 **and current user authorization**, then applies that exact file. A mismatch or
 changed authorization returns to review/arbitration before writing. Staging
 preserves the gate; it is not approval. Scanners and reviewer perform normal
 post-apply checks after the Director's write.
-
-### Workflow parameter table
-
-| Parameter | residue | affirmative | simplification |
-|---|---|---|---|
-| Scan mechanics | Every pattern pass plus hand-inspection of every hit | Full-file judgment read of every file in the slice | Full-file judgment read of every file in the slice |
-| Artifact / pointer | `inventory.md` / `inventory` | `findings.md` / `findings` | `findings.md` / `findings` |
-| Workflow verification | Re-sweep: zero unaccounted matches; preserve live coverage and behavior, with current-state wording | Diff confined to approved rows; re-validate each P4 row's named coverage and explicit acceptance for an "uncovered" row | Diff confined to approved redundancy deletions and word reductions; voice, behavior, runtime surfaces and live assertions preserved |
-
-## Observations escalation channel
-
-Record content drift (surface disagreements, broken cross-references, docs
-contradicting code) and cross-workflow candidates in the artifact's Observations
-section, without proposed fixes. The Director escalates these in the run report;
-scanners apply only the approved cleanup. The git diff plus green verification
-is the deliverable; the run artifact is its audit record.
 
 ## BASE convention
 
@@ -199,13 +187,11 @@ exclusions. Hand-inspect each hit's whole sentence, docstring or test body;
 classify from that context. The catalog is a floor: classify relevant hits even
 when no listed pattern matched them.
 
-Record **every** hit, including KEEP and known-benign, in the assigned partial
-inventory under `${BASE}`. Use a partial table or `COMMENT(scanner)` markers at
-the hit's `<file>:<line>` in the inventory, as directed. Each row carries location,
-quoted text anchor, rubric class and action. After approved application, re-run
-every pass over the slice and report `complete (inventory)` or per-file
-`complete (<file>:<line>)`; the partial inventory also reports
-`complete (inventory)`.
+Record **every** hit, including KEEP and known-benign matches, in the partial
+inventory under `${BASE}`. Use a table or `COMMENT(scanner)` markers at the
+hit's `<file>:<line>` as directed. Include location, quoted anchor, class and
+action. Send `complete (inventory)`. After application, rerun every pass over
+the slice and send `complete (inventory)` or per-file `complete (<file>:<line>)`.
 
 ### Classification
 
@@ -268,45 +254,23 @@ on macOS/BSD. `-n` prints line numbers; `-I` skips binary files.
 | `backfill\|pre-existing` | migration-backfill narration in prose; keep migration filenames |
 | `this replaces\|renamed from\|inverted by\|after design` | replacement / rename / trajectory narration |
 
-### Artifact: `inventory.md`
+### Inventory checks
 
-Merge partial inventories into `${BASE}/inventory.md`, the `inventory` pointer,
-with these parts:
+The Director groups file-to-action tables by surface and class and includes
+an explicit KEEP list and a **Known-benign sweep matches** subsection.
+The reviewer accounts for every catalog hit as action, KEEP or exempt,
+preserving KEEP and known-benign matches and all live assertions in mixed
+sentinel tests. Route corrections through the Director with `ready (<file>:<line>)`.
 
-- File→action tables grouped by surface / rubric class, with location, quoted
-  text anchor, class and action for every hit.
-- An explicit KEEP list.
-- A **Known-benign sweep matches** subsection for present-tense false positives.
-- Observations for content drift and cross-workflow candidates.
-
-The complete inventory is the ephemeral audit record under gitignored
-`researches/`; the applied diff and green verification are the deliverable.
-
-### Reviewer checks and completeness guarantee
-
-Before application, re-judge every non-KEEP row against the classification and
-guard against over-deletion: retain KEEP and known-benign matches, every runtime
-flag/table/column/code path and live assertion. A mixed sentinel test retains
-its live assertion, and absence/rejection regressions remain intact. Reworded
-prose states current behavior, without "previously / now / no longer (as past) /
-formerly", "this replaces X" or "renamed from Y" narration. Account for every
-catalog hit as action, KEEP or exempt.
-
-Mark a failed check at its inventory `<file>:<line>` and reply
-`blocked (inventory)`, or route the fix with `ready (<file>:<line>)`. After
-application, repeat the [slice sweeps](#sweep-pattern-catalog) or review
-the scanners' re-sweep results. Inspect the diff and confirm that **zero
-unaccounted matches** remain. Every hit is KEEP-listed, known-benign or exempt.
-Confirm that edits remove only historical framing and
-narration, preserve behavior and live coverage, and introduce no new narration.
+After application, repeat the [sweeps](#sweep-pattern-catalog) or inspect
+the scanners' re-sweep results. Require **zero unaccounted matches**.
+Every remaining hit must be KEEP-listed, known-benign or exempt.
 
 ## Affirmative
 
-State desired behavior directly by enforcing the host's Affirmative Writing
-rule and `.claude/rules/code-quality.md`, including their legitimacy carve-outs.
-Read those prerequisites and [Review format](#review-format) before scanning or
-reviewing. Use its shared full-file judgment process, artifact and verdict flow;
-this workflow alone permits behavior changes through P4.
+Apply the host's Affirmative Writing rule and [code quality](../../rules/code-quality.md),
+including their exceptions. Keep paired hard constraints and documented
+correct defaults. Require P1 and P2 rewrites to state the desired behavior.
 
 ### Affirmative finding classes
 
@@ -329,25 +293,13 @@ Every P4 row deliberately changes fallback → fail-fast behavior and carries:
 
 The reviewer checks that the invariant is genuinely guaranteed, the fail-fast
 replacement is correct, and the named tests exist and cover the site. After
-application, re-validate each row's named coverage. Expected, well-specified
-absence retains its correct default; proposing it as P4 is a defect.
-
-### Affirmative Reviewer checks
-
-Apply the shared meaning, contract and narration checks in Review format plus
-the P4 protocol. Paired prohibitions and documented correct defaults are
-compliant, so reject findings that rewrite them as violations. Approve genuine
-affirmative rewrites; reject style-only word changes that fail to improve
-affirmativeness. Route word-only reductions and past-state narration to
-Observations under the class-to-workflow split.
+application, recheck named coverage and explicit acceptance of each
+"uncovered" row. Preserve defaults for expected, well-specified absence.
 
 ## Simplification
 
-Retain meaning in fewer words using the [Review format](#review-format) full-file
-judgment process, artifact and verdict flow. Preserve voice and behavior;
-source-code edits cover comments and docstrings only. Candidates changing
-prohibition structure, voice or behavior belong to affirmative; past-state
-narration belongs to residue. Record them as Observations.
+Require redundancy removal or fewer words with meaning, voice and behavior
+intact. Limit source edits to comments and docstrings.
 
 ### Simplification finding classes
 
@@ -356,77 +308,34 @@ narration belongs to residue. Record them as Observations.
 | **P3 redundant prose** | A sentence, comment or docstring restating adjacent prose, a table, a code block, a linked reference or the code itself. | Delete or merge into the surviving statement; retain a code comment only for a constraint the code cannot show. |
 | **P5 verbose phrasing** | Prose materially shorter with zero meaning loss; the aggressive baseline is a paragraph that can lose **30%+** of its words with every constraint and precision intact. | Propose the exact tighter text, preserving voice and behavior. |
 
-### Simplification Reviewer checks
+## Findings
 
-Apply the shared meaning, contract and narration checks in Review format.
-Require word reductions or redundancy removal with voice and behavior unchanged;
-a runtime-surface edit, code change beyond comments/docstrings or voice rewrite
-is a defect. Approve genuine tightenings using the 30%+ baseline and reject
-style-only churn that changes words without reducing them.
+For affirmative and simplification, scanners write
+`${BASE}/findings-<slice>.md` at their assigned output path. Reserve verdict
+space per row in the merged findings. Report the partial artifact with
+`complete (findings) — <one-line count by class>` and verification with
+`complete (findings) — <files changed, +/− lines>`.
 
-## Review format
+### Apply-ready rows
 
-This section owns the shared process for affirmative and simplification.
-Residue uses its own classification, pattern catalog and inventory.
-
-### Judgment reading and Scanner obligations
-
-Read every tracked file in the assigned slice in full, rather than relying on
-grep: structural and redundancy findings require judgment. Use the selected
-workflow's classes and propose exact final text. The reviewer also reads
-[documentation maintenance](../../rules/documentation-maintenance.md), including
-its Coding-agent overlay section, before judging contract or backend-neutrality
-changes.
-
-Each scanner writes `${BASE}/findings-<slice>.md` at its assigned output path,
-with apply-ready rows and a separate Observations section. The Director merges
-these into `${BASE}/findings.md`, consolidating observations and preserving
-verdict space per row. The canonical pointer is `findings`.
-
-Report written findings as
-`complete (findings) — <one-line count by class>`; after approved application,
-diff the slice against its approved rows and report
-`complete (findings) — <files changed, +/− lines>`. A blocker marker sits at the
-offending row in the findings artifact. Every replacement follows the shared
-invariants, with affirmative P4 as the sole approved behavior exception.
-
-### Apply-ready row format
-
-One row or block per finding carries all five fields:
+Classify each candidate in its full section, docstring or test body under
+the selected rubric. Compare the proposed text with the original, preserving
+every constraint, condition, qualifier and cross-reference. Revise or drop
+lossy edits and drop marginal changes that neither shrink nor clarify.
+Record one row or block per finding, adding [P4 metadata](#the-p4-behavior-affecting-protocol)
+where applicable.
 
 ```
 location (file:line) | quoted current text (first+last words for long spans)
   | class | exact proposed replacement text (or "delete") | risk note
 ```
 
-The replacement is final wording, applicable without further judgment. The
-class comes from the selected workflow's rubric; affirmative P4 rows also carry
-the metadata and acceptance required by its protocol. Favor precise rows that
-survive adversarial checks for lost meaning.
+### Findings verdicts
 
-### Decision procedure for one candidate
-
-1. Read its full section, docstring or test-body context.
-2. Apply the [invariants](#three-invariants-every-workflow-every-run) and [scope exemptions](#scope-and-exempt-set). In the affirmative workflow, apply the P4 protocol and the rules for legitimate prohibitions.
-3. Classify by the selected workflow's rubric and draft the exact replacement.
-4. Re-read against the original; retain every constraint, condition, qualifier
-   and cross-reference. Revise or drop a finding that loses any of them.
-5. Drop marginal word changes that neither shrink nor clarify; style-only churn
-   fails review.
-6. Record content disagreements and other workflows' candidates as Observations,
-   outside the findings set.
-
-### Shared Reviewer checks and verdict flow
-
-Independently apply the candidate procedure to each row in its actual file context and perform the selected workflow's reviewer checks.
-
-Annotate every row in the merged `findings.md` with `COMMENT(reviewer)` and
-**APPROVE**, **REJECT** (with reason), or **REVISE** (with corrected replacement
-text). Send `approved (findings)` when every surviving row is APPROVE or REVISE;
-send `blocked (findings)` when Director arbitration is needed.
-
-After application, on the Director's request, compare the diff with approved
-rows, confirm only those rows changed and every assertion and contract surface
-is preserved, then perform the workflow-specific verification. Send
-`approved (findings)` again, or annotate a regression with `COMMENT(reviewer)`
-and `blocked (<file>:<line>)`.
+The reviewer reads [documentation maintenance](../../rules/documentation-maintenance.md),
+including Coding-agent overlay, then independently applies the row procedure.
+Check individual P4 acceptance or the P5 word-reduction baseline as applicable.
+Annotate each row with `COMMENT(reviewer)` and **APPROVE**, **REJECT** (with
+reason) or **REVISE** (with exact corrected text). Approval requires every
+surviving row to be APPROVE or REVISE. Escalate unresolved decisions to the
+Director under [Review gates](#review-gates).

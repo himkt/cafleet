@@ -72,7 +72,7 @@ You are ‹ROLE TITLE› in a ‹TEAM NAME› team (CAFleet-native).
 
 ROLE DEFINITION: Open [INSERT absolute role path] at the "‹ROLE HEADING›" section before any other action. ‹ROLE-DEF SUFFIX›
 Use a non-shell reader when available. If shell is the only reader, prerequisite reads may precede ready.
-Read your CODING AGENT's Runtime bindings, applicable notes and role requirements in [INSERT absolute cafleet/coding-agents.md path].
+For startup, read Role requirements in [INSERT absolute cafleet/coding-agents.md path], then only Runtime bindings, applicable notes and Role eligibility under the heading named by CODING AGENT.
 Load cafleet — ‹cafleet-load purpose› — and each additional skill below through your backend's loader. For absolute-path loading read [INSERT absolute cafleet/SKILL.md path] and use the manifest path given next to each additional skill. Reuse sections already supplied and follow Member for broker and command procedures. Continue your assigned workflow.
 ‹EXTRA SKILL LOADS›
 
