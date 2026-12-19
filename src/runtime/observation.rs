@@ -1103,7 +1103,6 @@ pub(crate) mod native_capture {
     use crate::broker::runtime::RunRecord;
     use crate::broker::runtime::RunStatus;
     use crate::coding_agent::Detector;
-    use crate::coding_agent::ProfileCatalog;
     use crate::runtime::observation::native_capture::exporter::CaptureExporterTask;
     use crate::runtime::observation::native_capture::exporter::InertCaptureExportHooks;
     pub(crate) use crate::runtime::observation::native_capture::exporter::NativeCaptureExportBoundary;
@@ -1235,10 +1234,9 @@ pub(crate) mod native_capture {
     }
     pub(crate) struct NativeCapturePolicy {
         masks: Vec<CaptureMask>,
-        catalog: ProfileCatalog,
     }
     impl NativeCapturePolicy {
-        pub(crate) fn from_launch(masks: &[CaptureMask], catalog: &ProfileCatalog) -> Result<Self> {
+        pub(crate) fn from_launch(masks: &[CaptureMask]) -> Result<Self> {
             for mask in masks {
                 let r = mask.region;
                 ensure(
@@ -1253,7 +1251,6 @@ pub(crate) mod native_capture {
             }
             Ok(Self {
                 masks: masks.to_vec(),
-                catalog: catalog.clone(),
             })
         }
     }
@@ -1602,14 +1599,10 @@ pub(crate) mod native_capture {
             )?;
             backend.validate_spawn_policy_argv(&spawn.argv, &selection)?;
             ensure(
-                producer.value["catalog_origin"] == self.policy.catalog.capture_origin(),
+                producer.value["catalog_origin"] == "bundled_unknown",
                 "capture selected catalog origin mismatch",
             )?;
-            self.detector = Some(Detector::new(
-                &self.policy.catalog,
-                backend,
-                run.native_version.as_deref(),
-            ));
+            self.detector = Some(Detector::new(backend, run.native_version.as_deref()));
             let origin = ObservationMoment::sample(clock);
             {
                 let mut state = self.state.lock().expect("capture mailbox");
@@ -2106,7 +2099,6 @@ pub(crate) mod native_capture {
         mod projection {
             use crate::broker::runtime::test_support::Fixture;
             use crate::coding_agent::CodingAgent;
-            use crate::coding_agent::catalog::test_support::composer_catalog;
             use crate::runtime::observation::native_capture::*;
             use crate::runtime::observation::test_support::controller::fixture_clock;
             use crate::time::Clock;
@@ -2133,13 +2125,11 @@ pub(crate) mod native_capture {
 
             fn recorder(masks: &[CaptureMask]) -> (NativeCapturePort, ScreenSnapshot, TestClock) {
                 static RUN: LazyLock<RunRecord> = LazyLock::new(|| Fixture::new().run);
-                static CATALOG: LazyLock<ProfileCatalog> =
-                    LazyLock::new(|| composer_catalog(Some("0d"), None));
                 let clock = fixture_clock();
-                let policy = NativeCapturePolicy::from_launch(masks, &CATALOG).unwrap();
+                let policy = NativeCapturePolicy::from_launch(masks).unwrap();
                 let (mut port, _) =
                     native_capture_channel(&RUN, policy, Default::default()).unwrap();
-                port.detector = Some(Detector::new(&CATALOG, CodingAgent::Codex, None));
+                port.detector = Some(Detector::new(CodingAgent::Codex, None));
                 port.origin = Some(ObservationMoment::sample(&clock));
                 let mut terminal = TerminalState::new(TerminalSize { rows: 2, cols: 4 }).unwrap();
                 terminal.feed("\x1b]2;private\x07A界BC".as_bytes()).unwrap();
@@ -2184,7 +2174,7 @@ pub(crate) mod native_capture {
             #[test]
             fn incompatible_masks_prevent_grid_and_title_disclosure() {
                 assert!(matches!(
-                    NativeCapturePolicy::from_launch(&[mask(4)], ProfileCatalog::bundled()),
+                    NativeCapturePolicy::from_launch(&[mask(4)]),
                     Err(CafleetError::App(message)) if message == "invalid capture mask geometry"
                 ));
                 let (mut port, screen, clock) = recorder(&[CaptureMask { rows: 3, ..mask(1) }]);
@@ -3904,7 +3894,6 @@ pub(crate) mod native_capture {
                     && run.launch_nonce == config.expected_launch_nonce,
                 "verification configuration run/nonce mismatch",
             )?;
-            let catalog = ProfileCatalog::bundled();
             let policy: CapturePolicyFile = serde_json::from_slice(
                 &crate::runtime::observation::native_capture::files::read_private(
                     &config.capture_policy_path,
@@ -3913,7 +3902,7 @@ pub(crate) mod native_capture {
             )
             .map_err(io_error)?;
             ensure(policy.schema_version == 1, "capture policy schema mismatch")?;
-            let capture_policy = NativeCapturePolicy::from_launch(&policy.masks, catalog)?;
+            let capture_policy = NativeCapturePolicy::from_launch(&policy.masks)?;
             let (mut port, receiver) =
                 native_capture_channel(&run, capture_policy, limits.clone())?;
             port.service_producer = Some(read_native_capture_producer(
@@ -3926,7 +3915,7 @@ pub(crate) mod native_capture {
                 &settings,
                 &config.descriptor_path,
                 crate::runtime::service::RunnerDependencies {
-                    catalog,
+                    behavior: None,
                     clock: Arc::new(SystemClockWithUnit(shutdown_unit)),
                     diagnostics: crate::runtime::diagnostics::RunnerDiagnostics::default(),
                     writer_hooks: crate::runtime::writer::test_support::default_writer_hooks(),
@@ -5634,7 +5623,6 @@ pub(crate) mod native_capture {
                 &policy,
             )?;
             argv[0] = case.native_executable.path.to_string_lossy().into_owned();
-            let catalog = ProfileCatalog::bundled();
             let capture: CapturePolicyFile = driver_read(&case.capture_policy.path)?;
             ensure(
                 capture.schema_version == 1 && !capture.masks.is_empty(),
@@ -5654,7 +5642,7 @@ pub(crate) mod native_capture {
                 size: approved.size,
             };
             spawn.validate()?;
-            NativeCapturePolicy::from_launch(&capture.masks, catalog)?;
+            NativeCapturePolicy::from_launch(&capture.masks)?;
             driver_publish(
                 &case.launch_evidence_path,
                 &json!({"schema_version":1,"run_id":pending.run.run_id,
@@ -6651,7 +6639,7 @@ pub(crate) mod native_capture {
                     |_, _| Ok(director),
                 )?;
                 let policy = approved.backend.resolve_policy(approved.requested_mode())?;
-                let detection = ProfileCatalog::bundled().detection_coverage(approved.backend);
+                let detection = approved.backend.detection_coverage();
                 let settings = RunSettings {
                     database_identity_json: storage::database_identity(conn)?,
                     creator: ownership.driver.clone(),
@@ -6967,8 +6955,7 @@ pub(crate) mod native_capture {
                 let run = storage::get_run(&conn, descriptor.identity.run_id).unwrap();
                 assert_eq!(run.run_id, config.expected_run_id);
                 assert_eq!(run.launch_nonce, config.expected_launch_nonce);
-                let catalog = ProfileCatalog::bundled();
-                let policy = NativeCapturePolicy::from_launch(&[], catalog).unwrap();
+                let policy = NativeCapturePolicy::from_launch(&[]).unwrap();
                 let (mut port, receiver) =
                     native_capture_channel(&run, policy, limits.clone()).unwrap();
                 let producer =
@@ -7000,7 +6987,7 @@ pub(crate) mod native_capture {
                         &settings,
                         &config.descriptor_path,
                         crate::runtime::service::RunnerDependencies {
-                            catalog,
+                            behavior: None,
                             clock: Arc::new(crate::time::SystemClock),
                             diagnostics: crate::runtime::diagnostics::RunnerDiagnostics::default(),
                             writer_hooks:
@@ -7659,8 +7646,11 @@ pub(crate) mod test_support {
         use std::time::Instant;
         pub(crate) const VERSION: &str = "0.0.1-synthetic";
         pub(crate) const NOW: &str = "2026-10-26T16:40:00.000000+00:00";
-        pub(in crate::runtime) use crate::coding_agent::catalog::test_support::synthetic_catalog as catalog;
-        pub(in crate::runtime) use crate::coding_agent::catalog::test_support::synthetic_definitions as definitions;
+        use crate::coding_agent::test_support::{BehaviorOverride, PermissionScenario};
+
+        pub(in crate::runtime) fn behavior() -> BehaviorOverride {
+            BehaviorOverride::permission(PermissionScenario::RequestOnly)
+        }
         pub(crate) fn configure(fixture: &mut WriterFixture) {
             fixture.fixture.conn.execute("UPDATE member_runs SET native_version=?1,coverage='tested',runner_pid=owner_pid,runner_start_identity=owner_start_identity WHERE run_id=?2",rusqlite::params![VERSION,fixture.fixture.run.run_id]).unwrap();
             fixture.fixture.run =
@@ -7686,9 +7676,11 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use crate::coding_agent::CodingAgent;
-    use crate::coding_agent::catalog::test_support::synthetic_definitions as definitions;
-    use crate::coding_agent::catalog::test_support::*;
     use crate::coding_agent::detector::test_support::*;
+    use crate::coding_agent::test_support::{
+        SYNTHETIC_VERSION as VERSION, gated_fixture_form, gated_reason_dialog,
+    };
+    use crate::coding_agent::test_support::{BehaviorOverride, PermissionScenario};
     use crate::runtime::observation::test_support::*;
     use crate::runtime::observation::*;
     use serde_json::json;
@@ -7696,12 +7688,10 @@ mod tests {
         use crate::runtime::observation::tests::*;
 
         fn gated(bytes: &[u8], sequence: u64) -> ScreenObservation {
-            let catalog =
-                crate::coding_agent::catalog::test_support::load(&gated_fixture_definition())
-                    .unwrap();
             let mut state = TerminalState::new(TerminalSize { rows: 24, cols: 80 }).unwrap();
             state.feed(bytes).unwrap();
-            let mut value = Detector::new(&catalog, CodingAgent::Codex, Some(VERSION))
+            let mut value = Detector::new(CodingAgent::Codex, Some(VERSION))
+                .with_test_behavior(BehaviorOverride::permission(PermissionScenario::Gated))
                 .observe(&state.snapshot())
                 .unwrap();
             value.output_seq = sequence;
@@ -7813,9 +7803,10 @@ mod tests {
                 Ok(())
             }
         }
-        let catalog = crate::coding_agent::catalog::test_support::load(&definitions()).unwrap();
         let mut bridge = ParserAlgorithmBridge {
-            detector: Detector::new(&catalog, CodingAgent::Codex, Some(VERSION)),
+            detector: Detector::new(CodingAgent::Codex, Some(VERSION)).with_test_behavior(
+                BehaviorOverride::permission(PermissionScenario::RequestOnly),
+            ),
             tracker: tracker(),
             now: Instant::now(),
             visits: Vec::new(),
@@ -7845,23 +7836,30 @@ mod tests {
 
     fn unknown(sequence: u64) -> ScreenObservation {
         sequenced(
-            observation(&definitions(), &terminal(&[], 80, false).snapshot()),
+            Detector::new(CodingAgent::Codex, Some(VERSION))
+                .observe(&terminal(&[], 80, false).snapshot())
+                .unwrap(),
             sequence,
         )
     }
 
+    fn permission_observation(
+        scenario: PermissionScenario,
+        rows: &[String],
+        cols: u16,
+    ) -> ScreenObservation {
+        Detector::new(CodingAgent::Codex, Some(VERSION))
+            .with_test_behavior(BehaviorOverride::permission(scenario))
+            .observe(&terminal(rows, cols, false).snapshot())
+            .unwrap()
+    }
+
     fn secret_observation(secret: &str, cols: u16, sequence: u64) -> ScreenObservation {
-        let mut definition = definitions();
-        let rule = &mut definition["codex"]["profile"]["rules"][0];
-        rule["matchers"][1]["pattern"] =
-            json!(format!("^> (?P<label>Allow {})$", regex::escape(secret)));
-        rule["matchers"][2]["pattern"] =
-            json!(format!("^  (?P<label>Deny {})$", regex::escape(secret)));
         let mut rows = lines(secret);
         rows[2] = format!("> Allow {secret}");
         rows[3] = format!("  Deny {secret}");
         let value = sequenced(
-            observation(&definition, &terminal(&rows, cols, false).snapshot()),
+            permission_observation(PermissionScenario::VariableChoices, &rows, cols),
             sequence,
         );
         for field in ["operation", "choices", "excerpt"] {
@@ -8223,23 +8221,21 @@ mod tests {
                 &sequenced(permission("write disposable.txt"), 1),
                 origin,
             );
-            let mut definition = definitions();
             let mut rows = lines("write disposable.txt");
             let next = match change {
                 "operation" => sequenced(permission("write other.txt"), 2),
-                "class" => {
-                    definition["codex"]["profile"]["rules"][0]["observation"] = json!("question");
-                    sequenced(
-                        observation(&definition, &terminal(&rows, 80, false).snapshot()),
-                        2,
-                    )
-                }
+                "class" => sequenced(
+                    permission_observation(
+                        PermissionScenario::QuestionWithPermissionLayout,
+                        &rows,
+                        80,
+                    ),
+                    2,
+                ),
                 _ => {
-                    definition["codex"]["profile"]["rules"][0]["matchers"][1]["pattern"] =
-                        json!("^> (?P<label>Allow this request)$");
                     rows[2] = "> Allow this request".into();
                     sequenced(
-                        observation(&definition, &terminal(&rows, 80, false).snapshot()),
+                        permission_observation(PermissionScenario::VariableChoices, &rows, 80),
                         2,
                     )
                 }
@@ -8297,9 +8293,10 @@ mod tests {
             origin,
         );
         let redraw = sequenced(
-            observation(
-                &definitions(),
-                &terminal(&lines("write disposable.txt"), 100, false).snapshot(),
+            permission_observation(
+                PermissionScenario::RequestOnly,
+                &lines("write disposable.txt"),
+                100,
             ),
             2,
         );
@@ -8650,7 +8647,7 @@ mod tests {
         #[test]
         fn runner_resize_detector_failure_keeps_actual_resized_service_and_native_child() {
             let mut fixture = ServiceFixture::configured(false, |fixture, spec| {
-                configure(fixture, spec, "resize", "detector")
+                configure(fixture, spec, Fault::ResizeDetector)
             });
             let started = fixture.start_running();
             quiet(&mut fixture, "form-resize-failure");
@@ -8668,24 +8665,22 @@ mod tests {
         }
         #[test]
         fn runner_detector_failures_keep_transport_and_typed_metadata() {
-            for (point, operation, form, fired, diagnostic) in [
+            for (fault, form, fired, diagnostic) in [
                 (
-                    "child_output",
-                    "detector",
+                    Fault::ChildOutputDetector,
                     "form-output-failure",
                     "ChildOutput/Detector",
                     "detector_unavailable",
                 ),
                 (
-                    "quiet_timer",
-                    "detector",
+                    Fault::QuietTimerDetector,
                     "form-quiet-failure",
                     "QuietTimer/Detector",
                     "detector_unavailable",
                 ),
             ] {
                 let mut fixture = ServiceFixture::configured(false, |fixture, spec| {
-                    configure(fixture, spec, point, operation)
+                    configure(fixture, spec, fault)
                 });
                 fixture.start_running();
                 arm(&fixture);
@@ -8702,7 +8697,7 @@ mod tests {
         }
     }
     mod observer_initialization {
-        use crate::coding_agent::catalog::test_support::inspection_fixture_definition;
+        use crate::coding_agent::test_support::{BehaviorOverride, PermissionScenario};
         use crate::runtime::observation::*;
         use crate::runtime::writer::test_support::WriterFixture;
 
@@ -8725,10 +8720,12 @@ mod tests {
                 )
                 .unwrap();
             fixture.run = storage::get_run(&fixture.conn, fixture.run.run_id).unwrap();
-            let catalog =
-                crate::coding_agent::catalog::test_support::load(&inspection_fixture_definition())
-                    .unwrap();
-            ObservationController::new(&fixture.run, &catalog).map(|_| ())
+            let behavior = if backend == "codex" {
+                BehaviorOverride::permission(PermissionScenario::Inspection)
+            } else {
+                BehaviorOverride::default()
+            };
+            ObservationController::new(&fixture.run, Some(&behavior)).map(|_| ())
         }
 
         #[test]
@@ -8793,8 +8790,8 @@ mod tests {
 
         #[test]
         fn permission_inspection_request_generation_exhaustion_invalidates_without_wrap() {
-            use crate::coding_agent::catalog::test_support::inspection_fixture_definition;
-            use crate::coding_agent::catalog::test_support::inspection_fixture_form;
+            use crate::coding_agent::test_support::inspection_fixture_form;
+            use crate::coding_agent::test_support::{BehaviorOverride, PermissionScenario};
             use crate::runtime::system::test_support::TestChild;
 
             let until = Instant::now() + Duration::from_secs(5);
@@ -8804,10 +8801,8 @@ mod tests {
             let fixture = &mut writer_fixture.fixture;
             fixture.conn.execute("UPDATE member_runs SET native_version='0.0.1-synthetic',coverage='tested' WHERE run_id=?1",[fixture.run.run_id]).unwrap();
             fixture.run = storage::get_run(&fixture.conn, fixture.run.run_id).unwrap();
-            let catalog =
-                crate::coding_agent::catalog::test_support::load(&inspection_fixture_definition())
-                    .unwrap();
-            let mut controller = ObservationController::new(&fixture.run, &catalog).unwrap();
+            let behavior = BehaviorOverride::permission(PermissionScenario::Inspection);
+            let mut controller = ObservationController::new(&fixture.run, Some(&behavior)).unwrap();
             let mut writer = writer_fixture.start().unwrap();
             writer.set_deadline(until);
             let child = TestChild::spawn(std::path::Path::new("/bin/cat"), &[]);
@@ -8859,10 +8854,10 @@ mod tests {
                     ))
                     .unwrap();
                 let observed = Detector::new(
-                    &catalog,
                     crate::coding_agent::CodingAgent::Codex,
                     Some("0.0.1-synthetic"),
                 )
+                .with_test_behavior(behavior)
                 .observe(&terminal.snapshot())
                 .unwrap();
                 assert_eq!(
@@ -8958,8 +8953,7 @@ mod tests {
             let fixture = &mut writer_fixture.fixture;
             fixture.conn.execute("UPDATE member_runs SET backend='opencode',native_version='2.1.4',coverage='tested' WHERE run_id=?1",[fixture.run.run_id]).unwrap();
             fixture.run = storage::get_run(&fixture.conn, fixture.run.run_id).unwrap();
-            let catalog = ProfileCatalog::bundled();
-            let mut controller = ObservationController::new(&fixture.run, catalog).unwrap();
+            let mut controller = ObservationController::new(&fixture.run, None).unwrap();
             let mut writer = writer_fixture.start().unwrap();
             writer.set_deadline(until);
             let child = TestChild::spawn(std::path::Path::new("/bin/cat"), &[]);
@@ -9046,7 +9040,7 @@ mod tests {
     mod controller_tests {
         use crate::broker::runtime as storage;
         use crate::broker::runtime::*;
-        use crate::coding_agent::ProfileCatalog;
+        use crate::coding_agent::test_support::{BehaviorOverride, ComposerCase};
         use crate::runtime::observation::test_support::controller::*;
         use crate::runtime::observation::*;
         use crate::runtime::system::test_support::TestChild;
@@ -9063,9 +9057,10 @@ mod tests {
             fixture: &mut WriterFixture,
             writer: &EventWriter,
             clock: &dyn crate::time::Clock,
-            catalog: &ProfileCatalog,
+            behavior: Option<&BehaviorOverride>,
         ) -> (ObservationController, TestChild, TerminalState) {
-            let mut controller = ObservationController::new(&fixture.fixture.run, catalog).unwrap();
+            let mut controller =
+                ObservationController::new(&fixture.fixture.run, behavior).unwrap();
             let child = TestChild::spawn(std::path::Path::new("/bin/cat"), &[]);
             running(fixture, &child.identity());
             let terminal = TerminalState::new(TerminalSize { rows: 24, cols: 80 }).unwrap();
@@ -9266,7 +9261,8 @@ mod tests {
                     let hooks = Arc::new(Hooks::default());
                     let writer = start(&fixture, hooks.clone());
                     let mut controller =
-                        ObservationController::new(&fixture.fixture.run, &catalog()).unwrap();
+                        ObservationController::new(&fixture.fixture.run, Some(&behavior()))
+                            .unwrap();
                     if let Some(hooks) = observation_hooks {
                         controller.set_observation_hooks(hooks).unwrap();
                     }
@@ -9536,7 +9532,7 @@ mod tests {
             let mut writer = start(&fixture, hooks);
             let clock = fixture_clock();
             let (mut controller, _child, mut terminal) =
-                started_controller(&mut fixture, &writer, &clock, &catalog());
+                started_controller(&mut fixture, &writer, &clock, Some(&behavior()));
             terminal
                 .feed_observed(
                     &form("write disposable.txt"),
@@ -9581,7 +9577,7 @@ mod tests {
             let mut writer = start(&fixture, hooks);
             let clock = fixture_clock();
             let (mut controller, _child, mut terminal) =
-                started_controller(&mut fixture, &writer, &clock, &catalog());
+                started_controller(&mut fixture, &writer, &clock, Some(&behavior()));
             let mut bytes = form("write disposable.txt");
             bytes.extend_from_slice(b"\x1b[2J\x1b[Hworking");
             terminal
@@ -9608,7 +9604,7 @@ mod tests {
                 let mut fixture = WriterFixture::new();
                 configure(&mut fixture);
                 let mut controller =
-                    ObservationController::new(&fixture.fixture.run, &catalog()).unwrap();
+                    ObservationController::new(&fixture.fixture.run, Some(&behavior())).unwrap();
                 controller
                     .observer_failed(reason, &fixture_clock())
                     .unwrap();
@@ -9626,9 +9622,7 @@ mod tests {
             let hooks = Arc::new(Hooks::default());
             let mut writer = start(&fixture, hooks);
             let clock = fixture_clock();
-            let mut controller =
-                ObservationController::new(&fixture.fixture.run, ProfileCatalog::bundled())
-                    .unwrap();
+            let mut controller = ObservationController::new(&fixture.fixture.run, None).unwrap();
             let screen = TerminalState::new(TerminalSize { rows: 24, cols: 80 })
                 .unwrap()
                 .snapshot();
@@ -9677,7 +9671,7 @@ mod tests {
             let mut writer = start(&fixture, hooks);
             let clock = fixture_clock();
             let (mut controller, mut child, mut terminal) =
-                started_controller(&mut fixture, &writer, &clock, &catalog());
+                started_controller(&mut fixture, &writer, &clock, Some(&behavior()));
             terminal
                 .feed_observed(
                     &form("write disposable.txt"),
@@ -9755,7 +9749,7 @@ mod tests {
         fn controller_retains_both_superseded_originals_when_the_first_submit_hits_pressure() {
             let mut fixture = WriterFixture::new();
             configure(&mut fixture);
-            let catalog = crate::coding_agent::catalog::test_support::load(&definitions()).unwrap();
+            let behavior = behavior();
             let hooks = Arc::new(Hooks::default());
             hooks.pause(WriterBoundary::Receive);
             let mut writer = start(&fixture, hooks.clone());
@@ -9763,7 +9757,7 @@ mod tests {
             hooks.wait(WriterBoundary::Receive, 1);
             let clock = fixture_clock();
             let (mut controller, _child, mut terminal) =
-                started_controller(&mut fixture, &writer, &clock, &catalog);
+                started_controller(&mut fixture, &writer, &clock, Some(&behavior));
             publish_short_input_result(&mut fixture, &controller);
             controller
                 .poll(&terminal.snapshot(), &writer, &clock)
@@ -9893,15 +9887,18 @@ mod tests {
                     .unwrap();
                 fixture.fixture.run =
                     storage::get_run(&fixture.fixture.conn, fixture.fixture.run.run_id).unwrap();
-                let catalog =
-                    crate::coding_agent::catalog::test_support::composer_catalog(None, None);
+                let behavior = BehaviorOverride::composer(ComposerCase {
+                    prompt: None,
+                    exec: None,
+                    ..ComposerCase::default()
+                });
                 let hooks = Arc::new(Hooks::default());
                 hooks.busy(WriterBoundary::Persist);
                 let mut writer = start(&fixture, hooks.clone());
                 let release = Release(hooks.clone());
                 let clock = fixture_clock();
                 let (mut controller, _child, mut terminal) =
-                    started_controller(&mut fixture, &writer, &clock, &catalog);
+                    started_controller(&mut fixture, &writer, &clock, Some(&behavior));
                 wait_until_within(Duration::from_secs(20), || {
                     writer.status().diagnostic.is_some()
                 });
@@ -9945,7 +9942,8 @@ mod tests {
         fn publish_delivery_result_queues_blocked_records_per_blocker_and_drops_a_queued_repeat() {
             let mut fixture = WriterFixture::new();
             configure(&mut fixture);
-            let controller = ObservationController::new(&fixture.fixture.run, &catalog()).unwrap();
+            let controller =
+                ObservationController::new(&fixture.fixture.run, Some(&behavior())).unwrap();
             let blocked = |blocker: i64| serde_json::json!({"kind":"input_delivery_stalled","input_id":null,"blocked_by_input_id":blocker,"waiting_since":NOW});
             controller.publish_delivery_stalled(blocked(11));
             controller.publish_delivery_stalled(blocked(12));
@@ -9968,7 +9966,7 @@ mod tests {
             let mut writer = start(&fixture, hooks);
             let clock = fixture_clock();
             let (mut controller, _child, terminal) =
-                started_controller(&mut fixture, &writer, &clock, &catalog());
+                started_controller(&mut fixture, &writer, &clock, Some(&behavior()));
             let forged = TransitionDraft {
                 run_id: fixture.fixture.run.run_id,
                 episode_seq: None,

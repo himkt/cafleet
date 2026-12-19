@@ -142,20 +142,13 @@ pub(crate) fn choose_slot(
 #[cfg(test)]
 mod tests {
     use crate::coding_agent::CodingAgent;
-    use crate::coding_agent::ProfileCatalog;
     use crate::multiplexer::MuxBackend;
     use crate::multiplexer::layout::*;
-    use serde_json::json;
 
     const FLEET: i64 = 3;
 
-    /// A catalog whose codex profile declares `min_rows`; every other backend has no profile.
-    fn codex_minimum(min_rows: u64) -> ProfileCatalog {
-        let mut value =
-            crate::coding_agent::catalog::test_support::definition(Some("0d"), Some("0d"));
-        value["codex"]["profile"]["capabilities"]["composer"]["geometry"]["min_rows"] =
-            json!(min_rows);
-        crate::coding_agent::catalog::test_support::load(&value).unwrap()
+    fn codex_minimum(min_rows: u16) -> impl Fn(CodingAgent) -> Option<(u16, u16)> {
+        move |backend| (backend == CodingAgent::Codex).then_some((min_rows, 18))
     }
 
     #[test]
@@ -213,7 +206,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                slot_rows(&codex_minimum(min_rows), backend, multiplexer),
+                slot_rows_for_minimum(codex_minimum(min_rows)(backend), multiplexer),
                 expected,
                 "{name}"
             );
@@ -335,15 +328,15 @@ mod tests {
         fleet_id: i64,
         windows: &[WindowOccupancy],
         last_window_ordinal: i64,
-        catalog: &ProfileCatalog,
+        minimum: impl Fn(CodingAgent) -> Option<(u16, u16)>,
         backend: CodingAgent,
         multiplexer: MuxBackend,
     ) -> SlotPlacement {
-        choose_slot(
+        choose_slot_with_minimum(
             fleet_id,
             windows.iter().cloned().map(Ok),
             last_window_ordinal,
-            catalog,
+            minimum,
             backend,
             multiplexer,
         )
@@ -351,8 +344,6 @@ mod tests {
         .into()
     }
 
-    /// The slot choice for a codex member on tmux under a catalog whose codex minimum is below
-    /// the floor, so every slot is the 15-row default.
     fn tmux_slot(
         fleet_id: i64,
         windows: &[WindowOccupancy],
@@ -362,7 +353,7 @@ mod tests {
             fleet_id,
             windows,
             last_window_ordinal,
-            &codex_minimum(9),
+            CodingAgent::composer_minimum,
             CodingAgent::Codex,
             MuxBackend::Tmux,
         )
@@ -382,7 +373,6 @@ mod tests {
 
     #[test]
     fn a_herdr_column_admits_a_member_only_with_room_for_its_wider_chrome() {
-        let catalog = codex_minimum(9);
         for (name, height, members, multiplexer, expected) in [
             (
                 "tmux at 15 rows each",
@@ -425,7 +415,7 @@ mod tests {
                     FLEET,
                     &[director_window(height, members)],
                     0,
-                    &catalog,
+                    CodingAgent::composer_minimum,
                     CodingAgent::Codex,
                     multiplexer
                 ),
@@ -437,7 +427,7 @@ mod tests {
 
     #[test]
     fn a_mixed_column_admits_a_member_only_with_room_for_the_largest_slot() {
-        let catalog = codex_minimum(20);
+        let minimum = codex_minimum(20);
         for (name, height, column, creating, expected) in [
             (
                 "a codex member joining a claude member with room for 21 rows",
@@ -485,7 +475,7 @@ mod tests {
             let mut window = director_window(height, 0);
             window.right = members_of("1", &column);
             assert_eq!(
-                choose_placement(FLEET, &[window], 0, &catalog, creating, MuxBackend::Tmux),
+                choose_placement(FLEET, &[window], 0, &minimum, creating, MuxBackend::Tmux),
                 expected,
                 "{name}"
             );
@@ -494,14 +484,14 @@ mod tests {
 
     #[test]
     fn an_overflow_column_always_admits_its_first_member() {
-        let catalog = codex_minimum(20);
+        let minimum = codex_minimum(20);
         for multiplexer in [MuxBackend::Tmux, MuxBackend::Herdr] {
             assert_eq!(
                 choose_placement(
                     FLEET,
                     &[director_window(10, 0), overflow_window(1, 10, 0, 0)],
                     1,
-                    &catalog,
+                    &minimum,
                     CodingAgent::Codex,
                     multiplexer
                 ),
@@ -513,7 +503,7 @@ mod tests {
                     FLEET,
                     &[director_window(10, 0), overflow_window(1, 10, 1, 1)],
                     1,
-                    &catalog,
+                    &minimum,
                     CodingAgent::Codex,
                     multiplexer
                 ),

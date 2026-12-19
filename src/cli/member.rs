@@ -1987,85 +1987,87 @@ mod tests {
         );
     }
 
-    fn assert_over_limit_dispatch(action: &str, framing: &str) {
+    fn assert_over_limit_dispatch(
+        action: &str,
+        framing: crate::runtime::service::test_support::InputFraming,
+    ) {
+        use crate::coding_agent::test_support::PlainLimitCase;
         use crate::runtime::service::test_support::input_service::*;
+        use crate::runtime::service::test_support::{InputFraming, TypedInputLimit};
 
-        let (unit, display_unit, literal, prompt_size) = if framing == "plain" {
-            ("bytes", "bytes", "ああ", 6)
-        } else {
-            assert_eq!(framing, "bracketed_paste");
-            ("scalars", "characters", "ああああ", 4)
+        let (limit, display_unit, literal, prompt_size, reason) = match framing {
+            InputFraming::Plain => (
+                PlainLimitCase::Bytes(3),
+                "bytes",
+                "ああ",
+                6,
+                "the codex profile has no bracketed-paste delivery",
+            ),
+            InputFraming::BracketedPaste => (
+                PlainLimitCase::Scalars(3),
+                "characters",
+                "ああああ",
+                4,
+                "the native CLI has not enabled bracketed paste",
+            ),
         };
-        with_input_service_catalog(
-            |catalog| {
-                for operation in ["prompt", "exec"] {
-                    let plan = &mut catalog["codex"]["profile"]["capabilities"]["composer"]["submission"]
-                        [operation];
-                    plan["literal_framing"] = json!(framing);
-                    plan["plain_literal_limit"] = json!({"unit":unit,"max":3});
-                }
-            },
-            |fixture, outer| {
-                let run = &fixture.fixture.run;
-                let (run_id, member_id) = (run.run_id, run.member_id);
-                let before = external_member_input_ids(&fixture.fixture.conn, run_id);
-                let (status, stdout, stderr) =
-                    external_member_invoke(fixture, action, literal, true, false, None, outer);
-                assert_eq!(status.code(), Some(1), "{stdout:?}; {stderr:?}");
-                assert_eq!(
-                    stdout, "\nrunning 1 test\n",
-                    "only the child test harness writes stdout"
-                );
-                assert_eq!(
-                    external_member_input_ids(&fixture.fixture.conn, run_id),
-                    before,
-                    "an immediate limit refusal reserves no input"
-                );
-                input_service_barrier(fixture, outer);
-                let records = input_service_records(fixture);
-                assert_eq!(records.len(), 1, "{records:?}");
-                assert_eq!(records[0]["line"], "barrier");
-                let (label, size) = match action {
-                    "prompt" => ("prompt", prompt_size),
-                    "exec" => ("native command", prompt_size + 2),
-                    _ => panic!("an ordinary dispatch operation is required"),
-                };
-                let reason = if framing == "plain" {
-                    "the codex profile has no bracketed-paste delivery"
-                } else {
-                    "the native CLI has not enabled bracketed paste"
-                };
-                let mut lines = stderr.lines();
-                assert_eq!(
+        with_limited_input_service(TypedInputLimit { framing, limit }, |fixture, outer| {
+            let run = &fixture.fixture.run;
+            let (run_id, member_id) = (run.run_id, run.member_id);
+            let before = external_member_input_ids(&fixture.fixture.conn, run_id);
+            let (status, stdout, stderr) =
+                external_member_invoke(fixture, action, literal, true, false, None, outer);
+            assert_eq!(status.code(), Some(1), "{stdout:?}; {stderr:?}");
+            assert_eq!(
+                stdout, "\nrunning 1 test\n",
+                "only the child test harness writes stdout"
+            );
+            assert_eq!(
+                external_member_input_ids(&fixture.fixture.conn, run_id),
+                before,
+                "an immediate limit refusal reserves no input"
+            );
+            input_service_barrier(fixture, outer);
+            let records = input_service_records(fixture);
+            assert_eq!(records.len(), 1, "{records:?}");
+            assert_eq!(records[0]["line"], "barrier");
+            let (label, size) = match action {
+                "prompt" => ("prompt", prompt_size),
+                "exec" => ("native command", prompt_size + 2),
+                _ => panic!("an ordinary dispatch operation is required"),
+            };
+            let mut lines = stderr.lines();
+            assert_eq!(
                     lines.next(),
                     Some(format!(
                         "Error: {label} was not dispatched to member {member_id}: the input is {size} {display_unit}, above the codex plain-input limit of 3 {display_unit}, and {reason}"
                     ).as_str()),
                     "{stderr}"
                 );
-                let context = lines
-                    .next()
-                    .expect("a dispatch refusal retains run and operation context");
-                let prefix = format!("run_id={run_id} operation_key=\"{action}:{run_id}:");
-                let random = context
-                    .strip_prefix(&prefix)
-                    .expect("the actual command supplies its scoped input context")
-                    .strip_suffix('"')
-                    .expect("the operation key is JSON quoted");
-                assert_eq!(random.len(), 64);
-                assert!(random.bytes().all(|byte| byte.is_ascii_hexdigit()));
-                assert_eq!(lines.next(), None);
-            },
-        );
+            let context = lines
+                .next()
+                .expect("a dispatch refusal retains run and operation context");
+            let prefix = format!("run_id={run_id} operation_key=\"{action}:{run_id}:");
+            let random = context
+                .strip_prefix(&prefix)
+                .expect("the actual command supplies its scoped input context")
+                .strip_suffix('"')
+                .expect("the operation key is JSON quoted");
+            assert_eq!(random.len(), 64);
+            assert!(random.bytes().all(|byte| byte.is_ascii_hexdigit()));
+            assert_eq!(lines.next(), None);
+        });
     }
 
     #[test]
     fn over_limit_dispatch_names_the_command_counts_its_prefix_and_states_the_limit_cause() {
+        use crate::runtime::service::test_support::InputFraming::{BracketedPaste, Plain};
+
         for (action, framing) in [
-            ("prompt", "plain"),
-            ("exec", "plain"),
-            ("prompt", "bracketed_paste"),
-            ("exec", "bracketed_paste"),
+            ("prompt", Plain),
+            ("exec", Plain),
+            ("prompt", BracketedPaste),
+            ("exec", BracketedPaste),
         ] {
             assert_over_limit_dispatch(action, framing);
         }

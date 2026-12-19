@@ -563,6 +563,67 @@ impl Director {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn director_registration_requires_a_live_verified_editor_at_the_supported_version() {
+        let agent = CodingAgent::Codex;
+        let version = "0.177.3";
+        let pty = agent
+            .director_pty(version)
+            .expect("supported Director version");
+        let verified_editor = codex_composer_frame(SIZE, "");
+        let unsupported_screen = b"\x1b[?1049h\x1b[2J\x1b[1;1HStarting Codex";
+        for (name, bytes, observer_failed, current, allowed) in [
+            (
+                "current chat editor",
+                verified_editor.as_slice(),
+                false,
+                true,
+                true,
+            ),
+            (
+                "unrecognized screen",
+                unsupported_screen.as_slice(),
+                false,
+                true,
+                false,
+            ),
+            (
+                "stale chat editor",
+                verified_editor.as_slice(),
+                false,
+                false,
+                false,
+            ),
+            (
+                "failed observer",
+                verified_editor.as_slice(),
+                true,
+                true,
+                false,
+            ),
+        ] {
+            let mut terminal = crate::runtime::TerminalState::new(SIZE).unwrap();
+            terminal.feed(bytes).unwrap();
+            let result = verify_registration_editor(
+                agent,
+                version,
+                pty,
+                terminal.snapshot(),
+                observer_failed,
+                current,
+            );
+            if allowed {
+                result.unwrap_or_else(|cause| panic!("{name}: {cause}"));
+            } else {
+                assert_eq!(
+                    result.unwrap_err().message(),
+                    "fleet create requires an interactive chat editor",
+                    "{name}",
+                );
+            }
+        }
+    }
+
     use super::*;
     use crate::broker;
     use crate::broker::members::test_support::{placement, register_member};
@@ -731,14 +792,20 @@ mod tests {
     }
 
     #[test]
-    fn director_startup_selects_the_exact_bundled_profile() {
+    fn director_startup_selects_only_the_exact_native_version() {
         let agent = CodingAgent::Codex;
-        let version = "0.177.3";
-        let selected = director_profile(agent, version).unwrap();
-        let bundled = ProfileCatalog::bundled()
-            .director_pty(agent, version)
-            .unwrap();
-        assert!(std::ptr::eq(selected, bundled));
+        for (version, supported) in [
+            ("0.177.3", true),
+            ("0.177.2", false),
+            ("0.177.3-beta.1", false),
+            ("invalid", false),
+        ] {
+            assert_eq!(
+                director_profile(agent, version).is_ok(),
+                supported,
+                "{version}"
+            );
+        }
     }
 
     #[test]

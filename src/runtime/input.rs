@@ -5669,6 +5669,7 @@ mod tests {
     #[test]
     fn staged_bracketed_message_submits_on_the_first_inspection_after_paste_mode_returns() {
         use crate::broker::MessageStatus::Sent;
+        use crate::coding_agent::catalog::LiteralFraming;
         use crate::runtime::TerminalSize;
         use crate::runtime::service::test_support::scenario::{Paint, Runner, Step};
         use std::cell::Cell;
@@ -5677,7 +5678,7 @@ mod tests {
 
         const BODY: &str = "preserve bracketed framing";
         let mut runner = Runner::synthetic_with(Rc::new(Cell::new(Paint::Whole)), |composer| {
-            composer["submission"]["prompt"]["literal_framing"] = "bracketed_paste".into();
+            composer.prompt.as_mut().unwrap().framing = LiteralFraming::BracketedPaste;
         });
         runner
             .transport
@@ -5819,7 +5820,6 @@ mod tests {
     }
 
     mod manual_progress {
-        use crate::coding_agent::ProfileCatalog;
         use crate::error::CafleetError;
         use crate::runtime::input::tests::ordinary_prompt::support::RunnerFixture;
         use crate::runtime::input::*;
@@ -5840,7 +5840,7 @@ mod tests {
                     &self.fixture.run,
                     self.lock.clone(),
                     crate::runtime::input::tests::ordinary_prompt::support::services(
-                        ProfileCatalog::bundled().clone(),
+                        None,
                         crate::runtime::input::test_support::default_input_hooks(),
                         crate::runtime::input::STAGE_SETTLE,
                         "manual progress",
@@ -5884,7 +5884,7 @@ mod tests {
 
         fn with_harness(body: impl FnOnce(&mut RunnerFixture)) {
             let mut harness = RunnerFixture::new(
-                ProfileCatalog::bundled(),
+                None,
                 None,
                 TerminalSize { rows: 24, cols: 80 },
                 TransportLimits {
@@ -6053,7 +6053,10 @@ mod tests {
 
     pub(in crate::runtime::input) mod ordinary_prompt {
         use crate::broker::runtime as storage;
-        use crate::coding_agent::ProfileCatalog;
+        use crate::coding_agent::geometry::ReservedRows;
+        use crate::coding_agent::test_support::{
+            BehaviorOverride, ComposerCase, PermissionScenario, PlainLimitCase, SubmissionCase,
+        };
         use crate::error::CafleetError;
         use crate::runtime::input::*;
         use crate::runtime::test_support::Fixture;
@@ -6567,21 +6570,14 @@ mod tests {
 
             #[test]
             fn operations_exec_selects_its_native_shell_plan_and_requires_its_own_coverage() {
-                let mut definition = catalog_definition();
-                definition["codex"]["screens"]["synthetic-exec-plan"] =
-                    crate::coding_agent::catalog::test_support::fixture_at(
-                        crate::coding_agent::catalog::test_support::VERSION,
-                    );
-                definition["codex"]["profile"]["capabilities"]["composer"]["submission"] = serde_json::json!({
-                    "prompt":{"literal_framing":"plain","plain_literal_limit":null,"prefix_hex":"","submit_hex":"0d","fixture_ids":["synthetic-exec-plan"]},
-                    "exec":{"literal_framing":"plain","plain_literal_limit":null,"prefix_hex":"2120","submit_hex":"6b6c","fixture_ids":["synthetic-exec-plan"]}
-                });
-                let exec_catalog = crate::coding_agent::catalog::test_support::load(&definition)
-                    .unwrap()
-                    .without_submission(
-                        crate::coding_agent::CodingAgent::Codex,
-                        crate::coding_agent::ComposerOperation::Prompt,
-                    );
+                let exec_catalog = Some(BehaviorOverride::composer(ComposerCase {
+                    prompt: None,
+                    exec: Some(SubmissionCase {
+                        submit: b"kl".to_vec(),
+                        ..Default::default()
+                    }),
+                    ..ComposerCase::default()
+                }));
                 let mut expected = b"! ".to_vec();
                 expected.extend_from_slice(LITERAL.as_bytes());
                 expected.extend_from_slice(b"kl");
@@ -6610,7 +6606,6 @@ mod tests {
                 form, queued, row,
             };
             use crate::runtime::input::tests::ordinary_prompt::*;
-            use serde_json::{Value, json};
 
             const OPEN: &[u8] = b"\x1b[200~";
             const CLOSE: &[u8] = b"\x1b[201~";
@@ -6634,8 +6629,8 @@ mod tests {
                     assert!(fixture_id.contains("-composer-prompt-"), "{fixture_id}");
                     ComposerOperation::Prompt
                 };
-                let catalog = ProfileCatalog::bundled().clone();
-                let plan = catalog.composer_plan(backend, operation).unwrap();
+                let catalog = None;
+                let plan = backend.composer_plan(operation).unwrap();
                 let literal = "printf native-verification";
                 assert!(plan.plain_literal_allowed(literal));
                 let stages = plan.stages(literal, LiteralFraming::Plain).unwrap();
@@ -6787,39 +6782,29 @@ mod tests {
                 }
             }
 
-            fn configured(framing: &str, limit: Value) -> ProfileCatalog {
-                let mut value = catalog_definition();
-                for operation in ["prompt", "exec"] {
-                    let plan = &mut value["codex"]["profile"]["capabilities"]["composer"]["submission"]
-                        [operation];
-                    plan["literal_framing"] = json!(framing);
-                    plan["plain_literal_limit"] = limit.clone();
+            fn configured(
+                framing: LiteralFraming,
+                plain_limit: Option<PlainLimitCase>,
+            ) -> Option<BehaviorOverride> {
+                let mut composer = composer_case();
+                composer.exec = Some(SubmissionCase::default());
+                for operation in [composer.prompt.as_mut(), composer.exec.as_mut()]
+                    .into_iter()
+                    .flatten()
+                {
+                    operation.framing = framing;
+                    operation.plain_limit = plain_limit;
                 }
-                crate::coding_agent::catalog::test_support::load(&value).unwrap()
+                Some(BehaviorOverride::composer(composer))
             }
 
-            fn permission_configured(framing: &str, limit: Value) -> ProfileCatalog {
-                let mut definition =
-                    crate::coding_agent::catalog::test_support::inspection_fixture_definition();
-                let composer = catalog_definition();
-                definition["codex"]["screens"]["synthetic-prompt-plan"] =
-                    composer["codex"]["screens"]["synthetic-prompt-plan"].clone();
-                definition["codex"]["profile"]["rules"]
-                    .as_array_mut()
-                    .unwrap()
-                    .extend([
-                        composer["codex"]["profile"]["rules"][0].clone(),
-                        crate::coding_agent::catalog::test_support::synthetic_text_rule(),
-                    ]);
-                definition["codex"]["profile"]["capabilities"]["composer"] =
-                    composer["codex"]["profile"]["capabilities"]["composer"].clone();
-                for operation in ["prompt", "exec"] {
-                    let plan = &mut definition["codex"]["profile"]["capabilities"]["composer"]["submission"]
-                        [operation];
-                    plan["literal_framing"] = json!(framing);
-                    plan["plain_literal_limit"] = limit.clone();
-                }
-                crate::coding_agent::catalog::test_support::load(&definition).unwrap()
+            fn permission_configured(
+                framing: LiteralFraming,
+                plain_limit: Option<PlainLimitCase>,
+            ) -> Option<BehaviorOverride> {
+                let mut behavior = configured(framing, plain_limit).expect("configured composer");
+                behavior.permission = Some(PermissionScenario::Inspection);
+                Some(behavior)
             }
 
             fn program(literal: &str, bracketed: bool) -> Vec<u8> {
@@ -6946,7 +6931,7 @@ mod tests {
             fn positive_short_literal_writes_continue_without_settling_between_chunks() {
                 let literal = "あ".repeat(4000);
                 crate::runtime::input::tests::ordinary_prompt::support::with_profile_host(
-                    configured("plain", Value::Null),
+                    configured(LiteralFraming::Plain, None),
                     program(&literal, false),
                     crate::runtime::input::tests::ordinary_prompt::support::HostProfile {
                         size: TerminalSize {
@@ -6999,7 +6984,7 @@ mod tests {
             fn a_stop_inside_a_utf8_scalar_closes_paste_and_remains_uncertain() {
                 let literal = "あいう";
                 with_catalog_host(
-                    permission_configured("bracketed_paste", Value::Null),
+                    permission_configured(LiteralFraming::BracketedPaste, None),
                     program(literal, true),
                     |host| {
                         enable_paste(host);
@@ -7022,7 +7007,7 @@ mod tests {
             #[test]
             fn a_stop_inside_the_opening_marker_does_not_emit_a_close_marker() {
                 with_catalog_host(
-                    permission_configured("bracketed_paste", Value::Null),
+                    permission_configured(LiteralFraming::BracketedPaste, None),
                     program(LITERAL, true),
                     |host| {
                         enable_paste(host);
@@ -7060,7 +7045,7 @@ mod tests {
                 let cases = [("enable paste", true), ("disable paste", false)];
                 for (name, enabled) in cases {
                     with_catalog_host(
-                        configured("bracketed_paste", Value::Null),
+                        configured(LiteralFraming::BracketedPaste, None),
                         program(LITERAL, enabled),
                         |host| {
                             if !enabled {
@@ -7094,9 +7079,9 @@ mod tests {
             }
 
             fn assert_immediate_limit_rejection(kind: storage::InputKind) {
-                for framing in ["plain", "bracketed_paste"] {
+                for framing in [LiteralFraming::Plain, LiteralFraming::BracketedPaste] {
                     with_catalog_host(
-                        configured(framing, json!({"unit":"bytes","max":1})),
+                        configured(framing, Some(PlainLimitCase::Bytes(1))),
                         encoded(),
                         |host| {
                             let before = crate::broker::runtime::test_support::rows(
@@ -7120,7 +7105,7 @@ mod tests {
                                 } else {
                                     0
                                 };
-                            let cause = if framing == "plain" {
+                            let cause = if framing == LiteralFraming::Plain {
                                 "the codex profile has no bracketed-paste delivery"
                             } else {
                                 "the native CLI has not enabled bracketed paste"
@@ -7148,7 +7133,10 @@ mod tests {
             fn zero_byte_reselection_refuses_with_the_actual_ready_receipt_and_projection() {
                 for kind in [storage::InputKind::Prompt, storage::InputKind::Exec] {
                     with_catalog_host(
-                        configured("bracketed_paste", json!({"unit":"bytes","max":1})),
+                        configured(
+                            LiteralFraming::BracketedPaste,
+                            Some(PlainLimitCase::Bytes(1)),
+                        ),
                         encoded(),
                         |host| {
                             enable_paste(host);
@@ -7210,7 +7198,7 @@ mod tests {
             #[test]
             fn queued_prompt_over_the_limit_settles_not_submitted_and_advances() {
                 with_catalog_host(
-                    permission_configured("plain", json!({"unit":"bytes","max":1})),
+                    permission_configured(LiteralFraming::Plain, Some(PlainLimitCase::Bytes(1))),
                     encoded(),
                     |host| {
                         form(host);
@@ -7292,7 +7280,7 @@ mod tests {
             #[test]
             fn deferred_head_budget_check_includes_the_verification_window() {
                 with_catalog_host(
-                    permission_configured("plain", Value::Null),
+                    permission_configured(LiteralFraming::Plain, None),
                     encoded(),
                     |host| {
                         form(host);
@@ -7347,7 +7335,7 @@ mod tests {
             #[test]
             fn a_newly_opened_interaction_without_editor_evidence_leaves_the_submit_unconfirmed() {
                 with_catalog_host(
-                    permission_configured("plain", Value::Null),
+                    permission_configured(LiteralFraming::Plain, None),
                     encoded(),
                     |host| {
                         host.confirm_submissions = false;
@@ -7366,17 +7354,10 @@ mod tests {
 
             #[test]
             fn partial_submit_key_is_uncertain_with_write_failed() {
-                let mut definition = catalog_definition();
-                for operation in ["prompt", "exec"] {
-                    definition["codex"]["profile"]["capabilities"]["composer"]["submission"]
-                        [operation]["literal_framing"] = json!("plain");
-                    definition["codex"]["profile"]["capabilities"]["composer"]["submission"]
-                        [operation]["plain_literal_limit"] = Value::Null;
-                }
-                definition["codex"]["profile"]["capabilities"]["composer"]["submission"]["prompt"]
-                    ["submit_hex"] = json!("6b6c");
-                let catalog =
-                    crate::coding_agent::catalog::test_support::load(&definition).unwrap();
+                let mut composer = composer_case();
+                composer.prompt.as_mut().unwrap().submit = b"kl".to_vec();
+                composer.exec = Some(SubmissionCase::default());
+                let catalog = Some(BehaviorOverride::composer(composer));
                 let mut bytes = LITERAL.as_bytes().to_vec();
                 bytes.extend_from_slice(b"kl");
                 with_catalog_host(catalog, bytes, |host| {
@@ -7451,7 +7432,7 @@ mod tests {
             fn known_open_paste_write_failure_attempts_close_and_preserves_the_primary_failure() {
                 for close_fails in [false, true] {
                     with_catalog_host(
-                        configured("bracketed_paste", Value::Null),
+                        configured(LiteralFraming::BracketedPaste, None),
                         program(LITERAL, true),
                         |host| {
                             enable_paste(host);
@@ -7490,7 +7471,7 @@ mod tests {
             #[test]
             fn known_open_paste_checkpoint_failure_closes_before_terminal_settlement() {
                 with_catalog_host(
-                    configured("bracketed_paste", Value::Null),
+                    configured(LiteralFraming::BracketedPaste, None),
                     program(LITERAL, true),
                     |host| {
                         enable_paste(host);
@@ -7526,7 +7507,7 @@ mod tests {
             fn failed_or_partial_close_stages_record_write_failed() {
                 for failed in [false, true] {
                     with_catalog_host(
-                        permission_configured("bracketed_paste", Value::Null),
+                        permission_configured(LiteralFraming::BracketedPaste, None),
                         program(LITERAL, true),
                         |host| {
                             enable_paste(host);
@@ -7565,7 +7546,7 @@ mod tests {
             #[test]
             fn a_stop_inside_the_closing_marker_closes_paste_and_keeps_short_write_uncertainty() {
                 with_catalog_host(
-                    permission_configured("bracketed_paste", Value::Null),
+                    permission_configured(LiteralFraming::BracketedPaste, None),
                     program(LITERAL, true),
                     |host| {
                         enable_paste(host);
@@ -7589,7 +7570,7 @@ mod tests {
             #[test]
             fn verified_fifo_advances_past_uncertain_and_holds_the_following_ordinary_head() {
                 with_catalog_host(
-                    permission_configured("plain", Value::Null),
+                    permission_configured(LiteralFraming::Plain, None),
                     program("あxx", false),
                     |host| {
                         host.pty.short = Some(1);
@@ -7628,10 +7609,9 @@ mod tests {
 
             #[test]
             fn a_nonverified_run_keeps_the_fifo_stopped_behind_an_uncertain_prompt() {
-                let catalog = permission_configured("plain", Value::Null).without_submission(
-                    crate::coding_agent::CodingAgent::Codex,
-                    ComposerOperation::Prompt,
-                );
+                let mut behavior = permission_configured(LiteralFraming::Plain, None).unwrap();
+                behavior.composer.as_mut().unwrap().prompt = None;
+                let catalog = Some(behavior);
                 with_catalog_host(catalog, encoded(), |host| {
                     host.confirm_submissions = false;
                     let mut bytes = b"\x1b".to_vec();
@@ -7723,7 +7703,7 @@ mod tests {
                             host.child_output(screen);
                             hold_for(host, crate::runtime::input::PRE_SUBMIT_WINDOW / 2);
                             host.child_output(
-                                crate::coding_agent::catalog::test_support::synthetic_composer_echo(
+                                crate::coding_agent::test_support::synthetic_composer_echo(
                                     LITERAL,
                                 ),
                             );
@@ -7827,9 +7807,9 @@ mod tests {
 
                 #[test]
                 fn a_mismatched_prompt_or_exec_stays_uncertain_and_stops_the_fifo() {
-                    let both =
-                        crate::coding_agent::catalog::test_support::load(&catalog_definition())
-                            .unwrap();
+                    let mut composer = composer_case();
+                    composer.exec = Some(SubmissionCase::default());
+                    let both = Some(BehaviorOverride::composer(composer));
                     for exec in [false, true] {
                         let (program, literal_stage) = if exec {
                             (
@@ -7907,22 +7887,8 @@ mod tests {
                 }
             }
 
-            pub(super) fn permission_catalog() -> ProfileCatalog {
-                let mut definition =
-                    crate::coding_agent::catalog::test_support::inspection_fixture_definition();
-                let composer = catalog_definition();
-                definition["codex"]["screens"]["synthetic-prompt-plan"] =
-                    composer["codex"]["screens"]["synthetic-prompt-plan"].clone();
-                definition["codex"]["profile"]["rules"]
-                    .as_array_mut()
-                    .unwrap()
-                    .extend([
-                        composer["codex"]["profile"]["rules"][0].clone(),
-                        crate::coding_agent::catalog::test_support::synthetic_text_rule(),
-                    ]);
-                definition["codex"]["profile"]["capabilities"]["composer"] =
-                    composer["codex"]["profile"]["capabilities"]["composer"].clone();
-                prompt_plan_catalog(&definition)
+            pub(super) fn permission_catalog() -> Option<BehaviorOverride> {
+                Some(permission_behavior(PermissionScenario::Inspection))
             }
 
             /// Drives turns until the literal stage has been written, then returns.
@@ -8218,7 +8184,7 @@ mod tests {
 
                 fn candidate_form(host: &mut Host) {
                     host.show(
-                        crate::coding_agent::catalog::test_support::inspection_fixture_form(
+                        crate::coding_agent::test_support::inspection_fixture_form(
                             "write candidate.txt",
                             "synthetic-only",
                         ),
@@ -8685,7 +8651,7 @@ mod tests {
             fn queue_drains_after_a_candidate_clears() {
                 with_permission_host(Duration::from_secs(8), |host| {
                     host.show(
-                        crate::coding_agent::catalog::test_support::inspection_fixture_form(
+                        crate::coding_agent::test_support::inspection_fixture_form(
                             "write candidate.txt",
                             "synthetic-only",
                         ),
@@ -9871,32 +9837,24 @@ mod tests {
             use crate::runtime::input::tests::ordinary_prompt::deferred_queue::stalled_payloads;
             use crate::runtime::input::tests::ordinary_prompt::deferred_queue::turns_until;
             use crate::runtime::input::tests::ordinary_prompt::*;
-            use serde_json::json;
 
             const UNRELATED: &[u8] = b"\x1b[2J\x1b[1;1Hunrelated output";
             const STALL_BOUND: Duration = Duration::from_secs(2);
 
-            /// The prompt-plan catalog with its composer capability adjusted by `change`.
-            fn composer_catalog(change: impl FnOnce(&mut Value)) -> ProfileCatalog {
-                let mut definition = catalog_definition();
-                change(&mut definition["codex"]["profile"]["capabilities"]["composer"]);
-                prompt_plan_catalog(&definition)
+            fn narrow() -> Option<BehaviorOverride> {
+                let mut composer = composer_case();
+                composer.geometry.margin_columns = 70;
+                composer.geometry.reserved_rows = ReservedRows::Fixed(23);
+                Some(BehaviorOverride::composer(composer))
             }
 
-            /// Ten text columns and, at 24 rows, one visible text row. The prompt needs two rows.
-            fn narrow() -> ProfileCatalog {
-                composer_catalog(|composer| {
-                    composer["geometry"]["margin_columns"] = json!(70);
-                    composer["geometry"]["reserved_rows"] = json!(23);
-                })
+            fn tall_minimum() -> Option<BehaviorOverride> {
+                let mut composer = composer_case();
+                composer.geometry.min_rows = 30;
+                Some(BehaviorOverride::composer(composer))
             }
 
-            /// A 30-row minimum, which the 24-row host pane is below.
-            fn tall_minimum() -> ProfileCatalog {
-                composer_catalog(|composer| composer["geometry"]["min_rows"] = json!(30))
-            }
-
-            fn with_geometry_host(catalog: ProfileCatalog, body: impl FnOnce(&mut Host)) {
+            fn with_geometry_host(catalog: Option<BehaviorOverride>, body: impl FnOnce(&mut Host)) {
                 with_profile_host_until(
                     catalog,
                     encoded(),
@@ -9921,7 +9879,7 @@ mod tests {
             fn an_unmatched_screen_below_the_minimum_holds_for_geometry() {
                 type Case = (
                     &'static str,
-                    fn() -> ProfileCatalog,
+                    fn() -> Option<BehaviorOverride>,
                     &'static [u8],
                     InputEligibility,
                 );
@@ -10012,29 +9970,12 @@ mod tests {
 
             const DRAFT: &[u8] = b"\x1b[2J\x1b[23;1HSynthetic draft\r\nDraft end";
 
-            /// The prompt-plan catalog, whose composer the draft screen leaves unverified.
-            pub(super) fn busy_catalog() -> ProfileCatalog {
-                prompt_plan_catalog(&catalog_definition())
+            pub(super) fn busy_catalog() -> Option<BehaviorOverride> {
+                catalog()
             }
 
-            /// The permission-form catalog with the prompt-plan composer.
-            fn permission_busy_catalog() -> ProfileCatalog {
-                let mut definition =
-                    crate::coding_agent::catalog::test_support::inspection_fixture_definition();
-                let composer = catalog_definition();
-                definition["codex"]["screens"]["synthetic-prompt-plan"] =
-                    composer["codex"]["screens"]["synthetic-prompt-plan"].clone();
-                let empty = composer["codex"]["profile"]["rules"][0].clone();
-                definition["codex"]["profile"]["rules"]
-                    .as_array_mut()
-                    .unwrap()
-                    .extend([
-                        empty,
-                        crate::coding_agent::catalog::test_support::synthetic_text_rule(),
-                    ]);
-                definition["codex"]["profile"]["capabilities"]["composer"] =
-                    composer["codex"]["profile"]["capabilities"]["composer"].clone();
-                prompt_plan_catalog(&definition)
+            fn permission_busy_catalog() -> Option<BehaviorOverride> {
+                Some(permission_behavior(PermissionScenario::Inspection))
             }
 
             fn busy(host: &mut Host) {
@@ -10055,7 +9996,7 @@ mod tests {
 
             /// A host whose deadline only bounds a hang, so suite load cannot fail a delivery.
             pub(super) fn with_busy_host(
-                catalog: ProfileCatalog,
+                catalog: Option<BehaviorOverride>,
                 expected_program: Vec<u8>,
                 body: impl FnOnce(&mut Host),
             ) {
@@ -10091,7 +10032,11 @@ mod tests {
             #[test]
             fn composer_busy_selection_requeues_with_zero_bytes_when_the_screen_blocks_before_the_first_write()
              {
-                type Case = (fn() -> ProfileCatalog, fn(&mut Host), &'static str);
+                type Case = (
+                    fn() -> Option<BehaviorOverride>,
+                    fn(&mut Host),
+                    &'static str,
+                );
                 let cases: [Case; 2] = [
                     (
                         crate::runtime::input::tests::ordinary_prompt::staged_delivery::permission_catalog,
@@ -10571,7 +10516,7 @@ mod tests {
 
             pub(super) const LITERAL: &str = "ordinary fixture λ";
             pub(super) const SCREEN: &[u8] = b"\x1b[2J\x1b[23;1HSynthetic state\r\nState end";
-            pub(super) use crate::coding_agent::catalog::test_support::VERSION;
+            pub(super) use crate::coding_agent::test_support::SYNTHETIC_VERSION as VERSION;
             use crate::runtime::transport::test_support::{FakeDisplay, FakeInput};
 
             pub(in crate::runtime::input) fn offers(values: &[&[u8]]) -> Vec<Vec<u8>> {
@@ -10580,14 +10525,14 @@ mod tests {
 
             /// Input services whose token source refuses use, naming `purpose` in the panic.
             pub(in crate::runtime::input) fn services(
-                catalog: ProfileCatalog,
+                catalog: Option<BehaviorOverride>,
                 hooks: Arc<dyn InputHooks>,
                 stage_settle: Duration,
                 purpose: &'static str,
                 clock: &Arc<TestClock>,
             ) -> InputServices {
                 InputServices {
-                    catalog,
+                    behavior: catalog,
                     token_source: Box::new(PanicTokens(purpose)),
                     clock: clock.clone(),
                     hooks,
@@ -10595,45 +10540,28 @@ mod tests {
                 }
             }
 
-            pub(in crate::runtime::input) fn catalog_definition() -> serde_json::Value {
-                use crate::coding_agent::catalog::test_support::{FIXTURE, VERSION, fixture_at};
-                let mut value = crate::coding_agent::catalog::test_support::synthetic_definitions();
-                value["codex"]["screens"]["synthetic-prompt-plan"] = fixture_at(VERSION);
-                let rule = &mut value["codex"]["profile"]["rules"][0];
-                rule["id"] = serde_json::json!("synthetic-composer-empty");
-                rule["observation"] = serde_json::json!("composer_empty");
-                rule["region"]["start_pattern"] = serde_json::json!("^Synthetic state$");
-                rule["region"]["end_pattern"] = serde_json::json!("^State end$");
-                rule["matchers"] = serde_json::json!([{"id":"state","scope":"line","pattern":"^Synthetic state$"}]);
-                rule["extract"] = serde_json::json!({"operation":null,"choices":[]});
-                rule["verified_noninteraction"] = serde_json::json!(true);
-                value["codex"]["profile"]["capabilities"] = serde_json::json!({
-                    "detection":null,"answers":[],"composer":{
-                        "rule_ids":["synthetic-composer-empty"],"fixture_ids":[FIXTURE],
-                        "submission":{"prompt":{"literal_framing":"plain","plain_literal_limit":null,"prefix_hex":"","submit_hex":"7e","fixture_ids":["synthetic-prompt-plan"]},"exec":{"literal_framing":"plain","plain_literal_limit":null,"prefix_hex":"2120","submit_hex":"0d","fixture_ids":["synthetic-prompt-plan"]}}
-                    }
-                });
-                crate::coding_agent::catalog::test_support::add_synthetic_composer_text(
-                    &mut value, "codex",
-                );
-                value
+            pub(in crate::runtime::input) fn composer_case() -> ComposerCase {
+                ComposerCase {
+                    prompt: Some(SubmissionCase {
+                        submit: vec![b'~'],
+                        ..Default::default()
+                    }),
+                    exec: None,
+                    ..ComposerCase::default()
+                }
             }
 
-            pub(super) fn catalog() -> ProfileCatalog {
-                prompt_plan_catalog(&catalog_definition())
+            pub(in crate::runtime::input) fn permission_behavior(
+                permission: PermissionScenario,
+            ) -> BehaviorOverride {
+                BehaviorOverride {
+                    permission: Some(permission),
+                    composer: Some(composer_case()),
+                }
             }
 
-            /// A catalog built on [`catalog_definition`]'s composer, whose exec submission is a
-            /// placeholder: only the prompt operation keeps an executable plan.
-            pub(in crate::runtime::input) fn prompt_plan_catalog(
-                definition: &serde_json::Value,
-            ) -> ProfileCatalog {
-                crate::coding_agent::catalog::test_support::load(definition)
-                    .unwrap()
-                    .without_submission(
-                        crate::coding_agent::CodingAgent::Codex,
-                        crate::coding_agent::ComposerOperation::Exec,
-                    )
+            pub(super) fn catalog() -> Option<BehaviorOverride> {
+                Some(BehaviorOverride::composer(composer_case()))
             }
 
             pub(super) fn encoded() -> Vec<u8> {
@@ -10797,7 +10725,7 @@ mod tests {
                 clock: Arc<TestClock>,
                 /// How the child paints typed input into its composer, as a native composer shows
                 /// its unsubmitted literal before the submit key.
-                painter: Option<crate::coding_agent::catalog::test_support::ComposerPainter>,
+                painter: Option<crate::coding_agent::test_support::ComposerPainter>,
                 typed: Vec<u8>,
             }
             impl Pty {
@@ -10971,7 +10899,7 @@ mod tests {
 
             impl RunnerFixture {
                 pub(in crate::runtime::input) fn new(
-                    catalog: &ProfileCatalog,
+                    catalog: Option<&BehaviorOverride>,
                     selection: Option<RunSelection>,
                     size: TerminalSize,
                     limits: TransportLimits,
@@ -10981,8 +10909,10 @@ mod tests {
                     let mut writer_fixture = WriterFixture::new();
                     let fixture = &mut writer_fixture.fixture;
                     if let Some(selection) = selection {
-                        let selected = catalog.capabilities(selection.backend);
-                        let coverage = selected.detection;
+                        let coverage = catalog.map_or_else(
+                            || selection.backend.detection_coverage(),
+                            BehaviorOverride::detection_coverage,
+                        );
                         fixture.conn.execute("UPDATE member_runs SET backend=?1,native_version=?2,coverage=?3 WHERE run_id=?4",rusqlite::params![selection.backend.name(),selection.native_version,coverage.as_str(),fixture.run.run_id]).unwrap();
                         fixture
                             .conn
@@ -11108,7 +11038,7 @@ mod tests {
                     Self::build(catalog, encoded(), HostProfile::metadata(), until)
                 }
                 fn with_catalog(
-                    catalog: ProfileCatalog,
+                    catalog: Option<BehaviorOverride>,
                     expected_program: Vec<u8>,
                     profile: HostProfile,
                 ) -> Self {
@@ -11120,7 +11050,7 @@ mod tests {
                     )
                 }
                 fn build(
-                    catalog: impl FnOnce() -> ProfileCatalog,
+                    catalog: impl FnOnce() -> Option<BehaviorOverride>,
                     expected_program: Vec<u8>,
                     profile: HostProfile,
                     until: Instant,
@@ -11140,7 +11070,7 @@ mod tests {
                     let catalog = catalog();
                     let painter = if screen == SCREEN {
                         Some(
-                            crate::coding_agent::catalog::test_support::synthetic_composer_painter(
+                            crate::coding_agent::test_support::synthetic_composer_painter(
                             ),
                         )
                     } else {
@@ -11148,8 +11078,10 @@ mod tests {
                             backend, size, &screen,
                         )
                     };
-                    let composer_selected =
-                        catalog.capabilities(backend).composer == storage::Coverage::Tested;
+                    let composer_selected = catalog.as_ref().map_or_else(
+                        || backend.composer_minimum().is_some(),
+                        |behavior| behavior.composer.is_some(),
+                    );
                     let RunnerFixture {
                         mut fixture,
                         artifacts,
@@ -11160,7 +11092,7 @@ mod tests {
                         clock,
                         until,
                     } = RunnerFixture::new(
-                        &catalog,
+                        catalog.as_ref(),
                         Some(RunSelection {
                             backend,
                             native_version,
@@ -11514,14 +11446,14 @@ mod tests {
                 with_owned_host(Host::until(until), body);
             }
             pub(in crate::runtime::input) fn with_catalog_host(
-                catalog: ProfileCatalog,
+                catalog: Option<BehaviorOverride>,
                 expected_program: Vec<u8>,
                 body: impl FnOnce(&mut Host),
             ) {
                 with_profile_host(catalog, expected_program, HostProfile::metadata(), body);
             }
             pub(in crate::runtime::input) fn with_profile_host(
-                catalog: ProfileCatalog,
+                catalog: Option<BehaviorOverride>,
                 expected_program: Vec<u8>,
                 profile: HostProfile,
                 body: impl FnOnce(&mut Host),
@@ -11529,7 +11461,7 @@ mod tests {
                 with_owned_host(Host::with_catalog(catalog, expected_program, profile), body);
             }
             pub(in crate::runtime::input) fn with_profile_host_until(
-                catalog: ProfileCatalog,
+                catalog: Option<BehaviorOverride>,
                 expected_program: Vec<u8>,
                 profile: HostProfile,
                 until: Instant,
@@ -11553,15 +11485,15 @@ mod tests {
         use crate::broker::runtime::Coverage;
         use crate::broker::runtime::InteractionClass;
         use crate::broker::runtime::PermissionDecision;
-        use crate::coding_agent::catalog::test_support::inspection_fixture_definition;
-        use crate::coding_agent::catalog::test_support::inspection_fixture_form;
+        use crate::coding_agent::test_support::inspection_fixture_form;
         pub(super) use crate::coding_agent::detector::test_support::native_fixture_bytes;
+        use crate::coding_agent::test_support::PermissionScenario;
         use crate::runtime::PermissionInspectInput;
         use crate::runtime::PermissionInspection;
         use crate::runtime::RuntimePaths;
         use crate::runtime::input::tests::ordinary_prompt::support::Host;
         use crate::runtime::input::tests::ordinary_prompt::support::HostProfile;
-        use crate::runtime::input::tests::ordinary_prompt::support::catalog_definition;
+        use crate::runtime::input::tests::ordinary_prompt::support::permission_behavior;
         use crate::runtime::input::tests::ordinary_prompt::support::with_profile_host;
         use crate::runtime::input::*;
         use crate::time::Clock as _;
@@ -11610,17 +11542,17 @@ mod tests {
             body: impl FnOnce(&mut Host, Arc<AtomicUsize>, Arc<AtomicBool>),
         ) {
             with_definition(
-                inspection_fixture_definition(),
+                PermissionScenario::Inspection,
                 b"unused-program~".to_vec(),
                 body,
             );
         }
         pub(super) fn with_definition(
-            definition: serde_json::Value,
+            permission: PermissionScenario,
             expected_program: Vec<u8>,
             body: impl FnOnce(&mut Host, Arc<AtomicUsize>, Arc<AtomicBool>),
         ) {
-            with_definition_profile(definition, expected_program, HostProfile::metadata(), body);
+            with_definition_profile(permission, expected_program, HostProfile::metadata(), body);
         }
 
         pub(super) fn with_claude_inspection(
@@ -11635,7 +11567,7 @@ mod tests {
             body: impl FnOnce(&mut Host, Arc<AtomicUsize>, Arc<AtomicBool>),
         ) {
             with_profile_host(
-                ProfileCatalog::bundled().clone(),
+                None,
                 b"unused-program~".to_vec(),
                 HostProfile {
                     backend: crate::coding_agent::CodingAgent::Claude,
@@ -11663,7 +11595,7 @@ mod tests {
                 cols: 120,
             };
             with_profile_host(
-                ProfileCatalog::bundled().clone(),
+                None,
                 b"\r".to_vec(),
                 HostProfile {
                     backend: crate::coding_agent::CodingAgent::Opencode,
@@ -11690,27 +11622,13 @@ mod tests {
         }
 
         fn with_definition_profile(
-            mut definition: serde_json::Value,
+            permission: PermissionScenario,
             expected_program: Vec<u8>,
             profile: HostProfile,
             body: impl FnOnce(&mut Host, Arc<AtomicUsize>, Arc<AtomicBool>),
         ) {
-            let composer = catalog_definition();
-            definition["codex"]["screens"]["synthetic-prompt-plan"] =
-                composer["codex"]["screens"]["synthetic-prompt-plan"].clone();
-            definition["codex"]["profile"]["rules"]
-                .as_array_mut()
-                .unwrap()
-                .extend([
-                    composer["codex"]["profile"]["rules"][0].clone(),
-                    crate::coding_agent::catalog::test_support::synthetic_text_rule(),
-                ]);
-            definition["codex"]["profile"]["capabilities"]["composer"] =
-                composer["codex"]["profile"]["capabilities"]["composer"].clone();
             with_profile_host(
-                crate::runtime::input::tests::ordinary_prompt::support::prompt_plan_catalog(
-                    &definition,
-                ),
+                Some(permission_behavior(permission)),
                 expected_program,
                 profile,
                 |h| with_counted_tokens(h, body),
@@ -11796,7 +11714,7 @@ mod tests {
         #[test]
         fn a_run_without_a_recorded_native_version_gets_a_tested_permission_answer() {
             with_definition_profile(
-                inspection_fixture_definition(),
+                PermissionScenario::Inspection,
                 b"unused-program~".to_vec(),
                 HostProfile {
                     native_version: None,
@@ -12229,7 +12147,7 @@ mod tests {
     mod permission_response_contracts {
         use crate::broker::runtime::PermissionDecision;
         use crate::coding_agent::catalog::AnswerKey;
-        use crate::coding_agent::catalog::test_support::inspection_fixture_definition;
+        use crate::coding_agent::test_support::PermissionScenario;
         use crate::runtime::PermissionInspection;
         use crate::runtime::PermissionRespondInput;
         use crate::runtime::PermissionResponseResult;
@@ -12807,29 +12725,31 @@ mod tests {
         #[test]
         fn permission_response_positive_short_later_stage_keeps_cumulative_uncertainty_without_tail()
          {
-            let mut definition = inspection_fixture_definition();
-            definition["codex"]["profile"]["capabilities"]["answers"][0]["stages"][1]["bytes_hex"] =
-                serde_json::json!("6f6b");
-            with_definition(definition, b"ok".to_vec(), |h, _, _| {
-                let (_, _, id) = admitted(h);
-                first_stage(h, id);
-                arm_stage(h, 2);
-                h.pty.short = Some(1);
-                h.drain();
-                let result = response(h.advance().expect("positive short ends the answer plan"));
-                assert_eq!(
-                    (
-                        result.submission.status,
-                        result.submission.stage,
-                        result.submission.input_id
-                    ),
-                    (SubmissionStatus::Uncertain, SubmissionStage::Partial, None)
-                );
-                assert_eq!(h.pty.offers, vec![b"y".to_vec(), b"ok".to_vec()]);
-                assert_eq!(result.submission.reason.as_deref(), Some("short_write"));
-                assert!(h.try_advance().unwrap().is_none());
-                assert_eq!(h.pty.offers.len(), 2);
-            });
+            with_definition(
+                PermissionScenario::InspectionShortFinal,
+                b"ok".to_vec(),
+                |h, _, _| {
+                    let (_, _, id) = admitted(h);
+                    first_stage(h, id);
+                    arm_stage(h, 2);
+                    h.pty.short = Some(1);
+                    h.drain();
+                    let result =
+                        response(h.advance().expect("positive short ends the answer plan"));
+                    assert_eq!(
+                        (
+                            result.submission.status,
+                            result.submission.stage,
+                            result.submission.input_id
+                        ),
+                        (SubmissionStatus::Uncertain, SubmissionStage::Partial, None)
+                    );
+                    assert_eq!(h.pty.offers, vec![b"y".to_vec(), b"ok".to_vec()]);
+                    assert_eq!(result.submission.reason.as_deref(), Some("short_write"));
+                    assert!(h.try_advance().unwrap().is_none());
+                    assert_eq!(h.pty.offers.len(), 2);
+                },
+            );
         }
 
         fn opened_ids(h: &mut Host, case: &str) -> (i64, i64, i64, i64) {
@@ -12976,20 +12896,16 @@ mod tests {
         }
 
         mod question {
-            use crate::coding_agent::catalog::test_support::QUESTION_DECLINE_PLAN;
-            use crate::coding_agent::catalog::test_support::QUESTION_LATER_PLAN;
-            use crate::coding_agent::catalog::test_support::inspection_fixture_form;
-            use crate::coding_agent::catalog::test_support::question_fixture_definition;
-            use crate::coding_agent::catalog::test_support::question_fixture_form;
-            use crate::coding_agent::catalog::test_support::question_notice_form;
+            use crate::coding_agent::test_support::QUESTION_DECLINE_PLAN;
+            use crate::coding_agent::test_support::inspection_fixture_form;
+            use crate::coding_agent::test_support::question_fixture_form;
+            use crate::coding_agent::test_support::question_notice_form;
             use crate::runtime::input::tests::permission_response_contracts::*;
 
             fn with_question(program: &[u8], body: impl FnOnce(&mut Host)) {
-                with_definition(
-                    question_fixture_definition(),
-                    program.to_vec(),
-                    |h, _, _| body(h),
-                );
+                with_definition(PermissionScenario::Question, program.to_vec(), |h, _, _| {
+                    body(h)
+                });
             }
 
             fn question(h: &mut Host, focused: &[&str]) -> (i64, i64, i64, i64) {
@@ -13035,22 +12951,21 @@ mod tests {
 
             #[test]
             fn question_with_one_tested_plan_names_its_answer_rule() {
-                let mut definition = question_fixture_definition();
-                definition["codex"]["profile"]["capabilities"]["answers"]
-                    .as_array_mut()
-                    .unwrap()
-                    .retain(|answer| answer["answer_rule_id"] != QUESTION_LATER_PLAN);
-                with_definition(definition, b"\x0e\r".to_vec(), |h, _, _| {
-                    let ids = question(h, &["accept"]);
-                    let value = inspect(h, ids);
-                    assert_eq!(value.answer_rule_id.as_deref(), Some(QUESTION_DECLINE_PLAN));
-                    assert_eq!(
-                        serde_json::to_value(&value.supported_choices).unwrap(),
-                        serde_json::json!([
-                            {"choice_id":"decline","label":"Keep current","scope":"persistent"}
-                        ])
-                    );
-                });
+                with_definition(
+                    PermissionScenario::QuestionDeclineOnly,
+                    b"\x0e\r".to_vec(),
+                    |h, _, _| {
+                        let ids = question(h, &["accept"]);
+                        let value = inspect(h, ids);
+                        assert_eq!(value.answer_rule_id.as_deref(), Some(QUESTION_DECLINE_PLAN));
+                        assert_eq!(
+                            serde_json::to_value(&value.supported_choices).unwrap(),
+                            serde_json::json!([
+                                {"choice_id":"decline","label":"Keep current","scope":"persistent"}
+                            ])
+                        );
+                    },
+                );
             }
 
             #[test]
@@ -13256,9 +13171,8 @@ mod tests {
         }
 
         mod gated {
-            use crate::coding_agent::catalog::test_support::gated_fixture_definition;
-            use crate::coding_agent::catalog::test_support::gated_fixture_form;
-            use crate::coding_agent::catalog::test_support::gated_reason_dialog;
+            use crate::coding_agent::test_support::gated_fixture_form;
+            use crate::coding_agent::test_support::gated_reason_dialog;
             use crate::runtime::input::tests::permission_inspection_contracts::with_opencode_inspection;
             use crate::runtime::input::tests::permission_response_contracts::*;
             use std::sync::atomic::AtomicUsize;
@@ -13269,7 +13183,7 @@ mod tests {
             type Outcome = std::result::Result<Option<PermissionResponseResult>, InputFailure>;
 
             fn with_gated(body: impl FnOnce(&mut Host, Arc<AtomicUsize>)) {
-                with_definition(gated_fixture_definition(), b"\r".to_vec(), |h, calls, _| {
+                with_definition(PermissionScenario::Gated, b"\r".to_vec(), |h, calls, _| {
                     body(h, calls)
                 });
             }

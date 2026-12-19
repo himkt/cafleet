@@ -306,133 +306,93 @@ impl Rows {
 }
 
 #[cfg(test)]
-pub(crate) mod test_support {
-    use crate::coding_agent::CodingAgent;
-    use crate::coding_agent::catalog::test_support::SYNTHETIC_TEXT_RULE;
-    use crate::coding_agent::catalog::test_support::definition;
-    use crate::coding_agent::catalog::test_support::load;
-    use crate::coding_agent::catalog::test_support::synthetic_geometry;
-    use crate::coding_agent::detector::Detector;
-    use crate::coding_agent::geometry::ComposerGeometry;
-    use crate::coding_agent::geometry::LiveComposer;
-    use crate::runtime::TerminalSize;
-    use crate::runtime::TerminalState;
-    use serde_json::Value;
-    use serde_json::json;
-
-    /// The geometry the catalog parses from the profile-level `composer.geometry` object.
-    pub(crate) fn parsed(geometry: Value) -> ComposerGeometry {
-        let mut value = definition(Some("0d"), Some("0d"));
-        value["codex"]["profile"]["capabilities"]["composer"]["geometry"] = geometry.clone();
-        load(&value)
-            .unwrap_or_else(|error| panic!("{geometry}: {}", error.message()))
-            .composer_geometry(CodingAgent::Codex, SYNTHETIC_TEXT_RULE)
-            .expect("the synthetic composer text rule has a geometry")
-    }
-
-    /// The synthetic geometry with each field of `overrides` replaced.
-    pub(crate) fn synthetic_with(overrides: Value) -> ComposerGeometry {
-        let mut geometry = synthetic_geometry();
-        for (key, field) in overrides.as_object().expect("geometry overrides") {
-            geometry[key] = field.clone();
-        }
-        parsed(geometry)
-    }
-
-    const LIVE_RULE: &str = "live-box-empty";
-
-    /// The live composer the detector reads from an empty `rows` x `cols` box screen, a `> `
-    /// row above a `-- footer` row, under a profile fitting its composer text with `geometry`
-    /// and `wrap`.
-    pub(crate) fn live_composer(rows: u16, cols: u16, geometry: Value, wrap: &str) -> LiveComposer {
-        let mut value = definition(Some("0d"), Some("0d"));
-        value["codex"]["profile"]["rules"] = json!([{
-            "id":LIVE_RULE,"priority":50,"observation":"composer_empty",
-            "region":{"screen":"either","start_pattern":"^> ","end_pattern":"^-- footer$","max_rows":6,"cursor":"any"},
-            "matchers":[{"id":"prompt","scope":"line","pattern":"^> *$"}],
-            "extract":{"operation":null,"choices":[]},
-            "verified_noninteraction":true
-        }]);
-        let composer = &mut value["codex"]["profile"]["capabilities"]["composer"];
-        composer["rule_ids"] = json!([LIVE_RULE]);
-        composer["text"] = json!({
-            "rule_ids":[LIVE_RULE],"first_prefix":"^> ","continuation_prefix":"^  ",
-            "wrap":wrap,"placeholders":[]
-        });
-        composer["geometry"] = geometry.clone();
-        let catalog =
-            load(&value).unwrap_or_else(|error| panic!("{geometry}: {}", error.message()));
-        let mut state = TerminalState::new(TerminalSize { rows, cols }).unwrap();
-        state
-            .feed(format!("\x1b[2J\x1b[{};1H> \x1b[{};1H-- footer", rows - 1, rows).as_bytes())
-            .unwrap();
-        Detector::new(&catalog, CodingAgent::Codex, None)
-            .composer_geometry(&state.snapshot())
-            .unwrap()
-            .unwrap_or_else(|| panic!("{rows}x{cols}: the box composer selects its rule"))
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use crate::coding_agent::catalog::LiteralFraming;
     use crate::coding_agent::catalog::TextWrap;
-    use crate::coding_agent::geometry::test_support::*;
     use crate::coding_agent::geometry::*;
-    use serde_json::Value;
-    use serde_json::json;
+    use crate::coding_agent::test_support::ComposerCase;
 
     mod visible_text_rows {
         use crate::coding_agent::geometry::tests::*;
 
         fn measured(
-            margin: u64,
-            text_window: Value,
-            reserved_rows: Value,
-            transient_rows: u64,
-        ) -> Value {
-            json!({
-                "margin_columns":margin,"first_row_margin_columns":0,
-                "text_window":text_window,"reserved_rows":reserved_rows,
-                "transient_rows":transient_rows,"wrap_slack_rows":0,"carried_space":false,"fit_wrap":"char","collapsed_paste":null,
-                "min_rows":5,"min_columns":40
-            })
+            margin_columns: u16,
+            text_window: TextWindow,
+            reserved_rows: ReservedRows,
+            transient_rows: u16,
+        ) -> ComposerGeometry {
+            ComposerGeometry {
+                margin_columns,
+                text_window,
+                reserved_rows,
+                transient_rows,
+                min_rows: 5,
+                min_columns: 40,
+                ..ComposerCase::default().geometry
+            }
         }
 
-        fn claude() -> Value {
+        fn claude() -> ComposerGeometry {
             measured(
                 4,
-                json!({"fraction":0.5,"offset":5,"min":3}),
-                json!({"steps":[[9,8],[12,4]]}),
+                TextWindow::Fraction {
+                    fraction: 0.5,
+                    offset: 5,
+                    min: 3,
+                },
+                ReservedRows::Steps(std::borrow::Cow::Borrowed(&[(9, 8), (12, 4)])),
                 4,
             )
         }
 
-        fn codex() -> Value {
+        fn codex() -> ComposerGeometry {
             measured(
                 3,
-                json!({"steps":[[5,3],[6,4],[7,5],[8,6],[14,7],[15,8],[18,10]],"uncapped_from":21}),
-                json!(2),
+                TextWindow::Steps {
+                    steps: std::borrow::Cow::Borrowed(&[
+                        (5, 3),
+                        (6, 4),
+                        (7, 5),
+                        (8, 6),
+                        (14, 7),
+                        (15, 8),
+                        (18, 10),
+                    ]),
+                    uncapped_from: Some(21),
+                },
+                ReservedRows::Fixed(2),
                 2,
             )
         }
 
-        fn opencode() -> Value {
-            measured(4, json!({"fraction":0,"offset":0,"min":6}), json!(2), 4)
+        fn opencode() -> ComposerGeometry {
+            measured(
+                4,
+                TextWindow::Fraction {
+                    fraction: 0.0,
+                    offset: 0,
+                    min: 6,
+                },
+                ReservedRows::Fixed(2),
+                4,
+            )
         }
 
-        fn capped_steps() -> Value {
+        fn capped_steps() -> ComposerGeometry {
             measured(
                 2,
-                json!({"steps":[[5,3],[8,6]],"uncapped_from":null}),
-                json!(1),
+                TextWindow::Steps {
+                    steps: std::borrow::Cow::Borrowed(&[(5, 3), (8, 6)]),
+                    uncapped_from: None,
+                },
+                ReservedRows::Fixed(1),
                 1,
             )
         }
 
         struct RowsCase {
             name: &'static str,
-            geometry: fn() -> Value,
+            geometry: fn() -> ComposerGeometry,
             rows: u16,
             zero: usize,
             transient: usize,
@@ -605,7 +565,7 @@ mod tests {
         #[test]
         fn visible_text_rows_evaluate_the_window_and_reserved_rows_at_the_live_size() {
             for case in ROWS_CASES {
-                let geometry = parsed((case.geometry)());
+                let geometry = (case.geometry)();
                 assert_eq!(
                     geometry.visible_text_rows(case.rows, Headroom::Zero),
                     case.zero,
@@ -637,9 +597,11 @@ mod tests {
                 ("a first row with no cell", 0, 2, 2, None),
                 ("a first row narrower than its margin", 1, 4, 4, None),
             ] {
-                let geometry = synthetic_with(
-                    json!({"margin_columns":margin,"first_row_margin_columns":first_row}),
-                );
+                let geometry = ComposerGeometry {
+                    margin_columns: margin,
+                    first_row_margin_columns: first_row,
+                    ..ComposerCase::default().geometry
+                };
                 assert_eq!(geometry.text_columns(cols), expected, "{name}");
             }
         }
@@ -650,7 +612,7 @@ mod tests {
 
         struct FitCase {
             name: &'static str,
-            geometry: Value,
+            geometry: ComposerGeometry,
             literal: String,
             cols: u16,
             wrap: TextWrap,
@@ -660,7 +622,7 @@ mod tests {
 
         fn case(
             name: &'static str,
-            geometry: Value,
+            geometry: ComposerGeometry,
             literal: impl Into<String>,
             cols: u16,
             wrap: TextWrap,
@@ -677,24 +639,42 @@ mod tests {
             }
         }
 
-        fn margin(margin: u64) -> Value {
-            json!({"margin_columns":margin,"first_row_margin_columns":0})
+        fn margin(margin_columns: u16) -> ComposerGeometry {
+            ComposerGeometry {
+                margin_columns,
+                ..ComposerCase::default().geometry
+            }
         }
 
-        fn first_row(first_row: u64) -> Value {
-            json!({"margin_columns":0,"first_row_margin_columns":first_row})
+        fn first_row(first_row_margin_columns: u16) -> ComposerGeometry {
+            ComposerGeometry {
+                first_row_margin_columns,
+                ..ComposerCase::default().geometry
+            }
         }
 
-        fn slack() -> Value {
-            json!({"margin_columns":4,"first_row_margin_columns":0,"wrap_slack_rows":1})
+        fn slack() -> ComposerGeometry {
+            ComposerGeometry {
+                wrap_slack_rows: 1,
+                ..margin(4)
+            }
         }
 
-        fn carried(carried_space: bool) -> Value {
-            json!({"margin_columns":4,"first_row_margin_columns":0,"carried_space":carried_space})
+        fn carried(carried_space: bool) -> ComposerGeometry {
+            ComposerGeometry {
+                carried_space,
+                ..margin(4)
+            }
         }
 
-        fn collapsing() -> Value {
-            json!({"margin_columns":4,"first_row_margin_columns":0,"collapsed_paste":{"min_scalars":100,"rows":1}})
+        fn collapsing() -> ComposerGeometry {
+            ComposerGeometry {
+                collapsed_paste: Some(CollapsedPaste {
+                    min_scalars: 100,
+                    rows: 1,
+                }),
+                ..margin(4)
+            }
         }
 
         fn bracketed(mut case: FitCase) -> FitCase {
@@ -963,12 +943,10 @@ mod tests {
         #[test]
         fn fit_rows_wrap_the_rendered_literal_into_the_text_columns() {
             for case in cases() {
-                let mut overrides = case.geometry.clone();
-                overrides["fit_wrap"] = json!(match case.wrap {
-                    TextWrap::Char => "char",
-                    TextWrap::Word => "word",
-                });
-                let geometry = synthetic_with(overrides);
+                let geometry = ComposerGeometry {
+                    fit_wrap: case.wrap,
+                    ..case.geometry
+                };
                 assert_eq!(
                     geometry.fit_rows(&case.literal, case.cols, case.framing),
                     case.rows,
@@ -988,26 +966,31 @@ mod tests {
         #[test]
         fn the_fit_wraps_by_fit_wrap_whatever_the_rule_extracts_with() {
             for (fit_wrap, text_wrap, fits) in [
-                ("char", "word", true),
-                ("word", "word", false),
-                ("char", "char", true),
-                ("word", "char", false),
+                (TextWrap::Char, TextWrap::Word, true),
+                (TextWrap::Word, TextWrap::Word, false),
+                (TextWrap::Char, TextWrap::Char, true),
+                (TextWrap::Word, TextWrap::Char, false),
             ] {
-                let live = live_composer(
-                    4,
-                    12,
-                    json!({
-                        "margin_columns":2,"first_row_margin_columns":0,"text_window":null,
-                        "reserved_rows":1,"transient_rows":0,"wrap_slack_rows":0,
-                        "carried_space":false,"fit_wrap":fit_wrap,"collapsed_paste":null,
-                        "min_rows":2,"min_columns":10
-                    }),
-                    text_wrap,
-                );
+                let live = LiveComposer {
+                    rows: 4,
+                    cols: 12,
+                    geometry: ComposerGeometry {
+                        margin_columns: 2,
+                        text_window: TextWindow::Unbounded,
+                        reserved_rows: ReservedRows::Fixed(1),
+                        min_columns: 10,
+                        fit_wrap,
+                        ..ComposerCase::default().geometry
+                    },
+                    wrap: text_wrap,
+                    measured_reserved_rows: None,
+                    wrap_margin_columns: 0,
+                    visible_rows_cap: None,
+                };
                 assert_eq!(
                     live.fits(LITERAL, LiteralFraming::Plain, Headroom::Zero),
                     fits,
-                    "fit_wrap {fit_wrap} under {text_wrap} extraction"
+                    "fit_wrap {fit_wrap:?} under {text_wrap:?} extraction"
                 );
             }
         }

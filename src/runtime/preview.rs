@@ -493,7 +493,20 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::coding_agent::{CodingAgent, ProfileCatalog};
+    use crate::coding_agent::CodingAgent;
+
+    fn measured_director_pty(
+        agent: CodingAgent,
+    ) -> &'static crate::coding_agent::catalog::DirectorPty {
+        let version = match agent {
+            CodingAgent::Claude => "2.1.337",
+            CodingAgent::Codex => "0.177.3",
+            CodingAgent::Opencode => "2.4.5",
+        };
+        agent
+            .director_pty(version)
+            .expect("the measured Director frontend is supported")
+    }
     use crate::runtime::observation::{InputEligibility, ObservationHealth, Visibility};
     use crate::runtime::service::test_support::scenario::codex_composer_frame;
     use crate::runtime::transport::ScreenObserver;
@@ -559,7 +572,6 @@ mod tests {
             size: TerminalSize,
             framing: LiteralFraming,
         ) -> Self {
-            let catalog = ProfileCatalog::bundled();
             let clock = crate::runtime::test_support::virtual_clock();
             let transport = Transport::new(
                 size,
@@ -582,10 +594,8 @@ mod tests {
                 outer: FakeInput::default(),
                 display: FakeDisplay::default(),
                 observer: ReplayObserver::default(),
-                detector: Detector::new(catalog, agent, Some(version)),
-                plan: catalog
-                    .composer_plan(agent, ComposerOperation::Prompt)
-                    .unwrap(),
+                detector: Detector::new(agent, Some(version)),
+                plan: agent.composer_plan(ComposerOperation::Prompt).unwrap(),
                 source,
                 framing,
                 resize_pending: Cell::new(false),
@@ -783,7 +793,6 @@ mod tests {
 
     #[test]
     fn wrapped_replays_submit_on_the_first_verified_resize_repaint() {
-        let catalog = ProfileCatalog::bundled();
         let wide = TerminalSize {
             rows: 39,
             cols: 120,
@@ -818,7 +827,7 @@ mod tests {
                     ("0.177.3", frame, resized)
                 }
             };
-            let profile = catalog.director_profile(agent).unwrap();
+            let profile = measured_director_pty(agent);
             for (source_name, source) in [
                 ("Director", ComposerSource::Director(profile)),
                 ("member", ComposerSource::Member),
@@ -869,7 +878,6 @@ mod tests {
 
     #[test]
     fn a_changed_tail_after_split_resize_submits_once_without_a_full_repaint() {
-        let catalog = ProfileCatalog::bundled();
         let wide = TerminalSize {
             rows: 39,
             cols: 120,
@@ -906,7 +914,7 @@ mod tests {
                     wide.rows - 3,
                 ),
             };
-            let profile = catalog.director_profile(agent).unwrap();
+            let profile = measured_director_pty(agent);
             for (role, source) in [
                 ("Director", ComposerSource::Director(profile)),
                 ("member", ComposerSource::Member),
@@ -1041,8 +1049,7 @@ mod tests {
         let row = size.rows - 2;
         let mut clipped = codex_composer_frame(size, "   ");
         clipped.extend(format!("\x1b[{row};{}H\x1b[2m↓\x1b[0m\x1b[{row};6H", size.cols).as_bytes());
-        let catalog = ProfileCatalog::bundled();
-        let profile = catalog.director_profile(CodingAgent::Codex).unwrap();
+        let profile = measured_director_pty(CodingAgent::Codex);
         for (role, source) in [
             ("Director", ComposerSource::Director(profile)),
             ("member", ComposerSource::Member),
@@ -1128,8 +1135,7 @@ mod tests {
             rows: 40,
             cols: 120,
         };
-        let catalog = ProfileCatalog::bundled();
-        let profile = catalog.director_profile(CodingAgent::Opencode).unwrap();
+        let profile = measured_director_pty(CodingAgent::Opencode);
         for (name, start, quiet_ms) in [
             ("matching header", HEADER, 0),
             ("different draft", "visible continuation", 600_000),
@@ -1190,8 +1196,7 @@ mod tests {
         let size = TerminalSize { rows: 40, cols: 80 };
         let draft = "human draft ".repeat(4) + "end";
         let frame = opencode_editor_frame(size.cols, &[&draft]);
-        let catalog = ProfileCatalog::bundled();
-        let profile = catalog.director_profile(CodingAgent::Opencode).unwrap();
+        let profile = measured_director_pty(CodingAgent::Opencode);
         for (role, source) in [
             ("Director", ComposerSource::Director(profile)),
             ("member", ComposerSource::Member),
@@ -1286,8 +1291,7 @@ mod tests {
         let mut frame = codex_composer_frame(size, HEADER);
         frame
             .extend_from_slice(b"\x1b[39;1H\x1b[2K  \x1b[1mtab\x1b[0m to queue message\x1b[37;24H");
-        let catalog = ProfileCatalog::bundled();
-        let profile = catalog.director_profile(CodingAgent::Codex).unwrap();
+        let profile = measured_director_pty(CodingAgent::Codex);
         for (role, source) in [
             ("Director", ComposerSource::Director(profile)),
             ("member", ComposerSource::Member),
@@ -1334,8 +1338,7 @@ mod tests {
             rows: 39,
             cols: 105,
         };
-        let catalog = ProfileCatalog::bundled();
-        let profile = catalog.director_profile(CodingAgent::Codex).unwrap();
+        let profile = measured_director_pty(CodingAgent::Codex);
         for (name, source) in [
             ("Director", ComposerSource::Director(profile)),
             ("member", ComposerSource::Member),
