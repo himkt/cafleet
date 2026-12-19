@@ -20,7 +20,7 @@ The Director window rename and its verification share a five-second budget durin
 
 | Rule | Effect |
 |---|---|
-| Column capacity | A column holds one member for every 15 rows of window height on tmux (16 on herdr, whose pane borders take a row more), up to 8; a backend whose bundled profile needs taller panes takes larger slots. The capacity is read when a member is created, so resizing your terminal affects only later members |
+| Column capacity | A column holds one member for every 15 rows of window height on tmux (16 on herdr, whose pane borders take a row more), up to 8; a backend whose editor needs taller panes takes larger slots. The capacity is read when a member is created, so resizing your terminal affects only later members |
 | Small terminals | A Director window shorter than one slot holds no members, so every member opens in an overflow window. An overflow window always takes at least one member per column |
 | Free slots | A slot freed by `member delete` is reused first, so a newer member can land in the Director window while older members sit in overflow windows |
 | Existing members | A member never moves to another window or column after creation. When a resize shrinks a pane below its backend's minimum, `member show` and `cafleet doctor` report it, and previews shorten or wait until the pane grows ([Pane size](#pane-size)) |

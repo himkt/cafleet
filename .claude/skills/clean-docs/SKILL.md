@@ -65,7 +65,7 @@ Partition the tracked tree except `design-docs/`, `researches/` and lock files.
 Leave those exempt paths untouched. For affirmative and simplification,
 scanners read every file in their slice in full for judgment, skipping only
 binaries and immutable captured screens (the `screens` data in
-[bundled profiles](../../../SPEC.md#bundled-profiles-and-native-screen-fixtures)).
+[backend terminal behavior](../../../SPEC.md#backend-terminal-behavior)).
 Read the rest of each profile. These prose exceptions leave
 [residue sweeps](#sweep-pattern-catalog) and [detection conformance](../../../SPEC.md#93-detection-conformance) intact.
 

@@ -1340,7 +1340,7 @@ mod tests {
                     |run| format!("run={run} geometry=unavailable"),
                 ),
                 (
-                    "a profile without geometry",
+                    "a backend without composer geometry",
                     ObservationProbe::Answered(Some(health(
                         InputEligibility::ComposerEmpty,
                         false,

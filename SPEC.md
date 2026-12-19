@@ -2,7 +2,7 @@
 
 ## 1. Overview & goals
 
-CAFleet coordinates independent coding-agent sessions in tmux or herdr through durable point-to-point messages. The inputs to an implementation are this specification, the release version and its matching `assets/` tree. A command's result depends on its arguments and streams, environment and working directory, the selected database and filesystem, the clock, concurrent operations and host responses.
+CAFleet coordinates independent coding-agent sessions in tmux or herdr through durable point-to-point messages. The executable release inputs are this specification, the release version and the matching release assets (§3). Conformance additionally uses the terminal vectors and native recordings in §9. A command's result depends on its arguments and streams, environment and working directory, the selected database and filesystem, the clock, concurrent operations and host responses.
 
 ### 1.1 Conformance
 
@@ -14,7 +14,7 @@ Compare the observables in §9 at the stated boundaries. Require exact authored 
 | Help layout and parser diagnostics | Preserve the quoted strings, argument identification, output streams and exit rules in §6.3 CLI parse rules and Help text. |
 | Runtime probe failures | §6.3 Runtime presentation specifies which `observation_error` text may vary. Preserve all other fields and the authored missing-path error. |
 | Unicode version | §6.4 Quoted text permits variation only for scalars whose classification changes. |
-| Profile dialect and invalid bundled data | §6.9 Pattern syntax and Profile rule object delimit out-of-language patterns and diagnostics for broken catalog invariants. The shipped data must pass §9.3. |
+| Required terminal behavior definitions | §6.9 Pattern syntax fixes the meaning of native patterns. Every backend implementation must pass §9.3. |
 | Private runner descriptor | Its encoding and size bound are local to one binary version. Enforce §6.9 Runner boundary and creation transaction at both ends. |
 | Internal scheduling, pipe read sizes, signal masking and platform lock interactions | Meet the specified deadlines, cleanup, exclusion and signal behavior (§6.5 and §6.9). The platform determines interaction of `flock` with `fcntl` locks. |
 | Unreachable internal invariant violation | Fail with a nonzero exit. Diagnostic wording may vary. Reachable invalid inputs and corrupt rows follow their specified errors. |
@@ -27,7 +27,7 @@ Use a host with process identity and ancestry inspection, local files and adviso
 
 Embed the release data offline. For each of `assets/skills/`, `assets/presets/` and `assets/extensions/`, recursively collect files, skipping names beginning with `.` at every depth. Require a readable, nonempty tree with UTF-8 names. Order files by their UTF-8 relative paths with `/` separators and retain their bytes. §6.3 Asset installation defines selection, destinations, existing-file handling and the executable record. Installed files and directories are filesystem state. The version in an installation success line is output.
 
-Load the matching `assets/profiles/<backend>.json` as data under §6.9. Use its executable rules for runtime selection and its native screens for §9.3 conformance. §6.7 defines the semantics of the shipped backend configuration and extensions. Embed the SQL in §8 and use the vectors in §9.2 as conformance inputs.
+Implement the backend terminal behavior in §6.9 and the configuration and extensions in §6.7. Embed the SQL in §8. A release build uses only executable release inputs. The §9.2 vectors and the native screen recordings in `assets/conformance/screens/` (§9.3) are conformance inputs. A clean release build succeeds with the screen tree absent, and when present that tree contributes no dependencies, embedded bytes or setup files.
 
 ## 4. Process responsibilities
 
@@ -299,14 +299,13 @@ Read each backend's variable when resolving its directory. After database prepar
 
 ##### Asset installation
 
-The binary carries every data file of the `assets/` tree listed below. Setup installs none of the profile files.
+The binary carries the executable assets listed below.
 
 | Source tree | Contents | Consumer |
 |---|---|---|
 | `assets/skills/` | One directory per skill, embedded file by file | Skill installation (this section) |
 | `assets/presets/` | One directory per backend with presets | Preset installation (table below) |
 | `assets/extensions/` | One directory per backend with an extension | Extension installation (table below) |
-| `assets/profiles/` | One profile file `<backend>.json` per backend with a bundled profile, holding that backend's profile and the native screen fixtures it cites | The profile catalog (§6.9 Bundled profiles and native screen fixtures) |
 
 Each agent's presets and extensions, where they exist, are static files embedded in the binary next to the skills; their targets resolve per §6.3 Config-dir resolution. Per backend, setup replaces every embedded skill sequentially, then each preset in table order, then each extension target followed by its executable record:
 
@@ -831,7 +830,7 @@ Member create and event show use that runtime object. Member list uses its roste
 | `observation_error` | The probe failure's message when `failed`, otherwise null: `member runtime: <cause>` when the runner's runtime path is missing; every other probe failure's text is implementation-defined |
 | `diagnostics` | The run's latest 5 `member_runner_diagnostics` rows (§6.9 Storage pressure and durability boundary), newest `last_at` then `diagnostic_id` first, each ordered `source,message,first_at,last_at,count` |
 
-`visibility` is `visible`, `obscured`, `not_visible` or `unknown`. `eligibility` is the string `composer_empty` or `hold:<reason>`, where `<reason>` is `candidate`, `interaction`, `unknown`, `geometry`, `observer_unavailable` or `gap`; doctor member rows use the same rendering. `hold:geometry` is an unrecognized screen on a pane below the profile's minimum size (§6.9 Composer geometry and fit). `geometry` is null when the run's profile declares no composer geometry, and otherwise has ordered keys `rows,columns,min_rows,min_columns,below_minimum`: the live PTY size, the profile minimums and `rows < min_rows || columns < min_columns`, a health reply contradicting which is a failed probe. `below_minimum` follows the live size, so it clears when the pane grows. `degraded` is a boolean, and `diagnostic` is the observation failure code, `sink_unavailable` while the event writer is degraded, or null; it is non-null whenever `degraded`, and a health reply that is `degraded` without it is a failed probe. `writer_diagnostic` is the event writer's sanitized failure text, non-null only when `degraded`, and `gap_open_since` is the RFC 3339 start of a pending observation gap, non-null only with `hold:gap` and `degraded`. A gap recorded after the native child exits has no pending start, so it reports `hold:gap`, `degraded` and a null `gap_open_since`. `pending_count` and `gap_count` are the runner's uncommitted-transition and observation-gap counters.
+`visibility` is `visible`, `obscured`, `not_visible` or `unknown`. `eligibility` is the string `composer_empty` or `hold:<reason>`, where `<reason>` is `candidate`, `interaction`, `unknown`, `geometry`, `observer_unavailable` or `gap`; doctor member rows use the same rendering. `hold:geometry` is an unrecognized screen on a pane below the backend's minimum size (§6.9 Composer geometry and fit). `geometry` is null when the run's backend has no composer geometry, and otherwise has ordered keys `rows,columns,min_rows,min_columns,below_minimum`: the live PTY size, the backend minimums and `rows < min_rows || columns < min_columns`, a health reply contradicting which is a failed probe. `below_minimum` follows the live size, so it clears when the pane grows. `degraded` is a boolean, and `diagnostic` is the observation failure code, `sink_unavailable` while the event writer is degraded, or null; it is non-null whenever `degraded`, and a health reply that is `degraded` without it is a failed probe. `writer_diagnostic` is the event writer's sanitized failure text, non-null only when `degraded`, and `gap_open_since` is the RFC 3339 start of a pending observation gap, non-null only with `hold:gap` and `degraded`. A gap recorded after the native child exits has no pending start, so it reports `hold:gap`, `degraded` and a null `gap_open_since`. `pending_count` and `gap_count` are the runner's uncommitted-transition and observation-gap counters.
 
 For a recorded run, `member create` and `member show` follow the first line (§ Output shapes, § Member list output) with `Runtime: run=RUN_ID mode=MODE status=STATUS coverage=COVERAGE`. Member show's line appends ` observation=STATE`, followed by ` degraded` when the observation is degraded:
 
@@ -979,8 +978,8 @@ Use §6.4 CLI diagnostic encoding for error streams and prefixes. Input errors u
 | `doctor` | Any check has status `error` and the stdout writer reports success or a broken pipe | `Error: doctor found errors` | 1 |
 | `input reconcile` | The pinned input has no recorded placement (a deregistered member; a deleted fleet's input fails the Director-only guard first), so no live runner can synchronize the receipt; the receipt stays uncertain (§6.9 Durable input receipts and settlement) | `Error: receipt reconciliation requires the member's live runner; the input stays uncertain` | 1 |
 | (runner queue housekeeping) | A queued receipt is no longer `ready`; the runner fences ordinary input (§6.9 Queue housekeeping) | `queued input INPUT_ID changed to STATE outside the runner queue` | — |
-| `member prompt` / `member exec` | Above the plain-input limit and profile framing is `plain`; CAUSE in the command's pre-write error | `the input is N UNIT, above the BACKEND plain-input limit of MAX UNIT, and the BACKEND profile has no bracketed-paste delivery` | 1 |
-| `member prompt` / `member exec` | Above the plain-input limit and profile framing is `bracketed_paste`, but mode 2004 is off; CAUSE in the pre-write error | `the input is N UNIT, above the BACKEND plain-input limit of MAX UNIT, and the native CLI has not enabled bracketed paste` | 1 |
+| `member prompt` / `member exec` | Above the plain-input limit and backend framing is `plain`; CAUSE in the command's pre-write error | `the input is N UNIT, above the BACKEND plain-input limit of MAX UNIT, and the BACKEND profile has no bracketed-paste delivery` | 1 |
+| `member prompt` / `member exec` | Above the plain-input limit and backend framing is `bracketed_paste`, but mode 2004 is off; CAUSE in the pre-write error | `the input is N UNIT, above the BACKEND plain-input limit of MAX UNIT, and the native CLI has not enabled bracketed paste` | 1 |
 | `fleet create` | Missing or unverifiable live launch or recorded pane before naming | §6.3 `fleet create` | 1 |
 | `member create` | A non-default database and a spawn prompt without `{database_url}`, before registration (§6.3 Spawn-prompt substitution) | `Error: the fleet database is not the default; the spawn prompt must include {database_url} so the member passes --database-url` | 1 |
 | `fleet create` | Director window naming, exact name read-back or pane-context verification fails; active uncommitted registration rolls back (§6.5 Backend operations) | The cause and attempted target diagnostics of § `fleet create` | 1 |
@@ -1239,7 +1238,7 @@ After §6.3 validates the line and caller, submit `member prompt` or `member exe
 
 #### Push notifications
 
-Use the recipient's verified chat editor (§6.9 Recipient PTY delivery). Format message and sender IDs as unpadded decimal integers. Select the first line that fits the live editor, framing and profile limits.
+Use the recipient's verified chat editor (§6.9 Recipient PTY delivery). Format message and sender IDs as unpadded decimal integers. Select the first line that fits the live editor, framing and backend limits.
 
 ```text
 [cafleet #MESSAGE_ID from #SENDER_ID] resume your work if something was running | body: BODY
@@ -1299,7 +1298,7 @@ A fleet spreads its member panes across several windows. Every `member create` t
 | Maximum panes per column | 8 |
 | Layout lock wait | 60 seconds |
 
-The constants are fixed; no flag or configuration changes them. A member of backend `b` takes a slot of `slot_rows(b) = max(14, min_rows(b)) + chrome` rows, where `min_rows(b)` is its bundled profile's `composer.geometry.min_rows` (§6.9 Composer geometry and fit), 14 for a backend whose profile declares no composer geometry, and `chrome` is the multiplexer's pane chrome: the tmux pane separator or the herdr pane border. The profile minimum makes delivery degrade safely and is not a placement target, so a slot exceeds the floor only for a profile whose own minimum exceeds it.
+The constants are fixed; no flag or configuration changes them. A member of backend `b` takes a slot of `slot_rows(b) = max(14, min_rows(b)) + chrome` rows, where `min_rows(b)` is its backend minimum editor height (§6.9 Composer geometry and fit), 14 for a backend without composer geometry, and `chrome` is the multiplexer's pane chrome: the tmux pane separator or the herdr pane border. The backend minimum makes delivery degrade safely and is not a placement target, so a slot exceeds the floor only for a backend whose minimum exceeds it.
 
 A column of a window whose live height is `H` rows, holding members of backends `B`, admits a member of backend `b` when `count(B) + 1 ≤ 8` and `floor(H / (count(B) + 1)) ≥ max(slot_rows(b), max over B of slot_rows)`. `H` is the tmux `#{window_height}`, which excludes the status line, or the herdr `layout.area.height`. A herdr tab's layout height is the size every pane takes once the tab renders, even while a background tab keeps the PTY size it was last rendered at; delivery reads each pane's live PTY size (§6.9 Composer geometry and fit), so a stale background PTY never affects admission. The Director window's right column is skipped when it admits none. An overflow column always admits its first member, so a new overflow window always makes progress. With every slot at the floor, a tmux window of 60 rows admits 4 members per column.
 
@@ -1465,7 +1464,7 @@ spawn or a delete.
 
 ### 6.6 Receiving and pane input
 
-A member runner services only its own inbox. A live bound Director with a matching launch profile services the Director inbox even with no live members.
+A member runner services only its own inbox. A live bound Director with verified PTY delivery services the Director inbox even with no live members.
 
 Interpret previews under §6.5 Push notifications. Use §6.3 `message show` to recover a body by ID.
 
@@ -1473,19 +1472,25 @@ Interpret previews under §6.5 Push notifications. Use §6.3 `message show` to r
 
 #### Registry resolution
 
-Resolve the backend by exact token in registry order: `claude`, `codex`, `opencode`. These tokens are executable names, CLI values and stored `member_placements.coding_agent` values. Default setup, doctor and runtime profile selection use the same registry order. An unrecognized stored token fails with `invalid stored value for member_placements.coding_agent: VALUE`, exit 1.
+Resolve the backend by exact token in registry order: `claude`, `codex`, `opencode`. These tokens are executable names, CLI values and stored `member_placements.coding_agent` values. Default setup, doctor and runtime backend selection use the same registry order. An unrecognized stored token fails with `invalid stored value for member_placements.coding_agent: VALUE`, exit 1.
 
 #### Role requirements
 
 A Director backend qualifies when it supplies both goal lifecycle controls and verified PTY delivery. Determine each capability independently.
 
-A Member backend qualifies when it has a runner-compatible PTY lifecycle, a declaration of detection coverage and a default launch mode classified as `auto` or `manual`. The bundled profile must detect every approval form that the default mode can render within the profile's documented layout limits and provide a request-bound allow and deny answer for each. A default mode with no approval form satisfies the approval requirement without request rules. An approval form blocks the member on a native permission decision. Questions and startup dialogs are separate interaction classes. A form outside the matching layouts, such as a clipped operation or a pane below the rule's minimum size, requires a manual answer on the original native surface.
+A Member backend qualifies when it has a runner-compatible PTY lifecycle, a declaration of detection coverage and a default launch mode classified as `auto` or `manual`. The backend must detect every approval form that the default mode can render within the documented layout limits and provide a request-bound allow and deny answer for each. A default mode with no approval form satisfies the approval requirement without request rules. An approval form blocks the member on a native permission decision. Questions and startup dialogs are separate interaction classes. A form outside the matching layouts, such as a clipped operation or a pane below the rule's minimum size, requires a manual answer on the original native surface.
 
-A backend's eligibility describes supported roles. Per-run coverage and delivery depend on the loaded profile, host state and geometry. If a Member backend launches without its profile, record `coverage=unknown`. Optional detection, composer and answer capabilities are declared independently. Use §6.9 Delivery method and interaction priority for ordinary input when a capability is absent. Use §6.9 Request-bound permission responses for a detected request with an applicable answer plan.
+A backend's eligibility describes supported roles. Per-run coverage follows the backend's detection capability. Delivery also depends on host state and geometry. A backend without detection records `coverage=unknown`. Optional detection, composer and answer capabilities are declared independently. Use §6.9 Delivery method and interaction priority for ordinary input when a capability is absent. Use §6.9 Request-bound permission responses for a detected request with an applicable answer plan.
 
 ##### PTY delivery requirement
 
-Register the running session through §6.3 `fleet create` using the frontend and exact native version declared in the backend's `director_pty` capability in `assets/profiles/<backend>.json`. Apply §6.9 Director PTY capability to select the capability and §6.9 Recipient PTY delivery to decide when the bound wrapper can type. A bound Director can receive outstanding messages after the last ordinary member exits.
+Register the running session through §6.3 `fleet create`. Verify the live PTY child's executable identity against the resolved backend executable and probe that executable's native version. Require an exact match of the parsed native version and the frontend's live editor behavior. Apply §6.9 Director PTY capability before binding delivery and §6.9 Recipient PTY delivery to decide when the bound wrapper can type. A bound Director can receive outstanding messages after the last ordinary member exits. Launch is independent of these registration checks.
+
+| Backend | Supported Director frontend | Exact native version |
+|---|---|---|
+| `claude` | Claude Code, `claude` (`claude`) | `2.1.337` |
+| `codex` | Codex, `codex --no-daemon` (`codex_no_daemon`) | `0.177.3` |
+| `opencode` | OpenCode, `opencode mini --standalone` (`opencode_mini_standalone`) | `2.4.5` |
 
 ##### Goal requirement
 
@@ -1499,7 +1504,7 @@ Use native goal lifecycle controls when available. An extension qualifies when i
 | `codex` | yes | Native thread goal and lifecycle tools | yes |
 | `opencode` | yes | CAFleet goal extension in `opencode mini --standalone`, requiring OpenCode 2.2.0 or later | yes |
 
-Select the available Director preview frontend and exact version from `director_pty` as defined above. Claude background work can defer native goal evaluation. Codex goal accounting can be subject to a native token budget.
+Select the Director preview frontend and exact version under § PTY delivery requirement. Claude background work can defer native goal evaluation. Codex goal accounting can be subject to a native token budget.
 
 #### Shared-server signatures
 
@@ -1559,7 +1564,7 @@ CAFleet names panes independently of the native application (§6.5 Window and pa
 
 #### Claude permission posture
 
-Native directory consent, when requested, precedes readiness. In `auto`, an allowed call can run directly and other calls are reviewed by the native classifier, subject to applicable asks, denies, managed restrictions and blocking `PreToolUse` hooks. `allowManagedPermissionRulesOnly` makes the host disregard the spawn-time allow rule. If automatic review is unavailable, the host can show native forms. Apply the bundled profile's question and permission handling in §6.9. Explicit `dontAsk` permits built-in read-only commands, in-scope reads and allowed calls and denies other calls, including asks. Protected native paths remain protected by the host.
+Native directory consent, when requested, precedes readiness. In `auto`, an allowed call can run directly and other calls are reviewed by the native classifier, subject to applicable asks, denies, managed restrictions and blocking `PreToolUse` hooks. `allowManagedPermissionRulesOnly` makes the host disregard the spawn-time allow rule. If automatic review is unavailable, the host can show native forms. Apply the backend's question and permission handling in §6.9. Explicit `dontAsk` permits built-in read-only commands, in-scope reads and allowed calls and denies other calls, including asks. Protected native paths remain protected by the host.
 
 Claude's spawn rule covers member broker commands. The runner command guard applies independently (§6.3). Directors can set native ask rules for `Bash(cafleet member prompt *)`, `Bash(cafleet member exec *)` and `Bash(cafleet member press *)` alongside individual broker allow prefixes (`Bash(cafleet message send *)` and `Bash(cafleet message show *)`). Ask takes precedence over allow. An `Edit` or `Write` setting applies to sessions loading that settings file. A read rule for relocated skills scopes its path to `<CLAUDE_CONFIG_DIR>/skills/**`.
 
@@ -1581,7 +1586,7 @@ Under `cafleet-ask`, unmatched shell commands open a request on the original nat
 
 #### Native suggestions
 
-A native suggestion is painted guidance outside the editable buffer. Read the suggestion style from the selected profile. For whole-editor admission and text extraction, apply §6.9 Whole-editor inspection and §6.9 Composer-text extraction, including the editable region, painted width, styles, cursor, wrapped rows and mode. A fully native-styled suggestion can be omitted from the editor payload. Preserve user text and mixed-style suffixes even when the cursor has returned to the prompt. The OpenCode empty-composer rules require the normal agent footer; shell mode displays `esc normal`. The local rule matcher and its style predicate are defined by §6.9 Detection algorithm.
+A native suggestion is painted guidance outside the editable buffer. Use the backend's suggestion style. For whole-editor admission and text extraction, apply §6.9 Whole-editor inspection and §6.9 Composer-text extraction, including the editable region, painted width, styles, cursor, wrapped rows and mode. A fully native-styled suggestion can be omitted from the editor payload. Preserve user text and mixed-style suffixes even when the cursor has returned to the prompt. The OpenCode empty-composer rules require the normal agent footer; shell mode displays `esc normal`. The local rule matcher and its style predicate are defined by §6.9 Detection algorithm.
 
 #### Director extensions
 
@@ -1648,7 +1653,7 @@ Use the table's backend and mode order for §6.3 Help text and catalog iteration
 | `auto` | Native automatic review or a fixed allow/deny policy: a command the policy does not settle goes to the automatic reviewer, or is allowed or denied without a native prompt. An `auto` mode may still raise an approval prompt when its reviewer escalates. |
 | `manual` | Native interactive approval: the backend asks a human on its native surface for operations its rules do not settle. |
 
-Claude `dontAsk` denies tools that are not pre-approved without prompting, Claude `bypassPermissions` allows without prompting, and Codex `never` returns failures without asking, so each is a fixed policy. Claude `acceptEdits` and `plan` still prompt. When an approval prompt that the run's bundled profile covers appears in a member pane, the runner reports it as `interaction_opened`, and the Director answers it with a single-request allow or deny through the permission commands (§6.3 Permission commands).
+Claude `dontAsk` denies tools that are not pre-approved without prompting, Claude `bypassPermissions` allows without prompting, and Codex `never` returns failures without asking, so each is a fixed policy. Claude `acceptEdits` and `plan` still prompt. When an approval prompt that the run's backend recognizes appears in a member pane, the runner reports it as `interaction_opened`, and the Director answers it with a single-request allow or deny through the permission commands (§6.3 Permission commands).
 
 Apply the registry to every native version. Preserve the requested spelling of a Claude mode, including `manual` and `default`. Codex `on-request` and `never` inherit the user's configuration, including `approvals_reviewer`. OpenCode presets follow §6.7 opencode preset. Route refused operations to the Director (§ Director consumption and continuation).
 
@@ -1662,9 +1667,9 @@ Record the supplied mode as `requested_mode` with `mode_source=explicit`, even w
 | Omitted Codex | `null` | `approve-for-me` | `default` | `["--approve-for-me"]` |
 | Explicit Codex `never` | `never` | `never` | `explicit` | `["--ask-for-approval","never","--sandbox","workspace-write"]` |
 
-An installed version, argv or the backend's bundled profile alone proves no effective authorization decision.
+An installed version, argv or the backend definition alone proves no effective authorization decision.
 
-Launch is independent of every profile capability; detection, composer, submission and answer capabilities resolve independently through the backend's bundled profile (§ Bundled profiles and native screen fixtures), and answer profiles declare each semantic decision independently. A bundled tested answer declaration rests on measured single-request answer stages. Unverified components remain unknown or unsupported. A backend without a bundled profile yields `coverage=unknown` and an initial coverage notification; it still permits manual terminal operation, records the selected mode and delivers ordinary programmatic input through delivery fallback, and automatic/fixed policies remain useful where screen detection is unknown. The `cafleet` OpenCode preset's returned denials continue through member evidence routing; returned tool responses are observable only when the native terminal exposes them.
+Launch is independent of the terminal capabilities (§ Backend terminal behavior). A backend without detection yields `coverage=unknown` and an initial coverage notification. The runner records the selected mode, permits manual terminal input and selects delivery fallback for an operation without a plan. The `cafleet` OpenCode preset's returned denials continue through member evidence routing; returned tool responses are observable only when the native terminal exposes them.
 
 ##### Native executable resolution
 
@@ -1688,7 +1693,7 @@ The probe yields a version only when it exits with status `0` and the first stdo
 | `v2.1.4 2.1.5` | Probe failure: several version tokens |
 | `tool 2.1` | Probe failure: no version token |
 
-A probe that fails a rule above, cannot start, times out or prints non-UTF-8 output records `native_version` null, and creation continues with the backend's bundled profile and its coverage. The command writes one stderr line, `Warning: native version unavailable for BACKEND: CAUSE.`, and leaves its stdout text and JSON unchanged. `CAUSE` is `<backend> --version <detail>`:
+A probe that fails a rule above, cannot start, times out or prints non-UTF-8 output records `native_version` null, and creation continues with the backend's terminal behavior and its coverage. The command writes one stderr line, `Warning: native version unavailable for BACKEND: CAUSE.`, and leaves its stdout text and JSON unchanged. `CAUSE` is `<backend> --version <detail>`:
 
 | Failure | `<detail>` |
 |---|---|
@@ -1704,28 +1709,164 @@ A probe that fails a rule above, cannot start, times out or prints non-UTF-8 out
 
 `<status>` is the operating system's exit-status description, implementation-defined.
 
-##### Bundled profiles and native screen fixtures
+##### Backend terminal behavior
 
-Discover the profile for each registered backend at `assets/profiles/<backend>.json`. Interpret one file per backend, with exactly these required top-level fields:
+Select member behavior by backend alone and retain native version as evidence. The runner uses the same detection coverage at launch, observation initialization and recovery, including after a failed probe. Record `coverage=tested` when the backend defines detection, and `coverage=unknown` otherwise. Historical reads preserve recorded coverage. Recovery reports a recorded `tested` coverage whose backend currently lacks detection.
 
-| Field | Requirement |
-|---|---|
-| `schema_version` | Integer `1` |
-| `backend` | The backend named by the file |
-| `profile` | Object with exactly `rules` and `capabilities` |
-| `screens` | Required value whose contents only bundled conformance reads (§9.3 Detection conformance) |
+Detection, editor verification, submission and answers are independent capabilities. An unfamiliar screen can yield `unknown` or `unknown_interaction`. An answer requires a fresh matching request and the gates below. Manual operation remains available, and an operation with no submission plan uses § Delivery method and interaction priority. Director delivery additionally requires the exact frontend version and live editor verification specified by §6.7 PTY delivery requirement. Required behavior definitions are invariants.
 
-Read priorities, patterns, captures, literal bytes, stages, geometry and limits from the matching file. Execute them according to the rules below. Catalog objects use their listed keys and types. Optional keys use the stated absence defaults. Accept explicit null only where the field permits it. At run time, leave the contents of `screens` and every `fixture_ids` value unread. Bundled conformance validates their schemas, citations and replay, including screens with no citations.
+The tables give raw observation tests. Apply § Whole-editor inspection for native layout and mode validation and § Detection algorithm for unique matches and conflicts. Regions and candidate matchers consume logical lines unless marked **region**. Read each region bound as opening pattern → closing pattern. The markers **opening boundary** and **closing boundary** in the matcher column refer to that row's region patterns. Every listed matcher is required. In patterns, expand `⟨S⟩` to the Unicode White_Space class `[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]`, `⟨N⟩` to its negation, and `⟨NBSP⟩` to `\x{a0}`. Capture `operation` as the request operation and `label` as the associated choice text. Only composer observations carry verified noninteraction, subject to the whole-editor guards.
 
-Select the member profile by backend alone. The runner pins it for its lifetime. The member's native version is recorded metadata. Apply the exact version selector only to Director delivery (§ Director PTY capability). Establish `coverage=tested` when the member backend's profile declares detection and `coverage=unknown` otherwise. Check this relationship during creation and observer initialization. Historical reads preserve the recorded coverage. Recovery reports a recorded `tested` coverage whose backend currently lacks bundled detection.
+###### Claude observations and answers
 
-Resolve detection, composer inspection, submission plans and answer plans independently. An unfamiliar screen can yield `unknown` or `unknown_interaction`; an answer requires a fresh matching request and the chosen answer plan's gates. An unknown backend profile still permits manual terminal operation and ordinary delivery fallback (§ Delivery method and interaction priority).
+Interaction regions read sidebar-clipped lines using `│` (§ Diff sidebar clipping). Composer regions read the original viewport. Both screen modes qualify.
 
-Retain native row breaks and spacing through operation extraction. For Claude, keep a boxed operation's `│ ` gutter after removing the declared row margin. For OpenCode, require the selected rule's fully visible command box, choice row and control anchors. A clipped box, broken choice layout, or continuation row outside the operation pattern supplies no executable request. A resize that changes the operation's displayed rows changes its semantic fingerprint. A focus or rule change can invalidate a token within the same episode. An OpenCode rejection continuation authorizes its next stage only when the named continuation rule verifies the empty reason field. Human typing revokes the in-flight authority even if its text equals the displayed placeholder.
+| Repeated pattern | Expression |
+| --- | --- |
+| Bash heading | `^ Bash command(?:⟨S⟩+[0-9]+ of [0-9]+)?⟨S⟩*$` |
+| permission footer | `^ Esc to cancel · Tab to amend⟨S⟩*$` |
+| operation box | `(?m)^╌{3,}\n(?P<operation> [^\n]+(?:\n [^\n]+)*)\n╌{3,}$` |
+| question | `^ Do you want to proceed\?⟨S⟩*$` |
+| focus marker | `^ ❯ [1-9]\. ` |
+| allow label | `^ [❯ ] 1\. (?P<label>Yes)⟨S⟩*$` |
+| chat prompt | `^❯⟨NBSP⟩` |
+| deny label | `^ [❯ ] 3\. (?P<label>No)⟨S⟩*$` |
+| pending question notice | `^Claude has a question for you — it shows once you send or clear what you're typing\.⟨S⟩*$` |
+| question tab heading | <code>^(?: &#124;←⟨S⟩+)[☐☒✔]⟨S⟩⟨N⟩</code> |
+
+| Rule ID | Observation and priority | Region bounds | Limit and cursor | Required matches |
+| --- | --- | --- | --- | --- |
+| `claude-bash-permission` | `permission_request`, 100 | Bash heading → permission footer | 24 rows, `inside` | `heading` **opening boundary**<br>`operation` **region** operation box<br>`approval` `^ This command requires approval⟨S⟩*$`<br>`question` question<br>`focus` focus marker<br>`allow` allow label<br>`deny` `^ [❯ ] 4\. (?P<label>No)⟨S⟩*$` |
+| `claude-auto-ask-permission` | `permission_request`, 100 | Bash heading → permission footer | 24 rows, `inside` | `heading` **opening boundary**<br>`operation` **region** operation box<br>`ask_rule` `^ │ Ask rule ⟨N⟩`<br>`auto_hint` `^ /permissions to let auto mode decide⟨S⟩*$`<br>`question` question<br>`focus` focus marker<br>`allow` allow label<br>`deny` `^ [❯ ] 2\. (?P<label>No)⟨S⟩*$` |
+| `claude-bash-permission-auto-tip` | `permission_request`, 100 | Bash heading → permission footer | 24 rows, `inside` | `heading` **opening boundary**<br>`operation` **region** operation box<br>`question` question<br>`focus` focus marker<br>`allow` allow label<br>`access` `^ [❯ ] 2\. Yes, and always allow access to ⟨N⟩.* from this project⟨S⟩*$`<br>`switch` `^ [❯ ] 3\. Yes, and switch to auto mode · auto mode handles these prompts for you⟨S⟩*$`<br>`deny` `^ [❯ ] 4\. (?P<label>No)⟨S⟩*$` |
+| `claude-read-outside-permission` | `permission_request`, 100 | `^ Read outside the working directories⟨S⟩*$` → permission footer | 24 rows, `inside` | `heading` **opening boundary**<br>`operation` **region** operation box<br>`question` `^ Allow this read outside the working directories\?⟨S⟩*$`<br>`focus` focus marker<br>`keep_allowing` `^ [❯ ] 1\. Yes, and keep allowing any reads outside the working directories⟨S⟩*$`<br>`block_from_now` `^ [❯ ] 2\. No, and block reads outside the working directories from now on⟨S⟩*$`<br>`deny` `^ [❯ ] 3\. (?P<label>No, and ask again next time)⟨S⟩*$`<br>`allow` `^ [❯ ] 4\. (?P<label>Yes, but ask again next time)⟨S⟩*$` |
+| `claude-bash-permission-no-tip` | `permission_request`, 100 | Bash heading → permission footer | 24 rows, `inside` | `heading` **opening boundary**<br>`operation` **region** operation box<br>`question` question<br>`focus` focus marker<br>`allow` allow label<br>`remember` <code>^ [❯ ] 2\. Yes, and (?:always allow access to ⟨N⟩.* from this project&#124;don’t ask again for: ⟨N⟩.*)⟨S⟩*$</code><br>`deny` deny label |
+| `claude-read-file-permission` | `permission_request`, 100 | `^ Read file(?:⟨S⟩+[0-9]+ of [0-9]+)?⟨S⟩*$` → permission footer | 24 rows, `inside` | `heading` **opening boundary**<br>`operation` **region** operation box<br>`question` question<br>`focus` focus marker<br>`allow` allow label<br>`remember` `^ [❯ ] 2\. Yes, allow reading from ⟨N⟩`<br>`deny` deny label |
+| `claude-edit-file-permission` | `permission_request`, 100 | `^ Edit file(?:⟨S⟩+[0-9]+ of [0-9]+)?⟨S⟩*$` → permission footer | 24 rows, `inside` | `heading` **opening boundary**<br>`operation` **region** `(?m)^ Edit file(?:⟨S⟩+[0-9]+ of [0-9]+)?⟨S⟩*\n (?P<operation>[^\n]*⟨N⟩)⟨S⟩*\n╌{3,}$`<br>`question` `^ Do you want to make this edit to ⟨N⟩.*\?⟨S⟩*$`<br>`focus` focus marker<br>`allow` allow label<br>`remember` `^ [❯ ] 2\. Yes, and switch to accept edits ⟨N⟩`<br>`deny` deny label |
+| `claude-create-file-permission` | `permission_request`, 100 | `^ Create file(?:⟨S⟩+[0-9]+ of [0-9]+)?⟨S⟩*$` → permission footer | 24 rows, `inside` | `heading` **opening boundary**<br>`operation` **region** `(?m)^ Create file(?:⟨S⟩+[0-9]+ of [0-9]+)?⟨S⟩*\n (?P<operation>[^\n]*⟨N⟩)⟨S⟩*\n╌{3,}$`<br>`question` `^ Do you want to create ⟨N⟩.*\?⟨S⟩*$`<br>`focus` focus marker<br>`allow` allow label<br>`remember` `^ [❯ ] 2\. Yes, and switch to accept edits ⟨N⟩`<br>`deny` deny label |
+| `claude-auto-startup` | `question`, 100 | `^  Teach auto mode about your environment\?⟨S⟩*$` → `^  Enter to confirm · Esc to cancel⟨S⟩*$` | 14 rows, `inside` | `heading` **opening boundary**<br>`focus` `^  ❯ [1-9]\. `<br>`yes` `^  [❯ ] 1\. Yes⟨S⟩*$`<br>`not_now` `^  [❯ ] 2\. (?P<label>Not now)⟨S⟩*$`<br>`dont_show` `^  [❯ ] 3\. (?P<label>Don't show again)⟨S⟩*$`<br>`footer` **closing boundary** |
+| `claude-auto-env-setup-wizard` | `question`, 100 | `^   Teach auto mode about your environment\?⟨S⟩*$` → `^   ←/→ to change · Enter to continue · Esc to cancel⟨S⟩*$` | 14 rows, `inside` | `heading` **opening boundary**<br>`focus` `^   ❯ ⟨N⟩`<br>`footer` **closing boundary** |
+| `claude-auto-default-nudge` | `question`, 100 | `^ Make auto mode your default permission mode\?⟨S⟩*$` → <code>^   (?:❯ &#124;  )No, keep ⟨N⟩.*$</code> | 10 rows, `inside` | `heading` **opening boundary**<br>`focus` `^   ❯ ⟨N⟩`<br>`accept` <code>^   (?:❯ &#124;  )(?P&lt;label&gt;Yes, set auto mode as my default permission mode)⟨S⟩*$</code><br>`decline` <code>^   (?:❯ &#124;  )(?P&lt;label&gt;No, keep ⟨N⟩.*?)⟨S⟩*$</code> |
+| `claude-question-pending-notice` | `question`, 100 | pending question notice → same | 1 row, `any` | `notice` **opening boundary** |
+| `claude-ask-user-question` | `question`, 100 | question tab heading → `^Enter to select · (?:[^·]+ · )+Esc to cancel⟨S⟩*$` | 60 rows, `any` | `heading` **opening boundary**<br>`chat` <code>^(?:❯ &#124;  )[1-9]\. Chat about this⟨S⟩*$</code><br>`footer` **closing boundary** |
+| `claude-ask-user-question-review` | `question`, 100 | question tab heading → <code>^(?:❯ &#124;  )[1-9]\. Cancel⟨S⟩*$</code> | 60 rows, `any` | `heading` **opening boundary**<br>`review` `^Review your answers⟨S⟩*$`<br>`submit` <code>^(?:❯ &#124;  )[1-9]\. Submit answers⟨S⟩*$</code><br>`cancel` **closing boundary** |
+
+| Rule ID | Observation and priority | Region bounds | Limit and cursor | Required matches |
+| --- | --- | --- | --- | --- |
+| `claude-idle-composer` | `composer_empty`, 50 | chat prompt → same | 1 row, `at_end` | `prompt` `^❯⟨NBSP⟩ *$` |
+| `claude-suggestion-composer` | `composer_empty`, 50 | chat prompt → same | 1 row, `after_prompt` | `prompt` **opening boundary** |
+| `claude-composer-text` | `composer_text`, 40 | <code>^(?:[❯!]⟨NBSP⟩&#124;─+ ↑ [0-9]+ more ─)</code> → `^─+$` | 60 rows, `inside` | `prompt` **opening boundary** |
+
+| Rule ID | Extraction, frame or style evidence |
+| --- | --- |
+| `claude-bash-permission` | Operation from `operation`. Normalize with 1 ASCII space of margin on all rows.<br>Single-request choices in order `allow-once` from `allow`, `deny-once` from `deny`. |
+| `claude-suggestion-composer` | Suggestion cells carry the faint flag. |
+| `claude-auto-ask-permission` | Operation from `operation`. Normalize with 1 ASCII space of margin on all rows.<br>Single-request choices in order `allow-once` from `allow`, `deny-once` from `deny`. |
+| `claude-bash-permission-auto-tip` | Operation from `operation`. Normalize with 1 ASCII space of margin on all rows.<br>Single-request choices in order `allow-once` from `allow`, `deny-once` from `deny`. |
+| `claude-read-outside-permission` | Operation from `operation`. Normalize with 1 ASCII space of margin on all rows.<br>Single-request choices in order `allow-once` from `allow`, `deny-once` from `deny`. |
+| `claude-bash-permission-no-tip` | Operation from `operation`. Normalize with 1 ASCII space of margin on all rows.<br>Single-request choices in order `allow-once` from `allow`, `deny-once` from `deny`. |
+| `claude-read-file-permission` | Operation from `operation`. Normalize with 1 ASCII space of margin on all rows.<br>Single-request choices in order `allow-once` from `allow`, `deny-once` from `deny`. |
+| `claude-edit-file-permission` | Operation from `operation`.<br>Single-request choices in order `allow-once` from `allow`, `deny-once` from `deny`. |
+| `claude-create-file-permission` | Operation from `operation`.<br>Single-request choices in order `allow-once` from `allow`, `deny-once` from `deny`. |
+| `claude-auto-startup` | Persistent choices in order `not-now` from `not_now`, `dont-show-again` from `dont_show`. |
+| `claude-auto-default-nudge` | Persistent choices in order `accept` from `accept`, `decline` from `decline`.<br>Reject on chat prompt. |
+| `claude-question-pending-notice` | Require chat prompt, reject on `^  Showing detailed transcript · ctrl\+o to toggle`. |
+| `claude-ask-user-question` | Reject on chat prompt or `^  Showing detailed transcript · ctrl\+o to toggle`. |
+| `claude-ask-user-question-review` | Reject on chat prompt or `^  Showing detailed transcript · ctrl\+o to toggle`. |
+| `claude-composer-text` | Scroll indicator `^─+ ↑ [0-9]+ more ─.*$`. |
+
+Only `claude-auto-default-nudge` resolves focus by marker. The other Claude answer forms have no focus gate.
+
+| Request rule ID | Answer rule ID | Action and choice | Ordered stages in hex and gate |
+| --- | --- | --- | --- |
+| `claude-bash-permission` | `claude-bash-allow-digit` | allow `allow-once` | `31` |
+| `claude-bash-permission` | `claude-bash-deny-digit` | deny `deny-once` | `34` |
+| `claude-auto-ask-permission` | `claude-auto-ask-allow-digit` | allow `allow-once` | `31` |
+| `claude-auto-ask-permission` | `claude-auto-ask-deny-digit` | deny `deny-once` | `32` |
+| `claude-bash-permission-auto-tip` | `claude-bash-auto-tip-allow-digit` | allow `allow-once` | `31` |
+| `claude-bash-permission-auto-tip` | `claude-bash-auto-tip-deny-digit` | deny `deny-once` | `34` |
+| `claude-read-outside-permission` | `claude-read-outside-allow-digit` | allow `allow-once` | `34` |
+| `claude-read-outside-permission` | `claude-read-outside-deny-digit` | deny `deny-once` | `33` |
+| `claude-read-file-permission` | `claude-read-file-allow-digit` | allow `allow-once` | `31` |
+| `claude-read-file-permission` | `claude-read-file-deny-digit` | deny `deny-once` | `33` |
+| `claude-edit-file-permission` | `claude-edit-file-allow-digit` | allow `allow-once` | `31` |
+| `claude-edit-file-permission` | `claude-edit-file-deny-digit` | deny `deny-once` | `33` |
+| `claude-create-file-permission` | `claude-create-file-allow-digit` | allow `allow-once` | `31` |
+| `claude-create-file-permission` | `claude-create-file-deny-digit` | deny `deny-once` | `33` |
+| `claude-bash-permission-no-tip` | `claude-bash-no-tip-allow-digit` | allow `allow-once` | `31` |
+| `claude-bash-permission-no-tip` | `claude-bash-no-tip-deny-digit` | deny `deny-once` | `33` |
+| `claude-auto-default-nudge` | `claude-auto-default-decline` | choice `decline` | `0e` at `accept` focus, `0d` at `decline` focus |
+| `claude-auto-startup` | `claude-auto-env-setup-not-now-digit` | choice `not-now` | `32` |
+| `claude-auto-startup` | `claude-auto-env-setup-dont-show-again-digit` | choice `dont-show-again` | `33` |
+
+###### Codex observations and answers
+
+All raw regions read the original viewport and require alternate screen when mode is known.
+
+The Codex chat prompt pattern is `^› `.
+
+| Rule ID | Observation and priority | Region bounds | Limit and cursor | Required matches |
+| --- | --- | --- | --- | --- |
+| `codex-exec-approval` | `permission_request`, 100 | `^  Would you like to run the following command\?⟨S⟩*$` → `^  Press enter to confirm or esc to cancel⟨S⟩*$` | 24 rows, `inside` | `heading` **opening boundary**<br>`environment` `^  Environment: ⟨N⟩+⟨S⟩*$`<br>`reason` `^  Reason: ⟨N⟩`<br>`operation` `^  \$ (?P<operation>⟨N⟩.*?)⟨S⟩*$`<br>`focus` `^› [1-9]\. `<br>`allow` `^[› ] 1\. (?P<label>Yes, proceed) \(y\)⟨S⟩*$`<br>`deny` `^[› ] 3\. (?P<label>No, and tell Codex what to do differently) \(esc\)⟨S⟩*$` |
+
+| Rule ID | Observation and priority | Region bounds | Limit and cursor | Required matches |
+| --- | --- | --- | --- | --- |
+| `codex-idle-composer` | `composer_empty`, 50 | Codex chat prompt → same | 1 row, `at_end` | `prompt` `^›  *$` |
+| `codex-suggestion-composer` | `composer_empty`, 50 | Codex chat prompt → same | 1 row, `after_prompt` | `prompt` **opening boundary** |
+| `codex-composer-text` | `composer_text`, 40 | `^[›!] ` → `^ *$` | 40 rows, `inside` | `prompt` **opening boundary** |
+
+| Rule ID | Extraction, frame or style evidence |
+| --- | --- |
+| `codex-exec-approval` | Operation from `operation`.<br>Single-request choices in order `allow-once` from `allow`, `deny-once` from `deny`. |
+| `codex-suggestion-composer` | Suggestion cells carry the faint flag. |
+| `codex-composer-text` | Scroll indicator ` *[↑↓]$`. |
+
+| Request rule ID | Answer rule ID | Action and choice | Ordered stages in hex and gate |
+| --- | --- | --- | --- |
+| `codex-exec-approval` | `codex-exec-allow-y` | allow `allow-once` | `79` |
+| `codex-exec-approval` | `codex-exec-deny-digit` | deny `deny-once` | `33` |
+
+###### OpenCode observations and answers
+
+All raw regions read the original viewport and require primary screen when mode is known. The measured compact permission flow requires a fully painted layout at widths of at least 36 columns. Its command box still has to fit and match.
+
+The OpenCode chat gutter pattern is `^┃ `.
+
+| Rule ID | Observation and priority | Region bounds | Limit and cursor | Required matches |
+| --- | --- | --- | --- | --- |
+| `opencode-shell-permission` | `permission_request`, 100 | `^  △ Permission required⟨S⟩*$` → `  ⇆ select  enter confirm  esc reject⟨S⟩*$` | 24 rows, `any` | `heading` **opening boundary**<br>`shell` <code>^   # Shell command(?:⟨S⟩&#124;$)</code><br>`operation` **region** `(?m)^  \$ (?P<operation>⟨N⟩[^\n]*(?:\n  ⟨N⟩[^\n]*)*)(?:\n *(?:█ *)?)*\n   Allow once   `<br>`unclipped` **region** `(?m)^   # Shell command +█ *\n(?: *█ *\n)*  \$ [^\n]*█ *(?:\n  ⟨N⟩[^\n]*█ *)*(?:\n *(?:█ *)?)*\n   Allow once   `<br>`controls` **region** <code>(?m)^   Allow once   (?:Always allow   )?Reject(?: +⇆ select  enter confirm  esc reject *&#124; *(?:\n *)*\n  ⇆ select  enter confirm  esc reject *)\z</code><br>`focus` `^   Allow once   (?:Always allow   )?Reject(?: +⇆ select  enter confirm  esc reject)?⟨S⟩*$`<br>`allow` `^   (?P<label>Allow once)   `<br>`deny` <code>(?:Allow once&#124;Always allow)   (?P&lt;label&gt;Reject)(?: &#124;$)</code> |
+| `opencode-reject-reason` | `permission_continuation`, 100 | `^  △ Reject permission⟨S⟩*$` → `  enter confirm  esc cancel⟨S⟩*$` | 24 rows, `any` | `heading` **opening boundary**<br>`empty_reason` **region** <code>(?m)^  △ Reject permission *(?:\n *)*\n  Tell OpenCode what to do differently *(?:\n *)*\n  Tell OpenCode what to do differently(?: {2,}enter confirm  esc cancel *&#124; *(?:\n *)*\n  enter confirm  esc cancel *)\z</code> |
+| `opencode-shell-permission-compact` | `permission_request`, 100 | `^△ Permission required⟨S⟩*$` → `pgup/pgdn scroll⟨S⟩*$` | 24 rows, `any` | `heading` **opening boundary**<br>`shell` <code>^# Shell command(?:⟨S⟩&#124;$)</code><br>`operation` **region** `(?m)^\$ (?P<operation>⟨N⟩[^\n]*(?:\n⟨N⟩[^\n]*)*)(?:\n *(?:█ *)?)*\n Allow once   `<br>`unclipped` **region** `(?m)^# Shell command +█ *\n(?: *█ *\n)*\$ [^\n]*█ *(?:\n⟨N⟩[^\n]*█ *)*(?:\n *(?:█ *)?)*\n Allow once   `<br>`controls` **region** <code>(?m)^ Allow once   (?:Always allow   )?Reject(?: +pgup/pgdn scroll *&#124; *(?:\n *)*\npgup/pgdn scroll *)\z</code><br>`focus` `^ Allow once   (?:Always allow   )?Reject(?: +pgup/pgdn scroll)?⟨S⟩*$`<br>`allow` `^ (?P<label>Allow once)   `<br>`deny` <code>(?:Allow once&#124;Always allow)   (?P&lt;label&gt;Reject)(?: &#124;$)</code> |
+| `opencode-reject-reason-compact` | `permission_continuation`, 100 | `^△ Reject permission⟨S⟩*$` → `^enter reject esc back⟨S⟩*$` | 24 rows, `any` | `heading` **opening boundary**<br>`empty_reason` **region** `(?m)^△ Reject permission *(?:\n *)*\nTell OpenCode what to do differently *(?:\n *)*\nenter reject esc back *\z` |
+
+| Rule ID | Observation and priority | Region bounds | Limit and cursor | Required matches |
+| --- | --- | --- | --- | --- |
+| `opencode-idle-composer` | `composer_empty`, 50 | OpenCode chat gutter → <code>^(?:⟨N⟩ esc (?:interrupt&#124;stop) · )?(?:ctrl\+x q [0-9]+ pending · )?(?:[A-RT-Za-df-z0-9][^·]*&#124;S(?:[^h·][^·]*)?&#124;Sh(?:[^e·][^·]*)?&#124;She(?:[^l·][^·]*)?&#124;Shel(?:[^l·][^·]*)?&#124;Shell[^·]+&#124;e(?:[^s·][^·]*)?&#124;es(?:[^c·][^·]*)?&#124;esc(?:[^ ·][^·]*)?&#124;esc (?:[^n·][^·]*)?&#124;esc n(?:[^o·][^·]*)?&#124;esc no(?:[^r·][^·]*)?&#124;esc nor(?:[^m·][^·]*)?&#124;esc norm(?:[^a·][^·]*)?&#124;esc norma(?:[^l·][^·]*)?&#124;esc normal[^·]+) · </code> | 3 rows, `after_prompt` | `prompt` `^┃  *$` |
+| `opencode-suggestion-composer` | `composer_empty`, 50 | OpenCode chat gutter → <code>^(?:⟨N⟩ esc (?:interrupt&#124;stop) · )?(?:ctrl\+x q [0-9]+ pending · )?(?:[A-RT-Za-df-z0-9][^·]*&#124;S(?:[^h·][^·]*)?&#124;Sh(?:[^e·][^·]*)?&#124;She(?:[^l·][^·]*)?&#124;Shel(?:[^l·][^·]*)?&#124;Shell[^·]+&#124;e(?:[^s·][^·]*)?&#124;es(?:[^c·][^·]*)?&#124;esc(?:[^ ·][^·]*)?&#124;esc (?:[^n·][^·]*)?&#124;esc n(?:[^o·][^·]*)?&#124;esc no(?:[^r·][^·]*)?&#124;esc nor(?:[^m·][^·]*)?&#124;esc norm(?:[^a·][^·]*)?&#124;esc norma(?:[^l·][^·]*)?&#124;esc normal[^·]+) · </code> | 3 rows, `after_prompt` | `prompt` **opening boundary** |
+| `opencode-composer-text` | `composer_text`, 40 | `^(?:[^┃].*)?$` → <code>^(?:[^┃]&#124;$)</code> | 40 rows, `inside` | `composer` **region** `\A[^\n]*\n┃ ` |
+
+| Rule ID | Extraction, frame or style evidence |
+| --- | --- |
+| `opencode-shell-permission` | Operation from `operation`. Normalize with trailer `█` and 2 ASCII spaces of margin on continuation rows.<br>Single-request choices in order `allow-once` from `allow`, `deny-once` from `deny`. |
+| `opencode-reject-reason` | Continues `opencode-shell-permission` for `deny-once`. |
+| `opencode-shell-permission-compact` | Operation from `operation`. Normalize with trailer `█`.<br>Single-request choices in order `allow-once` from `allow`, `deny-once` from `deny`. |
+| `opencode-reject-reason-compact` | Continues `opencode-shell-permission-compact` for `deny-once`. |
+| `opencode-suggestion-composer` | Suggestion cells carry foreground RGB (128, 128, 128). |
+
+Both permission forms resolve `focus` by background. Only their corresponding empty rejection screens qualify for continuation.
+
+| Request rule ID | Answer rule ID | Action and choice | Ordered stages in hex and gate |
+| --- | --- | --- | --- |
+| `opencode-shell-permission` | `opencode-shell-allow-once` | allow `allow-once` | `0d` at `allow-once` focus |
+| `opencode-shell-permission` | `opencode-shell-deny-once` | deny `deny-once` | `68` at `allow-once` focus, `0d` at `deny-once` focus, `0d` on `opencode-reject-reason` |
+| `opencode-shell-permission-compact` | `opencode-shell-compact-allow-once` | allow `allow-once` | `0d` at `allow-once` focus |
+| `opencode-shell-permission-compact` | `opencode-shell-compact-deny-once` | deny `deny-once` | `68` at `allow-once` focus, `0d` at `deny-once` focus, `0d` on `opencode-reject-reason-compact` |
+
+Keep native row breaks and spacing through operation extraction. A resize that changes displayed operation rows changes its semantic fingerprint. A focus or rule change can invalidate a token within the same episode. Human input revokes in-flight authority even when it equals a displayed placeholder.
 
 ###### Whole-editor inspection
 
-Verified member preview, prompt and exec delivery and verified Director previews use one editor inspection per immutable screen snapshot. The source supplies absolute covered physical rows, viewport and painted width, and cursor and screen mode when available. The member uses its backend's native locator independently of Director capability. A verified profile without a supported locator holds with zero bytes. The Director uses its bound PTY viewport. Missing cursor or mode metadata supplies no positional or mode evidence.
+Verified member preview, prompt and exec delivery and verified Director previews use one editor inspection per immutable screen snapshot. The source supplies absolute covered physical rows, viewport and painted width, and cursor and screen mode when available. The member uses its backend's native locator independently of Director capability. A backend with no supported locator holds verified delivery with zero bytes. The Director uses its bound PTY viewport. Missing cursor or mode metadata supplies no positional or mode evidence.
 
 Inspect the same frame for requests, continuations, menus and incompatible mode. These guards take precedence for writes while extraction still supplies evidence about retained text. A menu veto is independent of tracked interaction evidence. A menu alone opens no interaction episode, and only a positively identified ordinary editor supplies composer evidence that can close a tracked request. Preserve request rule identity, fingerprint and match evidence from actual interaction matches. Project a rejected or ambiguous idle match as an unverified hold. Project a verified draft as composer text, with positive noninteraction evidence only in an ordinary editor free of guards.
 
@@ -1737,44 +1878,100 @@ Locate the editable region from native framing, placement, known cursor and mode
 | `opencode_mini` | Expand both ways across the contiguous `┃` edit block, including bare gutters. Require the measured framing gaps and chat footer with relative gutter, separator and key styles. Use the idle rule's three-row bound for local footer evidence and the text rule's bound for the full region. Reserve both framing gaps and the footer in fit. A measured shell footer containing `esc normal`, including its measured preceding `esc interrupt` spinner, qualifies only for pre-submit comparison of a staged member exec. |
 | `codex_editor` | The known screen mode must match the editor selector. Require the styled prompt, measured footer and native boundaries. Preserve the scroll gutter, queue, approvals, menus and mode-specific exec prompt checks. A native queue hint can veto admission while an independently bounded editor above it remains readable for comparison. |
 
+Evaluate menu guards on covered physical rows with trailing U+0020 cells removed. A matching row anywhere in the specified range vetoes input.
+
+| Layout | Menu guard |
+|---|---|
+| `claude_frame` | A row starts with two spaces followed by `←/→ to adjust · ` and ends with `Enter to save · Esc to cancel`. |
+| `opencode_mini` | After trimming whitespace, the title is exactly `Commands` or `Select model`. Its first cell is bold with a non-default background. |
+| `codex_editor` | Scan all covered rows when the cursor is unknown. Otherwise scan from the earlier of the last 24 rows and the row 23 above the cursor through the end, clipped to coverage. After trimming leading whitespace, match exactly `Select Model and Effort` or a row starting with `Select Reasoning Effort` or `enter select · esc back`. Require the first letter of the matched phrase to be bold. Also check for partial approval controls below. |
+
+For Codex, when no interaction or continuation already guards the editor, hold on a partial approval form in the same scan range. At column zero require `› ` followed by a label starting with `1. Yes, proceed`, `2. Yes, and don't ask again` or `3. No, and tell Codex what to do differently`. The arrow must be inverse or both bold and undimmed. Within 23 rows of this choice require either the exact command question above or the exact confirmation instruction below from the `codex-exec-approval` bounds, including the two leading spaces.
+
 Claude Code can render a named opening border when the native session has a name. The named format is a run of at least two U+2500 glyphs, a space, the name, a space and one final U+2500 glyph. The name is nonempty, has no leading or trailing whitespace, and contains a character other than U+2500. Every cell in the opening border, including the name and separators, carries the same foreground. Pair it with a solid closing rule of the same painted cell width and foreground. A default-foreground pair spans `painted_cols` and requires a recognizable native mode footer. A theme-coloured pair can be up to two columns shorter than `painted_cols`. Apply the same prompt, continuation and clipping checks as for the solid opening border.
 
-Codex accepts the measured paired blank insets and paired horizontal rules. For the inset variant preserve measured clipped-edge evidence, and accept a blank status slot before visible shortcuts only when independent native styling, cursor or layout evidence resolves the editable boundary. For the rule variant require a row of U+2500 at column zero immediately before and after the editor. Both rules consist of exactly `painted_cols` glyphs of uniform native style and the same foreground. Ignore cells beyond that width. In either layout, an ordinary chat footer can end with one blank viewport row when shortcuts are absent and recognized nonblank status items precede the blank. A wrapped session title can continue a status row containing a GPT model, a path and the title before the native shortcut, warning or queue row. Require a two-column indent and the same distinct foreground and normal styling as the final item of the preceding status row. Interior blanks and invalid footer items invalidate the footer evidence. Select variants by structure regardless of native version.
+**Claude frames.** A solid border consists entirely of U+2500 with one foreground. Apply the width and colour rules above to both borders. A normal editor begins immediately after a solid or named opening border with `❯` (chat) or `!` (shell) at column zero and U+00A0 at column one. Alternatively, a clipped editor starts after a width-qualified row beginning with U+2500 and containing ` ↑ `, one or more ASCII digits, ` more ` and U+2500 in sequence. Use its first cell for the opening colour. From the prompt or clipping row, take the first solid border among the next 59 rows. Each intervening row must be empty or start with two spaces. Require at least one editable row. Reject another prompt or clipping row outside this block. Reserve one row above the editor plus the closing border and all rows below it for a Director. For a Member stop counting at the last nonempty row at or below the closing border. Subtract one extra column for wrapping.
 
-The Codex paired-rule shell editor uses a bold `!` prompt with a non-default accent foreground and a final `Shell mode` footer row after recognized native status items. The status block preserves the normal wrapped-status checks and precedes the label without a shortcut, warning or queue anchor. The label ends one cell inside `painted_cols` and every label cell uses the prompt accent, default background and normal intensity without inverse video. The paired-rule shell editor can compare an already staged member exec. Ordinary chat admission and post-exec clear evidence require the ordinary chat editor. The legacy blank-inset shell shape continues to use its measured footer.
+For a default-colour border pair, exactly one row below the closing border must start with two spaces followed by `⏵⏵ auto mode on (shift+tab to cycle)` or `⏸ manual mode on`. Accept the optional suffix ` · gh auth login for PR status`, then one of the following endings, including the leading spaces shown in each nonempty ending.
+
+- Empty
+- ` · ← for agents`
+- ` · esc to interrupt` or ` · esc to interrupt · ← for agents`
+- ` · ? for shortcuts` or ` · ? for shortcuts · ← for agents`
+
+After this mode row, strip leading ASCII spaces and accept only blank rows, `Update available! Run: mise upgrade claude` or `tmux focus-events off · add 'set -g focus-events on' to ~/.tmux.conf and reattach for focus tracking`.
+
+**Codex whole-editor recognition.** Use absolute, zero-based physical rows. The text of each covered row renders empty cells as ASCII spaces, skips wide continuation cells and trims trailing ASCII spaces. Text prefixes and separators below are literal, including indentation. For both layouts, a known mode must be alternate screen. Require at least three covered rows. A partial capture must reach the physical bottom of the viewport and carry a cursor. A continuation row is blank or starts with two ASCII spaces. A styled prompt has `›` or `!` in column 0, bold, with faint and inverse clear. Column 1 contains only whitespace or is empty. A row has a scroll marker if the cell at `painted_cols − 1` contains a faint `↑` or `↓`.
+
+**Footer anchors and status.**
+
+- A shortcut row starts with `  ← for agents · ? for shortcuts` and the first occurrences of `←` and `?` are bold. A warning row contains each of `⚠ `, ` warning` and `f2 to`, and the first `f2` is bold.
+- A queue-like row is one whose first ASCII-space-delimited token after trimming leading ASCII spaces is `t`, `ta` or `tab`. For a valid queue anchor, strip the longer prefix `  tab to queue message` if present, otherwise strip `  tab to queue`. Require columns 2 through 4 to be bold with faint and inverse clear. The remainder is empty or contains at least one leading ASCII space followed by a warning beginning with `⚠ ` or a valid right slot. For the warning alternative, apply the warning predicate to the entire row. A queue-like row that fails its checks invalidates a footer, with precedence over shortcut and warning checks.
+- A status item starts with `GPT-`, `gpt-`, `Context `, `/` or `~/`, or contains `% context left`, `% used` or ` tokens`. A status row starts with two spaces and has at least one such item when its remainder is split at ` · `. The substring `% context left` also qualifies a row independently of indentation.
+- A status continuation starts with two spaces and follows a row ending in `·`, or follows a row ending in `-` with a continuation body made entirely of ASCII hexadecimal digits and hyphens. A wrapped title continuation uses two spaces followed by nonempty text beginning with a non-whitespace character. Its previous row has the form `  MODEL · PATH · TITLE`, with a GPT model prefix, a `/` or `~/` path prefix and a nonempty title that is outside the status-item grammar. The next row is a valid anchor. The title and its continuation share one non-default foreground distinct from every cell of the preceding title separator. Both title fragments use default background with bold, faint, inverse, italic and underline clear.
+- Scan the footer to the physical bottom in order. Recognize valid anchors wherever they occur and accept status rows or continuations before the first anchor. A continuation requires a preceding accepted status row and cannot start the footer. A single final blank row is accepted after a status row while no anchor has occurred. Any other row invalidates the footer. Ordinary chat requires at least one valid anchor or status row. If a row after a matching horizontal-rule editor is exactly `Shell mode` after stripping its leading ASCII spaces, accept it only as the final row, after status items and before any anchor, with a shell prompt. Its text ends one cell inside `painted_cols`. Its label cells share the prompt's non-default foreground and carry default background with bold, faint and inverse clear. A horizontal-rule shell editor requires this label.
+
+**Queue right slot.** The whole label matches one of the following grammars, where juxtaposed fields are joined by exactly the displayed ASCII spaces.
+
+```text
+TOKENS  = (?:[0-9]+|[0-9]+(?:\.[0-9]{1,2})?[KMBT])
+TIME    = (?:[0-9]+[sm]|[0-9]+h(?: [0-9]+m)?|[0-9]+d [0-9]+h [0-9]+m)
+GOAL    = Pursuing goal(?: \((?:TIME|TOKENS / TOKENS)\))?
+        | Goal achieved(?: \((?:TIME|TOKENS tokens)\))?
+CONTEXT = (?:0|[1-9][0-9]?|100)% context left|TOKENS used
+SLOT    = GOAL|CONTEXT|GOAL · CONTEXT
+```
+
+The inset is `painted_cols` minus the display width of the entire trimmed row. Accept inset zero or one, or inset two for a slot containing context when both cursor and screen mode are absent. Goal cells share one foreground. Context cells, including the preceding ` · ` when combined, share the foreground of column 5. Every slot cell carries default background with bold, faint and inverse clear.
+
+**Editor boundaries.** A candidate covers `[top, bottom)` and has at most 40 editable rows.
+
+- For blank insets, the preceding row is blank. At `top`, require the styled prompt or a scroll marker with a continuation row or text starting with `› `. Every later editable row is a continuation. A closing inset is a blank row followed by a valid ordinary footer. Also consider two blank rows immediately before the final shortcut row, taking the first blank as the closing inset. This latter case requires the closing inset to have neither a scroll marker nor a terminal wrap flag. For the ordinary footer candidate, reject the two-edit-row case where a blank closing inset is immediately followed by the final shortcut row and the second edit row is blank, if the first edit row displays a native suggestion and has no distinguishable trailing spaces. This resolves the competing blank-status boundary.
+- For a footer-free blank-inset candidate, allow the final blank viewport row to close the editor only with the whole viewport covered, exactly the live row cap of editable rows and a scroll marker in one of them. Mark that candidate clipped. In all blank-inset cases also mark a candidate clipped when its opening row has no styled prompt.
+- For paired horizontal rules, require a rule immediately before `top`. At `top`, require the styled prompt or a continuation row with a scroll marker. The first subsequent row that is outside the continuation grammar must be the matching closing rule, within the row bound and covered viewport, followed by its valid chat or shell footer. Each rule consists of `painted_cols` U+2500 cells with uniform foreground, background, bold, faint, inverse, italic and underline. The two rules share their foreground. Use only the painted width for rule cells. Mark the candidate clipped if its opening row has no styled prompt.
+
+For both layouts, column 0 of the opening row selects shell mode when it contains `!` and chat otherwise. With the ordinary editor guard clear, keep candidates whose known cursor lies in an editable row at a column from 2 through the viewport width inclusive. Missing cursor evidence leaves this filter open. Remove consecutive identical candidates and require a unique remaining candidate. A scroll marker anywhere in its editable rows marks it scrolled. Notification start evidence requires a styled opening prompt and no upward scroll marker. Use shell mode only to compare an already staged member exec.
+
+A complete single-row chat candidate can supply a native suggestion when the cursor is immediately after the prompt if known, the payload is nonblank and every cell from column 2 through the last nonblank payload cell is faint, skipping wide continuation cells. Distinguishable painted trailing spaces prevent empty or suggestion admission. To detect them, compare trailing ASCII-space cells in the painted area with the last unpainted, non-continuation cell of the suffix, or with the final painted cell when the suffix has no unpainted cell. An inverse space or any difference in foreground, background, faint, bold, italic or underline distinguishes it. A bare `›` row with the same completeness and cursor evidence requires matching raw idle evidence for member empty admission. The Director admits the verified suggestion form. A valid queue hint below the closing boundary holds new notification literals. An occupied notification slot may still compare the independently verified editor and submit under the ordinary Enter guards.
+
+Cap live fit at `max(0, min(rows, max(8, floor(2 × rows / 3))) − 2)` text rows, in addition to the measured geometry window and headroom. Use the same cap for the footer-free boundary. In a cursor-free blank-inset editor, read wrap width from the viewport and compare against the painted width separately. If both complete insets consist of ASCII-space cells with the same uniform non-inverse style, that style identifies padding during extraction. Remove a matched trailing scroll indicator only with a faint right-edge arrow and apply the Codex word-join rules in § Composer-text extraction.
 
 An OpenCode idle chat footer can omit `ctrl+p menu` at a painted width of at most 57 columns. In this compact layout, the footer must match the native chat pattern and contain exactly four nonempty fields in order, separated by ` · `. The agent uses the editor gutter foreground, and the model uses a uniform foreground distinct from the gutter and separator. The usage field is a decimal count with optional fractional part and optional `K`, `M` or `B` suffix, followed by a space and an integer percent in parentheses. The separators, usage and provider use one secondary foreground distinct from the gutter. The usual framing, editor and native menu guards apply. Busy footers use their own measured interrupt, pending and chat evidence.
 
+**OpenCode frames.** Require full coverage with no known alternate screen. A blank row precedes a block of 1–40 rows, each equal to `┃` or starting with `┃ ` at column zero. Require the same non-default gutter foreground throughout. A blank row and the mode footer immediately follow. Check the chat pattern from the OpenCode rules against both the whole footer and the suffix after removing the control and pending fields. Use the first cell of the first ` · ` separator as the secondary foreground. Require the agent name in the gutter colour and its following separator in the distinct secondary colour. Each key has a uniform colour different from the secondary one.
+
+A busy first field consists of one spinner scalar, a space and the key `esc interrupt` or `esc stop`. Skip it and the following separator. In either mode, when the remaining text starts with `ctrl+x q `, require the key `ctrl+x q`, a space, a positive decimal count in ASCII without leading zeros, and ` pending · `. Everything after the key through that separator uses the secondary colour. For a footer ending in ` · ctrl+p menu`, check the key `ctrl+p` and secondary-coloured ` menu`. Idle footers without that ending must satisfy the compact rule above.
+
+If chat recognition fails, accept shell mode only for `Shell · esc normal` or one spinner scalar followed by ` esc interrupt · esc normal`, each optionally extended with ` · ` and further text. Both occurrences of `esc` use the same uniform foreground. The final ` normal` uses a different uniform foreground. For notification insertion, cap the visible window at `max(0, W(rows) − 1)` rows and require the existing editable block to fit this cap before treating a draft's start as known.
+
 An otherwise eligible bare editor admits input when spaces are indistinguishable from terminal padding, including captures with no cursor and drafts whose cursor has returned to the prompt. For an admitted ambiguous prompt or exec, require a completely visible staged literal. Distinguishable extra text contradicts the comparison. Preserve independently observable trailing cells and leave the editor contents intact when the comparison fails. Automatic notification admission and Enter use § Recipient PTY delivery, including its live cursor and logical-start checks.
+
+**Projecting the observation.** Start with the raw reduction of interaction and continuation matches alone. Preserve that observation under an interaction, conflict, menu, incompatible mode or queue guard, or when the layout or occupancy is unknown. The initial unmatched state has absent match evidence, `unmatched-screen`, null choices and no matched region. A menu can block writes without changing this state.
+
+Require at least two painted columns and a nonempty covered range. Require full coverage except for a Codex capture reaching the bottom with a known cursor. While unguarded, retain a candidate only if the cursor, when known, occupies an editable row at a column from 2 through the viewport width inclusive. Collapse identical adjacent candidates and require a unique editor. A complete chat editor is in chat mode with neither clipping nor scroll evidence.
+
+A bare editor has exactly one editable row, equal after trimming trailing ASCII spaces to `❯` plus U+00A0, `›` or `┃` for the respective layout. For one row, examine the painted suffix after the last non-space payload cell, starting at column 2 when the payload is blank. Compare literal spaces with the last unpainted non-continuation cell in the suffix, or the last painted column if none exists. For an OpenCode blank payload compare with column 1. Inverse video or a difference in foreground, background, faint, bold, italic or underline makes a space distinguishable. Exempt a hidden Claude cursor's literal space with default colours and only inverse video set.
+
+For bare or suggestion evidence require a complete single-row chat editor, no distinguishable extra spaces and a cursor at column 2 on its first row when known. Apply the native bare-editor and placeholder checks in § Recipient PTY delivery. A Codex bare editor additionally requires a Member source and a qualifying raw idle match. A cursor elsewhere, additional rows, distinguishable spaces or non-bare text outside a suggestion establish a draft. Otherwise hold an unproven bare editor. Guard shell mode except during comparison of an expected staged Member exec. A valid Codex queue hint below the closing boundary guards a non-draft editor and prevents new notification admission even for a draft.
+
+With guards clear, project the Member and Director observations independently for the replay oracle. The editable interval supplies the matched region in both cases below.
+
+- **Empty or suggestion.** Reduce the raw empty rules. Use the selected rule and its captured choices only for a complete `composer_empty` match whose region contains the first editable row. Otherwise use the backend's composer-text rule ID and retain null choices. Emit `composer_empty`, complete evidence and verified noninteraction.
+- **Draft.** Use the composer-text rule ID and retain null choices. Emit `composer_text` with absent evidence if clipped or scrolled and complete evidence otherwise. Verify noninteraction only for a complete chat editor.
+
+The independent `composer_text` replay field uses the raw text region and its extraction rules. It can supply text even when admission holds.
 
 ###### Composer-text extraction
 
-`capabilities.composer.text` is required whenever the composer object declares an executable submission plan, and declares how the composer's typed text is read back for pre-submit verification (§ Measured submission plans and settle intervals):
+Read the located editor using the matching backend's text conventions for pre-submit verification (§ Measured submission plans and settle intervals). A prefix strips exactly its matched cells. A nonblank continuation row with an invalid prefix makes extraction unreadable. A framed region starts one row above its text.
 
-```json
-{
-  "rule_ids": ["codex-idle-composer", "codex-composer-text"],
-  "first_prefix": "^(?:›|!) ",
-  "continuation_prefix": "^  ",
-  "mode_prefix": "!",
-  "wrap": "char",
-  "placeholders": [
-    {"pattern": "\\[Pasted Content (?P<count>[0-9]+) chars\\]", "unit": "scalars"}
-  ]
-}
-```
+| Backend | First row prefix | Continuation prefix | Framed raw region | Collapsed rendering and scroll evidence |
+|---|---|---|---|---|
+| Claude | `^[❯!]\x{a0}` | ^ followed by two ASCII spaces | no | Scroll marker begins the region and is stripped. |
+| Codex | ^[›!] followed by one ASCII space | ^ followed by two ASCII spaces | no | `\[Pasted Content (?P<count>[0-9]+) chars\]` counts scalars. The faint ↑ or ↓ in the right gutter marks scroll. |
+| OpenCode | ^┃ followed by one ASCII space | ^┃ followed by one ASCII space | yes | — |
 
-| Field | Meaning |
-|---|---|
-| `rule_ids` | Composer rules whose matchers supply the idle, suggestion, text, clip or scroll evidence for the located editor |
-| `first_prefix` | Pattern anchored at the first composer row; the matched prefix is stripped |
-| `continuation_prefix` | Pattern stripped from each later composer row. A nonblank row with an invalid prefix makes extraction unreadable |
-| `mode_prefix` | Optional. Only an exec in a measured shell editor can match after native consumption of this prefix. An editor in ordinary chat requires the intact literal |
-| `framed` | Optional, default `false`. The region's start row is a frame row, such as an editor border, and composer text begins on the next row |
-| `wrap` | `char`: a measured soft wrap joins without additional characters. `word`: a measured soft wrap can consume consecutive literal spaces hidden at the join. Spaces visible within a row match exactly |
-| `placeholders` | Collapsed-paste renderings, each with a named `count` group and a `unit` of `scalars` or `lines` |
-
-A `composer_text` rule may carry `text_prefixes: {first_prefix, continuation_prefix}`, `text_wrap` and `text_framed`, which replace the `composer.text` prefixes, `wrap` and `framed` for the regions that rule bounds, so one profile reads composers that differ in margin, wrapping or framing; only `composer_text` rules declare them. A `composer_text` rule may also carry `text_geometry` (§ Composer geometry and fit) and `scroll_marker`, a pattern matching the indicator the native draws while its composer window hides earlier text rows; the rule's `start_pattern` and region matchers accept the marker row, so a scrolled composer still opens a region.
+All three read word wraps, which can hide consecutive literal spaces at a soft join. Compare visible spaces within a row exactly. Only a measured shell editor can match a staged exec after native consumption of the mode prefix `!`. Ordinary chat requires the intact literal. The raw-region scroll patterns are listed in § Backend terminal behavior.
 
 Use the editor selected by § Whole-editor inspection. Strip row prefixes before classifying blank payload. Keep editable bounds, visible payload, terminal padding, soft wraps, explicit blank rows and unknown boundaries distinct until comparison finishes. Suppress only an entirely native-styled nonblank suggestion (§6.7 Native suggestions) and keep mixed-style text. Keep every editable row, including a final blank row. A blank editable row contributes a hard line boundary. A nonblank join can be a soft wrap when the next cell or native wrapped word overflows the preceding row's available text columns after the native margins. Measure in terminal cells, including wide and combining characters. A short hard split stays a line break.
 
@@ -1790,7 +1987,7 @@ A cut region supplies partial evidence only where native placement and visible b
 
 A cursorless multiplexer capture locates the Codex gutter at the edge of its widest painted row. The layout rectangle can be wider than the PTY that produced those rows.
 
-For explicit prompt and exec, compare the written literal, consisting of the operation prefix when present and the rendered prompt or command without paste markers. Compare exact visible text first, including literal text that resembles a paste token. Interpret a remaining token as a placeholder only in its profile-measured native context. An unrecognized, truncated or ambiguous placeholder is unreadable. Counts must parse and be checked against the remaining input before arithmetic advances the comparison. The match walks the staged literal in order:
+For explicit prompt and exec, compare the written literal, consisting of the operation prefix when present and the rendered prompt or command without paste markers. Compare exact visible text first, including literal text that resembles a paste token. Interpret a remaining token as a placeholder only in the measured native context. An unrecognized, truncated or ambiguous placeholder is unreadable. Counts must parse and be checked against the remaining input before arithmetic advances the comparison. The match walks the staged literal in order:
 
 | Segment | Consumes from the literal |
 |---|---|
@@ -1816,53 +2013,17 @@ A region that is both clipped and scrolled is classified as scrolled. Only a com
 
 ###### Composer geometry and fit
 
-`capabilities.composer.geometry` is required whenever the composer object declares an executable submission plan. It describes how much text the native composer shows at a pane size. Explicit input fits the staged literal for exact comparison. Automatic notification admission fits the projected combined text. Every composer is fitted as bottom-bounded. Once the transcript fills the screen, each native keeps a measured set of rows between its composer and the screen bottom and grows the composer upward.
+Explicit input fits the staged literal for exact comparison. Automatic notification admission fits the projected combined text. Fit every editor from the bottom, accounting for its native framing and footer. The measured minimums drive health and placement, while the available text columns and rows drive fit.
 
-```json
-{
-  "margin_columns": 4,
-  "first_row_margin_columns": 0,
-  "text_window": {"fraction": 0.5, "offset": 5, "min": 3},
-  "reserved_rows": {"steps": [[9, 8], [12, 4]]},
-  "transient_rows": 4,
-  "wrap_slack_rows": 0,
-  "carried_space": false,
-  "fit_wrap": "word",
-  "collapsed_paste": null,
-  "min_rows": 9,
-  "min_columns": 80
-}
-```
+| Backend | Minimum rows × columns | Margin columns | Native text window W(rows) | Reserved rows | Additional explicit headroom |
+|---|---|---|---|---|---|
+| Claude | 9 × 80 | 4 | max(3, floor(rows / 2) − 5) | 8 for rows 9–11, then 4 | 4 |
+| Codex | 5 × 40 | 3 | 3 at 5 rows, 4 at 6, 5 at 7, 6 at 8–13, 7 at 14, 8 at 15–17, 10 at 18–20, then unbounded | 2 | 2 |
+| OpenCode | 4 × 40 | 4 | 6 | 3 | 0 |
 
-| Field | Type | Meaning |
-|---|---|---|
-| `margin_columns` | integer ≥ 0 | Cells per composer row unavailable to text: prefix, margin and borders. Text columns `T = cols − margin_columns` |
-| `first_row_margin_columns` | integer ≥ 0 | Further cells the first text row loses when the native's first-row prefix is wider than its continuation prefix; the first row holds `T − first_row_margin_columns` cells |
-| `text_window` | `null`, a fraction object or a step object | The composer's internal window `W(rows)`, past which the native scrolls its text |
-| `reserved_rows` | integer ≥ 0 or a step object | Non-text rows extraction needs on screen at a size: the frame, the prompt row and the rows the native keeps between the last text row and the screen bottom |
-| `transient_rows` | integer ≥ 0 | The largest number of chrome rows, such as a spinner, a tip, an update notice or queued-input rows, that can appear while a literal is typed and displace the composer |
-| `wrap_slack_rows` | 0 or 1 | Rows added to the greedy word-wrap estimate when the native wrap can waste a row against greedy wrapping |
-| `carried_space` | boolean | For `word` wrap: when a word ends exactly at a row's last text column, the separating space starts the next row and takes one of its cells; `false` when the native drops that space |
-| `fit_wrap` | `char` or `word` | The wrap `R` is computed with; it equals the rule's text wrap unless the native wraps differently from how extraction reads it |
-| `collapsed_paste` | `{"min_scalars": N, "rows": 1}` or `null` | For a `bracketed_paste` plan: a bracketed literal of at least `N` scalars renders as a one-row placeholder |
-| `min_rows`, `min_columns` | integers ≥ 1; profile level only | The smallest captured size at which every composer the profile reads verifies empty. They select `below_minimum`, `hold:geometry`, the Director below-minimum hold and the slot budget (§6.5 Fleet window layout); fit never depends on them |
+Below the first size of a stepped window or reserved-row function, nothing fits. The measured layouts use the same text columns for first and continuation rows, word-wrap fit, zero wrap slack and no carried space or collapsed-paste fit threshold. The shared fit calculation supports the native distinctions below.
 
-| `text_window` form | `W(rows)` |
-|---|---|
-| `null` | Unbounded |
-| `{"fraction": f, "offset": o, "min": m}`, `0 ≤ f ≤ 1`, `o ≥ 0`, `m ≥ 1` | `max(m, floor(f × rows) − o)`; `f = 0` is a fixed window of `m` rows |
-| `{"steps": [[min_rows, W], …], "uncapped_from": N}` | The `W` of the last step whose `min_rows ≤ rows`, unbounded at `rows ≥ N`; `N` is `null` when the last step holds at every larger size |
-
-`reserved_rows` takes the step form `{"steps": [[min_rows, r], …]}` when the measured value depends on the size, giving the `r` of the last step whose `min_rows ≤ rows`. Below the first step of either step list nothing fits. A step list is non-empty, its `min_rows` strictly increase from at least 1, every window `W` is at least 1, and `uncapped_from` exceeds the last step's `min_rows`. A `composer_text` rule's `text_geometry` holds any field except `min_rows` and `min_columns` and replaces the profile-level value for the regions that rule bounds.
-
-Catalog loading rejects a profile file that:
-
-| Condition | Rejection |
-|---|---|
-| Has an executable composer plan and no `composer.geometry` | `composer plan for <backend> requires composer geometry` |
-| Has a geometry field outside its type or form, or `min_rows` or `min_columns` inside a `text_geometry` | `composer geometry of <backend> is invalid: <field>`, where `<field>` is the field's path inside the geometry object, such as `text_window.steps` |
-
-**Fit.** Both roles read live dimensions from their own PTY screen model. The fit fields are the effective geometry of the one `composer.text` rule that extraction selects for the verified editor. When no rule, or more than one, matches a verified empty screen, explicit delivery holds with zero bytes under `composer_geometry_unavailable`. Notification admission holds with zero bytes when geometry is unknown.
+**Fit.** Both roles read live dimensions from their own PTY screen model. The fit fields are the effective geometry of the one `composer_text` rule that extraction selects for the verified editor. When no rule, or more than one, matches a verified empty screen, explicit delivery holds with zero bytes under `composer_geometry_unavailable`. Notification admission holds with zero bytes when geometry is unknown.
 
 - Text columns: `T = cols − margin_columns`, and the first text row holds `T − first_row_margin_columns` cells; nothing fits when either is below 1.
 - Visible text rows with headroom `h`: `V = min(W(rows), rows − reserved_rows(rows) − h)`; nothing fits when `V < 1`. `V₀` is `V` with `h = 0`.
@@ -1871,7 +2032,7 @@ Catalog loading rejects a profile file that:
 
 Reserve `transient_rows` for explicit input. Notification admission uses the visible editor with zero additional headroom and fits the projected combined text expanded. A bracketed notification candidate at or above a declared `collapsed_paste.min_scalars` threshold is ineligible. A null threshold uses expanded fit. After the write, evaluate the observed start and visible extent under § Recipient PTY delivery.
 
-When the Claude composer shows its closing border, delivery counts through the last visible nonblank row below that border and adds both border rows. The portion of that total above the profile's reserved rows reduces the visible fit budget. This lets visible custom status rows shorten a preview before typing. A closing border outside the capture leaves the measured profile budget in effect. Explicit pre-submit comparison still verifies the whole literal against the current screen.
+When the Claude composer shows its closing border, delivery counts through the last visible nonblank row below that border and adds both border rows. The portion of that total above the backend's reserved rows reduces the visible fit budget. This lets visible custom status rows shorten a preview before typing. A closing border outside the capture leaves the measured backend budget in effect. Explicit pre-submit comparison still verifies the whole literal against the current screen.
 
 **Geometry hold.**
 
@@ -1885,11 +2046,11 @@ When the Claude composer shows its closing border, delivery counts through the l
 
 A queued explicit input below the pane minimum or held under `composer_too_small` suspends the stall timer. Restart the timer when the pane reaches the minimum and the hold persists. Recheck message fit on each sweep. A size hold leaves the row queued.
 
-Read measured geometry and scroll markers from `capabilities.composer.geometry` and the selected `composer_text` rule. Apply the same profile fields on either multiplexer.
+Use the measured geometry and applicable scroll evidence on either multiplexer.
 
 ###### Director PTY capability
 
-`capabilities.director_pty` is an optional closed object. When present it requires `coverage` equal to `tested`, a compatible `frontend`, a `composer_locator` for the backend, a nonempty `native_versions` array of canonical versions, `rule_ids`, `literal_framing`, `plain_limit` and an unread `fixture_ids` value. Require a prompt plan and composer rule IDs that include an empty rule and a composer-text rule also selected by `composer.text`. Choose versions by exact equality. Use the Director framing and limit, the prompt plan's submit key and the selected composer rules for inspection and confirmation. A `plain_limit` object has exactly `unit` (`bytes` or `scalars`) and `max` (positive integer). A null limit uses the inline preview limit, and bracketed framing requires null. Launch requires a matching frontend and version.
+Apply §6.7 PTY delivery requirement for frontend and exact version selection. Verify the live editor against the corresponding layout below before registering. During delivery use the layout's evidence, the Director framing and limit below, and the backend's prompt submit key. A null plain limit uses the inline preview limit.
 
 | Locator | Frontend | Native editor evidence |
 |---|---|---|
@@ -1903,57 +2064,7 @@ A live member or Director PTY observation carries both cursor and alternate-scre
 
 ###### Pattern syntax
 
-Profile patterns, frame guards and region matchers of the bundled catalog and the built-in patterns this specification quotes (such as the ANSI CSI pattern) use this syntax: literals, and a backslash before any ASCII punctuation character matching that character literally (`\.`, `\?`, `\(`, `\[`, `\$`, …); `.` (any scalar except `\n`); bracket classes with ranges, negation, POSIX `[:name:]` classes and `\p{…}` general-category or script names; the escapes `\t \n \r \f \v` and `\xHH` / `\x{H…}` for a code point; `^ $` (line anchors under `(?m)`, text anchors otherwise), `\A`, `\z`; groups `(…)`, `(?:…)`, `(?P<name>…)`; alternation; greedy and lazy quantifiers `* + ? {n} {n,} {n,m}` with counts up to 1000; and flags `i m s U` in `(?flags)` and `(?flags:…)`. POSIX `[:name:]` classes match ASCII scalars only, and `(?i)` compares under Unicode simple case folding. Matching is leftmost-first over Unicode scalar values, and match offsets are UTF-8 byte offsets. Whether a pattern outside this syntax is accepted, and how it matches, is implementation-defined.
-
-##### Profile rule object
-
-Validate each `rules` element as a closed object. Optional runtime fields take the stated default when absent and require their listed type when present. Accept explicit null for the required nullable `extract.operation`. Skip the `fixture_ids` value regardless of its shape during runtime decoding.
-
-```text
-{
-  "id": NONBLANK,                     required, unique within the profile
-  "priority": INTEGER,                required, signed 64-bit
-  "observation": KIND,                required: permission_request | question | unknown_interaction |
-                                      permission_continuation | composer_empty | composer_text | unknown
-  "region": {                         required
-    "screen": "primary" | "alternate" | "either",
-    "start_pattern": PATTERN,
-    "end_pattern": PATTERN,
-    "max_rows": INTEGER 1..65535,
-    "cursor": "any" | "at_end" | "after_prompt" | "inside",
-    "panel_separator": GLYPH          optional; absent: no clipping (§ Diff sidebar clipping)
-  },
-  "matchers": [                       required, nonempty, unique matcher IDs within the rule
-    { "id": NONBLANK, "scope": "line" | "region", "pattern": PATTERN,
-      "focus_style": "marker" | "background" }      focus_style optional; absent: no focus
-  ],
-  "extract": {                        required
-    "operation": OPERATION | null,    required; null: no operation (§ Operation extraction)
-    "choices": [                      required, possibly empty, unique choice IDs within the rule
-      { "id": NONBLANK, "label": { "matcher_id": NONBLANK, "capture": NONBLANK },
-        "scope": "single_request" | "persistent" }
-    ]
-  },
-  "verified_noninteraction": BOOLEAN, required
-  "frame": FRAME,                     optional, interaction rules only (§ Interaction frame guard)
-  "suggestion": { "style": STYLE },   optional, composer_empty only (§6.7 Native suggestions)
-  "continues_rule_id": NONBLANK,      optional, permission_continuation only (§ Continuation screens)
-  "continues_choice_id": NONBLANK,    optional, with continues_rule_id
-  "text_prefixes": { "first_prefix": PATTERN, "continuation_prefix": PATTERN },
-                                      optional, composer_text only
-  "text_wrap": WRAP,                  optional, composer_text only
-  "text_framed": BOOLEAN,             optional, composer_text only
-  "text_geometry": GEOMETRY_OVERRIDE, optional, composer_text only
-  "scroll_marker": PATTERN,          optional, composer_text only
-  "fixture_ids": VALUE              required for permission_continuation, otherwise optional
-}
-```
-
-`PATTERN` is a nonblank pattern of § Pattern syntax, `GLYPH` one non-whitespace scalar and `NONBLANK` a string with at least one scalar outside `White_Space`. `text_prefixes`, `text_wrap` and `text_framed` replace the profile's `composer.text` values for the rule's regions. `GEOMETRY_OVERRIDE` is the partial geometry object in § Composer geometry and fit. `scroll_marker` supplies the rule's scrolled-region evidence (§ Composer-text extraction). Apply the observation and cross-key restrictions when compiling runtime rules. How the binary reports an invalid bundled catalog at startup is implementation-defined.
-
-Set `verified_noninteraction` to `false` for `permission_request`, `question`, `unknown_interaction`, `permission_continuation` and `unknown`. For each operation or choice label, require `matcher_id` to identify a matcher in the same rule and `capture` to name a group in that matcher's pattern. Require both continuation IDs and the presence of `fixture_ids` for every `permission_continuation`; other observations omit both continuation IDs. Runtime decoding skips the value of `fixture_ids`, including an explicit null or empty array. Check the list in §9.3 Detection conformance.
-
-`STYLE` is exactly `{"faint":true}` or `{"foreground":COLOUR}`. `COLOUR` is `{"kind":"indexed","index":I}` or `{"kind":"rgb","r":R,"g":G,"b":B}` with integer components from 0 through 255. Match the cell's faint flag or stored foreground respectively.
+Native patterns and other patterns quoted by this specification use literals, a backslash before ASCII punctuation for its literal character, `.` for any scalar except LF, bracket classes with ranges or negation, POSIX `[:name:]` classes, and Unicode general-category or script classes `\p{…}`. Escapes include `\t \n \r \f \v` and `\xHH` or `\x{H…}`. Anchors are `^ $` (line anchors under `(?m)`, text anchors otherwise), `\A` and `\z`. Patterns support groups `(…)`, `(?:…)` and `(?P<name>…)`, alternation, greedy and lazy quantifiers and flags `i m s U` in global or scoped form. POSIX classes match ASCII scalars only, and `(?i)` uses Unicode simple case folding. Matching is leftmost-first over Unicode scalar values, with offsets in UTF-8 bytes. Invalid required patterns are invariant failures.
 
 ##### Detection algorithm
 
@@ -1961,8 +2072,8 @@ Detection runs one entry point over a snapshot with a set of selected rules:
 
 | Entry point | Selected rules |
 |---|---|
-| Runner observation | Every rule the profile's `detection` or `composer` capability lists, plus every `permission_continuation` rule |
-| Director observation | The profile's `director_pty.rule_ids`, plus every interaction rule and every `permission_continuation` rule |
+| Runner observation | The backend's interaction, `permission_continuation` and `composer_empty` rules |
+| Director observation | The backend's interaction, `permission_continuation`, `composer_empty` and `composer_text` rules |
 
 The snapshot is *cursor-free* when it records no cursor or no screen mode. Each selected rule is matched in these steps:
 
@@ -1984,7 +2095,7 @@ On a cursor-free snapshot, the matched `composer_empty` and `composer_text` rule
 
 The semantic fingerprint of an interaction or `permission_continuation` observation is the sorted, deduplicated list of the top-priority matches' `(observation, operation, choices)` triples, compared for exact equality; the backend is fixed per detector.
 
-**Composer-text extraction.** Apply steps 1–7 to the `composer.text` rule set. Require one matching rule before the cursor-free observation reduction and priority filter. Use its region and the profile's extraction rules (§ Composer-text extraction). Whole-editor inspection classifies a suggestion only from a complete editor that meets the suggestion conditions (§ Whole-editor inspection). In an editor containing typed text, preserve the entire visible mixed payload, including cells that carry a suggestion style.
+**Composer-text extraction.** Apply steps 1–7 to the `composer_text` rule set. Require one matching rule before the cursor-free observation reduction and priority filter. Use its region and the backend's extraction rules (§ Composer-text extraction). Whole-editor inspection classifies a suggestion only from a complete editor that meets the suggestion conditions (§ Whole-editor inspection). In an editor containing typed text, preserve the entire visible mixed payload, including cells that carry a suggestion style.
 
 **Answer matching** requires a `complete` observation. Consider only answers whose `request_rule_id` equals the observed rule ID. Apply § Focused-choice resolution to each answer's focus matcher.
 
@@ -2002,13 +2113,13 @@ A native screen fixture's screen is the state a fresh model of the fixture's `ro
 
 The snapshot carries the recorded painted width, cursor and screen mode. A fixture whose `alternate_screen`, `cursor_row` and `cursor_col` are all `null` is cursor-free: its snapshot records no cursor and no screen mode.
 
-Every screen requires `expected_observation`, the detector's own output for each entry point, run with the screen's backend profile whatever the screen's `native_version`:
+Every screen requires `expected_observation`, the detector's own output for each entry point, run with the screen's backend behavior regardless of its capture version:
 
 | Key | Entry point | Value |
 |---|---|---|
 | `observe` | Runner observation | An observation object (below) |
-| `director` | Director observation | An observation object when the profile declares `director_pty`, otherwise `null` |
-| `composer_text` | Composer-text extraction | `null` when the profile declares no `composer.text` or the extraction yields none; otherwise `{"mode_prefix", "segments"}` with `mode_prefix` the profile's `composer.text.mode_prefix` or `null` and each segment `{"kind":"text","items":[…]}`, `{"kind":"scalars","count":N}` or `{"kind":"lines","count":N}`. A text segment's items are strings of consecutive characters, with `{"break":true}` for each word-wrap row break between them |
+| `director` | Director observation | An observation object when the backend supports Director PTY delivery, otherwise `null` |
+| `composer_text` | Composer-text extraction | `null` when the backend has no editor extraction or the extraction yields none; otherwise `{"mode_prefix", "segments"}` with `mode_prefix` the backend's shell mode prefix or `null` and each segment `{"kind":"text","items":[…]}`, `{"kind":"scalars","count":N}` or `{"kind":"lines","count":N}`. A text segment's items are strings of consecutive characters, with `{"break":true}` for each word-wrap row break between them |
 | `answers` | Answer matching against the `observe` result | An object keyed by each matched answer's `answer_rule_id`, each value `{"focused_choice_id": <id or null>}`; `{}` when no answer matches |
 
 | Observation key | Value |
@@ -2017,78 +2128,45 @@ Every screen requires `expected_observation`, the detector's own output for each
 | `rule_id` | The reported rule, or `unmatched-screen` |
 | `match_evidence` | `absent`, `conflicting` or `complete` |
 | `operation` | The extracted operation, rows joined with `\n`; `null` when unmatched, on a conflict, or for a rule without an operation |
-| `choices` | The captured labels of the rule's `extract.choices` in declaration order; `[]` for a matched rule without choices; `null` when unmatched or on a conflict |
+| `choices` | Use the selected raw rule's labels in declared order, including `[]` for a rule with no choices. Use `null` when unmatched, on conflict or when § Whole-editor inspection projects the text rule without selecting a raw idle rule. |
 | `verified_noninteraction` | `true` only for an agreeing match of a rule declaring `verified_noninteraction: true` |
 | `continues_rule_id` | The continued rule's id for a `permission_continuation`, otherwise `null` |
 
-The bundled-catalog guard replays each screen, runs every entry point and fails with `invalid native profile: fixture <ID> expected observation differs: <key path>` at the first differing key, in the order `observe`, `director`, `composer_text`, `answers`; the key path is `observe.<key>` or `director.<key>` for the first differing observation key in the table order, and `composer_text` or `answers` otherwise. A change that alters any detector output updates the affected `expected_observation` values in the same change; a capture added through the capture-to-fixture conversion records the values verified on the live screen.
+Conformance replays each screen, runs every entry point and identifies the backend, screen ID and first differing key, in the order `observe`, `director`, `composer_text`, `answers`; the key path is `observe.<key>` or `director.<key>` for the first differing observation key in the table order, and `composer_text` or `answers` otherwise. A change that alters any detector output updates the affected `expected_observation` values in the same change; a capture added through the capture-to-fixture conversion records the values verified on the live screen.
 
 ##### Interaction frame guard
 
-An interaction rule (`permission_request`, `question`, `unknown_interaction`) may declare `frame`, `{ "require_patterns": [...], "reject_patterns": [...] }`, with zero or more compilable require patterns and at least one compilable reject pattern; one without a reject pattern fails with `interaction frame requires a reject pattern`. Other rules reject the field. Each require pattern must match a live-screen line of the same frame and no reject pattern may match one; a frame failing the guard yields no observation from that rule.
+Evaluate the applicable backend's required and rejecting patterns on the same visible frame and line set as the interaction rule. A required pattern must match a logical line and a rejecting pattern must match none.
 
 ##### Operation extraction
 
-A rule's `extract.operation` names the matcher and the named capture that supply the operation, plus optional row-processing keys:
+A named operation capture retains its line breaks. When the backend specifies row normalization, apply it to the capture in order:
 
-| Key | Values | Behavior |
-|---|---|---|
-| `matcher_id`, `capture` | A declared matcher and one of its named captures | Required; the captured text, whose rows are separated by `\n` when the matcher is region-scoped |
-| `row_margin` | A non-empty single-row string | The margin removed from the rows `margin_rows` selects; a selected row without it fails the match |
-| `margin_rows` | `all` (default) or `continuation` | `all` selects every captured row. `continuation` exempts the first row, whose prefix the matcher already consumed. |
-| `row_trailer` | A non-empty single-row literal without leading or trailing whitespace | A captured row that ends with the trailer, ignoring trailing whitespace, loses the trailer and the whitespace before it; every other row is unchanged at this step |
-
-Catalog loading fails for an unknown key, an empty or multi-row `row_margin`, a `margin_rows` value other than `all` or `continuation`, `margin_rows` declared without `row_margin`, and an empty, multi-row or whitespace-bearing `row_trailer`.
-
-A request or question rule that declares `row_margin` or `row_trailer` processes each captured row in this order; a rule declaring neither uses its capture unchanged:
-
-1. Remove the trailer when `row_trailer` is declared.
-2. Remove `row_margin` from each row `margin_rows` selects.
+1. Remove the specified literal trailer from the end of each row that has it, ignoring trailing whitespace. Remove the whitespace immediately before the trailer.
+2. Remove the prescribed literal margin on the selected rows. A selected row missing its margin fails the match.
 3. Remove trailing whitespace.
 
-The operation joins the processed rows with `\n`. The margin-then-trim order keeps a whitespace-only margined row, such as a blank line inside a multi-line Claude command, a match.
+Join processed rows with LF. The margin-then-trim order retains a whitespace-only margined row. In Claude boxed operations the single removed space leaves the `│ ` gutter intact. In either OpenCode request form, require the complete command box, valid operation continuation rows, choice row and controls together.
 
 ##### Diff sidebar clipping
 
-A rule's region may declare `panel_separator`, a single non-whitespace glyph. When any rule of the profile declares it, the detector derives one clipped line set per screen:
+Claude interaction rules use the `│` separator. Derive the clipped line set once per screen.
 
 1. A row is a panel row when, at some column `C` with `40 <= C < cols - 1` (the lowest such column of the row), the cell (§ Screen model facts) holds the separator glyph, its background differs from the cell at `C - 1` and equals the cell at `C + 1`.
 2. Every panel row of the screen must share one `C`; otherwise no row is clipped.
 3. Each panel row keeps cells `0..C-1`; other rows are unchanged. A clipped row ends a logical line and is never joined to the next row.
 
-A rule that declares `panel_separator` matches against the clipped set, and its region rows, matcher rows, label cells and cursor test use the same row indexes; a rule without it sees the unclipped rows. A boxed operation's `│ ` gutter shares its row's background, so it is never a separator. The separator column depends on the pane width, so it is found per frame. Catalog loading fails with `panel separator requires one non-whitespace glyph` for an empty, multi-glyph or whitespace `panel_separator`.
+A rule that declares `panel_separator` matches against the clipped set, and its region rows, matcher rows, label cells and cursor test use the same row indexes; a rule without it sees the unclipped rows. A boxed operation's `│ ` gutter shares its row's background, so it is never a separator. The separator column depends on the pane width, so it is found per frame.
 
 ##### Executable native plans
 
-`capabilities` is a closed object with required `detection`, `composer` and `answers`, and optional `director_pty`. Each of `detection` and `composer` is null or an object with a nonempty unique `rule_ids` array and a required `fixture_ids` value. Detection IDs reference non-composer rules. Composer IDs reference `composer_empty` or `composer_text` rules. The composer object additionally requires `text`, `geometry` and `submission`. Resolve each capability from its declaration independently. Use ordinary delivery fallback when the requested operation has no executable plan.
+Resolve plans independently for each request and operation. An answer binds the matching request rule and choice, with the action keyed by decision for permissions or by choice ID for questions. Permission answers select a single-request choice. For questions the declared choice scope is evidence for the Director. Choice IDs are 1–64 bytes and match `^[a-z0-9]+(?:-[a-z0-9]+)*$`.
 
-`capabilities.answers` holds two entry forms, distinguished by the `decision` key:
-
-| Form | Keys | Request rule class | Selected choice scope | Unique by |
-|---|---|---|---|---|
-| Decision answer | `decision,request_rule_id,answer_rule_id,choice_id,focus_matcher_id,stages,fixture_ids` | `permission_request` | `single_request` | `request_rule_id` and `decision` |
-| Choice answer | `request_rule_id,answer_rule_id,choice_id,focus_matcher_id,stages,fixture_ids` | `question` | Any declared scope (`single_request`, `persistent`) | `request_rule_id` and `choice_id` |
-
-A decision answer on another rule class fails with `answer requires permission form`, a choice answer on another rule class with `choice answer requires question form`, and a decision answer selecting a choice of another scope with `answer requires single-request scope`. A choice id is 1–64 bytes matching `^[a-z0-9]+(?:-[a-z0-9]+)*$`. For a choice answer, the scope is evidence for the Director rather than a gate on the plan, and the plan's declared `choice_id` is the only choice it can select. An answer is looked up by its request rule and its key, the decision or the choice id.
-
-An answer definition retains its validated `choice_id`, `focus_matcher_id` and ordered `stages`, in addition to its key, request, rule and provenance fields. Each stage has `bytes_hex`, `required_rule_id` and `required_choice_id`, where the required rule and choice equal the answer's request and selected choice, and at most one optional gate, checked on the fresh observation immediately before the runner writes that stage:
-
-| Gate | Holds when |
-|---|---|
-| `required_focus_choice_id` | The plan's focus matcher resolves this choice id as focused on the request form |
-| `required_screen_rule_id` | This `permission_continuation` rule matches as the continuation of the bound request (§ Continuation screens) |
-
-A stage without a gate is focus-independent. Validate the ordered gate declarations in the shipped plan:
-
-- every focus gate names a choice of the request rule;
-- every screen gate names a `permission_continuation` rule whose `continues_rule_id` is the answer's request rule, and the stage immediately before it is gated on that rule's `continues_choice_id`;
-- a plan with any gated stage gates every stage, and its final stage is gated either on the answer's own `choice_id` or on a continuation rule whose `continues_choice_id` is that choice;
-- a plan with a focus gate has a focus matcher that declares `focus_style`, and every choice label it compares is captured by a line-scoped matcher;
-- a `permission_continuation` rule declares no operation, choices or answers.
+Before each stage, bind a fresh observation to the original request and selected choice (§ Request-bound permission responses). An ungated stage is focus-independent. Focus gates require the named choice to be focused on the request. A continuation gate requires the exact continuation specified in the backend table, reached through the preceding stage gated on the choice it continues (§ Continuation screens). A continuation itself carries no operation or choices and has no answer plan. A gated plan gates every stage and ends at the selected choice or its continuation.
 
 ###### Focused-choice resolution
 
-A focus matcher declares `focus_style` `background` or `marker`; a focus-gated plan whose focus matcher declares neither fails with `a focus-gated plan needs a focus_style matcher`. Under `marker`, the focused choice is the one choice whose label matcher matched the same row as the focus matcher; no such choice, or several, resolve to no choice.
+Use the focus style of the applicable backend form. Under marker focus, the focused choice is the one choice whose label matcher matched the same row as the focus matcher; no such choice, or several, resolve to no choice.
 
 A focus matcher with `focus_style: "background"` resolves the focused choice from cell styling, without depending on the theme:
 
@@ -2100,30 +2178,27 @@ The majority rule holds in every layout: the OpenCode compact layout has no left
 
 A focus on an option without a choice entry, on several options or on none resolves to no choice, and a gate that does not hold is never written. The focus value compared in the observed request, the answer match and the write-time binding is the resolved focused choice id (or none) together with a capture that depends on the focus style. Under `background` the capture is the focus matcher's capture; the focus text alone does not change when a styling-only focus moves, so the resolved choice id makes a styling-only focus change start a new request generation. Under `marker` the capture is the choice-label row layout, the row each choice label matched, which stays constant while only the marker moves (the focus matcher's own text changes), so a between-stage focus gate compares an unchanged capture and only a change in the choice rows' layout changes it.
 
-The required `capabilities.composer.submission` object has exactly `prompt` and `exec`. Each holds exactly `prefix_hex,submit_hex,literal_framing,plain_literal_limit,fixture_ids`. Prompt has an empty prefix and exec has `2120`, encoding `! `. Use the operation's own submit bytes and framing. Validate each plan's citations independently under §9.3 Detection conformance.
+| Backend | Member framing | Plain prompt limit | Plain exec limit | Director framing and plain limit |
+|---|---|---|---|---|
+| Claude | `plain` | 456 scalars | 456 scalars | `plain`, 456 scalars |
+| Codex | `bracketed_paste` | 1024 bytes | 1000 bytes | `bracketed_paste`, null |
+| OpenCode | `plain` | 380 scalars | 380 scalars | `plain`, 380 scalars |
 
-| Composer field | Required value |
-|---|---|
-| `literal_framing` | `plain` or `bracketed_paste`; the latter requires native evidence that the framed literal and measured submit key submit at every measured size through the maximum preview |
-| `plain_literal_limit` | `null` when the maximum preview submits plainly, otherwise exactly `unit,max`, with unit `bytes` or `scalars` and integer max ≥ 1; this is the selected tested cap for plain prefix plus literal. A size-gated backend uses its stable measured boundary and a timing-gated backend uses a conservative tested cap |
-
-Bracketed framing writes the operation prefix plainly, then opening marker `1b5b3230307e`, unchanged literal UTF-8 and closing marker `1b5b3230317e` as one literal stage. The transport exposes the child's current DEC private mode 2004 from its parsed screen.
+The prompt prefix is empty, the exec prefix is `2120` (`! `), and each backend submits with `0d`. The plain limit applies to prefix plus literal. Bracketed framing writes the operation prefix plainly, then opening marker `1b5b3230307e`, unchanged literal UTF-8 and closing marker `1b5b3230317e` as one literal stage. The transport exposes the child's current DEC private mode 2004 from its screen model.
 
 | Plan property | Inclusive limit or required representation |
 |---|---|
 | Answer stages | 1–16 ordered stages. |
-| Escape | No stage contains the byte `1b`, for every backend. |
-| Answer bytes | 1–256 decoded bytes per stage; at most 4096 decoded bytes per plan. |
-| Composer submit key | 1–32 decoded bytes. |
-| Composer prefix | Zero bytes for prompt; exactly two bytes for exec as specified above. |
-| Encoded native ordinary submission | At most 65536 bytes for prefix, literal UTF-8, both paste markers when framed (12 bytes) and submit key together; the complete control JSON independently satisfies the control-frame limit (§ Input arbitration and the original native answer). |
-| Hex byte definitions | Even-length lowercase hexadecimal, with nonempty bytes wherever the domain above requires them. |
+| Escape | Answer-stage bytes exclude `1b`. |
+| Answer bytes | 1–256 bytes per stage, at most 4096 per plan. |
+| Composer submit key | 1–32 bytes. |
+| Encoded ordinary submission | At most 65536 bytes for prefix, literal UTF-8, both paste markers when framed (12 bytes) and submit key together. The control JSON independently meets the control-frame limit (§ Input arbitration and the original native answer). |
 
-Validate the complete shape, reference set, hex form and byte/stage bounds before decoding and constructing an executable plan. Keep selected native bytes and live semantic identity in memory, outside error messages, diagnostic output and persistence. An ordinary submission writes its chunked literal stage and submit-key stage separately (§ Measured submission plans and settle intervals). A write that transfers zero bytes because the descriptor would block (`EAGAIN`/`EWOULDBLOCK`) or the call was interrupted (`EINTR`) yields and requires fresh validation before another write. Answer stages retain their independently measured order and request/choice/focus gates; a positive short answer stage stops the remaining plan with uncertainty.
+Keep selected bytes and live semantic identity in memory, outside diagnostic output and persistence. An ordinary submission writes its literal and submit stages separately. A write that transfers zero bytes because the descriptor would block (`EAGAIN`/`EWOULDBLOCK`) or was interrupted (`EINTR`) yields and requires fresh validation. A positive short answer stage stops the remaining plan with uncertainty.
 
 ##### Measured submission plans and settle intervals
 
-Use the measured operation plans in the shipped catalog, validated by §9.3 Detection conformance.
+Use the backend's measured operation plan, validated by §9.3 Detection conformance.
 
 The runner uses these monotonic bounds within the original attempt deadline:
 
@@ -2143,7 +2218,7 @@ Select message text under §6.5 Push notifications. Apply the following framing 
 | Plan declares `bracketed_paste` and the child has enabled mode 2004 | Bracketed literal |
 | Plain limit is null, or rendered prefix plus literal is within it | Plain literal |
 | Verified-composer prompt/exec whose literal does not fit the live composer with headroom | Queue with zero bytes and `defer_reason=composer_too_small` |
-| Verified-composer delivery whose empty screen selects no single `composer.text` rule | Hold or queue with zero bytes under `composer_geometry_unavailable` |
+| Verified-composer delivery whose empty screen selects no single `composer_text` rule | Hold or queue with zero bytes under `composer_geometry_unavailable` |
 | Immediate prompt/exec exceeds the plain limit | Zero-byte refusal before receipt reservation (§6.3 Error Messages) |
 | Queued prompt/exec exceeds the plain limit | Settle `not_submitted` with outcome reason `plain_limit_exceeded`, publish the result and advance the FIFO |
 
@@ -2151,7 +2226,7 @@ When an executable plan applies without composer verification, keep its declared
 
 Without a plan, use three stages: `1b` (Escape), the unframed operation prefix followed by the literal's unchanged UTF-8 bytes, then `0d` (Enter). Wait 500 ms after Escape and apply the backend's literal settle interval after the last literal byte. Check `prefix_bytes + literal_bytes + 1 ≤ 65536`, counting Enter and excluding the separate Escape. Issue `native composer payload exceeds 65536 bytes` before writing if it fails. Zero-byte reselection can change the framing. Pin it on the first positive write.
 
-For messages follow § Recipient PTY delivery. The stage sequence below applies to explicit prompt and exec and to fallback delivery. A verified-composer run is one whose recorded backend's bundled profile supplies empty-composer observation and an executable plan for the operation: `prompt` for prompts, `exec` for native commands. The runner and every client derive this predicate from the same recorded identity. The attempt budget must cover the literal settle, the Escape settle for fallback delivery, and the 250 ms stage write margin. A verified-composer run also requires the 2 s post-submit verification window. An immediate attempt below that bound queues with zero bytes and `defer_reason=delivery_budget_exhausted`; a deferred head waits with zero bytes under the same obstacle and retries with its own five-second attempt budget.
+For messages follow § Recipient PTY delivery. The stage sequence below applies to explicit prompt and exec and to fallback delivery. A verified-composer run is one whose recorded backend supplies empty-composer observation and an executable plan for the operation: `prompt` for prompts, `exec` for native commands. The runner and every client derive this predicate from the same recorded identity. The attempt budget must cover the literal settle, the Escape settle for fallback delivery, and the 250 ms stage write margin. A verified-composer run also requires the 2 s post-submit verification window. An immediate attempt below that bound queues with zero bytes and `defer_reason=delivery_budget_exhausted`; a deferred head waits with zero bytes under the same obstacle and retries with its own five-second attempt budget.
 
 1. Revalidate run, placement, observer and interaction state. Before any child byte, reserve a durable input receipt for prompt or exec (§ Durable input receipts and settlement).
 2. Write the selected literal stage. A positive short write retains the unwritten suffix and cumulative count, stays `partial` and returns to the pre-write wait without settling; each further chunk needs a fresh write authorization after fresh ordinary draining and an interaction check.
@@ -2480,7 +2555,7 @@ Human input whose bytes exactly equal an allowlisted reply and arrive within the
 
 #### Classification and episode identity
 
-Each detector consumes a reconstructed screen, cursor and screen-mode evidence, output sequence and backend, and returns a typed observation with its rule identifier, matched region, extracted visible operation/choices, a semantic fingerprint and an evidence designation (§ Detection algorithm). Rules compile at startup, and an invalid rule definition fails. Profiles are bundled locally in CAFleet, never loaded from remote rules or herdr manifests.
+Each detector consumes a reconstructed screen, cursor and screen-mode evidence, output sequence and backend, and returns a typed observation with its rule identifier, matched region, extracted visible operation/choices, a semantic fingerprint and an evidence designation (§ Detection algorithm). Use the local backend definitions. Invalid required patterns fail as invariants.
 
 | Classification | Evidence needed | Meaning |
 |---|---|---|
@@ -2492,7 +2567,7 @@ Each detector consumes a reconstructed screen, cursor and screen-mode evidence, 
 
 The persisted episode classes are exactly the §8 `member_interactions.classification` values; every other classification creates no interaction row. Each frame has exactly one of these primary observations.
 
-A title such as `Action Required`, a quoted approval transcript, a transcript viewer and an old permission line cannot independently create `permission_request`. Profiles must bind controls to the same live region, distinguish general questions/startup forms, and remain explicit about wrapping, layout changes and competing rules. Conflicting strongest classifications yield `unknown_interaction` and preserve the screen. A run whose backend has no bundled profile, or whose profile declares no detection, advertises unknown coverage; missing matches never imply that all requests were observed.
+A title such as `Action Required`, a quoted approval transcript, a transcript viewer and an old permission line cannot independently create `permission_request`. Backend predicates bind controls to the same live region, distinguish general questions/startup forms, and remain explicit about wrapping, layout changes and competing rules. Conflicting strongest classifications yield `unknown_interaction` and preserve the screen. An undeclared detection capability yields unknown coverage. A missing match supplies no request evidence.
 
 An episode is a CAFleet observation identity, `(run_id, episode_seq)`, not a native request ID. Allocate `episode_seq` monotonically within a run when a stable live interaction first appears. A candidate is *stable* after two compatible observations at least 100 ms apart, rechecked after 100 ms even if no bytes arrive; an episode opens only for a stable candidate. Gate programmatic input immediately on the first candidate, before this notification debounce.
 
@@ -2537,7 +2612,7 @@ The §8 DDL fixes the runtime tables' exact columns, types, enums, nullability, 
 
 Readers return existing records and their associated message bytes unchanged on replay. `cleanup_state` begins `incomplete` and becomes complete only after successful shutdown cleanup, so a live/crashed run makes no prior completion claim.
 
-`coverage` is `tested` when the run's backend's bundled profile declares detection, and `unknown` otherwise (§6.9 Bundled profiles and native screen fixtures); it describes the bundled profile's declared detection, not universal prompt detection. `launch_nonce` is a random 32-byte value encoded as hex and stored with the run so later same-user control clients can present it; it prevents accidental reuse of stale endpoints and is not a privileged authorization credential. Validate member/fleet/Director ownership against broker records within each mutation transaction; inbox inserts additionally require their active/live status, while archived recovery validates historical ownership.
+`coverage` reports the run backend's detection capability (§ Backend terminal behavior). `launch_nonce` is a random 32-byte value encoded as hex and stored with the run so later same-user control clients can present it; it prevents accidental reuse of stale endpoints and is not a privileged authorization credential. Validate member/fleet/Director ownership against broker records within each mutation transaction; inbox inserts additionally require their active/live status, while archived recovery validates historical ownership.
 
 Use the event kind domain from §8 `member_runtime_events.kind`. Write the common keys in order `event_id,run_id,event_seq,member_id,fleet_id,director_member_id,kind,interaction_id,classification,observed_at,source,decision_outcome,evidence`. Append the kind-specific keys below, then a required `director_action`.
 
@@ -2625,7 +2700,7 @@ A blocker event's `director_action` is `{"kind":"reconcile_uncertain_input","ins
 Inspect the uncertain input and the member's pane, then settle the input with input reconcile from that evidence. The next eligible writer can proceed once the receipt and its independent write protections allow it.
 ```
 
-A verified empty composer lets queued explicit input resume on its next eligible queue turn once any notification slot releases (§ Recipient PTY delivery). Fresh verified empty chat after a possible explicit literal write also satisfies the notification admission protection for that literal. A composer that stays unverified after clearing indicates a profile composer-rule defect. Orderly shutdown and recovery preserve deduplication of head events.
+A verified empty composer lets queued explicit input resume on its next eligible queue turn once any notification slot releases (§ Recipient PTY delivery). Fresh verified empty chat after a possible explicit literal write also satisfies the notification admission protection for that literal. A composer that stays unverified after clearing indicates a backend editor-verification defect. Orderly shutdown and recovery preserve deduplication of head events.
 
 #### CLI presentation contract
 
@@ -2662,7 +2737,7 @@ Durability begins at a successful SQLite commit, and notification is claimed onl
 | `source` | Stored `message` |
 |---|---|
 | `event_writer` | `event writer: <text>` for a writer failure text that differs from the current one, `event writer rejected <kind> event <event_seq>: <text>`, `event writer fenced: <cause>` and `diagnostic buffer overflow: N entries dropped` |
-| `observation` | `observation gap opened: <code>` with the observation failure code, and `observation: pane <rows>x<columns> below the <backend> minimum <min_rows>x<min_columns>` when the pane turns below its profile's minimum (§ Composer geometry and fit) |
+| `observation` | `observation gap opened: <code>` with the observation failure code, and `observation: pane <rows>x<columns> below the <backend> minimum <min_rows>x<min_columns>` when the pane turns below the backend's minimum (§ Composer geometry and fit) |
 | `deferred_input` | `deferred input: …` |
 | `queue_housekeeping` | `queue housekeeping: …` |
 | `preview_sweep` | Member message write and storage diagnostics (§ Runner pending-preview sweep) |
@@ -2789,7 +2864,7 @@ A process loss, ownership change or unavailable receipt preserves durable uncert
 
 Native-exec success establishes submission only. Queueing creates no permission event and leaves the native request open. § Message accounting governs preview state.
 
-Screen observation cannot create an atomic native request API: unread child output may race with a write, an unknown CLI can redraw unexpectedly, and a person can type concurrently. The runner therefore guarantees zero ordinary-input bytes for detected and candidate interactions and refuses uncertain states; tested composer profiles bound the remaining race for profile delivery without asserting universal prompt preservation. Release evidence must include this race and preserve uncertainty instead of authorizing a second submission.
+Screen observation cannot create an atomic native request API: unread child output may race with a write, an unknown CLI can redraw unexpectedly, and a person can type concurrently. The runner therefore guarantees zero ordinary-input bytes for detected and candidate interactions and refuses uncertain states; tested composer verification bounds the remaining race for profile delivery without asserting universal prompt preservation. Release evidence must include this race and preserve uncertainty instead of authorizing a second submission.
 
 Human keystrokes from the outer terminal pass to the child as native input, including the human's intentional approval, denial or cancellation. A Director may submit a request-bound allow or deny through the permission-response path below after applying its session decision policy; previews stay pending and prompt/exec input stays queued with zero bytes during the request. Keep attributed decisions, key submission, native outcomes and actual continuation separately observable. Unknown answer capability or uncertain request identity preserves manual original-surface operation.
 
@@ -2799,17 +2874,17 @@ Apply these rules in order to `member prompt` and `member exec`. Use § Recipien
 
 1. Validate target/run identity, reachability, writer ownership, storage and receipt history. An uncertain prior attempt under this operation's own key is an operational failure; while another prompt or exec of this run is uncertain, the FIFO is stopped (§ Runner-owned deferred delivery). Unknown detection coverage is valid capability absence.
 2. A candidate or open detected interaction queues ordinary input with zero bytes. An obscured interaction remains preserved, and `permission_request`, `question` and `unknown_interaction` are all blocking interactions.
-3. A verified empty composer with the operation's executable plan uses profile delivery without Escape (§ Measured submission plans and settle intervals). The literal must fit the live composer: a prompt or exec queues with zero bytes under `composer_too_small`, or `composer_geometry_unavailable` when the screen selects no single `composer.text` rule, until it fits (§ Composer geometry and fit). This includes a working member whose composer row is empty: the native CLI queues the submitted input behind its current turn without interrupting it.
+3. A verified empty composer with the operation's executable plan uses profile delivery without Escape (§ Measured submission plans and settle intervals). The literal must fit the live composer: a prompt or exec queues with zero bytes under `composer_too_small`, or `composer_geometry_unavailable` when the screen selects no single `composer_text` rule, until it fits (§ Composer geometry and fit). This includes a working member whose composer row is empty: the native CLI queues the submitted input behind its current turn without interrupting it.
 4. With an executable plan and a busy composer, queue explicit input with zero bytes under `composer_busy` and drain by profile delivery when verified empty. Apply § Recipient PTY delivery for automatic notification admission.
-5. With no executable plan for this operation, including when the profile is absent, use delivery fallback. Send Escape, settle 500 ms, write the literal prefix and text, wait for the fallback literal settle interval, then send Enter (`0d`).
+5. With no executable plan for this operation, use delivery fallback. Send Escape, settle 500 ms, write the literal prefix and text, wait for the fallback literal settle interval, then send Enter (`0d`).
 
 | Selection | Bytes | `delivery.method` | Selection reason |
 |---|---|---|---|
 | Queued behind an interaction, composer, composer fit, earlier input or insufficient attempt budget | Zero | `null` until a later attempt selects one | `interaction_open`, `interaction_candidate`, `composer_busy`, `composer_too_small`, `composer_geometry_unavailable`, `earlier_input` or `delivery_budget_exhausted` |
-| Profile delivery | Literal stage, backend's literal settle, measured submit key | `profile` | `null` |
+| Measured backend delivery | Literal stage, backend's literal settle, measured submit key | `profile` | `null` |
 | Fallback | Escape, settle, literal stage, settle, `0d` | `fallback` | `submission_plan_unavailable` (rule 5) |
 
-The Director interrupts a working member explicitly with `cafleet member press MEMBER_ID --from-member-id DIRECTOR_ID Escape`; ordinary delivery sends a member whose profile has an executable plan no Escape.
+The Director interrupts a working member explicitly with `cafleet member press MEMBER_ID --from-member-id DIRECTOR_ID Escape`; ordinary delivery with an executable plan uses its measured submit sequence.
 
 Send fallback through the member's PTY. Preserve the literal and any exec `! ` prefix. Prompt and exec use ordinary receipts. Recheck interactions before Escape and every later stage. A newly detected interaction before the first byte requeues ordinary input. After any positive write, including Escape alone, follow § Stop cause.
 
@@ -2881,7 +2956,7 @@ Keep messages queued while the runner is unavailable (§6.2 Messaging).
 
 Read the launch binding on each due inbox turn (§ Recipient PTY delivery). A binding change disarms Enter and preserves the occupied slot on the same PTY until release. While bound, use the shared schedule. Defer on storage errors. An unbound launch relays the terminal without sampling.
 
-Publish at most once per second, starting at the first eligible turn. Require the same database identity and update only the matching session and fleet. Record the UTC observation time, current rows and columns, the selected profile's minimum pair when available and the current preview ID if any. Store no editor text. A failed sample update leaves the relay running and retains unpublished uncertainty for the next attempt.
+Publish at most once per second, starting at the first eligible turn. Require the same database identity and update only the matching session and fleet. Record the UTC observation time, current rows and columns, the backend's minimum pair when available and the current preview ID if any. Store no editor text. A failed sample update leaves the relay running and retains unpublished uncertainty for the next attempt.
 
 | Check in order | Reason | State |
 |---|---|---|
@@ -2902,13 +2977,13 @@ The bound Director and ordinary member use the same delivery procedure, with one
 
 **Schedule.** Schedule a regular inbox turn on the first live delivery turn and every 250 ms thereafter. Inspect an occupied slot on its first occupied turn and every 50 ms thereafter. Advance each due monotonic deadline from the current turn, even when work is held. Inspect once on a coincident turn and handle the occupied slot first. An Enter request owns the turn. A free slot can attempt admission on a regular inbox turn or on the turn that releases the previous message. Use the same inspected editor and drain proof for at most one head lookup and one literal attempt. A release turn leaves the regular inbox cadence intact. If the queue is empty or admission is held, the free slot waits for the next regular inbox turn. Reset the occupied deadline whenever the message ID changes, including when one message replaces another on the release turn. Continue transport forwarding, activity tracking and invalidation between inspections.
 
-**Admission.** Require a live binding or run owner, healthy observation, a current unambiguous profile-verified chat editor and no pending human input. Verified empty and nonempty editors qualify under the profile guards for modes, menus, permission requests, questions and candidate interactions. A Codex native queue hint vetoes literal admission. With an occupied slot awaiting Enter, the same hint permits comparison and Enter under the ordinary rules for an independently verified editor.
+**Admission.** Require a live binding or run owner, healthy observation, a current unambiguous backend-verified chat editor and no pending human input. Verified empty and nonempty editors qualify under the native editor guards for modes, menus, permission requests, questions and candidate interactions. A Codex native queue hint vetoes literal admission. With an occupied slot awaiting Enter, the same hint permits comparison and Enter under the ordinary rules for an independently verified editor.
 
-Before literal admission or automatic Enter, require a verified empty editor, a complete whitespace-only draft or the first non-whitespace character from a verified logical start. A leading `/` or `!` at that position requires validated profile evidence that it is literal chat, including after a command menu closes. Hold when the start is unknown or clipping hides the first non-whitespace character. A leading space can establish a header mismatch while the command guard still holds. OpenCode Mini uses the same gutter for the first row and continuations. Require a draft shorter than the native text window to establish its start. Apply the same limit to the projected editor when selecting the body or fetch notice.
+Before literal admission or automatic Enter, require a verified empty editor, a complete whitespace-only draft or the first non-whitespace character from a verified logical start. A leading `/` or `!` at that position requires validated editor evidence that it is literal chat, including after a command menu closes. Hold when the start is unknown or clipping hides the first non-whitespace character. A leading space can establish a header mismatch while the command guard still holds. OpenCode Mini uses the same gutter for the first row and continuations. Require a draft shorter than the native text window to establish its start. Apply the same limit to the projected editor when selecting the body or fetch notice.
 
-A possibly written explicit prompt or exec literal blocks notification admission until fresh profile-verified empty chat after that write boundary or PTY termination. Keep this protection independent of unresolved explicit attempts, edits, observation acknowledgement and receipt reconciliation. Give earlier explicit input priority. Hold later explicit prompts and exec requests until slot release. Preserve native human input and request-bound permission answers on their existing paths.
+A possibly written explicit prompt or exec literal blocks notification admission until fresh backend-verified empty chat after that write boundary or PTY termination. Keep this protection independent of unresolved explicit attempts, edits, observation acknowledgement and receipt reconciliation. Give earlier explicit input priority. Hold later explicit prompts and exec requests until slot release. Preserve native human input and request-bound permission answers on their existing paths.
 
-**Placement.** Select the recipient's oldest queued row under §6.2 Messaging. For an empty editor use the selected literal as-is. In a draft, require the profile to map the native caret to a unique boundary for fit and separator selection. Add one ASCII space on each side that borders existing text on the same logical line. Test the body first and then the fetch notice. Apply framing, payload and collapse limits to the insert and verify the projected combined text fits the live geometry. An ambiguous caret, unknown fit or two forms that fail fit leave the head queued with zero written bytes. Validate profile coverage for nonempty insertion. Use one literal write with the selected framing at the native caret, with no caret movement, deletion or Escape. Reserve the submit key for the occupied slot.
+**Placement.** Select the recipient's oldest queued row under §6.2 Messaging. For an empty editor use the selected literal as-is. In a draft, require a unique native caret mapping for fit and separator selection. Add one ASCII space on each side that borders existing text on the same logical line. Test the body first and then the fetch notice. Apply framing, payload and collapse limits to the insert and verify the projected combined text fits the live geometry. An ambiguous caret, unknown fit or two forms that fail fit leave the head queued with zero written bytes. Validate native editor support for nonempty insertion. Use one literal write with the selected framing at the native caret, with no caret movement, deletion or Escape. Reserve the submit key for the occupied slot.
 
 **Write boundary.** For each literal and Enter attempt, take the pane input lock nonblockingly. Drain input and output within the existing bounds and inspect the current screen before starting a short immediate SQLite transaction with zero busy wait. Revalidate database identity, owner, placement, explicit-input blockers, shutdown and the original deadlines at the existing boundaries. For a literal, recheck the queued head in the transaction. Consume the single-use drain proof, checking keyboard, pointer, child output, pending resize and readiness of both input sources. Defer on contention, stale proof or late activity. Make one nonblocking write and commit the result before waiting or cleaning up. No SQLite rollback can retract PTY bytes.
 
@@ -2920,7 +2995,7 @@ A possibly written explicit prompt or exec literal blocks notification admission
 | Awaiting Enter | A complete or possibly written automatic Enter, a recognized manual submit, binding or run loss, storage fencing or attempt budget exhaustion moves the slot to Awaiting clearance. |
 | Awaiting clearance | Hold disarmed until the release evidence below qualifies or the PTY ends. |
 
-**Enter.** Require a committed pending write, a verified active chat editor with a known cursor, and current child output newer than the literal and any applicable human input or resize boundary. Apply the chat guards, prioritize pending human input and require any selected paste mode to remain enabled. Read the leading cells at logical offset zero from the profile's prompt boundary through verified soft-wrap joins. Match the exact brackets, spaces and unpadded IDs of `[cafleet #MESSAGE_ID from #SENDER_ID]`.
+**Enter.** Require a committed pending write, a verified active chat editor with a known cursor, and current child output newer than the literal and any applicable human input or resize boundary. Apply the chat guards, prioritize pending human input and require any selected paste mode to remain enabled. Read the leading cells at logical offset zero from the native prompt boundary through verified soft-wrap joins. Match the exact brackets, spaces and unpadded IDs of `[cafleet #MESSAGE_ID from #SENDER_ID]`.
 
 | Verified editor evidence | Enter threshold |
 |---|---|
@@ -2932,7 +3007,7 @@ For a nonmatching draft, measure the ten-minute interval from the first eligible
 
 Veto writes while a resize signal is pending. Compare the reported dimensions to the effective size, including the initial PTY size. An identical report preserves the screen sequence, resize generation and quiet interval. Once it clears, the next due inspection can obtain a new write proof without new child output. A genuine resize invalidates timing and requires current output under the same rules as other redraws.
 
-Both Enter paths use the profile submit key and the same guarded write. Pre-write deferrals preserve the attempt budget. After a proven zero-byte Enter, re-evaluate the current editor on the next due inspection, even if the same frame remains current. A matching header can retry immediately and other verified nonempty text starts a new ten-minute interval. A second proven zero-byte Enter disarms automatic Enter. Enter submits the entire editor, including any text after the header or a replacement draft.
+Both Enter paths use the measured submit key and the same guarded write. Pre-write deferrals preserve the attempt budget. After a proven zero-byte Enter, re-evaluate the current editor on the next due inspection, even if the same frame remains current. A matching header can retry immediately and other verified nonempty text starts a new ten-minute interval. A second proven zero-byte Enter disarms automatic Enter. Enter submits the entire editor, including any text after the header or a replacement draft.
 
 **Release.** A complete or possibly written automatic Enter or a complete manual submit forwarded against verified active chat establishes the submit boundary and disarms automatic Enter. Verify manual submission against the forwarding screen sequence and resize generation, and retain that evidence through later redraws. An unverified manual submit disarms automatic Enter and requires a subsequent verified submit for ordinary release. Release on the first eligible inspection showing a complete, verified empty editor from fresh child output newer than the submit boundary. Hold the slot through blank frames before a qualifying submit and through nonempty or unreadable frames after it.
 
@@ -2999,7 +3074,7 @@ Method, appended clause, framing, inline/pointer rendering, native prefix/key by
 
 `defer_reason` records why a request first entered the queue and stays paired with its original `deferred_at`. `delivery_reason` records the eventual selected-method reason or a terminal zero-byte cancellation reason. The owned transaction that changes an ordinary receipt to `in_progress` commits its `delivery_method` and `delivery_reason` before the first byte: profile delivery has a null reason, and fallback has `submission_plan_unavailable`, also for an immediate fallback. A zero-byte requeue clears unexecuted selection metadata before any later reselection; a terminal zero-byte cancellation commits a null method and its outcome reason. After any possible positive write, the selected method and reason persist through accepted, uncertain and settled states.
 
-Every result consumer projects these durable fields rather than recomputing a reason from the current catalog or composer. Receipt outcome and eventual method and reason commit together, and the deferred-result event follows from that durable receipt (§ Input delivery result event).
+Every result consumer projects these durable fields rather than recomputing a reason from current backend behavior or editor state. Receipt outcome and eventual method and reason commit together, and the deferred-result event follows from that durable receipt (§ Input delivery result event).
 
 | Ordinary receipt state/disposition | `submission.status` | Stage without a cache entry | `delivery.status` | Method and reason |
 |---|---|---|---|---|
@@ -3054,7 +3129,7 @@ Before deciding, establish the actual command/tool operation, arguments, absolut
 
 The Director's permission CLI is `cafleet permission inspect` and `cafleet permission respond`; §6.3 Permission commands owns their arguments, validation and inspection/response projections. `inspect` verifies the current durable event/message/interaction association, retains the genuine concrete pane lock, probes the pinned owner and resolves unread output/manual progress under the original deadline clipped to any inherited SQL bound. Current authority comes from the actual parsed screen, a complete choice/focus match (a single-request choice for a permission request, a declared choice for a question) and the stable tracked episode; observation freshness is checked independently of ordinary composer eligibility. Unsupported or blocked capability is an explicit result, and incomplete observation supplies no token.
 
-The runner issues one current random token bound in memory to the complete database/run/nonce/epoch, interaction/episode, live operation/choice/focus identity, both `human_generation` and `pointer_generation` and full immutable decision-to-plan or choice-to-plan set, including every rule and stage identity. A checked invalidation generation records the first incompatible candidate/request, obscurity, observation gap/degradation or incomplete observation, even when the original display returns before inspection. Positive keyboard or pointer input (§ Terminal reply classification), shutdown and ownership loss also revoke authority; arithmetic or randomness failure returns an explicit error. Repeated compatible inspections reuse the token. A changed focused choice revokes it even within the same episode. A fresh eligible inspection then issues a new token. A tested equivalent redraw/resize preserves it only when the exact profile proves unchanged semantic/choice/focus and plan identity; output sequence alone is evidence rather than revocation. Healthy transient queue pressure defers authority without rebinding the token. The random value is independent of hidden-text hashes and authorization; a revoked token requires fresh inspection and decision reconciliation.
+The runner issues one current random token bound in memory to the complete database/run/nonce/epoch, interaction/episode, live operation/choice/focus identity, both `human_generation` and `pointer_generation` and full immutable decision-to-plan or choice-to-plan set, including every rule and stage identity. A checked invalidation generation records the first incompatible candidate/request, obscurity, observation gap/degradation or incomplete observation, even when the original display returns before inspection. Positive keyboard or pointer input (§ Terminal reply classification), shutdown and ownership loss also revoke authority; arithmetic or randomness failure returns an explicit error. Repeated compatible inspections reuse the token. A changed focused choice revokes it even within the same episode. A fresh eligible inspection then issues a new token. A tested equivalent redraw/resize preserves it only when the backend proves unchanged semantic/choice/focus and plan identity; output sequence alone is evidence rather than revocation. Healthy transient queue pressure defers authority without rebinding the token. The random value is independent of hidden-text hashes and authorization; a revoked token requires fresh inspection and decision reconciliation.
 
 A cursor transit is the one incompatible frame that leaves the generation unchanged. It is a frame that yields no current request while a request is current, is not a verified non-interaction, and keeps every row of the current request's matched live region identical in text to the frame that established the request; typically the native CLI moves the cursor outside the form to redraw another part of the screen. During a transit the request is not current, so inspection returns no token and a response is blocked. A following frame with the same request restores it under the unchanged generation and token. A changed region row, a different request fingerprint, closure, `obscured` visibility, an observation gap, child exit and positive manual input still invalidate immediately.
 
@@ -3072,7 +3147,7 @@ Inspection exposes the current metadata evidence only through its §6.3 projecti
 
 A tested inspection lists the supported keys from the current plan set. Set `answer_rule_id` to the common plan ID when every listed key resolves to the same ID, or null when they differ. A client accepts null and validates a supplied ID as nonblank and at most 256 UTF-8 bytes. Resolve the chosen decision or choice against the token's bound live plan set on response.
 
-Use versioned control operations `permission_inspect` and `permission_respond`. A five-second command deadline covers locking, database reads and socket exchange. Before the first byte, the serialized runner resolves pending manual input and unread output, revalidates the current visible stable permission request/token and tested answer capability, and reserves the active response under the current ownership epoch. The capability binds to the response without a profile identifier: its backend equals the run's, its request rule equals the event evidence `rule_id`, and its plan key equals the requested decision or choice. An answer definition requires the `fixture_ids` key, whose value runtime loading and response validation leave unread. Bundled conformance validates that list under §9.3. The request token, expected owner epoch and event/message association bind the response to the inspection that minted the token. A decision on a question, a choice on another class, a choice without a tested plan of the current question, other interaction classes, a second answer for the episode, stale identity or unavailable storage receive zero-byte rejection. Write only the profile's answer plan for that key, rechecking relevant state and each stage's gate before that stage; partial writes or ambiguous state return `uncertain`. The CLI accepts semantic allow/deny decisions and declared question choice ids, not arbitrary key sequences.
+Use versioned control operations `permission_inspect` and `permission_respond`. A five-second command deadline covers locking, database reads and socket exchange. Before the first byte, the serialized runner resolves pending manual input and unread output, revalidates the current visible stable permission request/token and tested answer capability, and reserves the active response under the current ownership epoch. Bind the response to the run backend, the request rule that matches the event evidence `rule_id` and the plan key that matches the requested decision or choice. The request token, expected owner epoch and event/message association bind the response to the inspection that minted the token. A decision on a question, a choice on another class, a choice without a tested plan of the current question, other interaction classes, a second answer for the episode, stale identity or unavailable storage receive zero-byte rejection. Write only the backend's answer plan for that key, rechecking relevant state and each stage's gate before that stage; partial writes or ambiguous state return `uncertain`. The CLI accepts semantic allow/deny decisions and declared question choice ids, not arbitrary key sequences.
 
 Track answer progress as cumulative actual positive byte counts across ordered stages. A complete nonfinal stage retains `partial` progress; only complete final-stage submission establishes `submitted` and returns acceptance. A stage write returning `EAGAIN`/`EWOULDBLOCK` or `EINTR` with zero bytes may yield within the same attempt and original expiration. Retain the untouched next-stage index and any cumulative `partial` progress, then retry only that stage after fresh actual drain, current token/request/choice/focus/plan, `human_generation`, `pointer_generation` and owner validation under a fresh write authorization. Completed stages stay completed, and this continuation is not a new invocation.
 
@@ -3084,7 +3159,7 @@ Record the episode's first positive answer byte in memory. From that point the a
 
 §6.3 Permission commands fixes the inspection and response output, exit codes and failure output. When asking the user to execute a response, present the concrete command with actual snapshot values; stale values fail before bytes.
 
-Answer-profile capability belongs to the run's bundled profile, rests on native evidence that provenance validation verifies (§ Bundled profiles and native screen fixtures) and is independently tested for allow and deny, and for each question choice. It specifies request form/rule, single-request choice semantics for a decision or the declared choice for a question, focus/selection requirements, exact key stages and output revalidation. Use real native evidence rather than invented Enter/Escape mappings. Persistent/session-wide permission changes have no decision answer. Unsupported answer profiles preserve manual native input. Lacking an atomic native request API, serialize available input/output, reject observed mismatches and retain uncertainty for remaining races and indistinguishable requests.
+The run backend defines answers independently for each decision or question choice. §9.3 tests each answer against native evidence. It specifies request form/rule, single-request choice semantics for a decision or the declared choice for a question, focus/selection requirements, exact key stages and output revalidation. Use real native evidence rather than invented Enter/Escape mappings. Persistent/session-wide permission changes have no decision answer. An unsupported answer requires manual native input. Lacking an atomic native request API, serialize available input/output, reject observed mismatches and retain uncertainty for remaining races and indistinguishable requests.
 
 #### Director consumption and continuation
 
@@ -3094,12 +3169,12 @@ Record the unfinished action in host-owned state, verify the durable event/messa
 
 | Stage | Observable evidence | What remains outstanding |
 |---|---|---|
-| Detection | Rule/profile and current episode evidence | Durability and Director reception. |
+| Detection | Backend rule and current episode evidence | Durability and Director reception. |
 | Persistence | Event ID plus committed inbox message ID | Director receipt. |
 | Receipt | Inline text or ID-based fetch with a Director-owned pending-action record | Decision and verification of authority. |
 | Decision | Director auto-mode evidence and attributed decision, or the user's request-specific decision | Answer-key submission and native result. |
 | Answer-key submission | The bound response's stage and the runner's in-memory episode state, or attributed manual native input | Native decision evidence and actual operation result. |
-| Native decision observed | Explicit profile-supported native evidence, when available | Actual operation result and dependent continuation. |
+| Native decision observed | Explicit native evidence recognized by the backend, when available | Actual operation result and dependent continuation. |
 | Episode disappears | Closure reason and current screen | Decision and execution outcome may remain unknown. |
 | Continuation verified | Actual operation result/output and member's resumed dependent work | Any remaining task-specific work. |
 
@@ -3116,7 +3191,7 @@ A routed request that arrives with no event follows the refusal route above.
 
 #### Coverage and latency
 
-A run whose backend has no bundled profile, and a capability its bundled profile does not declare, retain explicit `unknown` coverage and manual operation; fixed-policy launch modes use the backend's bundled profile like every other mode.
+A run without detection retains explicit `unknown` coverage and permits manual operation. Fixed-policy modes use the same terminal behavior as the backend's other modes.
 
 With a live member runner and available storage, the latency target is two seconds from a stable prompt to inbox commit. While the verified Director wrapper is bound and the editor and notification slot permit admission, the target is another two seconds from commit to the start of a Director delivery attempt (§ Recipient PTY delivery).
 
@@ -3416,14 +3491,15 @@ A read error during classification aborts initialization with its cause. Failed 
 
 ### 9.1 Conformance levels
 
-A conforming implementation is verified at four levels:
+A conforming implementation is verified at the following levels.
 
 | Level | Contract checked | Observable compared |
 |---|---|---|
 | Command | §6.3 commands, §6.4 output, §8 rows | Exit code, stdout and stderr bytes, JSON bytes, the multiplexer argv issued and the §8 rows left, driven through the CLI with stand-in multiplexer and native executables |
-| Function | §6.5 argv and reply parsing, §6.7 argv construction, §6.9 terminal emulation, reply and key parsing, ANSI stripping, catalog validation and detection | Return values of each contract function, the §9.2 terminal vectors and the §9.3 detection vectors |
+| Function | §6.5 argv and reply parsing, §6.7 argv construction, §6.9 terminal emulation, reply and key parsing, ANSI stripping, backend detection, editor verification and plan selection | Return values of each contract function, the §9.2 terminal vectors and the §9.3 native replay, measurement and citation checks |
 | Runtime | §6.9 runner, events, receipts and recovery | Events, rows, receipts and bytes written to the child, for scripted screens, commands and storage faults under a controlled clock |
 | Operating system | §6.5 locks and signal deferral, §6.9 PTY, process groups and shutdown | Real PTYs, process groups, signals, pane-lock exclusion and release on process death, and shutdown deadlines in real time |
+| Release | §3 executable inputs and §6.7 Director registration | Release build with and without the screen tree, the absence of native recordings from release dependencies and executable, and an unbound Director after a supported version fails live editor verification |
 
 ### 9.2 Terminal conformance vectors
 
@@ -5043,7 +5119,18 @@ Read the `vt-vector` fenced blocks in document order. Each is a single JSON obje
 
 ### 9.3 Detection conformance
 
-Load the shipped files selected in §6.9 Bundled profiles and native screen fixtures. Validate every file and screen, including screens no capability or rule cites. Reject repeated object keys at any depth and duplicate fixture IDs across files. Each file's `screens` is an object from nonblank fixture IDs to native captured screens. Validate every present `fixture_ids` value, including those required for continuations and answers, as a nonempty array of unique nonblank IDs from the same file. Validate each cited fixture against the rule, capability, operation or answer stage that declares it. Check pattern-bearing values against §6.9 Pattern syntax.
+Read one UTF-8 file `assets/conformance/screens/<backend>.json` per registered backend. Each file is a closed top-level object with `backend` equal to its filename stem, `screens` mapping nonblank screen IDs to native recordings, and `citations` mapping subjects to nonempty arrays of unique nonblank screen IDs from the same file. Reject wrong backend identities, duplicate object keys at any depth, duplicate screen IDs across files, unknown subjects, dangling references and cross-backend references. Validate every screen, including uncited screens. Preserve separately captured scenarios even when their cells match.
+
+Derive admissible and required subjects from the declared behavior in §6.9 independently of the files. Require every subject that applies in the following table, and validate each cited screen against its subject's behavior and measurement obligations.
+
+| Subject | Obligation |
+|---|---|
+| `detection` | Required for a backend with detection coverage. Cite native interaction evidence. |
+| `composer` | Required for a backend with composer verification. Cite measured editor layouts with empty or nonempty editor evidence. A draft can qualify through composer-text extraction even when its raw observation is `unknown`. |
+| `director_pty` | Required for a backend with Director PTY delivery. Cite the independent Director editor and measurement evidence below. |
+| `submission/<operation>` | Required for each supported member operation. Cite that operation's framing, fit and submission evidence below. |
+| `answer/<answer_rule_id>` | Required for each declared answer. Cite the matching request, choice and applicable stage gates. |
+| `rule/<rule_id>` | Required for each permission continuation, optional for other declared rules. Cite matching rule evidence. |
 
 #### Fixture shape
 
@@ -5051,24 +5138,28 @@ A fixture is a closed object with these fields. Optional fields accept their dec
 
 | Field | Requirement |
 |---|---|
-| `native_version` | Required capture-version string in canonical SemVer (§6.9 Native version probe). Replay uses the file's profile regardless of the capture version. |
+| `native_version` | Required capture-version string in canonical SemVer (§6.9 Native version probe). Replay uses the named backend's behavior regardless of capture version. |
 | `rows`, `cols` | Required positive 16-bit dimensions. |
 | `screen_seq` | Required unsigned 64-bit capture sequence. |
 | `alternate_screen`, `cursor_row`, `cursor_col` | Required. Accept a boolean and in-range coordinates (`0 ≤ cursor_row < rows`, `0 ≤ cursor_col ≤ cols`) or three explicit nulls for a cursor-free fixture. Column `cols` represents pending wrap. |
 | `multiplexer` | Required as `herdr` for a cursor-free fixture and absent otherwise. |
 | `painted_cols` | Optional positive 16-bit width at most `cols`. Use `cols` when absent. |
 | `lines` | Required array of exactly `rows` strings in viewport order. Preserve trailing spaces. |
-| `masked_rows` | Required array of `{"row":N,"reason":"reviewed_privacy"}` objects. Each row index is unique, zero-based, in bounds and has an empty line. Cited regions must use unmasked rows. |
+| `masked_rows` | Required array of `{"row":N,"reason":"reviewed_privacy"}` objects. Each row index is unique, zero-based, in bounds and has an empty line. Keep cited regions unmasked as defined below. |
 | `cell_backgrounds` | Optional array of runs `{"row":N,"start_col":C,"end_col":E,"bg":COLOUR}`. Each run applies a non-default colour, either `{"kind":"indexed","index":I}` or `{"kind":"rgb","r":R,"g":G,"b":B}`, with integer components in 0–255. An absent array leaves default backgrounds. |
 | `cell_styles` | Optional array of runs with required `row,start_col,end_col,faint,foreground` and optional `bold,inverse`. The three flags are booleans and omitted flags default to false. `foreground` is `COLOUR` or null for default. Each run supplies at least one non-default attribute. An absent array leaves default styles. |
 | `composer_evidence` | Optional nonempty array of measurement records (below). |
 | `expected_observation` | Required oracle object of §6.9 Fixture replay and expected observation. |
+
+Preserve every row in a cited permission request, answer or continuation region, including blank rows between its bounds. For detection of a question without a managed answer, the evidence consists of its positive matchers, bounds and captured fields. Private explanatory prose between these anchors may be masked when it supplies none of that evidence. For editor citations, preserve the editable rows used for inspection or text extraction. A masked status row beyond the closing border contributes no evidence to the literal. Keep the original masks during replay.
 
 Each style or background run covers one unmasked row and columns `start_col ≤ col < end_col`, with `0 ≤ start_col < end_col ≤ painted_cols`. Runs within each array are disjoint. Background and style runs can overlap across arrays. Keep painted padding, including styled blank cells after the last nonblank cell. Replaying a wide scalar sets its continuation to default attributes (§6.9 Screen model facts).
 
 #### Replay oracle
 
 Replay every fixture by the byte feeds in §6.9 Fixture replay and expected observation. Compare each applicable detector result to `expected_observation`, including the Director and member locator paths, composer text and answer focus. A pre-submit case drives the operation and source with the measured prefix and body chunks, preserving their boundary when checking line-count placeholders. Apply evidence on each source whose metadata requirements it satisfies. Check each answer's cited request and continuation stages against its declared rule, action and focus or screen gate. Report the first differing key as specified in §6.9 Fixture replay and expected observation.
+
+Replay the Director editor independently of the capture version. Exercise registration separately with a supported native version and a current screen that fails editor verification. Confirm that delivery remains unbound. Remove one required answer subject while retaining all recordings and verify that validation identifies the missing subject.
 
 #### Composer measurements
 
@@ -5083,7 +5174,7 @@ Replay every fixture by the byte feeds in §6.9 Fixture replay and expected obse
 | `geometry` | `text_columns`, `visible_text_rows`, `text_rows` | The composer's text columns `T`, native window `V₀` and text rows at the screen's size (§ Composer geometry and fit) |
 | `geometry_hold` | `expected_eligibility`, `hold:geometry` or `composer_empty` | A screen at a size where neither form fits |
 
-Provenance validation recomputes a `geometry` record's `T` and `V₀` from the effective geometry of the screen's selected `composer.text` rule and the screen's `rows` and `cols`, and requires equality. On a pre-submit screen, `text_rows` equals the extracted text rows; when the literal fits it lies in `R(expected_literal) − wrap_slack_rows ..= R(expected_literal)`, and when the region is scrolled and not clipped it equals `V₀`; a scrolled screen of a rule with `scroll_marker` shows the marker. A `geometry_hold` screen classifies with its `expected_eligibility`; for `composer_empty`, message selection yields `composer_too_small` for every message. A `geometry_hold` screen carries no `geometry` or `unsubmitted_literal` record. An unreadable partial screen shows a typed literal whose region the selected rule cannot extract; its `geometry` record also carries `rule_id`, the `composer.text` rule it is fitted against, and `typed_literal`, the typed literal, and the screen carries no `unsubmitted_literal` record. Provenance requires `R(typed_literal) > V₀`, `text_rows` equal to `V₀`, and a comparison of `typed_literal` against the screen that extracts no text. Every fixture that observation verifies empty selects exactly one `composer.text` rule.
+Provenance validation recomputes a `geometry` record's `T` and `V₀` from the effective geometry of the screen's selected `composer_text` rule and the screen's `rows` and `cols`, and requires equality. On a pre-submit screen, `text_rows` equals the extracted text rows; when the literal fits it lies in `R(expected_literal) − wrap_slack_rows ..= R(expected_literal)`, and when the region is scrolled and not clipped it equals `V₀`; a scrolled screen of a rule with `scroll_marker` shows the marker. A `geometry_hold` screen classifies with its `expected_eligibility`; for `composer_empty`, message selection yields `composer_too_small` for every message. A `geometry_hold` screen carries no `geometry` or `unsubmitted_literal` record. An unreadable partial screen shows a typed literal whose region the selected rule cannot extract; its `geometry` record also carries `rule_id`, the `composer_text` rule it is fitted against, and `typed_literal`, the typed literal, and the screen carries no `unsubmitted_literal` record. Provenance requires `R(typed_literal) > V₀`, `text_rows` equal to `V₀`, and a comparison of `typed_literal` against the screen that extracts no text. Every fixture that observation verifies empty selects exactly one `composer_text` rule.
 
 A *typeable* cell is a captured size and state at which the empty composer verifies and the shortest inline body or fetch notice fits, below `min_rows`×`min_columns` included. The prompt plan cites, on each multiplexer, fixtures at that multiplexer's sizes, idle and working; the exec plan types into the same composer and cites no matrix:
 
@@ -5092,14 +5183,28 @@ A *typeable* cell is a captured size and state at which the empty composer verif
 | tmux | 9×80, 9×120, 12×80, 12×120, `min_rows`×`min_columns`, 5×40 and 2×10 |
 | herdr | 9×80, 9×120, 12×80, 12×120 and the smallest size a rendered client split reaches |
 
-At a typeable cell the fixtures are an `empty` screen with `geometry`, and pre-submit screens with `geometry` and `unsubmitted_literal`: `one`, a one-row literal; `v0`, a wrapped literal of exactly `V₀` rows, required only when `V₀` exceeds 1; and `partial`, a literal of `V₀ + 1` or more rows, or an unreadable partial screen. Every other cell has one empty `hold` screen with `geometry_hold`. A missing citation fails with `composer geometry for <backend> requires measured fixtures on <multiplexer>`. Accept a herdr primary-screen fixture one column narrower than its axis size. Geometry fixtures use `<backend>-<version>-composer-geometry-<state>-<kind>-<mux>-<rows>x<cols>-<n>`, where `<state>` is `idle` or `working` and `<kind>` names the screen.
+Classify a matrix cell using required rows `R(expected_literal)` separately from visible `text_rows`. Match each measurement to its prompt operation, multiplexer, dimensions and scenario. Each typeable cell cites an `empty` editor with `geometry` and the following pre-submit evidence with `geometry` and `unsubmitted_literal`.
 
-A *pre-submit fixture* is a screen with an `unsubmitted_literal` record: the literal is typed and the submit key is not. `expected_literal` is the exact literal written before the screen was captured, including the operation prefix such as `! `, as a JSON string; fixture literals are synthetic measurement text. The object `{"repeat": "<unit>", "count": N, "prefix": "<text>"}` stands for a long literal: `prefix` followed by `unit` repeated `count` times. Provenance validation rejects an `unsubmitted_literal` record without `expected_literal`, an `expected_literal` on a `framing`, `plain_limit` or `post_submit` record, a malformed repeat object, and a pre-submit fixture whose composer region (the rows its `composer.text` rule bounds, § Composer-text extraction) overlaps a masked row. Every pre-submit fixture's extracted composer text matches its `expected_literal` under § Composer-text extraction.
+| Scenario | Required evidence |
+|---|---|
+| `one` | One required row and one visible text row. |
+| `v0` | A wrapped literal with exactly `V₀` required rows. Required when `V₀` exceeds one. |
+| `partial` | More than `V₀` required rows or an unreadable partial screen as defined above. |
 
-Per operation plan, each profile with composer verification cites a one-row, a wrapped and a maximum-length pre-submit fixture, the last at the plan's plain limit or at the 4000-scalar inline limit when the limit is null; a `bracketed_paste` plan also cites one paste fixture.
+The OpenCode 2.3.2 recordings on tmux at 4×40 and 5×40 and on herdr at 3×39 and 4×39 show one extra editable row relative to the fit budget. For these measurements only, use `V₀ + 1` as the boundary for the `v0` and `partial` scenarios. Both show `V₀ + 1` text rows. At 5×40 the fit budget is two rows, the `v0` literal requires three and the `partial` literal requires four. Keep the original `V₀` for live delivery and for checking the recorded geometry.
+
+Every other cell has one empty `hold` screen with `geometry_hold`. A missing citation fails with `composer geometry for <backend> requires measured fixtures on <multiplexer>`. Accept a herdr primary-screen fixture one column narrower than its axis size. Geometry fixtures use `<backend>-<version>-composer-geometry-<state>-<kind>-<mux>-<rows>x<cols>-<n>`, where `<state>` is `idle` or `working` and `<kind>` names the screen.
+
+Validate each `post_submit` claim against unmasked empty-editor evidence before counting it for either role. A verified idle editor or native suggestion qualifies. When whole-editor admission holds on a historical capture, require a matching raw idle or suggestion rule over the unmasked input region. This evidence establishes the recorded post-submit state only. Live admission still requires the full checks in §6.9.
+
+The unstyled Codex 0.167.0 post-submit recordings preserve the suggestion through their text and layout. Require the alternate screen, the exact line `› Ask Codex to do anything` with the cursor at column 2, a blank row on each side, a masked status row and a final `← for agents · ? for shortcuts` footer with the warning count and `f2 to view`. The suggestion, both blank rows and the footer must be unmasked.
+
+A *pre-submit fixture* is a screen with an `unsubmitted_literal` record: the literal is typed and the submit key is not. `expected_literal` is the exact literal written before the screen was captured, including the operation prefix such as `! `, as a JSON string; fixture literals are synthetic measurement text. The object `{"repeat": "<unit>", "count": N, "prefix": "<text>"}` stands for a long literal: `prefix` followed by `unit` repeated `count` times. Provenance validation rejects an `unsubmitted_literal` record without `expected_literal`, an `expected_literal` on a `framing`, `plain_limit` or `post_submit` record, a malformed repeat object, and a pre-submit fixture whose composer region (the rows its `composer_text` rule bounds, § Composer-text extraction) overlaps a masked row. Every pre-submit fixture's extracted composer text matches its `expected_literal` under § Composer-text extraction.
+
+Per operation plan, the operation's citation subject supplies a one-row, a wrapped and a maximum-length pre-submit fixture, the last at the plan's plain limit or at the 4000-scalar inline limit when the limit is null; a `bracketed_paste` plan also cites one paste fixture.
 
 Each executable operation's cited fixtures cover `framing`, `plain_limit`, `post_submit` and `unsubmitted_literal` on both multiplexers. Framing and limit records must equal that operation's declared `literal_framing` and `plain_literal_limit`. The geometry matrix applies to the prompt plan. A fixture can carry several records when its capture establishes each claim.
 
-The Director capability's own `fixture_ids` cite a one-row prompt pre-submit fixture, a wrapped prompt pre-submit fixture, and a prompt pre-submit fixture at its `plain_limit` on each multiplexer. For a null limit require a 4000-scalar literal in the limit fixture. Each cited prompt framing record agrees with the Director framing. A bracketed Director plan also cites bracketed prompt framing and post-submit evidence on each multiplexer.
+The `director_pty` subject cites a one-row prompt pre-submit fixture, a wrapped prompt pre-submit fixture, and a prompt pre-submit fixture at its `plain_limit` on each multiplexer. For a null limit require a 4000-scalar literal in the limit fixture. Each cited prompt framing record agrees with the Director framing. A bracketed Director plan also cites bracketed prompt framing and post-submit evidence on each multiplexer.
 
 Every bundled executable composer plan declares measured `literal_framing` and `plain_literal_limit` (§ Executable native plans) and empty-composer observation. Its fixture citations establish framing, plain boundaries, post-submit verification and retained unsubmitted literals for each operation independently.

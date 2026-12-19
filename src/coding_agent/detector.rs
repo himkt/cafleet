@@ -1,31 +1,28 @@
 use crate::broker::runtime::InteractionClass;
 use crate::coding_agent::AnswerPlan;
 use crate::coding_agent::CodingAgent;
-use crate::coding_agent::catalog::Capture;
-use crate::coding_agent::catalog::CompareOutcome;
-use crate::coding_agent::catalog::ComposerMode;
-use crate::coding_agent::catalog::ComposerOperation;
-#[cfg(test)]
-use crate::coding_agent::catalog::ComposerText;
-use crate::coding_agent::catalog::ComposerTextSpec;
-use crate::coding_agent::catalog::CursorRule;
-use crate::coding_agent::catalog::DirectorComposerLocator;
-use crate::coding_agent::catalog::DirectorPty;
-use crate::coding_agent::catalog::EditorTextEvidence;
-use crate::coding_agent::catalog::FocusStyle;
-use crate::coding_agent::catalog::LiteralFraming;
-use crate::coding_agent::catalog::MarginRows;
-use crate::coding_agent::catalog::MatcherScope;
-use crate::coding_agent::catalog::NotificationDraft;
-use crate::coding_agent::catalog::NotificationRows;
-use crate::coding_agent::catalog::Profile;
-use crate::coding_agent::catalog::ProfileCatalog;
-use crate::coding_agent::catalog::Region;
-use crate::coding_agent::catalog::Rule;
-use crate::coding_agent::catalog::ScreenSelector;
-use crate::coding_agent::catalog::SuggestionStyle;
+use crate::coding_agent::codex::codex_visible_rows_cap;
+use crate::coding_agent::geometry::ComposerGeometry;
 use crate::coding_agent::geometry::Headroom;
 use crate::coding_agent::geometry::LiveComposer;
+use crate::coding_agent::native_match::{Bounds, FocusStyle as NativeFocusStyle, NativeMatch};
+use crate::coding_agent::terminal::CompareOutcome;
+use crate::coding_agent::terminal::ComposerMode;
+use crate::coding_agent::terminal::ComposerOperation;
+#[cfg(test)]
+use crate::coding_agent::terminal::ComposerText;
+use crate::coding_agent::terminal::ComposerTextSpec;
+use crate::coding_agent::terminal::CursorRule;
+use crate::coding_agent::terminal::DirectorComposerLocator;
+use crate::coding_agent::terminal::DirectorPty;
+use crate::coding_agent::terminal::EditorTextEvidence;
+use crate::coding_agent::terminal::LiteralFraming;
+use crate::coding_agent::terminal::NotificationDraft;
+use crate::coding_agent::terminal::NotificationRows;
+use crate::coding_agent::terminal::ScreenSelector;
+use crate::coding_agent::terminal::SuggestionStyle;
+#[cfg(test)]
+use crate::coding_agent::test_support::BehaviorOverride;
 use crate::error::CafleetError;
 use crate::error::Result;
 use crate::runtime::ScreenSnapshot;
@@ -53,7 +50,7 @@ impl TryFrom<String> for ObservationKind {
 }
 
 impl ObservationKind {
-    pub(super) fn parse(value: &str) -> Result<Self> {
+    fn parse(value: &str) -> Result<Self> {
         if let Ok(class) = InteractionClass::try_from(value) {
             return Ok(Self::Interaction(class));
         }
@@ -62,7 +59,7 @@ impl ObservationKind {
             "composer_empty" => Self::ComposerEmpty,
             "composer_text" => Self::ComposerText,
             "unknown" => Self::Unknown,
-            _ => return Err(CafleetError::Usage("invalid profile observation".into())),
+            _ => return Err(CafleetError::Usage("invalid terminal observation".into())),
         })
     }
     fn name(self) -> &'static str {
@@ -335,7 +332,8 @@ pub(crate) struct ScreenObservation {
 pub(crate) struct Detector {
     backend: CodingAgent,
     version: Option<String>,
-    profile: Option<Profile>,
+    #[cfg(test)]
+    behavior: Option<BehaviorOverride>,
 }
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct AnswerMatch {
@@ -383,11 +381,11 @@ impl AnswerMatch {
             && self.focus == other.focus
     }
 }
-struct LogicalLine {
-    text: String,
+pub(super) struct LogicalLine {
+    pub(super) text: String,
     start: u16,
     end: u16,
-    boundaries: Vec<(u16, u16)>,
+    pub(super) boundaries: Vec<(u16, u16)>,
 }
 pub(crate) struct RowCell<'a> {
     pub(crate) col: u16,
@@ -428,7 +426,7 @@ pub(crate) fn row_cells(screen: &ScreenSnapshot, row: u16, width: u16) -> Result
 }
 /// `clips` maps a panel row to its separator column; such a row keeps only the cells left of
 /// the separator and always ends its logical line.
-fn clipped_logical_lines(
+pub(super) fn clipped_logical_lines(
     screen: &ScreenSnapshot,
     clips: &BTreeMap<u16, u16>,
 ) -> Result<Vec<LogicalLine>> {
@@ -464,7 +462,7 @@ fn clipped_logical_lines(
     Ok(lines)
 }
 /// The separator column of every panel row, when every panel row shares one column.
-fn panel_clips(screen: &ScreenSnapshot, separator: char) -> BTreeMap<u16, u16> {
+pub(super) fn panel_clips(screen: &ScreenSnapshot, separator: char) -> BTreeMap<u16, u16> {
     let mut glyph = [0; 4];
     let glyph = &*separator.encode_utf8(&mut glyph);
     let mut clips = BTreeMap::new();
@@ -491,117 +489,28 @@ fn panel_clips(screen: &ScreenSnapshot, separator: char) -> BTreeMap<u16, u16> {
     }
 }
 /// The unclipped logical lines and, per declared separator glyph, the clipped ones.
-struct ScreenLines<'a> {
-    profile: &'a Profile,
-    full: Vec<LogicalLine>,
-    clipped: BTreeMap<char, Option<Vec<LogicalLine>>>,
-}
-impl<'a> ScreenLines<'a> {
-    fn new(screen: &ScreenSnapshot, profile: &'a Profile) -> Result<Self> {
-        let mut clipped = BTreeMap::new();
-        for separator in profile
-            .rules
-            .iter()
-            .filter_map(|rule| rule.region.panel_separator)
-        {
-            if let std::collections::btree_map::Entry::Vacant(entry) = clipped.entry(separator) {
-                let clips = panel_clips(screen, separator);
-                entry.insert(if clips.is_empty() {
-                    None
-                } else {
-                    Some(clipped_logical_lines(screen, &clips)?)
-                });
-            }
-        }
-        Ok(Self {
-            profile,
-            full: clipped_logical_lines(screen, &BTreeMap::new())?,
-            clipped,
-        })
-    }
-    fn of(&self, rule: &Rule) -> &[LogicalLine] {
-        rule.region
-            .panel_separator
-            .and_then(|separator| self.clipped[&separator].as_deref())
-            .unwrap_or(&self.full)
-    }
-}
-struct Matched<'a> {
-    rule: &'a Rule,
-    region: ScreenRegion,
-    operation: Option<String>,
-    choices: Vec<String>,
-    excerpt: String,
-    focuses: BTreeMap<String, String>,
-    matcher_lines: BTreeMap<String, usize>,
-    label_cells: Vec<(String, Vec<(u16, u16)>)>,
-}
-fn captured(
-    reference: &Capture,
-    values: &BTreeMap<String, BTreeMap<String, String>>,
-) -> Option<String> {
-    values
-        .get(&reference.matcher)?
-        .get(&reference.name)
-        .filter(|s| !s.is_empty())
-        .cloned()
-}
-type Candidate = (usize, usize, ScreenRegion);
+pub(super) type Candidate = (usize, usize, ScreenRegion);
 
-/// The profile's `composer.text` rules, in declaration order.
-fn composer_text_rules<'a>(profile: &'a Profile, spec: &ComposerTextSpec) -> Vec<&'a Rule> {
-    spec.rule_ids
-        .iter()
-        .map(|id| {
-            profile
-                .rules
-                .iter()
-                .find(|rule| &rule.id == id)
-                .expect("validated composer text rule")
-        })
-        .collect()
-}
-
-/// The one rule of `rules` matching `screen`, with its region; `None` when no rule or several
-/// rules match.
-#[cfg(test)]
-fn selected_composer_rule<'a>(
-    profile: &Profile,
-    rules: &[&'a Rule],
-    screen: &ScreenSnapshot,
-) -> Result<Option<(&'a Rule, ScreenRegion)>> {
-    let lines = ScreenLines::new(screen, profile)?;
-    let mut regions = rules
-        .iter()
-        .filter_map(|rule| match_rule(rule, screen, lines.of(rule)).map(|m| (*rule, m.region)));
-    Ok(match (regions.next(), regions.next()) {
-        (Some(selected), None) => Some(selected),
-        _ => None,
-    })
-}
-
-/// The row after a composer region's last composer row: a `composer_text` region's end-pattern
-/// row is not composer text.
-fn composer_bottom(rule: &Rule, region: ScreenRegion, screen: &ScreenSnapshot) -> Result<u16> {
-    let last_row = typed_row(screen, region.bottom - 1, &[])?;
-    Ok(
-        if rule.kind == ObservationKind::ComposerText && rule.region.end.is_match(&last_row) {
-            region.bottom - 1
-        } else {
-            region.bottom
-        },
-    )
+pub(super) struct NativeEditor {
+    pub(super) locator: DirectorComposerLocator,
+    pub(super) text_rule: &'static str,
+    pub(super) bounds: Bounds<'static>,
+    pub(super) chat_footer: Option<(u16, &'static regex::Regex)>,
+    pub(super) suggestion: SuggestionStyle,
+    pub(super) spec: ComposerTextSpec,
+    pub(super) scroll_marker: Option<&'static regex::Regex>,
+    pub(super) geometry: ComposerGeometry,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct DirectorEditor {
-    editable: ScreenRegion,
-    clipped: bool,
-    layout: ComposerLayout,
-    mode: ComposerMode,
+pub(super) struct DirectorEditor {
+    pub(super) editable: ScreenRegion,
+    pub(super) clipped: bool,
+    pub(super) layout: ComposerLayout,
+    pub(super) mode: ComposerMode,
 }
 
-fn prompt_mode(cell: Cell<'_>) -> ComposerMode {
+pub(super) fn prompt_mode(cell: Cell<'_>) -> ComposerMode {
     if cell.contents() == "!" {
         ComposerMode::Shell
     } else {
@@ -609,16 +518,8 @@ fn prompt_mode(cell: Cell<'_>) -> ComposerMode {
     }
 }
 
-fn codex_visible_rows_cap(rows: u16) -> u16 {
-    // The native cap includes the textarea's two insets.
-    let composer_rows = ((u32::from(rows) * 2 / 3) as u16).max(8).min(rows);
-    composer_rows.saturating_sub(2)
-}
-
-const CODEX_MODAL_TAIL_ROWS: u16 = 24;
-
-struct DirectorRows<'a> {
-    screen: &'a ScreenSnapshot,
+pub(super) struct DirectorRows<'a> {
+    pub(super) screen: &'a ScreenSnapshot,
     text: Vec<String>,
 }
 
@@ -636,32 +537,37 @@ impl<'a> DirectorRows<'a> {
         Ok(Self { screen, text })
     }
 
-    fn at(&self, row: u16) -> &str {
+    pub(super) fn at(&self, row: u16) -> &str {
         &self.text[usize::from(row - self.screen.covered_rows.start)]
     }
 
-    fn range(&self) -> std::ops::Range<u16> {
+    pub(super) fn range(&self) -> std::ops::Range<u16> {
         self.screen.covered_rows.clone()
     }
 
-    fn whole(&self) -> bool {
+    pub(super) fn whole(&self) -> bool {
         self.range() == (0..self.screen.rows)
     }
 
-    fn cell(&self, row: u16, col: u16) -> Cell<'_> {
+    pub(super) fn cell(&self, row: u16, col: u16) -> Cell<'_> {
         self.screen
             .view()
             .cell(row, col)
             .expect("Director frame coordinates are inside the replay")
     }
 
-    fn cell_at_text(&self, row: u16, needle: &str) -> Option<Cell<'_>> {
+    pub(super) fn cell_at_text(&self, row: u16, needle: &str) -> Option<Cell<'_>> {
         let (before, _) = self.at(row).split_once(needle)?;
         let column = unicode_width::UnicodeWidthStr::width(before);
         self.screen.view().cell(row, u16::try_from(column).ok()?)
     }
 
-    fn text_cells(&self, row: u16, before: &str, text: &str) -> impl Iterator<Item = Cell<'_>> {
+    pub(super) fn text_cells(
+        &self,
+        row: u16,
+        before: &str,
+        text: &str,
+    ) -> impl Iterator<Item = Cell<'_>> {
         let start = before.len();
         let end = start + text.len();
         assert!(
@@ -679,7 +585,7 @@ impl<'a> DirectorRows<'a> {
             .filter_map(move |(at, cell)| (at >= start).then_some(cell))
     }
 
-    fn has_foreground(&self, row: u16, before: &str, text: &str, color: Color) -> bool {
+    pub(super) fn has_foreground(&self, row: u16, before: &str, text: &str, color: Color) -> bool {
         self.text_cells(row, before, text)
             .all(|cell| cell.fgcolor() == color)
     }
@@ -691,15 +597,11 @@ impl<'a> DirectorRows<'a> {
     }
 
     #[cfg(test)]
-    fn synthetic_editors(&self, max_rows: u16, box_editor: bool) -> Vec<DirectorEditor> {
+    fn synthetic_editors(&self, max_rows: u16) -> Vec<DirectorEditor> {
         if !self.whole() {
             return Vec::new();
         }
-        let (state_line, prefix, footer) = if box_editor {
-            (">", "> ", "-- footer")
-        } else {
-            ("Synthetic state", "Synthetic input: ", "State end")
-        };
+        let (state_line, prefix, footer) = ("Synthetic state", "Synthetic input: ", "State end");
         self.range()
             .filter_map(|top| {
                 let first = self.at(top);
@@ -727,831 +629,25 @@ impl<'a> DirectorRows<'a> {
             .collect()
     }
 
-    fn scroll_gutter(&self, row: u16) -> bool {
-        self.scroll_arrow(row).is_some()
-    }
-
-    fn scroll_arrow(&self, row: u16) -> Option<&str> {
-        self.screen
-            .painted_cols
-            .checked_sub(1)
-            .and_then(|col| self.screen.view().cell(row, col))
-            .filter(|cell| cell.dim() && matches!(cell.contents(), "↑" | "↓"))
-            .map(Cell::contents)
-    }
-
-    fn claude_border(&self, row: u16, marker: bool) -> bool {
-        let text = self.at(row);
-        let width = unicode_width::UnicodeWidthStr::width(text);
-        let color = self.cell(row, 0).fgcolor();
-        text.starts_with('─')
-            && self.claude_border_width(width, color)
-            && if marker {
-                text.split_once(" ↑ ")
-                    .and_then(|(_, rest)| rest.split_once(" more "))
-                    .is_some_and(|(count, tail)| {
-                        !count.is_empty()
-                            && count.bytes().all(|byte| byte.is_ascii_digit())
-                            && tail.starts_with('─')
-                    })
-            } else {
-                text.chars().all(|ch| ch == '─')
-                    && (0..width as u16).all(|col| self.cell(row, col).fgcolor() == color)
-            }
-    }
-
-    fn claude_border_width(&self, width: usize, color: Color) -> bool {
-        let screen_width = usize::from(self.screen.painted_cols);
-        if color == Color::Default {
-            width == screen_width
-        } else {
-            (screen_width.saturating_sub(2)..=screen_width).contains(&width)
-        }
-    }
-
-    fn claude_opening_border(&self, row: u16) -> bool {
-        if self.claude_border(row, false) {
-            return true;
-        }
-        let text = self.at(row);
-        let Some((rule, name)) = text
-            .strip_suffix(" ─")
-            .and_then(|border| border.split_once(' '))
-        else {
-            return false;
-        };
-        let color = self.cell(row, 0).fgcolor();
-        let width = unicode_width::UnicodeWidthStr::width(text);
-        rule.starts_with("──")
-            && rule.chars().all(|glyph| glyph == '─')
-            && !name.is_empty()
-            && name.trim() == name
-            && !name.chars().all(|glyph| glyph == '─')
-            && self.claude_border_width(width, color)
-            && self.has_foreground(row, "", text, color)
-    }
-
-    fn claude_prompt(&self, row: u16) -> bool {
-        matches!(self.cell(row, 0).contents(), "❯" | "!")
-            && self.cell(row, 1).contents() == "\u{a0}"
-    }
-
-    fn claude_editors(&self, max_rows: u16) -> Vec<DirectorEditor> {
-        let range = self.range();
-        range
-            .clone()
-            .filter_map(|top| {
-                let clipped = self.claude_border(top, true);
-                if !clipped
-                    && !(top > range.start
-                        && self.claude_prompt(top)
-                        && self.claude_opening_border(top - 1))
-                {
-                    return None;
-                }
-                let bottom = (top + 1..range.end.min(top.saturating_add(max_rows)))
-                    .find(|&row| self.claude_border(row, false))?;
-                if (top + 1..bottom).any(|row| !self.edit_continuation(row)) {
-                    return None;
-                }
-                let opening = if clipped { top } else { top - 1 };
-                let border = self.cell(opening, 0).fgcolor();
-                if self.cell(bottom, 0).fgcolor() != border
-                    || unicode_width::UnicodeWidthStr::width(self.at(opening))
-                        != unicode_width::UnicodeWidthStr::width(self.at(bottom))
-                    || (border == Color::Default && !self.has_claude_mode_footer(bottom))
-                {
-                    return None;
-                }
-                let first_edit = top + u16::from(clipped);
-                (first_edit < bottom).then(|| DirectorEditor {
-                    editable: ScreenRegion {
-                        top: first_edit,
-                        bottom,
-                    },
-                    clipped,
-                    layout: ComposerLayout::ClaudeFrame,
-                    mode: prompt_mode(self.cell(first_edit, 0)),
-                })
-            })
-            .collect()
-    }
-
-    fn has_claude_mode_footer(&self, closure: u16) -> bool {
-        let mut hints = (closure + 1..self.range().end).filter(|&row| {
-            let line = self.at(row);
-            let tail = line
-                .strip_prefix("  ⏵⏵ auto mode on (shift+tab to cycle)")
-                .or_else(|| line.strip_prefix("  ⏸ manual mode on"))
-                .map(|tail| {
-                    tail.strip_prefix(" · gh auth login for PR status")
-                        .unwrap_or(tail)
-                });
-            matches!(
-                tail,
-                Some(
-                    "" | " · ← for agents"
-                        | " · esc to interrupt"
-                        | " · esc to interrupt · ← for agents"
-                        | " · ? for shortcuts"
-                        | " · ? for shortcuts · ← for agents"
-                )
-            )
-        });
-        hints.next().is_some_and(|row| {
-            hints.next().is_none()
-                && (row + 1..self.range().end).all(|row| {
-                    matches!(self.at(row).trim_start_matches(' '), ""
-                        | "Update available! Run: mise upgrade claude"
-                        | "tmux focus-events off · add 'set -g focus-events on' to ~/.tmux.conf and reattach for focus tracking")
-                })
-        })
-    }
-
-    fn claude_reserved_rows_for(&self, editable: ScreenRegion, source: ComposerSource<'_>) -> u16 {
-        let end = match source {
-            ComposerSource::Director(_) => self.screen.rows,
-            ComposerSource::Member => (editable.bottom + 1..self.range().end)
-                .rev()
-                .find(|&row| !self.at(row).is_empty())
-                .map_or(editable.bottom + 1, |row| row + 1),
-        };
-        1 + (end - editable.bottom)
-    }
-
-    /// A bare Claude Director editor is empty by its prompt glyph's style: always at idle, where
-    /// the glyph keeps the default colour and no native signal separates a spaces-only draft, and
-    /// during a running turn, where the glyph takes the theme's secondary colour, only while the
-    /// native footer row carries the interrupt hint in that same colour, which Claude hides for
-    /// any draft.
-    pub(crate) fn claude_bare_editor_empty(
-        &self,
-        editor_row: u16,
-        footer_rows: std::ops::Range<u16>,
-    ) -> bool {
-        let glyph = self.cell(editor_row, 0).fgcolor();
-        glyph == Color::Default
-            || footer_rows
-                .rev()
-                .find(|&row| self.claude_native_mode_line(row))
-                .is_some_and(|row| self.claude_interrupt_hint(row, glyph))
-    }
-
-    fn claude_native_mode_line(&self, row: u16) -> bool {
-        let Some(mode) = self.at(row).split(" · ").next() else {
-            return false;
-        };
-        let mode = mode.strip_suffix(" (shift+tab to cycle)").unwrap_or(mode);
-        (mode.starts_with("  ⏵⏵ ") || mode.starts_with("  ⏸ ")) && mode.ends_with(" mode on")
-    }
-
-    fn claude_interrupt_hint(&self, row: u16, secondary: Color) -> bool {
-        const HINT: &str = " · esc to interrupt";
-        let text = self.at(row);
-        text.match_indices(HINT)
-            .find(|(at, _)| {
-                let rest = &text[at + HINT.len()..];
-                rest.is_empty() || rest.starts_with(" · ")
-            })
-            .is_some_and(|(at, _)| self.has_foreground(row, &text[..at], HINT, secondary))
-    }
-
-    /// The single foreground shared by every cell of `text`, when it is a theme colour.
-    fn uniform_foreground(&self, row: u16, before: &str, text: &str) -> Option<Color> {
+    pub(super) fn uniform_foreground(&self, row: u16, before: &str, text: &str) -> Option<Color> {
         let mut cells = self.text_cells(row, before, text);
         let color = cells.next()?.fgcolor();
         (color != Color::Default && cells.all(|cell| cell.fgcolor() == color)).then_some(color)
     }
 
-    fn claude_competing_prompt(&self, edit: ScreenRegion, clipped: bool) -> bool {
-        let opening = edit.top - u16::from(clipped);
-        self.range().any(|row| {
-            !(opening..edit.bottom).contains(&row)
-                && (self.claude_prompt(row) || self.claude_border(row, true))
-        })
-    }
-
-    fn edit_continuation(&self, row: u16) -> bool {
+    pub(super) fn edit_continuation(&self, row: u16) -> bool {
         self.at(row).is_empty() || self.at(row).starts_with("  ")
     }
 
-    fn codex_shortcuts(&self, row: u16) -> bool {
-        self.at(row).starts_with("  ← for agents · ? for shortcuts")
-            && ["←", "?"]
-                .iter()
-                .all(|key| self.cell_at_text(row, key).is_some_and(Cell::bold))
-    }
-
-    fn codex_warning_footer(&self, row: u16) -> bool {
-        self.at(row).contains("⚠ ")
-            && self.at(row).contains(" warning")
-            && self.at(row).contains("f2 to")
-            && self.cell_at_text(row, "f2").is_some_and(Cell::bold)
-    }
-
-    fn codex_queue_hint(&self, row: u16) -> Option<bool> {
-        let text = self.at(row);
-        let key = text.trim_start_matches(' ').split(' ').next();
-        if !matches!(key, Some("t" | "ta" | "tab")) {
-            return None;
-        }
-        let tail = text
-            .strip_prefix("  tab to queue message")
-            .or_else(|| text.strip_prefix("  tab to queue"));
-        Some(tail.is_some_and(|tail| {
-            let label = tail.trim_start_matches(' ');
-            (2..5).all(|col| {
-                let key = self.cell(row, col);
-                key.bold() && !key.dim() && !key.inverse()
-            }) && (tail.is_empty()
-                || (label.len() < tail.len()
-                    && (label.starts_with("⚠ ") && self.codex_warning_footer(row)
-                        || self.codex_right_slot(row, text, label))))
-        }))
-    }
-
-    fn codex_right_slot(&self, row: u16, text: &str, label: &str) -> bool {
-        use unicode_width::UnicodeWidthStr;
-
-        const TOKENS: &str = r"(?:[0-9]+|[0-9]+(?:\.[0-9]{1,2})?[KMBT])";
-        static LABEL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            let time = r"(?:[0-9]+[sm]|[0-9]+h(?: [0-9]+m)?|[0-9]+d [0-9]+h [0-9]+m)";
-            regex::Regex::new(&format!(
-                r"\A(?:Pursuing goal(?: \((?:{time}|{TOKENS} / {TOKENS})\))?|Goal achieved(?: \((?:{time}|{TOKENS} tokens)\))?)\z"
-            ))
-            .expect("valid Codex goal label grammar")
-        });
-        static CONTEXT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new(&format!(
-                r"\A(?:(?:0|[1-9][0-9]?|100)% context left|{TOKENS} used)\z"
-            ))
-            .expect("valid Codex context usage grammar")
-        });
-        let Some(inset @ 0..=2) = usize::from(self.screen.painted_cols).checked_sub(text.width())
-        else {
-            return false;
-        };
-        let context_inset =
-            inset <= 1 || (self.screen.cursor.is_none() && self.screen.alternate_screen.is_none());
-        let secondary = self.cell(row, 5).fgcolor();
-        let has_style = |before, field, foreground| {
-            self.text_cells(row, before, field).all(|cell| {
-                cell.fgcolor() == foreground
-                    && cell.bgcolor() == Color::Default
-                    && !cell.bold()
-                    && !cell.dim()
-                    && !cell.inverse()
-            })
-        };
-        let slot_start = text.len() - label.len();
-        if CONTEXT.is_match(label) {
-            return context_inset && has_style(&text[..slot_start], label, secondary);
-        }
-        let goal = if let Some((goal, context)) = label.split_once(" · ") {
-            if !context_inset
-                || !CONTEXT.is_match(context)
-                || !has_style(
-                    &text[..slot_start + goal.len()],
-                    &label[goal.len()..],
-                    secondary,
-                )
-            {
-                return false;
-            }
-            goal
-        } else {
-            if inset > 1 {
-                return false;
-            }
-            label
-        };
-        LABEL.is_match(goal)
-            && self
-                .text_cells(row, &text[..slot_start], goal)
-                .next()
-                .is_some_and(|lead| has_style(&text[..slot_start], goal, lead.fgcolor()))
-    }
-
-    fn codex_status_items(&self, row: u16) -> bool {
-        self.at(row)
-            .strip_prefix("  ")
-            .is_some_and(|text| text.split(" · ").any(Self::codex_status_item))
-            || self.at(row).contains("% context left")
-    }
-
-    fn codex_status_item(item: &str) -> bool {
-        item.starts_with("GPT-")
-            || item.starts_with("gpt-")
-            || item.starts_with("Context ")
-            || item.starts_with('/')
-            || item.starts_with("~/")
-            || item.contains("% context left")
-            || item.contains("% used")
-            || item.contains(" tokens")
-    }
-
-    fn codex_status_continuation(&self, row: u16) -> bool {
-        let Some(continued) = self.at(row).strip_prefix("  ") else {
-            return false;
-        };
-        self.at(row - 1).ends_with('·')
-            || self.at(row - 1).ends_with('-')
-                && continued
-                    .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
-    }
-
-    fn codex_footer_anchor(&self, row: u16) -> Option<bool> {
-        self.codex_queue_hint(row).or_else(|| {
-            (self.codex_shortcuts(row) || self.codex_warning_footer(row)).then_some(true)
-        })
-    }
-
-    fn codex_wrapped_status_title(&self, row: u16) -> bool {
-        const SEPARATOR: &str = " · ";
-        let next = row + 1;
-        if !self.range().contains(&next) || self.codex_footer_anchor(next) != Some(true) {
-            return false;
-        }
-        let previous_row = row - 1;
-        let previous = self.at(previous_row);
-        let Some((model, remainder)) = previous
-            .strip_prefix("  ")
-            .and_then(|status| status.split_once(SEPARATOR))
-        else {
-            return false;
-        };
-        let Some((path, title)) = remainder.split_once(SEPARATOR) else {
-            return false;
-        };
-        let Some(continued) = self
-            .at(row)
-            .strip_prefix("  ")
-            .filter(|title| !title.is_empty() && !title.starts_with(char::is_whitespace))
-        else {
-            return false;
-        };
-        if !(model.starts_with("gpt-") || model.starts_with("GPT-"))
-            || !(path.starts_with('/') || path.starts_with("~/"))
-            || title.is_empty()
-            || Self::codex_status_item(title)
-        {
-            return false;
-        }
-        let title_prefix = &previous[..previous.len() - title.len()];
-        let status = title_prefix
-            .strip_suffix(SEPARATOR)
-            .expect("title follows its separator");
-        let Some(foreground) = self.uniform_foreground(previous_row, title_prefix, title) else {
-            return false;
-        };
-        self.text_cells(previous_row, status, SEPARATOR)
-            .all(|cell| cell.fgcolor() != foreground)
-            && self
-                .text_cells(previous_row, title_prefix, title)
-                .chain(self.text_cells(row, "  ", continued))
-                .all(|cell| {
-                    cell.fgcolor() == foreground
-                        && cell.bgcolor() == Color::Default
-                        && !cell.bold()
-                        && !cell.dim()
-                        && !cell.inverse()
-                        && !cell.italic()
-                        && !cell.underline()
-                })
-    }
-
-    fn codex_footer(&self, first: u16, shell_prompt: Option<Cell<'_>>) -> bool {
-        let mut items = false;
-        let mut anchor = false;
-        for row in first..self.range().end {
-            if self.at(row).trim_start_matches(' ') == "Shell mode" {
-                return items
-                    && !anchor
-                    && row + 1 == self.range().end
-                    && shell_prompt.is_some_and(|prompt| self.codex_shell_footer(row, prompt));
-            }
-            if items && !anchor && row + 1 == self.range().end && self.at(row).is_empty() {
-                break;
-            }
-            if let Some(verified) = self.codex_footer_anchor(row) {
-                if !verified {
-                    return false;
-                }
-                anchor = true;
-            } else if !anchor && self.codex_status_items(row) {
-                items = true;
-            } else if anchor
-                || !items
-                || row == first
-                || !(self.codex_status_continuation(row) || self.codex_wrapped_status_title(row))
-            {
-                return false;
-            }
-        }
-        shell_prompt.is_none() && (anchor || items)
-    }
-
-    fn codex_shell_footer(&self, row: u16, prompt: Cell<'_>) -> bool {
-        const LABEL: &str = "Shell mode";
-        let text = self.at(row);
-        let Some(prefix) = text.strip_suffix(LABEL) else {
-            return false;
-        };
-        let accent = prompt.fgcolor();
-        text.len() + 1 == usize::from(self.screen.painted_cols)
-            && accent != Color::Default
-            && self.text_cells(row, prefix, LABEL).all(|cell| {
-                cell.fgcolor() == accent
-                    && cell.bgcolor() == Color::Default
-                    && !cell.bold()
-                    && !cell.dim()
-                    && !cell.inverse()
-            })
-    }
-
-    fn codex_prompt(&self, row: u16) -> bool {
-        let prompt = self.cell(row, 0);
-        matches!(prompt.contents(), "›" | "!")
-            && prompt.bold()
-            && !prompt.dim()
-            && !prompt.inverse()
-            && self.cell(row, 1).contents().trim().is_empty()
-    }
-
-    fn codex_editors(&self, rule: &Region, styles: &[SuggestionStyle]) -> Vec<DirectorEditor> {
-        if matches!(
-            (rule.screen, self.screen.alternate_screen),
-            (ScreenSelector::Alternate, Some(false)) | (ScreenSelector::Primary, Some(true))
-        ) {
-            return Vec::new();
-        }
-        let range = self.range();
-        if range.len() < 3 {
-            return Vec::new();
-        }
-        let shortcuts = range.end - 1;
-        let mut closures = (range.start + 1..range.end.saturating_sub(1))
-            .filter(|&row| self.at(row).is_empty() && self.codex_footer(row + 1, None))
-            .map(|row| (row, false, false))
-            .collect::<Vec<_>>();
-        if range.len() >= 4 {
-            let inset = shortcuts - 2;
-            if self.codex_shortcuts(shortcuts)
-                && self.at(inset).is_empty()
-                && self.at(inset + 1).is_empty()
-            {
-                closures.push((inset, false, true));
-            }
-        }
-        if self.whole() && self.at(range.end - 1).is_empty() {
-            closures.push((range.end - 1, true, false));
-        }
-        let mut editors = (range.start + 1..range.end)
-            .filter(|&top| {
-                self.at(top - 1).is_empty()
-                    && (self.codex_prompt(top)
-                        || (self.scroll_gutter(top)
-                            && (self.edit_continuation(top) || self.at(top).starts_with("› "))))
-            })
-            .flat_map(|top| {
-                closures
-                    .iter()
-                    .copied()
-                    .filter_map(move |(bottom, at_edge, blank_status)| {
-                        if bottom <= top
-                            || bottom - top > rule.max_rows
-                            || !(top + 1..bottom).all(|row| self.edit_continuation(row))
-                            || (blank_status && self.codex_edit_blank(bottom))
-                            || (!blank_status
-                                && bottom == top + 2
-                                && bottom + 1 == shortcuts
-                                && self.codex_shortcuts(shortcuts)
-                                && self.at(top + 1).is_empty()
-                                && !self.has_distinct_trailing_spaces(
-                                    top,
-                                    DirectorComposerLocator::CodexEditor,
-                                )
-                                && self.empty_placeholder(top, styles))
-                            || (at_edge
-                                && (bottom - top != codex_visible_rows_cap(self.screen.rows)
-                                    || !(top..bottom).any(|row| self.scroll_gutter(row))))
-                        {
-                            return None;
-                        }
-                        Some(DirectorEditor {
-                            editable: ScreenRegion { top, bottom },
-                            clipped: at_edge || !self.codex_prompt(top),
-                            layout: ComposerLayout::CodexBlankInsets,
-                            mode: prompt_mode(self.cell(top, 0)),
-                        })
-                    })
-            })
-            .collect::<Vec<_>>();
-        for top in range.start + 1..range.end - 1 {
-            let Some(opening) = self.codex_rule_color(top - 1) else {
-                continue;
-            };
-            let prompt = self.codex_prompt(top);
-            if !prompt && !(self.scroll_gutter(top) && self.edit_continuation(top)) {
-                continue;
-            }
-            let Some(bottom) = (top + 1
-                ..range
-                    .end
-                    .min(top.saturating_add(rule.max_rows).saturating_add(1)))
-                .find(|&row| !self.edit_continuation(row))
-            else {
-                continue;
-            };
-            let mode = prompt_mode(self.cell(top, 0));
-            let shell = (mode == ComposerMode::Shell).then(|| self.cell(top, 0));
-            if self.codex_rule_color(bottom) == Some(opening)
-                && self.codex_footer(bottom + 1, shell)
-            {
-                editors.push(DirectorEditor {
-                    editable: ScreenRegion { top, bottom },
-                    clipped: !prompt,
-                    layout: ComposerLayout::CodexHorizontalRules,
-                    mode,
-                });
-            }
-        }
-        editors
-    }
-
-    fn codex_edit_blank(&self, row: u16) -> bool {
-        self.scroll_gutter(row) || self.screen.view().row_wrapped(row)
-    }
-
-    fn codex_rule_color(&self, row: u16) -> Option<Color> {
-        let width = self.screen.painted_cols;
-        let first = self.cell(row, 0);
-        (width > 0
-            && (0..width).all(|col| {
-                let cell = self.cell(row, col);
-                cell.contents() == "─"
-                    && cell.fgcolor() == first.fgcolor()
-                    && cell.bgcolor() == first.bgcolor()
-                    && cell.bold() == first.bold()
-                    && cell.dim() == first.dim()
-                    && cell.inverse() == first.inverse()
-                    && cell.italic() == first.italic()
-                    && cell.underline() == first.underline()
-            }))
-        .then(|| first.fgcolor())
-    }
-
-    fn opencode_editors(&self, max_rows: u16, idle: &Region) -> Vec<DirectorEditor> {
-        if !self.whole() || self.screen.alternate_screen == Some(true) {
-            return Vec::new();
-        }
-        let edit = |row| self.at(row) == "┃" || self.at(row).starts_with("┃ ");
-        (1..self.range().end.saturating_sub(2))
-            .filter(|&top| edit(top) && self.at(top - 1).is_empty())
-            .filter_map(|top| {
-                let bottom = (top + 1..self.range().end).find(|&row| !edit(row))?;
-                let footer = bottom + 1;
-                let gutter = self.cell(top, 0).fgcolor();
-                if bottom - top > max_rows
-                    || !self.range().contains(&footer)
-                    || !self.at(bottom).is_empty()
-                    || gutter == Color::Default
-                    || footer - (bottom - 1) >= idle.max_rows
-                    || (top..bottom).any(|row| self.cell(row, 0).fgcolor() != gutter)
-                {
-                    return None;
-                }
-                let mode = if self.opencode_mode_line(footer, &idle.end, gutter) {
-                    ComposerMode::Chat
-                } else if self.opencode_shell_mode(footer) {
-                    ComposerMode::Shell
-                } else {
-                    return None;
-                };
-                Some(DirectorEditor {
-                    editable: ScreenRegion { top, bottom },
-                    clipped: false,
-                    layout: ComposerLayout::OpencodeMini,
-                    mode,
-                })
-            })
-            .collect()
-    }
-
-    fn opencode_shell_mode(&self, row: u16) -> bool {
-        let text = self.at(row);
-        let prefix = if let Some((spinner, after_spinner)) = text.split_once(' ')
-            && spinner.chars().count() == 1
-            && after_spinner.starts_with("esc interrupt · ")
-        {
-            &text[..spinner.len() + " esc interrupt · ".len()]
-        } else if text.starts_with("Shell · ") {
-            "Shell · "
-        } else {
-            return false;
-        };
-        let Some(tail) = text[prefix.len()..].strip_prefix("esc normal") else {
-            return false;
-        };
-        if !(tail.is_empty() || tail.starts_with(" · ")) {
-            return false;
-        }
-        let Some(key) = self.uniform_foreground(row, prefix, "esc") else {
-            return false;
-        };
-        self.uniform_foreground(row, &text[..prefix.len() + 3], " normal")
-            .is_some_and(|hint| hint != key)
-            && (prefix == "Shell · "
-                || self.has_foreground(
-                    row,
-                    &prefix[..prefix.find(' ').expect("spinner separator") + 1],
-                    "esc",
-                    key,
-                ))
-    }
-
-    /// Reads the footer through the theme's relative styling, so a palette change
-    /// keeps it recognizable: the mode name shares the editor gutter's colour,
-    /// every separator and hint shares one secondary colour, and each key
-    /// differs from that secondary colour.
-    fn opencode_mode_line(&self, row: u16, mode: &regex::Regex, gutter: Color) -> bool {
-        const SEPARATOR: &str = " · ";
-        const MENU: &str = " · ctrl+p menu";
-
-        let text = self.at(row);
-        if !mode.is_match(text) {
-            return false;
-        }
-        let Some((first, _)) = text.split_once(SEPARATOR) else {
-            return false;
-        };
-        let Some(secondary) = self
-            .text_cells(row, first, SEPARATOR)
-            .next()
-            .map(Cell::fgcolor)
-        else {
-            return false;
-        };
-        let key = |before: &str, key: &str| {
-            let mut cells = self.text_cells(row, before, key);
-            cells.next().is_some_and(|lead| {
-                let color = lead.fgcolor();
-                color != secondary && cells.all(|cell| cell.fgcolor() == color)
-            })
-        };
-
-        let mut prefix = 0;
-        let busy = first.split_once(' ').filter(|(spinner, control)| {
-            spinner.chars().count() == 1 && matches!(*control, "esc interrupt" | "esc stop")
-        });
-        if let Some((spinner, control)) = busy {
-            if !key(&text[..spinner.len() + 1], control) {
-                return false;
-            }
-            prefix = first.len() + SEPARATOR.len();
-        } else if !text.ends_with(MENU)
-            && !self.opencode_compact_idle_footer(row, first, secondary, gutter)
-        {
-            return false;
-        }
-        if let Some(pending) = text[prefix..].strip_prefix("ctrl+x q ") {
-            let Some((count, _)) = pending.split_once(" pending · ") else {
-                return false;
-            };
-            let hint_start = prefix + "ctrl+x q".len();
-            let hint_end = hint_start + 1 + count.len() + " pending · ".len();
-            if count.is_empty()
-                || count.starts_with('0')
-                || !count.bytes().all(|byte| byte.is_ascii_digit())
-                || !key(&text[..prefix], "ctrl+x q")
-                || !self.has_foreground(
-                    row,
-                    &text[..hint_start],
-                    &text[hint_start..hint_end],
-                    secondary,
-                )
-            {
-                return false;
-            }
-            prefix = hint_end;
-        }
-        let tail = &text[prefix..];
-        let Some((agent, _)) = tail.split_once(SEPARATOR) else {
-            return false;
-        };
-        mode.is_match(tail)
-            && gutter != secondary
-            && self.has_foreground(row, &text[..prefix], agent, gutter)
-            && self.has_foreground(row, &text[..prefix + agent.len()], SEPARATOR, secondary)
-            && (!text.ends_with(MENU)
-                || (key(&text[..text.len() - "ctrl+p menu".len()], "ctrl+p")
-                    && self.has_foreground(
-                        row,
-                        &text[..text.len() - " menu".len()],
-                        " menu",
-                        secondary,
-                    )))
-    }
-
-    fn opencode_compact_idle_footer(
-        &self,
-        row: u16,
-        agent: &str,
-        secondary: Color,
-        gutter: Color,
-    ) -> bool {
-        const SEPARATOR: &str = " · ";
-        const MEASURED_COMPACT_COLUMNS: u16 = 57;
-        static USAGE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new(r"\A[0-9]+(?:\.[0-9]+)?[KMB]? \([0-9]+%\)\z")
-                .expect("valid OpenCode usage format")
-        });
-        if self.screen.painted_cols > MEASURED_COMPACT_COLUMNS {
-            return false;
-        }
-        let text = self.at(row);
-        let model_start = agent.len() + SEPARATOR.len();
-        let mut fields = text[model_start..].split(SEPARATOR);
-        let (Some(model), Some(usage), Some(provider), None) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
-        else {
-            return false;
-        };
-        !model.is_empty()
-            && !provider.is_empty()
-            && USAGE.is_match(usage)
-            && self
-                .uniform_foreground(row, &text[..model_start], model)
-                .is_some_and(|color| color != secondary && color != gutter)
-            && self.has_foreground(
-                row,
-                &text[..model_start + model.len()],
-                &text[model_start + model.len()..],
-                secondary,
-            )
-    }
-
-    fn codex_partial_approval(&self, mut rows: std::ops::Range<u16>) -> bool {
-        let bounds = rows.clone();
-        rows.any(|choice| {
-            let Some(label) = self.at(choice).strip_prefix("› ") else {
-                return false;
-            };
-            if !(label.starts_with("1. Yes, proceed")
-                || label.starts_with("2. Yes, and don't ask again")
-                || label.starts_with("3. No, and tell Codex what to do differently"))
-            {
-                return false;
-            }
-            let focus = self.cell(choice, 0);
-            if !focus.inverse() && (!focus.bold() || focus.dim()) {
-                return false;
-            }
-            let first = bounds
-                .start
-                .max(choice.saturating_sub(CODEX_MODAL_TAIL_ROWS - 1));
-            let end = bounds.end.min(choice.saturating_add(CODEX_MODAL_TAIL_ROWS));
-            (first..choice)
-                .any(|row| self.at(row) == "  Would you like to run the following command?")
-                || (choice + 1..end)
-                    .any(|row| self.at(row) == "  Press enter to confirm or esc to cancel")
-        })
-    }
-
     fn native_menu(&self, locator: DirectorComposerLocator, check_partial_approval: bool) -> bool {
-        let mut rows = self.range();
         match locator {
-            DirectorComposerLocator::ClaudeFrame => rows.any(|row| {
-                self.at(row).starts_with("  ←/→ to adjust · ")
-                    && self.at(row).ends_with("Enter to save · Esc to cancel")
-            }),
-            DirectorComposerLocator::CodexEditor => {
-                let bottom_controls = rows.end.saturating_sub(CODEX_MODAL_TAIL_ROWS);
-                let first = self.screen.cursor.map_or(rows.start, |(cursor, _)| {
-                    bottom_controls.min(cursor.saturating_sub(CODEX_MODAL_TAIL_ROWS - 1))
-                });
-                let mut controls = rows.start.max(first)..rows.end;
-                (check_partial_approval && self.codex_partial_approval(controls.clone()))
-                    || controls.any(|row| {
-                        let text = self.at(row).trim_start();
-                        ((text == "Select Model and Effort"
-                            || text.starts_with("Select Reasoning Effort"))
-                            && self.cell_at_text(row, "Select").is_some_and(Cell::bold))
-                            || (text.starts_with("enter select · esc back")
-                                && self.cell_at_text(row, "enter").is_some_and(Cell::bold))
-                    })
-            }
-            DirectorComposerLocator::OpencodeMini => rows.any(|row| {
-                matches!(self.at(row).trim(), "Commands" | "Select model")
-                    && self
-                        .cell_at_text(row, self.at(row).trim())
-                        .is_some_and(|cell| cell.bold() && cell.bgcolor() != Color::Default)
-            }),
+            DirectorComposerLocator::ClaudeFrame => self.claude_menu(),
+            DirectorComposerLocator::CodexEditor => self.codex_menu(check_partial_approval),
+            DirectorComposerLocator::OpencodeMini => self.opencode_menu(),
         }
     }
 
-    fn empty_placeholder(&self, row: u16, styles: &[SuggestionStyle]) -> bool {
+    pub(super) fn empty_placeholder(&self, row: u16, styles: &[SuggestionStyle]) -> bool {
         (2..self.screen.cols).any(|col| !self.cell(row, col).contents().trim().is_empty())
             && styles
                 .iter()
@@ -1560,36 +656,11 @@ impl<'a> DirectorRows<'a> {
 
     /// OpenCode draws its placeholder in the secondary colour of the footer's separators, which
     /// typed text never takes.
-    fn opencode_placeholder(&self, row: u16, footer: u16) -> bool {
-        let Some((first, _)) = self.at(footer).split_once(" · ") else {
-            return false;
-        };
-        let secondary = self
-            .text_cells(footer, first, " · ")
-            .next()
-            .expect("the footer separator has painted cells")
-            .fgcolor();
-        let Some(placeholder) = self
-            .at(row)
-            .strip_prefix("┃ ")
-            .filter(|text| !text.trim().is_empty())
-        else {
-            return false;
-        };
-        self.has_foreground(row, "┃ ", placeholder, secondary)
-    }
-
-    fn opencode_empty_padding(&self, row: u16) -> bool {
-        let margin = self.cell(row, 1).fgcolor();
-        let mut padding = 2..self.screen.painted_cols;
-        !padding.is_empty()
-            && padding.all(|column| {
-                let cell = self.cell(row, column);
-                cell.contents().trim().is_empty() && cell.fgcolor() == margin
-            })
-    }
-
-    fn has_distinct_trailing_spaces(&self, row: u16, locator: DirectorComposerLocator) -> bool {
+    pub(super) fn has_distinct_trailing_spaces(
+        &self,
+        row: u16,
+        locator: DirectorComposerLocator,
+    ) -> bool {
         let end = self.screen.painted_cols;
         let start = (2..end)
             .rfind(|&col| !matches!(self.cell(row, col).contents(), "" | " "))
@@ -1605,7 +676,7 @@ impl<'a> DirectorRows<'a> {
         };
         let padding = self.cell(row, padding_col);
         let block_cursor = if locator == DirectorComposerLocator::ClaudeFrame {
-            crate::coding_agent::catalog::claude_block_cursor(self.screen, row)
+            crate::coding_agent::terminal::claude_block_cursor(self.screen, row)
         } else {
             None
         };
@@ -1624,115 +695,13 @@ impl<'a> DirectorRows<'a> {
     }
 }
 
-#[cfg(test)]
-fn claude_reserved_rows(
-    rule: &Rule,
-    region: ScreenRegion,
-    screen: &ScreenSnapshot,
-) -> Result<Option<u16>> {
-    if composer_bottom(rule, region, screen)? == region.bottom {
-        return Ok(None);
-    }
-    for row in (region.bottom..screen.rows).rev() {
-        if !typed_row(screen, row, &[])?.is_empty() {
-            return Ok(Some(2 + (row + 1 - region.bottom)));
-        }
-    }
-    Ok(Some(2))
-}
-/// Without a cursor, the live composer is the composer region whose composer rows end lowest on
-/// the screen; a composer-shaped region above it belongs to the transcript.
-fn retain_live_composer(matched: &mut Vec<Matched<'_>>, screen: &ScreenSnapshot) -> Result<()> {
-    let composer = |m: &Matched<'_>| {
-        matches!(
-            m.rule.kind,
-            ObservationKind::ComposerEmpty | ObservationKind::ComposerText
-        )
-    };
-    let bottoms = matched
-        .iter()
-        .map(|m| {
-            composer(m)
-                .then(|| composer_bottom(m.rule, m.region, screen))
-                .transpose()
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let Some(lowest) = bottoms.iter().flatten().max().copied() else {
-        return Ok(());
-    };
-    let mut bottoms = bottoms.into_iter();
-    matched.retain(|_| {
-        bottoms
-            .next()
-            .flatten()
-            .is_none_or(|bottom| bottom == lowest)
-    });
-    Ok(())
-}
-fn match_rule<'a>(
-    rule: &'a Rule,
-    screen: &ScreenSnapshot,
-    lines: &[LogicalLine],
-) -> Option<Matched<'a>> {
-    if rule.frame.is_some() && !frame_guard_holds(rule, lines) {
-        return None;
-    }
-    let candidates = qualifying_regions(rule, screen, lines);
-    if rule.kind == ObservationKind::ComposerText
-        || (rule.kind == ObservationKind::ComposerEmpty && cursor_free(screen))
-    {
-        return candidates
-            .into_iter()
-            .rev()
-            .find_map(|candidate| extract(rule, lines, candidate));
-    }
-    if cursor_free(screen) {
-        let mut matched = candidates
-            .into_iter()
-            .filter_map(|candidate| extract(rule, lines, candidate));
-        return match (matched.next(), matched.next()) {
-            (Some(only), None) => Some(only),
-            _ => None,
-        };
-    }
-    match candidates.as_slice() {
-        [candidate] => extract(rule, lines, *candidate),
-        _ => None,
-    }
-}
-/// A capture without cursor or screen-mode data: cursor conditions read as `any`, the screen
-/// selector is ignored and exactly one candidate must satisfy the region matchers.
-fn cursor_free(screen: &ScreenSnapshot) -> bool {
+pub(super) fn cursor_free(screen: &ScreenSnapshot) -> bool {
     screen.cursor.is_none() || screen.alternate_screen.is_none()
-}
-fn frame_guard_holds(rule: &Rule, lines: &[LogicalLine]) -> bool {
-    let frame = rule.frame.as_ref().expect("guarded rules declare a frame");
-    frame
-        .require
-        .iter()
-        .all(|pattern| lines.iter().any(|line| pattern.is_match(&line.text)))
-        && !frame
-            .reject
-            .iter()
-            .any(|pattern| lines.iter().any(|line| pattern.is_match(&line.text)))
-}
-fn qualifying_regions(
-    rule: &Rule,
-    screen: &ScreenSnapshot,
-    lines: &[LogicalLine],
-) -> Vec<Candidate> {
-    region_candidates(
-        &rule.region,
-        rule.suggestion,
-        rule.kind == ObservationKind::ComposerText,
-        screen,
-        lines,
-    )
 }
 /// With `first_later_end`, each start row's only candidate ends at the first later row that
 /// matches `end_pattern`, as a `composer_text` region does.
-fn region_candidates(
-    region_rule: &Region,
+pub(super) fn region_candidates(
+    region_rule: Bounds<'_>,
     suggestion: Option<SuggestionStyle>,
     first_later_end: bool,
     screen: &ScreenSnapshot,
@@ -1804,7 +773,7 @@ fn region_candidates(
 /// A composer drawn on the screen's last rows has no later end row; the screen's bottom edge
 /// closes its region, and every row of it is composer text.
 fn bottom_closed(
-    region_rule: &Region,
+    region_rule: Bounds<'_>,
     cursor: Option<(u16, u16)>,
     screen: &ScreenSnapshot,
     lines: &[LogicalLine],
@@ -1825,7 +794,12 @@ fn bottom_closed(
     qualified.then_some((start, end, region))
 }
 /// `row`'s text without cells drawn in any of `styles`, trailing blanks trimmed.
-fn typed_row(screen: &ScreenSnapshot, row: u16, styles: &[SuggestionStyle]) -> Result<String> {
+#[cfg(test)]
+pub(super) fn typed_row(
+    screen: &ScreenSnapshot,
+    row: u16,
+    styles: &[SuggestionStyle],
+) -> Result<String> {
     Ok(painted_row(screen, row, styles)?.trim_end().to_owned())
 }
 
@@ -1869,116 +843,6 @@ pub(crate) fn suggestion_cell(cell: Cell<'_>, style: SuggestionStyle) -> bool {
         SuggestionStyle::Foreground(colour) => cell.fgcolor() == colour,
     }
 }
-/// Removes the trailer, then the margin from the rows `margin_rows` selects, then trailing
-/// whitespace; trimming last keeps a whitespace-only margined row a match.
-fn displayed_rows(value: &str, capture: &Capture) -> Option<String> {
-    value
-        .split('\n')
-        .enumerate()
-        .map(|(index, row)| {
-            let row = match &capture.row_trailer {
-                Some(trailer) => row
-                    .trim_end()
-                    .strip_suffix(trailer.as_str())
-                    .map_or(row, str::trim_end),
-                None => row,
-            };
-            let margined = index > 0 || capture.margin_rows == MarginRows::All;
-            let row = match capture.row_margin.as_deref().filter(|_| margined) {
-                Some(margin) => row.strip_prefix(margin)?,
-                None => row,
-            };
-            Some(row.trim_end())
-        })
-        .collect::<Option<Vec<_>>>()
-        .map(|rows| rows.join("\n"))
-}
-fn extract<'a>(
-    rule: &'a Rule,
-    lines: &[LogicalLine],
-    (start, end, region): Candidate,
-) -> Option<Matched<'a>> {
-    let selected = &lines[start..=end];
-    let line_texts: Vec<_> = selected.iter().map(|line| line.text.as_str()).collect();
-    let region_text = line_texts.join("\n");
-    let joined = [region_text.as_str()];
-    let mut values = BTreeMap::new();
-    let mut focuses = BTreeMap::new();
-    let mut matcher_lines = BTreeMap::new();
-    let mut spans = BTreeMap::new();
-    for matcher in &rule.matchers {
-        let texts = match matcher.scope {
-            MatcherScope::Line => line_texts.as_slice(),
-            MatcherScope::Region => &joined,
-        };
-        let mut matches = texts.iter().enumerate().flat_map(|(line, text)| {
-            matcher
-                .regex
-                .captures_iter(text)
-                .map(move |caps| (line, caps))
-        });
-        let (line_index, captures) = matches.next()?;
-        if matches.next().is_some() {
-            return None;
-        }
-        let mut named = BTreeMap::new();
-        let mut located = BTreeMap::new();
-        for name in matcher.regex.capture_names().flatten() {
-            if let Some(value) = captures.name(name) {
-                located.insert(name.to_owned(), (line_index, value.start(), value.end()));
-                named.insert(name.to_owned(), value.as_str().to_owned());
-            }
-        }
-        let full = &captures[0];
-        focuses.insert(
-            matcher.id.clone(),
-            serde_json::to_string(&(&matcher.id, full, &named)).expect("focus strings serialize"),
-        );
-        if matcher.scope == MatcherScope::Line {
-            spans.insert(matcher.id.clone(), located);
-            matcher_lines.insert(matcher.id.clone(), line_index);
-        }
-        values.insert(matcher.id.clone(), named);
-    }
-    let label_cells = rule
-        .choices
-        .iter()
-        .filter_map(|choice| {
-            let &(line, start, end) = spans.get(&choice.label.matcher)?.get(&choice.label.name)?;
-            let boundaries = &selected[line].boundaries;
-            let mut cells = boundaries[start..end].to_vec();
-            cells.dedup();
-            Some((choice.id.clone(), cells))
-        })
-        .collect();
-    let operation = match &rule.operation {
-        Some(reference) => {
-            let value = captured(reference, &values)?;
-            let plain = reference.row_margin.is_none() && reference.row_trailer.is_none();
-            Some(if plain {
-                value
-            } else {
-                displayed_rows(&value, reference)?
-            })
-        }
-        None => None,
-    };
-    let choices = rule
-        .choices
-        .iter()
-        .map(|choice| captured(&choice.label, &values))
-        .collect::<Option<Vec<_>>>()?;
-    Some(Matched {
-        rule,
-        region,
-        operation,
-        choices,
-        excerpt: region_text,
-        focuses,
-        matcher_lines,
-        label_cells,
-    })
-}
 /// The background covering more than half of the row's cells; a layout without a left margin
 /// paints its highlight over the edge cells, so no single edge cell is the row background.
 fn majority_background(screen: &ScreenSnapshot, row: u16) -> Option<Color> {
@@ -1997,9 +861,12 @@ fn majority_background(screen: &ScreenSnapshot, row: u16) -> Option<Color> {
 }
 /// The focused choice is the one label painted on a single background that differs from its
 /// row's majority background, with no other label carrying such a background.
-fn background_focus(screen: &ScreenSnapshot, matched: &Matched) -> Option<String> {
+fn background_focus<'a>(
+    screen: &ScreenSnapshot,
+    labels: impl IntoIterator<Item = (&'a str, &'a [(u16, u16)])>,
+) -> Option<String> {
     let mut focused = Vec::new();
-    for (choice, cells) in &matched.label_cells {
+    for (choice, cells) in labels {
         let &(row, _) = cells.first()?;
         let row_background = majority_background(screen, row)?;
         let backgrounds = cells
@@ -2015,93 +882,133 @@ fn background_focus(screen: &ScreenSnapshot, matched: &Matched) -> Option<String
         focused.push(choice);
     }
     match focused.as_slice() {
-        [choice] => Some((*choice).clone()),
+        [choice] => Some((*choice).to_owned()),
         _ => None,
-    }
-}
-/// The line of each choice label: the marker moves between these lines, so they stay equal while
-/// only the focus moves and change when the choice rows' layout does.
-fn marker_layout(rule: &Rule, matched: &Matched) -> String {
-    let lines = rule
-        .choices
-        .iter()
-        .map(|choice| (&choice.id, matched.matcher_lines.get(&choice.label.matcher)))
-        .collect::<Vec<_>>();
-    serde_json::to_string(&lines).expect("focus strings serialize")
-}
-/// The focused choice is the one choice whose label matcher matched the focus matcher's row.
-fn marker_focus(rule: &Rule, matched: &Matched, focus_matcher: &str) -> Option<String> {
-    let focus_line = matched.matcher_lines.get(focus_matcher)?;
-    let focused = rule
-        .choices
-        .iter()
-        .filter(|choice| matched.matcher_lines.get(&choice.label.matcher) == Some(focus_line))
-        .collect::<Vec<_>>();
-    match focused.as_slice() {
-        [choice] => Some(choice.id.clone()),
-        _ => None,
-    }
-}
-fn answer_match(
-    screen: &ScreenSnapshot,
-    observed: &ScreenObservation,
-    rule: &Rule,
-    matched: &Matched<'_>,
-    plan: &AnswerPlan,
-) -> AnswerMatch {
-    let style = rule
-        .matchers
-        .iter()
-        .find(|matcher| matcher.id == plan.focus_matcher_id())
-        .expect("validated focus matcher")
-        .focus_style;
-    let capture = match style {
-        Some(FocusStyle::Marker) => marker_layout(rule, matched),
-        _ => matched
-            .focuses
-            .get(plan.focus_matcher_id())
-            .expect("validated focus matcher")
-            .clone(),
-    };
-    let focused_choice = match style {
-        Some(FocusStyle::Background) => background_focus(screen, matched),
-        Some(FocusStyle::Marker) => marker_focus(rule, matched, plan.focus_matcher_id()),
-        None => None,
-    };
-    let focus = if style.is_some() {
-        serde_json::to_string(&(&capture, &focused_choice)).expect("focus strings serialize")
-    } else {
-        capture.clone()
-    };
-    let choice_index = rule
-        .choices
-        .iter()
-        .position(|choice| choice.id == plan.choice_id())
-        .expect("validated answer choice");
-    AnswerMatch {
-        choice_label: matched.choices[choice_index].clone(),
-        plan: plan.clone(),
-        semantic: observed
-            .fingerprint
-            .clone()
-            .expect("complete interaction fingerprint"),
-        choices: matched.choices.clone(),
-        focus,
-        focus_capture: capture,
-        focused_choice,
-        output_seq: screen.screen_seq,
     }
 }
 /// `base` with the fields every matched rule records: its id, operation and excerpt.
-fn evidence(base: &Value, rule: &Rule, operation: Option<&str>, excerpt: &str) -> Value {
+fn evidence(base: &Value, rule: &str, operation: Option<&str>, excerpt: &str) -> Value {
     let mut evidence = base.clone();
-    evidence["rule_id"] = json!(rule.id);
+    evidence["rule_id"] = json!(rule);
     evidence["operation"] = json!(operation);
     evidence["operation_rows"] = json!(operation.map(|text| text.split('\n').count()));
     evidence["excerpt"] = json!(excerpt);
     evidence
 }
+
+struct ObservationMatch<'a> {
+    id: &'a str,
+    priority: i64,
+    kind: ObservationKind,
+    region: ScreenRegion,
+    operation: Option<&'a str>,
+    excerpt: &'a str,
+    choices: Vec<String>,
+    verified: bool,
+    continues: Option<&'a str>,
+}
+
+fn native_answer_match(
+    matched: &NativeMatch,
+    observed: &ScreenObservation,
+    screen: &ScreenSnapshot,
+    plan: &AnswerPlan,
+) -> AnswerMatch {
+    let focus = matched
+        .focus
+        .as_ref()
+        .expect("native answer form has a focus anchor");
+    let (capture, focused_choice) = match focus.style {
+        NativeFocusStyle::Independent => (focus.capture(plan.focus_matcher_id()), None),
+        NativeFocusStyle::Background => (
+            focus.capture(plan.focus_matcher_id()),
+            background_focus(
+                screen,
+                matched
+                    .choices
+                    .iter()
+                    .map(|choice| (choice.id, choice.cells.as_slice())),
+            ),
+        ),
+        NativeFocusStyle::Marker => (
+            serde_json::to_string(
+                &matched
+                    .choices
+                    .iter()
+                    .map(|choice| (choice.id, choice.line))
+                    .collect::<Vec<_>>(),
+            )
+            .expect("focus layout serializes"),
+            crate::coding_agent::native_match::unique(
+                matched
+                    .choices
+                    .iter()
+                    .filter(|choice| choice.line == focus.line),
+            )
+            .map(|choice| choice.id.to_owned()),
+        ),
+    };
+    let recorded_focus = match focus.style {
+        NativeFocusStyle::Independent => capture.clone(),
+        _ => serde_json::to_string(&(&capture, &focused_choice)).expect("focus strings serialize"),
+    };
+    AnswerMatch {
+        plan: plan.clone(),
+        semantic: observed
+            .fingerprint
+            .clone()
+            .expect("complete interaction fingerprint"),
+        choices: matched
+            .choices
+            .iter()
+            .map(|choice| choice.label.clone())
+            .collect(),
+        choice_label: matched
+            .choices
+            .iter()
+            .find(|choice| choice.id == plan.choice_id())
+            .expect("native answer choice was observed")
+            .label
+            .clone(),
+        focus: recorded_focus,
+        focus_capture: capture,
+        focused_choice,
+        output_seq: screen.screen_seq,
+    }
+}
+
 impl Detector {
+    pub(crate) fn new(backend: CodingAgent, version: Option<&str>) -> Self {
+        Self {
+            backend,
+            version: version.map(str::to_owned),
+            #[cfg(test)]
+            behavior: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_behavior(mut self, behavior: BehaviorOverride) -> Self {
+        self.behavior = Some(behavior);
+        self
+    }
+
+    fn interactions(&self, screen: &ScreenSnapshot) -> Result<Vec<NativeMatch>> {
+        #[cfg(test)]
+        if let Some(behavior) = &self.behavior {
+            return behavior.interactions(screen);
+        }
+        self.backend.native_interactions(screen)
+    }
+
+    fn empty_matches(&self, screen: &ScreenSnapshot) -> Result<Vec<NativeMatch>> {
+        #[cfg(test)]
+        if let Some(behavior) = &self.behavior {
+            return behavior.empty_matches(screen);
+        }
+        self.backend.native_empty_matches(screen)
+    }
+
     #[cfg(test)]
     pub(crate) fn director_composer(
         &self,
@@ -2147,19 +1054,9 @@ impl Detector {
         screen: &ScreenSnapshot,
         context: ComposerContext<'_>,
     ) -> Result<ComposerInspection> {
-        let lines = self.screen_lines(screen)?;
-        let locator = match context.source {
-            ComposerSource::Member => match self.backend {
-                CodingAgent::Claude => DirectorComposerLocator::ClaudeFrame,
-                CodingAgent::Codex => DirectorComposerLocator::CodexEditor,
-                CodingAgent::Opencode => DirectorComposerLocator::OpencodeMini,
-            },
-            ComposerSource::Director(delivery) => delivery.composer_locator(),
-        };
+        let observed = self.native_observation(screen, self.interactions(screen)?);
         let mut inspection = ComposerInspection {
-            observation: self.observe_lines(screen, lines.as_ref(), |_, rule| {
-                rule.continuation.is_some() || matches!(rule.kind, ObservationKind::Interaction(_))
-            })?,
+            observation: observed,
             editor: None,
             occupancy: ComposerOccupancy::Unknown,
             guard: ComposerGuard::Clear,
@@ -2176,44 +1073,51 @@ impl Detector {
             inspection.guard = ComposerGuard::Interaction;
             inspection.reason = None;
         }
-        let Some(lines) = &lines else {
-            return Ok(inspection);
-        };
-        let profile = lines.profile;
-        let Some(spec) = &profile.composer_text else {
-            return Ok(inspection);
-        };
         if screen.painted_cols < 2 || screen.covered_rows.is_empty() {
             return Ok(inspection);
         }
-        let selected = |rule: &Rule| match context.source {
-            ComposerSource::Member => true,
-            ComposerSource::Director(delivery) => delivery.rule_ids().contains(&rule.id),
+        let editor = self.backend.native_editor();
+        let locator = match context.source {
+            ComposerSource::Member => editor.locator,
+            ComposerSource::Director(pty) => pty.composer_locator(),
         };
-        let rules = composer_text_rules(profile, spec);
-        let text_rules = rules
-            .into_iter()
-            .filter(|rule| rule.kind == ObservationKind::ComposerText && selected(rule))
-            .collect::<Vec<_>>();
-        let [rule] = text_rules.as_slice() else {
-            return Ok(inspection);
+        let (spec, text_rule, marker, geometry) = (
+            &editor.spec,
+            editor.text_rule,
+            editor.scroll_marker,
+            &editor.geometry,
+        );
+        #[cfg(test)]
+        let synthetic = matches!(context.source, ComposerSource::Member)
+            .then_some(self.behavior.as_ref())
+            .flatten();
+        #[cfg(test)]
+        let (spec, text_rule, marker, geometry) = if let Some(behavior) = synthetic {
+            let Some(composer) = &behavior.composer else {
+                return Ok(inspection);
+            };
+            static SPEC: std::sync::LazyLock<ComposerTextSpec> = std::sync::LazyLock::new(|| {
+                ComposerTextSpec::synthetic(
+                    crate::coding_agent::test_support::SYNTHETIC_TEXT_RULE,
+                    crate::coding_agent::native_match::native_pattern!("^Synthetic input: "),
+                    crate::coding_agent::native_match::native_pattern!("^  "),
+                    crate::coding_agent::native_match::native_pattern!(
+                        r"\[Typed (?P<count>[0-9]+) chars\]"
+                    ),
+                )
+            });
+            (
+                &*SPEC,
+                crate::coding_agent::test_support::SYNTHETIC_TEXT_RULE,
+                None,
+                &composer.geometry,
+            )
+        } else {
+            (spec, text_rule, marker, geometry)
         };
-        let idle_selected = |rule: &Rule| {
-            rule.kind == ObservationKind::ComposerEmpty
-                && match context.source {
-                    ComposerSource::Member => profile
-                        .composer
-                        .as_ref()
-                        .is_some_and(|composer| composer.rules.contains(&rule.id)),
-                    ComposerSource::Director(_) => selected(rule),
-                }
-        };
-        let styles = profile
-            .rules
-            .iter()
-            .filter(|rule| idle_selected(rule))
-            .filter_map(|rule| rule.suggestion)
-            .collect::<Vec<_>>();
+        let format = spec.native_format(marker);
+        let styles = std::slice::from_ref(&editor.suggestion);
+        let max_rows = editor.bounds.max_rows;
         let rows = DirectorRows::new(screen)?;
         if !rows.whole()
             && (locator != DirectorComposerLocator::CodexEditor
@@ -2228,30 +1132,22 @@ impl Detector {
             inspection.reason = None;
         }
         let candidates = match locator {
-            DirectorComposerLocator::ClaudeFrame => rows.claude_editors(rule.region.max_rows),
-            DirectorComposerLocator::CodexEditor => rows.codex_editors(&rule.region, &styles),
-            DirectorComposerLocator::OpencodeMini => profile
-                .rules
-                .iter()
-                .find(|rule| idle_selected(rule))
-                .map(|idle| rows.opencode_editors(rule.region.max_rows, &idle.region))
-                .unwrap_or_default(),
+            DirectorComposerLocator::ClaudeFrame => rows.claude_editors(max_rows),
+            DirectorComposerLocator::CodexEditor => {
+                rows.codex_editors(editor.bounds.screen, max_rows, styles)
+            }
+            DirectorComposerLocator::OpencodeMini => {
+                let (footer_rows, footer) = editor
+                    .chat_footer
+                    .expect("OpenCode editor has a native chat footer");
+                rows.opencode_editors(max_rows, footer_rows, footer)
+            }
         };
         #[cfg(test)]
-        let candidates = match (context.source, rule.id.as_str()) {
-            (
-                ComposerSource::Member,
-                crate::coding_agent::catalog::test_support::SYNTHETIC_TEXT_RULE,
-            ) => rows.synthetic_editors(rule.region.max_rows, false),
-            (ComposerSource::Member, "box-text")
-                if profile
-                    .rules
-                    .iter()
-                    .any(|rule| rule.id == "box-empty" && idle_selected(rule)) =>
-            {
-                rows.synthetic_editors(rule.region.max_rows, true)
-            }
-            _ => candidates,
+        let candidates = if synthetic.is_some() {
+            rows.synthetic_editors(8)
+        } else {
+            candidates
         };
         let mut candidates = candidates;
         if inspection.guard == ComposerGuard::Clear {
@@ -2321,7 +1217,7 @@ impl Detector {
             && at_prompt
             && single_row
             && !distinct_spaces
-            && (rows.empty_placeholder(editable.top, &styles)
+            && (rows.empty_placeholder(editable.top, styles)
                 || (locator == DirectorComposerLocator::OpencodeMini
                     && rows.opencode_placeholder(editable.top, editable.bottom + 1)));
         let suggestion = clear_can_be_observed
@@ -2329,7 +1225,10 @@ impl Detector {
                 || (layout.is_synthetic()
                     && matches!(rows.at(editable.top), "Synthetic state" | ">")));
         let idle = (bare_clear || suggestion)
-            .then(|| self.observe_lines(screen, Some(lines), |_, rule| idle_selected(rule)))
+            .then(|| {
+                self.empty_matches(screen)
+                    .map(|matches| self.native_observation(screen, matches))
+            })
             .transpose()?
             .filter(|idle| {
                 idle.kind == ObservationKind::ComposerEmpty
@@ -2378,35 +1277,33 @@ impl Detector {
             && inspection.guard == ComposerGuard::Clear)
             .then_some(ComposerReason::UnprovenEmpty);
 
-        let live = profile
-            .composer_geometry(&rule.id)
-            .map(|geometry| LiveComposer {
-                rows: screen.rows,
-                cols: context.fit_cols,
-                geometry,
-                wrap: spec.wrap_of(rule),
-                measured_reserved_rows: if layout.is_synthetic() {
-                    None
-                } else {
-                    match locator {
-                        DirectorComposerLocator::ClaudeFrame => {
-                            Some(rows.claude_reserved_rows_for(editable, context.source))
-                        }
-                        DirectorComposerLocator::OpencodeMini => Some(3),
-                        DirectorComposerLocator::CodexEditor => None,
+        let live = Some(LiveComposer {
+            rows: screen.rows,
+            cols: context.fit_cols,
+            geometry: geometry.clone(),
+            wrap: format.wrap,
+            measured_reserved_rows: if layout.is_synthetic() {
+                None
+            } else {
+                match locator {
+                    DirectorComposerLocator::ClaudeFrame => {
+                        Some(rows.claude_reserved_rows_for(editable, context.source))
                     }
-                },
-                wrap_margin_columns: u16::from(
-                    !layout.is_synthetic() && locator == DirectorComposerLocator::ClaudeFrame,
-                ),
-                visible_rows_cap: (!layout.is_synthetic()
-                    && locator == DirectorComposerLocator::CodexEditor)
-                    .then(|| codex_visible_rows_cap(screen.rows)),
-            });
+                    DirectorComposerLocator::OpencodeMini => Some(3),
+                    DirectorComposerLocator::CodexEditor => None,
+                }
+            },
+            wrap_margin_columns: u16::from(
+                !layout.is_synthetic() && locator == DirectorComposerLocator::ClaudeFrame,
+            ),
+            visible_rows_cap: (!layout.is_synthetic()
+                && locator == DirectorComposerLocator::CodexEditor)
+                .then(|| codex_visible_rows_cap(screen.rows)),
+        });
         let editor = InspectedEditor {
             editable,
             layout,
-            rule_id: rule.id.clone(),
+            rule_id: text_rule.to_owned(),
             mode,
             clipped,
             scrolled: scrolled || (clipped && locator == DirectorComposerLocator::ClaudeFrame),
@@ -2465,8 +1362,8 @@ impl Detector {
         if let Some(live) = &editor.live
             && inspection.occupancy == ComposerOccupancy::Draft
             && (editor.mode == ComposerMode::Chat || comparing_shell)
-            && let Some(text) = spec.read_editor(
-                rule,
+            && let Some(text) = spec.read_formatted_editor(
+                format,
                 screen,
                 editor.editable,
                 &live.geometry,
@@ -2544,154 +1441,124 @@ impl Detector {
     }
 
     pub(crate) fn answer_plans(&self, request: &str) -> Vec<AnswerPlan> {
-        self.profile
-            .as_ref()
-            .expect("a matched request has a selected profile")
-            .answer_plans(request)
+        #[cfg(test)]
+        if let Some(behavior) = &self.behavior {
+            return behavior.answer_plans(self.backend, request);
+        }
+        self.backend.native_answer_plans(request)
     }
 
     pub(crate) fn composer_minimum(&self) -> Option<(u16, u16)> {
-        let geometry = self.profile.as_ref()?.composer_geometry.as_ref()?;
-        Some((geometry.min_rows, geometry.min_columns))
+        #[cfg(test)]
+        if let Some(behavior) = &self.behavior {
+            return behavior.composer_minimum();
+        }
+        self.backend.composer_minimum()
     }
 
-    /// Matches every plan whose request `observed` (this detector's observation of `screen`)
-    /// completes, building the screen's lines and the matched request rule once.
     pub(crate) fn match_answers(
         &self,
         screen: &ScreenSnapshot,
         observed: &ScreenObservation,
         plans: &[AnswerPlan],
     ) -> Result<Vec<AnswerMatch>> {
-        let Some(profile) = &self.profile else {
-            return Ok(Vec::new());
-        };
-        let applies = |plan: &AnswerPlan| {
-            let capability = plan.capability();
-            debug_assert!(
-                capability.backend() == self.backend
-                    && observed.rule_id == capability.request_rule_id(),
-                "answer plans come from the observed request rule of this detector's profile"
-            );
-            observed.match_evidence == MatchEvidence::Complete
-        };
-        let applicable = plans
-            .iter()
-            .filter(|plan| applies(plan))
-            .collect::<Vec<_>>();
-        if applicable.is_empty() {
+        if plans.is_empty() || observed.match_evidence != MatchEvidence::Complete {
             return Ok(Vec::new());
         }
-        let rule = profile
-            .rules
+        let matches = self.interactions(screen)?;
+        let Some(matched) = matches
             .iter()
-            .find(|r| r.id == observed.rule_id)
-            .expect("selected compiled request rule");
-        let lines = ScreenLines::new(screen, profile)?;
-        let Some(matched) = match_rule(rule, screen, lines.of(rule)) else {
+            .find(|matched| matched.id == observed.rule_id)
+        else {
             return Ok(Vec::new());
         };
-        Ok(applicable
-            .into_iter()
-            .map(|plan| answer_match(screen, observed, rule, &matched, plan))
+        Ok(plans
+            .iter()
+            .map(|plan| {
+                debug_assert_eq!(plan.capability().request_rule_id(), matched.id);
+                debug_assert_eq!(plan.capability().backend(), self.backend);
+                native_answer_match(matched, observed, screen, plan)
+            })
             .collect())
     }
-    pub(crate) fn new(
-        catalog: &ProfileCatalog,
-        backend: CodingAgent,
-        version: Option<&str>,
-    ) -> Self {
-        Self {
-            backend,
-            version: version.map(str::to_owned),
-            profile: catalog.profile(backend).cloned(),
-        }
-    }
+
     /// The composer text of `screen`: the one `composer.text` rule matching the screen bounds
-    /// the rows, read with the profile's prefixes after dropping suggestion-styled cells; `None`
+    /// the rows, read with the backend's prefixes after dropping suggestion-styled cells; `None`
     /// when no rule or several rules match, or the first row lacks the first prefix.
     #[cfg(test)]
     pub(crate) fn composer_text(&self, screen: &ScreenSnapshot) -> Result<Option<ComposerText>> {
-        let Some(profile) = &self.profile else {
+        let Some(matched) = self.backend.native_draft_match(screen)? else {
             return Ok(None);
         };
-        let Some(spec) = &profile.composer_text else {
-            return Ok(None);
-        };
-        let rules = composer_text_rules(profile, spec);
-        let Some((rule, region)) = selected_composer_rule(profile, &rules, screen)? else {
-            return Ok(None);
-        };
-        let text_bottom = composer_bottom(rule, region, screen)?;
-        let styles = rules
-            .iter()
-            .filter_map(|rule| rule.suggestion)
-            .collect::<Vec<_>>();
-        let rows = (region.top..text_bottom)
-            .map(|row| typed_row(screen, row, &styles))
+        let editor = self.backend.native_editor();
+        let bottom = matched
+            .composer_bottom
+            .expect("draft match has composer bounds");
+        let rows = (matched.region.top..bottom)
+            .map(|row| typed_row(screen, row, &[]))
             .collect::<Result<Vec<_>>>()?;
-        let window = profile
-            .composer_geometry(&rule.id)
-            .map(|geometry| geometry.visible_text_rows(screen.rows, Headroom::Zero));
-        let codex = self.backend == CodingAgent::Codex && rule.id == "codex-composer-text";
         let can_mark_scroll = |index| {
-            if !codex {
+            if self.backend != CodingAgent::Codex {
                 return true;
             }
-            let row = region.top + u16::try_from(index).expect("text rows fit in u16");
+            let row = matched.region.top + u16::try_from(index).expect("text rows fit in u16");
             screen
                 .painted_cols
                 .checked_sub(1)
                 .and_then(|column| screen.view().cell(row, column))
                 .is_some_and(|cell| cell.dim() && matches!(cell.contents(), "↑" | "↓"))
         };
-        Ok(spec.read(
-            rule,
-            region,
+        Ok(editor.spec.read_rows(
+            editor.spec.native_format(editor.scroll_marker),
+            matched.region,
             &rows,
-            text_bottom == screen.rows,
-            window,
+            bottom == screen.rows,
+            Some(
+                editor
+                    .geometry
+                    .visible_text_rows(screen.rows, Headroom::Zero),
+            ),
             can_mark_scroll,
         ))
     }
+
     /// The live size of `screen` and the effective geometry of the one `composer.text` rule
-    /// matching it; `None` when the profile reads no composer text or declares no geometry, or
+    /// matching it; `None` when the backend reads no composer text or declares no geometry, or
     /// when no rule or several rules match.
     #[cfg(test)]
     pub(crate) fn composer_geometry(
         &self,
         screen: &ScreenSnapshot,
     ) -> Result<Option<LiveComposer>> {
-        let Some(profile) = &self.profile else {
+        let Some(matched) = self.backend.native_draft_match(screen)? else {
             return Ok(None);
         };
-        let Some(spec) = &profile.composer_text else {
-            return Ok(None);
-        };
-        let rules = composer_text_rules(profile, spec);
-        let Some((rule, region)) = selected_composer_rule(profile, &rules, screen)? else {
-            return Ok(None);
-        };
-        let Some(geometry) = profile.composer_geometry(&rule.id) else {
-            return Ok(None);
-        };
-        let measured_reserved_rows = match self.backend {
-            CodingAgent::Claude => claude_reserved_rows(rule, region, screen)?,
-            _ => None,
-        };
+        let editor = self.backend.native_editor();
+        let mut measured_reserved_rows = None;
+        if self.backend == CodingAgent::Claude
+            && matched.composer_bottom != Some(matched.region.bottom)
+        {
+            let mut reserved = 2;
+            for row in (matched.region.bottom..screen.rows).rev() {
+                if !typed_row(screen, row, &[])?.is_empty() {
+                    reserved += row + 1 - matched.region.bottom;
+                    break;
+                }
+            }
+            measured_reserved_rows = Some(reserved);
+        }
         Ok(Some(LiveComposer {
             rows: screen.rows,
             cols: screen.cols,
-            geometry,
-            wrap: spec.wrap_of(rule),
+            geometry: editor.geometry.clone(),
+            wrap: editor.spec.native_format(editor.scroll_marker).wrap,
             measured_reserved_rows,
-            // Claude can wrap an ellipsis that lands in the last measured text column.
             wrap_margin_columns: u16::from(self.backend == CodingAgent::Claude),
-            visible_rows_cap: (self.backend == CodingAgent::Codex
-                && rule.id == "codex-composer-text")
+            visible_rows_cap: (self.backend == CodingAgent::Codex)
                 .then(|| codex_visible_rows_cap(screen.rows)),
         }))
     }
+
     #[cfg(test)]
     pub(crate) fn observe(&self, screen: &ScreenSnapshot) -> Result<ScreenObservation> {
         Ok(self.inspect_member_admission(screen)?.observation)
@@ -2701,7 +1568,7 @@ impl Detector {
         &self,
         screen: &ScreenSnapshot,
     ) -> Result<ComposerInspection> {
-        let mut inspection = self.inspect_composer(
+        let inspection = self.inspect_composer(
             screen,
             ComposerContext {
                 source: ComposerSource::Member,
@@ -2711,24 +1578,19 @@ impl Detector {
                 expected: None,
             },
         )?;
-        if self.profile.as_ref().is_some_and(|profile| {
-            profile.composer.is_some() && profile.submissions.iter().any(Option::is_some)
-        }) || inspection.guard == ComposerGuard::Menu
+        #[cfg(test)]
+        if let Some(behavior) = &self.behavior
+            && behavior.composer_plan(ComposerOperation::Prompt).is_none()
+            && behavior.composer_plan(ComposerOperation::Exec).is_none()
+            && inspection.guard != ComposerGuard::Menu
         {
+            let mut matches = self.interactions(screen)?;
+            matches.extend(self.empty_matches(screen)?);
+            let mut inspection = inspection;
+            inspection.observation = self.native_observation(screen, matches);
             return Ok(inspection);
         }
-        inspection.observation = self.observe_member_rules(screen)?;
         Ok(inspection)
-    }
-
-    fn observe_member_rules(&self, screen: &ScreenSnapshot) -> Result<ScreenObservation> {
-        self.observe_where(screen, |profile, rule| {
-            rule.continuation.is_some()
-                || [profile.detection.as_ref(), profile.composer.as_ref()]
-                    .into_iter()
-                    .flatten()
-                    .any(|cap| cap.rules.contains(&rule.id))
-        })
     }
 
     /// Observes a Director screen over `composer_rules` plus every interaction rule.
@@ -2738,31 +1600,62 @@ impl Detector {
         screen: &ScreenSnapshot,
         composer_rules: &[String],
     ) -> Result<ScreenObservation> {
-        self.observe_where(screen, |_, rule| {
-            rule.continuation.is_some()
-                || matches!(rule.kind, ObservationKind::Interaction(_))
-                || composer_rules.contains(&rule.id)
-        })
+        let mut matched = self.interactions(screen)?;
+        let mut composers = self.empty_matches(screen)?;
+        composers.extend(self.backend.native_draft_match(screen)?);
+        matched.extend(
+            composers
+                .into_iter()
+                .filter(|matched| composer_rules.iter().any(|id| id == matched.id)),
+        );
+        Ok(self.native_observation(screen, matched))
     }
-    fn screen_lines(&self, screen: &ScreenSnapshot) -> Result<Option<ScreenLines<'_>>> {
-        self.profile
-            .as_ref()
-            .map(|profile| ScreenLines::new(screen, profile))
-            .transpose()
-    }
-    fn observe_where(
+
+    fn native_observation(
         &self,
         screen: &ScreenSnapshot,
-        selected: impl Fn(&Profile, &Rule) -> bool,
-    ) -> Result<ScreenObservation> {
-        self.observe_lines(screen, self.screen_lines(screen)?.as_ref(), selected)
+        mut matched: Vec<NativeMatch>,
+    ) -> ScreenObservation {
+        if cursor_free(screen)
+            && let Some(lowest) = matched
+                .iter()
+                .filter_map(|matched| matched.composer_bottom)
+                .max()
+        {
+            matched.retain(|matched| {
+                matched
+                    .composer_bottom
+                    .is_none_or(|bottom| bottom == lowest)
+            });
+        }
+        self.reduce_observation(
+            screen,
+            matched
+                .iter()
+                .map(|matched| ObservationMatch {
+                    id: matched.id,
+                    priority: matched.priority,
+                    kind: matched.kind,
+                    region: matched.region,
+                    operation: matched.operation.as_deref(),
+                    excerpt: &matched.excerpt,
+                    choices: matched
+                        .choices
+                        .iter()
+                        .map(|choice| choice.label.clone())
+                        .collect(),
+                    verified: matched.verified_noninteraction,
+                    continues: matched.continues,
+                })
+                .collect(),
+        )
     }
-    fn observe_lines(
+
+    fn reduce_observation(
         &self,
         screen: &ScreenSnapshot,
-        lines: Option<&ScreenLines<'_>>,
-        selected: impl Fn(&Profile, &Rule) -> bool,
-    ) -> Result<ScreenObservation> {
+        mut matched: Vec<ObservationMatch<'_>>,
+    ) -> ScreenObservation {
         let mut observation = ScreenObservation {
             kind: ObservationKind::Unknown,
             rule_id: "unmatched-screen".into(),
@@ -2774,27 +1667,20 @@ impl Detector {
             output_seq: screen.screen_seq,
             continues_rule_id: None,
         };
-        let Some(lines) = lines else {
-            return Ok(observation);
+        let Some(priority) = matched.iter().map(|m| m.priority).max() else {
+            return observation;
         };
-        let profile = lines.profile;
-        let mut matched = profile
-            .rules
-            .iter()
-            .filter(|rule| selected(profile, rule))
-            .filter_map(|rule| match_rule(rule, screen, lines.of(rule)))
-            .collect::<Vec<_>>();
-        if cursor_free(screen) {
-            retain_live_composer(&mut matched, screen)?;
-        }
-        let Some(priority) = matched.iter().map(|m| m.rule.priority).max() else {
-            return Ok(observation);
-        };
-        matched.retain(|m| m.rule.priority == priority);
-        matched.sort_by(|a, b| a.rule.id.cmp(&b.rule.id));
+        matched.retain(|m| m.priority == priority);
+        matched.sort_by(|a, b| a.id.cmp(b.id));
         let mut parts = matched
             .iter()
-            .map(|m| (m.rule.kind.name(), m.operation.clone(), m.choices.clone()))
+            .map(|m| {
+                (
+                    m.kind.name(),
+                    m.operation.map(str::to_owned),
+                    m.choices.clone(),
+                )
+            })
             .collect::<Vec<SemanticPart>>();
         parts.sort();
         parts.dedup();
@@ -2803,41 +1689,29 @@ impl Detector {
         observation.kind = if conflict {
             if matched
                 .iter()
-                .any(|m| matches!(m.rule.kind, ObservationKind::Interaction(_)))
+                .any(|m| matches!(m.kind, ObservationKind::Interaction(_)))
             {
                 ObservationKind::Interaction(InteractionClass::UnknownInteraction)
             } else {
                 ObservationKind::Unknown
             }
         } else {
-            best.rule.kind
+            best.kind
         };
-        observation.rule_id = best.rule.id.clone();
+        observation.rule_id = best.id.to_owned();
         observation.match_evidence = if conflict {
             MatchEvidence::Conflicting
         } else {
             MatchEvidence::Complete
         };
         observation.matched_region = Some(best.region);
-        observation.verified_noninteraction = !conflict && best.rule.verified;
+        observation.verified_noninteraction = !conflict && best.verified;
         if observation.kind == ObservationKind::PermissionContinuation {
-            observation.continues_rule_id = best
-                .rule
-                .continuation
-                .as_ref()
-                .map(|continuation| continuation.rule_id.clone());
+            observation.continues_rule_id = best.continues.map(str::to_owned);
         }
-        let operation = if conflict {
-            None
-        } else {
-            best.operation.as_deref()
-        };
-        observation.raw_evidence = evidence(
-            &observation.raw_evidence,
-            best.rule,
-            operation,
-            &best.excerpt,
-        );
+        let operation = if conflict { None } else { best.operation };
+        observation.raw_evidence =
+            evidence(&observation.raw_evidence, best.id, operation, best.excerpt);
         observation.raw_evidence["choices"] = if conflict {
             Value::Null
         } else {
@@ -2849,17 +1723,17 @@ impl Detector {
         ) {
             observation.fingerprint = Some(SemanticFingerprint { parts });
         }
-        Ok(observation)
+        observation
     }
 }
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use crate::coding_agent::catalog::test_support::VERSION;
-    use crate::coding_agent::catalog::test_support::bundled_fixture_value;
-    use crate::coding_agent::catalog::test_support::simple_definition;
-    use crate::coding_agent::catalog::test_support::synthetic_definitions;
     use crate::coding_agent::detector::*;
+    use crate::coding_agent::terminal::test_support::bundled_fixture_value;
+    use crate::coding_agent::test_support::{
+        BehaviorOverride, ComposerCase, PermissionScenario, SYNTHETIC_VERSION,
+    };
     use crate::runtime::TerminalSize;
     use crate::runtime::TerminalState;
 
@@ -2870,14 +1744,10 @@ pub(crate) mod test_support {
             &self,
             screen: &ScreenSnapshot,
         ) -> Result<Option<String>> {
-            let Some(profile) = &self.profile else {
-                return Ok(None);
-            };
-            let Some(spec) = &profile.composer_text else {
-                return Ok(None);
-            };
-            let rules = composer_text_rules(profile, spec);
-            Ok(selected_composer_rule(profile, &rules, screen)?.map(|(rule, _)| rule.id.clone()))
+            Ok(self
+                .backend
+                .native_draft_match(screen)?
+                .map(|matched| matched.id.to_owned()))
         }
 
         /// Observes `screen` and matches the one `plan` against it; a plan of another backend
@@ -2909,7 +1779,7 @@ pub(crate) mod test_support {
         version: &str,
         screen: &ScreenSnapshot,
     ) -> ScreenObservation {
-        Detector::new(ProfileCatalog::bundled(), backend, Some(version))
+        Detector::new(backend, Some(version))
             .observe(screen)
             .unwrap()
     }
@@ -3174,40 +2044,966 @@ pub(crate) mod test_support {
         state
     }
 
-    pub(crate) fn observation(definition: &Value, screen: &ScreenSnapshot) -> ScreenObservation {
-        let catalog = crate::coding_agent::catalog::test_support::load(definition).unwrap();
-        Detector::new(&catalog, CodingAgent::Codex, Some(VERSION))
-            .observe_member_rules(screen)
-            .unwrap()
+    pub(crate) fn permission_detector(version: Option<&str>) -> Detector {
+        Detector::new(CodingAgent::Codex, version).with_test_behavior(BehaviorOverride::permission(
+            PermissionScenario::RequestOnly,
+        ))
     }
 
     pub(crate) fn permission(operation: &str) -> ScreenObservation {
-        observation(
-            &synthetic_definitions(),
-            &terminal(&lines(operation), 80, false).snapshot(),
-        )
+        permission_detector(Some(SYNTHETIC_VERSION))
+            .observe(&terminal(&lines(operation), 80, false).snapshot())
+            .unwrap()
     }
+
     pub(crate) fn state_observation(kind: &str, verified: bool) -> ScreenObservation {
-        observation(
-            &simple_definition(kind, verified),
-            &terminal(&["Synthetic state".into(), "State end".into()], 80, false).snapshot(),
-        )
+        assert_eq!(kind, "composer_empty");
+        assert!(verified);
+        let detector = Detector::new(CodingAgent::Codex, Some(SYNTHETIC_VERSION))
+            .with_test_behavior(BehaviorOverride::composer(ComposerCase::default()));
+        detector
+            .observe(
+                &terminal(&["Synthetic state".into(), "State end".into()], 80, false).snapshot(),
+            )
+            .unwrap()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    mod native_conformance {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        use serde_json::Value;
+
+        use super::super::{
+            ComposerContext, ComposerPhase, ComposerSource, Detector, DirectorRows,
+            ObservationKind, ScreenRegion,
+        };
+        use crate::broker::runtime::{Coverage, InteractionClass};
+        use crate::coding_agent::CodingAgent;
+        use crate::coding_agent::detector::test_support::replay_captured_value;
+        use crate::coding_agent::terminal::test_support::{
+            bundled_corpus, expected_observation, expected_observation_difference,
+            parse_bundled_text, validate_geometry_fixtures, validate_geometry_matrix,
+            validate_pre_submit_fixtures, validate_provenance, verify_bundled_screen,
+        };
+        use crate::coding_agent::terminal::{AnswerPlan, ComposerOperation, LiteralFraming};
+        use crate::runtime::ScreenSnapshot;
+        use cafleet_terminal::screen::Color;
+
+        fn citation_subjects(backend: CodingAgent) -> BTreeMap<String, bool> {
+            let mut subjects = BTreeMap::new();
+            for &rule in backend.conformance_continuation_rules() {
+                subjects.insert(format!("rule/{rule}"), true);
+            }
+            for plan in backend.conformance_answer_plans() {
+                let answer = plan.capability().answer_rule_id();
+                assert!(subjects.insert(format!("answer/{answer}"), true).is_none());
+            }
+            if backend.detection_coverage() == Coverage::Tested {
+                subjects.insert("detection".into(), true);
+            }
+            if backend.composer_minimum().is_some() {
+                subjects.insert("composer".into(), true);
+            }
+            for (operation, subject) in [
+                (ComposerOperation::Prompt, "submission/prompt"),
+                (ComposerOperation::Exec, "submission/exec"),
+            ] {
+                if backend.composer_plan(operation).is_some() {
+                    subjects.insert(subject.into(), true);
+                }
+            }
+            subjects.insert("director_pty".into(), true);
+            subjects
+        }
+
+        fn validate_citations(files: &[(CodingAgent, Value)]) -> Result<(), String> {
+            let mut screen_ids = BTreeSet::new();
+            for (backend, file) in files {
+                let name = backend.name();
+                let object = file
+                    .as_object()
+                    .ok_or_else(|| format!("{name}: expected object"))?;
+                if object.len() != 3 || file["backend"] != name {
+                    return Err(format!(
+                        "{name}: expected fields backend, screens and citations with matching backend identity"
+                    ));
+                }
+                let screens = file["screens"]
+                    .as_object()
+                    .ok_or_else(|| format!("{name}: expected screens object"))?;
+                let citations = file["citations"]
+                    .as_object()
+                    .ok_or_else(|| format!("{name}: expected citations object"))?;
+                for id in screens.keys() {
+                    if id.trim().is_empty() || !screen_ids.insert(id.as_str()) {
+                        return Err(format!("{name}: blank or duplicate screen ID {id:?}"));
+                    }
+                }
+                let subjects = citation_subjects(*backend);
+                for (subject, required) in &subjects {
+                    if *required && !citations.contains_key(subject) {
+                        return Err(format!("{name}: missing required citation {subject}"));
+                    }
+                }
+                for (subject, ids) in citations {
+                    if !subjects.contains_key(subject) && !subject.starts_with("rule/") {
+                        return Err(format!("{name}: unknown citation subject {subject}"));
+                    }
+                    let ids = ids
+                        .as_array()
+                        .filter(|ids| !ids.is_empty())
+                        .ok_or_else(|| {
+                            format!("{name}: {subject} needs a nonempty screen array")
+                        })?;
+                    let mut unique = BTreeSet::new();
+                    for id in ids {
+                        let id = id
+                            .as_str()
+                            .ok_or_else(|| format!("{name}: {subject} needs string screen IDs"))?;
+                        if !screens.contains_key(id) || !unique.insert(id) {
+                            return Err(format!(
+                                "{name}: {subject} cites missing or repeated screen {id}"
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn validate_cited_region(
+            screen: &Value,
+            region: ScreenRegion,
+            label: &str,
+        ) -> Result<(), String> {
+            let bounds = u64::from(region.top)..u64::from(region.bottom);
+            for masked in screen["masked_rows"].as_array().unwrap() {
+                let row = masked["row"].as_u64().unwrap();
+                if bounds.contains(&row) {
+                    return Err(format!("{label}: cited region overlaps masked row {row}"));
+                }
+            }
+            Ok(())
+        }
+
+        fn validate_detection_citations(backend: CodingAgent, file: &Value) -> Result<(), String> {
+            let detector = Detector::new(backend, None);
+            for id in file["citations"]["detection"].as_array().unwrap() {
+                let id = id.as_str().unwrap();
+                let label = format!("{} / detection / {id}", backend.name());
+                let screen = &file["screens"][id];
+                let observation = detector
+                    .observe(&replay_captured_value(screen))
+                    .map_err(|error| format!("{label}: {error}"))?;
+                if !matches!(
+                    observation.kind,
+                    ObservationKind::Interaction(_) | ObservationKind::PermissionContinuation
+                ) {
+                    return Err(format!(
+                        "{label}: detection evidence must show an interaction"
+                    ));
+                }
+                let region = observation
+                    .matched_region
+                    .ok_or_else(|| format!("{label}: missing interaction region"))?;
+                let anchors_only = observation.kind
+                    == ObservationKind::Interaction(InteractionClass::Question)
+                    && detector.answer_plans(&observation.rule_id).is_empty()
+                    && observation.raw_evidence["operation"].is_null()
+                    && observation.raw_evidence["choices"]
+                        .as_array()
+                        .is_some_and(Vec::is_empty);
+                if anchors_only {
+                    for row in [region.top, region.bottom - 1] {
+                        validate_cited_region(
+                            screen,
+                            ScreenRegion {
+                                top: row,
+                                bottom: row + 1,
+                            },
+                            &label,
+                        )?;
+                    }
+                } else {
+                    validate_cited_region(screen, region, &label)?;
+                }
+            }
+            Ok(())
+        }
+
+        fn validate_rule_citations(files: &[(CodingAgent, Value)]) -> Result<(), String> {
+            for &(backend, ref file) in files {
+                for (subject, ids) in file["citations"].as_object().unwrap() {
+                    let Some(rule) = subject.strip_prefix("rule/") else {
+                        continue;
+                    };
+                    for id in ids.as_array().unwrap() {
+                        let id = id.as_str().unwrap();
+                        let screen = &file["screens"][id];
+                        let label = format!("{} / {subject} / {id}", backend.name());
+                        verify_bundled_screen(screen)
+                            .map_err(|error| format!("{label}: {error}"))?;
+                        let snapshot = replay_captured_value(screen);
+                        let matched = || -> crate::error::Result<_> {
+                            let mut matches = backend.native_interactions(&snapshot)?;
+                            matches.extend(backend.native_empty_matches(&snapshot)?);
+                            matches.extend(backend.native_draft_match(&snapshot)?);
+                            Ok(matches
+                                .into_iter()
+                                .filter_map(|matched| {
+                                    (matched.id == rule).then_some(matched.region)
+                                })
+                                .collect::<Vec<_>>())
+                        };
+                        let regions = matched().map_err(|error| format!("{label}: {error}"))?;
+                        if regions.is_empty() {
+                            return Err(format!(
+                                "{label}: unknown citation subject or screen does not match the rule"
+                            ));
+                        }
+                        for region in regions {
+                            validate_cited_region(screen, region, &label)?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn held_editor_boundary(
+            backend: CodingAgent,
+            screen: &ScreenSnapshot,
+        ) -> crate::error::Result<Option<ScreenRegion>> {
+            let editor = backend.native_editor();
+            let rows = DirectorRows::new(screen)?;
+            match backend {
+                CodingAgent::Claude => Ok(rows
+                    .claude_editors(editor.bounds.max_rows)
+                    .into_iter()
+                    .find(|candidate| !candidate.clipped)
+                    .map(|candidate| ScreenRegion {
+                        top: candidate.editable.top - 1,
+                        bottom: candidate.editable.bottom + 1,
+                    })),
+                CodingAgent::Codex => Ok(None),
+                CodingAgent::Opencode => {
+                    let (_, minimum_cols) = backend
+                        .composer_minimum()
+                        .expect("OpenCode defines a composer minimum");
+                    if screen.painted_cols >= minimum_cols
+                        || screen.alternate_screen == Some(true)
+                        || !rows.whole()
+                    {
+                        return Ok(None);
+                    }
+                    let (_, native_footer) =
+                        editor.chat_footer.expect("OpenCode has a chat footer");
+                    Ok((1..screen.rows.saturating_sub(2))
+                        .find(|&row| {
+                            if rows.at(row) != "┃"
+                                || !rows.at(row - 1).is_empty()
+                                || !rows.at(row + 1).is_empty()
+                            {
+                                return false;
+                            }
+                            let footer = row + 2;
+                            let text = rows.at(footer);
+                            let separator = " · ";
+                            // The legacy compact footer records agent, model and provider with
+                            // the same relative foregrounds as the current editor.
+                            let mut fields = text.split(separator);
+                            let (Some(agent), Some(model), Some(provider), None) =
+                                (fields.next(), fields.next(), fields.next(), fields.next())
+                            else {
+                                return false;
+                            };
+                            if [agent, model, provider].contains(&"")
+                                || !native_footer.is_match(text)
+                            {
+                                return false;
+                            }
+                            let gutter = rows.cell(row, 0).fgcolor();
+                            let Some(secondary) = rows.uniform_foreground(footer, agent, separator)
+                            else {
+                                return false;
+                            };
+                            let model_start = agent.len() + separator.len();
+                            let model_end = model_start + model.len();
+                            gutter != Color::Default
+                                && gutter != secondary
+                                && rows.has_foreground(footer, "", agent, gutter)
+                                && rows.has_foreground(
+                                    footer,
+                                    &text[..model_end],
+                                    &text[model_end..],
+                                    secondary,
+                                )
+                                && rows
+                                    .uniform_foreground(footer, &text[..model_start], model)
+                                    .is_some_and(|color| color != gutter && color != secondary)
+                        })
+                        .map(|row| ScreenRegion {
+                            top: row - 1,
+                            bottom: row + 3,
+                        }))
+                }
+            }
+        }
+
+        fn validate_editor_citations(files: &[(CodingAgent, Value)]) -> Result<(), String> {
+            for &(backend, ref file) in files {
+                let detector = Detector::new(backend, None);
+                for (subject, source) in [
+                    ("composer", ComposerSource::Member),
+                    (
+                        "director_pty",
+                        ComposerSource::Director(backend.native_director_pty()),
+                    ),
+                ] {
+                    for id in file["citations"][subject].as_array().unwrap() {
+                        let id = id.as_str().unwrap();
+                        let label = format!("{} / {subject} / {id}", backend.name());
+                        let screen = &file["screens"][id];
+                        let snapshot = replay_captured_value(screen);
+                        let evidence = || -> crate::error::Result<Option<ScreenRegion>> {
+                            let inspected = detector.inspect_composer(
+                                &snapshot,
+                                ComposerContext {
+                                    source,
+                                    phase: ComposerPhase::Admission,
+                                    operation: ComposerOperation::Prompt,
+                                    fit_cols: snapshot.cols,
+                                    expected: None,
+                                },
+                            )?;
+                            if let Some(editor) = inspected.editor {
+                                return Ok(Some(editor.editable));
+                            }
+                            if detector.composer_text(&snapshot)?.is_some() {
+                                return Ok(backend
+                                    .native_draft_match(&snapshot)?
+                                    .map(|draft| draft.region));
+                            }
+                            held_editor_boundary(backend, &snapshot)
+                        };
+                        let Some(region) =
+                            evidence().map_err(|error| format!("{label}: {error}"))?
+                        else {
+                            return Err(format!("{label}: missing native editor evidence"));
+                        };
+                        validate_cited_region(screen, region, &label)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn migrated_screens_replay_every_recorded_entry_point() {
+            for (backend, file) in bundled_corpus() {
+                for (id, screen) in file["screens"].as_object().unwrap() {
+                    let context = format!("{} / {id}", backend.name());
+                    verify_bundled_screen(screen)
+                        .unwrap_or_else(|error| panic!("{context}: {error}"));
+                    let actual = expected_observation(*backend, screen)
+                        .unwrap_or_else(|error| panic!("{context}: {error}"));
+                    if let Some(field) =
+                        expected_observation_difference(&screen["expected_observation"], &actual)
+                    {
+                        panic!("{context}: {field} differs");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn migrated_citations_preserve_independent_subjects_and_measurements() {
+            validate_citations(bundled_corpus()).unwrap();
+            validate_rule_citations(bundled_corpus()).unwrap();
+            validate_editor_citations(bundled_corpus()).unwrap();
+            validate_provenance(bundled_corpus()).unwrap();
+            validate_pre_submit_fixtures(bundled_corpus()).unwrap();
+            validate_geometry_fixtures(bundled_corpus()).unwrap();
+            validate_geometry_matrix(bundled_corpus()).unwrap();
+        }
+
+        fn validate_answer_citations(
+            backend: CodingAgent,
+            file: &Value,
+            plan: &AnswerPlan,
+            expects_empty: bool,
+        ) -> Result<(), String> {
+            let detector = Detector::new(backend, None);
+            let request = plan.capability().request_rule_id();
+            let answer = plan.capability().answer_rule_id();
+            let subject = format!("answer/{answer}");
+            let label = format!("{} / {subject}", backend.name());
+            let stages = plan.stages();
+            let mut request_focus = BTreeSet::new();
+            let mut continuation_rules = BTreeSet::new();
+            let mut empty_seen = false;
+            for id in file["citations"][subject].as_array().unwrap() {
+                let id = id.as_str().unwrap();
+                let cited = format!("{label} / {id}");
+                let screen = &file["screens"][id];
+                let snapshot = replay_captured_value(screen);
+                let observed = detector
+                    .observe(&snapshot)
+                    .map_err(|error| format!("{cited}: {error}"))?;
+                let region = observed
+                    .matched_region
+                    .ok_or_else(|| format!("{cited}: missing answer evidence"))?;
+                validate_cited_region(screen, region, &cited)?;
+                if observed.rule_id == request {
+                    let matched = detector
+                        .match_answers(&snapshot, &observed, std::slice::from_ref(plan))
+                        .map_err(|error| format!("{cited}: {error}"))?;
+                    let [matched] = matched.as_slice() else {
+                        return Err(format!("{cited}: request does not match the cited answer"));
+                    };
+                    let focused = matched.focused_choice_id();
+                    if !stages.iter().any(|stage| {
+                        stage.required_screen_rule_id().is_none()
+                            && stage
+                                .required_focus_choice_id()
+                                .is_none_or(|choice| focused == Some(choice))
+                    }) {
+                        return Err(format!(
+                            "{cited}: focus {focused:?} satisfies no request stage"
+                        ));
+                    }
+                    request_focus.insert(focused.map(str::to_owned));
+                } else if observed.kind == ObservationKind::PermissionContinuation {
+                    if observed.continues_rule_id.as_deref() != Some(request)
+                        || !stages
+                            .iter()
+                            .any(|stage| stage.required_screen_rule_id() == Some(&observed.rule_id))
+                    {
+                        return Err(format!("{cited}: continuation satisfies no answer stage"));
+                    }
+                    continuation_rules.insert(observed.rule_id);
+                } else if expects_empty
+                    && observed.kind == ObservationKind::ComposerEmpty
+                    && observed.verified_noninteraction
+                {
+                    empty_seen = true;
+                } else {
+                    return Err(format!("{cited}: unexpected answer evidence"));
+                }
+            }
+            if request_focus.is_empty() {
+                return Err(format!("{label}: missing cited request"));
+            }
+            for stage in stages {
+                if let Some(focus) = stage.required_focus_choice_id()
+                    && !request_focus
+                        .iter()
+                        .any(|found| found.as_deref() == Some(focus))
+                {
+                    return Err(format!("{label}: missing cited focus {focus}"));
+                }
+                if let Some(screen) = stage.required_screen_rule_id()
+                    && !continuation_rules.contains(screen)
+                {
+                    return Err(format!("{label}: missing cited continuation {screen}"));
+                }
+            }
+            if expects_empty && !empty_seen {
+                return Err(format!("{label}: missing cited empty editor after answer"));
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn declared_answers_preserve_staged_bytes_and_cite_each_gate() {
+            for (backend, file) in bundled_corpus() {
+                let detector = Detector::new(*backend, None);
+                for plan in backend.conformance_answer_plans() {
+                    let request = plan.capability().request_rule_id();
+                    let answer = plan.capability().answer_rule_id();
+                    let (choice, stages, expects_empty) = expected_answer(answer);
+                    assert!(
+                        detector
+                            .answer_plans(request)
+                            .into_iter()
+                            .any(|active| { active.capability().answer_rule_id() == answer }),
+                        "{} / {answer}: missing active plan",
+                        backend.name()
+                    );
+                    assert_eq!(plan.choice_id(), choice, "{answer}");
+                    assert_eq!(plan.stages().len(), stages.len(), "{answer}");
+                    for (index, (stage, declared)) in plan.stages().iter().zip(stages).enumerate() {
+                        let label = format!("{answer}, stage {}", index + 1);
+                        let &(bytes, focus, screen) = declared;
+                        assert_eq!(stage.bytes(), bytes, "{label}");
+                        assert_eq!(stage.required_focus_choice_id(), focus, "{label}");
+                        assert_eq!(stage.required_screen_rule_id(), screen, "{label}");
+                    }
+                    validate_answer_citations(*backend, file, &plan, expects_empty).unwrap();
+                }
+            }
+        }
+
+        #[test]
+        fn declared_submission_plans_preserve_literal_and_submit_bytes() {
+            let literal = "echo 日本語";
+            for &backend in CodingAgent::all() {
+                for (operation, prefix) in [
+                    (ComposerOperation::Prompt, ""),
+                    (ComposerOperation::Exec, "! "),
+                ] {
+                    let label = format!("{} / {operation:?}", backend.name());
+                    let plan = backend.composer_plan(operation).unwrap();
+                    let framing = if backend == CodingAgent::Codex {
+                        LiteralFraming::BracketedPaste
+                    } else {
+                        LiteralFraming::Plain
+                    };
+                    assert_eq!(plan.literal_framing(), framing, "{label}");
+                    let [staged, submit] = plan.stages(literal, LiteralFraming::Plain).unwrap();
+                    assert_eq!(staged, format!("{prefix}{literal}").as_bytes(), "{label}");
+                    assert_eq!(submit, b"\r", "{label}");
+                    if framing == LiteralFraming::BracketedPaste {
+                        let [staged, submit] = plan.stages(literal, framing).unwrap();
+                        assert_eq!(
+                            staged,
+                            format!("{prefix}\x1b[200~{literal}\x1b[201~").as_bytes(),
+                            "{label}"
+                        );
+                        assert_eq!(submit, b"\r", "{label}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn migrated_citations_require_a_declared_answer_even_with_all_screens_present() {
+            let mut files = bundled_corpus().to_vec();
+            let (_, codex) = files
+                .iter_mut()
+                .find(|(backend, _)| *backend == CodingAgent::Codex)
+                .unwrap();
+            let subject = "answer/codex-exec-allow-y";
+            let ids = codex["citations"]
+                .as_object_mut()
+                .unwrap()
+                .remove(subject)
+                .unwrap();
+            assert!(
+                ids.as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|id| codex["screens"].get(id.as_str().unwrap()).is_some())
+            );
+            assert_eq!(
+                validate_citations(&files),
+                Err(format!("codex: missing required citation {subject}")),
+            );
+        }
+
+        #[test]
+        fn conformance_rejects_unrelated_screens_appended_to_editor_citations() {
+            for (backend, file) in bundled_corpus() {
+                let id = file["citations"]["detection"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|id| {
+                        let screen = &file["screens"][id.as_str().unwrap()];
+                        let observed = &screen["expected_observation"];
+                        observed["director"]["kind"] == observed["observe"]["kind"]
+                            && observed["composer_text"].is_null()
+                            && screen.get("composer_evidence").is_none()
+                    })
+                    .expect("the corpus includes an interaction without editor evidence");
+                for subject in ["composer", "director_pty"] {
+                    let mut mutated = file.clone();
+                    mutated["citations"][subject]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(id.clone());
+                    assert_eq!(
+                        validate_editor_citations(&[(*backend, mutated)]),
+                        Err(format!(
+                            "{} / {subject} / {}: missing native editor evidence",
+                            backend.name(),
+                            id.as_str().unwrap(),
+                        )),
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn conformance_rejects_other_operation_measurements_appended_to_submission_citations() {
+            for (backend, file) in bundled_corpus() {
+                for (operation, other) in [("prompt", "exec"), ("exec", "prompt")] {
+                    let subject = format!("submission/{operation}");
+                    let id = file["citations"][format!("submission/{other}")]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|id| {
+                            let screen = &file["screens"][id.as_str().unwrap()];
+                            screen["composer_evidence"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .all(|record| record["operation"] == other)
+                        })
+                        .expect("the corpus includes measurements for only the other operation");
+                    let mut mutated = file.clone();
+                    mutated["citations"][&subject]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(id.clone());
+                    let error = validate_provenance(&[(*backend, mutated)]).unwrap_err();
+                    let message = error.message();
+                    assert!(
+                        message.contains(&format!("{} / {subject}", backend.name())),
+                        "{error}"
+                    );
+                    assert!(
+                        message.contains(&format!(
+                            "{}: missing {operation} measurement evidence",
+                            id.as_str().unwrap(),
+                        )),
+                        "{error}",
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn conformance_rejects_answer_citations_that_satisfy_no_stage() {
+            let backend = CodingAgent::Opencode;
+            let (_, file) = bundled_corpus()
+                .iter()
+                .find(|(name, _)| *name == backend)
+                .unwrap();
+            let plans = backend.conformance_answer_plans();
+            let allow = plans
+                .iter()
+                .find(|plan| {
+                    plan.choice_id() == "allow-once"
+                        && plan
+                            .stages()
+                            .iter()
+                            .any(|stage| stage.required_focus_choice_id() == Some("allow-once"))
+                })
+                .unwrap();
+            let request = allow.capability().request_rule_id();
+            let answer = allow.capability().answer_rule_id();
+            let deny = plans
+                .iter()
+                .find(|plan| {
+                    plan.choice_id() == "deny-once"
+                        && plan.capability().request_rule_id() == request
+                })
+                .unwrap();
+            let deny_citations = file["citations"]
+                [format!("answer/{}", deny.capability().answer_rule_id())]
+            .as_array()
+            .unwrap();
+            let observed =
+                |id: &Value| &file["screens"][id.as_str().unwrap()]["expected_observation"];
+            let deny_focus = deny_citations
+                .iter()
+                .find(|id| observed(id)["answers"][answer]["focused_choice_id"] == "deny-once")
+                .expect("a cited request has deny focus");
+            let continuation = deny_citations
+                .iter()
+                .find(|id| observed(id)["observe"]["kind"] == "permission_continuation")
+                .expect("the deny flow cites its continuation");
+            let empty = file["citations"]["composer"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|id| {
+                    let observation = &observed(id)["observe"];
+                    observation["kind"] == "composer_empty"
+                        && observation["verified_noninteraction"] == true
+                })
+                .expect("the composer cites a verified empty editor");
+            for (id, diagnostic) in [
+                (
+                    deny_focus,
+                    "focus Some(\"deny-once\") satisfies no request stage",
+                ),
+                (continuation, "continuation satisfies no answer stage"),
+                (empty, "unexpected answer evidence"),
+            ] {
+                let mut mutated = file.clone();
+                mutated["citations"][format!("answer/{answer}")]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(id.clone());
+                assert_eq!(
+                    validate_answer_citations(backend, &mutated, allow, false),
+                    Err(format!(
+                        "{} / answer/{answer} / {}: {diagnostic}",
+                        backend.name(),
+                        id.as_str().unwrap()
+                    )),
+                );
+            }
+        }
+
+        #[test]
+        fn conformance_rejects_a_mask_inside_a_cited_interaction_even_when_it_replays() {
+            let backend = CodingAgent::Codex;
+            let (_, file) = bundled_corpus()
+                .iter()
+                .find(|(name, _)| *name == backend)
+                .unwrap();
+            let detector = Detector::new(backend, None);
+            let plans = backend.conformance_answer_plans();
+            let (id, row, plan) = file["citations"]["detection"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find_map(|id| {
+                    let id = id.as_str().unwrap();
+                    let screen = &file["screens"][id];
+                    let plan = plans.iter().find(|plan| {
+                        file["citations"][format!("answer/{}", plan.capability().answer_rule_id())]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|cited| cited == id)
+                    })?;
+                    let region = detector
+                        .observe(&replay_captured_value(screen))
+                        .unwrap()
+                        .matched_region?;
+                    let row = (region.top + 1..region.bottom - 1).find(|&row| {
+                        screen["lines"][usize::from(row)]
+                            .as_str()
+                            .unwrap()
+                            .trim()
+                            .is_empty()
+                            && ["masked_rows", "cell_styles", "cell_backgrounds"]
+                                .iter()
+                                .all(|key| {
+                                    screen[*key]
+                                        .as_array()
+                                        .into_iter()
+                                        .flatten()
+                                        .all(|record| record["row"] != row)
+                                })
+                    })?;
+                    Some((id, row, plan))
+                })
+                .expect("a cited approval has an unstyled blank interior row");
+            let mut mutated = file.clone();
+            let screen = &mut mutated["screens"][id];
+            screen["lines"][usize::from(row)] = Value::String(String::new());
+            screen["masked_rows"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "row": row,
+                    "reason": "reviewed_privacy",
+                }));
+            verify_bundled_screen(screen).unwrap();
+            let replayed = expected_observation(backend, screen).unwrap();
+            assert_eq!(
+                expected_observation_difference(&screen["expected_observation"], &replayed),
+                None
+            );
+            let diagnostic = format!("{id}: cited region overlaps masked row {row}");
+            assert_eq!(
+                validate_detection_citations(backend, &mutated),
+                Err(format!("codex / detection / {diagnostic}")),
+            );
+            assert_eq!(
+                validate_answer_citations(backend, &mutated, plan, false),
+                Err(format!(
+                    "codex / answer/{} / {diagnostic}",
+                    plan.capability().answer_rule_id()
+                )),
+            );
+        }
+
+        type ExpectedStage = (&'static [u8], Option<&'static str>, Option<&'static str>);
+
+        fn expected_answer(answer: &str) -> (&'static str, &'static [ExpectedStage], bool) {
+            let (choice, stages): (&str, &[ExpectedStage]) = match answer {
+                "claude-bash-allow-digit"
+                | "claude-auto-ask-allow-digit"
+                | "claude-bash-auto-tip-allow-digit"
+                | "claude-read-file-allow-digit"
+                | "claude-edit-file-allow-digit"
+                | "claude-create-file-allow-digit"
+                | "claude-bash-no-tip-allow-digit" => ("allow-once", &[(b"\x31", None, None)]),
+                "claude-bash-deny-digit" | "claude-bash-auto-tip-deny-digit" => {
+                    ("deny-once", &[(b"\x34", None, None)])
+                }
+                "claude-auto-ask-deny-digit" => ("deny-once", &[(b"\x32", None, None)]),
+                "claude-read-outside-allow-digit" => ("allow-once", &[(b"\x34", None, None)]),
+                "claude-read-outside-deny-digit"
+                | "claude-read-file-deny-digit"
+                | "claude-edit-file-deny-digit"
+                | "claude-create-file-deny-digit"
+                | "claude-bash-no-tip-deny-digit"
+                | "codex-exec-deny-digit" => ("deny-once", &[(b"\x33", None, None)]),
+                "claude-auto-default-decline" => {
+                    return (
+                        "decline",
+                        &[
+                            (b"\x0e", Some("accept"), None),
+                            (b"\x0d", Some("decline"), None),
+                        ],
+                        true,
+                    );
+                }
+                "claude-auto-env-setup-not-now-digit" => ("not-now", &[(b"\x32", None, None)]),
+                "claude-auto-env-setup-dont-show-again-digit" => {
+                    ("dont-show-again", &[(b"\x33", None, None)])
+                }
+                "codex-exec-allow-y" => ("allow-once", &[(b"\x79", None, None)]),
+                "opencode-shell-allow-once" | "opencode-shell-compact-allow-once" => {
+                    ("allow-once", &[(b"\x0d", Some("allow-once"), None)])
+                }
+                "opencode-shell-deny-once" => (
+                    "deny-once",
+                    &[
+                        (b"\x68", Some("allow-once"), None),
+                        (b"\x0d", Some("deny-once"), None),
+                        (b"\x0d", None, Some("opencode-reject-reason")),
+                    ],
+                ),
+                "opencode-shell-compact-deny-once" => (
+                    "deny-once",
+                    &[
+                        (b"\x68", Some("allow-once"), None),
+                        (b"\x0d", Some("deny-once"), None),
+                        (b"\x0d", None, Some("opencode-reject-reason-compact")),
+                    ],
+                ),
+                _ => panic!("missing expected bytes and gates for {answer}"),
+            };
+            (choice, stages, false)
+        }
+
+        #[test]
+        fn conformance_loader_rejects_duplicate_keys_in_nested_screens() {
+            let duplicate = r#"{"screens":{"recording":{"rows":9,"rows":12}}}"#;
+            let error = parse_bundled_text(duplicate).unwrap_err().to_string();
+            assert!(error.contains("duplicate object key rows"), "{error}");
+        }
+
+        #[test]
+        fn conformance_citations_reject_invalid_identity_and_references() {
+            for (case, change, diagnostic) in [
+                (
+                    "backend identity",
+                    wrong_backend as fn(&mut [(CodingAgent, Value)]),
+                    "matching backend identity",
+                ),
+                ("duplicate screen", duplicate_screen, "duplicate screen ID"),
+                (
+                    "unknown subject",
+                    unknown_subject,
+                    "unknown citation subject",
+                ),
+                (
+                    "cross-backend screen",
+                    cross_backend_screen,
+                    "cites missing or repeated screen",
+                ),
+                (
+                    "duplicate citation",
+                    repeated_citation,
+                    "cites missing or repeated screen",
+                ),
+            ] {
+                let mut corpus = bundled_corpus().to_vec();
+                change(&mut corpus);
+                let error = validate_citations(&corpus)
+                    .and_then(|()| validate_rule_citations(&corpus))
+                    .unwrap_err();
+                assert!(error.contains(diagnostic), "{case}: {error}");
+            }
+        }
+
+        fn wrong_backend(files: &mut [(CodingAgent, Value)]) {
+            files[0].1["backend"] = serde_json::json!("unregistered");
+        }
+
+        fn duplicate_screen(files: &mut [(CodingAgent, Value)]) {
+            let (id, screen) = files[0].1["screens"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .next()
+                .unwrap();
+            let (id, screen) = (id.clone(), screen.clone());
+            files[1].1["screens"]
+                .as_object_mut()
+                .unwrap()
+                .insert(id, screen);
+        }
+
+        fn unknown_subject(files: &mut [(CodingAgent, Value)]) {
+            let cited = files[0].1["citations"]["detection"].clone();
+            files[0].1["citations"]["rule/undeclared"] = cited;
+        }
+
+        fn cross_backend_screen(files: &mut [(CodingAgent, Value)]) {
+            let id = files[1].1["screens"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .next()
+                .unwrap();
+            files[0].1["citations"]["detection"][0] = serde_json::json!(id);
+        }
+
+        fn repeated_citation(files: &mut [(CodingAgent, Value)]) {
+            let ids = files[0].1["citations"]["detection"].as_array_mut().unwrap();
+            ids.push(ids[0].clone());
+        }
+
+        #[test]
+        fn cited_detection_and_composer_screens_exercise_their_capabilities() {
+            for &(backend, ref file) in bundled_corpus() {
+                let detector = Detector::new(backend, None);
+                validate_detection_citations(backend, file).unwrap();
+                let has_verified_editor = file["citations"]["composer"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|id| {
+                        let screen = &file["screens"][id.as_str().unwrap()];
+                        detector
+                            .observe(&replay_captured_value(screen))
+                            .unwrap()
+                            .verified_noninteraction
+                    });
+                assert!(
+                    has_verified_editor,
+                    "{}: composer citations require a verified editor",
+                    backend.name()
+                );
+            }
+        }
+    }
+
     mod director_localization {
         use super::super::{Detector, DirectorComposerObservation, ObservationKind, ScreenRegion};
         use super::{codex_form, native_screen};
         use crate::broker::runtime::InteractionClass;
         use crate::coding_agent::CodingAgent;
-        use crate::coding_agent::catalog::test_support::bundled_fixture_value;
-        use crate::coding_agent::catalog::{CompareOutcome, LiteralFraming, ProfileCatalog};
         use crate::coding_agent::detector::test_support::{
             fixture_alternate, fixture_cursor, fixture_lines, fixture_size, replay_as_captured,
         };
         use crate::coding_agent::geometry::Headroom;
+        use crate::coding_agent::terminal::test_support::bundled_fixture_value;
+        use crate::coding_agent::terminal::{CompareOutcome, LiteralFraming};
         use crate::multiplexer::ScreenCapture;
         use crate::runtime::{ScreenSnapshot, TerminalSize, TerminalState};
 
@@ -3224,9 +3020,8 @@ mod tests {
             screen: &ScreenSnapshot,
             literal: Option<&str>,
         ) -> DirectorComposerObservation {
-            let catalog = ProfileCatalog::bundled();
-            let capability = catalog.director_profile(backend).unwrap();
-            Detector::new(catalog, backend, None)
+            let capability = backend.native_director_pty();
+            Detector::new(backend, None)
                 .director_composer(screen, capability, screen.cols, literal)
                 .unwrap()
         }
@@ -3384,11 +3179,10 @@ mod tests {
         #[test]
         fn claude_painted_cursor_is_not_a_trailing_space() {
             use super::super::{ComposerContext, ComposerPhase, ComposerSource, ExpectedComposer};
-            use crate::coding_agent::catalog::{CompareOutcome, ComposerOperation};
+            use crate::coding_agent::terminal::{CompareOutcome, ComposerOperation};
             let agent = CodingAgent::Claude;
-            let catalog = ProfileCatalog::bundled();
-            let detector = Detector::new(catalog, agent, Some("2.1.337"));
-            let profile = catalog.director_profile(agent).unwrap();
+            let detector = Detector::new(agent, Some("2.1.337"));
+            let pty = agent.native_director_pty();
             let literal = "[cafleet #1]";
             for text in ["", " ", literal, "[cafleet #1] "] {
                 let mut screen = TerminalState::new(crate::runtime::TerminalSize {
@@ -3398,7 +3192,7 @@ mod tests {
                 .unwrap();
                 let border = format!("\x1b[38;5;244m{}\x1b[0m", "─".repeat(120));
                 screen.feed(format!("\x1b[?1049h\x1b[?25l\x1b[29;1H{border}\r\n❯\u{a0}{text}\x1b[7m \x1b[0m\r\n{border}\r\n  ⏵⏵ auto mode on (shift+tab to cycle)\x1b[30;{}H",text.len()+3).as_bytes()).unwrap();
-                for source in [ComposerSource::Director(profile), ComposerSource::Member] {
+                for source in [ComposerSource::Director(pty), ComposerSource::Member] {
                     let result = detector
                         .inspect_composer(
                             &screen.snapshot(),
@@ -3600,11 +3394,10 @@ mod tests {
         #[test]
         fn notification_text_uses_the_active_editor_and_preserves_prefix_boundaries() {
             use super::super::{ComposerContext, ComposerPhase, ComposerSource};
-            use crate::coding_agent::catalog::ComposerOperation;
+            use crate::coding_agent::terminal::ComposerOperation;
             let backend = CodingAgent::Codex;
-            let catalog = ProfileCatalog::bundled();
-            let detector = Detector::new(catalog, backend, None);
-            let delivery = catalog.director_profile(backend).unwrap();
+            let detector = Detector::new(backend, None);
+            let delivery = backend.native_director_pty();
             for (name, content, expected) in [
                 ("draft", "[cafleet #42]", Some("[cafleet #42]")),
                 ("whitespace", " [cafleet #42]", Some(" [cafleet #42]")),
@@ -3645,11 +3438,10 @@ mod tests {
         #[test]
         fn codex_notification_insertion_obeys_native_caret_and_line_boundaries() {
             use super::super::{ComposerContext, ComposerPhase, ComposerSource};
-            use crate::coding_agent::catalog::ComposerOperation;
+            use crate::coding_agent::terminal::ComposerOperation;
 
-            let catalog = ProfileCatalog::bundled();
-            let detector = Detector::new(catalog, CodingAgent::Codex, Some("0.177.3"));
-            let profile = catalog.director_profile(CodingAgent::Codex).unwrap();
+            let detector = Detector::new(CodingAgent::Codex, Some("0.177.3"));
+            let pty = CodingAgent::Codex.native_director_pty();
             let literal = "[cafleet #42 from #2]";
             let mut rows = vec![String::new(); 44];
             rows[43] = codex_footer();
@@ -3669,7 +3461,7 @@ mod tests {
                 rows[41] = format!("\x1b[1m›\x1b[0m {draft}");
                 let screen = replay(&rows, 44, 0, Some((41, cursor)), Some(true));
                 for (role, source) in [
-                    ("Director", ComposerSource::Director(profile)),
+                    ("Director", ComposerSource::Director(pty)),
                     ("member", ComposerSource::Member),
                 ] {
                     let inspection = detector
@@ -3698,11 +3490,10 @@ mod tests {
         #[test]
         fn codex_notification_start_requires_visible_noncommand_chat_evidence() {
             use super::super::{ComposerContext, ComposerPhase, ComposerSource};
-            use crate::coding_agent::catalog::ComposerOperation;
+            use crate::coding_agent::terminal::ComposerOperation;
 
-            let catalog = ProfileCatalog::bundled();
-            let detector = Detector::new(catalog, CodingAgent::Codex, Some("0.177.3"));
-            let profile = catalog.director_profile(CodingAgent::Codex).unwrap();
+            let detector = Detector::new(CodingAgent::Codex, Some("0.177.3"));
+            let pty = CodingAgent::Codex.native_director_pty();
             let mut rows = vec![String::new(); 44];
             rows[43] = codex_footer();
             for (name, prefix, draft, cursor, gutter, expected) in [
@@ -3743,7 +3534,7 @@ mod tests {
                 };
                 let screen = replay(&rows, 44, 0, Some((41, cursor)), Some(true));
                 for (role, source) in [
-                    ("Director", ComposerSource::Director(profile)),
+                    ("Director", ComposerSource::Director(pty)),
                     ("member", ComposerSource::Member),
                 ] {
                     for phase in [ComposerPhase::Admission, ComposerPhase::PreSubmit] {
@@ -3782,10 +3573,9 @@ mod tests {
         #[test]
         fn codex_event_wraps_preserve_punctuation_without_inventing_spaces() {
             use super::super::{ComposerContext, ComposerPhase, ComposerSource, ExpectedComposer};
-            use crate::coding_agent::catalog::{CompareOutcome, ComposerOperation};
-            let catalog = ProfileCatalog::bundled();
+            use crate::coding_agent::terminal::{CompareOutcome, ComposerOperation};
             let backend = CodingAgent::Codex;
-            let detector = Detector::new(catalog, backend, Some("0.177.3"));
+            let detector = Detector::new(backend, Some("0.177.3"));
             let mut lines = vec![String::new(); 44];
             lines[43] = codex_footer();
             for (left, right, wrap) in [
@@ -3808,7 +3598,7 @@ mod tests {
                     );
                     for source in [
                         ComposerSource::Member,
-                        ComposerSource::Director(catalog.director_profile(backend).unwrap()),
+                        ComposerSource::Director(backend.native_director_pty()),
                     ] {
                         let result = detector
                             .inspect_composer(
@@ -3886,12 +3676,11 @@ mod tests {
             use super::super::{
                 ComposerContext, ComposerOccupancy, ComposerPhase, ComposerSource, ExpectedComposer,
             };
-            use crate::coding_agent::catalog::ComposerOperation;
+            use crate::coding_agent::terminal::ComposerOperation;
 
             let backend = CodingAgent::Codex;
-            let catalog = ProfileCatalog::bundled();
-            let detector = Detector::new(catalog, backend, None);
-            let capability = catalog.director_profile(backend).unwrap();
+            let detector = Detector::new(backend, None);
+            let capability = backend.native_director_pty();
             let mut lines = vec![String::new(); 44];
             lines[43] = codex_footer();
             let expected = ExpectedComposer {
@@ -4059,11 +3848,10 @@ mod tests {
         #[test]
         fn codex_wrapped_startup_title_keeps_verified_chat_available() {
             use super::super::{ComposerContext, ComposerPhase, ComposerSource};
-            use crate::coding_agent::catalog::ComposerOperation;
+            use crate::coding_agent::terminal::ComposerOperation;
 
-            let catalog = ProfileCatalog::bundled();
-            let detector = Detector::new(catalog, CodingAgent::Codex, Some("0.177.3"));
-            let profile = catalog.director_profile(CodingAgent::Codex).unwrap();
+            let detector = Detector::new(CodingAgent::Codex, Some("0.177.3"));
+            let pty = CodingAgent::Codex.native_director_pty();
             let rail = "─".repeat(120);
             let mut rows = vec![String::new(); 40];
             rows[34].clone_from(&rail);
@@ -4097,7 +3885,7 @@ mod tests {
                 for (role, source, rgb, title, tail) in [
                     (
                         "Director",
-                        ComposerSource::Director(profile),
+                        ComposerSource::Director(pty),
                         "148;226;213",
                         "[cafleet #1 from #2] resume your work if something was",
                         "runn…",
@@ -4181,12 +3969,11 @@ mod tests {
             use super::super::{
                 ComposerContext, ComposerLayout, ComposerPhase, ComposerSource, ExpectedComposer,
             };
-            use crate::coding_agent::catalog::ComposerOperation;
+            use crate::coding_agent::terminal::ComposerOperation;
 
-            let catalog = ProfileCatalog::bundled();
             let backend = CodingAgent::Codex;
-            let detector = Detector::new(catalog, backend, Some("0.172.0"));
-            let delivery = catalog.director_profile(backend).unwrap();
+            let detector = Detector::new(backend, Some("0.172.0"));
+            let delivery = backend.native_director_pty();
             let one = format!("Reply OK. {}", "a".repeat(31));
             let wrapped = format!("{one}{}", " a".repeat(84));
             for (capture, source, painted_cols) in [
@@ -4730,9 +4517,8 @@ mod tests {
         #[test]
         fn continuation_rows_hold_admission_and_count_in_comparison_on_both_sources() {
             use super::super::{ComposerContext, ComposerPhase, ComposerSource, ExpectedComposer};
-            use crate::coding_agent::catalog::ComposerOperation;
+            use crate::coding_agent::terminal::ComposerOperation;
 
-            let catalog = ProfileCatalog::bundled();
             for (name, backend, prompt, continuation, cursor_row, staged) in [
                 (
                     "Claude cursor home above a draft",
@@ -4772,7 +4558,7 @@ mod tests {
                 } else {
                     rows[43] = OPENCODE_CHAT_FOOTER.into();
                 }
-                let detector = Detector::new(catalog, backend, None);
+                let detector = Detector::new(backend, None);
                 let mut terminal = TerminalState::new(TerminalSize {
                     rows: 44,
                     cols: 120,
@@ -4830,8 +4616,7 @@ mod tests {
 
         #[test]
         fn opencode_fit_at_minimum_height_reserves_all_editor_boundaries() {
-            let catalog = ProfileCatalog::bundled();
-            let detector = Detector::new(catalog, CodingAgent::Opencode, None);
+            let detector = Detector::new(CodingAgent::Opencode, None);
             let lines = vec![
                 String::new(),
                 format!("\x1b[38;5;75m┃\x1b[38;5;255m{:119}\x1b[0m", ""),
@@ -4883,8 +4668,7 @@ mod tests {
 
         #[test]
         fn opencode_compact_idle_requires_measured_width_and_relative_footer_styles() {
-            let catalog = ProfileCatalog::bundled();
-            let detector = Detector::new(catalog, CodingAgent::Opencode, None);
+            let detector = Detector::new(CodingAgent::Opencode, None);
             let gutter = "239;108;108";
             let secondary = "128;128;128";
             let white = "255;255;255";
@@ -4970,7 +4754,7 @@ mod tests {
                 |_| {},
                 None,
             );
-            let detector = Detector::new(ProfileCatalog::bundled(), backend, None);
+            let detector = Detector::new(backend, None);
             assert_eq!(
                 detector.observe(&screen).unwrap().kind,
                 ObservationKind::ComposerEmpty
@@ -5453,17 +5237,15 @@ mod tests {
 
         #[test]
         fn director_editors_keep_their_classification_in_a_repainted_theme_palette() {
-            let files = crate::coding_agent::catalog::test_support::bundled_files();
+            let files = crate::coding_agent::terminal::test_support::bundled_corpus();
             let mut located = 0;
             let mut changed = Vec::new();
             for &backend in CodingAgent::all() {
-                if ProfileCatalog::bundled()
-                    .director_profile(backend)
-                    .is_none()
+                for (id, value) in
+                    files.iter().find(|(agent, _)| *agent == backend).unwrap().1["screens"]
+                        .as_object()
+                        .unwrap()
                 {
-                    continue;
-                }
-                for (id, value) in files[backend.name()]["screens"].as_object().unwrap() {
                     let original = observe(backend, &replay_as_captured(id, |_| {}, None), None);
                     if original.region.is_none() {
                         continue;
@@ -5523,10 +5305,10 @@ mod tests {
     #[test]
     fn codex_scroll_arrows_use_the_faint_gutter_cell() {
         use crate::coding_agent::CodingAgent;
-        use crate::coding_agent::catalog::{CompareOutcome, ProfileCatalog};
         use crate::coding_agent::detector::{Detector, test_support::screen_of};
+        use crate::coding_agent::terminal::CompareOutcome;
 
-        let detector = Detector::new(ProfileCatalog::bundled(), CodingAgent::Codex, None);
+        let detector = Detector::new(CodingAgent::Codex, None);
         let read = |draft: &str, decoration: &str| {
             let paint = format!("\x1b[?1049h\x1b[20;1H› {draft}{decoration}\x1b[20;7H");
             detector
@@ -5549,12 +5331,12 @@ mod tests {
     #[test]
     fn codex_reads_the_scroll_gutter_of_a_narrower_herdr_pty() {
         use crate::coding_agent::CodingAgent;
-        use crate::coding_agent::catalog::{CompareOutcome, ProfileCatalog};
         use crate::coding_agent::detector::Detector;
+        use crate::coding_agent::terminal::CompareOutcome;
         use crate::multiplexer::ScreenCapture;
         use crate::runtime::TerminalState;
 
-        let detector = Detector::new(ProfileCatalog::bundled(), CodingAgent::Codex, None);
+        let detector = Detector::new(CodingAgent::Codex, None);
         for (body, expected) in [
             (
                 format!("{:<79}\x1b[2m↑\x1b[0m\n\n", "› move"),
@@ -5578,11 +5360,16 @@ mod tests {
 
     use crate::broker::runtime::InteractionClass;
     use crate::broker::runtime::PermissionDecision;
-    use crate::coding_agent::catalog::test_support::synthetic_definitions as definitions;
-    use crate::coding_agent::catalog::test_support::*;
-    use crate::coding_agent::catalog::*;
     use crate::coding_agent::detector::test_support::*;
     use crate::coding_agent::detector::*;
+    use crate::coding_agent::terminal::test_support::*;
+    use crate::coding_agent::terminal::*;
+    use crate::coding_agent::test_support::{
+        BehaviorOverride, FOCUS_SGR, GATED_REASON_RULE, GATED_RULE, PermissionScenario,
+        QUESTION_RULE, RULE, SYNTHETIC_VERSION as VERSION, gated_fixture_form,
+        gated_fixture_form_styled, gated_reason_dialog, inspection_fixture_form,
+        question_fixture_form, question_notice_form,
+    };
     use crate::runtime::*;
     use serde_json::Value;
     use serde_json::json;
@@ -5625,8 +5412,7 @@ mod tests {
 
     #[test]
     fn bundled_claude_auto_tip_form_with_written_padding_rows_keeps_its_request_identity() {
-        let catalog = ProfileCatalog::bundled();
-        let detector = Detector::new(catalog, CodingAgent::Claude, Some("2.1.308"));
+        let detector = Detector::new(CodingAgent::Claude, Some("2.1.308"));
         let clean = detector.observe(&auto_tip_form(0)).unwrap();
         assert_eq!(
             clean.kind,
@@ -5751,17 +5537,13 @@ mod tests {
 
     #[test]
     fn permission_inspection_answer_match_uses_complete_current_rule_choice_and_focus() {
-        let catalog =
-            crate::coding_agent::catalog::test_support::load(&inspection_fixture_definition())
-                .unwrap();
-        let detector = Detector::new(&catalog, CodingAgent::Codex, Some("0.0.1-synthetic"));
-        let plan = catalog
-            .answer_plan(
-                CodingAgent::Codex,
-                "synthetic-permission",
-                &AnswerKey::Decision(PermissionDecision::Allow),
-            )
-            .unwrap();
+        let detector = Detector::new(CodingAgent::Codex, Some(VERSION))
+            .with_test_behavior(BehaviorOverride::permission(PermissionScenario::Inspection));
+        let plan = detector
+            .answer_plans(RULE)
+            .into_iter()
+            .find(|plan| plan.capability().key().decision() == Some(PermissionDecision::Allow))
+            .expect("synthetic inspection allow plan");
         let mut terminal = TerminalState::new(TerminalSize { rows: 24, cols: 80 }).unwrap();
         terminal
             .feed(&inspection_fixture_form(
@@ -6489,8 +6271,7 @@ mod tests {
         let replay = observe_bundled(CodingAgent::Codex, CODEX_VERSION, &codex_form(|_| {}, None));
         assert!(observation.fingerprint.is_some());
         assert!(replay.fingerprint == observation.fingerprint);
-        let catalog = ProfileCatalog::bundled();
-        let reused = Detector::new(catalog, CodingAgent::Codex, Some("0.164.0"))
+        let reused = Detector::new(CodingAgent::Codex, Some("0.164.0"))
             .observe(&screen)
             .unwrap();
         assert_eq!(reused.kind, observation.kind);
@@ -6641,8 +6422,19 @@ mod tests {
         }
     }
 
+    fn bundled_answer_plan(
+        backend: CodingAgent,
+        request: &str,
+        key: &AnswerKey,
+    ) -> Option<AnswerPlan> {
+        Detector::new(backend, None)
+            .answer_plans(request)
+            .into_iter()
+            .find(|plan| plan.capability().key() == key)
+    }
+
     fn bundled_detector(backend: CodingAgent, version: &str) -> Detector {
-        Detector::new(ProfileCatalog::bundled(), backend, Some(version))
+        Detector::new(backend, Some(version))
     }
 
     struct PreStageForms {
@@ -6735,9 +6527,9 @@ mod tests {
             };
             let focus = u16::try_from(forms.focus_row).unwrap();
             for (decision, id, choice) in forms.answers {
-                let plan = ProfileCatalog::bundled()
-                    .answer_plan(forms.backend, forms.rule, &AnswerKey::Decision(decision))
-                    .expect("measured bundled answer plan");
+                let plan =
+                    bundled_answer_plan(forms.backend, forms.rule, &AnswerKey::Decision(decision))
+                        .expect("measured bundled answer plan");
                 let fixture = bundled_fixture_value(id);
                 let screen = replay_fixture_value(fixture, |_| {}, true, None);
                 let matched = answer(&screen, &plan).expect("pre-stage form matches its plan");
@@ -6944,18 +6736,6 @@ mod tests {
         const GREY: &str = "\x1b[38;5;8m";
         const RESET: &str = "\x1b[0m";
 
-        fn suggestion_definition(style: Value) -> Value {
-            let mut definition = crate::coding_agent::catalog::test_support::simple_definition(
-                "composer_empty",
-                true,
-            );
-            let rule = &mut definition["codex"]["profile"]["rules"][0];
-            rule["region"] = json!({"screen":"either","start_pattern":"^> ","end_pattern":"^> ","max_rows":1,"cursor":"after_prompt"});
-            rule["matchers"] = json!([{"id":"prompt","scope":"line","pattern":"^> "}]);
-            rule["suggestion"] = json!({"style":style});
-            definition
-        }
-
         /// The composer row `> ` followed by `painted`, with the cursor at `cursor_col`.
         fn composer(painted: &str, cursor_col: u16) -> ScreenSnapshot {
             let mut state = TerminalState::new(TerminalSize { rows: 24, cols: 80 }).unwrap();
@@ -6971,16 +6751,38 @@ mod tests {
             state.snapshot()
         }
 
-        fn kind(style: Value, screen: &ScreenSnapshot) -> ObservationKind {
-            observation(&suggestion_definition(style), screen).kind
+        fn kind(style: SuggestionStyle, screen: &ScreenSnapshot) -> ObservationKind {
+            use crate::coding_agent::native_match::{
+                Bounds, NativeMatch, ScreenLines, native_pattern,
+            };
+            let found = ScreenLines::new(screen, None).unwrap().composer(
+                Bounds {
+                    screen: ScreenSelector::Either,
+                    start: native_pattern!("^> "),
+                    end: native_pattern!("^> "),
+                    max_rows: 1,
+                    cursor: CursorRule::AfterPrompt,
+                },
+                Some(style),
+                false,
+                |region| {
+                    Some(NativeMatch::new(
+                        "suggestion",
+                        50,
+                        ObservationKind::ComposerEmpty,
+                        region,
+                    ))
+                },
+            );
+            found.map_or(ObservationKind::Unknown, |matched| matched.kind)
         }
 
-        fn faint() -> Value {
-            json!({"faint":true})
+        fn faint() -> SuggestionStyle {
+            SuggestionStyle::Faint
         }
 
-        fn grey() -> Value {
-            json!({"foreground":{"kind":"indexed","index":8}})
+        fn grey() -> SuggestionStyle {
+            SuggestionStyle::Foreground(Color::Indexed(8))
         }
 
         #[test]
@@ -7052,7 +6854,6 @@ mod tests {
     mod opencode_shell_mode {
         use crate::coding_agent::detector::tests::*;
 
-        /// The oldest bundled OpenCode profile and the strict-idle profile of the installed version.
         const VERSIONS: [&str; 2] = ["2.1.4", "2.2.7"];
         const SHELL_FOOTER: &str = "\x1b[38;5;75mShell\x1b[38;5;244m · \
             \x1b[38;5;255mesc\x1b[38;5;244m normal\x1b[0m";
@@ -7124,110 +6925,55 @@ mod tests {
             id: String,
             backend: CodingAgent,
             version: String,
-            suggestion_rules: Vec<String>,
-            strict_idle: bool,
+            suggestion_rule: String,
         }
 
-        fn line_patterns(rule: &Value) -> impl Iterator<Item = &str> {
-            rule["matchers"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|matcher| matcher["scope"] == "line")
-                .map(|matcher| matcher["pattern"].as_str().unwrap())
-        }
-
-        /// A strict idle rule is an empty-composer rule without a suggestion style whose line
-        /// matcher is a suggestion rule's prompt marker followed by only blanks.
-        fn has_strict_idle_rule(profile: &Value) -> bool {
-            let rules = profile["rules"].as_array().unwrap();
-            let markers: Vec<&str> = rules
-                .iter()
-                .filter(|rule| rule.get("suggestion").is_some())
-                .flat_map(line_patterns)
-                .collect();
-            rules.iter().any(|rule| {
-                rule["observation"] == "composer_empty"
-                    && rule.get("suggestion").is_none()
-                    && line_patterns(rule).any(|pattern| {
-                        markers
-                            .iter()
-                            .any(|marker| pattern == format!("{marker} *$"))
-                    })
-            })
-        }
-
-        /// Every bundled `-suggestion-` screen with its profile file's suggestion rule ids and
-        /// whether that profile's idle rule is strict.
         fn suggestion_fixtures() -> Vec<SuggestionFixture> {
-            let files = bundled_files();
-            let fixtures: Vec<SuggestionFixture> = files
-                .as_object()
-                .unwrap()
+            let fixtures = bundled_corpus()
                 .iter()
                 .flat_map(|(backend, file)| {
-                    let backend = crate::coding_agent::coding_agent(backend)
-                        .expect("a bundled profile file names a supported backend");
-                    let profile = &file["profile"];
                     file["screens"]
                         .as_object()
                         .unwrap()
                         .iter()
                         .filter(|(id, _)| id.contains("-suggestion-"))
-                        .map(move |(id, screen)| SuggestionFixture {
+                        .map(|(id, screen)| SuggestionFixture {
                             id: id.clone(),
-                            backend,
+                            backend: *backend,
                             version: screen["native_version"].as_str().unwrap().to_owned(),
-                            suggestion_rules: profile["rules"]
-                                .as_array()
-                                .unwrap()
-                                .iter()
-                                .filter(|rule| rule.get("suggestion").is_some())
-                                .map(|rule| rule["id"].as_str().unwrap().to_owned())
-                                .collect(),
-                            strict_idle: has_strict_idle_rule(profile),
+                            suggestion_rule: format!("{}-suggestion-composer", backend.name()),
                         })
                 })
-                .collect();
+                .collect::<Vec<_>>();
             assert!(
                 !fixtures.is_empty(),
-                "the bundled catalog carries suggestion fixtures"
+                "the corpus carries suggestion fixtures"
             );
             fixtures
         }
 
-        fn strict_suggestion_fixtures() -> Vec<SuggestionFixture> {
-            let strict: Vec<SuggestionFixture> = suggestion_fixtures()
+        fn strict_suggestion_fixtures() -> impl Iterator<Item = SuggestionFixture> {
+            suggestion_fixtures()
                 .into_iter()
-                .filter(|fixture| fixture.strict_idle)
-                .collect();
-            assert!(
-                !strict.is_empty(),
-                "some suggestion fixture belongs to a backend whose profile has a strict idle rule"
-            );
-            strict
+                .filter(|fixture| fixture.backend != CodingAgent::Claude)
         }
 
-        #[test]
-        fn a_strict_idle_rule_is_the_suggestion_marker_followed_by_only_blanks() {
-            let profile = |idle: &str| {
-                json!({"rules":[
-                    {"id":"idle","observation":"composer_empty","matchers":[{"id":"prompt","scope":"line","pattern":idle}]},
-                    {"id":"working","observation":"composer_empty","matchers":[{"id":"prompt","scope":"line","pattern":"^> working *$"}]},
-                    {"id":"suggestion","observation":"composer_empty","suggestion":{"style":{"faint":true}},
-                        "matchers":[{"id":"prompt","scope":"line","pattern":"^> "}]}
-                ]})
-            };
-            assert!(has_strict_idle_rule(&profile("^>  *$")));
-            assert!(!has_strict_idle_rule(&profile("^> ")));
+        fn raw_composer(
+            detector: &Detector,
+            backend: CodingAgent,
+            screen: &ScreenSnapshot,
+        ) -> ScreenObservation {
+            detector
+                .observe_director(screen, backend.native_director_pty().rule_ids())
+                .unwrap()
         }
 
         #[test]
         fn every_bundled_suggestion_fixture_matches_its_raw_empty_rule() {
             for fixture in suggestion_fixtures() {
-                let observation = bundled_detector(fixture.backend, &fixture.version)
-                    .observe_member_rules(&replay_as_captured(&fixture.id, |_| {}, None))
-                    .unwrap();
+                let detector = bundled_detector(fixture.backend, &fixture.version);
+                let screen = replay_as_captured(&fixture.id, |_| {}, None);
+                let observation = raw_composer(&detector, fixture.backend, &screen);
                 assert_eq!(
                     observation.kind,
                     ObservationKind::ComposerEmpty,
@@ -7241,11 +6987,11 @@ mod tests {
         #[test]
         fn a_raw_suggestion_rule_decides_each_fixture_with_a_strict_idle_rule() {
             for fixture in strict_suggestion_fixtures() {
-                let observation = bundled_detector(fixture.backend, &fixture.version)
-                    .observe_member_rules(&replay_as_captured(&fixture.id, |_| {}, None))
-                    .unwrap();
+                let detector = bundled_detector(fixture.backend, &fixture.version);
+                let screen = replay_as_captured(&fixture.id, |_| {}, None);
+                let observation = raw_composer(&detector, fixture.backend, &screen);
                 assert!(
-                    fixture.suggestion_rules.contains(&observation.rule_id),
+                    fixture.suggestion_rule == observation.rule_id,
                     "{} is decided by {}, not a suggestion rule",
                     fixture.id,
                     observation.rule_id
@@ -7274,21 +7020,19 @@ mod tests {
         fn a_raw_strict_idle_rule_holds_typed_text_with_the_cursor_at_the_marker() {
             for fixture in strict_suggestion_fixtures() {
                 let detector = bundled_detector(fixture.backend, &fixture.version);
-                let bare = detector
-                    .observe_member_rules(&typed_after_the_marker(&fixture.id, ""))
-                    .unwrap();
+                let bare = raw_composer(
+                    &detector,
+                    fixture.backend,
+                    &typed_after_the_marker(&fixture.id, ""),
+                );
                 assert_eq!(
                     bare.kind,
                     ObservationKind::ComposerEmpty,
                     "{}: the bare marker is an empty composer",
                     fixture.id
                 );
-                let observation = detector
-                    .observe_member_rules(&typed_after_the_marker(
-                        &fixture.id,
-                        "fix the failing build",
-                    ))
-                    .unwrap();
+                let typed = typed_after_the_marker(&fixture.id, "fix the failing build");
+                let observation = raw_composer(&detector, fixture.backend, &typed);
                 assert_ne!(
                     observation.kind,
                     ObservationKind::ComposerEmpty,
@@ -7296,7 +7040,12 @@ mod tests {
                     fixture.id,
                     observation.rule_id
                 );
-                assert!(!observation.verified_noninteraction, "{}", fixture.id);
+                assert_ne!(
+                    detector.observe(&typed).unwrap().kind,
+                    ObservationKind::ComposerEmpty,
+                    "{}: member admission keeps the typed draft",
+                    fixture.id,
+                );
             }
         }
 
@@ -7313,7 +7062,7 @@ mod tests {
                 ),
             ] {
                 let screen = replay_as_captured(fixture, |_| {}, None);
-                let observed = Detector::new(ProfileCatalog::bundled(), CodingAgent::Codex, None)
+                let observed = Detector::new(CodingAgent::Codex, None)
                     .observe(&screen)
                     .unwrap();
                 assert_eq!(observed.kind, expected, "{fixture}");
@@ -7327,7 +7076,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_profile_private_fingerprint_supports_comparison_without_debug_or_serialization() {
+    fn semantic_fingerprint_supports_comparison_without_debug_or_serialization() {
         fn comparable<T: Clone + Eq>() {}
         comparable::<SemanticFingerprint>();
         assert_not_impl!(SemanticFingerprint: std::fmt::Debug, serde::Serialize);
@@ -7697,17 +7446,42 @@ mod tests {
             }
             screen(&rows, (23, 11))
         }
-        fn declaring() -> Value {
-            let mut value = definitions();
-            value["codex"]["profile"]["rules"][0]["region"]["panel_separator"] = json!("│");
-            value
+        fn declaring() -> Option<char> {
+            Some('│')
         }
-        fn observe(definition: &Value, screen: &ScreenSnapshot) -> ScreenObservation {
-            let catalog = crate::coding_agent::catalog::test_support::load(definition).unwrap();
-            Detector::new(&catalog, CodingAgent::Codex, Some(VERSION))
-                .observe(screen)
-                .unwrap()
+
+        fn observe(separator: Option<char>, screen: &ScreenSnapshot) -> ScreenObservation {
+            use crate::coding_agent::native_match::{
+                Bounds, NativeMatch, ScreenLines, native_pattern,
+            };
+            let lines = ScreenLines::new(screen, separator).unwrap();
+            let found = lines.form(
+                Bounds {
+                    screen: ScreenSelector::Either,
+                    start: native_pattern!("^Synthetic permission request$"),
+                    end: native_pattern!("^Selection: $"),
+                    max_rows: 6,
+                    cursor: CursorRule::AtEnd,
+                },
+                |region| {
+                    let operation = region
+                        .line(native_pattern!("^Operation: (?P<operation>.+)$"))?
+                        .operation()?
+                        .to_owned();
+                    let mut found = NativeMatch::new(
+                        RULE,
+                        100,
+                        ObservationKind::Interaction(InteractionClass::PermissionRequest),
+                        region,
+                    );
+                    found.operation = Some(operation);
+                    Some(found)
+                },
+            );
+            Detector::new(CodingAgent::Codex, Some(VERSION))
+                .native_observation(screen, found.into_iter().collect())
         }
+
         fn full_width() -> ScreenSnapshot {
             form(&[], None)
         }
@@ -7730,7 +7504,7 @@ mod tests {
 
         #[test]
         fn a_shared_separator_column_clips_every_panel_row_for_a_declaring_rule() {
-            let full = observe(&declaring(), &full_width());
+            let full = observe(declaring(), &full_width());
             assert_eq!(full.rule_id, RULE);
             let every = [Some(SEPARATOR); 6];
             for (case, screen) in [
@@ -7742,34 +7516,8 @@ mod tests {
                 ("a full-width last row", form(&every[..5], Some(SEPARATOR))),
                 ("one panel row", form(&[None, Some(SEPARATOR)], None)),
             ] {
-                assert_same_request(case, &observe(&declaring(), &screen), &full);
+                assert_same_request(case, &observe(declaring(), &screen), &full);
             }
-        }
-
-        #[test]
-        fn a_clipped_request_answers_through_the_same_plan() {
-            let mut value = inspection_fixture_definition();
-            value["codex"]["profile"]["rules"][0]["region"]["panel_separator"] = json!("│");
-            let catalog = crate::coding_agent::catalog::test_support::load(&value).unwrap();
-            let detector = Detector::new(&catalog, CodingAgent::Codex, Some(VERSION));
-            let plan = catalog
-                .answer_plan(
-                    CodingAgent::Codex,
-                    RULE,
-                    &AnswerKey::Decision(PermissionDecision::Allow),
-                )
-                .unwrap();
-            let clipped = detector
-                .match_answer(&form(&[Some(SEPARATOR); 6], Some(SEPARATOR)), &plan)
-                .unwrap()
-                .expect("the clipped form answers");
-            let full = detector
-                .match_answer(&full_width(), &plan)
-                .unwrap()
-                .expect("the full-width form answers");
-            assert_eq!(clipped.choices(), full.choices());
-            assert!(clipped.semantic() == full.semantic());
-            assert_eq!(clipped.focus(), full.focus());
         }
 
         #[test]
@@ -7778,10 +7526,10 @@ mod tests {
                 [Some(80), Some(81), Some(80), Some(80), Some(80), Some(80)],
                 [Some(80), Some(80), Some(80), Some(80), Some(80), Some(60)],
             ] {
-                let observation = observe(&declaring(), &form(&columns, None));
+                let observation = observe(declaring(), &form(&columns, None));
                 assert_ne!(observation.rule_id, RULE, "{columns:?}");
             }
-            let observation = observe(&declaring(), &form(&[Some(80); 6], Some(81)));
+            let observation = observe(declaring(), &form(&[Some(80); 6], Some(81)));
             assert_ne!(observation.rule_id, RULE, "rows above use another column");
         }
 
@@ -7802,7 +7550,7 @@ mod tests {
                         (19 + index as u16, value)
                     })
                     .collect::<Vec<_>>();
-                let observation = observe(&declaring(), &screen(&rows, (23, 11)));
+                let observation = observe(declaring(), &screen(&rows, (23, 11)));
                 assert_ne!(observation.rule_id, RULE, "{style:?}");
             }
             let boxed = [
@@ -7821,10 +7569,10 @@ mod tests {
                     },
                 ),
             ];
-            let full = observe(&declaring(), &full_width());
+            let full = observe(declaring(), &full_width());
             assert_same_request(
                 "a boxed gutter",
-                &observe(&declaring(), &screen(&boxed, (23, 11))),
+                &observe(declaring(), &screen(&boxed, (23, 11))),
                 &full,
             );
         }
@@ -7845,14 +7593,14 @@ mod tests {
         #[test]
         fn the_separator_column_lies_from_column_40_before_the_last_column() {
             for (col, panel) in [(39, " "), (COLS - 1, "")] {
-                let observation = observe(&declaring(), &single_cell_panel(col, panel));
+                let observation = observe(declaring(), &single_cell_panel(col, panel));
                 assert_ne!(observation.rule_id, RULE, "{col}");
             }
-            let full = observe(&declaring(), &full_width());
+            let full = observe(declaring(), &full_width());
             for col in [40, COLS - 2] {
                 assert_same_request(
                     &format!("column {col}"),
-                    &observe(&declaring(), &single_cell_panel(col, " ")),
+                    &observe(declaring(), &single_cell_panel(col, " ")),
                     &full,
                 );
             }
@@ -7878,71 +7626,47 @@ mod tests {
                 "the overflowing panel text wraps the operation row"
             );
             assert_ne!(
-                observe(&definitions(), &screen).rule_id,
+                observe(None, &screen).rule_id,
                 RULE,
                 "unclipped, the wrapped operation row joins the next row"
             );
             assert_same_request(
                 "a wrapped panel row",
-                &observe(&declaring(), &screen),
-                &observe(&declaring(), &full_width()),
+                &observe(declaring(), &screen),
+                &observe(declaring(), &full_width()),
             );
-        }
-
-        fn state_rule(id: &str, separator: bool) -> Value {
-            let mut rule = json!({
-                "id":id,"priority":100,"observation":"question",
-                "region":{"screen":"either","start_pattern":"^Status idle +│ ready$","end_pattern":"^Status idle +│ ready$","max_rows":1,"cursor":"any"},
-                "matchers":[{"id":"status","scope":"line","pattern":"^Status idle +│ ready$"}],
-                "extract":{"operation":null,"choices":[]},
-                "verified_noninteraction":false
-            });
-            if separator {
-                rule["region"]["panel_separator"] = json!("│");
-            }
-            rule
-        }
-        fn with_state_rule(separator: bool) -> Value {
-            let mut value = declaring();
-            value["codex"]["profile"]["rules"]
-                .as_array_mut()
-                .unwrap()
-                .push(state_rule("synthetic-panel-state", separator));
-            value["codex"]["profile"]["capabilities"]["detection"]["rule_ids"] =
-                json!([RULE, "synthetic-panel-state"]);
-            value
         }
 
         #[test]
-        fn rules_without_a_panel_separator_see_unclipped_rows() {
+        fn an_unconfigured_separator_leaves_the_original_cells_available() {
+            use crate::coding_agent::native_match::{ScreenLines, native_pattern};
             let mut status = row("Status idle", Some(SEPARATOR));
             status.panel = " ready".into();
             let screen = screen(&[(5, status)], (0, 0));
-            let unclipped = observe(&with_state_rule(false), &screen);
-            assert_eq!(unclipped.rule_id, "synthetic-panel-state");
-            assert_eq!(
-                unclipped.kind,
-                ObservationKind::Interaction(InteractionClass::Question)
+            let pattern = native_pattern!("^Status idle +│ ready$");
+            assert!(ScreenLines::new(&screen, None).unwrap().contains(pattern));
+            assert!(
+                !ScreenLines::new(&screen, declaring())
+                    .unwrap()
+                    .contains(pattern)
             );
-            let clipped = observe(&with_state_rule(true), &screen);
-            assert_ne!(clipped.rule_id, "synthetic-panel-state");
         }
     }
 
     mod question_answers {
         use crate::coding_agent::detector::tests::*;
 
-        fn catalog() -> ProfileCatalog {
-            crate::coding_agent::catalog::test_support::load(&question_fixture_definition())
-                .unwrap()
-        }
         fn detector() -> Detector {
-            Detector::new(&catalog(), CodingAgent::Codex, Some(VERSION))
+            Detector::new(CodingAgent::Codex, Some(VERSION))
+                .with_test_behavior(BehaviorOverride::permission(PermissionScenario::Question))
         }
+
         fn plan(request: &str, key: AnswerKey) -> AnswerPlan {
-            catalog()
-                .answer_plan(CodingAgent::Codex, request, &key)
-                .expect("synthetic question profile plan")
+            detector()
+                .answer_plans(request)
+                .into_iter()
+                .find(|plan| *plan.capability().key() == key)
+                .expect("synthetic question plan")
         }
         fn choice_plan(id: &str) -> AnswerPlan {
             plan(QUESTION_RULE, AnswerKey::Choice(id.into()))
@@ -8039,7 +7763,8 @@ mod tests {
         fn match_answer_binds_a_choice_plan_to_its_backend_whatever_the_run_version() {
             let screen = screen_of(&question_fixture_form(&["accept"]));
             for version in [Some("0.0.2-synthetic"), Some("99.0.0"), None] {
-                let run = Detector::new(&catalog(), CodingAgent::Codex, version);
+                let run = Detector::new(CodingAgent::Codex, version)
+                    .with_test_behavior(BehaviorOverride::permission(PermissionScenario::Question));
                 assert!(
                     run.match_answer(&screen, &choice_plan("decline"))
                         .unwrap()
@@ -8047,7 +7772,8 @@ mod tests {
                     "{version:?}"
                 );
             }
-            let other = Detector::new(&catalog(), CodingAgent::Claude, Some(VERSION));
+            let other = Detector::new(CodingAgent::Claude, Some(VERSION))
+                .with_test_behavior(BehaviorOverride::permission(PermissionScenario::Question));
             assert!(
                 other
                     .match_answer(&screen, &choice_plan("decline"))
@@ -8085,31 +7811,26 @@ mod tests {
         }
 
         #[test]
-        fn marker_focus_resolves_no_choice_when_the_marker_row_holds_several_choice_labels() {
-            let mut value = question_fixture_definition();
-            value["codex"]["profile"]["rules"][1]["matchers"][4]["pattern"] =
-                json!(" / (?P<label>Ask later)$");
-            let catalog = crate::coding_agent::catalog::test_support::load(&value).unwrap();
-            let plan = catalog
-                .answer_plan(
-                    CodingAgent::Codex,
-                    QUESTION_RULE,
-                    &AnswerKey::Choice("decline".into()),
-                )
-                .unwrap();
-            let detector = Detector::new(&catalog, CodingAgent::Codex, Some(VERSION));
-            let shared = b"\x1b[0m\x1b[2J\x1b[19;1HSynthetic question?\r\n  Accept the change\r\n> Keep current / Ask later\r\nQuestion end";
-            let matched = detector
-                .match_answer(&screen_of(shared), &plan)
+        fn marker_focus_resolves_no_choice_when_two_labels_share_the_marker_row() {
+            let screen = screen_of(&question_fixture_form(&["decline"]));
+            let detector = detector();
+            let observed = detector.observe(&screen).unwrap();
+            let behavior = BehaviorOverride::permission(PermissionScenario::Question);
+            let mut native = behavior
+                .interactions(&screen)
                 .unwrap()
-                .expect("the question with two labels on the marker row matches");
-            assert_eq!(matched.focused_choice_id(), None);
-            let separate = b"\x1b[0m\x1b[2J\x1b[19;1HSynthetic question?\r\n> Accept the change\r\n  Keep current / Ask later\r\nQuestion end";
-            let matched = detector
-                .match_answer(&screen_of(separate), &plan)
-                .unwrap()
-                .expect("the question with one label on the marker row matches");
-            assert_eq!(matched.focused_choice_id(), Some("accept"));
+                .into_iter()
+                .find(|matched| matched.id == QUESTION_RULE)
+                .expect("typed question match");
+            let focus_line = native.focus.as_ref().expect("question focus anchor").line;
+            native
+                .choices
+                .iter_mut()
+                .find(|choice| choice.id == "later")
+                .expect("later choice")
+                .line = focus_line;
+            let answer = native_answer_match(&native, &observed, &screen, &choice_plan("decline"));
+            assert_eq!(answer.focused_choice_id(), None);
         }
 
         #[test]
@@ -8138,89 +7859,22 @@ mod tests {
                 "a focus move keeps the episode identity"
             );
         }
-
-        fn framed_catalog() -> ProfileCatalog {
-            let mut value = question_fixture_definition();
-            value["codex"]["profile"]["rules"][1]["frame"] =
-                json!({"require_patterns":[],"reject_patterns":["^Live composer$"]});
-            crate::coding_agent::catalog::test_support::load(&value).unwrap()
-        }
-
-        #[test]
-        fn an_interaction_frame_reject_pattern_suppresses_the_rule_anywhere_on_the_screen() {
-            let catalog = framed_catalog();
-            let detector = Detector::new(&catalog, CodingAgent::Codex, Some(VERSION));
-            let alone = detector
-                .observe(&screen_of(&question_fixture_form(&["accept"])))
-                .unwrap();
-            assert_eq!(
-                alone.kind,
-                ObservationKind::Interaction(InteractionClass::Question)
-            );
-            assert_eq!(alone.rule_id, QUESTION_RULE);
-            let mut quoted = question_fixture_form(&["accept"]);
-            quoted.extend_from_slice(b"\x1b[2;1HLive composer");
-            let quoted = detector.observe(&screen_of(&quoted)).unwrap();
-            assert_ne!(quoted.rule_id, QUESTION_RULE);
-            assert_ne!(
-                quoted.kind,
-                ObservationKind::Interaction(InteractionClass::Question)
-            );
-            let plan = catalog
-                .answer_plan(
-                    CodingAgent::Codex,
-                    QUESTION_RULE,
-                    &AnswerKey::Choice("decline".into()),
-                )
-                .unwrap();
-            let mut quoted = question_fixture_form(&["accept"]);
-            quoted.extend_from_slice(b"\x1b[24;1HLive composer");
-            assert!(
-                detector
-                    .match_answer(&screen_of(&quoted), &plan)
-                    .unwrap()
-                    .is_none()
-            );
-        }
-
-        #[test]
-        fn an_interaction_frame_require_pattern_must_appear_on_the_screen() {
-            let mut value = question_fixture_definition();
-            value["codex"]["profile"]["rules"][1]["frame"] = json!({
-                "require_patterns":["^Footer: question$"],"reject_patterns":["^Live composer$"]
-            });
-            let catalog = crate::coding_agent::catalog::test_support::load(&value).unwrap();
-            let detector = Detector::new(&catalog, CodingAgent::Codex, Some(VERSION));
-            let without = detector
-                .observe(&screen_of(&question_fixture_form(&["accept"])))
-                .unwrap();
-            assert_ne!(without.rule_id, QUESTION_RULE);
-            let mut with = question_fixture_form(&["accept"]);
-            with.extend_from_slice(b"\x1b[2;1HFooter: question");
-            let with = detector.observe(&screen_of(&with)).unwrap();
-            assert_eq!(with.rule_id, QUESTION_RULE);
-        }
     }
 
     mod focus_resolution {
         use crate::coding_agent::detector::tests::*;
 
-        fn gated_catalog() -> ProfileCatalog {
-            crate::coding_agent::catalog::test_support::load(&gated_fixture_definition()).unwrap()
-        }
-
         fn detector() -> Detector {
-            Detector::new(&gated_catalog(), CodingAgent::Codex, Some(VERSION))
+            Detector::new(CodingAgent::Codex, Some(VERSION))
+                .with_test_behavior(BehaviorOverride::permission(PermissionScenario::Gated))
         }
 
         fn gated_plan(decision: PermissionDecision) -> AnswerPlan {
-            gated_catalog()
-                .answer_plan(
-                    CodingAgent::Codex,
-                    GATED_RULE,
-                    &AnswerKey::Decision(decision),
-                )
-                .unwrap()
+            detector()
+                .answer_plans(GATED_RULE)
+                .into_iter()
+                .find(|plan| plan.capability().key().decision() == Some(decision))
+                .expect("synthetic gated answer plan")
         }
 
         fn matched(bytes: &[u8], decision: PermissionDecision) -> AnswerMatch {
@@ -8455,33 +8109,31 @@ mod tests {
     }
 
     fn assert_permission(value: &ScreenObservation) {
-        assert!(matches!(
+        assert_eq!(
             value.kind,
-            ObservationKind::Interaction(InteractionClass::PermissionRequest)
-        ));
-        assert!(matches!(value.match_evidence, MatchEvidence::Complete));
+            ObservationKind::Interaction(InteractionClass::PermissionRequest),
+        );
+        assert_eq!(value.match_evidence, MatchEvidence::Complete);
         assert!(value.fingerprint.is_some());
     }
 
     fn assert_incomplete(value: &ScreenObservation) {
-        assert!(!matches!(
+        assert_ne!(
             value.kind,
             ObservationKind::Interaction(InteractionClass::PermissionRequest)
-        ));
+        );
+        assert_eq!(value.match_evidence, MatchEvidence::Absent);
+        assert!(value.fingerprint.is_none());
     }
 
-    fn wrapped(operation: &str, cols: u16) -> ScreenSnapshot {
-        let mut state = TerminalState::new(TerminalSize { rows: 24, cols }).unwrap();
-        state
-            .feed(format!("\x1b[2J\x1b[H{}", lines(operation).join("\r\n")).as_bytes())
-            .unwrap();
-        state.snapshot()
+    fn observe_request(screen: &ScreenSnapshot) -> ScreenObservation {
+        permission_detector(Some(VERSION)).observe(screen).unwrap()
     }
 
     #[test]
-    fn runtime_detector_complete_synthetic_form_returns_its_live_region_and_semantics() {
+    fn a_complete_synthetic_form_returns_its_live_region_and_semantics() {
         let screen = terminal(&lines("write disposable.txt"), 80, false).snapshot();
-        let value = observation(&definitions(), &screen);
+        let value = observe_request(&screen);
         assert_permission(&value);
         assert_eq!(value.raw_evidence["native_version"], VERSION);
         assert_eq!(value.rule_id, RULE);
@@ -8493,113 +8145,40 @@ mod tests {
             value.raw_evidence["choices"],
             json!(["Allow once", "Deny once"])
         );
-        assert!(value.raw_evidence.get("cwd").is_none_or(Value::is_null));
         assert!(!value.verified_noninteraction);
     }
 
     #[test]
-    fn runtime_detector_every_required_live_component_is_indispensable() {
+    fn a_synthetic_permission_request_requires_each_component_and_a_unique_operation() {
         let original = lines("write disposable.txt");
-        assert_permission(&observation(
-            &definitions(),
-            &terminal(&original, 80, false).snapshot(),
-        ));
+        assert_permission(&observe_request(&terminal(&original, 80, false).snapshot()));
         for index in 0..original.len() {
             let mut changed = original.clone();
             changed[index] = "unrelated output".into();
-            assert_incomplete(&observation(
-                &definitions(),
-                &terminal(&changed, 80, false).snapshot(),
-            ));
+            assert_incomplete(&observe_request(&terminal(&changed, 80, false).snapshot()));
         }
-    }
-
-    #[test]
-    fn runtime_detector_missing_or_empty_configured_capture_keeps_the_rule_incomplete() {
-        let mut definition = definitions();
-        definition["codex"]["profile"]["rules"][0]["matchers"][0]["pattern"] =
-            json!("^Operation: (?P<operation>.*)$");
-        assert_permission(&observation(
-            &definition,
-            &terminal(&lines("write disposable.txt"), 80, false).snapshot(),
-        ));
-        assert_incomplete(&observation(
-            &definition,
-            &terminal(&lines(""), 80, false).snapshot(),
-        ));
-        definition["codex"]["profile"]["rules"][0]["matchers"][0]["pattern"] =
-            json!("^Operation: (?:write disposable.txt|(?P<operation>other))$");
-        assert_incomplete(&observation(
-            &definition,
-            &terminal(&lines("write disposable.txt"), 80, false).snapshot(),
-        ));
-    }
-
-    #[test]
-    fn runtime_detector_duplicate_matchers_or_ambiguous_live_regions_remain_incomplete() {
-        let mut duplicate = lines("write disposable.txt");
-        duplicate.insert(2, "Operation: another disposable.txt".into());
-        assert_incomplete(&observation(
-            &definitions(),
+        let empty = terminal(&lines(""), 80, false).snapshot();
+        assert_incomplete(&observe_request(&empty));
+        let mut duplicate = original;
+        duplicate.insert(2, "Operation: another file".into());
+        assert_incomplete(&observe_request(
             &terminal(&duplicate, 80, false).snapshot(),
         ));
-        let mut definition = definitions();
-        definition["codex"]["profile"]["rules"][0]["region"]["cursor"] = json!("any");
-        let one = lines("write disposable.txt");
-        assert_permission(&observation(
-            &definition,
-            &terminal(&one, 80, false).snapshot(),
-        ));
-        let mut two = one.clone();
-        two.extend(one);
-        assert_incomplete(&observation(
-            &definition,
-            &terminal(&two, 80, false).snapshot(),
-        ));
     }
 
     #[test]
-    fn runtime_detector_region_limits_screen_selection_and_cursor_are_enforced() {
-        let screen = terminal(&lines("write disposable.txt"), 80, false).snapshot();
-        let mut definition = definitions();
-        definition["codex"]["profile"]["rules"][0]["region"]["max_rows"] = json!(6);
-        assert_permission(&observation(&definition, &screen));
-        definition["codex"]["profile"]["rules"][0]["region"]["max_rows"] = json!(5);
-        assert_incomplete(&observation(&definition, &screen));
-        definition = definitions();
-        definition["codex"]["profile"]["rules"][0]["region"]["screen"] = json!("alternate");
-        assert_incomplete(&observation(&definition, &screen));
-        assert_permission(&observation(
-            &definition,
-            &terminal(&lines("write disposable.txt"), 80, true).snapshot(),
-        ));
-        let mut terminal = terminal(&lines("write disposable.txt"), 80, false);
-        terminal.feed(b"\x1b[1;1H").unwrap();
-        assert_incomplete(&observation(&definitions(), &terminal.snapshot()));
-        definition = definitions();
-        definition["codex"]["profile"]["rules"][0]["region"]["cursor"] = json!("inside");
-        assert_incomplete(&observation(&definition, &terminal.snapshot()));
-    }
+    fn permission_fingerprints_preserve_significant_spaces_across_soft_wrap() {
+        fn draw(operation: &str, cols: u16) -> ScreenSnapshot {
+            let mut state = TerminalState::new(TerminalSize { rows: 24, cols }).unwrap();
+            state
+                .feed(format!("\x1b[2J\x1b[H{}", lines(operation).join("\r\n")).as_bytes())
+                .unwrap();
+            state.snapshot()
+        }
 
-    #[test]
-    fn runtime_detector_cursor_endpoint_uses_wide_display_cells() {
-        let mut definition = definitions();
-        definition["codex"]["profile"]["rules"][0]["region"]["end_pattern"] =
-            json!("^Selection界: $");
-        let mut rows = lines("write disposable.txt");
-        *rows.last_mut().unwrap() = "Selection界: ".into();
-        let mut state = terminal(&rows, 80, false);
-        assert_eq!(state.snapshot().cursor.map(|(_, col)| col), Some(13));
-        assert_permission(&observation(&definition, &state.snapshot()));
-        state.feed(b"\x1b[24;13H").unwrap();
-        assert_incomplete(&observation(&definition, &state.snapshot()));
-    }
-
-    #[test]
-    fn runtime_detector_soft_wrap_preserves_identity_while_significant_spaces_change_it() {
         let operation = "printf 'a significant quoted operation with repeated  internal spaces'";
-        let wide = observation(&definitions(), &wrapped(operation, 100));
-        let narrow = observation(&definitions(), &wrapped(operation, 40));
+        let wide = observe_request(&draw(operation, 100));
+        let narrow = observe_request(&draw(operation, 40));
         assert_permission(&wide);
         assert_permission(&narrow);
         assert!(wide.fingerprint == narrow.fingerprint);
@@ -8614,70 +8193,16 @@ mod tests {
     }
 
     #[test]
-    fn runtime_detector_region_extraction_preserves_hard_newlines() {
-        let mut definition = definitions();
-        definition["codex"]["profile"]["rules"][0]["matchers"][0] = json!({"id":"operation","scope":"region","pattern":"(?m)^Operation: (?P<operation>[\\s\\S]+?)\\n> Allow once$"});
-        let first = observation(&definition, &wrapped("printf 'ab'", 80));
-        let second = observation(&definition, &wrapped("printf 'a\r\nb'", 80));
-        assert_permission(&first);
-        assert_permission(&second);
-        assert_eq!(second.raw_evidence["operation"], "printf 'a\nb'");
-        assert!(first.fingerprint != second.fingerprint);
-    }
-
-    #[test]
-    fn runtime_detector_decoration_and_geometry_keep_stable_semantics() {
+    fn permission_fingerprints_preserve_the_operation_across_geometry_decoration_and_version() {
         let value = permission("write disposable.txt");
         let mut state = terminal(&lines("write disposable.txt"), 100, false);
         state.feed(b"\x1b[1;1Hspinner 123\x1b[24;12H").unwrap();
-        let redraw = observation(&definitions(), &state.snapshot());
-        assert_permission(&redraw);
-        assert!(value.fingerprint == redraw.fingerprint);
-        let changed = permission("write another-disposable.txt");
-        assert!(value.fingerprint != changed.fingerprint);
-    }
-
-    #[test]
-    fn runtime_detector_fingerprints_carry_no_native_version() {
-        let catalog = crate::coding_agent::catalog::test_support::load(&single_profiles(&[(
-            CodingAgent::Codex,
-            "only",
-        )]))
-        .unwrap();
-        let mut rows = vec![
-            "Live footer".to_owned(),
-            "Refused: write outside.txt".to_owned(),
-            "Refusal end".to_owned(),
-        ];
-        rows.extend(lines("write disposable.txt"));
-        let screen = terminal(&rows, 80, false).snapshot();
-        let [first, second, unprobed] = [Some("1.4.2"), Some("3.1.4"), None].map(|run| {
-            Detector::new(&catalog, CodingAgent::Codex, run)
-                .observe(&screen)
-                .unwrap()
-        });
-        for observed in [&first, &second, &unprobed] {
-            assert_eq!(
-                observed.kind,
-                ObservationKind::Interaction(InteractionClass::PermissionRequest)
-            );
-            assert!(observed.fingerprint.is_some());
-        }
-        assert!(
-            first.fingerprint == second.fingerprint && first.fingerprint == unprobed.fingerprint,
-            "the permission request keeps its identity whatever the run's native version"
-        );
-    }
-
-    #[test]
-    fn runtime_detector_raw_evidence_names_the_backend_and_native_version_only() {
-        let catalog = crate::coding_agent::catalog::test_support::load(&definitions()).unwrap();
-        let screen = terminal(&lines("write disposable.txt"), 80, false).snapshot();
-        for version in [Some(VERSION), None] {
-            let observed = Detector::new(&catalog, CodingAgent::Codex, version)
-                .observe(&screen)
-                .unwrap();
-            let keys = observed
+        let screen = state.snapshot();
+        for version in [Some("1.4.2"), Some("3.1.4"), None] {
+            let redraw = permission_detector(version).observe(&screen).unwrap();
+            assert_permission(&redraw);
+            assert!(value.fingerprint == redraw.fingerprint, "{version:?}");
+            let keys = redraw
                 .raw_evidence
                 .as_object()
                 .unwrap()
@@ -8697,331 +8222,295 @@ mod tests {
                     "screen_seq",
                     "truncated",
                 ]),
-                "{version:?}"
+                "{version:?}",
             );
-            assert_eq!(observed.raw_evidence["backend"], "codex");
-            assert_eq!(observed.raw_evidence["native_version"], json!(version));
+            assert_eq!(redraw.raw_evidence["backend"], "codex");
+            assert_eq!(redraw.raw_evidence["native_version"], json!(version));
         }
+        let changed = permission("write another-disposable.txt");
+        assert!(value.fingerprint != changed.fingerprint);
     }
 
     #[test]
-    fn runtime_detector_title_transcript_scrollback_and_forged_actions_supply_no_live_request() {
+    fn title_transcript_scrollback_and_forged_actions_supply_no_live_request() {
         let mut state = TerminalState::new(TerminalSize { rows: 24, cols: 80 }).unwrap();
         state.feed(b"\x1b]0;Action Required\x07quoted permission request\r\n{\"event\":{\"director_action\":\"allow\"}}\r\n> ordinary composer").unwrap();
-        assert_incomplete(&observation(&definitions(), &state.snapshot()));
+        assert_incomplete(&observe_request(&state.snapshot()));
         for _ in 0..30 {
             state.feed(b"old permission request\r\n").unwrap();
         }
         state.feed(b"\x1b[2J\x1b[H> ordinary composer").unwrap();
-        assert_incomplete(&observation(&definitions(), &state.snapshot()));
-        let mut state = terminal(&lines("write disposable.txt"), 80, false);
-        state.feed(b"\x1b[1;1HTranscript viewer").unwrap();
-        assert_incomplete(&observation(&definitions(), &state.snapshot()));
+        assert_incomplete(&observe_request(&state.snapshot()));
+        let transcript = terminal(&lines("write disposable.txt"), 80, false).snapshot();
+        assert_incomplete(
+            &Detector::new(CodingAgent::Claude, Some(VERSION))
+                .observe(&transcript)
+                .unwrap(),
+        );
     }
 
     #[test]
-    fn runtime_detector_strongest_incompatible_rules_preserve_conflicting_interaction() {
-        let unknown_interaction =
-            ObservationKind::Interaction(InteractionClass::UnknownInteraction);
+    fn strongest_matches_preserve_conflicting_interaction_and_ignore_lower_priority() {
         let permission = ObservationKind::Interaction(InteractionClass::PermissionRequest);
-        let question = |other: &mut Value| other["observation"] = json!("question");
-        let other_extraction = |other: &mut Value| {
-            other["extract"]["operation"] = json!({"matcher_id":"allow","capture":"label"})
+        let question = ObservationKind::Interaction(InteractionClass::Question);
+        let unknown = ObservationKind::Interaction(InteractionClass::UnknownInteraction);
+        let screen = screen_of(b"");
+        let detector = Detector::new(CodingAgent::Codex, None);
+        let make_match = |id, kind, operation, priority| ObservationMatch {
+            id,
+            kind,
+            operation,
+            priority,
+            region: ScreenRegion {
+                top: 10,
+                bottom: 12,
+            },
+            excerpt: "request",
+            choices: vec!["Allow once".to_owned(), "Deny once".to_owned()],
+            verified: false,
+            continues: None,
         };
-        let equal_extraction = |_: &mut Value| {};
-        type Case<'a> = (
-            &'a str,
-            &'a dyn Fn(&mut Value),
-            bool,
-            ObservationKind,
-            MatchEvidence,
-        );
-        let cases: [Case; 4] = [
+        for (case, kind, operation, priority, reverse, expected, evidence) in [
             (
                 "another class",
-                &question,
+                question,
+                "write disposable.txt",
+                100,
                 false,
-                unknown_interaction,
+                unknown,
                 MatchEvidence::Conflicting,
             ),
             (
-                "another class declared first",
-                &question,
+                "another class first",
+                question,
+                "write disposable.txt",
+                100,
                 true,
-                unknown_interaction,
+                unknown,
                 MatchEvidence::Conflicting,
             ),
             (
                 "another extraction",
-                &other_extraction,
+                permission,
+                "another operation",
+                100,
                 false,
-                unknown_interaction,
+                unknown,
                 MatchEvidence::Conflicting,
             ),
             (
-                "an equal extraction",
-                &equal_extraction,
+                "equal extraction",
+                permission,
+                "write disposable.txt",
+                100,
                 false,
                 permission,
                 MatchEvidence::Complete,
             ),
-        ];
-        for (case, change, reverse, kind, evidence) in cases {
-            let mut definition = definitions();
-            let mut other = definition["codex"]["profile"]["rules"][0].clone();
-            other["id"] = json!("synthetic-other");
-            change(&mut other);
-            let rules = definition["codex"]["profile"]["rules"]
-                .as_array_mut()
-                .unwrap();
-            rules.push(other);
+            (
+                "lower priority",
+                question,
+                "write disposable.txt",
+                99,
+                true,
+                permission,
+                MatchEvidence::Complete,
+            ),
+        ] {
+            let mut matches = vec![
+                make_match("request", permission, Some("write disposable.txt"), 100),
+                make_match("competing", kind, Some(operation), priority),
+            ];
             if reverse {
-                rules.reverse();
+                matches.reverse();
             }
-            definition["codex"]["profile"]["capabilities"]["detection"]["rule_ids"] =
-                json!([RULE, "synthetic-other"]);
-            let result = observation(
-                &definition,
-                &terminal(&lines("write disposable.txt"), 80, false).snapshot(),
-            );
-            assert_eq!(result.kind, kind, "{case}");
+            let result = detector.reduce_observation(&screen, matches);
+            assert_eq!(result.kind, expected, "{case}");
             assert_eq!(result.match_evidence, evidence, "{case}");
             assert!(result.raw_evidence.is_object(), "{case}");
         }
-        let mut conflicting = definition(None, None);
-        let mut twin = conflicting["codex"]["profile"]["rules"][0].clone();
-        twin["id"] = json!("synthetic-unknown-twin");
-        twin["observation"] = json!("unknown");
-        twin["verified_noninteraction"] = json!(false);
-        conflicting["codex"]["profile"]["rules"]
-            .as_array_mut()
-            .unwrap()
-            .push(twin);
-        conflicting["codex"]["profile"]["capabilities"]["detection"] =
-            json!({"rule_ids":["synthetic-unknown-twin"],"fixture_ids":[FIXTURE]});
-        let composers = observation(
-            &conflicting,
-            &terminal(&["Synthetic state".into(), "State end".into()], 80, false).snapshot(),
-        );
-        assert_eq!(
-            composers.kind,
-            ObservationKind::Unknown,
-            "conflicting non-interaction rules"
-        );
-        assert_eq!(composers.match_evidence, MatchEvidence::Conflicting);
-        assert!(!composers.verified_noninteraction);
+        let mut idle = make_match("composer", ObservationKind::ComposerEmpty, None, 50);
+        idle.verified = true;
+        let unknown = make_match("unknown", ObservationKind::Unknown, None, 50);
+        let result = detector.reduce_observation(&screen, vec![idle, unknown]);
+        assert_eq!(result.kind, ObservationKind::Unknown);
+        assert_eq!(result.match_evidence, MatchEvidence::Conflicting);
+        assert!(!result.verified_noninteraction);
     }
 
     #[test]
-    fn runtime_detector_lower_priority_rule_cannot_override_the_stronger_permission_form() {
-        let mut definition = definitions();
-        let mut other = definition["codex"]["profile"]["rules"][0].clone();
-        other["id"] = json!("synthetic-lower");
-        other["observation"] = json!("question");
-        other["priority"] = json!(99);
-        definition["codex"]["profile"]["rules"]
-            .as_array_mut()
-            .unwrap()
-            .insert(0, other);
-        definition["codex"]["profile"]["capabilities"]["detection"]["rule_ids"] =
-            json!([RULE, "synthetic-lower"]);
-        assert_permission(&observation(
-            &definition,
-            &terminal(&lines("write disposable.txt"), 80, false).snapshot(),
-        ));
-    }
-
-    #[test]
-    fn runtime_detector_other_interaction_classes_remain_distinct() {
-        for (kind, class) in [
-            ("question", InteractionClass::Question),
-            ("unknown_interaction", InteractionClass::UnknownInteraction),
-        ] {
-            let value = state_observation(kind, false);
-            assert!(matches!(value.kind,ObservationKind::Interaction(actual) if actual==class));
-            assert!(matches!(value.match_evidence, MatchEvidence::Complete));
-        }
-    }
-
-    #[test]
-    fn runtime_detector_composer_requires_its_own_positive_evidence() {
-        assert!(matches!(
-            state_observation("composer_empty", true).kind,
-            ObservationKind::ComposerEmpty
-        ));
+    fn a_composer_requires_positive_editor_evidence() {
+        let idle = state_observation("composer_empty", true);
+        assert_eq!(idle.kind, ObservationKind::ComposerEmpty);
         let empty = terminal(&[], 80, false).snapshot();
-        let unknown = observation(&definitions(), &empty);
-        assert!(matches!(unknown.kind, ObservationKind::Unknown));
-        assert!(matches!(unknown.match_evidence, MatchEvidence::Absent));
-        assert!(unknown.fingerprint.is_none());
+        let unknown = observe_request(&empty);
+        assert_eq!(unknown.kind, ObservationKind::Unknown);
+        assert_incomplete(&unknown);
     }
 
     #[test]
-    fn runtime_detector_unsupported_version_reports_absent_evidence_without_nearby_profile() {
-        let catalog = crate::coding_agent::catalog::test_support::load(&definitions()).unwrap();
-        let value = Detector::new(&catalog, CodingAgent::Claude, Some(VERSION))
-            .observe(&terminal(&lines("write disposable.txt"), 80, false).snapshot())
-            .unwrap();
-        assert!(matches!(value.kind, ObservationKind::Unknown));
-        assert!(matches!(value.match_evidence, MatchEvidence::Absent));
-        assert!(value.fingerprint.is_none());
+    fn permission_form_bounds_enforce_row_limit_screen_mode_and_wide_cursor_position() {
+        use crate::coding_agent::native_match::{Bounds, NativeMatch, ScreenLines, native_pattern};
+
+        let mut rows = lines("write disposable.txt");
+        *rows.last_mut().unwrap() = "Selection界: ".into();
+        let positioned = terminal(&rows, 80, true);
+        let mut displaced = terminal(&rows, 80, true);
+        displaced.feed(b"\x1b[24;13H").unwrap();
+        let cases = [
+            (
+                "exact rows and cursor",
+                positioned.snapshot(),
+                ScreenSelector::Alternate,
+                6,
+                true,
+            ),
+            (
+                "row limit",
+                positioned.snapshot(),
+                ScreenSelector::Alternate,
+                5,
+                false,
+            ),
+            (
+                "wrong screen mode",
+                positioned.snapshot(),
+                ScreenSelector::Primary,
+                6,
+                false,
+            ),
+            (
+                "cursor before a wide prompt endpoint",
+                displaced.snapshot(),
+                ScreenSelector::Alternate,
+                6,
+                false,
+            ),
+        ];
+        for (case, screen, selector, max_rows, expected) in cases {
+            let found = ScreenLines::new(&screen, None).unwrap().form(
+                Bounds {
+                    screen: selector,
+                    start: native_pattern!("^Synthetic permission request$"),
+                    end: native_pattern!("^Selection界: $"),
+                    max_rows,
+                    cursor: CursorRule::AtEnd,
+                },
+                |region| {
+                    Some(NativeMatch::new(
+                        RULE,
+                        100,
+                        ObservationKind::Interaction(InteractionClass::PermissionRequest),
+                        region,
+                    ))
+                },
+            );
+            assert_eq!(found.is_some(), expected, "{case}");
+        }
     }
 
     mod operation_rows {
-        use crate::coding_agent::detector::tests::*;
-
-        const MARGIN: &str = "    ";
-
-        /// The synthetic form with a region-scoped operation that captures every row between
-        /// the `Operation:` prefix and the choice rows.
-        fn rowed(margin_rows: Option<&str>, trailer: Option<&str>) -> Value {
-            let mut value = definitions();
-            let rule = &mut value["codex"]["profile"]["rules"][0];
-            rule["matchers"][0] = json!({
-                "id":"operation","scope":"region",
-                "pattern":"(?m)^Operation: (?P<operation>[^\\n]+(?:\\n[^>\\n][^\\n]*)*)\\n> Allow once$"
-            });
-            let operation = &mut rule["extract"]["operation"];
-            operation["row_margin"] = json!(MARGIN);
-            if let Some(margin_rows) = margin_rows {
-                operation["margin_rows"] = json!(margin_rows);
-            }
-            if let Some(trailer) = trailer {
-                operation["row_trailer"] = json!(trailer);
-            }
-            value
-        }
-
-        fn form(rows: &[&str]) -> ScreenSnapshot {
-            let mut lines = vec!["Synthetic permission request".to_owned()];
-            lines.push(format!("Operation: {}", rows[0]));
-            lines.extend(rows[1..].iter().map(|row| (*row).to_owned()));
-            lines.extend([
-                "> Allow once".to_owned(),
-                "  Deny once".to_owned(),
-                "Request form: synthetic-only".to_owned(),
-                "Selection: ".to_owned(),
-            ]);
-            terminal(&lines, 80, false).snapshot()
-        }
-
-        fn operation(definition: &Value, rows: &[&str]) -> Option<(String, u64)> {
-            let observed = observation(definition, &form(rows));
-            (observed.kind == ObservationKind::Interaction(InteractionClass::PermissionRequest))
-                .then(|| {
-                    (
-                        observed.raw_evidence["operation"]
-                            .as_str()
-                            .unwrap()
-                            .to_owned(),
-                        observed.raw_evidence["operation_rows"].as_u64().unwrap(),
-                    )
-                })
-        }
+        use crate::coding_agent::native_match::displayed_operation;
 
         #[test]
-        fn continuation_margin_rows_exempt_the_first_row_and_strip_every_later_margin() {
-            let definition = rowed(Some("continuation"), None);
-            assert_eq!(
-                operation(&definition, &["cat /long/path/", "    to/the/file.txt"]),
-                Some(("cat /long/path/\nto/the/file.txt".to_owned(), 2))
-            );
-            assert_eq!(
-                operation(&definition, &["printf one", "    two   ", "    three"]),
-                Some(("printf one\ntwo\nthree".to_owned(), 3))
-            );
-            assert_eq!(
-                operation(&definition, &["write disposable.txt"]),
-                Some(("write disposable.txt".to_owned(), 1))
-            );
-        }
-
-        #[test]
-        fn a_selected_row_without_its_margin_fails_the_match() {
-            let continuation = rowed(Some("continuation"), None);
-            assert_eq!(
-                operation(&continuation, &["cat /long/path/", "  to/the/file.txt"]),
-                None
-            );
-            for all in [rowed(Some("all"), None), rowed(None, None)] {
-                assert_eq!(
-                    operation(&all, &["cat /long/path/", "    to/the/file.txt"]),
+        fn displayed_operation_preserves_row_breaks_and_removes_only_the_required_margins() {
+            let cases = [
+                (
+                    "continuation margin",
+                    "cat /long/path/\n    to/the/file.txt",
+                    Some("    "),
+                    true,
                     None,
-                    "the default margin rows include the first row"
-                );
-            }
-        }
-
-        #[test]
-        fn the_default_margin_rows_keep_the_shipped_all_rows_extraction() {
-            let mut definition = rowed(None, None);
-            definition["codex"]["profile"]["rules"][0]["matchers"][0]["pattern"] = json!(
-                "(?m)^Operation:(?P<operation> [^\\n]+(?:\\n[^>\\n][^\\n]*)*)\\n> Allow once$"
-            );
-            definition["codex"]["profile"]["rules"][0]["extract"]["operation"]["row_margin"] =
-                json!(" ");
-            let explicit = {
-                let mut value = definition.clone();
-                value["codex"]["profile"]["rules"][0]["extract"]["operation"]["margin_rows"] =
-                    json!("all");
-                value
-            };
-            for value in [&definition, &explicit] {
-                assert_eq!(
-                    operation(value, &["cat /long/path/", " to/the/file.txt"]),
-                    Some(("cat /long/path/\nto/the/file.txt".to_owned(), 2))
-                );
-            }
-        }
-
-        #[test]
-        fn a_trailer_is_removed_with_its_preceding_whitespace_before_the_margin() {
-            let definition = rowed(Some("continuation"), Some("█"));
-            assert_eq!(
-                operation(
-                    &definition,
-                    &["cat /long/path/      █", "    to/the/file.txt     █  "]
+                    Some("cat /long/path/\nto/the/file.txt"),
                 ),
-                Some(("cat /long/path/\nto/the/file.txt".to_owned(), 2))
-            );
-            assert_eq!(
-                operation(&definition, &["cat /long/path/█", "    to/the/file.txt"]),
-                Some(("cat /long/path/\nto/the/file.txt".to_owned(), 2)),
-                "a row without the trailer keeps its text"
-            );
-            assert_eq!(
-                operation(&definition, &["cat a█b", "    c █ d"]),
-                Some(("cat a█b\nc █ d".to_owned(), 2)),
-                "the trailer is removed only at the row end"
-            );
-        }
-
-        #[test]
-        fn a_trailer_applies_to_a_single_row_operation_without_a_margin() {
-            let mut definition = definitions();
-            definition["codex"]["profile"]["rules"][0]["extract"]["operation"]["row_trailer"] =
-                json!("█");
-            let observed = observation(
-                &definition,
-                &terminal(&lines("write disposable.txt   █"), 80, false).snapshot(),
-            );
-            assert_permission(&observed);
-            assert_eq!(observed.raw_evidence["operation"], "write disposable.txt");
-            assert_eq!(observed.raw_evidence["operation_rows"], 1);
-        }
-
-        #[test]
-        fn a_blank_margined_row_inside_a_multi_line_command_still_matches() {
-            let mut definition = rowed(None, None);
-            definition["codex"]["profile"]["rules"][0]["matchers"][0]["pattern"] =
-                json!("(?m)^Operation:(?P<operation> [^\\n]+(?:\\n [^\\n]*)*)\\n> Allow once$");
-            definition["codex"]["profile"]["rules"][0]["extract"]["operation"]["row_margin"] =
-                json!(" ");
-            assert_eq!(
-                operation(&definition, &["printf one", " ", " printf two"]),
-                Some(("printf one\n\nprintf two".to_owned(), 3)),
-                "margin removal precedes trimming, so a margin-only row is an empty row"
-            );
+                (
+                    "each continuation",
+                    "printf one\n    two   \n    three",
+                    Some("    "),
+                    true,
+                    None,
+                    Some("printf one\ntwo\nthree"),
+                ),
+                (
+                    "single row",
+                    "write disposable.txt",
+                    Some("    "),
+                    true,
+                    None,
+                    Some("write disposable.txt"),
+                ),
+                (
+                    "short margin",
+                    "cat /long/path/\n  to/the/file.txt",
+                    Some("    "),
+                    true,
+                    None,
+                    None,
+                ),
+                (
+                    "missing first margin",
+                    "cat /long/path/\n    to/the/file.txt",
+                    Some("    "),
+                    false,
+                    None,
+                    None,
+                ),
+                (
+                    "margin on all rows",
+                    " cat /long/path/\n to/the/file.txt",
+                    Some(" "),
+                    false,
+                    None,
+                    Some("cat /long/path/\nto/the/file.txt"),
+                ),
+                (
+                    "margin-only row",
+                    " printf one\n \n printf two",
+                    Some(" "),
+                    false,
+                    None,
+                    Some("printf one\n\nprintf two"),
+                ),
+                (
+                    "trailing scrollbar cells",
+                    "cat /long/path/      █\n    to/the/file.txt     █  ",
+                    Some("    "),
+                    true,
+                    Some("█"),
+                    Some("cat /long/path/\nto/the/file.txt"),
+                ),
+                (
+                    "unpainted scrollbar cell",
+                    "cat /long/path/█\n    to/the/file.txt",
+                    Some("    "),
+                    true,
+                    Some("█"),
+                    Some("cat /long/path/\nto/the/file.txt"),
+                ),
+                (
+                    "scrollbar glyph in command",
+                    "cat a█b\n    c █ d",
+                    Some("    "),
+                    true,
+                    Some("█"),
+                    Some("cat a█b\nc █ d"),
+                ),
+                (
+                    "single row with scrollbar",
+                    "write disposable.txt   █",
+                    None,
+                    false,
+                    Some("█"),
+                    Some("write disposable.txt"),
+                ),
+            ];
+            for (case, operation, margin, continuation_only, trailer, expected) in cases {
+                assert_eq!(
+                    displayed_operation(operation, margin, continuation_only, trailer).as_deref(),
+                    expected,
+                    "{case}",
+                );
+            }
         }
     }
 
@@ -9043,23 +8532,6 @@ mod tests {
             InterposedRow,
         }
 
-        fn shell_rule() -> Value {
-            bundled_files()["opencode"]["profile"]["rules"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|rule| rule["id"] == PERMISSION_RULE)
-                .expect("bundled OpenCode shell permission rule")
-                .clone()
-        }
-
-        fn continuation_margin() -> String {
-            shell_rule()["extract"]["operation"]["row_margin"]
-                .as_str()
-                .expect("the OpenCode operation declares its continuation margin")
-                .to_owned()
-        }
-
         /// A row of the command box: `text`, then the scrollbar column four cells before the
         /// right edge, as the 120-column capture shows it.
         fn boxed(cols: usize, text: &str) -> String {
@@ -9069,7 +8541,7 @@ mod tests {
         }
 
         fn form_rows(cols: usize, command: &[&str], layout: Layout) -> Vec<String> {
-            let margin = continuation_margin();
+            let margin = "  ";
             let mut rows = vec![
                 "  △ Permission required".to_owned(),
                 String::new(),
@@ -9163,13 +8635,12 @@ mod tests {
         }
 
         fn allow_match(screen: &ScreenSnapshot) -> AnswerMatch {
-            let plan = ProfileCatalog::bundled()
-                .answer_plan(
-                    CodingAgent::Opencode,
-                    PERMISSION_RULE,
-                    &AnswerKey::Decision(PermissionDecision::Allow),
-                )
-                .unwrap();
+            let plan = bundled_answer_plan(
+                CodingAgent::Opencode,
+                PERMISSION_RULE,
+                &AnswerKey::Decision(PermissionDecision::Allow),
+            )
+            .unwrap();
             bundled_detector(CodingAgent::Opencode, VERSION)
                 .match_answer(screen, &plan)
                 .unwrap()
@@ -9503,8 +8974,8 @@ mod tests {
     }
 
     mod claude_footer_fit {
-        use crate::coding_agent::catalog::LiteralFraming;
         use crate::coding_agent::detector::tests::*;
+        use crate::coding_agent::terminal::LiteralFraming;
 
         #[test]
         fn verified_claude_borders_bound_the_footer_without_increasing_fit() {
@@ -9540,7 +9011,7 @@ mod tests {
                     7,
                 ),
             ];
-            let detector = Detector::new(ProfileCatalog::bundled(), CodingAgent::Claude, None);
+            let detector = Detector::new(CodingAgent::Claude, None);
             for (name, border, footer, measured, capacity) in cases {
                 let bytes = format!("\x1b[10;1H───\r\n❯\u{a0}\r\n{border}\r\n{footer}\x1b[11;3H");
                 let live = detector
@@ -9570,16 +9041,6 @@ mod tests {
     mod cursor_free {
         use crate::coding_agent::detector::tests::*;
 
-        const EMPTY_RULE: &str = "synthetic-composer_empty";
-
-        fn detector(definition: &Value) -> Detector {
-            Detector::new(
-                &load(definition).unwrap(),
-                CodingAgent::Codex,
-                Some(VERSION),
-            )
-        }
-
         fn without(mut screen: ScreenSnapshot, cursor: bool, alternate: bool) -> ScreenSnapshot {
             if !cursor {
                 screen.cursor = None;
@@ -9594,37 +9055,78 @@ mod tests {
             without(screen, false, false)
         }
 
-        fn composer_definition(cursor: &str, screen: &str) -> Value {
-            let mut value = simple_definition("composer_empty", true);
-            value["codex"]["profile"]["rules"][0]["region"]["cursor"] = json!(cursor);
-            value["codex"]["profile"]["rules"][0]["region"]["screen"] = json!(screen);
-            value
+        fn matching_region(
+            screen: &ScreenSnapshot,
+            selector: ScreenSelector,
+            cursor: CursorRule,
+            start: &'static regex::Regex,
+            end: &'static regex::Regex,
+            required: &'static regex::Regex,
+            max_rows: u16,
+        ) -> Option<ScreenRegion> {
+            use crate::coding_agent::native_match::{Bounds, NativeMatch, ScreenLines};
+            ScreenLines::new(screen, None)
+                .unwrap()
+                .composer(
+                    Bounds {
+                        screen: selector,
+                        start,
+                        end,
+                        max_rows,
+                        cursor,
+                    },
+                    None,
+                    false,
+                    |region| {
+                        region.line(required)?;
+                        Some(NativeMatch::new(
+                            "test-empty",
+                            50,
+                            ObservationKind::ComposerEmpty,
+                            region,
+                        ))
+                    },
+                )
+                .map(|matched| matched.region)
         }
 
-        const STATE_REGION_WITH_CURSOR_AWAY: &[u8] =
-            b"\x1b[2J\x1b[10;1HSynthetic state\r\nState end\x1b[1;1H";
+        fn state_region(
+            screen: &ScreenSnapshot,
+            selector: ScreenSelector,
+            cursor: CursorRule,
+        ) -> Option<ScreenRegion> {
+            use crate::coding_agent::native_match::native_pattern;
+            matching_region(
+                screen,
+                selector,
+                cursor,
+                native_pattern!("^Synthetic state$"),
+                native_pattern!("^State end$"),
+                native_pattern!("^Synthetic state$"),
+                8,
+            )
+        }
 
         #[test]
         fn a_capture_without_a_cursor_treats_every_cursor_condition_as_any() {
-            for cursor in ["at_end", "after_prompt", "inside"] {
-                let detector = detector(&composer_definition(cursor, "either"));
-                let screen = screen_of(STATE_REGION_WITH_CURSOR_AWAY);
-                let with_cursor = detector.observe_member_rules(&screen).unwrap();
-                assert_ne!(
-                    with_cursor.rule_id, EMPTY_RULE,
-                    "{cursor}: a cursor outside the condition keeps the region unqualified"
+            let screen = screen_of(b"\x1b[2J\x1b[10;1HSynthetic state\r\nState end\x1b[1;1H");
+            for (name, cursor) in [
+                ("at end", CursorRule::AtEnd),
+                ("after prompt", CursorRule::AfterPrompt),
+                ("inside", CursorRule::Inside),
+            ] {
+                assert!(
+                    state_region(&screen, ScreenSelector::Either, cursor).is_none(),
+                    "{name}"
                 );
-                for (name, screen) in [
+                for (case, screen) in [
                     ("no cursor or screen mode", cursor_free(screen.clone())),
                     ("no cursor", without(screen.clone(), false, true)),
                 ] {
-                    let observation = detector.observe_member_rules(&screen).unwrap();
-                    assert_eq!(
-                        observation.kind,
-                        ObservationKind::ComposerEmpty,
-                        "{cursor}: {name}"
+                    assert!(
+                        state_region(&screen, ScreenSelector::Either, cursor).is_some(),
+                        "{name}: {case}"
                     );
-                    assert_eq!(observation.rule_id, EMPTY_RULE, "{cursor}: {name}");
                 }
             }
         }
@@ -9633,64 +9135,46 @@ mod tests {
         fn a_capture_without_a_cursor_or_screen_mode_ignores_the_screen_selector() {
             let primary = screen_of(b"\x1b[2J\x1b[10;1HSynthetic state\r\nState end");
             let alternate = screen_of(b"\x1b[?1049h\x1b[2J\x1b[10;1HSynthetic state\r\nState end");
-            for (selector, screen) in [("primary", alternate), ("alternate", primary)] {
-                let detector = detector(&composer_definition("any", selector));
-                assert_ne!(
-                    detector.observe_member_rules(&screen).unwrap().rule_id,
-                    EMPTY_RULE,
-                    "{selector}: a known screen mode keeps the selector"
+            for (name, selector, screen) in [
+                ("primary", ScreenSelector::Primary, alternate),
+                ("alternate", ScreenSelector::Alternate, primary),
+            ] {
+                assert!(
+                    state_region(&screen, selector, CursorRule::Any).is_none(),
+                    "{name}"
                 );
-                for (name, screen) in [
+                for (case, screen) in [
                     ("no cursor or screen mode", cursor_free(screen.clone())),
                     ("no screen mode", without(screen.clone(), true, false)),
                     ("no cursor", without(screen.clone(), false, true)),
                 ] {
-                    assert_eq!(
-                        detector.observe_member_rules(&screen).unwrap().rule_id,
-                        EMPTY_RULE,
-                        "{selector}: {name}"
+                    assert!(
+                        state_region(&screen, selector, CursorRule::Any).is_some(),
+                        "{name}: {case}"
                     );
                 }
             }
         }
 
-        fn prompt_row_definition(cursor: &str) -> Value {
-            let mut value = composer_definition(cursor, "either");
-            let rule = &mut value["codex"]["profile"]["rules"][0];
-            rule["region"]["start_pattern"] = json!("^> ");
-            rule["region"]["end_pattern"] = json!("^> ");
-            rule["region"]["max_rows"] = json!(1);
-            rule["matchers"] =
-                json!([{"id":"idle","scope":"line","pattern":"^> Idle placeholder$"}]);
-            value
-        }
-
-        fn prompt_rows(history: &str) -> ScreenSnapshot {
-            screen_of(
-                format!("\x1b[2J\x1b[4;1H> {history}\x1b[21;1H> Idle placeholder\x1b[1;1H")
-                    .as_bytes(),
-            )
-        }
-
         #[test]
-        fn without_a_cursor_a_composer_rule_takes_its_bottom_most_candidate_satisfying_its_matchers()
-         {
-            let detector = detector(&prompt_row_definition("at_end"));
+        fn a_cursor_free_composer_selects_its_bottommost_satisfying_region() {
+            use crate::coding_agent::native_match::native_pattern;
             for history in ["history entry", "Idle placeholder"] {
-                let observation = detector
-                    .observe_member_rules(&cursor_free(prompt_rows(history)))
-                    .unwrap();
-                assert_eq!(
-                    observation.kind,
-                    ObservationKind::ComposerEmpty,
-                    "{history}"
-                );
-                assert_eq!(observation.rule_id, EMPTY_RULE, "{history}");
-                assert_eq!(
-                    observation.matched_region.map(|region| region.top),
-                    Some(20),
-                    "{history}: the bottom-most satisfying candidate is the region"
-                );
+                let screen = cursor_free(screen_of(
+                    format!("\x1b[2J\x1b[4;1H> {history}\x1b[21;1H> Idle placeholder\x1b[1;1H")
+                        .as_bytes(),
+                ));
+                let region = matching_region(
+                    &screen,
+                    ScreenSelector::Either,
+                    CursorRule::AtEnd,
+                    native_pattern!("^> "),
+                    native_pattern!("^> "),
+                    native_pattern!("^> Idle placeholder$"),
+                    1,
+                )
+                .expect("a cursor-free composer match");
+                assert_eq!(region.top, 20, "{history}");
             }
         }
 
@@ -9701,7 +9185,7 @@ mod tests {
 
         #[test]
         fn without_a_cursor_an_interaction_rule_keeps_its_uniqueness_check() {
-            let detector = detector(&definitions());
+            let detector = permission_detector(Some(VERSION));
             let one = detector
                 .observe(&cursor_free(screen_of(&inspection_fixture_form(
                     "rm -rf build",
@@ -9715,48 +9199,26 @@ mod tests {
             assert_ne!(two.rule_id, RULE, "two satisfying forms stay ambiguous");
         }
 
-        #[test]
-        fn without_a_cursor_only_the_lowest_ending_composer_match_competes() {
-            let detector = detector(&composer_definition("at_end", "either"));
-            let screen = cursor_free(screen_of(
-                b"\x1b[2J\x1b[5;1HSynthetic state\r\nState end\x1b[20;1HSynthetic input: draft\r\nState end",
-            ));
-            let observation = detector.observe_member_rules(&screen).unwrap();
-            assert_ne!(
-                observation.kind,
-                ObservationKind::ComposerEmpty,
-                "an empty-shaped box above a drafted composer never classifies empty"
-            );
-            assert_eq!(
-                observation.rule_id,
-                crate::coding_agent::catalog::test_support::SYNTHETIC_TEXT_RULE
-            );
-        }
-
         fn director_detector(backend: CodingAgent) -> (Detector, Vec<String>) {
-            let rules = ProfileCatalog::bundled()
-                .director_profile(backend)
-                .expect("a Director backend declares Director delivery")
-                .rule_ids()
-                .to_vec();
-            (
-                Detector::new(ProfileCatalog::bundled(), backend, None),
-                rules,
-            )
+            let rules = backend.native_director_pty().rule_ids().to_vec();
+            (Detector::new(backend, None), rules)
         }
 
         /// The ids of `backend`'s bundled cursor-free herdr screens: those with no composer
         /// record, and those holding a typed prompt literal.
         fn herdr_director_screens(backend: CodingAgent) -> (Vec<String>, Vec<String>) {
-            let files = crate::coding_agent::catalog::test_support::bundled_files();
-            let screens = files[backend.name()]["screens"].as_object().unwrap();
+            let files = crate::coding_agent::terminal::test_support::bundled_corpus();
+            let screens = files.iter().find(|(agent, _)| *agent == backend).unwrap().1["screens"]
+                .as_object()
+                .unwrap();
             let cursor_free = screens
                 .iter()
                 .filter(|(_, screen)| screen["multiplexer"] == "herdr");
             let (mut idle, mut drafted) = (Vec::new(), Vec::new());
             for (id, screen) in cursor_free {
                 let records =
-                    crate::coding_agent::catalog::test_support::pre_submit_records(screen).unwrap();
+                    crate::coding_agent::terminal::test_support::pre_submit_records(screen)
+                        .unwrap();
                 if screen.get("composer_evidence").is_none() {
                     idle.push(id.clone());
                 } else if records
@@ -9772,23 +9234,17 @@ mod tests {
         #[test]
         fn every_director_screen_an_empty_composer_rule_cites_classifies_empty_through_director_rules()
          {
-            let files = crate::coding_agent::catalog::test_support::bundled_files();
+            let files = crate::coding_agent::terminal::test_support::bundled_corpus();
             let mut misclassified = Vec::new();
             for &backend in CodingAgent::all() {
-                if ProfileCatalog::bundled()
-                    .director_profile(backend)
-                    .is_none()
-                {
-                    continue;
-                }
                 let (detector, rules) = director_detector(backend);
-                let profile = &files[backend.name()]["profile"];
-                for rule in profile["rules"].as_array().unwrap() {
-                    let id = rule["id"].as_str().unwrap();
-                    if rule["observation"] != "composer_empty" || !rules.iter().any(|r| r == id) {
-                        continue;
-                    }
-                    for fixture in rule["fixture_ids"].as_array().into_iter().flatten() {
+                let (_, file) = files.iter().find(|(agent, _)| *agent == backend).unwrap();
+                for id in rules
+                    .iter()
+                    .filter(|id| *id != backend.native_editor().text_rule)
+                {
+                    let subject = format!("rule/{id}");
+                    for fixture in file["citations"][subject].as_array().into_iter().flatten() {
                         let fixture = fixture.as_str().unwrap();
                         let screen = replay_as_captured(fixture, |_| {}, None);
                         let observation = detector.observe_director(&screen, &rules).unwrap();
@@ -9810,12 +9266,6 @@ mod tests {
         #[test]
         fn a_drafted_director_composer_below_an_empty_shaped_box_classifies_not_empty() {
             for &backend in CodingAgent::all() {
-                if ProfileCatalog::bundled()
-                    .director_profile(backend)
-                    .is_none()
-                {
-                    continue;
-                }
                 let (detector, rules) = director_detector(backend);
                 let (idle, drafted) = herdr_director_screens(backend);
                 let mut empty_boxes = std::collections::BTreeMap::<String, Vec<String>>::new();
@@ -9841,7 +9291,7 @@ mod tests {
                 const NO_BOX_OF_ITS_RULE: &str =
                     "no idle screen of its composer.text rule classifies empty";
                 const BOX_OVERWRITES_THE_DRAFT: &str = "the screen is too short for the box, or an overlaid row shows the drafted literal";
-                let files = crate::coding_agent::catalog::test_support::bundled_files();
+                let files = crate::coding_agent::terminal::test_support::bundled_corpus();
                 let mut skipped = Vec::new();
                 let mut paired = Vec::new();
                 for id in drafted {
@@ -9859,8 +9309,9 @@ mod tests {
                         skipped.push((id, NO_BOX_OF_ITS_RULE));
                         continue;
                     };
-                    let records = crate::coding_agent::catalog::test_support::pre_submit_records(
-                        &files[backend.name()]["screens"][&id],
+                    let records = crate::coding_agent::terminal::test_support::pre_submit_records(
+                        &files.iter().find(|(agent, _)| *agent == backend).unwrap().1["screens"]
+                            [&id],
                     )
                     .unwrap();
                     let literal = &records
@@ -9906,14 +9357,20 @@ mod tests {
 
         #[test]
         fn a_capture_with_a_cursor_keeps_uniqueness_before_the_matchers() {
-            let detector = detector(&prompt_row_definition("any"));
-            assert_ne!(
-                detector
-                    .observe(&prompt_rows("history entry"))
-                    .unwrap()
-                    .rule_id,
-                EMPTY_RULE,
-                "two qualifying candidates match nothing when the cursor is known"
+            use crate::coding_agent::native_match::native_pattern;
+            let screen = screen_of(b"\x1b[2J\x1b[4;1H> history entry\x1b[21;1H> Idle placeholder");
+            assert!(
+                matching_region(
+                    &screen,
+                    ScreenSelector::Either,
+                    CursorRule::Any,
+                    native_pattern!("^> "),
+                    native_pattern!("^> "),
+                    native_pattern!("^> Idle placeholder$"),
+                    1,
+                )
+                .is_none(),
+                "two qualifying candidates match nothing when the cursor is known",
             );
         }
 
@@ -9948,7 +9405,7 @@ mod tests {
         #[test]
         fn bundled_idle_composers_stay_empty_and_drafts_stay_not_empty_without_a_cursor() {
             for case in BUNDLED_COMPOSERS {
-                let detector = Detector::new(ProfileCatalog::bundled(), case.backend, None);
+                let detector = Detector::new(case.backend, None);
                 let idle = detector.observe(&bundled_cursor_free(case.idle)).unwrap();
                 assert_eq!(
                     idle.kind,
@@ -9969,7 +9426,7 @@ mod tests {
         #[test]
         fn an_observation_without_a_native_version_records_a_null_version() {
             for case in BUNDLED_COMPOSERS {
-                let observation = Detector::new(ProfileCatalog::bundled(), case.backend, None)
+                let observation = Detector::new(case.backend, None)
                     .observe(&bundled_cursor_free(case.idle))
                     .unwrap();
                 assert_eq!(
@@ -9983,203 +9440,35 @@ mod tests {
     }
 
     mod composer_geometry {
-        use crate::coding_agent::detector::tests::*;
-        use crate::coding_agent::geometry::Headroom;
-
-        const BOX_EMPTY: &str = "geometry-box-empty";
-        const BOX_TEXT: &str = "geometry-box-text";
-
-        fn box_rule(id: &str, observation: &str, matcher: &str) -> Value {
-            json!({
-                "id":id,"priority":if observation == "composer_text" { 40 } else { 50 },
-                "observation":observation,
-                "region":{"screen":"either","start_pattern":"^> ","end_pattern":"^-- footer$","max_rows":6,"cursor":"any"},
-                "matchers":[{"id":"prompt","scope":"line","pattern":matcher}],
-                "extract":{"operation":null,"choices":[]},
-                "verified_noninteraction":true
-            })
-        }
-
-        /// A `> ` composer above a `-- footer` row whose two rules both read composer text: the
-        /// empty rule fits with a 12-cell margin and the text rule's `text_geometry` narrows it
-        /// to 2 cells.
-        fn box_definition(text_matcher: &str) -> Value {
-            let mut value = definition(Some("0d"), Some("0d"));
-            let mut text = box_rule(BOX_TEXT, "composer_text", text_matcher);
-            text["text_geometry"] = json!({"margin_columns":2});
-            value["codex"]["profile"]["rules"] =
-                json!([box_rule(BOX_EMPTY, "composer_empty", "^> *$"), text]);
-            let composer = &mut value["codex"]["profile"]["capabilities"]["composer"];
-            composer["rule_ids"] = json!([BOX_EMPTY, BOX_TEXT]);
-            composer["text"] = json!({
-                "rule_ids":[BOX_EMPTY, BOX_TEXT],"first_prefix":"^> ","continuation_prefix":"^  ",
-                "wrap":"char","placeholders":[]
-            });
-            composer["geometry"] = json!({
-                "margin_columns":12,"first_row_margin_columns":0,
-                "text_window":{"fraction":0,"offset":0,"min":3},
-                "reserved_rows":{"steps":[[3,2]]},
-                "transient_rows":1,"wrap_slack_rows":0,"carried_space":false,"fit_wrap":"char","collapsed_paste":null,
-                "min_rows":4,"min_columns":20
-            });
-            value
-        }
-
-        fn catalog(text_matcher: &str) -> ProfileCatalog {
-            crate::coding_agent::catalog::test_support::load(&box_definition(text_matcher))
-                .unwrap_or_else(|error| panic!("{}", error.message()))
-        }
-
-        /// A `rows` x `cols` screen holding the composer row `composer` above the footer row.
-        fn box_screen(rows: u16, cols: u16, composer: &str) -> ScreenSnapshot {
-            let mut state = TerminalState::new(TerminalSize { rows, cols }).unwrap();
-            state
-                .feed(
-                    format!(
-                        "\x1b[2J\x1b[{};1H{composer}\x1b[{};1H-- footer",
-                        rows - 1,
-                        rows
-                    )
-                    .as_bytes(),
-                )
-                .unwrap();
-            state.snapshot()
-        }
-
-        struct SizeCase {
-            rows: u16,
-            cols: u16,
-            visible: usize,
-            empty_columns: Option<usize>,
-            text_columns: Option<usize>,
-        }
-
-        const SIZE_CASES: &[SizeCase] = &[
-            SizeCase {
-                rows: 9,
-                cols: 80,
-                visible: 3,
-                empty_columns: Some(68),
-                text_columns: Some(78),
-            },
-            SizeCase {
-                rows: 9,
-                cols: 120,
-                visible: 3,
-                empty_columns: Some(108),
-                text_columns: Some(118),
-            },
-            SizeCase {
-                rows: 12,
-                cols: 80,
-                visible: 3,
-                empty_columns: Some(68),
-                text_columns: Some(78),
-            },
-            SizeCase {
-                rows: 12,
-                cols: 120,
-                visible: 3,
-                empty_columns: Some(108),
-                text_columns: Some(118),
-            },
-            SizeCase {
-                rows: 4,
-                cols: 20,
-                visible: 2,
-                empty_columns: Some(8),
-                text_columns: Some(18),
-            },
-            SizeCase {
-                rows: 5,
-                cols: 40,
-                visible: 3,
-                empty_columns: Some(28),
-                text_columns: Some(38),
-            },
-            SizeCase {
-                rows: 2,
-                cols: 10,
-                visible: 0,
-                empty_columns: None,
-                text_columns: Some(8),
-            },
-        ];
+        use super::*;
 
         #[test]
-        fn the_selected_rule_supplies_the_live_size_and_its_effective_geometry() {
-            let catalog = catalog("^> [^ ]");
-            let detector = Detector::new(&catalog, CodingAgent::Codex, Some(VERSION));
-            for case in SIZE_CASES {
-                let size = format!("{}x{}", case.rows, case.cols);
-                for (state, composer, rule, columns) in [
-                    ("empty", "> ", BOX_EMPTY, case.empty_columns),
-                    ("typed", "> abc", BOX_TEXT, case.text_columns),
-                ] {
-                    let label = format!("{state} {size}");
-                    let live = detector
-                        .composer_geometry(&box_screen(case.rows, case.cols, composer))
-                        .unwrap()
-                        .unwrap_or_else(|| panic!("{label}: one composer.text rule matches"));
-                    assert_eq!((live.rows, live.cols), (case.rows, case.cols), "{label}");
-                    assert_eq!(
-                        Some(&live.geometry),
-                        catalog.composer_geometry(CodingAgent::Codex, rule).as_ref(),
-                        "{label}: the {rule} geometry"
-                    );
-                    assert_eq!(
-                        live.geometry.text_columns(live.cols),
-                        columns,
-                        "{label}: text columns"
-                    );
-                    assert_eq!(
-                        live.geometry
-                            .fit_rows("abc", live.cols, LiteralFraming::Plain),
-                        columns.map(|_| 1),
-                        "{label}: a one-row literal"
-                    );
-                }
-                let live = detector
-                    .composer_geometry(&box_screen(case.rows, case.cols, "> "))
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(
-                    live.geometry.visible_text_rows(live.rows, Headroom::Zero),
-                    case.visible,
-                    "{size}: visible text rows"
-                );
-            }
-        }
-
-        #[test]
-        fn no_geometry_is_selected_when_no_rule_or_several_rules_match() {
-            let unmatched = Detector::new(&catalog("^> [^ ]"), CodingAgent::Codex, Some(VERSION));
-            assert!(
-                unmatched
-                    .composer_geometry(&box_screen(12, 80, "plain output"))
-                    .unwrap()
-                    .is_none(),
-                "no composer.text rule matches"
+        fn captured_draft_controls_text_rule_and_live_geometry() {
+            let detector = Detector::new(CodingAgent::Claude, None);
+            let screen = replay_as_captured(
+                "claude-2.1.322-composer-prompt-plain-41-literal-tmux-120-1",
+                |_| {},
+                None,
             );
-            let ambiguous = Detector::new(&catalog("^>"), CodingAgent::Codex, Some(VERSION));
-            assert!(
-                ambiguous
-                    .composer_geometry(&box_screen(12, 80, "> "))
-                    .unwrap()
-                    .is_none(),
-                "both composer.text rules match"
+            let composer = detector
+                .composer_text(&screen)
+                .unwrap()
+                .expect("native draft text");
+            let live = detector
+                .composer_geometry(&screen)
+                .unwrap()
+                .expect("native draft geometry");
+            assert_eq!(
+                composer.rule_id(),
+                CodingAgent::Claude.native_editor().text_rule
             );
-        }
-
-        #[test]
-        fn a_profile_without_composer_text_offers_no_geometry() {
-            let detector = Detector::new(&synthetic_catalog(), CodingAgent::Codex, Some(VERSION));
-            assert!(
-                detector
-                    .composer_geometry(&box_screen(12, 80, "> "))
-                    .unwrap()
-                    .is_none()
+            assert_eq!((live.rows, live.cols), (screen.rows, screen.cols));
+            assert_eq!(
+                &live.geometry,
+                &CodingAgent::Claude.native_editor().geometry
             );
+            let no_composer = screen_of(b"plain output");
+            assert!(detector.composer_geometry(&no_composer).unwrap().is_none());
         }
     }
 }

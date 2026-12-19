@@ -413,7 +413,7 @@ impl ShutdownHost for LiveShutdown<'_> {
 
 pub(crate) struct RunnerDependencies {
     #[cfg(test)]
-    pub(crate) catalog: &'static crate::coding_agent::ProfileCatalog,
+    pub(crate) behavior: Option<crate::coding_agent::test_support::BehaviorOverride>,
     pub(crate) clock: Arc<dyn crate::time::Clock>,
     pub(crate) diagnostics: crate::runtime::diagnostics::RunnerDiagnostics,
     #[cfg(test)]
@@ -437,7 +437,7 @@ pub(crate) fn run(settings: &Settings, descriptor_path: &Path) -> Result<i32> {
         descriptor_path,
         RunnerDependencies {
             #[cfg(test)]
-            catalog: crate::coding_agent::ProfileCatalog::bundled(),
+            behavior: None,
             clock: Arc::new(crate::time::SystemClock),
             diagnostics: crate::runtime::diagnostics::RunnerDiagnostics::default(),
             #[cfg(test)]
@@ -466,10 +466,6 @@ pub(crate) fn run_service(
     let mut services = services;
     let clock = services.clock.clone();
     let shutdown_deadlines = || ShutdownDeadlines::starting_now(clock.as_ref());
-    #[cfg(not(test))]
-    let catalog = crate::coding_agent::ProfileCatalog::bundled();
-    #[cfg(test)]
-    let catalog = services.catalog;
 
     let mut conn = crate::db::connect(&settings.database_url)?;
     crate::db::classify_selected_schema(&conn, &settings.database_url).require_current()?;
@@ -525,7 +521,12 @@ pub(crate) fn run_service(
         },
         clock.clone(),
     )?;
-    InputCoordinator::configure_transport(catalog, &run, &mut transport)?;
+    InputCoordinator::configure_transport(
+        #[cfg(test)]
+        services.behavior.as_ref(),
+        &run,
+        &mut transport,
+    )?;
     let listener = UnixListener::bind(&artifacts.paths.control_socket).map_err(|cause| {
         error(format!(
             "cannot bind private runtime control socket: {cause}"
@@ -537,7 +538,11 @@ pub(crate) fn run_service(
     )
     .map_err(io_error)?;
     listener.set_nonblocking(true).map_err(io_error)?;
-    let mut controller = ObservationController::new(&run, catalog)?;
+    let mut controller = ObservationController::new(
+        &run,
+        #[cfg(test)]
+        services.behavior.as_ref(),
+    )?;
     controller.share_diagnostics(services.diagnostics.clone());
     #[cfg(test)]
     if let Some(hooks) = services.observation_hooks.take() {
@@ -583,7 +588,8 @@ pub(crate) fn run_service(
         listener: &listener,
         terminate: &terminate,
         resize: &resize,
-        catalog,
+        #[cfg(test)]
+        behavior: services.behavior.take(),
         clock: clock.clone(),
         #[cfg(test)]
         capture: services.capture.take(),
@@ -741,7 +747,8 @@ struct RunnerLoop<'a> {
     listener: &'a UnixListener,
     terminate: &'a AtomicBool,
     resize: &'a AtomicBool,
-    catalog: &'static crate::coding_agent::ProfileCatalog,
+    #[cfg(test)]
+    behavior: Option<crate::coding_agent::test_support::BehaviorOverride>,
     clock: Arc<dyn crate::time::Clock>,
     #[cfg(test)]
     capture: Option<crate::runtime::observation::native_capture::NativeCapturePort>,
@@ -1028,7 +1035,8 @@ impl RunnerLoop<'_> {
             &self.run,
             self.lock.clone(),
             InputServices {
-                catalog: self.catalog.clone(),
+                #[cfg(test)]
+                behavior: self.behavior.clone(),
                 token_source: Box::new(SystemRequestTokens),
                 clock: self.clock.clone(),
                 #[cfg(test)]
@@ -1681,7 +1689,94 @@ pub(crate) mod test_support {
     pub(crate) const DESCRIPTOR_ENV: &str = "CAFLEET_REVIEW_RUNNER_DESCRIPTOR";
     pub(crate) const SERVICES_ENV: &str = "CAFLEET_REVIEW_TEST_SERVICES";
     pub(crate) const DATABASE_ENV: &str = "CAFLEET_REVIEW_RUNNER_DATABASE_URL";
+    use crate::coding_agent::test_support::{
+        BehaviorOverride, ComposerCase, PermissionScenario, PlainLimitCase, SYNTHETIC_VERSION,
+    };
+
     pub(super) const HEALTH_SNAPSHOTS: &str = "health-snapshot-count";
+
+    #[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub(crate) enum ServiceScenario {
+        Input,
+        LimitedInput(TypedInputLimit),
+        DetectingInput,
+        Observation,
+        Inspection,
+    }
+
+    #[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
+    pub(crate) struct TypedInputLimit {
+        pub(crate) framing: InputFraming,
+        pub(crate) limit: PlainLimitCase,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub(crate) enum InputFraming {
+        Plain,
+        BracketedPaste,
+    }
+
+    impl ServiceScenario {
+        fn behavior(self) -> BehaviorOverride {
+            let (permission, composer) = match self {
+                Self::Input => (None, Some(ComposerCase::default())),
+                Self::LimitedInput(config) => {
+                    let mut composer = ComposerCase::default();
+                    let framing = match config.framing {
+                        InputFraming::Plain => crate::coding_agent::terminal::LiteralFraming::Plain,
+                        InputFraming::BracketedPaste => {
+                            crate::coding_agent::terminal::LiteralFraming::BracketedPaste
+                        }
+                    };
+                    for plan in [composer.prompt.as_mut(), composer.exec.as_mut()] {
+                        let plan = plan.expect("each default operation has a submission plan");
+                        plan.framing = framing;
+                        plan.plain_limit = Some(config.limit);
+                    }
+                    (None, Some(composer))
+                }
+                Self::DetectingInput => (
+                    Some(PermissionScenario::RequestOnly),
+                    Some(ComposerCase::default()),
+                ),
+                Self::Observation => (Some(PermissionScenario::RequestOnly), None),
+                Self::Inspection => (Some(PermissionScenario::Inspection), None),
+            };
+            BehaviorOverride {
+                permission,
+                composer,
+            }
+        }
+    }
+
+    #[derive(serde::Deserialize, serde::Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct ServiceConfiguration {
+        pub(crate) scenario: ServiceScenario,
+        pub(crate) input_stage_settle_ms: Option<u64>,
+        pub(crate) seed_diagnostics: Option<u64>,
+        pub(crate) observation_fault: Option<injected_failures::DetectorFault>,
+    }
+
+    impl ServiceConfiguration {
+        pub(crate) fn new(scenario: ServiceScenario) -> Self {
+            Self {
+                scenario,
+                input_stage_settle_ms: None,
+                seed_diagnostics: None,
+                observation_fault: None,
+            }
+        }
+
+        fn write(&self, fixture: &Fixture) {
+            observation_services::private_write(
+                &fixture._dir.path().join("observation-services.json"),
+                &serde_json::to_vec(self).unwrap(),
+            );
+        }
+    }
     pub(crate) fn wire_frame(value: &Value) -> Vec<u8> {
         let body = serde_json::to_vec(value).unwrap();
         assert!(body.len() <= 65536);
@@ -2466,37 +2561,20 @@ pub(crate) mod test_support {
             fixture: &mut Fixture,
             spec: &mut SpawnSpec,
             until: Instant,
-            detecting: bool,
-            configure_catalog: impl FnOnce(&mut Value),
+            scenario: ServiceScenario,
         ) {
-            use crate::coding_agent::catalog::test_support as catalog;
             use std::os::unix::fs::DirBuilderExt;
 
             std::fs::DirBuilder::new()
                 .mode(0o700)
                 .create(fixture._dir.path().join(PANIC_DIRECTORY))
                 .unwrap();
-            let mut definitions = catalog::definition(Some("0d"), Some("0d"));
-            let coverage = if detecting {
-                let mut permissions = catalog::synthetic_definitions();
-                let profile = &mut definitions["codex"]["profile"];
-                let detection = &mut permissions["codex"]["profile"];
-                profile["rules"]
-                    .as_array_mut()
-                    .unwrap()
-                    .append(detection["rules"].as_array_mut().unwrap());
-                profile["capabilities"]["detection"] =
-                    detection["capabilities"]["detection"].take();
-                "tested"
-            } else {
-                "unknown"
-            };
-            configure_catalog(&mut definitions);
+            let coverage = scenario.behavior().detection_coverage().as_str();
             fixture
                 .conn
                 .execute(
                     "UPDATE member_runs SET native_version=?2,coverage=?3 WHERE run_id=?1",
-                    rusqlite::params![fixture.run.run_id, catalog::VERSION, coverage],
+                    rusqlite::params![fixture.run.run_id, SYNTHETIC_VERSION, coverage],
                 )
                 .unwrap();
             fixture.run = storage::get_run(&fixture.conn, fixture.run.run_id).unwrap();
@@ -2518,11 +2596,11 @@ pub(crate) mod test_support {
             ];
             spec.environment
                 .push((NATIVE_ENV.into(), config.to_str().unwrap().into()));
-            private_write(
-                &fixture._dir.path().join("observation-services.json"),
-                &serde_json::to_vec(&json!({"catalog":definitions,"input_stage_settle_ms":0}))
-                    .unwrap(),
-            );
+            ServiceConfiguration {
+                input_stage_settle_ms: Some(0),
+                ..ServiceConfiguration::new(scenario)
+            }
+            .write(fixture);
         }
 
         pub(crate) struct Peer {
@@ -2696,32 +2774,31 @@ pub(crate) mod test_support {
         }
 
         pub(crate) fn with_input_service(body: impl FnOnce(&mut ServiceFixture, Instant)) {
-            with_input_service_catalog(|_| {}, body);
+            with_configured_input_service(ServiceScenario::Input, 0, body);
         }
 
-        pub(crate) fn with_input_service_catalog(
-            configure_catalog: impl FnOnce(&mut Value),
+        pub(crate) fn with_limited_input_service(
+            limit: TypedInputLimit,
             body: impl FnOnce(&mut ServiceFixture, Instant),
         ) {
-            with_configured_input_service(false, 0, configure_catalog, body);
+            with_configured_input_service(ServiceScenario::LimitedInput(limit), 0, body);
         }
 
         pub(crate) fn with_detecting_input_service(
             exit_code: i32,
             body: impl FnOnce(&mut ServiceFixture, Instant),
         ) {
-            with_configured_input_service(true, exit_code, |_| {}, body);
+            with_configured_input_service(ServiceScenario::DetectingInput, exit_code, body);
         }
 
         fn with_configured_input_service(
-            detecting: bool,
+            scenario: ServiceScenario,
             exit_code: i32,
-            configure_catalog: impl FnOnce(&mut Value),
             body: impl FnOnce(&mut ServiceFixture, Instant),
         ) {
             let until = Instant::now() + Duration::from_secs(10);
             let mut fixture = ServiceFixture::configured_until(false, until, |fixture, spec| {
-                configure(fixture, spec, until, detecting, configure_catalog);
+                configure(fixture, spec, until, scenario);
             });
             let primary = catch_unwind(AssertUnwindSafe(|| {
                 fixture.start_running();
@@ -2948,7 +3025,7 @@ pub(crate) mod test_support {
                     .filter(|byte| !byte.is_ascii_control())
                     .collect();
                 (!text.is_empty()).then(|| {
-                    crate::coding_agent::catalog::test_support::synthetic_composer_echo(
+                    crate::coding_agent::test_support::synthetic_composer_echo(
                         &String::from_utf8_lossy(&text),
                     )
                 })
@@ -2963,9 +3040,18 @@ pub(crate) mod test_support {
         use std::os::unix::fs::PermissionsExt;
         use std::sync::Arc;
 
-        pub(crate) fn synthetic(
-            fixture: &mut crate::runtime::test_support::Fixture,
-            spec: &mut crate::runtime::SpawnSpec,
+        pub(crate) fn synthetic(fixture: &mut Fixture, spec: &mut SpawnSpec) {
+            configure(
+                fixture,
+                spec,
+                ServiceConfiguration::new(ServiceScenario::Observation),
+            );
+        }
+
+        pub(crate) fn configure(
+            fixture: &mut Fixture,
+            spec: &mut SpawnSpec,
+            config: ServiceConfiguration,
         ) {
             spec.environment.push((
                 "CAFLEET_REVIEW_NATIVE_START".into(),
@@ -2988,11 +3074,7 @@ pub(crate) mod test_support {
                 "--no-daemon".into(),
                 "--approve-for-me".into(),
             ];
-            let definitions = crate::coding_agent::catalog::test_support::synthetic_definitions();
-            private_write(
-                &fixture._dir.path().join("observation-services.json"),
-                &serde_json::to_vec(&json!({"catalog":definitions})).unwrap(),
-            );
+            config.write(fixture);
         }
 
         pub(crate) struct Hooks {
@@ -3044,14 +3126,18 @@ pub(crate) mod test_support {
             descriptor: &Path,
             config: &Path,
         ) -> Result<i32, CafleetError> {
-            let value: Value = serde_json::from_slice(&std::fs::read(config).map_err(io_error)?)
-                .map_err(io_error)?;
-            let catalog = crate::coding_agent::catalog::test_support::load(&value["catalog"])?;
-            private_write(&config.parent().unwrap().join("config-selected.json"),&serde_json::to_vec(&json!({"configuration":config,"sha256":sha256_hex(&std::fs::read(config).map_err(io_error)?)})).map_err(io_error)?);
+            let bytes = std::fs::read(config).map_err(io_error)?;
+            let selected: ServiceConfiguration =
+                serde_json::from_slice(&bytes).map_err(io_error)?;
+            private_write(
+                &config.parent().unwrap().join("config-selected.json"),
+                &serde_json::to_vec(&json!({"configuration":config,"sha256":sha256_hex(&bytes)}))
+                    .map_err(io_error)?,
+            );
             let diagnostics = crate::runtime::diagnostics::RunnerDiagnostics::default();
-            if let Some(seeded) = value.get("seed_diagnostics") {
+            if let Some(seeded) = selected.seed_diagnostics {
                 let stamp = crate::time::Clock::wall_stamp(&crate::time::SystemClock);
-                for index in 0..seeded.as_u64().expect("seed_diagnostics is an entry count") {
+                for index in 0..seeded {
                     diagnostics.record(
                         crate::broker::runtime::RunnerDiagnosticSource::QueueHousekeeping,
                         &format!("label: seeded {index:02}"),
@@ -3060,20 +3146,19 @@ pub(crate) mod test_support {
                 }
             }
             let services = crate::runtime::service::RunnerDependencies {
-                catalog: Box::leak(Box::new(catalog)),
+                behavior: Some(selected.scenario.behavior()),
                 clock: Arc::new(crate::time::SystemClock),
                 diagnostics,
                 writer_hooks: Arc::new(Hooks {
                     directory: config.parent().unwrap().to_path_buf(),
                 }),
                 capture: None,
-                observation_hooks: crate::runtime::service::test_support::injected_failures::hooks(
-                    &value,
-                    config.parent().unwrap(),
-                )?,
-                input_stage_settle_override: value.get("input_stage_settle_ms").map(|settle| {
-                    Duration::from_millis(settle.as_u64().expect("input settle in milliseconds"))
-                }),
+                observation_hooks: selected
+                    .observation_fault
+                    .map(|fault| fault.hooks(config.parent().unwrap())),
+                input_stage_settle_override: selected
+                    .input_stage_settle_ms
+                    .map(Duration::from_millis),
                 preview_sweep: false,
             };
             crate::runtime::service::run_service(settings, descriptor, services)
@@ -3126,13 +3211,12 @@ pub(crate) mod test_support {
                 0o700
             );
             synthetic(fixture, spec);
-            let bundled = crate::coding_agent::ProfileCatalog::bundled()
-                .capabilities(crate::coding_agent::CodingAgent::Codex);
+            let detection = crate::coding_agent::CodingAgent::Codex.detection_coverage();
             fixture
                 .conn
                 .execute(
                     "UPDATE member_runs SET coverage=?1 WHERE run_id=?2",
-                    rusqlite::params![bundled.detection.as_str(), fixture.run.run_id],
+                    rusqlite::params![detection.as_str(), fixture.run.run_id],
                 )
                 .unwrap();
             fixture.run = storage::get_run(&fixture.conn, fixture.run.run_id).unwrap();
@@ -3178,7 +3262,6 @@ pub(crate) mod test_support {
         use crate::runtime::service::test_support::observation_services::count;
         use crate::runtime::service::test_support::observation_services::health;
         use crate::runtime::service::test_support::observation_services::private_write;
-        use crate::runtime::service::test_support::observation_services::synthetic;
         use crate::runtime::service::test_support::*;
         use crate::runtime::writer::test_support::wait_until_within;
         use std::sync::Arc;
@@ -3212,43 +3295,42 @@ pub(crate) mod test_support {
                 Err(error(CANARY))
             }
         }
-        pub(crate) fn hooks(
-            value: &Value,
-            directory: &Path,
-        ) -> Result<Option<Arc<dyn ObservationHooks>>, CafleetError> {
-            let Some(selected) = value.get("observation_fault") else {
-                return Ok(None);
-            };
-            let site = match selected["site"].as_str() {
-                Some("child_output") => ObservationPhase::ChildOutput,
-                Some("quiet_timer") => ObservationPhase::QuietTimer,
-                Some("resize") => ObservationPhase::Resize,
-                Some("shutdown_drain") => ObservationPhase::ShutdownDrain,
-                _ => return Err(error("owned observation fault site required")),
-            };
-            let operation = match selected["operation"].as_str() {
-                Some("parser") => ObservationOperation::Parser,
-                Some("detector") => ObservationOperation::Detector,
-                _ => return Err(error("owned observation fault operation required")),
-            };
-            Ok(Some(Arc::new(Hooks {
-                site,
-                operation,
-                directory: directory.to_path_buf(),
-            })))
+        #[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
+        #[serde(rename_all = "snake_case")]
+        pub(crate) enum DetectorFault {
+            ChildOutput,
+            QuietTimer,
+            Resize,
+            ShutdownDrain,
         }
-        pub(crate) fn configure(
-            fixture: &mut Fixture,
-            spec: &mut SpawnSpec,
-            site: &str,
-            operation: &str,
-        ) {
-            synthetic(fixture, spec);
-            let path = fixture._dir.path().join("observation-services.json");
-            let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            config["observation_fault"] = json!({"site":site,"operation":operation});
-            std::fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
+
+        impl DetectorFault {
+            pub(super) fn hooks(self, directory: &Path) -> Arc<dyn ObservationHooks> {
+                let site = match self {
+                    Self::ChildOutput => ObservationPhase::ChildOutput,
+                    Self::QuietTimer => ObservationPhase::QuietTimer,
+                    Self::Resize => ObservationPhase::Resize,
+                    Self::ShutdownDrain => ObservationPhase::ShutdownDrain,
+                };
+                Arc::new(Hooks {
+                    site,
+                    operation: ObservationOperation::Detector,
+                    directory: directory.to_path_buf(),
+                })
+            }
         }
+
+        pub(crate) fn configure(fixture: &mut Fixture, spec: &mut SpawnSpec, fault: DetectorFault) {
+            observation_services::configure(
+                fixture,
+                spec,
+                ServiceConfiguration {
+                    observation_fault: Some(fault),
+                    ..ServiceConfiguration::new(ServiceScenario::Observation)
+                },
+            );
+        }
+
         pub(crate) fn arm(fixture: &ServiceFixture) {
             private_write(
                 &fixture.fixture._dir.path().join("observation-fault-armed"),
@@ -3348,8 +3430,11 @@ pub(crate) mod test_support {
         use crate::broker::runtime as storage;
         use crate::coding_agent::CodingAgent;
         use crate::coding_agent::ComposerOperation;
-        use crate::coding_agent::ProfileCatalog;
-        use crate::coding_agent::catalog::LiteralFraming;
+        use crate::coding_agent::geometry::TextWindow;
+        use crate::coding_agent::terminal::LiteralFraming;
+        use crate::coding_agent::test_support::{
+            BehaviorOverride, ComposerCase, PermissionScenario, PlainLimitCase, SYNTHETIC_VERSION,
+        };
         use crate::db::test_support::FaultPlan;
         use crate::error::CafleetError;
         use crate::runtime::service::InputTurnIo;
@@ -3494,7 +3579,7 @@ pub(crate) mod test_support {
             pub(crate) before_next_write: Option<Box<dyn FnOnce() -> io::Result<()>>>,
             redraw: Option<(Vec<u8>, Vec<u8>)>,
             interrupt: Option<(Vec<u8>, Vec<u8>)>,
-            painter: Option<crate::coding_agent::catalog::test_support::ComposerPainter>,
+            painter: Option<crate::coding_agent::test_support::ComposerPainter>,
             typed: Vec<u8>,
             /// Whether the runner's input coordinator, rather than the human, is writing.
             programmatic: bool,
@@ -3619,7 +3704,7 @@ pub(crate) mod test_support {
         }
 
         fn native_screen(id: &str) -> NativeScreen {
-            let (backend, file) = crate::coding_agent::catalog::test_support::bundled_file(id);
+            let (backend, file) = crate::coding_agent::terminal::test_support::bundled_file(id);
             let screen = &file["screens"][id];
             let dimension = |key: &str| u16::try_from(screen[key].as_u64().unwrap()).unwrap();
             NativeScreen {
@@ -3776,8 +3861,8 @@ pub(crate) mod test_support {
         }
 
         fn synthetic_paint(paint: Paint, typed: &str) -> Vec<u8> {
-            use crate::coding_agent::catalog::test_support::synthetic_composer_echo;
-            use crate::coding_agent::catalog::test_support::synthetic_composer_line;
+            use crate::coding_agent::test_support::synthetic_composer_echo;
+            use crate::coding_agent::test_support::synthetic_composer_line;
             match paint {
                 Paint::Whole if typed.starts_with("[cafleet #") => {
                     let col = "Synthetic input: ".len() + typed.chars().count() + 1;
@@ -3807,19 +3892,19 @@ pub(crate) mod test_support {
                 clock_lead: Duration,
             ) -> Self {
                 let native = native_screen(screen);
-                let painter: Option<crate::coding_agent::catalog::test_support::ComposerPainter> =
+                let painter: Option<crate::coding_agent::test_support::ComposerPainter> =
                     if native.backend == CodingAgent::Codex {
                         let size = native.size;
                         Some(Box::new(move |typed| codex_composer_frame(size, typed)))
                     } else {
-                        crate::coding_agent::catalog::test_support::native_composer_painter(
+                        crate::coding_agent::terminal::test_support::native_composer_painter(
                             native.backend,
                             native.size,
                             &screen_bytes(screen),
                         )
                     };
                 Self::build(
-                    ProfileCatalog::bundled(),
+                    None,
                     native,
                     screen_bytes(screen),
                     painter,
@@ -3830,10 +3915,13 @@ pub(crate) mod test_support {
 
             pub(crate) fn message_runner(paint: Paint) -> Self {
                 let mut runner = Self::synthetic_with(Rc::new(Cell::new(paint)), |composer| {
-                    composer["submission"]["prompt"]["plain_literal_limit"] =
-                        serde_json::json!({"unit":"bytes","max":128});
-                    composer["geometry"]["text_window"] =
-                        serde_json::json!({"fraction":0,"offset":0,"min":2});
+                    composer.prompt.as_mut().unwrap().plain_limit =
+                        Some(PlainLimitCase::Bytes(128));
+                    composer.geometry.text_window = TextWindow::Fraction {
+                        fraction: 0.0,
+                        offset: 0,
+                        min: 2,
+                    };
                 });
                 runner
                     .transport
@@ -3851,14 +3939,14 @@ pub(crate) mod test_support {
             }
 
             pub(crate) fn unverified(interrupt: Option<&str>) -> Self {
-                let catalog = crate::coding_agent::catalog::test_support::synthetic_catalog();
+                let behavior = BehaviorOverride::permission(PermissionScenario::RequestOnly);
                 let native = NativeScreen {
                     backend: CodingAgent::Codex,
-                    version: crate::coding_agent::catalog::test_support::VERSION.into(),
+                    version: SYNTHETIC_VERSION.into(),
                     size: TerminalSize { rows: 24, cols: 80 },
                 };
                 let mut runner = Self::build(
-                    &catalog,
+                    Some(behavior),
                     native,
                     SYNTHETIC_EMPTY.to_vec(),
                     None,
@@ -3878,23 +3966,21 @@ pub(crate) mod test_support {
                 self.child.draw(SYNTHETIC_EMPTY.to_vec());
             }
 
-            /// A 24x80 synthetic editor with a configurable composer profile.
+            /// A 24x80 synthetic editor with configurable composer geometry and plans.
             pub(crate) fn synthetic_with(
                 paint: Rc<Cell<Paint>>,
-                change: impl FnOnce(&mut serde_json::Value),
+                change: impl FnOnce(&mut ComposerCase),
             ) -> Self {
-                let mut definition =
-                    crate::coding_agent::catalog::test_support::definition(Some("0d"), Some("0d"));
-                change(&mut definition["codex"]["profile"]["capabilities"]["composer"]);
-                let catalog =
-                    crate::coding_agent::catalog::test_support::load(&definition).unwrap();
+                let mut composer = ComposerCase::default();
+                change(&mut composer);
+                let behavior = BehaviorOverride::composer(composer);
                 let native = NativeScreen {
                     backend: CodingAgent::Codex,
-                    version: crate::coding_agent::catalog::test_support::VERSION.into(),
+                    version: SYNTHETIC_VERSION.into(),
                     size: TerminalSize { rows: 24, cols: 80 },
                 };
                 let mut runner = Self::build(
-                    &catalog,
+                    Some(behavior),
                     native,
                     SYNTHETIC_EMPTY.to_vec(),
                     Some(Box::new({
@@ -3920,10 +4006,10 @@ pub(crate) mod test_support {
             }
 
             fn build(
-                catalog: &ProfileCatalog,
+                behavior: Option<BehaviorOverride>,
                 native: NativeScreen,
                 screen: Vec<u8>,
-                painter: Option<crate::coding_agent::catalog::test_support::ComposerPainter>,
+                painter: Option<crate::coding_agent::test_support::ComposerPainter>,
                 redraw: Option<Vec<u8>>,
                 clock_lead: Duration,
             ) -> Self {
@@ -3936,7 +4022,10 @@ pub(crate) mod test_support {
                     artifacts,
                     lock,
                 } = WriterFixture::new();
-                let coverage = catalog.capabilities(native.backend).detection;
+                let coverage = behavior.as_ref().map_or_else(
+                    || native.backend.detection_coverage(),
+                    BehaviorOverride::detection_coverage,
+                );
                 fixture
                     .conn
                     .execute(
@@ -3957,7 +4046,8 @@ pub(crate) mod test_support {
                     )
                     .unwrap();
                 fixture.run = storage::get_run(&fixture.conn, fixture.run.run_id).unwrap();
-                let mut controller = ObservationController::new(&fixture.run, catalog).unwrap();
+                let mut controller =
+                    ObservationController::new(&fixture.run, behavior.as_ref()).unwrap();
                 let writer_hooks = Arc::new(ScenarioWriterHooks::default());
                 let writer = EventWriter::start_with_hooks(
                     format!("sqlite:///{}", fixture.conn.path().unwrap()),
@@ -3992,8 +4082,12 @@ pub(crate) mod test_support {
                     clock.clone(),
                 )
                 .unwrap();
-                InputCoordinator::configure_transport(catalog, &fixture.run, &mut transport)
-                    .unwrap();
+                InputCoordinator::configure_transport(
+                    behavior.as_ref(),
+                    &fixture.run,
+                    &mut transport,
+                )
+                .unwrap();
                 controller
                     .started(&fixture.run, &transport.snapshot(), &writer, clock.as_ref())
                     .unwrap();
@@ -4002,7 +4096,7 @@ pub(crate) mod test_support {
                     &fixture.run,
                     lock,
                     InputServices {
-                        catalog: catalog.clone(),
+                        behavior: behavior.clone(),
                         token_source: Box::new(SystemRequestTokens),
                         clock: clock.clone(),
                         stage_settle_override: None,
@@ -4012,9 +4106,13 @@ pub(crate) mod test_support {
                 )
                 .unwrap();
                 let redraw = redraw.map(|bytes| {
-                    let plan = catalog
-                        .composer_plan(native.backend, ComposerOperation::Prompt)
-                        .expect("a redraw after submit needs the profile's prompt plan");
+                    let plan = behavior
+                        .as_ref()
+                        .map_or_else(
+                            || native.backend.composer_plan(ComposerOperation::Prompt),
+                            |behavior| behavior.composer_plan(ComposerOperation::Prompt),
+                        )
+                        .expect("a redraw after submit needs a prompt plan");
                     let submit = plan
                         .stages("x", LiteralFraming::Plain)
                         .unwrap()
@@ -4701,12 +4799,17 @@ mod tests {
             fixture: &mut crate::runtime::test_support::Fixture,
             spec: &mut crate::runtime::SpawnSpec,
         ) {
-            crate::runtime::service::test_support::observation_services::synthetic(fixture, spec);
-            let path = fixture._dir.path().join("observation-services.json");
-            let mut config: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            config["seed_diagnostics"] = serde_json::json!(SEEDED);
-            std::fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
+            use crate::runtime::service::test_support::{
+                ServiceConfiguration, ServiceScenario, observation_services,
+            };
+            observation_services::configure(
+                fixture,
+                spec,
+                ServiceConfiguration {
+                    seed_diagnostics: Some(SEEDED),
+                    ..ServiceConfiguration::new(ServiceScenario::Observation)
+                },
+            );
             crate::runtime::service::test_support::observation_services::private_write(
                 &fixture._dir.path().join("fail-flush"),
                 b"owned test gate",
@@ -5352,7 +5455,7 @@ mod tests {
         #[test]
         fn shutdown_detector_failure_records_gap_before_truthful_native_exit() {
             let mut fixture = ServiceFixture::configured(false, |fixture, spec| {
-                configure(fixture, spec, "shutdown_drain", "detector");
+                configure(fixture, spec, DetectorFault::ShutdownDrain);
                 install_trap(
                     spec,
                     "printf \"\\033[2J\\033[19;1HSynthetic permission request\\r\\nOperation: write shutdown-failure.txt\\r\\n> Allow once\\r\\n  Deny once\\r\\nRequest form: synthetic-only\\r\\nSelection: \"; sleep 0.2; exit 0",
@@ -5563,6 +5666,7 @@ mod tests {
 
     mod message_delivery {
         use crate::broker::MessageStatus::{Queued, Sent, Uncertain};
+        use crate::coding_agent::terminal::LiteralFraming;
         use crate::runtime::service::test_support::scenario::*;
         use crate::time::Clock;
         use std::time::Duration;
@@ -6160,8 +6264,7 @@ mod tests {
             for (name, limit) in [("split opener", 2), ("failed close", 12)] {
                 let mut runner =
                     Runner::synthetic_with(Rc::new(Cell::new(Paint::Whole)), |composer| {
-                        composer["submission"]["prompt"]["literal_framing"] =
-                            "bracketed_paste".into();
+                        composer.prompt.as_mut().unwrap().framing = LiteralFraming::BracketedPaste;
                     });
                 runner
                     .transport
@@ -6266,14 +6369,13 @@ mod tests {
 
         use crate::runtime::TerminalSize;
         use crate::runtime::service::test_support::scenario::*;
-        use serde_json::json;
 
         fn geometry(runner: &Runner) -> (u16, u16, u16, u16, bool) {
             let geometry = runner
                 .controller
                 .health(&runner.writer)
                 .geometry
-                .expect("a profile with geometry reports the live pane");
+                .expect("a backend with composer geometry reports the live pane");
             (
                 geometry.rows,
                 geometry.columns,
@@ -6294,7 +6396,7 @@ mod tests {
         #[test]
         fn observation_geometry_follows_the_live_pane_and_clears_without_operator_action() {
             let mut runner = Runner::synthetic_with(Rc::new(Cell::new(Paint::Whole)), |composer| {
-                composer["geometry"]["min_rows"] = json!(20);
+                composer.geometry.min_rows = 20;
             });
             runner.settle();
             assert_eq!(geometry(&runner), (24, 80, 20, 18, false), "at start");
@@ -6311,8 +6413,8 @@ mod tests {
         use crate::time::Clock;
 
         use crate::coding_agent::ComposerOperation;
-        use crate::coding_agent::ProfileCatalog;
-        use crate::coding_agent::catalog::LiteralFraming;
+        use crate::coding_agent::terminal::LiteralFraming;
+        use crate::coding_agent::test_support::ComposerCase;
         use crate::db::test_support::FaultPlan;
         use crate::runtime::service::test_support::scenario::*;
         use crate::runtime::*;
@@ -6326,11 +6428,8 @@ mod tests {
         };
 
         fn prompt_program(literal: &str) -> Vec<u8> {
-            ProfileCatalog::bundled()
-                .composer_plan(
-                    crate::coding_agent::CodingAgent::Codex,
-                    ComposerOperation::Prompt,
-                )
+            crate::coding_agent::CodingAgent::Codex
+                .composer_plan(ComposerOperation::Prompt)
                 .unwrap()
                 .stages(literal, LiteralFraming::Plain)
                 .unwrap()
@@ -6875,7 +6974,7 @@ mod tests {
             }
 
             fn synthetic(
-                change: impl FnOnce(&mut serde_json::Value),
+                change: impl FnOnce(&mut ComposerCase),
                 literal: &'static str,
             ) -> (Runner, Instant) {
                 let mut runner = Runner::synthetic_with(
@@ -6905,8 +7004,8 @@ mod tests {
                 for (error, cause) in cases {
                     let (mut runner, deadline) = synthetic(
                         |composer| {
-                            composer["submission"]["prompt"]["literal_framing"] =
-                                "bracketed_paste".into();
+                            composer.prompt.as_mut().unwrap().framing =
+                                LiteralFraming::BracketedPaste;
                         },
                         "éclair",
                     );
@@ -6977,8 +7076,8 @@ mod tests {
                 for &(name, prefix, close, closed, cause) in CASES {
                     let (mut runner, deadline) = synthetic(
                         |composer| {
-                            composer["submission"]["prompt"]["literal_framing"] =
-                                "bracketed_paste".into();
+                            composer.prompt.as_mut().unwrap().framing =
+                                LiteralFraming::BracketedPaste;
                         },
                         "éclair",
                     );
@@ -7031,7 +7130,7 @@ mod tests {
             fn a_deferred_short_submit_key_preserves_the_positive_prefix() {
                 let (mut runner, _) = synthetic(
                     |composer| {
-                        composer["submission"]["prompt"]["submit_hex"] = "0d0a".into();
+                        composer.prompt.as_mut().unwrap().submit = b"\r\n".to_vec();
                     },
                     LITERAL,
                 );

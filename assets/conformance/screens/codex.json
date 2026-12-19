@@ -1,561 +1,270 @@
 {
-  "schema_version": 1,
   "backend": "codex",
-  "profile": {
-    "rules": [
-      {
-        "id": "codex-exec-approval",
-        "priority": 100,
-        "observation": "permission_request",
-        "region": {
-          "screen": "alternate",
-          "start_pattern": "^  Would you like to run the following command\\?[\\t-\\r \\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}]*$",
-          "end_pattern": "^  Press enter to confirm or esc to cancel[\\t-\\r \\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}]*$",
-          "max_rows": 24,
-          "cursor": "inside"
-        },
-        "matchers": [
-          {
-            "id": "heading",
-            "scope": "line",
-            "pattern": "^  Would you like to run the following command\\?[\\t-\\r \\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}]*$"
-          },
-          {
-            "id": "environment",
-            "scope": "line",
-            "pattern": "^  Environment: [^\\t-\\r \\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}]+[\\t-\\r \\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}]*$"
-          },
-          {
-            "id": "reason",
-            "scope": "line",
-            "pattern": "^  Reason: [^\\t-\\r \\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}]"
-          },
-          {
-            "id": "operation",
-            "scope": "line",
-            "pattern": "^  \\$ (?P<operation>[^\\t-\\r \\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}].*?)[\\t-\\r \\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}]*$"
-          },
-          {
-            "id": "focus",
-            "scope": "line",
-            "pattern": "^› [1-9]\\. "
-          },
-          {
-            "id": "allow",
-            "scope": "line",
-            "pattern": "^[› ] 1\\. (?P<label>Yes, proceed) \\(y\\)[\\t-\\r \\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}]*$"
-          },
-          {
-            "id": "deny",
-            "scope": "line",
-            "pattern": "^[› ] 3\\. (?P<label>No, and tell Codex what to do differently) \\(esc\\)[\\t-\\r \\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}]*$"
-          }
-        ],
-        "extract": {
-          "operation": {
-            "matcher_id": "operation",
-            "capture": "operation"
-          },
-          "choices": [
-            {
-              "id": "allow-once",
-              "label": {
-                "matcher_id": "allow",
-                "capture": "label"
-              },
-              "scope": "single_request"
-            },
-            {
-              "id": "deny-once",
-              "label": {
-                "matcher_id": "deny",
-                "capture": "label"
-              },
-              "scope": "single_request"
-            }
-          ]
-        },
-        "verified_noninteraction": false
-      },
-      {
-        "id": "codex-idle-composer",
-        "priority": 50,
-        "observation": "composer_empty",
-        "region": {
-          "screen": "alternate",
-          "start_pattern": "^› ",
-          "end_pattern": "^› ",
-          "max_rows": 1,
-          "cursor": "at_end"
-        },
-        "matchers": [
-          {
-            "id": "prompt",
-            "scope": "line",
-            "pattern": "^›  *$"
-          }
-        ],
-        "extract": {
-          "operation": null,
-          "choices": []
-        },
-        "verified_noninteraction": true
-      },
-      {
-        "id": "codex-suggestion-composer",
-        "priority": 50,
-        "observation": "composer_empty",
-        "region": {
-          "screen": "alternate",
-          "start_pattern": "^› ",
-          "end_pattern": "^› ",
-          "max_rows": 1,
-          "cursor": "after_prompt"
-        },
-        "matchers": [
-          {
-            "id": "prompt",
-            "scope": "line",
-            "pattern": "^› "
-          }
-        ],
-        "extract": {
-          "operation": null,
-          "choices": []
-        },
-        "verified_noninteraction": true,
-        "suggestion": {
-          "style": {
-            "faint": true
-          }
-        },
-        "fixture_ids": [
-          "codex-0.169.0-director-busy-herdr-120-1",
-          "codex-0.169.0-director-busy-tmux-120-1",
-          "codex-0.169.0-director-idle-empty-herdr-120-1",
-          "codex-0.169.0-director-idle-empty-tmux-120-1",
-          "codex-0.172.0-director-idle-empty-tmux-120-1",
-          "codex-0.172.0-director-idle-empty-herdr-120-1",
-          "codex-0.172.0-director-busy-tmux-120-1",
-          "codex-0.172.0-director-busy-herdr-120-1",
-          "codex-0.172.0-director-paste-4000-post-submit-tmux-120-1",
-          "codex-0.172.0-director-paste-4000-post-submit-herdr-120-1"
-        ]
-      },
-      {
-        "id": "codex-composer-text",
-        "priority": 40,
-        "observation": "composer_text",
-        "region": {
-          "screen": "alternate",
-          "start_pattern": "^[›!] ",
-          "end_pattern": "^ *$",
-          "max_rows": 40,
-          "cursor": "inside"
-        },
-        "matchers": [
-          {
-            "id": "prompt",
-            "scope": "line",
-            "pattern": "^[›!] "
-          }
-        ],
-        "extract": {
-          "operation": null,
-          "choices": []
-        },
-        "scroll_marker": " *[↑↓]$",
-        "verified_noninteraction": true,
-        "fixture_ids": [
-          "codex-0.169.0-director-one-herdr-120-1",
-          "codex-0.169.0-director-one-tmux-120-1",
-          "codex-0.169.0-director-wrap-herdr-120-1",
-          "codex-0.169.0-director-wrap-tmux-120-1",
-          "codex-0.172.0-director-one-tmux-120-1",
-          "codex-0.172.0-director-one-herdr-120-1",
-          "codex-0.172.0-director-wrap-tmux-120-1",
-          "codex-0.172.0-director-wrap-herdr-120-1",
-          "codex-0.172.0-director-paste-4000-tmux-120-1",
-          "codex-0.172.0-director-paste-4000-herdr-120-1"
-        ]
-      }
+  "citations": {
+    "rule/codex-suggestion-composer": [
+      "codex-0.169.0-director-busy-herdr-120-1",
+      "codex-0.169.0-director-busy-tmux-120-1",
+      "codex-0.169.0-director-idle-empty-herdr-120-1",
+      "codex-0.169.0-director-idle-empty-tmux-120-1",
+      "codex-0.172.0-director-idle-empty-tmux-120-1",
+      "codex-0.172.0-director-idle-empty-herdr-120-1",
+      "codex-0.172.0-director-busy-tmux-120-1",
+      "codex-0.172.0-director-busy-herdr-120-1",
+      "codex-0.172.0-director-paste-4000-post-submit-tmux-120-1",
+      "codex-0.172.0-director-paste-4000-post-submit-herdr-120-1"
     ],
-    "capabilities": {
-      "detection": {
-        "rule_ids": [
-          "codex-exec-approval"
-        ],
-        "fixture_ids": [
-          "codex-0.163.0-on-request-permission-1",
-          "codex-0.166.0-deny-pre-stage-tmux-120-1",
-          "codex-0.166.0-allow-pre-stage-tmux-120-1",
-          "codex-0.167.0-deny-pre-stage-tmux-120-1",
-          "codex-0.167.0-allow-pre-stage-tmux-120-1"
-        ]
-      },
-      "composer": {
-        "rule_ids": [
-          "codex-idle-composer",
-          "codex-suggestion-composer"
-        ],
-        "fixture_ids": [
-          "codex-0.167.0-composer-exec-paste-1037-args-post-1900ms-tapped-v2-herdr-119-19",
-          "codex-0.167.0-composer-exec-paste-1037-args-post-1900ms-tapped-v2-tmux-120-19",
-          "codex-0.167.0-composer-exec-paste-40-args-post-1900ms-tapped-v2-herdr-119-13",
-          "codex-0.167.0-composer-exec-paste-40-args-post-1900ms-tapped-v2-tmux-120-13",
-          "codex-0.167.0-composer-exec-paste-4000-args-max-preview-chunks-post-1900ms-tapped-v2-herdr-119-25",
-          "codex-0.167.0-composer-exec-paste-4000-args-max-preview-chunks-post-1900ms-tapped-v2-tmux-120-25",
-          "codex-0.167.0-composer-exec-plain-1000-args-execution-proof-post-1900ms-tapped-v2-herdr-119-12",
-          "codex-0.167.0-composer-exec-plain-1000-args-execution-proof-post-1900ms-tapped-v2-tmux-120-12",
-          "codex-0.167.0-composer-exec-plain-1001-args-execution-proof-post-1900ms-tapped-v2-herdr-119-18",
-          "codex-0.167.0-composer-exec-plain-1001-args-execution-proof-post-1900ms-tapped-v2-tmux-120-18",
-          "codex-0.167.0-composer-exec-plain-1024-args-post-1900ms-tapped-v2-herdr-119-31",
-          "codex-0.167.0-composer-exec-plain-1024-args-post-1900ms-tapped-v2-tmux-120-31",
-          "codex-0.167.0-composer-exec-plain-1025-args-post-1900ms-tapped-v2-herdr-119-37",
-          "codex-0.167.0-composer-exec-plain-1025-args-post-1900ms-tapped-v2-tmux-120-37",
-          "codex-0.167.0-composer-exec-plain-40-args-post-1900ms-tapped-v2-herdr-119-7",
-          "codex-0.167.0-composer-exec-plain-40-args-post-1900ms-tapped-v2-tmux-120-7",
-          "codex-0.167.0-composer-exec-unsubmitted-literal-confirmed-tapped-v2-herdr-119-40",
-          "codex-0.167.0-composer-exec-unsubmitted-literal-confirmed-tapped-v2-tmux-120-40",
-          "codex-0.167.0-composer-prompt-idle-mode-2004-tapped-v2-herdr-119-1",
-          "codex-0.167.0-composer-prompt-idle-mode-2004-tapped-v2-tmux-120-1",
-          "codex-0.167.0-composer-prompt-paste-1037-post-1900ms-tapped-v2-herdr-119-19",
-          "codex-0.167.0-composer-prompt-paste-1037-post-1900ms-tapped-v2-tmux-120-19",
-          "codex-0.167.0-composer-prompt-paste-40-post-1900ms-tapped-v2-herdr-119-13",
-          "codex-0.167.0-composer-prompt-paste-40-post-1900ms-tapped-v2-tmux-120-13",
-          "codex-0.167.0-composer-prompt-paste-4000-max-preview-chunks-post-1900ms-tapped-v2-herdr-119-25",
-          "codex-0.167.0-composer-prompt-paste-4000-max-preview-chunks-post-1900ms-tapped-v2-tmux-120-25",
-          "codex-0.167.0-composer-prompt-plain-1024-post-1900ms-tapped-v2-herdr-119-31",
-          "codex-0.167.0-composer-prompt-plain-1024-post-1900ms-tapped-v2-tmux-120-31",
-          "codex-0.167.0-composer-prompt-plain-1025-post-1900ms-tapped-v2-herdr-119-37",
-          "codex-0.167.0-composer-prompt-plain-1025-post-1900ms-tapped-v2-tmux-120-37",
-          "codex-0.167.0-composer-prompt-plain-40-post-1900ms-tapped-v2-herdr-119-7",
-          "codex-0.167.0-composer-prompt-plain-40-post-1900ms-tapped-v2-tmux-120-7",
-          "codex-0.167.0-composer-prompt-unsubmitted-literal-confirmed-tapped-v2-herdr-119-1",
-          "codex-0.167.0-composer-prompt-unsubmitted-literal-confirmed-tapped-v2-tmux-120-1",
-          "codex-0.167.0-composer-prompt-unsubmitted-literal-tapped-v2-herdr-119-41",
-          "codex-0.167.0-composer-prompt-unsubmitted-literal-tapped-v2-tmux-120-41",
-          "codex-0.167.0-composer-exec-plain-42-args-literal-tapped-v2-herdr-119-39",
-          "codex-0.167.0-composer-exec-plain-42-args-literal-tapped-v2-tmux-120-39",
-          "codex-0.167.0-composer-prompt-retained-authoritative-no-submit-tapped-v2-herdr-119-2",
-          "codex-0.167.0-composer-prompt-retained-authoritative-no-submit-tapped-v2-tmux-120-2",
-          "codex-0.167.0-suggestion-tmux-120-1",
-          "codex-0.167.0-deny-post-stage-tmux-120-1",
-          "codex-0.167.0-allow-post-stage-tmux-120-1",
-          "codex-0.167.0-composer-idle-empty-tmux-120-1",
-          "codex-0.167.0-composer-idle-empty-herdr-092-1",
-          "codex-0.167.0-composer-prompt-plain-41-literal-tmux-120-1",
-          "codex-0.167.0-composer-prompt-plain-41-post-submit-tmux-120-1",
-          "codex-0.167.0-composer-prompt-plain-1024-post-submit-tmux-120-1",
-          "codex-0.167.0-composer-prompt-paste-4000-post-submit-tmux-120-1",
-          "codex-0.167.0-composer-exec-plain-42-literal-tmux-120-1",
-          "codex-0.167.0-composer-exec-plain-998-post-submit-tmux-120-1",
-          "codex-0.167.0-composer-exec-paste-4000-post-submit-tmux-120-1",
-          "codex-0.167.0-composer-prompt-plain-41-literal-herdr-092-1",
-          "codex-0.167.0-composer-prompt-plain-41-post-submit-herdr-092-1",
-          "codex-0.167.0-composer-prompt-plain-1024-post-submit-herdr-092-1",
-          "codex-0.167.0-composer-prompt-paste-4000-post-submit-herdr-092-1",
-          "codex-0.167.0-composer-exec-plain-42-literal-herdr-092-1",
-          "codex-0.167.0-composer-exec-plain-998-post-submit-herdr-092-1",
-          "codex-0.167.0-composer-exec-paste-4000-post-submit-herdr-092-1",
-          "codex-0.177.3-composer-259-tmux-member-clear-120",
-          "codex-0.172.0-composer-259-tmux-member-legacy-idle-120",
-          "codex-0.172.0-composer-259-tmux-member-legacy-clear-120",
-          "codex-0.172.0-composer-259-herdr-member-legacy-idle-119",
-          "codex-0.172.0-composer-259-herdr-member-legacy-clear-119"
-        ],
-        "geometry": {
-          "margin_columns": 3,
-          "first_row_margin_columns": 0,
-          "text_window": {
-            "steps": [
-              [
-                5,
-                3
-              ],
-              [
-                6,
-                4
-              ],
-              [
-                7,
-                5
-              ],
-              [
-                8,
-                6
-              ],
-              [
-                14,
-                7
-              ],
-              [
-                15,
-                8
-              ],
-              [
-                18,
-                10
-              ]
-            ],
-            "uncapped_from": 21
-          },
-          "reserved_rows": 2,
-          "transient_rows": 2,
-          "wrap_slack_rows": 0,
-          "carried_space": false,
-          "fit_wrap": "word",
-          "collapsed_paste": null,
-          "min_rows": 5,
-          "min_columns": 40
-        },
-        "text": {
-          "rule_ids": [
-            "codex-composer-text"
-          ],
-          "first_prefix": "^[›!] ",
-          "continuation_prefix": "^  ",
-          "mode_prefix": "!",
-          "wrap": "word",
-          "placeholders": [
-            {
-              "pattern": "\\[Pasted Content (?P<count>[0-9]+) chars\\]",
-              "unit": "scalars"
-            }
-          ]
-        },
-        "submission": {
-          "prompt": {
-            "prefix_hex": "",
-            "submit_hex": "0d",
-            "fixture_ids": [
-              "codex-0.167.0-composer-prompt-plain-41-literal-tmux-120-1",
-              "codex-0.167.0-composer-prompt-plain-41-post-submit-tmux-120-1",
-              "codex-0.167.0-composer-prompt-plain-1024-post-submit-tmux-120-1",
-              "codex-0.167.0-composer-prompt-paste-4000-post-submit-tmux-120-1",
-              "codex-0.167.0-composer-prompt-plain-41-literal-herdr-092-1",
-              "codex-0.167.0-composer-prompt-plain-41-post-submit-herdr-092-1",
-              "codex-0.167.0-composer-prompt-plain-1024-post-submit-herdr-092-1",
-              "codex-0.167.0-composer-prompt-paste-4000-post-submit-herdr-092-1",
-              "codex-0.169.0-composer-prompt-plain-1024-literal-tmux-80-1",
-              "codex-0.169.0-composer-prompt-paste-placeholder-1024-literal-herdr-81-1",
-              "codex-0.169.0-composer-prompt-wrap-literal-tmux-120-1",
-              "codex-0.169.0-composer-prompt-paste-2000-literal-tmux-120-1",
-              "codex-0.177.3-composer-geometry-idle-empty-herdr-12x120-1",
-              "codex-0.177.3-composer-geometry-idle-empty-herdr-12x80-1",
-              "codex-0.170.0-composer-geometry-idle-empty-herdr-9x120-1",
-              "codex-0.170.0-composer-geometry-idle-empty-herdr-9x80-1",
-              "codex-0.170.0-composer-geometry-idle-empty-tmux-12x120-1",
-              "codex-0.170.0-composer-geometry-idle-empty-tmux-12x80-1",
-              "codex-0.170.0-composer-geometry-idle-empty-tmux-5x40-1",
-              "codex-0.170.0-composer-geometry-idle-empty-tmux-9x120-1",
-              "codex-0.170.0-composer-geometry-idle-empty-tmux-9x80-1",
-              "codex-0.170.0-composer-geometry-idle-hold-herdr-2x10-1",
-              "codex-0.170.0-composer-geometry-idle-hold-herdr-4x40-1",
-              "codex-0.170.0-composer-geometry-idle-hold-tmux-2x10-1",
-              "codex-0.177.3-composer-geometry-idle-one-herdr-12x120-1",
-              "codex-0.177.3-composer-geometry-idle-one-herdr-12x80-1",
-              "codex-0.170.0-composer-geometry-idle-one-herdr-9x120-1",
-              "codex-0.170.0-composer-geometry-idle-one-herdr-9x80-1",
-              "codex-0.170.0-composer-geometry-idle-one-tmux-12x120-1",
-              "codex-0.170.0-composer-geometry-idle-one-tmux-12x80-1",
-              "codex-0.170.0-composer-geometry-idle-one-tmux-5x40-1",
-              "codex-0.170.0-composer-geometry-idle-one-tmux-9x120-1",
-              "codex-0.170.0-composer-geometry-idle-one-tmux-9x80-1",
-              "codex-0.170.0-composer-geometry-idle-partial-herdr-12x120-1",
-              "codex-0.170.0-composer-geometry-idle-partial-herdr-12x80-1",
-              "codex-0.170.0-composer-geometry-idle-partial-herdr-9x120-1",
-              "codex-0.170.0-composer-geometry-idle-partial-herdr-9x80-1",
-              "codex-0.170.0-composer-geometry-idle-partial-tmux-12x120-1",
-              "codex-0.170.0-composer-geometry-idle-partial-tmux-12x80-1",
-              "codex-0.170.0-composer-geometry-idle-partial-tmux-5x40-1",
-              "codex-0.170.0-composer-geometry-idle-partial-tmux-9x120-1",
-              "codex-0.170.0-composer-geometry-idle-partial-tmux-9x80-1",
-              "codex-0.170.0-composer-geometry-idle-scrolled-herdr-12x120-1",
-              "codex-0.170.0-composer-geometry-idle-scrolled-herdr-12x80-1",
-              "codex-0.170.0-composer-geometry-idle-scrolled-herdr-9x120-1",
-              "codex-0.170.0-composer-geometry-idle-scrolled-herdr-9x80-1",
-              "codex-0.170.0-composer-geometry-idle-scrolled-tmux-12x120-1",
-              "codex-0.170.0-composer-geometry-idle-scrolled-tmux-12x80-1",
-              "codex-0.170.0-composer-geometry-idle-scrolled-tmux-5x40-1",
-              "codex-0.170.0-composer-geometry-idle-scrolled-tmux-9x120-1",
-              "codex-0.170.0-composer-geometry-idle-scrolled-tmux-9x80-1",
-              "codex-0.170.0-composer-geometry-idle-v0-herdr-12x120-1",
-              "codex-0.170.0-composer-geometry-idle-v0-herdr-12x80-1",
-              "codex-0.170.0-composer-geometry-idle-v0-herdr-9x120-1",
-              "codex-0.170.0-composer-geometry-idle-v0-herdr-9x80-1",
-              "codex-0.170.0-composer-geometry-idle-v0-tmux-12x120-1",
-              "codex-0.170.0-composer-geometry-idle-v0-tmux-12x80-1",
-              "codex-0.170.0-composer-geometry-idle-v0-tmux-5x40-1",
-              "codex-0.170.0-composer-geometry-idle-v0-tmux-9x120-1",
-              "codex-0.170.0-composer-geometry-idle-v0-tmux-9x80-1",
-              "codex-0.170.0-composer-geometry-working-empty-herdr-12x120-1",
-              "codex-0.170.0-composer-geometry-working-empty-herdr-12x80-1",
-              "codex-0.170.0-composer-geometry-working-empty-herdr-9x120-1",
-              "codex-0.170.0-composer-geometry-working-empty-herdr-9x80-1",
-              "codex-0.170.0-composer-geometry-working-empty-tmux-12x120-1",
-              "codex-0.170.0-composer-geometry-working-empty-tmux-12x80-1",
-              "codex-0.170.0-composer-geometry-working-empty-tmux-5x40-1",
-              "codex-0.170.0-composer-geometry-working-empty-tmux-9x120-1",
-              "codex-0.170.0-composer-geometry-working-empty-tmux-9x80-1",
-              "codex-0.170.0-composer-geometry-working-hold-herdr-2x10-1",
-              "codex-0.170.0-composer-geometry-working-hold-herdr-4x40-1",
-              "codex-0.170.0-composer-geometry-working-hold-tmux-2x10-1",
-              "codex-0.170.0-composer-geometry-working-one-herdr-12x120-1",
-              "codex-0.170.0-composer-geometry-working-one-herdr-12x80-1",
-              "codex-0.170.0-composer-geometry-working-one-herdr-9x120-1",
-              "codex-0.170.0-composer-geometry-working-one-herdr-9x80-1",
-              "codex-0.170.0-composer-geometry-working-one-tmux-12x120-1",
-              "codex-0.170.0-composer-geometry-working-one-tmux-12x80-1",
-              "codex-0.170.0-composer-geometry-working-one-tmux-5x40-1",
-              "codex-0.170.0-composer-geometry-working-one-tmux-9x120-1",
-              "codex-0.170.0-composer-geometry-working-one-tmux-9x80-1",
-              "codex-0.170.0-composer-geometry-working-partial-herdr-12x120-1",
-              "codex-0.170.0-composer-geometry-working-partial-herdr-12x80-1",
-              "codex-0.170.0-composer-geometry-working-partial-herdr-9x120-1",
-              "codex-0.170.0-composer-geometry-working-partial-herdr-9x80-1",
-              "codex-0.170.0-composer-geometry-working-partial-tmux-12x120-1",
-              "codex-0.170.0-composer-geometry-working-partial-tmux-12x80-1",
-              "codex-0.170.0-composer-geometry-working-partial-tmux-5x40-1",
-              "codex-0.170.0-composer-geometry-working-partial-tmux-9x120-1",
-              "codex-0.170.0-composer-geometry-working-partial-tmux-9x80-1",
-              "codex-0.170.0-composer-geometry-working-scrolled-herdr-12x120-1",
-              "codex-0.170.0-composer-geometry-working-scrolled-herdr-12x80-1",
-              "codex-0.170.0-composer-geometry-working-scrolled-herdr-9x120-1",
-              "codex-0.170.0-composer-geometry-working-scrolled-herdr-9x80-1",
-              "codex-0.170.0-composer-geometry-working-scrolled-tmux-12x120-1",
-              "codex-0.170.0-composer-geometry-working-scrolled-tmux-12x80-1",
-              "codex-0.170.0-composer-geometry-working-scrolled-tmux-5x40-1",
-              "codex-0.170.0-composer-geometry-working-scrolled-tmux-9x120-1",
-              "codex-0.170.0-composer-geometry-working-scrolled-tmux-9x80-1",
-              "codex-0.170.0-composer-geometry-working-v0-herdr-12x120-1",
-              "codex-0.170.0-composer-geometry-working-v0-herdr-12x80-1",
-              "codex-0.170.0-composer-geometry-working-v0-herdr-9x120-1",
-              "codex-0.170.0-composer-geometry-working-v0-herdr-9x80-1",
-              "codex-0.170.0-composer-geometry-working-v0-tmux-12x120-1",
-              "codex-0.170.0-composer-geometry-working-v0-tmux-12x80-1",
-              "codex-0.170.0-composer-geometry-working-v0-tmux-5x40-1",
-              "codex-0.170.0-composer-geometry-working-v0-tmux-9x120-1",
-              "codex-0.170.0-composer-geometry-working-v0-tmux-9x80-1",
-              "codex-0.177.3-composer-259-tmux-member-draft-120",
-              "codex-0.177.3-composer-259-tmux-member-small-hold-40",
-              "codex-0.177.3-composer-259-herdr-member-small-hold-40",
-              "codex-0.172.0-composer-259-tmux-member-legacy-one-120",
-              "codex-0.172.0-composer-259-tmux-member-legacy-wrap-120",
-              "codex-0.172.0-composer-259-herdr-member-legacy-one-119",
-              "codex-0.172.0-composer-259-herdr-member-legacy-wrap-119"
-            ],
-            "literal_framing": "bracketed_paste",
-            "plain_literal_limit": {
-              "unit": "bytes",
-              "max": 1024
-            }
-          },
-          "exec": {
-            "prefix_hex": "2120",
-            "submit_hex": "0d",
-            "fixture_ids": [
-              "codex-0.167.0-composer-exec-plain-42-literal-tmux-120-1",
-              "codex-0.167.0-composer-exec-plain-998-post-submit-tmux-120-1",
-              "codex-0.167.0-composer-exec-paste-4000-post-submit-tmux-120-1",
-              "codex-0.167.0-composer-exec-plain-42-literal-herdr-092-1",
-              "codex-0.167.0-composer-exec-plain-998-post-submit-herdr-092-1",
-              "codex-0.167.0-composer-exec-paste-4000-post-submit-herdr-092-1",
-              "codex-0.169.0-composer-exec-plain-1000-literal-tmux-80-1",
-              "codex-0.169.0-composer-exec-plain-1000-literal-herdr-81-1",
-              "codex-0.169.0-composer-exec-wrap-literal-tmux-120-1",
-              "codex-0.169.0-composer-exec-paste-2000-literal-tmux-120-1",
-              "codex-0.177.3-composer-259-tmux-member-exec-120",
-              "codex-0.177.3-composer-259-tmux-member-execwrap-120",
-              "codex-0.177.3-composer-259-herdr-member-exec-119",
-              "codex-0.177.3-composer-259-herdr-member-execwrap-119"
-            ],
-            "literal_framing": "bracketed_paste",
-            "plain_literal_limit": {
-              "unit": "bytes",
-              "max": 1000
-            }
-          }
-        }
-      },
-      "answers": [
-        {
-          "decision": "allow",
-          "request_rule_id": "codex-exec-approval",
-          "answer_rule_id": "codex-exec-allow-y",
-          "choice_id": "allow-once",
-          "focus_matcher_id": "focus",
-          "stages": [
-            {
-              "bytes_hex": "79",
-              "required_rule_id": "codex-exec-approval",
-              "required_choice_id": "allow-once"
-            }
-          ],
-          "fixture_ids": [
-            "codex-0.163.0-allow-pre-stage-1",
-            "codex-0.166.0-allow-pre-stage-tmux-120-1",
-            "codex-0.167.0-allow-pre-stage-tmux-120-1"
-          ]
-        },
-        {
-          "decision": "deny",
-          "request_rule_id": "codex-exec-approval",
-          "answer_rule_id": "codex-exec-deny-digit",
-          "choice_id": "deny-once",
-          "focus_matcher_id": "focus",
-          "stages": [
-            {
-              "bytes_hex": "33",
-              "required_rule_id": "codex-exec-approval",
-              "required_choice_id": "deny-once"
-            }
-          ],
-          "fixture_ids": [
-            "codex-0.163.0-deny-pre-stage-1",
-            "codex-0.166.0-deny-pre-stage-tmux-120-1",
-            "codex-0.167.0-deny-pre-stage-tmux-120-1"
-          ]
-        }
-      ],
-      "director_pty": {
-        "coverage": "tested",
-        "frontend": "codex_no_daemon",
-        "native_versions": ["0.177.3"],
-        "composer_locator": "codex_editor",
-        "rule_ids": [
-          "codex-idle-composer",
-          "codex-suggestion-composer",
-          "codex-composer-text"
-        ],
-        "literal_framing": "bracketed_paste",
-        "plain_limit": null,
-        "fixture_ids": [
-          "codex-0.172.0-director-busy-herdr-120-1",
-          "codex-0.172.0-director-busy-tmux-120-1",
-          "codex-0.172.0-director-idle-empty-herdr-120-1",
-          "codex-0.172.0-director-idle-empty-tmux-120-1",
-          "codex-0.172.0-director-one-herdr-120-1",
-          "codex-0.172.0-director-one-tmux-120-1",
-          "codex-0.172.0-director-paste-4000-herdr-120-1",
-          "codex-0.172.0-director-paste-4000-post-submit-herdr-120-1",
-          "codex-0.172.0-director-paste-4000-post-submit-tmux-120-1",
-          "codex-0.172.0-director-paste-4000-tmux-120-1",
-          "codex-0.172.0-director-wrap-herdr-120-1",
-          "codex-0.172.0-director-wrap-tmux-120-1",
-          "codex-0.177.3-composer-259-herdr-director-draft-119",
-          "codex-0.177.3-composer-259-herdr-director-warm-119",
-          "codex-0.177.3-composer-259-tmux-member-draft-120",
-          "codex-0.172.0-composer-259-tmux-member-legacy-idle-120",
-          "codex-0.172.0-composer-259-tmux-member-legacy-one-120",
-          "codex-0.172.0-composer-259-tmux-member-legacy-wrap-120",
-          "codex-0.172.0-composer-259-tmux-member-legacy-clear-120",
-          "codex-0.172.0-composer-259-herdr-director-legacy-idle-90",
-          "codex-0.172.0-composer-259-herdr-director-legacy-one-90",
-          "codex-0.172.0-composer-259-herdr-director-legacy-clear-90"
-        ]
-      }
-    }
+    "rule/codex-composer-text": [
+      "codex-0.169.0-director-one-herdr-120-1",
+      "codex-0.169.0-director-one-tmux-120-1",
+      "codex-0.169.0-director-wrap-herdr-120-1",
+      "codex-0.169.0-director-wrap-tmux-120-1",
+      "codex-0.172.0-director-one-tmux-120-1",
+      "codex-0.172.0-director-one-herdr-120-1",
+      "codex-0.172.0-director-wrap-tmux-120-1",
+      "codex-0.172.0-director-wrap-herdr-120-1",
+      "codex-0.172.0-director-paste-4000-tmux-120-1",
+      "codex-0.172.0-director-paste-4000-herdr-120-1"
+    ],
+    "answer/codex-exec-allow-y": [
+      "codex-0.163.0-allow-pre-stage-1",
+      "codex-0.166.0-allow-pre-stage-tmux-120-1",
+      "codex-0.167.0-allow-pre-stage-tmux-120-1"
+    ],
+    "answer/codex-exec-deny-digit": [
+      "codex-0.163.0-deny-pre-stage-1",
+      "codex-0.166.0-deny-pre-stage-tmux-120-1",
+      "codex-0.167.0-deny-pre-stage-tmux-120-1"
+    ],
+    "submission/prompt": [
+      "codex-0.167.0-composer-prompt-plain-41-literal-tmux-120-1",
+      "codex-0.167.0-composer-prompt-plain-41-post-submit-tmux-120-1",
+      "codex-0.167.0-composer-prompt-plain-1024-post-submit-tmux-120-1",
+      "codex-0.167.0-composer-prompt-paste-4000-post-submit-tmux-120-1",
+      "codex-0.167.0-composer-prompt-plain-41-literal-herdr-092-1",
+      "codex-0.167.0-composer-prompt-plain-41-post-submit-herdr-092-1",
+      "codex-0.167.0-composer-prompt-plain-1024-post-submit-herdr-092-1",
+      "codex-0.167.0-composer-prompt-paste-4000-post-submit-herdr-092-1",
+      "codex-0.169.0-composer-prompt-plain-1024-literal-tmux-80-1",
+      "codex-0.169.0-composer-prompt-paste-placeholder-1024-literal-herdr-81-1",
+      "codex-0.169.0-composer-prompt-wrap-literal-tmux-120-1",
+      "codex-0.169.0-composer-prompt-paste-2000-literal-tmux-120-1",
+      "codex-0.177.3-composer-geometry-idle-empty-herdr-12x120-1",
+      "codex-0.177.3-composer-geometry-idle-empty-herdr-12x80-1",
+      "codex-0.170.0-composer-geometry-idle-empty-herdr-9x120-1",
+      "codex-0.170.0-composer-geometry-idle-empty-herdr-9x80-1",
+      "codex-0.170.0-composer-geometry-idle-empty-tmux-12x120-1",
+      "codex-0.170.0-composer-geometry-idle-empty-tmux-12x80-1",
+      "codex-0.170.0-composer-geometry-idle-empty-tmux-5x40-1",
+      "codex-0.170.0-composer-geometry-idle-empty-tmux-9x120-1",
+      "codex-0.170.0-composer-geometry-idle-empty-tmux-9x80-1",
+      "codex-0.170.0-composer-geometry-idle-hold-herdr-2x10-1",
+      "codex-0.170.0-composer-geometry-idle-hold-herdr-4x40-1",
+      "codex-0.170.0-composer-geometry-idle-hold-tmux-2x10-1",
+      "codex-0.177.3-composer-geometry-idle-one-herdr-12x120-1",
+      "codex-0.177.3-composer-geometry-idle-one-herdr-12x80-1",
+      "codex-0.170.0-composer-geometry-idle-one-herdr-9x120-1",
+      "codex-0.170.0-composer-geometry-idle-one-herdr-9x80-1",
+      "codex-0.170.0-composer-geometry-idle-one-tmux-12x120-1",
+      "codex-0.170.0-composer-geometry-idle-one-tmux-12x80-1",
+      "codex-0.170.0-composer-geometry-idle-one-tmux-5x40-1",
+      "codex-0.170.0-composer-geometry-idle-one-tmux-9x120-1",
+      "codex-0.170.0-composer-geometry-idle-one-tmux-9x80-1",
+      "codex-0.170.0-composer-geometry-idle-partial-herdr-12x120-1",
+      "codex-0.170.0-composer-geometry-idle-partial-herdr-12x80-1",
+      "codex-0.170.0-composer-geometry-idle-partial-herdr-9x120-1",
+      "codex-0.170.0-composer-geometry-idle-partial-herdr-9x80-1",
+      "codex-0.170.0-composer-geometry-idle-partial-tmux-12x120-1",
+      "codex-0.170.0-composer-geometry-idle-partial-tmux-12x80-1",
+      "codex-0.170.0-composer-geometry-idle-partial-tmux-5x40-1",
+      "codex-0.170.0-composer-geometry-idle-partial-tmux-9x120-1",
+      "codex-0.170.0-composer-geometry-idle-partial-tmux-9x80-1",
+      "codex-0.170.0-composer-geometry-idle-scrolled-herdr-12x120-1",
+      "codex-0.170.0-composer-geometry-idle-scrolled-herdr-12x80-1",
+      "codex-0.170.0-composer-geometry-idle-scrolled-herdr-9x120-1",
+      "codex-0.170.0-composer-geometry-idle-scrolled-herdr-9x80-1",
+      "codex-0.170.0-composer-geometry-idle-scrolled-tmux-12x120-1",
+      "codex-0.170.0-composer-geometry-idle-scrolled-tmux-12x80-1",
+      "codex-0.170.0-composer-geometry-idle-scrolled-tmux-5x40-1",
+      "codex-0.170.0-composer-geometry-idle-scrolled-tmux-9x120-1",
+      "codex-0.170.0-composer-geometry-idle-scrolled-tmux-9x80-1",
+      "codex-0.170.0-composer-geometry-idle-v0-herdr-12x120-1",
+      "codex-0.170.0-composer-geometry-idle-v0-herdr-12x80-1",
+      "codex-0.170.0-composer-geometry-idle-v0-herdr-9x120-1",
+      "codex-0.170.0-composer-geometry-idle-v0-herdr-9x80-1",
+      "codex-0.170.0-composer-geometry-idle-v0-tmux-12x120-1",
+      "codex-0.170.0-composer-geometry-idle-v0-tmux-12x80-1",
+      "codex-0.170.0-composer-geometry-idle-v0-tmux-5x40-1",
+      "codex-0.170.0-composer-geometry-idle-v0-tmux-9x120-1",
+      "codex-0.170.0-composer-geometry-idle-v0-tmux-9x80-1",
+      "codex-0.170.0-composer-geometry-working-empty-herdr-12x120-1",
+      "codex-0.170.0-composer-geometry-working-empty-herdr-12x80-1",
+      "codex-0.170.0-composer-geometry-working-empty-herdr-9x120-1",
+      "codex-0.170.0-composer-geometry-working-empty-herdr-9x80-1",
+      "codex-0.170.0-composer-geometry-working-empty-tmux-12x120-1",
+      "codex-0.170.0-composer-geometry-working-empty-tmux-12x80-1",
+      "codex-0.170.0-composer-geometry-working-empty-tmux-5x40-1",
+      "codex-0.170.0-composer-geometry-working-empty-tmux-9x120-1",
+      "codex-0.170.0-composer-geometry-working-empty-tmux-9x80-1",
+      "codex-0.170.0-composer-geometry-working-hold-herdr-2x10-1",
+      "codex-0.170.0-composer-geometry-working-hold-herdr-4x40-1",
+      "codex-0.170.0-composer-geometry-working-hold-tmux-2x10-1",
+      "codex-0.170.0-composer-geometry-working-one-herdr-12x120-1",
+      "codex-0.170.0-composer-geometry-working-one-herdr-12x80-1",
+      "codex-0.170.0-composer-geometry-working-one-herdr-9x120-1",
+      "codex-0.170.0-composer-geometry-working-one-herdr-9x80-1",
+      "codex-0.170.0-composer-geometry-working-one-tmux-12x120-1",
+      "codex-0.170.0-composer-geometry-working-one-tmux-12x80-1",
+      "codex-0.170.0-composer-geometry-working-one-tmux-5x40-1",
+      "codex-0.170.0-composer-geometry-working-one-tmux-9x120-1",
+      "codex-0.170.0-composer-geometry-working-one-tmux-9x80-1",
+      "codex-0.170.0-composer-geometry-working-partial-herdr-12x120-1",
+      "codex-0.170.0-composer-geometry-working-partial-herdr-12x80-1",
+      "codex-0.170.0-composer-geometry-working-partial-herdr-9x120-1",
+      "codex-0.170.0-composer-geometry-working-partial-herdr-9x80-1",
+      "codex-0.170.0-composer-geometry-working-partial-tmux-12x120-1",
+      "codex-0.170.0-composer-geometry-working-partial-tmux-12x80-1",
+      "codex-0.170.0-composer-geometry-working-partial-tmux-5x40-1",
+      "codex-0.170.0-composer-geometry-working-partial-tmux-9x120-1",
+      "codex-0.170.0-composer-geometry-working-partial-tmux-9x80-1",
+      "codex-0.170.0-composer-geometry-working-scrolled-herdr-12x120-1",
+      "codex-0.170.0-composer-geometry-working-scrolled-herdr-12x80-1",
+      "codex-0.170.0-composer-geometry-working-scrolled-herdr-9x120-1",
+      "codex-0.170.0-composer-geometry-working-scrolled-herdr-9x80-1",
+      "codex-0.170.0-composer-geometry-working-scrolled-tmux-12x120-1",
+      "codex-0.170.0-composer-geometry-working-scrolled-tmux-12x80-1",
+      "codex-0.170.0-composer-geometry-working-scrolled-tmux-5x40-1",
+      "codex-0.170.0-composer-geometry-working-scrolled-tmux-9x120-1",
+      "codex-0.170.0-composer-geometry-working-scrolled-tmux-9x80-1",
+      "codex-0.170.0-composer-geometry-working-v0-herdr-12x120-1",
+      "codex-0.170.0-composer-geometry-working-v0-herdr-12x80-1",
+      "codex-0.170.0-composer-geometry-working-v0-herdr-9x120-1",
+      "codex-0.170.0-composer-geometry-working-v0-herdr-9x80-1",
+      "codex-0.170.0-composer-geometry-working-v0-tmux-12x120-1",
+      "codex-0.170.0-composer-geometry-working-v0-tmux-12x80-1",
+      "codex-0.170.0-composer-geometry-working-v0-tmux-5x40-1",
+      "codex-0.170.0-composer-geometry-working-v0-tmux-9x120-1",
+      "codex-0.170.0-composer-geometry-working-v0-tmux-9x80-1",
+      "codex-0.177.3-composer-259-tmux-member-draft-120",
+      "codex-0.177.3-composer-259-tmux-member-small-hold-40",
+      "codex-0.177.3-composer-259-herdr-member-small-hold-40",
+      "codex-0.172.0-composer-259-tmux-member-legacy-one-120",
+      "codex-0.172.0-composer-259-tmux-member-legacy-wrap-120",
+      "codex-0.172.0-composer-259-herdr-member-legacy-one-119",
+      "codex-0.172.0-composer-259-herdr-member-legacy-wrap-119"
+    ],
+    "submission/exec": [
+      "codex-0.167.0-composer-exec-plain-42-literal-tmux-120-1",
+      "codex-0.167.0-composer-exec-plain-998-post-submit-tmux-120-1",
+      "codex-0.167.0-composer-exec-paste-4000-post-submit-tmux-120-1",
+      "codex-0.167.0-composer-exec-plain-42-literal-herdr-092-1",
+      "codex-0.167.0-composer-exec-plain-998-post-submit-herdr-092-1",
+      "codex-0.167.0-composer-exec-paste-4000-post-submit-herdr-092-1",
+      "codex-0.169.0-composer-exec-plain-1000-literal-tmux-80-1",
+      "codex-0.169.0-composer-exec-plain-1000-literal-herdr-81-1",
+      "codex-0.169.0-composer-exec-wrap-literal-tmux-120-1",
+      "codex-0.169.0-composer-exec-paste-2000-literal-tmux-120-1",
+      "codex-0.177.3-composer-259-tmux-member-exec-120",
+      "codex-0.177.3-composer-259-tmux-member-execwrap-120",
+      "codex-0.177.3-composer-259-herdr-member-exec-119",
+      "codex-0.177.3-composer-259-herdr-member-execwrap-119"
+    ],
+    "detection": [
+      "codex-0.163.0-on-request-permission-1",
+      "codex-0.166.0-deny-pre-stage-tmux-120-1",
+      "codex-0.166.0-allow-pre-stage-tmux-120-1",
+      "codex-0.167.0-deny-pre-stage-tmux-120-1",
+      "codex-0.167.0-allow-pre-stage-tmux-120-1"
+    ],
+    "composer": [
+      "codex-0.167.0-composer-exec-paste-1037-args-post-1900ms-tapped-v2-herdr-119-19",
+      "codex-0.167.0-composer-exec-paste-1037-args-post-1900ms-tapped-v2-tmux-120-19",
+      "codex-0.167.0-composer-exec-paste-40-args-post-1900ms-tapped-v2-herdr-119-13",
+      "codex-0.167.0-composer-exec-paste-40-args-post-1900ms-tapped-v2-tmux-120-13",
+      "codex-0.167.0-composer-exec-paste-4000-args-max-preview-chunks-post-1900ms-tapped-v2-herdr-119-25",
+      "codex-0.167.0-composer-exec-paste-4000-args-max-preview-chunks-post-1900ms-tapped-v2-tmux-120-25",
+      "codex-0.167.0-composer-exec-plain-1000-args-execution-proof-post-1900ms-tapped-v2-herdr-119-12",
+      "codex-0.167.0-composer-exec-plain-1000-args-execution-proof-post-1900ms-tapped-v2-tmux-120-12",
+      "codex-0.167.0-composer-exec-plain-1001-args-execution-proof-post-1900ms-tapped-v2-herdr-119-18",
+      "codex-0.167.0-composer-exec-plain-1001-args-execution-proof-post-1900ms-tapped-v2-tmux-120-18",
+      "codex-0.167.0-composer-exec-plain-1024-args-post-1900ms-tapped-v2-herdr-119-31",
+      "codex-0.167.0-composer-exec-plain-1024-args-post-1900ms-tapped-v2-tmux-120-31",
+      "codex-0.167.0-composer-exec-plain-1025-args-post-1900ms-tapped-v2-herdr-119-37",
+      "codex-0.167.0-composer-exec-plain-1025-args-post-1900ms-tapped-v2-tmux-120-37",
+      "codex-0.167.0-composer-exec-plain-40-args-post-1900ms-tapped-v2-herdr-119-7",
+      "codex-0.167.0-composer-exec-plain-40-args-post-1900ms-tapped-v2-tmux-120-7",
+      "codex-0.167.0-composer-exec-unsubmitted-literal-confirmed-tapped-v2-herdr-119-40",
+      "codex-0.167.0-composer-exec-unsubmitted-literal-confirmed-tapped-v2-tmux-120-40",
+      "codex-0.167.0-composer-prompt-idle-mode-2004-tapped-v2-herdr-119-1",
+      "codex-0.167.0-composer-prompt-idle-mode-2004-tapped-v2-tmux-120-1",
+      "codex-0.167.0-composer-prompt-paste-1037-post-1900ms-tapped-v2-herdr-119-19",
+      "codex-0.167.0-composer-prompt-paste-1037-post-1900ms-tapped-v2-tmux-120-19",
+      "codex-0.167.0-composer-prompt-paste-40-post-1900ms-tapped-v2-herdr-119-13",
+      "codex-0.167.0-composer-prompt-paste-40-post-1900ms-tapped-v2-tmux-120-13",
+      "codex-0.167.0-composer-prompt-paste-4000-max-preview-chunks-post-1900ms-tapped-v2-herdr-119-25",
+      "codex-0.167.0-composer-prompt-paste-4000-max-preview-chunks-post-1900ms-tapped-v2-tmux-120-25",
+      "codex-0.167.0-composer-prompt-plain-1024-post-1900ms-tapped-v2-herdr-119-31",
+      "codex-0.167.0-composer-prompt-plain-1024-post-1900ms-tapped-v2-tmux-120-31",
+      "codex-0.167.0-composer-prompt-plain-1025-post-1900ms-tapped-v2-herdr-119-37",
+      "codex-0.167.0-composer-prompt-plain-1025-post-1900ms-tapped-v2-tmux-120-37",
+      "codex-0.167.0-composer-prompt-plain-40-post-1900ms-tapped-v2-herdr-119-7",
+      "codex-0.167.0-composer-prompt-plain-40-post-1900ms-tapped-v2-tmux-120-7",
+      "codex-0.167.0-composer-prompt-unsubmitted-literal-confirmed-tapped-v2-herdr-119-1",
+      "codex-0.167.0-composer-prompt-unsubmitted-literal-confirmed-tapped-v2-tmux-120-1",
+      "codex-0.167.0-composer-prompt-unsubmitted-literal-tapped-v2-herdr-119-41",
+      "codex-0.167.0-composer-prompt-unsubmitted-literal-tapped-v2-tmux-120-41",
+      "codex-0.167.0-composer-exec-plain-42-args-literal-tapped-v2-herdr-119-39",
+      "codex-0.167.0-composer-exec-plain-42-args-literal-tapped-v2-tmux-120-39",
+      "codex-0.167.0-composer-prompt-retained-authoritative-no-submit-tapped-v2-herdr-119-2",
+      "codex-0.167.0-composer-prompt-retained-authoritative-no-submit-tapped-v2-tmux-120-2",
+      "codex-0.167.0-suggestion-tmux-120-1",
+      "codex-0.167.0-deny-post-stage-tmux-120-1",
+      "codex-0.167.0-allow-post-stage-tmux-120-1",
+      "codex-0.167.0-composer-idle-empty-tmux-120-1",
+      "codex-0.167.0-composer-idle-empty-herdr-092-1",
+      "codex-0.167.0-composer-prompt-plain-41-literal-tmux-120-1",
+      "codex-0.167.0-composer-prompt-plain-41-post-submit-tmux-120-1",
+      "codex-0.167.0-composer-prompt-plain-1024-post-submit-tmux-120-1",
+      "codex-0.167.0-composer-prompt-paste-4000-post-submit-tmux-120-1",
+      "codex-0.167.0-composer-exec-plain-42-literal-tmux-120-1",
+      "codex-0.167.0-composer-exec-plain-998-post-submit-tmux-120-1",
+      "codex-0.167.0-composer-exec-paste-4000-post-submit-tmux-120-1",
+      "codex-0.167.0-composer-prompt-plain-41-literal-herdr-092-1",
+      "codex-0.167.0-composer-prompt-plain-41-post-submit-herdr-092-1",
+      "codex-0.167.0-composer-prompt-plain-1024-post-submit-herdr-092-1",
+      "codex-0.167.0-composer-prompt-paste-4000-post-submit-herdr-092-1",
+      "codex-0.167.0-composer-exec-plain-42-literal-herdr-092-1",
+      "codex-0.167.0-composer-exec-plain-998-post-submit-herdr-092-1",
+      "codex-0.167.0-composer-exec-paste-4000-post-submit-herdr-092-1",
+      "codex-0.177.3-composer-259-tmux-member-clear-120",
+      "codex-0.172.0-composer-259-tmux-member-legacy-idle-120",
+      "codex-0.172.0-composer-259-tmux-member-legacy-clear-120",
+      "codex-0.172.0-composer-259-herdr-member-legacy-idle-119",
+      "codex-0.172.0-composer-259-herdr-member-legacy-clear-119"
+    ],
+    "director_pty": [
+      "codex-0.172.0-director-busy-herdr-120-1",
+      "codex-0.172.0-director-busy-tmux-120-1",
+      "codex-0.172.0-director-idle-empty-herdr-120-1",
+      "codex-0.172.0-director-idle-empty-tmux-120-1",
+      "codex-0.172.0-director-one-herdr-120-1",
+      "codex-0.172.0-director-one-tmux-120-1",
+      "codex-0.172.0-director-paste-4000-herdr-120-1",
+      "codex-0.172.0-director-paste-4000-post-submit-herdr-120-1",
+      "codex-0.172.0-director-paste-4000-post-submit-tmux-120-1",
+      "codex-0.172.0-director-paste-4000-tmux-120-1",
+      "codex-0.172.0-director-wrap-herdr-120-1",
+      "codex-0.172.0-director-wrap-tmux-120-1",
+      "codex-0.177.3-composer-259-herdr-director-draft-119",
+      "codex-0.177.3-composer-259-herdr-director-warm-119",
+      "codex-0.177.3-composer-259-tmux-member-draft-120",
+      "codex-0.172.0-composer-259-tmux-member-legacy-idle-120",
+      "codex-0.172.0-composer-259-tmux-member-legacy-one-120",
+      "codex-0.172.0-composer-259-tmux-member-legacy-wrap-120",
+      "codex-0.172.0-composer-259-tmux-member-legacy-clear-120",
+      "codex-0.172.0-composer-259-herdr-director-legacy-idle-90",
+      "codex-0.172.0-composer-259-herdr-director-legacy-one-90",
+      "codex-0.172.0-composer-259-herdr-director-legacy-clear-90"
+    ]
   },
   "screens": {
     "codex-0.171.0-preview-stalls-goal-empty-tmux-124-1": {

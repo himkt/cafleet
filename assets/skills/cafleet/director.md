@@ -259,7 +259,7 @@ Apply host and request-specific policy before answering a native request: keys c
 
 ## Runtime events
 
-You own `permission inspect`/`respond` and `input reconcile`, each taking your literal ID as `--from-member-id` ([CLI guard](cli.md#director-only-command-guard)). Unknown profile coverage preserves manual work and fallback.
+You own `permission inspect`/`respond` and `input reconcile`, each taking your literal ID as `--from-member-id` ([CLI guard](cli.md#director-only-command-guard)). Unknown detection coverage preserves manual work and fallback.
 
 For each [runtime event](cli.md#runtime-events), verify the notification's message ID, fleet, Director, member, run and event against [`cafleet event show EVENT_ID --json`](cli.md#event-show). Only use the durable action's `inspect_argv` after verification. Preserve every argument, including the selected database.
 
@@ -276,13 +276,13 @@ For each [runtime event](cli.md#runtime-events), verify the notification's messa
 
 A `question` event (`review_question`) differs in three steps: `permission inspect` lists answerable `supported_choices`; verified auto mode picks a listed choice as the backend note directs, otherwise the user chooses; `permission respond` takes `--choice CHOICE_ID` in place of `--decision`. With no listed choice, ask the user to answer on the native surface.
 
-A response answers one request through a tested profile plan and leaves host policy unchanged. Reinspect after keyboard or pointer input (terminal replies excluded) or a change in request, ownership, visibility, focus or answer plan. The token can change within an episode.
+A response answers one request through a tested backend answer plan and leaves host policy unchanged. Reinspect after keyboard or pointer input (terminal replies excluded) or a change in request, ownership, visibility, focus or answer plan. The token can change within an episode.
 
 ### Reconcile generated input
 
 Record and [verify](#runtime-events) each `input_delivery_result`. Retain every `input_id` from stdout, events and uncertainty errors. Check the run, state and [`stop_cause`](cli.md#input-show-and-input-reconcile) with `cafleet input show INPUT_ID --json` and inspect the pane and composer diagnostic before selecting another key. Resolve uncertain prompt and exec receipts before resuming queued input. Preview admission after a possible explicit literal write also requires fresh, verified empty chat after that write.
 
-Only you record evidence-based `input reconcile`, for prompt and exec; its [CLI contract](cli.md#input-show-and-input-reconcile) owns the preconditions. Route a composer rule that never verifies empty as a bundled-profile defect.
+Only you record evidence-based `input reconcile`, for prompt and exec; its [CLI contract](cli.md#input-show-and-input-reconcile) owns the preconditions. Route a composer rule that never verifies empty as a backend editor-verification defect.
 
 [Verify](#runtime-events) each event below and record the named fields.
 

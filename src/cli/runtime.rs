@@ -2,7 +2,7 @@ use crate::broker::runtime;
 use crate::cli::checked;
 use crate::cli::emit;
 use crate::cli::nonblank;
-use crate::coding_agent::catalog::AnswerKey;
+use crate::coding_agent::terminal::AnswerKey;
 use crate::error::CafleetError;
 use crate::runtime::validate_request_token;
 use clap::Subcommand;
@@ -11,7 +11,7 @@ use clap::builder::TypedValueParser;
 use rusqlite::Connection;
 
 fn choice_id(value: &str) -> Result<String, String> {
-    if crate::coding_agent::catalog::valid_choice_id(value) {
+    if crate::coding_agent::terminal::valid_choice_id(value) {
         Ok(value.into())
     } else {
         Err("a choice id is 1-64 bytes of lowercase hyphen-separated words".into())

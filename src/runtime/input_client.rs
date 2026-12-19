@@ -1507,12 +1507,16 @@ mod tests {
 
     #[test]
     fn permission_inspection_reply_binds_backend_native_version_and_tested_capability_fields() {
-        use crate::coding_agent::catalog::test_support::inspection_fixture_definition;
-        use crate::runtime::service::test_support::observation_services::synthetic;
+        use crate::runtime::service::test_support::{
+            ServiceConfiguration, ServiceScenario, observation_services,
+        };
 
         let mut fixture = ServiceFixture::configured(false, |fixture, spec| {
-            synthetic(fixture, spec);
-            overwrite_observation_catalog(fixture, inspection_fixture_definition());
+            observation_services::configure(
+                fixture,
+                spec,
+                ServiceConfiguration::new(ServiceScenario::Inspection),
+            );
         });
         fixture.start_running();
         let outer = Instant::now() + Duration::from_secs(5);
@@ -1616,12 +1620,16 @@ mod tests {
 
     #[test]
     fn permission_inspection_client_accepts_a_tested_reply_for_a_run_without_a_native_version() {
-        use crate::coding_agent::catalog::test_support::inspection_fixture_definition;
-        use crate::runtime::service::test_support::observation_services::synthetic;
+        use crate::runtime::service::test_support::{
+            ServiceConfiguration, ServiceScenario, observation_services,
+        };
 
         let mut fixture = ServiceFixture::configured(false, |fixture, spec| {
-            synthetic(fixture, spec);
-            overwrite_observation_catalog(fixture, inspection_fixture_definition());
+            observation_services::configure(
+                fixture,
+                spec,
+                ServiceConfiguration::new(ServiceScenario::Inspection),
+            );
             fixture
                 .conn
                 .execute(
@@ -1667,12 +1675,16 @@ mod tests {
 
     #[test]
     fn permission_inspection_client_uses_real_guard_original_sql_bound_and_validates_live_reply() {
-        use crate::coding_agent::catalog::test_support::inspection_fixture_definition;
-        use crate::runtime::service::test_support::observation_services::synthetic;
+        use crate::runtime::service::test_support::{
+            ServiceConfiguration, ServiceScenario, observation_services,
+        };
 
         let mut fixture = ServiceFixture::configured(false, |fixture, spec| {
-            synthetic(fixture, spec);
-            overwrite_observation_catalog(fixture, inspection_fixture_definition());
+            observation_services::configure(
+                fixture,
+                spec,
+                ServiceConfiguration::new(ServiceScenario::Inspection),
+            );
         });
         fixture.start_running();
         let outer = Instant::now() + Duration::from_secs(2);
@@ -1821,18 +1833,6 @@ mod tests {
         assert_eq!(message.status, crate::broker::MessageStatus::Queued);
         inspection_barrier(&mut fixture, output_start, "inspection-client-barrier");
         fixture.finish();
-    }
-
-    /// Replaces the catalog in the observation-services file that `synthetic` already wrote.
-    fn overwrite_observation_catalog(fixture: &Fixture, catalog: serde_json::Value) {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(fixture._dir.path().join("observation-services.json"))
-            .unwrap();
-        file.write_all(&serde_json::to_vec(&serde_json::json!({"catalog":catalog})).unwrap())
-            .unwrap();
-        file.sync_all().unwrap();
     }
 
     struct History {
@@ -3474,7 +3474,7 @@ mod tests {
     }
 
     mod permission_history {
-        use crate::coding_agent::catalog::AnswerKey;
+        use crate::coding_agent::terminal::AnswerKey;
         use crate::config::Settings;
         use crate::error::CafleetError;
         use crate::runtime::input_client::test_support::*;

@@ -10,12 +10,12 @@ Model data is refreshed at least every 30 days (last refreshed: 2026-12-13). Pri
 
 A role is eligible (`yes`) only when evidence establishes every requirement; otherwise `no`, naming each unmet one. A Director needs:
 
-- **PTY delivery**. The bundled `director_pty` profile identifies the native frontend and exact versions for automatic previews. [Launch the agent](cli.md#launch) and run `fleet create` from inside its interactive session.
+- **PTY delivery**. The installed release identifies supported native frontends and exact versions for automatic previews. [Launch the agent](cli.md#launch) and run `fleet create` from inside its interactive session.
 - **Goal**: native goal lifecycle controls, or a CAFleet extension verified live for lifecycle, persistence and continuation.
 
 Follow [Director wake](director.md#director-wake) when delivery is held or unavailable.
 
-A Member needs a runner-compatible PTY and a default mode classed `auto` or `manual` whose bundled profile declares its coverage, detects every approval form (a native permission request blocking the member) and answers allow and deny per request. Renderings past the profile's layout limits are answered manually; a backend without a bundled profile launches with `coverage=unknown`.
+A Member needs a runner-compatible PTY and a default mode classed `auto` or `manual`. The backend declares coverage, detects each approval form the mode can render within its measured layouts and supplies request-bound allow and deny. Answer clipped or unrecognized forms in the native pane. A backend without detection launches with `coverage=unknown`.
 
 ## claude
 
@@ -82,7 +82,7 @@ Sources: [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pr
 | Role | Eligible | Basis |
 |---|---|---|
 | Director | `yes` | `goal` `native` (2.1.296); `PTY delivery` 2.1.337 via `cafleet launch` |
-| Member | `yes` | Omitted `auto` automatic review; the bundled Claude profile |
+| Member | `yes` | Omitted `auto` automatic review with native approval detection and request-bound answers |
 
 ## codex
 
@@ -140,7 +140,7 @@ Sources: [OpenAI pricing](https://developers.openai.com/api/docs/pricing.md) and
 | Role | Eligible | Basis |
 |---|---|---|
 | Director | `yes` | `goal` `native` (0.162.1); `PTY delivery` 0.177.3 via `cafleet launch` |
-| Member | `yes` | Omitted `--approve-for-me` automatic review; the bundled Codex profile |
+| Member | `yes` | Omitted `--approve-for-me` automatic review with native approval detection and request-bound answers |
 
 ## opencode
 
@@ -317,7 +317,7 @@ Sources: [OpenCode Go models endpoint](https://opencode.ai/inference/go/v1/model
 | Leading-`!` runs a native shell command in `mini`; its permission boundary is unestablished. | [Native dispatch](director.md#director-side-dispatch) |
 | Default `cafleet-ask` asks for every shell command beyond the broker allows; the member waits while the Director answers through the [runtime procedure](director.md#runtime-events). A `message send --file` naming a `.env` file copies its contents despite `.env` file-tool denials. | `{permission_flags}`; [runtime procedure](director.md#consume-observed-interactions) |
 | Explicit `cafleet` denies every shell command beyond the broker allows without a form; route required denials, and relay any permission popup as an issue. | `{permission_flags}`; [member routing](SKILL.md#reconsider-then-route) |
-| A deny submits an empty reason and ends the member's turn with `Step interrupted`. The bundled profile detects the form at widths of at least `W_min` = 36 columns (rules `opencode-shell-permission`, `opencode-shell-permission-compact`, `opencode-reject-reason-compact`); a narrower pane or a clipped command opens no `interaction_opened` and is answered manually, as is any reason. | [Runtime procedure](director.md#consume-observed-interactions) step 7 |
+| A deny submits an empty reason and ends the member's turn with `Step interrupted`. The backend detects the form at widths of at least `W_min` = 36 columns (rules `opencode-shell-permission`, `opencode-shell-permission-compact`, `opencode-reject-reason-compact`); a narrower pane or a clipped command opens no `interaction_opened` and is answered manually, as is any reason. | [Runtime procedure](director.md#consume-observed-interactions) step 7 |
 
 #### OpenCode Director launch and goal
 
@@ -334,4 +334,4 @@ For a missing tool or an `ok: false` naming `cafleet setup`, run `cafleet doctor
 | Role | Eligible | Basis |
 |---|---|---|
 | Director | `yes` | `goal` `extension` through the `cafleet` plugin under `opencode mini --standalone` (2.2.0 minimum); `PTY delivery` 2.4.5 via `cafleet launch` |
-| Member | `yes` | Omitted `cafleet-ask`, whose form the bundled OpenCode profile detects and answers; runner acceptance on herdr only |
+| Member | `yes` | Omitted `cafleet-ask` with native approval detection and request-bound answers. Runner acceptance on herdr only |

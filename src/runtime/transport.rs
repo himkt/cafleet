@@ -1810,8 +1810,6 @@ mod tests {
         assert!(!transport.observation_complete());
     }
 
-    use crate::coding_agent::ProfileCatalog;
-
     use crate::runtime::observation::test_support::controller::fixture_clock;
     use crate::runtime::transport::REPLY_PREFIX_BOUND;
     use crate::runtime::writer::test_support::Hooks;
@@ -2116,9 +2114,7 @@ mod tests {
             let time = Arc::new(TestClock::starting_at(Instant::now()));
             let until = time.now() + Duration::from_secs(4);
             let fixture = WriterFixture::new();
-            let controller =
-                ObservationController::new(&fixture.fixture.run, ProfileCatalog::bundled())
-                    .unwrap();
+            let controller = ObservationController::new(&fixture.fixture.run, None).unwrap();
             let hooks = Arc::new(Hooks::default());
             let release = Some(Release(hooks.clone()));
             let mut writer = start(&fixture, hooks.clone());
@@ -2788,7 +2784,7 @@ mod tests {
     }
 
     #[test]
-    fn profile_submit_sequence_spans_reads_and_ignores_terminal_replies() {
+    fn preview_submit_sequence_spans_reads_and_ignores_terminal_replies() {
         let mut transport = transport();
         transport.set_preview_submit(b"xyx");
         let mut pty = FakePty::new(b"", 1);

@@ -1,730 +1,255 @@
 {
-  "schema_version": 1,
   "backend": "opencode",
-  "profile": {
-    "rules": [
-      {
-        "id": "opencode-shell-permission",
-        "priority": 100,
-        "observation": "permission_request",
-        "region": {
-          "screen": "primary",
-          "start_pattern": "^  △ Permission required[\\t-\\r \\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}]*$",
-          "end_pattern": "  ⇆ select  enter confirm  esc reject[\\t-\\r \\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}]*$",
-          "max_rows": 24,
-          "cursor": "any"
-        },
-        "matchers": [
-          {
-            "id": "heading",
-            "scope": "line",
-            "pattern": "^  △ Permission required[\\t-\\r \\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}]*$"
-          },
-          {
-            "id": "shell",
-            "scope": "line",
-            "pattern": "^   # Shell command(?:[\\t-\\r \\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}]|$)"
-          },
-          {
-            "id": "operation",
-            "scope": "region",
-            "pattern": "(?m)^  \\$ (?P<operation>[^\\t-\\r \\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}][^\\n]*(?:\\n  [^\\t-\\r \\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}][^\\n]*)*)(?:\\n *(?:█ *)?)*\\n   Allow once   "
-          },
-          {
-            "id": "unclipped",
-            "scope": "region",
-            "pattern": "(?m)^   # Shell command +█ *\\n(?: *█ *\\n)*  \\$ [^\\n]*█ *(?:\\n  [^\\t-\\r \\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}][^\\n]*█ *)*(?:\\n *(?:█ *)?)*\\n   Allow once   "
-          },
-          {
-            "id": "controls",
-            "scope": "region",
-            "pattern": "(?m)^   Allow once   (?:Always allow   )?Reject(?: +⇆ select  enter confirm  esc reject *| *(?:\\n *)*\\n  ⇆ select  enter confirm  esc reject *)\\z"
-          },
-          {
-            "id": "focus",
-            "scope": "line",
-            "pattern": "^   Allow once   (?:Always allow   )?Reject(?: +⇆ select  enter confirm  esc reject)?[\\t-\\r \\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}]*$",
-            "focus_style": "background"
-          },
-          {
-            "id": "allow",
-            "scope": "line",
-            "pattern": "^   (?P<label>Allow once)   "
-          },
-          {
-            "id": "deny",
-            "scope": "line",
-            "pattern": "(?:Allow once|Always allow)   (?P<label>Reject)(?: |$)"
-          }
-        ],
-        "extract": {
-          "operation": {
-            "matcher_id": "operation",
-            "capture": "operation",
-            "row_margin": "  ",
-            "margin_rows": "continuation",
-            "row_trailer": "█"
-          },
-          "choices": [
-            {
-              "id": "allow-once",
-              "label": {
-                "matcher_id": "allow",
-                "capture": "label"
-              },
-              "scope": "single_request"
-            },
-            {
-              "id": "deny-once",
-              "label": {
-                "matcher_id": "deny",
-                "capture": "label"
-              },
-              "scope": "single_request"
-            }
-          ]
-        },
-        "verified_noninteraction": false
-      },
-      {
-        "id": "opencode-reject-reason",
-        "priority": 100,
-        "observation": "permission_continuation",
-        "region": {
-          "screen": "primary",
-          "start_pattern": "^  △ Reject permission[\\t-\\r \\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}]*$",
-          "end_pattern": "  enter confirm  esc cancel[\\t-\\r \\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}]*$",
-          "max_rows": 24,
-          "cursor": "any"
-        },
-        "matchers": [
-          {
-            "id": "heading",
-            "scope": "line",
-            "pattern": "^  △ Reject permission[\\t-\\r \\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}]*$"
-          },
-          {
-            "id": "empty_reason",
-            "scope": "region",
-            "pattern": "(?m)^  △ Reject permission *(?:\\n *)*\\n  Tell OpenCode what to do differently *(?:\\n *)*\\n  Tell OpenCode what to do differently(?: {2,}enter confirm  esc cancel *| *(?:\\n *)*\\n  enter confirm  esc cancel *)\\z"
-          }
-        ],
-        "extract": {
-          "operation": null,
-          "choices": []
-        },
-        "verified_noninteraction": false,
-        "continues_rule_id": "opencode-shell-permission",
-        "continues_choice_id": "deny-once",
-        "fixture_ids": [
-          "opencode-2.1.4-deny-pre-stage-3",
-          "opencode-2.1.4-narrow-deny-pre-stage-3-057-1",
-          "opencode-2.2.7-deny-pre-stage-3-tmux-120-1",
-          "opencode-2.2.7-deny-pre-stage-3-tmux-057-1"
-        ]
-      },
-      {
-        "id": "opencode-shell-permission-compact",
-        "priority": 100,
-        "observation": "permission_request",
-        "region": {
-          "screen": "primary",
-          "start_pattern": "^△ Permission required[\\t-\\r \\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}]*$",
-          "end_pattern": "pgup/pgdn scroll[\\t-\\r \\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}]*$",
-          "max_rows": 24,
-          "cursor": "any"
-        },
-        "matchers": [
-          {
-            "id": "heading",
-            "scope": "line",
-            "pattern": "^△ Permission required[\\t-\\r \\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}]*$"
-          },
-          {
-            "id": "shell",
-            "scope": "line",
-            "pattern": "^# Shell command(?:[\\t-\\r \\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}]|$)"
-          },
-          {
-            "id": "operation",
-            "scope": "region",
-            "pattern": "(?m)^\\$ (?P<operation>[^\\t-\\r \\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}][^\\n]*(?:\\n[^\\t-\\r \\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}][^\\n]*)*)(?:\\n *(?:█ *)?)*\\n Allow once   "
-          },
-          {
-            "id": "unclipped",
-            "scope": "region",
-            "pattern": "(?m)^# Shell command +█ *\\n(?: *█ *\\n)*\\$ [^\\n]*█ *(?:\\n[^\\t-\\r \\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}][^\\n]*█ *)*(?:\\n *(?:█ *)?)*\\n Allow once   "
-          },
-          {
-            "id": "controls",
-            "scope": "region",
-            "pattern": "(?m)^ Allow once   (?:Always allow   )?Reject(?: +pgup/pgdn scroll *| *(?:\\n *)*\\npgup/pgdn scroll *)\\z"
-          },
-          {
-            "id": "focus",
-            "scope": "line",
-            "pattern": "^ Allow once   (?:Always allow   )?Reject(?: +pgup/pgdn scroll)?[\\t-\\r \\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}]*$",
-            "focus_style": "background"
-          },
-          {
-            "id": "allow",
-            "scope": "line",
-            "pattern": "^ (?P<label>Allow once)   "
-          },
-          {
-            "id": "deny",
-            "scope": "line",
-            "pattern": "(?:Allow once|Always allow)   (?P<label>Reject)(?: |$)"
-          }
-        ],
-        "extract": {
-          "operation": {
-            "matcher_id": "operation",
-            "capture": "operation",
-            "row_trailer": "█"
-          },
-          "choices": [
-            {
-              "id": "allow-once",
-              "label": {
-                "matcher_id": "allow",
-                "capture": "label"
-              },
-              "scope": "single_request"
-            },
-            {
-              "id": "deny-once",
-              "label": {
-                "matcher_id": "deny",
-                "capture": "label"
-              },
-              "scope": "single_request"
-            }
-          ]
-        },
-        "verified_noninteraction": false
-      },
-      {
-        "id": "opencode-reject-reason-compact",
-        "priority": 100,
-        "observation": "permission_continuation",
-        "region": {
-          "screen": "primary",
-          "start_pattern": "^△ Reject permission[\\t-\\r \\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}]*$",
-          "end_pattern": "^enter reject esc back[\\t-\\r \\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}]*$",
-          "max_rows": 24,
-          "cursor": "any"
-        },
-        "matchers": [
-          {
-            "id": "heading",
-            "scope": "line",
-            "pattern": "^△ Reject permission[\\t-\\r \\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}]*$"
-          },
-          {
-            "id": "empty_reason",
-            "scope": "region",
-            "pattern": "(?m)^△ Reject permission *(?:\\n *)*\\nTell OpenCode what to do differently *(?:\\n *)*\\nenter reject esc back *\\z"
-          }
-        ],
-        "extract": {
-          "operation": null,
-          "choices": []
-        },
-        "verified_noninteraction": false,
-        "continues_rule_id": "opencode-shell-permission-compact",
-        "continues_choice_id": "deny-once",
-        "fixture_ids": [
-          "opencode-2.1.4-compact-deny-pre-stage-3-055-1",
-          "opencode-2.1.4-narrow-deny-pre-stage-3-min-1",
-          "opencode-2.2.7-deny-pre-stage-3-tmux-055-1",
-          "opencode-2.2.7-deny-pre-stage-3-tmux-036-1"
-        ]
-      },
-      {
-        "id": "opencode-idle-composer",
-        "priority": 50,
-        "observation": "composer_empty",
-        "region": {
-          "screen": "primary",
-          "start_pattern": "^┃ ",
-          "end_pattern": "^(?:[^\\t-\\r \\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}] esc (?:interrupt|stop) · )?(?:ctrl\\+x q [0-9]+ pending · )?(?:[A-RT-Za-df-z0-9][^·]*|S(?:[^h·][^·]*)?|Sh(?:[^e·][^·]*)?|She(?:[^l·][^·]*)?|Shel(?:[^l·][^·]*)?|Shell[^·]+|e(?:[^s·][^·]*)?|es(?:[^c·][^·]*)?|esc(?:[^ ·][^·]*)?|esc (?:[^n·][^·]*)?|esc n(?:[^o·][^·]*)?|esc no(?:[^r·][^·]*)?|esc nor(?:[^m·][^·]*)?|esc norm(?:[^a·][^·]*)?|esc norma(?:[^l·][^·]*)?|esc normal[^·]+) · ",
-          "max_rows": 3,
-          "cursor": "after_prompt"
-        },
-        "matchers": [
-          {
-            "id": "prompt",
-            "scope": "line",
-            "pattern": "^┃  *$"
-          }
-        ],
-        "extract": {
-          "operation": null,
-          "choices": []
-        },
-        "verified_noninteraction": true,
-        "fixture_ids": [
-          "opencode-2.3.0-director-busy-herdr-120-1",
-          "opencode-2.3.0-director-busy-tmux-120-1"
-        ]
-      },
-      {
-        "id": "opencode-suggestion-composer",
-        "priority": 50,
-        "observation": "composer_empty",
-        "region": {
-          "screen": "primary",
-          "start_pattern": "^┃ ",
-          "end_pattern": "^(?:[^\\t-\\r \\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}] esc (?:interrupt|stop) · )?(?:ctrl\\+x q [0-9]+ pending · )?(?:[A-RT-Za-df-z0-9][^·]*|S(?:[^h·][^·]*)?|Sh(?:[^e·][^·]*)?|She(?:[^l·][^·]*)?|Shel(?:[^l·][^·]*)?|Shell[^·]+|e(?:[^s·][^·]*)?|es(?:[^c·][^·]*)?|esc(?:[^ ·][^·]*)?|esc (?:[^n·][^·]*)?|esc n(?:[^o·][^·]*)?|esc no(?:[^r·][^·]*)?|esc nor(?:[^m·][^·]*)?|esc norm(?:[^a·][^·]*)?|esc norma(?:[^l·][^·]*)?|esc normal[^·]+) · ",
-          "max_rows": 3,
-          "cursor": "after_prompt"
-        },
-        "matchers": [
-          {
-            "id": "prompt",
-            "scope": "line",
-            "pattern": "^┃ "
-          }
-        ],
-        "extract": {
-          "operation": null,
-          "choices": []
-        },
-        "verified_noninteraction": true,
-        "suggestion": {
-          "style": {
-            "foreground": {
-              "kind": "rgb",
-              "r": 128,
-              "g": 128,
-              "b": 128
-            }
-          }
-        },
-        "fixture_ids": [
-          "opencode-2.3.0-director-idle-empty-herdr-120-1",
-          "opencode-2.3.0-director-idle-empty-tmux-120-1"
-        ]
-      },
-      {
-        "id": "opencode-composer-text",
-        "priority": 40,
-        "observation": "composer_text",
-        "region": {
-          "screen": "primary",
-          "start_pattern": "^(?:[^┃].*)?$",
-          "end_pattern": "^(?:[^┃]|$)",
-          "max_rows": 40,
-          "cursor": "inside"
-        },
-        "matchers": [
-          {
-            "id": "composer",
-            "scope": "region",
-            "pattern": "\\A[^\\n]*\\n┃ "
-          }
-        ],
-        "extract": {
-          "operation": null,
-          "choices": []
-        },
-        "verified_noninteraction": true,
-        "fixture_ids": [
-          "opencode-2.3.0-director-one-herdr-120-1",
-          "opencode-2.3.0-director-one-tmux-120-1",
-          "opencode-2.3.0-director-plain-380-herdr-82-1",
-          "opencode-2.3.0-director-plain-380-tmux-80-1",
-          "opencode-2.3.0-director-wrap-herdr-120-1",
-          "opencode-2.3.0-director-wrap-tmux-120-1",
-          "opencode-2.4.5-director-preview-after-turn-tmux-120-1",
-          "opencode-2.3.0-director-preview-after-turn-herdr-120-1"
-        ]
-      }
+  "citations": {
+    "rule/opencode-reject-reason": [
+      "opencode-2.1.4-deny-pre-stage-3",
+      "opencode-2.1.4-narrow-deny-pre-stage-3-057-1",
+      "opencode-2.2.7-deny-pre-stage-3-tmux-120-1",
+      "opencode-2.2.7-deny-pre-stage-3-tmux-057-1"
     ],
-    "capabilities": {
-      "detection": {
-        "rule_ids": [
-          "opencode-shell-permission",
-          "opencode-shell-permission-compact"
-        ],
-        "fixture_ids": [
-          "opencode-2.1.4-ask-permission-1",
-          "opencode-2.1.4-narrow-permission-057-1",
-          "opencode-2.1.4-compact-permission-055-1",
-          "opencode-2.1.4-narrow-permission-min-1",
-          "opencode-2.2.7-deny-pre-stage-1-tmux-120-1",
-          "opencode-2.2.7-deny-pre-stage-1-tmux-057-1",
-          "opencode-2.2.7-deny-pre-stage-1-tmux-055-1",
-          "opencode-2.2.7-deny-pre-stage-1-tmux-036-1"
-        ]
-      },
-      "composer": {
-        "rule_ids": [
-          "opencode-idle-composer",
-          "opencode-suggestion-composer"
-        ],
-        "fixture_ids": [
-          "opencode-2.2.7-suggestion-tmux-120-1",
-          "opencode-2.2.7-shell-mode-tmux-120-1",
-          "opencode-2.2.7-deny-post-idle-tmux-120-1",
-          "opencode-2.2.7-deny-post-idle-tmux-057-1",
-          "opencode-2.2.7-deny-post-idle-tmux-055-1",
-          "opencode-2.2.7-deny-post-idle-tmux-036-1",
-          "opencode-2.2.7-allow-post-idle-tmux-120-1",
-          "opencode-2.2.7-composer-prompt-plain-41-literal-tmux-120-1",
-          "opencode-2.2.7-composer-prompt-plain-41-post-submit-tmux-120-1",
-          "opencode-2.2.7-composer-prompt-plain-4000-post-submit-tmux-120-1",
-          "opencode-2.2.7-composer-exec-plain-41-literal-tmux-120-1",
-          "opencode-2.2.7-composer-exec-plain-41-post-submit-tmux-120-1",
-          "opencode-2.2.7-composer-exec-plain-4000-post-submit-tmux-120-1",
-          "opencode-2.2.7-composer-prompt-plain-41-literal-herdr-091-1",
-          "opencode-2.2.7-composer-prompt-plain-41-post-submit-herdr-091-1",
-          "opencode-2.2.7-composer-prompt-plain-4000-post-submit-herdr-091-1",
-          "opencode-2.2.7-composer-exec-plain-41-literal-herdr-091-1",
-          "opencode-2.2.7-composer-exec-plain-41-post-submit-herdr-091-1",
-          "opencode-2.2.7-composer-exec-plain-4000-post-submit-herdr-091-1",
-          "opencode-2.4.5-composer-259-tmux-member-clear-120"
-        ],
-        "geometry": {
-          "margin_columns": 4,
-          "first_row_margin_columns": 0,
-          "text_window": {
-            "fraction": 0,
-            "offset": 0,
-            "min": 6
-          },
-          "reserved_rows": 3,
-          "transient_rows": 0,
-          "wrap_slack_rows": 0,
-          "carried_space": false,
-          "fit_wrap": "word",
-          "collapsed_paste": null,
-          "min_rows": 4,
-          "min_columns": 40
-        },
-        "text": {
-          "rule_ids": [
-            "opencode-composer-text"
-          ],
-          "first_prefix": "^┃ ",
-          "continuation_prefix": "^┃ ",
-          "mode_prefix": "!",
-          "wrap": "word",
-          "placeholders": [],
-          "framed": true
-        },
-        "submission": {
-          "prompt": {
-            "prefix_hex": "",
-            "submit_hex": "0d",
-            "fixture_ids": [
-              "opencode-2.2.7-composer-prompt-plain-41-literal-tmux-120-1",
-              "opencode-2.2.7-composer-prompt-plain-41-post-submit-tmux-120-1",
-              "opencode-2.2.7-composer-prompt-plain-4000-post-submit-tmux-120-1",
-              "opencode-2.2.7-composer-prompt-plain-41-literal-herdr-091-1",
-              "opencode-2.2.7-composer-prompt-plain-41-post-submit-herdr-091-1",
-              "opencode-2.2.7-composer-prompt-plain-4000-post-submit-herdr-091-1",
-              "opencode-2.3.0-composer-prompt-wrap-literal-tmux-120-1",
-              "opencode-2.3.0-composer-prompt-plain-380-literal-tmux-80-1",
-              "opencode-2.3.0-composer-prompt-plain-380-literal-herdr-82-1",
-              "opencode-2.3.2-composer-geometry-idle-empty-tmux-12x120-1",
-              "opencode-2.3.2-composer-geometry-idle-empty-tmux-12x80-1",
-              "opencode-2.3.2-composer-geometry-idle-empty-tmux-4x40-1",
-              "opencode-2.3.2-composer-geometry-idle-empty-tmux-5x40-1",
-              "opencode-2.3.2-composer-geometry-idle-empty-tmux-9x120-1",
-              "opencode-2.3.2-composer-geometry-idle-empty-tmux-9x80-1",
-              "opencode-2.3.2-composer-geometry-idle-event5-tmux-12x80-1",
-              "opencode-2.3.2-composer-geometry-idle-event5-tmux-9x80-1",
-              "opencode-2.3.2-composer-geometry-idle-hold-tmux-2x10-1",
-              "opencode-2.3.2-composer-geometry-idle-one-tmux-12x120-1",
-              "opencode-2.3.2-composer-geometry-idle-one-tmux-12x80-1",
-              "opencode-2.3.2-composer-geometry-idle-one-tmux-4x40-1",
-              "opencode-2.3.2-composer-geometry-idle-one-tmux-5x40-1",
-              "opencode-2.3.2-composer-geometry-idle-one-tmux-9x120-1",
-              "opencode-2.3.2-composer-geometry-idle-one-tmux-9x80-1",
-              "opencode-2.3.2-composer-geometry-idle-partial-tmux-12x120-1",
-              "opencode-2.3.2-composer-geometry-idle-partial-tmux-12x80-1",
-              "opencode-2.3.2-composer-geometry-idle-partial-tmux-4x40-1",
-              "opencode-2.3.2-composer-geometry-idle-partial-tmux-5x40-1",
-              "opencode-2.3.2-composer-geometry-idle-partial-tmux-9x120-1",
-              "opencode-2.3.2-composer-geometry-idle-partial-tmux-9x80-1",
-              "opencode-2.3.2-composer-geometry-idle-v0-tmux-12x120-1",
-              "opencode-2.3.2-composer-geometry-idle-v0-tmux-12x80-1",
-              "opencode-2.3.2-composer-geometry-idle-v0-tmux-4x40-1",
-              "opencode-2.3.2-composer-geometry-idle-v0-tmux-5x40-1",
-              "opencode-2.3.2-composer-geometry-idle-v0-tmux-9x120-1",
-              "opencode-2.3.2-composer-geometry-idle-v0-tmux-9x80-1",
-              "opencode-2.3.2-composer-geometry-working-empty-tmux-12x120-1",
-              "opencode-2.3.2-composer-geometry-working-empty-tmux-12x80-1",
-              "opencode-2.3.2-composer-geometry-working-empty-tmux-4x40-1",
-              "opencode-2.3.2-composer-geometry-working-empty-tmux-5x40-1",
-              "opencode-2.3.2-composer-geometry-working-empty-tmux-9x120-1",
-              "opencode-2.3.2-composer-geometry-working-empty-tmux-9x80-1",
-              "opencode-2.3.2-composer-geometry-working-hold-tmux-2x10-1",
-              "opencode-2.3.2-composer-geometry-working-one-tmux-12x120-1",
-              "opencode-2.3.2-composer-geometry-working-one-tmux-12x80-1",
-              "opencode-2.3.2-composer-geometry-working-one-tmux-4x40-1",
-              "opencode-2.3.2-composer-geometry-working-one-tmux-5x40-1",
-              "opencode-2.3.2-composer-geometry-working-one-tmux-9x120-1",
-              "opencode-2.3.2-composer-geometry-working-one-tmux-9x80-1",
-              "opencode-2.3.2-composer-geometry-working-partial-tmux-12x120-1",
-              "opencode-2.3.2-composer-geometry-working-partial-tmux-12x80-1",
-              "opencode-2.3.2-composer-geometry-working-partial-tmux-4x40-1",
-              "opencode-2.3.2-composer-geometry-working-partial-tmux-5x40-1",
-              "opencode-2.3.2-composer-geometry-working-partial-tmux-9x120-1",
-              "opencode-2.3.2-composer-geometry-working-partial-tmux-9x80-1",
-              "opencode-2.3.2-composer-geometry-working-v0-tmux-12x120-1",
-              "opencode-2.3.2-composer-geometry-working-v0-tmux-12x80-1",
-              "opencode-2.3.2-composer-geometry-working-v0-tmux-4x40-1",
-              "opencode-2.3.2-composer-geometry-working-v0-tmux-5x40-1",
-              "opencode-2.3.2-composer-geometry-working-v0-tmux-9x120-1",
-              "opencode-2.3.2-composer-geometry-working-v0-tmux-9x80-1",
-              "opencode-2.3.2-composer-geometry-idle-empty-herdr-12x119-1",
-              "opencode-2.3.2-composer-geometry-idle-empty-herdr-12x79-1",
-              "opencode-2.3.2-composer-geometry-idle-empty-herdr-3x39-1",
-              "opencode-2.3.2-composer-geometry-idle-empty-herdr-4x39-1",
-              "opencode-2.3.2-composer-geometry-idle-empty-herdr-9x119-1",
-              "opencode-2.3.2-composer-geometry-idle-empty-herdr-9x79-1",
-              "opencode-2.3.2-composer-geometry-idle-event5-herdr-12x79-1",
-              "opencode-2.3.2-composer-geometry-idle-event5-herdr-9x79-1",
-              "opencode-2.3.2-composer-geometry-idle-hold-herdr-2x9-1",
-              "opencode-2.3.2-composer-geometry-idle-one-herdr-12x119-1",
-              "opencode-2.3.2-composer-geometry-idle-one-herdr-12x79-1",
-              "opencode-2.3.2-composer-geometry-idle-one-herdr-3x39-1",
-              "opencode-2.3.2-composer-geometry-idle-one-herdr-4x39-1",
-              "opencode-2.3.2-composer-geometry-idle-one-herdr-9x119-1",
-              "opencode-2.3.2-composer-geometry-idle-one-herdr-9x79-1",
-              "opencode-2.3.2-composer-geometry-idle-partial-herdr-12x119-1",
-              "opencode-2.3.2-composer-geometry-idle-partial-herdr-12x79-1",
-              "opencode-2.3.2-composer-geometry-idle-partial-herdr-3x39-1",
-              "opencode-2.3.2-composer-geometry-idle-partial-herdr-4x39-1",
-              "opencode-2.3.2-composer-geometry-idle-partial-herdr-9x119-1",
-              "opencode-2.3.2-composer-geometry-idle-partial-herdr-9x79-1",
-              "opencode-2.3.2-composer-geometry-idle-v0-herdr-12x119-1",
-              "opencode-2.3.2-composer-geometry-idle-v0-herdr-12x79-1",
-              "opencode-2.3.2-composer-geometry-idle-v0-herdr-4x39-1",
-              "opencode-2.3.2-composer-geometry-idle-v0-herdr-9x119-1",
-              "opencode-2.3.2-composer-geometry-idle-v0-herdr-9x79-1",
-              "opencode-2.3.2-composer-geometry-working-empty-herdr-12x119-1",
-              "opencode-2.3.2-composer-geometry-working-empty-herdr-12x79-1",
-              "opencode-2.3.2-composer-geometry-working-empty-herdr-3x39-1",
-              "opencode-2.3.2-composer-geometry-working-empty-herdr-4x39-1",
-              "opencode-2.3.2-composer-geometry-working-empty-herdr-9x119-1",
-              "opencode-2.3.2-composer-geometry-working-empty-herdr-9x79-1",
-              "opencode-2.3.2-composer-geometry-working-hold-herdr-2x9-1",
-              "opencode-2.3.2-composer-geometry-working-one-herdr-12x119-1",
-              "opencode-2.3.2-composer-geometry-working-one-herdr-12x79-1",
-              "opencode-2.3.2-composer-geometry-working-one-herdr-3x39-1",
-              "opencode-2.3.2-composer-geometry-working-one-herdr-4x39-1",
-              "opencode-2.3.2-composer-geometry-working-one-herdr-9x119-1",
-              "opencode-2.3.2-composer-geometry-working-one-herdr-9x79-1",
-              "opencode-2.3.2-composer-geometry-working-partial-herdr-12x119-1",
-              "opencode-2.3.2-composer-geometry-working-partial-herdr-12x79-1",
-              "opencode-2.3.2-composer-geometry-working-partial-herdr-3x39-1",
-              "opencode-2.3.2-composer-geometry-working-partial-herdr-4x39-1",
-              "opencode-2.3.2-composer-geometry-working-partial-herdr-9x119-1",
-              "opencode-2.3.2-composer-geometry-working-partial-herdr-9x79-1",
-              "opencode-2.3.2-composer-geometry-working-v0-herdr-12x119-1",
-              "opencode-2.3.2-composer-geometry-working-v0-herdr-12x79-1",
-              "opencode-2.3.2-composer-geometry-working-v0-herdr-4x39-1",
-              "opencode-2.3.2-composer-geometry-working-v0-herdr-9x119-1",
-              "opencode-2.3.2-composer-geometry-working-v0-herdr-9x79-1",
-              "opencode-2.4.5-composer-259-tmux-member-draft-120"
-            ],
-            "literal_framing": "plain",
-            "plain_literal_limit": {
-              "unit": "scalars",
-              "max": 380
-            }
-          },
-          "exec": {
-            "prefix_hex": "2120",
-            "submit_hex": "0d",
-            "fixture_ids": [
-              "opencode-2.2.7-composer-exec-plain-41-literal-tmux-120-1",
-              "opencode-2.2.7-composer-exec-plain-41-post-submit-tmux-120-1",
-              "opencode-2.2.7-composer-exec-plain-4000-post-submit-tmux-120-1",
-              "opencode-2.2.7-composer-exec-plain-41-literal-herdr-091-1",
-              "opencode-2.2.7-composer-exec-plain-41-post-submit-herdr-091-1",
-              "opencode-2.2.7-composer-exec-plain-4000-post-submit-herdr-091-1",
-              "opencode-2.3.0-composer-exec-wrap-literal-tmux-120-1",
-              "opencode-2.3.0-composer-exec-plain-380-literal-tmux-80-1",
-              "opencode-2.3.0-composer-exec-plain-380-literal-herdr-82-1",
-              "opencode-2.4.5-composer-259-tmux-member-exec-120",
-              "opencode-2.4.5-composer-259-tmux-member-execwrap-120",
-              "opencode-2.4.5-composer-259-herdr-member-exec-119",
-              "opencode-2.4.5-composer-259-herdr-member-execwrap-119"
-            ],
-            "literal_framing": "plain",
-            "plain_literal_limit": {
-              "unit": "scalars",
-              "max": 380
-            }
-          }
-        }
-      },
-      "answers": [
-        {
-          "decision": "allow",
-          "request_rule_id": "opencode-shell-permission",
-          "answer_rule_id": "opencode-shell-allow-once",
-          "choice_id": "allow-once",
-          "focus_matcher_id": "focus",
-          "stages": [
-            {
-              "bytes_hex": "0d",
-              "required_rule_id": "opencode-shell-permission",
-              "required_choice_id": "allow-once",
-              "required_focus_choice_id": "allow-once"
-            }
-          ],
-          "fixture_ids": [
-            "opencode-2.1.4-allow-pre-stage-1",
-            "opencode-2.1.4-narrow-permission-057-1",
-            "opencode-2.2.7-allow-pre-stage-tmux-120-1",
-            "opencode-2.2.7-deny-pre-stage-1-tmux-057-1"
-          ]
-        },
-        {
-          "decision": "deny",
-          "request_rule_id": "opencode-shell-permission",
-          "answer_rule_id": "opencode-shell-deny-once",
-          "choice_id": "deny-once",
-          "focus_matcher_id": "focus",
-          "stages": [
-            {
-              "bytes_hex": "68",
-              "required_rule_id": "opencode-shell-permission",
-              "required_choice_id": "deny-once",
-              "required_focus_choice_id": "allow-once"
-            },
-            {
-              "bytes_hex": "0d",
-              "required_rule_id": "opencode-shell-permission",
-              "required_choice_id": "deny-once",
-              "required_focus_choice_id": "deny-once"
-            },
-            {
-              "bytes_hex": "0d",
-              "required_rule_id": "opencode-shell-permission",
-              "required_choice_id": "deny-once",
-              "required_screen_rule_id": "opencode-reject-reason"
-            }
-          ],
-          "fixture_ids": [
-            "opencode-2.1.4-deny-pre-stage-1",
-            "opencode-2.1.4-deny-pre-stage-2",
-            "opencode-2.1.4-deny-pre-stage-3",
-            "opencode-2.1.4-narrow-permission-057-1",
-            "opencode-2.1.4-narrow-deny-pre-stage-2-057-1",
-            "opencode-2.1.4-narrow-deny-pre-stage-3-057-1",
-            "opencode-2.2.7-deny-pre-stage-1-tmux-120-1",
-            "opencode-2.2.7-deny-pre-stage-2-tmux-120-1",
-            "opencode-2.2.7-deny-pre-stage-3-tmux-120-1",
-            "opencode-2.2.7-deny-pre-stage-1-tmux-057-1",
-            "opencode-2.2.7-deny-pre-stage-2-tmux-057-1",
-            "opencode-2.2.7-deny-pre-stage-3-tmux-057-1"
-          ]
-        },
-        {
-          "decision": "allow",
-          "request_rule_id": "opencode-shell-permission-compact",
-          "answer_rule_id": "opencode-shell-compact-allow-once",
-          "choice_id": "allow-once",
-          "focus_matcher_id": "focus",
-          "stages": [
-            {
-              "bytes_hex": "0d",
-              "required_rule_id": "opencode-shell-permission-compact",
-              "required_choice_id": "allow-once",
-              "required_focus_choice_id": "allow-once"
-            }
-          ],
-          "fixture_ids": [
-            "opencode-2.1.4-compact-permission-055-1",
-            "opencode-2.1.4-narrow-permission-min-1",
-            "opencode-2.2.7-deny-pre-stage-1-tmux-055-1",
-            "opencode-2.2.7-deny-pre-stage-1-tmux-036-1"
-          ]
-        },
-        {
-          "decision": "deny",
-          "request_rule_id": "opencode-shell-permission-compact",
-          "answer_rule_id": "opencode-shell-compact-deny-once",
-          "choice_id": "deny-once",
-          "focus_matcher_id": "focus",
-          "stages": [
-            {
-              "bytes_hex": "68",
-              "required_rule_id": "opencode-shell-permission-compact",
-              "required_choice_id": "deny-once",
-              "required_focus_choice_id": "allow-once"
-            },
-            {
-              "bytes_hex": "0d",
-              "required_rule_id": "opencode-shell-permission-compact",
-              "required_choice_id": "deny-once",
-              "required_focus_choice_id": "deny-once"
-            },
-            {
-              "bytes_hex": "0d",
-              "required_rule_id": "opencode-shell-permission-compact",
-              "required_choice_id": "deny-once",
-              "required_screen_rule_id": "opencode-reject-reason-compact"
-            }
-          ],
-          "fixture_ids": [
-            "opencode-2.1.4-compact-permission-055-1",
-            "opencode-2.1.4-compact-deny-pre-stage-2-055-1",
-            "opencode-2.1.4-compact-deny-pre-stage-3-055-1",
-            "opencode-2.1.4-narrow-permission-min-1",
-            "opencode-2.1.4-narrow-deny-pre-stage-2-min-1",
-            "opencode-2.1.4-narrow-deny-pre-stage-3-min-1",
-            "opencode-2.2.7-deny-pre-stage-1-tmux-055-1",
-            "opencode-2.2.7-deny-pre-stage-2-tmux-055-1",
-            "opencode-2.2.7-deny-pre-stage-3-tmux-055-1",
-            "opencode-2.2.7-deny-pre-stage-1-tmux-036-1",
-            "opencode-2.2.7-deny-pre-stage-2-tmux-036-1",
-            "opencode-2.2.7-deny-pre-stage-3-tmux-036-1"
-          ]
-        }
-      ],
-      "director_pty": {
-        "coverage": "tested",
-        "frontend": "opencode_mini_standalone",
-        "native_versions": ["2.4.5"],
-        "composer_locator": "opencode_mini",
-        "rule_ids": [
-          "opencode-idle-composer",
-          "opencode-suggestion-composer",
-          "opencode-composer-text"
-        ],
-        "literal_framing": "plain",
-        "plain_limit": {
-          "unit": "scalars",
-          "max": 380
-        },
-        "fixture_ids": [
-          "opencode-2.3.0-director-busy-herdr-120-1",
-          "opencode-2.3.0-director-busy-tmux-120-1",
-          "opencode-2.3.0-director-idle-empty-herdr-120-1",
-          "opencode-2.3.0-director-idle-empty-tmux-120-1",
-          "opencode-2.3.0-director-one-herdr-120-1",
-          "opencode-2.3.0-director-one-tmux-120-1",
-          "opencode-2.3.0-director-plain-380-herdr-82-1",
-          "opencode-2.3.0-director-plain-380-tmux-80-1",
-          "opencode-2.3.0-director-wrap-herdr-120-1",
-          "opencode-2.3.0-director-wrap-tmux-120-1",
-          "opencode-2.4.5-director-preview-after-turn-tmux-120-1",
-          "opencode-2.3.0-director-preview-after-turn-herdr-120-1",
-          "opencode-2.4.5-composer-259-herdr-director-draft-119",
-          "opencode-2.4.5-composer-259-herdr-director-warm-119",
-          "opencode-2.4.5-composer-259-tmux-member-draft-120",
-          "opencode-2.4.5-composer-259-herdr-director-compact-warm-57"
-        ]
-      }
-    }
+    "rule/opencode-reject-reason-compact": [
+      "opencode-2.1.4-compact-deny-pre-stage-3-055-1",
+      "opencode-2.1.4-narrow-deny-pre-stage-3-min-1",
+      "opencode-2.2.7-deny-pre-stage-3-tmux-055-1",
+      "opencode-2.2.7-deny-pre-stage-3-tmux-036-1"
+    ],
+    "rule/opencode-idle-composer": [
+      "opencode-2.3.0-director-busy-herdr-120-1",
+      "opencode-2.3.0-director-busy-tmux-120-1"
+    ],
+    "rule/opencode-suggestion-composer": [
+      "opencode-2.3.0-director-idle-empty-herdr-120-1",
+      "opencode-2.3.0-director-idle-empty-tmux-120-1"
+    ],
+    "rule/opencode-composer-text": [
+      "opencode-2.3.0-director-one-herdr-120-1",
+      "opencode-2.3.0-director-one-tmux-120-1",
+      "opencode-2.3.0-director-plain-380-herdr-82-1",
+      "opencode-2.3.0-director-plain-380-tmux-80-1",
+      "opencode-2.3.0-director-wrap-herdr-120-1",
+      "opencode-2.3.0-director-wrap-tmux-120-1",
+      "opencode-2.4.5-director-preview-after-turn-tmux-120-1",
+      "opencode-2.3.0-director-preview-after-turn-herdr-120-1"
+    ],
+    "answer/opencode-shell-allow-once": [
+      "opencode-2.1.4-allow-pre-stage-1",
+      "opencode-2.1.4-narrow-permission-057-1",
+      "opencode-2.2.7-allow-pre-stage-tmux-120-1",
+      "opencode-2.2.7-deny-pre-stage-1-tmux-057-1"
+    ],
+    "answer/opencode-shell-deny-once": [
+      "opencode-2.1.4-deny-pre-stage-1",
+      "opencode-2.1.4-deny-pre-stage-2",
+      "opencode-2.1.4-deny-pre-stage-3",
+      "opencode-2.1.4-narrow-permission-057-1",
+      "opencode-2.1.4-narrow-deny-pre-stage-2-057-1",
+      "opencode-2.1.4-narrow-deny-pre-stage-3-057-1",
+      "opencode-2.2.7-deny-pre-stage-1-tmux-120-1",
+      "opencode-2.2.7-deny-pre-stage-2-tmux-120-1",
+      "opencode-2.2.7-deny-pre-stage-3-tmux-120-1",
+      "opencode-2.2.7-deny-pre-stage-1-tmux-057-1",
+      "opencode-2.2.7-deny-pre-stage-2-tmux-057-1",
+      "opencode-2.2.7-deny-pre-stage-3-tmux-057-1"
+    ],
+    "answer/opencode-shell-compact-allow-once": [
+      "opencode-2.1.4-compact-permission-055-1",
+      "opencode-2.1.4-narrow-permission-min-1",
+      "opencode-2.2.7-deny-pre-stage-1-tmux-055-1",
+      "opencode-2.2.7-deny-pre-stage-1-tmux-036-1"
+    ],
+    "answer/opencode-shell-compact-deny-once": [
+      "opencode-2.1.4-compact-permission-055-1",
+      "opencode-2.1.4-compact-deny-pre-stage-2-055-1",
+      "opencode-2.1.4-compact-deny-pre-stage-3-055-1",
+      "opencode-2.1.4-narrow-permission-min-1",
+      "opencode-2.1.4-narrow-deny-pre-stage-2-min-1",
+      "opencode-2.1.4-narrow-deny-pre-stage-3-min-1",
+      "opencode-2.2.7-deny-pre-stage-1-tmux-055-1",
+      "opencode-2.2.7-deny-pre-stage-2-tmux-055-1",
+      "opencode-2.2.7-deny-pre-stage-3-tmux-055-1",
+      "opencode-2.2.7-deny-pre-stage-1-tmux-036-1",
+      "opencode-2.2.7-deny-pre-stage-2-tmux-036-1",
+      "opencode-2.2.7-deny-pre-stage-3-tmux-036-1"
+    ],
+    "submission/prompt": [
+      "opencode-2.2.7-composer-prompt-plain-41-literal-tmux-120-1",
+      "opencode-2.2.7-composer-prompt-plain-41-post-submit-tmux-120-1",
+      "opencode-2.2.7-composer-prompt-plain-4000-post-submit-tmux-120-1",
+      "opencode-2.2.7-composer-prompt-plain-41-literal-herdr-091-1",
+      "opencode-2.2.7-composer-prompt-plain-41-post-submit-herdr-091-1",
+      "opencode-2.2.7-composer-prompt-plain-4000-post-submit-herdr-091-1",
+      "opencode-2.3.0-composer-prompt-wrap-literal-tmux-120-1",
+      "opencode-2.3.0-composer-prompt-plain-380-literal-tmux-80-1",
+      "opencode-2.3.0-composer-prompt-plain-380-literal-herdr-82-1",
+      "opencode-2.3.2-composer-geometry-idle-empty-tmux-12x120-1",
+      "opencode-2.3.2-composer-geometry-idle-empty-tmux-12x80-1",
+      "opencode-2.3.2-composer-geometry-idle-empty-tmux-4x40-1",
+      "opencode-2.3.2-composer-geometry-idle-empty-tmux-5x40-1",
+      "opencode-2.3.2-composer-geometry-idle-empty-tmux-9x120-1",
+      "opencode-2.3.2-composer-geometry-idle-empty-tmux-9x80-1",
+      "opencode-2.3.2-composer-geometry-idle-event5-tmux-12x80-1",
+      "opencode-2.3.2-composer-geometry-idle-event5-tmux-9x80-1",
+      "opencode-2.3.2-composer-geometry-idle-hold-tmux-2x10-1",
+      "opencode-2.3.2-composer-geometry-idle-one-tmux-12x120-1",
+      "opencode-2.3.2-composer-geometry-idle-one-tmux-12x80-1",
+      "opencode-2.3.2-composer-geometry-idle-one-tmux-4x40-1",
+      "opencode-2.3.2-composer-geometry-idle-one-tmux-5x40-1",
+      "opencode-2.3.2-composer-geometry-idle-one-tmux-9x120-1",
+      "opencode-2.3.2-composer-geometry-idle-one-tmux-9x80-1",
+      "opencode-2.3.2-composer-geometry-idle-partial-tmux-12x120-1",
+      "opencode-2.3.2-composer-geometry-idle-partial-tmux-12x80-1",
+      "opencode-2.3.2-composer-geometry-idle-partial-tmux-4x40-1",
+      "opencode-2.3.2-composer-geometry-idle-partial-tmux-5x40-1",
+      "opencode-2.3.2-composer-geometry-idle-partial-tmux-9x120-1",
+      "opencode-2.3.2-composer-geometry-idle-partial-tmux-9x80-1",
+      "opencode-2.3.2-composer-geometry-idle-v0-tmux-12x120-1",
+      "opencode-2.3.2-composer-geometry-idle-v0-tmux-12x80-1",
+      "opencode-2.3.2-composer-geometry-idle-v0-tmux-4x40-1",
+      "opencode-2.3.2-composer-geometry-idle-v0-tmux-5x40-1",
+      "opencode-2.3.2-composer-geometry-idle-v0-tmux-9x120-1",
+      "opencode-2.3.2-composer-geometry-idle-v0-tmux-9x80-1",
+      "opencode-2.3.2-composer-geometry-working-empty-tmux-12x120-1",
+      "opencode-2.3.2-composer-geometry-working-empty-tmux-12x80-1",
+      "opencode-2.3.2-composer-geometry-working-empty-tmux-4x40-1",
+      "opencode-2.3.2-composer-geometry-working-empty-tmux-5x40-1",
+      "opencode-2.3.2-composer-geometry-working-empty-tmux-9x120-1",
+      "opencode-2.3.2-composer-geometry-working-empty-tmux-9x80-1",
+      "opencode-2.3.2-composer-geometry-working-hold-tmux-2x10-1",
+      "opencode-2.3.2-composer-geometry-working-one-tmux-12x120-1",
+      "opencode-2.3.2-composer-geometry-working-one-tmux-12x80-1",
+      "opencode-2.3.2-composer-geometry-working-one-tmux-4x40-1",
+      "opencode-2.3.2-composer-geometry-working-one-tmux-5x40-1",
+      "opencode-2.3.2-composer-geometry-working-one-tmux-9x120-1",
+      "opencode-2.3.2-composer-geometry-working-one-tmux-9x80-1",
+      "opencode-2.3.2-composer-geometry-working-partial-tmux-12x120-1",
+      "opencode-2.3.2-composer-geometry-working-partial-tmux-12x80-1",
+      "opencode-2.3.2-composer-geometry-working-partial-tmux-4x40-1",
+      "opencode-2.3.2-composer-geometry-working-partial-tmux-5x40-1",
+      "opencode-2.3.2-composer-geometry-working-partial-tmux-9x120-1",
+      "opencode-2.3.2-composer-geometry-working-partial-tmux-9x80-1",
+      "opencode-2.3.2-composer-geometry-working-v0-tmux-12x120-1",
+      "opencode-2.3.2-composer-geometry-working-v0-tmux-12x80-1",
+      "opencode-2.3.2-composer-geometry-working-v0-tmux-4x40-1",
+      "opencode-2.3.2-composer-geometry-working-v0-tmux-5x40-1",
+      "opencode-2.3.2-composer-geometry-working-v0-tmux-9x120-1",
+      "opencode-2.3.2-composer-geometry-working-v0-tmux-9x80-1",
+      "opencode-2.3.2-composer-geometry-idle-empty-herdr-12x119-1",
+      "opencode-2.3.2-composer-geometry-idle-empty-herdr-12x79-1",
+      "opencode-2.3.2-composer-geometry-idle-empty-herdr-3x39-1",
+      "opencode-2.3.2-composer-geometry-idle-empty-herdr-4x39-1",
+      "opencode-2.3.2-composer-geometry-idle-empty-herdr-9x119-1",
+      "opencode-2.3.2-composer-geometry-idle-empty-herdr-9x79-1",
+      "opencode-2.3.2-composer-geometry-idle-event5-herdr-12x79-1",
+      "opencode-2.3.2-composer-geometry-idle-event5-herdr-9x79-1",
+      "opencode-2.3.2-composer-geometry-idle-hold-herdr-2x9-1",
+      "opencode-2.3.2-composer-geometry-idle-one-herdr-12x119-1",
+      "opencode-2.3.2-composer-geometry-idle-one-herdr-12x79-1",
+      "opencode-2.3.2-composer-geometry-idle-one-herdr-3x39-1",
+      "opencode-2.3.2-composer-geometry-idle-one-herdr-4x39-1",
+      "opencode-2.3.2-composer-geometry-idle-one-herdr-9x119-1",
+      "opencode-2.3.2-composer-geometry-idle-one-herdr-9x79-1",
+      "opencode-2.3.2-composer-geometry-idle-partial-herdr-12x119-1",
+      "opencode-2.3.2-composer-geometry-idle-partial-herdr-12x79-1",
+      "opencode-2.3.2-composer-geometry-idle-partial-herdr-3x39-1",
+      "opencode-2.3.2-composer-geometry-idle-partial-herdr-4x39-1",
+      "opencode-2.3.2-composer-geometry-idle-partial-herdr-9x119-1",
+      "opencode-2.3.2-composer-geometry-idle-partial-herdr-9x79-1",
+      "opencode-2.3.2-composer-geometry-idle-v0-herdr-12x119-1",
+      "opencode-2.3.2-composer-geometry-idle-v0-herdr-12x79-1",
+      "opencode-2.3.2-composer-geometry-idle-v0-herdr-4x39-1",
+      "opencode-2.3.2-composer-geometry-idle-v0-herdr-9x119-1",
+      "opencode-2.3.2-composer-geometry-idle-v0-herdr-9x79-1",
+      "opencode-2.3.2-composer-geometry-working-empty-herdr-12x119-1",
+      "opencode-2.3.2-composer-geometry-working-empty-herdr-12x79-1",
+      "opencode-2.3.2-composer-geometry-working-empty-herdr-3x39-1",
+      "opencode-2.3.2-composer-geometry-working-empty-herdr-4x39-1",
+      "opencode-2.3.2-composer-geometry-working-empty-herdr-9x119-1",
+      "opencode-2.3.2-composer-geometry-working-empty-herdr-9x79-1",
+      "opencode-2.3.2-composer-geometry-working-hold-herdr-2x9-1",
+      "opencode-2.3.2-composer-geometry-working-one-herdr-12x119-1",
+      "opencode-2.3.2-composer-geometry-working-one-herdr-12x79-1",
+      "opencode-2.3.2-composer-geometry-working-one-herdr-3x39-1",
+      "opencode-2.3.2-composer-geometry-working-one-herdr-4x39-1",
+      "opencode-2.3.2-composer-geometry-working-one-herdr-9x119-1",
+      "opencode-2.3.2-composer-geometry-working-one-herdr-9x79-1",
+      "opencode-2.3.2-composer-geometry-working-partial-herdr-12x119-1",
+      "opencode-2.3.2-composer-geometry-working-partial-herdr-12x79-1",
+      "opencode-2.3.2-composer-geometry-working-partial-herdr-3x39-1",
+      "opencode-2.3.2-composer-geometry-working-partial-herdr-4x39-1",
+      "opencode-2.3.2-composer-geometry-working-partial-herdr-9x119-1",
+      "opencode-2.3.2-composer-geometry-working-partial-herdr-9x79-1",
+      "opencode-2.3.2-composer-geometry-working-v0-herdr-12x119-1",
+      "opencode-2.3.2-composer-geometry-working-v0-herdr-12x79-1",
+      "opencode-2.3.2-composer-geometry-working-v0-herdr-4x39-1",
+      "opencode-2.3.2-composer-geometry-working-v0-herdr-9x119-1",
+      "opencode-2.3.2-composer-geometry-working-v0-herdr-9x79-1",
+      "opencode-2.4.5-composer-259-tmux-member-draft-120"
+    ],
+    "submission/exec": [
+      "opencode-2.2.7-composer-exec-plain-41-literal-tmux-120-1",
+      "opencode-2.2.7-composer-exec-plain-41-post-submit-tmux-120-1",
+      "opencode-2.2.7-composer-exec-plain-4000-post-submit-tmux-120-1",
+      "opencode-2.2.7-composer-exec-plain-41-literal-herdr-091-1",
+      "opencode-2.2.7-composer-exec-plain-41-post-submit-herdr-091-1",
+      "opencode-2.2.7-composer-exec-plain-4000-post-submit-herdr-091-1",
+      "opencode-2.3.0-composer-exec-wrap-literal-tmux-120-1",
+      "opencode-2.3.0-composer-exec-plain-380-literal-tmux-80-1",
+      "opencode-2.3.0-composer-exec-plain-380-literal-herdr-82-1",
+      "opencode-2.4.5-composer-259-tmux-member-exec-120",
+      "opencode-2.4.5-composer-259-tmux-member-execwrap-120",
+      "opencode-2.4.5-composer-259-herdr-member-exec-119",
+      "opencode-2.4.5-composer-259-herdr-member-execwrap-119"
+    ],
+    "detection": [
+      "opencode-2.1.4-ask-permission-1",
+      "opencode-2.1.4-narrow-permission-057-1",
+      "opencode-2.1.4-compact-permission-055-1",
+      "opencode-2.1.4-narrow-permission-min-1",
+      "opencode-2.2.7-deny-pre-stage-1-tmux-120-1",
+      "opencode-2.2.7-deny-pre-stage-1-tmux-057-1",
+      "opencode-2.2.7-deny-pre-stage-1-tmux-055-1",
+      "opencode-2.2.7-deny-pre-stage-1-tmux-036-1"
+    ],
+    "composer": [
+      "opencode-2.2.7-suggestion-tmux-120-1",
+      "opencode-2.2.7-shell-mode-tmux-120-1",
+      "opencode-2.2.7-deny-post-idle-tmux-120-1",
+      "opencode-2.2.7-deny-post-idle-tmux-057-1",
+      "opencode-2.2.7-deny-post-idle-tmux-055-1",
+      "opencode-2.2.7-deny-post-idle-tmux-036-1",
+      "opencode-2.2.7-allow-post-idle-tmux-120-1",
+      "opencode-2.2.7-composer-prompt-plain-41-literal-tmux-120-1",
+      "opencode-2.2.7-composer-prompt-plain-41-post-submit-tmux-120-1",
+      "opencode-2.2.7-composer-prompt-plain-4000-post-submit-tmux-120-1",
+      "opencode-2.2.7-composer-exec-plain-41-literal-tmux-120-1",
+      "opencode-2.2.7-composer-exec-plain-41-post-submit-tmux-120-1",
+      "opencode-2.2.7-composer-exec-plain-4000-post-submit-tmux-120-1",
+      "opencode-2.2.7-composer-prompt-plain-41-literal-herdr-091-1",
+      "opencode-2.2.7-composer-prompt-plain-41-post-submit-herdr-091-1",
+      "opencode-2.2.7-composer-prompt-plain-4000-post-submit-herdr-091-1",
+      "opencode-2.2.7-composer-exec-plain-41-literal-herdr-091-1",
+      "opencode-2.2.7-composer-exec-plain-41-post-submit-herdr-091-1",
+      "opencode-2.2.7-composer-exec-plain-4000-post-submit-herdr-091-1",
+      "opencode-2.4.5-composer-259-tmux-member-clear-120"
+    ],
+    "director_pty": [
+      "opencode-2.3.0-director-busy-herdr-120-1",
+      "opencode-2.3.0-director-busy-tmux-120-1",
+      "opencode-2.3.0-director-idle-empty-herdr-120-1",
+      "opencode-2.3.0-director-idle-empty-tmux-120-1",
+      "opencode-2.3.0-director-one-herdr-120-1",
+      "opencode-2.3.0-director-one-tmux-120-1",
+      "opencode-2.3.0-director-plain-380-herdr-82-1",
+      "opencode-2.3.0-director-plain-380-tmux-80-1",
+      "opencode-2.3.0-director-wrap-herdr-120-1",
+      "opencode-2.3.0-director-wrap-tmux-120-1",
+      "opencode-2.4.5-director-preview-after-turn-tmux-120-1",
+      "opencode-2.3.0-director-preview-after-turn-herdr-120-1",
+      "opencode-2.4.5-composer-259-herdr-director-draft-119",
+      "opencode-2.4.5-composer-259-herdr-director-warm-119",
+      "opencode-2.4.5-composer-259-tmux-member-draft-120",
+      "opencode-2.4.5-composer-259-herdr-director-compact-warm-57"
+    ]
   },
   "screens": {
     "opencode-2.3.2-preview-stalls-full-busy-tmux-124-1": {

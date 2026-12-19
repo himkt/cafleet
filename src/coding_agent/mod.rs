@@ -1,20 +1,25 @@
-pub(crate) mod catalog;
+mod claude;
+mod codex;
 pub(crate) mod detector;
+mod dispatch;
 pub(crate) mod geometry;
+mod native_match;
+mod native_plan;
+mod opencode;
+pub(crate) mod terminal;
 
 use crate::broker::runtime::Coverage;
 use crate::broker::runtime::ModeSource;
-pub(crate) use crate::coding_agent::catalog::AnswerPlan;
-pub(crate) use crate::coding_agent::catalog::AnswerStage;
-pub(crate) use crate::coding_agent::catalog::ComposerOperation;
-pub(crate) use crate::coding_agent::catalog::ProfileCatalog;
-pub(crate) use crate::coding_agent::catalog::StageGate;
 pub(crate) use crate::coding_agent::detector::AnswerMatch;
 pub(crate) use crate::coding_agent::detector::Detector;
 pub(crate) use crate::coding_agent::detector::MatchEvidence;
 pub(crate) use crate::coding_agent::detector::ObservationKind;
 pub(crate) use crate::coding_agent::detector::ScreenObservation;
 pub(crate) use crate::coding_agent::detector::SemanticFingerprint;
+pub(crate) use crate::coding_agent::terminal::AnswerPlan;
+pub(crate) use crate::coding_agent::terminal::AnswerStage;
+pub(crate) use crate::coding_agent::terminal::ComposerOperation;
+pub(crate) use crate::coding_agent::terminal::StageGate;
 use crate::config::EnvLookup;
 use crate::error::CafleetError;
 use clap::ValueEnum;
@@ -468,9 +473,8 @@ pub(crate) struct NativeLaunchIdentity {
 pub(crate) fn native_launch_identity(
     backend: CodingAgent,
     probe: Result<String, CafleetError>,
-    catalog: &ProfileCatalog,
 ) -> NativeLaunchIdentity {
-    let coverage = catalog.detection_coverage(backend);
+    let coverage = backend.detection_coverage();
     match probe {
         Ok(version) => NativeLaunchIdentity {
             native_version: Some(version),
@@ -573,7 +577,628 @@ pub(crate) fn version_token(line: &str) -> Result<&str, &'static str> {
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use crate::coding_agent::CodingAgent;
+    use super::native_match::{Bounds, FocusStyle, NativeMatch, ScreenLines, native_pattern};
+    use super::{CodingAgent, ComposerOperation, native_plan};
+    use crate::broker::runtime::{Coverage, InteractionClass, PermissionDecision};
+    use crate::coding_agent::detector::ObservationKind;
+    use crate::coding_agent::geometry::{ComposerGeometry, ReservedRows, TextWindow};
+    use crate::coding_agent::terminal::{
+        AnswerKey, AnswerPlan, ChoiceScope, ComposerPlan, CursorRule, LiteralFraming,
+        ScreenSelector, StageGate, TextWrap,
+    };
+    use crate::runtime::ScreenSnapshot;
+
+    pub(crate) const SYNTHETIC_VERSION: &str = "0.0.1-synthetic";
+    pub(crate) const RULE: &str = "synthetic-permission";
+    pub(crate) const SYNTHETIC_EMPTY_RULE: &str = "synthetic-composer_empty";
+    pub(crate) const SYNTHETIC_TEXT_RULE: &str = "synthetic-composer-text";
+    pub(crate) const GATED_RULE: &str = "synthetic-gated";
+    pub(crate) const GATED_REASON_RULE: &str = "synthetic-reason";
+    pub(crate) const QUESTION_RULE: &str = "synthetic-question";
+    pub(crate) const QUESTION_NOTICE_RULE: &str = "synthetic-question-notice";
+    pub(crate) const QUESTION_DECLINE_PLAN: &str = "synthetic-question-decline";
+    pub(crate) const QUESTION_LATER_PLAN: &str = "synthetic-question-later";
+    const ALTERNATE_RULE: &str = "inspection-alternate-request";
+
+    const SYNTHETIC_INLINE_SCALARS: usize = 30;
+
+    pub(crate) const FOCUS_SGR: &str = "\x1b[48;2;250;178;131m";
+
+    pub(crate) type ComposerPainter = Box<dyn Fn(&str) -> Vec<u8>>;
+
+    pub(crate) fn synthetic_composer_line(typed: &str) -> String {
+        let shown = if typed.chars().count() > SYNTHETIC_INLINE_SCALARS {
+            format!("[Typed {} chars]", typed.chars().count())
+        } else {
+            typed.to_owned()
+        };
+        format!("Synthetic input: {shown}")
+    }
+
+    pub(crate) fn synthetic_composer_echo(typed: &str) -> Vec<u8> {
+        format!(
+            "\x1b[23;1H\x1b[2K{}\r\n\x1b[2KState end",
+            synthetic_composer_line(typed)
+        )
+        .into_bytes()
+    }
+
+    pub(crate) fn synthetic_composer_painter() -> ComposerPainter {
+        Box::new(synthetic_composer_echo)
+    }
+
+    pub(crate) fn inspection_fixture_form(operation: &str, focus: &str) -> Vec<u8> {
+        format!("\x1b[2J\x1b[19;1HSynthetic permission request\r\nOperation: {operation}\r\n> Allow once\r\n  Deny once\r\nRequest form: {focus}\r\nSelection: ").into_bytes()
+    }
+
+    pub(crate) fn gated_fixture_form_styled(
+        operation: &str,
+        always: bool,
+        focused: &[&str],
+        row_sgr: &str,
+        focus_sgr: &str,
+    ) -> Vec<u8> {
+        let labels: &[&str] = if always {
+            &["Allow once", "Always allow", "Deny once"]
+        } else {
+            &["Allow once", "Deny once"]
+        };
+        // The erase paints the whole row in its background, as the native form does.
+        let mut row = format!("{row_sgr}\x1b[K  ");
+        for (index, label) in labels.iter().enumerate() {
+            if index > 0 {
+                row.push_str("   ");
+            }
+            if focused.contains(label) {
+                row.push_str(&format!("{focus_sgr}{label}\x1b[0m{row_sgr}"));
+            } else {
+                row.push_str(label);
+            }
+        }
+        row.push_str("\x1b[0m");
+        format!("\x1b[0m\x1b[2J\x1b[19;1HSynthetic gated request\r\nOperation: {operation}\r\n{row}\r\nSelection: ").into_bytes()
+    }
+
+    pub(crate) fn gated_fixture_form(operation: &str, focused: &str) -> Vec<u8> {
+        let focused: &[&str] = match focused {
+            "allow" => &["Allow once"],
+            "deny" => &["Deny once"],
+            "always" => &["Always allow"],
+            "none" => &[],
+            _ => panic!("known synthetic focus"),
+        };
+        gated_fixture_form_styled(operation, true, focused, "", FOCUS_SGR)
+    }
+
+    pub(crate) fn gated_reason_dialog(reason: Option<&str>) -> Vec<u8> {
+        let reason = reason.unwrap_or("(empty)");
+        format!(
+            "\x1b[0m\x1b[2J\x1b[19;1HSynthetic reject reason\r\nReason: {reason}\r\nConfirm: enter"
+        )
+        .into_bytes()
+    }
+
+    pub(crate) fn question_fixture_form(focused: &[&str]) -> Vec<u8> {
+        let row = |choice: &str, label: &str| {
+            let marker = if focused.contains(&choice) {
+                "> "
+            } else {
+                "  "
+            };
+            format!("{marker}{label}")
+        };
+        format!(
+            "\x1b[0m\x1b[2J\x1b[19;1HSynthetic question?\r\n{}\r\n{}\r\n{}\r\nQuestion end",
+            row("accept", "Accept the change"),
+            row("decline", "Keep current"),
+            row("later", "Ask later")
+        )
+        .into_bytes()
+    }
+
+    pub(crate) fn question_notice_form() -> Vec<u8> {
+        b"\x1b[0m\x1b[2J\x1b[19;1HSynthetic notice".to_vec()
+    }
+
+    #[derive(Clone, Default)]
+    pub(crate) struct BehaviorOverride {
+        pub(crate) permission: Option<PermissionScenario>,
+        pub(crate) composer: Option<ComposerCase>,
+    }
+
+    #[derive(Clone, Copy)]
+    pub(crate) enum PermissionScenario {
+        RequestOnly,
+        Inspection,
+        InspectionShortFinal,
+        Gated,
+        Question,
+        QuestionDeclineOnly,
+        QuestionWithPermissionLayout,
+        VariableChoices,
+    }
+
+    #[derive(Clone)]
+    pub(crate) struct ComposerCase {
+        pub(crate) geometry: ComposerGeometry,
+        pub(crate) prompt: Option<SubmissionCase>,
+        pub(crate) exec: Option<SubmissionCase>,
+    }
+
+    #[derive(Clone)]
+    pub(crate) struct SubmissionCase {
+        pub(crate) submit: Vec<u8>,
+        pub(crate) framing: LiteralFraming,
+        pub(crate) plain_limit: Option<PlainLimitCase>,
+    }
+
+    #[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub(crate) enum PlainLimitCase {
+        Bytes(u64),
+        Scalars(u64),
+    }
+
+    impl Default for SubmissionCase {
+        fn default() -> Self {
+            Self {
+                submit: vec![b'\r'],
+                framing: LiteralFraming::Plain,
+                plain_limit: None,
+            }
+        }
+    }
+
+    impl Default for ComposerCase {
+        fn default() -> Self {
+            Self {
+                geometry: ComposerGeometry {
+                    margin_columns: 0,
+                    first_row_margin_columns: 0,
+                    text_window: TextWindow::Fraction {
+                        fraction: 1.0,
+                        offset: 0,
+                        min: 2,
+                    },
+                    reserved_rows: ReservedRows::Fixed(0),
+                    transient_rows: 0,
+                    wrap_slack_rows: 0,
+                    carried_space: false,
+                    fit_wrap: TextWrap::Char,
+                    collapsed_paste: None,
+                    min_rows: 2,
+                    min_columns: 18,
+                },
+                prompt: Some(SubmissionCase::default()),
+                exec: Some(SubmissionCase::default()),
+            }
+        }
+    }
+
+    impl BehaviorOverride {
+        pub(crate) fn permission(permission: PermissionScenario) -> Self {
+            Self {
+                permission: Some(permission),
+                composer: None,
+            }
+        }
+
+        pub(crate) fn composer(composer: ComposerCase) -> Self {
+            Self {
+                permission: None,
+                composer: Some(composer),
+            }
+        }
+
+        pub(crate) fn composer_plan(&self, operation: ComposerOperation) -> Option<ComposerPlan> {
+            let composer = self.composer.as_ref()?;
+            let case = match operation {
+                ComposerOperation::Prompt => composer.prompt.as_ref(),
+                ComposerOperation::Exec => composer.exec.as_ref(),
+            }?;
+            assert!((1..=32).contains(&case.submit.len()));
+            let plain_literal_limit = case.plain_limit.map(|limit| match limit {
+                PlainLimitCase::Bytes(max) => native_plan::bytes(max),
+                PlainLimitCase::Scalars(max) => native_plan::scalars(max),
+            });
+            Some(ComposerPlan {
+                operation,
+                submit: case.submit.clone(),
+                literal_framing: case.framing,
+                plain_literal_limit,
+            })
+        }
+
+        pub(crate) fn composer_minimum(&self) -> Option<(u16, u16)> {
+            self.composer
+                .as_ref()
+                .map(|composer| (composer.geometry.min_rows, composer.geometry.min_columns))
+        }
+
+        pub(crate) fn detection_coverage(&self) -> Coverage {
+            if self.permission.is_some() {
+                Coverage::Tested
+            } else {
+                Coverage::Unknown
+            }
+        }
+
+        pub(super) fn interactions(
+            &self,
+            screen: &ScreenSnapshot,
+        ) -> crate::error::Result<Vec<NativeMatch>> {
+            use InteractionClass::{PermissionRequest, Question};
+
+            let Some(permission) = self.permission else {
+                return Ok(Vec::new());
+            };
+            let lines = ScreenLines::new(screen, None)?;
+            let matches = match permission {
+                PermissionScenario::RequestOnly => [
+                    permission_form(
+                        &lines,
+                        RULE,
+                        native_pattern!("^Request form: synthetic-only$"),
+                        PermissionRequest,
+                        false,
+                    ),
+                    None,
+                    None,
+                ],
+                PermissionScenario::Inspection | PermissionScenario::InspectionShortFinal => [
+                    permission_form(
+                        &lines,
+                        RULE,
+                        native_pattern!(
+                            "^Request form: (?P<focus>synthetic-only|synthetic-other)$"
+                        ),
+                        PermissionRequest,
+                        false,
+                    ),
+                    permission_form(
+                        &lines,
+                        ALTERNATE_RULE,
+                        native_pattern!("^Request form: (?P<focus>synthetic-alt)$"),
+                        PermissionRequest,
+                        false,
+                    ),
+                    None,
+                ],
+                PermissionScenario::Gated => [gated_form(&lines), gated_continuation(&lines), None],
+                PermissionScenario::Question | PermissionScenario::QuestionDeclineOnly => [
+                    permission_form(
+                        &lines,
+                        RULE,
+                        native_pattern!("^Request form: synthetic-only$"),
+                        PermissionRequest,
+                        false,
+                    ),
+                    question_form(&lines),
+                    notice_form(&lines),
+                ],
+                PermissionScenario::QuestionWithPermissionLayout => [
+                    permission_form(
+                        &lines,
+                        RULE,
+                        native_pattern!("^Request form: synthetic-only$"),
+                        Question,
+                        false,
+                    ),
+                    None,
+                    None,
+                ],
+                PermissionScenario::VariableChoices => [
+                    permission_form(
+                        &lines,
+                        RULE,
+                        native_pattern!("^Request form: synthetic-only$"),
+                        PermissionRequest,
+                        true,
+                    ),
+                    None,
+                    None,
+                ],
+            };
+            Ok(matches.into_iter().flatten().collect())
+        }
+
+        pub(super) fn empty_matches(
+            &self,
+            screen: &ScreenSnapshot,
+        ) -> crate::error::Result<Vec<NativeMatch>> {
+            if self.composer.is_none() {
+                return Ok(Vec::new());
+            }
+            let lines = ScreenLines::new(screen, None)?;
+            let found = lines.composer(
+                Bounds {
+                    screen: ScreenSelector::Either,
+                    start: native_pattern!("^Synthetic state$"),
+                    end: native_pattern!("^State end$"),
+                    max_rows: 8,
+                    cursor: CursorRule::AtEnd,
+                },
+                None,
+                false,
+                |region| {
+                    region.line(native_pattern!("^Synthetic state$"))?;
+                    Some(NativeMatch::new(
+                        SYNTHETIC_EMPTY_RULE,
+                        50,
+                        ObservationKind::ComposerEmpty,
+                        region,
+                    ))
+                },
+            );
+            Ok(found.into_iter().collect())
+        }
+
+        pub(super) fn answer_plans(&self, backend: CodingAgent, request: &str) -> Vec<AnswerPlan> {
+            use PermissionScenario::*;
+            use StageGate::{Focus, Screen};
+
+            let inspection = |name, decision, choice, byte, tail: &[u8]| {
+                let mut plan = native_plan::answer(
+                    backend,
+                    request,
+                    name,
+                    AnswerKey::Decision(decision),
+                    choice,
+                    ChoiceScope::SingleRequest,
+                    &[(byte, None), (b'\r', None)],
+                );
+                plan.focus_matcher_id = "form".into();
+                plan.stages[1].bytes = tail.to_vec();
+                plan
+            };
+            match (self.permission, request) {
+                (Some(scenario @ (Inspection | InspectionShortFinal)), RULE) => {
+                    let tail = if matches!(scenario, InspectionShortFinal) {
+                        b"ok".as_slice()
+                    } else {
+                        b"\r".as_slice()
+                    };
+                    vec![
+                        inspection(
+                            "inspection-allow-plan",
+                            PermissionDecision::Allow,
+                            "allow-once",
+                            b'y',
+                            tail,
+                        ),
+                        inspection(
+                            "inspection-deny-plan",
+                            PermissionDecision::Deny,
+                            "deny-once",
+                            b'n',
+                            b"\r",
+                        ),
+                    ]
+                }
+                (Some(Inspection | InspectionShortFinal), ALTERNATE_RULE) => vec![inspection(
+                    "inspection-alternate-allow",
+                    PermissionDecision::Allow,
+                    "allow-once",
+                    b'a',
+                    b"\r",
+                )],
+                (Some(Gated), GATED_RULE) => native_plan::decision_answers(
+                    backend,
+                    request,
+                    (
+                        "synthetic-gated-allow",
+                        &[(b'\r', Some(Focus("allow-once".into())))],
+                    ),
+                    (
+                        "synthetic-gated-deny",
+                        &[
+                            (b'h', Some(Focus("allow-once".into()))),
+                            (b'\r', Some(Focus("deny-once".into()))),
+                            (b'\r', Some(Screen(GATED_REASON_RULE.into()))),
+                        ],
+                    ),
+                )
+                .to_vec(),
+                (Some(Question | QuestionDeclineOnly), RULE) => vec![inspection(
+                    "synthetic-question-profile-allow",
+                    PermissionDecision::Allow,
+                    "allow-once",
+                    b'y',
+                    b"\r",
+                )],
+                (Some(scenario @ (Question | QuestionDeclineOnly)), QUESTION_RULE) => {
+                    let mut plans = vec![native_plan::answer(
+                        backend,
+                        request,
+                        QUESTION_DECLINE_PLAN,
+                        AnswerKey::Choice("decline".into()),
+                        "decline",
+                        ChoiceScope::Persistent,
+                        &[
+                            (b'\x0e', Some(Focus("accept".into()))),
+                            (b'\r', Some(Focus("decline".into()))),
+                        ],
+                    )];
+                    if matches!(scenario, Question) {
+                        plans.push(native_plan::answer(
+                            backend,
+                            request,
+                            QUESTION_LATER_PLAN,
+                            AnswerKey::Choice("later".into()),
+                            "later",
+                            ChoiceScope::Persistent,
+                            &[(b'3', None)],
+                        ));
+                    }
+                    plans
+                }
+                _ => Vec::new(),
+            }
+        }
+    }
+
+    fn permission_form(
+        lines: &ScreenLines<'_>,
+        id: &'static str,
+        form: &regex::Regex,
+        class: InteractionClass,
+        variable_choices: bool,
+    ) -> Option<NativeMatch> {
+        lines.form(
+            Bounds {
+                screen: ScreenSelector::Either,
+                start: native_pattern!("^Synthetic permission request$"),
+                end: native_pattern!("^Selection: $"),
+                max_rows: 8,
+                cursor: CursorRule::AtEnd,
+            },
+            |region| {
+                let operation = region
+                    .line(native_pattern!("^Operation: (?P<operation>.+)$"))?
+                    .operation()?
+                    .to_owned();
+                let (allow, deny) = if variable_choices {
+                    (
+                        native_pattern!("^> (?P<label>Allow .+)$"),
+                        native_pattern!("^  (?P<label>Deny .+)$"),
+                    )
+                } else {
+                    (
+                        native_pattern!("^> (?P<label>Allow once)$"),
+                        native_pattern!("^  (?P<label>Deny once)$"),
+                    )
+                };
+                let allow = region.line(allow)?.choice("allow-once")?;
+                let deny = region.line(deny)?.choice("deny-once")?;
+                let focus = region.line(form)?.focus(FocusStyle::Independent);
+                let mut matched =
+                    NativeMatch::new(id, 100, ObservationKind::Interaction(class), region);
+                matched.operation = Some(operation);
+                matched.choices = vec![allow, deny];
+                matched.focus = Some(focus);
+                Some(matched)
+            },
+        )
+    }
+
+    fn gated_form(lines: &ScreenLines<'_>) -> Option<NativeMatch> {
+        lines.form(
+            Bounds {
+                screen: ScreenSelector::Either,
+                start: native_pattern!("^Synthetic gated request$"),
+                end: native_pattern!("^Selection: $"),
+                max_rows: 8,
+                cursor: CursorRule::Any,
+            },
+            |region| {
+                let operation = region
+                    .line(native_pattern!("^Operation: (?P<operation>.+)$"))?
+                    .operation()?
+                    .to_owned();
+                let focus = region
+                    .line(native_pattern!(
+                        "^  Allow once   (?:Always allow   )?Deny once$"
+                    ))?
+                    .focus(FocusStyle::Background);
+                let allow = region
+                    .line(native_pattern!("^  (?P<label>Allow once)   "))?
+                    .choice("allow-once")?;
+                let deny = region
+                    .line(native_pattern!("   (?P<label>Deny once)$"))?
+                    .choice("deny-once")?;
+                let mut matched = NativeMatch::new(
+                    GATED_RULE,
+                    100,
+                    ObservationKind::Interaction(InteractionClass::PermissionRequest),
+                    region,
+                );
+                matched.operation = Some(operation);
+                matched.choices = vec![allow, deny];
+                matched.focus = Some(focus);
+                Some(matched)
+            },
+        )
+    }
+
+    fn gated_continuation(lines: &ScreenLines<'_>) -> Option<NativeMatch> {
+        lines.form(
+            Bounds {
+                screen: ScreenSelector::Either,
+                start: native_pattern!("^Synthetic reject reason$"),
+                end: native_pattern!("^Confirm: enter$"),
+                max_rows: 4,
+                cursor: CursorRule::Any,
+            },
+            |region| {
+                region.line(native_pattern!(r"^Reason: \(empty\)$"))?;
+                let mut matched = NativeMatch::new(
+                    GATED_REASON_RULE,
+                    100,
+                    ObservationKind::PermissionContinuation,
+                    region,
+                );
+                matched.continues = Some(GATED_RULE);
+                Some(matched)
+            },
+        )
+    }
+
+    fn question_form(lines: &ScreenLines<'_>) -> Option<NativeMatch> {
+        lines.form(
+            Bounds {
+                screen: ScreenSelector::Either,
+                start: native_pattern!(r"^Synthetic question\?$"),
+                end: native_pattern!("^Question end$"),
+                max_rows: 8,
+                cursor: CursorRule::Any,
+            },
+            |region| {
+                let focus = region
+                    .line(native_pattern!(r"^> \S"))?
+                    .focus(FocusStyle::Marker);
+                let accept = region
+                    .line(native_pattern!("^(?:> |  )(?P<label>Accept the change)$"))?
+                    .choice("accept")?;
+                let decline = region
+                    .line(native_pattern!(r"^(?:> |  )(?P<label>Keep \S.*)$"))?
+                    .choice("decline")?;
+                let later = region
+                    .line(native_pattern!("^(?:> |  )(?P<label>Ask later)$"))?
+                    .choice("later")?;
+                let mut matched = NativeMatch::new(
+                    QUESTION_RULE,
+                    100,
+                    ObservationKind::Interaction(InteractionClass::Question),
+                    region,
+                );
+                matched.choices = vec![accept, decline, later];
+                matched.focus = Some(focus);
+                Some(matched)
+            },
+        )
+    }
+
+    fn notice_form(lines: &ScreenLines<'_>) -> Option<NativeMatch> {
+        let heading = native_pattern!("^Synthetic notice$");
+        lines.form(
+            Bounds {
+                screen: ScreenSelector::Either,
+                start: heading,
+                end: heading,
+                max_rows: 1,
+                cursor: CursorRule::Any,
+            },
+            |region| {
+                Some(NativeMatch::new(
+                    QUESTION_NOTICE_RULE,
+                    100,
+                    ObservationKind::Interaction(InteractionClass::Question),
+                    region,
+                ))
+            },
+        )
+    }
+
     use crate::coding_agent::SpawnProbe;
     use crate::error::CafleetError;
     use std::collections::BTreeMap;
@@ -1189,81 +1814,35 @@ mod tests {
             );
         }
 
-        use crate::coding_agent::catalog::test_support::inspection_fixture_definition;
-        use crate::coding_agent::catalog::test_support::single_profiles;
-
-        fn launched(
-            backend: CodingAgent,
-            version: &str,
-            catalog: &ProfileCatalog,
-        ) -> NativeLaunchIdentity {
-            native_launch_identity(backend, Ok(version.into()), catalog)
-        }
-
         #[test]
-        fn native_launch_identity_launches_every_parsed_version_with_the_backends_profile() {
-            let catalog = crate::coding_agent::catalog::test_support::load(&single_profiles(&[(
-                CodingAgent::Codex,
-                "only",
-            )]))
-            .unwrap();
-            for version in ["0.0.1", "1.0.0", "1.5.0", "3.0.0-beta.1", "99.0.0+build.1"] {
-                let identity = launched(CodingAgent::Codex, version, &catalog);
-                assert_eq!(
-                    identity.native_version.as_deref(),
-                    Some(version),
-                    "{version}"
-                );
-                assert_eq!(identity.coverage, Coverage::Tested, "{version}");
-                assert_eq!(
-                    identity.warning, None,
-                    "{version} launches without a warning"
-                );
-            }
-        }
-
-        #[test]
-        fn native_launch_identity_launches_the_lowest_parsed_version_with_the_bundled_profile() {
-            let catalog = ProfileCatalog::bundled();
+        fn native_launch_identity_uses_backend_coverage_at_each_parsed_version() {
             for &backend in CodingAgent::all() {
-                let identity = launched(backend, "0.0.1", catalog);
-                assert_eq!(
-                    identity.native_version.as_deref(),
-                    Some("0.0.1"),
-                    "{backend:?}"
-                );
-                assert_eq!(
-                    identity.coverage,
-                    catalog.detection_coverage(backend),
-                    "{backend:?}"
-                );
-                assert_eq!(identity.warning, None, "{backend:?}");
-            }
-            for backend in [
-                CodingAgent::Claude,
-                CodingAgent::Codex,
-                CodingAgent::Opencode,
-            ] {
-                assert_eq!(
-                    launched(backend, "0.0.1", catalog).coverage,
-                    Coverage::Tested,
-                    "{backend:?} declares detection"
-                );
+                for version in ["0.0.1", "1.0.0", "1.5.0", "3.0.0-beta.1", "99.0.0+build.1"] {
+                    let identity = native_launch_identity(backend, Ok(version.into()));
+                    assert_eq!(
+                        identity.native_version.as_deref(),
+                        Some(version),
+                        "{backend:?} / {version}"
+                    );
+                    assert_eq!(
+                        identity.coverage,
+                        backend.detection_coverage(),
+                        "{backend:?} / {version}"
+                    );
+                    assert_eq!(identity.warning, None, "{backend:?} / {version}");
+                }
             }
         }
 
         #[test]
-        fn native_launch_identity_launches_a_failed_probe_with_the_profile_coverage_and_its_warning()
-         {
-            let catalog = ProfileCatalog::bundled();
-            for backend in [CodingAgent::Claude, CodingAgent::Codex] {
+        fn native_launch_identity_preserves_coverage_and_warning_after_a_failed_probe() {
+            for &backend in CodingAgent::all() {
                 let failed = native_launch_identity(
                     backend,
                     Err(CafleetError::App("probe exited with status 1".into())),
-                    catalog,
                 );
                 assert_eq!(failed.native_version, None, "{backend:?}");
-                assert_eq!(failed.coverage, Coverage::Tested, "{backend:?}");
+                assert_eq!(failed.coverage, backend.detection_coverage(), "{backend:?}");
                 assert_eq!(
                     failed.warning,
                     Some(format!(
@@ -1272,33 +1851,6 @@ mod tests {
                     )),
                     "{backend:?}"
                 );
-            }
-            let without_profile =
-                crate::coding_agent::catalog::test_support::load(&inspection_fixture_definition())
-                    .unwrap();
-            let failed = native_launch_identity(
-                CodingAgent::Claude,
-                Err(CafleetError::App("probe exited with status 1".into())),
-                &without_profile,
-            );
-            assert_eq!(failed.native_version, None);
-            assert_eq!(failed.coverage, Coverage::Unknown);
-            assert_eq!(
-                failed.warning.as_deref(),
-                Some("Warning: native version unavailable for claude: probe exited with status 1.")
-            );
-        }
-
-        #[test]
-        fn native_launch_identity_without_any_profile_for_the_backend_records_unknown_silently() {
-            let catalog =
-                crate::coding_agent::catalog::test_support::load(&inspection_fixture_definition())
-                    .unwrap();
-            for backend in [CodingAgent::Claude, CodingAgent::Opencode] {
-                let identity = launched(backend, "2.1.302", &catalog);
-                assert_eq!(identity.native_version.as_deref(), Some("2.1.302"));
-                assert_eq!(identity.coverage, Coverage::Unknown);
-                assert_eq!(identity.warning, None);
             }
         }
     }
