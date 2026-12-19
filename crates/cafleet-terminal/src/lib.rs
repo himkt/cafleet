@@ -1,3 +1,8 @@
+//! Terminal screen observation and input classification.
+//!
+//! Use the portable `screen` and `input` modules with default features. Enable
+//! `pty` on Linux or macOS for attached terminal and child-process I/O.
+
 pub mod input;
 pub mod screen;
 
@@ -6,7 +11,11 @@ pub mod attached;
 #[cfg(all(feature = "pty", any(target_os = "linux", target_os = "macos")))]
 pub mod pty;
 #[cfg(all(feature = "pty", any(target_os = "linux", target_os = "macos")))]
+pub mod session;
+#[cfg(all(feature = "pty", any(target_os = "linux", target_os = "macos")))]
 pub use pty::Command;
+#[cfg(all(feature = "pty", any(target_os = "linux", target_os = "macos")))]
+pub use session::{Session, WaitFrom};
 
 #[cfg(all(feature = "pty", not(any(target_os = "linux", target_os = "macos"))))]
 compile_error!("The pty feature supports Linux and macOS");

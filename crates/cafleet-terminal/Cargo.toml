@@ -11,6 +11,6 @@ vt100 = "0.18.1"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 filedescriptor = { version = "0.8", optional = true }
-nix = { version = "0.32", features = ["fs", "signal", "term"], optional = true }
+nix = { version = "0.32", features = ["fs", "poll", "signal", "term"], optional = true }
 portable-pty = { version = "0.9", optional = true }
 rustix = { version = "1", features = ["termios"], optional = true }

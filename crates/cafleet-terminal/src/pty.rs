@@ -1,3 +1,44 @@
+//! Nonblocking I/O and explicit reaping for a Unix PTY.
+//!
+//! A low-level caller drives readiness waits and reaps the direct child. For
+//! integrated screen observation and direct-child cleanup, use [`crate::Session`].
+//!
+//! ```no_run
+//! use cafleet_terminal::{Command, Size, pty::{Exit, Pty}};
+//! use std::io::{self, ErrorKind};
+//! use std::time::{Duration, Instant};
+//!
+//! let mut pty = Pty::prepare(Size { rows: 24, cols: 80 })?;
+//! let mut command = Command::new("/bin/sh");
+//! command.args(["-c", "printf 'ready\\n'"]);
+//! let mut child = pty.spawn(&command)?;
+//! let deadline = Instant::now() + Duration::from_secs(5);
+//! let mut output = [0; 1024];
+//! while Instant::now() < deadline {
+//!     match pty.try_read(&mut output) {
+//!         Ok(0) => break,
+//!         Ok(count) => print!("{}", String::from_utf8_lossy(&output[..count])),
+//!         Err(cause) if cause.kind() == ErrorKind::WouldBlock => {
+//!             std::thread::sleep(Duration::from_millis(1));
+//!         }
+//!         Err(cause) if cause.kind() == ErrorKind::Interrupted => {}
+//!         Err(cause) => return Err(cause),
+//!     }
+//! }
+//! pty.close();
+//! loop {
+//!     if let Some(exit) = child.try_wait()? {
+//!         assert_eq!(exit, Exit::Code(0));
+//!         break;
+//!     }
+//!     if Instant::now() >= deadline {
+//!         return Err(io::Error::from(ErrorKind::TimedOut));
+//!     }
+//!     std::thread::sleep(Duration::from_millis(1));
+//! }
+//! # Ok::<(), io::Error>(())
+//! ```
+
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
@@ -223,16 +264,34 @@ impl PtyChild {
 
     pub fn try_wait(&mut self) -> io::Result<Option<Exit>> {
         if self.exit.is_none() {
-            self.exit = self.child.try_wait()?.map(|status| match status.signal() {
-                Some(signal) => Exit::Signal(signal),
-                None => Exit::Code(
-                    status
-                        .code()
-                        .expect("Unix status contains a code or signal"),
-                ),
-            });
+            self.exit = self.child.try_wait()?.map(exit_status);
         }
         Ok(self.exit)
+    }
+
+    pub(crate) fn kill_and_reap(&mut self) -> io::Result<Exit> {
+        if let Some(exit) = self.try_wait()? {
+            return Ok(exit);
+        }
+        match self.child.kill() {
+            Ok(()) => {}
+            Err(cause) if cause.raw_os_error() == Some(nix::libc::ESRCH) => {}
+            Err(cause) => return Err(cause),
+        }
+        let exit = exit_status(self.child.wait()?);
+        self.exit = Some(exit);
+        Ok(exit)
+    }
+}
+
+fn exit_status(status: std::process::ExitStatus) -> Exit {
+    match status.signal() {
+        Some(signal) => Exit::Signal(signal),
+        None => Exit::Code(
+            status
+                .code()
+                .expect("Unix status contains a code or signal"),
+        ),
     }
 }
 

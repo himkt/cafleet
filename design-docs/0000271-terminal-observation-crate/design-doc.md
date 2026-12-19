@@ -1,7 +1,7 @@
 # Extract terminal observation into a Rust crate
 
 **Status**: In Progress
-**Progress**: 8/12 tasks complete
+**Progress**: 10/12 tasks complete
 **Last Updated**: 2026-12-19
 
 ## Overview
@@ -215,8 +215,8 @@ Run Clippy over all targets of the root package with a scoped configuration that
 
 ### Step 4: Provide and verify standalone sessions
 
-- [ ] Implement session operations over the shared PTY and screen types. Add low-level and session examples to the API docs. <!-- completed: -->
-- [ ] Exercise both wait modes on a live PTY, including timeout and retry under continuous output, final output, retained output before a successful resize, EOF and shutdown, and direct-child cleanup when the child ignores hangup. Use private scripted I/O in session tests for short and zero writes, EOF during a blocked send, source I/O errors, and resize failure. Assert the exact accepted prefix on send failures and the consumed suffix and old geometry after resize failure. <!-- completed: -->
+- [x] Implement session operations over the shared PTY and screen types. Add low-level and session examples to the API docs. <!-- completed: 2026-12-19T17:02 -->
+- [x] Exercise both wait modes on a live PTY, including timeout and retry under continuous output, final output, retained output before a successful resize, EOF and shutdown, and direct-child cleanup when the child ignores hangup. Use private scripted I/O in session tests for short and zero writes, EOF during a blocked send, source I/O errors, and resize failure. Assert the exact accepted prefix on send failures and the consumed suffix and old geometry after resize failure. <!-- completed: 2026-12-19T17:02 -->
 
 ### Step 5: Enforce the boundary in workspace validation
 

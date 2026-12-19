@@ -1,3 +1,25 @@
+//! Incremental VT screen modeling with borrowed views and owned snapshots.
+//!
+//! ```
+//! use cafleet_terminal::{Size, screen::ScreenModel};
+//! use std::ops::ControlFlow;
+//!
+//! let mut model = ScreenModel::new(Size { rows: 24, cols: 80 })?;
+//! let bytes = b"ready\r\n";
+//! let result = model.feed_observed(bytes, |view, _| {
+//!     if view.contents() == "ready" {
+//!         ControlFlow::Break(view.snapshot())
+//!     } else {
+//!         ControlFlow::Continue(())
+//!     }
+//! });
+//! if let ControlFlow::Break((end, matched)) = result {
+//!     assert_eq!(matched.view().cursor_position(), (0, 5));
+//!     model.feed(&bytes[end..]);
+//! }
+//! # Ok::<(), cafleet_terminal::InvalidSize>(())
+//! ```
+
 use std::num::NonZeroU16;
 use std::ops::ControlFlow;
 

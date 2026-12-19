@@ -1,3 +1,464 @@
+//! Drive a PTY and its screen model from the calling thread.
+//!
+//! ```
+//! use cafleet_terminal::{Command, Session, Size, WaitFrom};
+//! use std::time::{Duration, Instant};
+//!
+//! let mut command = Command::new("/bin/sh");
+//! command.args([
+//!     "-c",
+//!     r#"stty -echo; printf 'ready\n'; IFS= read -r line; printf 'got:%s\n' "$line""#,
+//! ]);
+//! let mut session = Session::spawn(command, Size { rows: 24, cols: 80 })?;
+//! let deadline = Instant::now() + Duration::from_secs(5);
+//! session.wait_for(WaitFrom::Current, deadline, |view| view.contents().contains("ready"))?;
+//! session.resize(Size { rows: 30, cols: 100 })?;
+//! session.send(b"hello\n", deadline)?;
+//! let reply = session.wait_for(WaitFrom::NextOutput, deadline, |view| {
+//!     view.contents().contains("got:hello")
+//! })?;
+//! assert!(reply.view().contents().contains("got:hello"));
+//! session.shutdown()?;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+
+use std::fmt;
+use std::io::{self, ErrorKind};
+use std::ops::{ControlFlow, Range};
+use std::time::Instant;
+
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+
+use crate::pty::{Command, Exit, Pty, PtyChild};
+use crate::screen::{ScreenModel, ScreenSnapshot, ScreenView};
+use crate::{InvalidSize, Size};
+
+const READ_CAPACITY: usize = 16 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WaitFrom {
+    /// Evaluate the current model first, then evaluate each output step.
+    Current,
+    /// Begin evaluating at the first output step this call applies, including retained output.
+    NextOutput,
+}
+
+#[derive(Debug)]
+pub enum SessionError {
+    Closed,
+    InvalidSize(InvalidSize),
+    Io(io::Error),
+}
+
+impl fmt::Display for SessionError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Closed => formatter.write_str("the session endpoint is closed"),
+            Self::InvalidSize(cause) => cause.fmt(formatter),
+            Self::Io(cause) => cause.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for SessionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Closed => None,
+            Self::InvalidSize(cause) => Some(cause),
+            Self::Io(cause) => Some(cause),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum WaitError {
+    Timeout,
+    Closed,
+    Eof { status: Option<Exit> },
+    Io(io::Error),
+}
+
+impl fmt::Display for WaitError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Timeout => formatter.write_str("the screen wait timed out"),
+            Self::Closed => formatter.write_str("the session is closed"),
+            Self::Eof {
+                status: Some(status),
+            } => write!(
+                formatter,
+                "the PTY reached EOF with child status {status:?}"
+            ),
+            Self::Eof { status: None } => {
+                formatter.write_str("the PTY reached EOF while the direct child was running")
+            }
+            Self::Io(cause) => cause.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for WaitError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(cause) => Some(cause),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct SendError {
+    pub accepted: usize,
+    pub kind: SendErrorKind,
+}
+
+#[derive(Debug)]
+pub enum SendErrorKind {
+    Timeout,
+    Closed,
+    Io(io::Error),
+}
+
+impl fmt::Display for SendError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "send stopped after accepting {} bytes",
+            self.accepted
+        )?;
+        match &self.kind {
+            SendErrorKind::Timeout => formatter.write_str(" at the deadline"),
+            SendErrorKind::Closed => formatter.write_str(" when the session endpoint closed"),
+            SendErrorKind::Io(cause) => write!(formatter, " due to an I/O error ({cause})"),
+        }
+    }
+}
+
+impl std::error::Error for SendError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.kind {
+            SendErrorKind::Io(cause) => Some(cause),
+            _ => None,
+        }
+    }
+}
+
+pub struct Session {
+    core: SessionCore<Pty>,
+    child: PtyChild,
+}
+
+impl Session {
+    pub fn spawn(command: Command, size: Size) -> Result<Self, SessionError> {
+        size.validate().map_err(SessionError::InvalidSize)?;
+        let mut core = SessionCore::new(Pty::prepare(size).map_err(SessionError::Io)?, size)?;
+        let child = core.io.spawn(&command).map_err(SessionError::Io)?;
+        Ok(Self { core, child })
+    }
+
+    /// Send input bytes and report the exact prefix accepted by the PTY on failure.
+    pub fn send(&mut self, bytes: &[u8], deadline: Instant) -> Result<(), SendError> {
+        self.core.send(bytes, deadline)
+    }
+
+    pub fn resize(&mut self, size: Size) -> Result<(), SessionError> {
+        self.core.resize(size)
+    }
+
+    /// Snapshot the modeled screen without polling the PTY.
+    pub fn snapshot(&self) -> ScreenSnapshot {
+        self.core.snapshot()
+    }
+
+    /// Return the screen at the matching step and retain the remaining output for the next call.
+    pub fn wait_for(
+        &mut self,
+        from: WaitFrom,
+        deadline: Instant,
+        predicate: impl FnMut(ScreenView<'_>) -> bool,
+    ) -> Result<ScreenSnapshot, WaitError> {
+        match self.core.wait_for(from, deadline, predicate)? {
+            Some(snapshot) => Ok(snapshot),
+            None => {
+                check_deadline(deadline)?;
+                let status = self.child.try_wait().map_err(WaitError::Io)?;
+                Err(WaitError::Eof { status })
+            }
+        }
+    }
+
+    /// Close the PTY and reap the direct child, killing it if it remains live.
+    /// This operation can block until process termination.
+    pub fn shutdown(&mut self) -> Result<Exit, SessionError> {
+        self.core.state = EndpointState::Shutdown;
+        self.core.io.close();
+        self.child.kill_and_reap().map_err(SessionError::Io)
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+
+trait SessionIo {
+    fn try_read(&mut self, bytes: &mut [u8]) -> io::Result<usize>;
+    fn try_write(&mut self, bytes: &[u8]) -> io::Result<usize>;
+    fn resize(&mut self, size: Size) -> io::Result<()>;
+    fn wait_ready(&mut self, read: bool, write: bool, deadline: Instant) -> io::Result<()>;
+}
+
+impl SessionIo for Pty {
+    fn try_read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        Pty::try_read(self, bytes)
+    }
+
+    fn try_write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        Pty::try_write(self, bytes)
+    }
+
+    fn resize(&mut self, size: Size) -> io::Result<()> {
+        Pty::resize(self, size)
+    }
+
+    fn wait_ready(&mut self, read: bool, write: bool, deadline: Instant) -> io::Result<()> {
+        let fd = self
+            .as_fd()
+            .expect("an open session owns its PTY descriptor");
+        let mut interests = PollFlags::empty();
+        interests.set(PollFlags::POLLIN, read);
+        interests.set(PollFlags::POLLOUT, write);
+        let mut descriptors = [PollFd::new(fd, interests)];
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        let millis = remaining
+            .as_nanos()
+            .div_ceil(1_000_000)
+            .min(i32::MAX as u128);
+        let timeout = PollTimeout::try_from(millis).expect("poll timeout fits i32");
+        poll(&mut descriptors, timeout)?;
+        if descriptors[0]
+            .revents()
+            .is_some_and(|events| events.contains(PollFlags::POLLNVAL))
+        {
+            return Err(io::Error::from(nix::errno::Errno::EBADF));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EndpointState {
+    Open,
+    Eof,
+    Shutdown,
+}
+
+struct SessionCore<I: SessionIo> {
+    io: I,
+    screen: ScreenModel,
+    buffer: Box<[u8; READ_CAPACITY]>,
+    pending: Range<usize>,
+    state: EndpointState,
+}
+
+impl<I: SessionIo> SessionCore<I> {
+    fn new(io: I, size: Size) -> Result<Self, SessionError> {
+        Ok(Self {
+            io,
+            screen: ScreenModel::new(size).map_err(SessionError::InvalidSize)?,
+            buffer: Box::new([0; READ_CAPACITY]),
+            pending: 0..0,
+            state: EndpointState::Open,
+        })
+    }
+
+    fn send(&mut self, bytes: &[u8], deadline: Instant) -> Result<(), SendError> {
+        let mut accepted = 0;
+        self.send_remaining(bytes, deadline, &mut accepted)
+            .map_err(|kind| SendError { accepted, kind })
+    }
+
+    fn send_remaining(
+        &mut self,
+        bytes: &[u8],
+        deadline: Instant,
+        accepted: &mut usize,
+    ) -> Result<(), SendErrorKind> {
+        if self.state != EndpointState::Open {
+            return Err(SendErrorKind::Closed);
+        }
+        while *accepted < bytes.len() {
+            check_deadline(deadline).map_err(|_| SendErrorKind::Timeout)?;
+            match self.io.try_write(&bytes[*accepted..]) {
+                Ok(0) => return Err(SendErrorKind::Io(ErrorKind::WriteZero.into())),
+                Ok(count) => {
+                    assert!(
+                        count <= bytes.len() - *accepted,
+                        "the PTY accepted at most the offered bytes"
+                    );
+                    *accepted += count;
+                }
+                Err(cause) if cause.kind() == ErrorKind::Interrupted => {}
+                Err(cause) if cause.kind() == ErrorKind::WouldBlock => {
+                    self.make_write_room(deadline)?
+                }
+                Err(cause) => return Err(SendErrorKind::Io(cause)),
+            }
+        }
+        Ok(())
+    }
+
+    fn make_write_room(&mut self, deadline: Instant) -> Result<(), SendErrorKind> {
+        let _ = self
+            .observe_pending(deadline, &mut |_| false)
+            .map_err(|_| SendErrorKind::Timeout)?;
+        check_deadline(deadline).map_err(|_| SendErrorKind::Timeout)?;
+        match self.read_output() {
+            Ok(0) => Err(SendErrorKind::Closed),
+            Ok(_) => {
+                let _ = self
+                    .observe_pending(deadline, &mut |_| false)
+                    .map_err(|_| SendErrorKind::Timeout)?;
+                Ok(())
+            }
+            Err(cause) if cause.kind() == ErrorKind::Interrupted => Ok(()),
+            Err(cause) if cause.kind() == ErrorKind::WouldBlock => {
+                check_deadline(deadline).map_err(|_| SendErrorKind::Timeout)?;
+                self.wait_ready(true, deadline).map_err(SendErrorKind::Io)
+            }
+            Err(cause) => Err(SendErrorKind::Io(cause)),
+        }
+    }
+
+    fn resize(&mut self, size: Size) -> Result<(), SessionError> {
+        if self.state != EndpointState::Open {
+            return Err(SessionError::Closed);
+        }
+        size.validate().map_err(SessionError::InvalidSize)?;
+        self.screen
+            .feed(&self.buffer[std::mem::take(&mut self.pending)]);
+        self.io.resize(size).map_err(SessionError::Io)?;
+        self.screen
+            .resize(size)
+            .expect("validated screen dimensions");
+        Ok(())
+    }
+
+    fn snapshot(&self) -> ScreenSnapshot {
+        self.screen.snapshot()
+    }
+
+    fn wait_for(
+        &mut self,
+        from: WaitFrom,
+        deadline: Instant,
+        mut predicate: impl FnMut(ScreenView<'_>) -> bool,
+    ) -> Result<Option<ScreenSnapshot>, WaitError> {
+        if self.state == EndpointState::Shutdown {
+            return Err(WaitError::Closed);
+        }
+        if from == WaitFrom::Current
+            && let Some(snapshot) = evaluate(self.screen.view(), deadline, &mut predicate)?
+        {
+            return Ok(Some(snapshot));
+        }
+        loop {
+            if let Some(snapshot) = self.observe_pending(deadline, &mut predicate)? {
+                return Ok(Some(snapshot));
+            }
+            if self.state == EndpointState::Eof {
+                return Ok(None);
+            }
+            check_deadline(deadline)?;
+            match self.read_output() {
+                Ok(_) => {}
+                Err(cause) if cause.kind() == ErrorKind::Interrupted => {}
+                Err(cause) if cause.kind() == ErrorKind::WouldBlock => {
+                    check_deadline(deadline)?;
+                    self.wait_ready(false, deadline).map_err(WaitError::Io)?;
+                }
+                Err(cause) => return Err(WaitError::Io(cause)),
+            }
+        }
+    }
+
+    fn read_output(&mut self) -> io::Result<usize> {
+        assert!(
+            self.pending.is_empty(),
+            "retained output is processed before reading again"
+        );
+        let count = self.io.try_read(self.buffer.as_mut())?;
+        assert!(
+            count <= READ_CAPACITY,
+            "the PTY filled at most its read buffer"
+        );
+        if count == 0 {
+            self.state = EndpointState::Eof;
+        }
+        self.pending = 0..count;
+        Ok(count)
+    }
+
+    fn observe_pending(
+        &mut self,
+        deadline: Instant,
+        predicate: &mut impl FnMut(ScreenView<'_>) -> bool,
+    ) -> Result<Option<ScreenSnapshot>, DeadlineReached> {
+        check_deadline(deadline)?;
+        let start = self.pending.start;
+        let bytes = &self.buffer[self.pending.clone()];
+        let steps = self.screen.feed_observed(bytes, |view, consumed| {
+            self.pending.start = start + consumed;
+            match evaluate(view, deadline, predicate) {
+                Ok(None) => ControlFlow::Continue(()),
+                result => ControlFlow::Break(result),
+            }
+        });
+        match steps {
+            ControlFlow::Continue(()) => Ok(None),
+            ControlFlow::Break((_, result)) => result,
+        }
+    }
+
+    fn wait_ready(&mut self, write: bool, deadline: Instant) -> io::Result<()> {
+        match self.io.wait_ready(true, write, deadline) {
+            Err(cause) if cause.kind() == ErrorKind::Interrupted => Ok(()),
+            result => result,
+        }
+    }
+}
+
+struct DeadlineReached;
+
+impl From<DeadlineReached> for WaitError {
+    fn from(_: DeadlineReached) -> Self {
+        Self::Timeout
+    }
+}
+
+fn check_deadline(deadline: Instant) -> Result<(), DeadlineReached> {
+    if Instant::now() >= deadline {
+        Err(DeadlineReached)
+    } else {
+        Ok(())
+    }
+}
+
+fn evaluate(
+    view: ScreenView<'_>,
+    deadline: Instant,
+    predicate: &mut impl FnMut(ScreenView<'_>) -> bool,
+) -> Result<Option<ScreenSnapshot>, DeadlineReached> {
+    check_deadline(deadline)?;
+    let matched = predicate(view);
+    check_deadline(deadline)?;
+    Ok(matched.then(|| view.snapshot()))
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
@@ -201,6 +662,16 @@ mod tests {
     #[test]
     fn final_screen_can_match_and_remains_available_after_eof() {
         let mut session = shell("printf 'begin\\rfinal'; exit 7", SIZE);
+        let initial = session
+            .wait_for(WaitFrom::NextOutput, deadline(), |view| {
+                view.contents() == "begin"
+            })
+            .unwrap();
+        assert_eq!(initial.view().cursor_position(), (0, 5));
+        assert_eq!(
+            &session.core.buffer[session.core.pending.clone()],
+            b"\rfinal"
+        );
         assert_eq!(reap_direct_child(&mut session), Exit::Code(7));
         let matched = session
             .wait_for(WaitFrom::NextOutput, deadline(), |view| {
@@ -208,6 +679,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(matched.view().contents(), "final");
+        assert_eq!(initial.view().contents(), "begin");
 
         let result = session.wait_for(WaitFrom::NextOutput, deadline(), |_| false);
         assert!(matches!(
@@ -233,16 +705,17 @@ mod tests {
     }
 
     #[test]
-    fn a_descendant_holding_the_slave_keeps_waiting_until_the_deadline_after_child_exit() {
+    fn descendant_inheriting_the_slave_respects_the_wait_deadline_and_eof_status() {
         let mut session = shell(
-            "trap '' HUP; /bin/sleep 2 & printf 'parent done\n'; exit 17",
+            "stty -echo; trap '' HUP; (printf 'descendant ready\n'; exec /bin/sleep 2) & IFS= read -r line; exit 17",
             SIZE,
         );
         session
             .wait_for(WaitFrom::Current, deadline(), |view| {
-                view.contents() == "parent done" && view.cursor_position() == (1, 0)
+                view.contents() == "descendant ready" && view.cursor_position() == (1, 0)
             })
             .unwrap();
+        session.send(b"exit\n", deadline()).unwrap();
         assert_eq!(reap_direct_child(&mut session), Exit::Code(17));
 
         let held_open = session.wait_for(
@@ -250,11 +723,17 @@ mod tests {
             Instant::now() + Duration::from_millis(100),
             |_| false,
         );
-        assert!(
-            matches!(held_open, Err(WaitError::Timeout)),
-            "{held_open:?}"
-        );
-        let closed = session.wait_for(WaitFrom::NextOutput, deadline(), |_| false);
+        let closed = match held_open {
+            Err(WaitError::Timeout) => {
+                session.wait_for(WaitFrom::NextOutput, deadline(), |_| false)
+            }
+            // macOS can revoke the terminal when the controlling session leader exits.
+            #[cfg(target_os = "macos")]
+            eof @ Err(WaitError::Eof { .. }) => eof,
+            unexpected => {
+                panic!("unexpected wait result while the descendant is live: {unexpected:?}")
+            }
+        };
         assert!(
             matches!(
                 closed,
