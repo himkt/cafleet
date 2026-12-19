@@ -1,7 +1,7 @@
 # PTY-only message delivery
 
 **Status**: Approved
-**Progress**: 7/8 tasks complete
+**Progress**: 8/8 tasks complete
 **Last Updated**: 2026-12-19
 
 ## Overview
@@ -10,10 +10,10 @@ Deliver broker messages through the recipient's PTY and require every Director t
 
 ## Success Criteria
 
-- [ ] `cafleet message --help` lists `send` and `show`. Self-sends use the same queue and preview path as other sends. `cafleet message show MESSAGE_ID --json` returns the exact stored body and current write state without modifying either. Text output keeps its existing envelope and truncation.
-- [ ] A verified launch can register a fleet on tmux or herdr. Direct registration and placement overrides fail before naming or registration. Unsupported or unprobeable native versions fail before a session is published or an interactive child is spawned.
-- [ ] New databases use the new schema identity and contain only the three PTY message states. Older databases remain intact. The roster reports send and receive activity without consumption fields.
-- [ ] Held or uncertain deliveries produce actionable diagnostics. Operator documentation offers a read-only way to find an unknown message ID. Installed skills teach PTY receipt and lookup by ID.
+- [x] `cafleet message --help` lists `send` and `show`. Self-sends use the same queue and preview path as other sends. `cafleet message show MESSAGE_ID --json` returns the exact stored body and current write state without modifying either. Text output keeps its existing envelope and truncation.
+- [x] A verified launch can register a fleet on tmux or herdr. Direct registration and placement overrides fail before naming or registration. Unsupported or unprobeable native versions fail before a session is published or an interactive child is spawned.
+- [x] New databases use the new schema identity and contain only the three PTY message states. Older databases remain intact. The roster reports send and receive activity without consumption fields.
+- [x] Held or uncertain deliveries produce actionable diagnostics. Operator documentation offers a read-only way to find an unknown message ID. Installed skills teach PTY receipt and lookup by ID.
 
 ---
 
@@ -81,4 +81,19 @@ Link the Director page to the subsection. Use its published URL in installed ski
 ### Step 4: Verify the integrated workflow
 
 - [x] Run `mise //:test`, `mise //:lint` and `mise //docs:build`. Verify help and the recipient-scoped read-only query. Drive zero-byte retry, short or uncertain writes, editor release, and storage recovery after a fenced write through the PTY harness. Confirm the fenced PTY attempts no further message writes after storage recovers. <!-- completed: 2026-12-19T00:37 -->
-- [ ] Isolate candidate setup, the binary, database and installed assets from the active fleet. Probe wrapped registration, held delivery, self-send and non-default-database fetch on tmux and herdr. If bundled fixture evidence changes, refresh native captures and recheck both roles for each affected backend under [Coding-agent overlay](../../.claude/rules/documentation-maintenance.md#coding-agent-overlay). Include exact-version Director probes on both multiplexers and live extension goal checks where applicable. Record dated evidence here and reconcile the verdicts in SPEC and the installed overlay before release. <!-- completed: -->
+- [x] Isolate candidate setup, the binary, database and installed assets from the active fleet. Probe wrapped registration, held delivery, self-send and non-default-database fetch on tmux and herdr. If bundled fixture evidence changes, refresh native captures and recheck both roles for each affected backend under [Coding-agent overlay](../../.claude/rules/documentation-maintenance.md#coding-agent-overlay). Include exact-version Director probes on both multiplexers and live extension goal checks where applicable. Record dated evidence here and reconcile the verdicts in SPEC and the installed overlay before release. <!-- completed: 2026-12-19T00:39 -->
+
+## Verification and role evaluation (2026-12-19)
+
+The release build used a private binary, setup directories, installed assets and non-default SQLite file per run. Native clients used existing sign-in. OpenCode used its native data directory and the candidate plugin in a separate configuration directory. No installation targeted the working fleet. The candidate rejected the previous application ID with the current release marker without changing the file. The documented SQLite query returned only the latest 20 metadata rows for the selected recipient, including tied timestamps.
+
+| Backend and role | Eligible | Evidence |
+|---|---|---|
+| Codex 0.177.3 Director | Yes | Native goal controls. The no-daemon frontend bound on tmux 3.8 and herdr 0.9.5. Refreshed the 12×80 and 12×120 idle and one-line herdr screens. |
+| Codex 0.177.3 Member | Yes | Default `approve-for-me` on both multiplexers. Member 2 sent message 1, ran the local echo probe and returned to the editor. |
+| OpenCode 2.4.5 Director | Yes | Standalone mini with `opencode-go/gpt-6-luna` on both multiplexers. The goal extension completed the live objective. Refreshed the 39×120 tmux post-turn preview. |
+| OpenCode 2.4.5 Member | Yes | Default `cafleet-ask` on herdr. The runner detected separate visible requests for `/bin/echo probe-ok`. Request-bound denial interrupted the first turn. Approval on a fresh request produced `probe-ok`. |
+
+Each Director probe refused direct registration and bound fleet 1 to Director 1 inside the wrapper. The tmux pane was 39×120 and the herdr pane layout measured 45×124. Self-send 1 stayed queued behind a draft and became sent after clearing. Message 2 carried 4,837 Unicode scalars. The editor displayed the ID-based fetch notice. Repeated JSON reads with the explicit URL preserved the complete body and state. Text output truncated after 200 scalars. The roster reported both directions of activity.
+
+The PTY harness verified zero-byte retry, short writes, marker release and no further writes on a fenced PTY after storage recovery. Catalog replay, Rust tests, lint and documentation build passed. The backend verdicts and coverage limits in SPEC and the installed overlay remain applicable.
