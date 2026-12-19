@@ -1,7 +1,7 @@
 # Reduce duplication in CAFleet
 
 **Status**: In Progress
-**Progress**: 6/15 tasks complete
+**Progress**: 9/15 tasks complete
 **Last Updated**: 2026-12-19
 
 ## Overview
@@ -47,9 +47,9 @@ Rust paths below are relative to `src/`. Keep dependencies, CI, schema, executab
 
 ### Step 4: Keep tests that distinguish outcomes
 
-- [ ] Send between active peers under an inactive Director and assert the root error and zero inserts. Reuse an event sequence with a valid closure and reason, asserting the `event_seq` conflict and unchanged durable state. Replace empty substring checks in herdr and tmux with specific causes, retaining argv checks. <!-- completed: -->
-- [ ] Drop the unread `MESSAGE_PROJECTIONS` counter and constant-only doctor test. Keep wire checks and the 30 s and +1 ns cases. Share `DeliveryProjection` construction across text and JSON, invalid press arguments across database cases, and `Host` exec builders and open-ID waits across input tests. Preserve distinct settlement waits. <!-- completed: -->
-- [ ] Decode control baselines once per fixture, retaining raw duplicate keys, every mutation and case diagnostics. Batch catalog answer plans per screen, retaining nullable per-rule focus and first-difference diagnostics. In fleet naming tests sleep only on success to show budget shrinkage. Keep every injected stall, bounded call, rollback, writer release and unbound check. <!-- completed: -->
+- [x] Send between active peers under an inactive Director and assert the root error and zero inserts. Reuse an event sequence with a valid closure and reason, asserting the `event_seq` conflict and unchanged durable state. Replace empty substring checks in herdr and tmux with specific causes, retaining argv checks. <!-- completed: 2026-12-19T13:55 -->
+- [x] Drop the unread `MESSAGE_PROJECTIONS` counter and constant-only doctor test. Keep wire checks and the 30 s and +1 ns cases. Share `DeliveryProjection` construction across text and JSON, invalid press arguments across database cases, and `Host` exec builders and open-ID waits across input tests. Preserve distinct settlement waits. <!-- completed: 2026-12-19T13:55 -->
+- [x] Decode control baselines once per fixture, retaining raw duplicate keys, every mutation and case diagnostics. Batch catalog answer plans per screen, retaining nullable per-rule focus and first-difference diagnostics. In fleet naming tests sleep only on success to show budget shrinkage. Keep every injected stall, bounded call, rollback, writer release and unbound check. <!-- completed: 2026-12-19T13:55 -->
 
 ### Step 5: Verify the final diff
 

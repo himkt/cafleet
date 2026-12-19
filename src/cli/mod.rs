@@ -1993,74 +1993,50 @@ mod tests {
 
         #[test]
         fn member_press_checks_fail_in_order() {
+            let invalid_key = |name, database| OrderCase {
+                name,
+                database,
+                args: |_| {
+                    owned(&[
+                        "member",
+                        "press",
+                        "2",
+                        "Enter",
+                        "Ctrl+1",
+                        "--from-member-id",
+                        "1",
+                    ])
+                },
+                expected: |_| Expected::Exact("invalid press key at position 2: \"Ctrl+1\"".into()),
+                exit_code: 2,
+            };
+            let press = |registry: &Registry| {
+                owned(&[
+                    "member",
+                    "press",
+                    &registry.director,
+                    "Enter",
+                    "--from-member-id",
+                    &registry.worker,
+                ])
+            };
             assert_order(&[
-                OrderCase {
-                    name: "key parsing precedes the database guard",
-                    database: Database::Missing,
-                    args: |_| {
-                        owned(&[
-                            "member",
-                            "press",
-                            "2",
-                            "Enter",
-                            "Ctrl+1",
-                            "--from-member-id",
-                            "1",
-                        ])
-                    },
-                    expected: |_| {
-                        Expected::Exact("invalid press key at position 2: \"Ctrl+1\"".into())
-                    },
-                    exit_code: 2,
-                },
-                OrderCase {
-                    name: "key parsing precedes the database URL scheme check",
-                    database: Database::Url("mysql://cafleet"),
-                    args: |_| {
-                        owned(&[
-                            "member",
-                            "press",
-                            "2",
-                            "Enter",
-                            "Ctrl+1",
-                            "--from-member-id",
-                            "1",
-                        ])
-                    },
-                    expected: |_| {
-                        Expected::Exact("invalid press key at position 2: \"Ctrl+1\"".into())
-                    },
-                    exit_code: 2,
-                },
+                invalid_key("key parsing precedes the database guard", Database::Missing),
+                invalid_key(
+                    "key parsing precedes the database URL scheme check",
+                    Database::Url("mysql://cafleet"),
+                ),
                 OrderCase {
                     name: "the database guard precedes the Director-only guard",
                     database: Database::Missing,
-                    args: |registry| {
-                        owned(&[
-                            "member",
-                            "press",
-                            &registry.director,
-                            "Enter",
-                            "--from-member-id",
-                            &registry.worker,
-                        ])
-                    },
+                    args: press,
                     expected: |_| Expected::Exact(NO_DATABASE.into()),
                     exit_code: 1,
                 },
                 OrderCase {
                     name: "the Director-only guard precedes the target checks",
                     database: Database::Initialized,
-                    args: |registry| {
-                        owned(&[
-                            "member",
-                            "press",
-                            &registry.director,
-                            "Enter",
-                            "--from-member-id",
-                            &registry.worker,
-                        ])
-                    },
+                    args: press,
                     expected: |registry| {
                         Expected::Exact(guard_message("member press", &registry.worker, registry))
                     },

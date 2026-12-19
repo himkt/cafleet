@@ -6599,21 +6599,6 @@ mod tests {
         mod preview_exec {
             use crate::runtime::input::tests::ordinary_prompt::*;
 
-            fn request(host: &Host, key: String, kind: storage::InputKind) -> InputControlRequest {
-                let mut request = host.request(&key);
-                let input = SubmitInput {
-                    operation_key: key,
-                    input_kind: kind,
-                    literal: LITERAL.into(),
-                };
-                request.operation = if kind == storage::InputKind::Exec {
-                    InputControlOperation::SubmitExec(input)
-                } else {
-                    InputControlOperation::SubmitPrompt(input)
-                };
-                request
-            }
-
             fn complete(host: &mut Host, request: InputControlRequest) -> SubmissionResult {
                 let reply = settle(host, request);
                 assert_eq!(reply.status, SubmissionStatus::Accepted);
@@ -6643,7 +6628,7 @@ mod tests {
                 expected.extend_from_slice(b"kl");
                 with_catalog_host(exec_catalog, expected.clone(), |host| {
                     let key = format!("exec:{}:{}", host.fixture.run.run_id, "b".repeat(64));
-                    let input = request(host, key.clone(), storage::InputKind::Exec);
+                    let input = host.submit_request(&key, storage::InputKind::Exec, LITERAL);
                     let reply = complete(host, input);
                     let row =
                         storage::get_input(&host.fixture.conn, reply.input_id.unwrap()).unwrap();
@@ -6713,21 +6698,11 @@ mod tests {
                             !host.transport.bracketed_paste(),
                             "native screen replay leaves mode 2004 off"
                         );
-                        let mut request = host.request("native:verification");
-                        let input = SubmitInput {
-                            operation_key: "native:verification".into(),
-                            input_kind: if operation == ComposerOperation::Exec {
-                                storage::InputKind::Exec
-                            } else {
-                                storage::InputKind::Prompt
-                            },
-                            literal: literal.into(),
+                        let kind = match operation {
+                            ComposerOperation::Exec => storage::InputKind::Exec,
+                            ComposerOperation::Prompt => storage::InputKind::Prompt,
                         };
-                        request.operation = if operation == ComposerOperation::Exec {
-                            InputControlOperation::SubmitExec(input)
-                        } else {
-                            InputControlOperation::SubmitPrompt(input)
-                        };
+                        let request = host.submit_request("native:verification", kind, literal);
                         if let Some(reply) = host.handle(request).unwrap() {
                             let reply = submitted(reply);
                             panic!("{fixture_id}: {:?} {:?}", reply.status, reply.reason);
@@ -6901,15 +6876,6 @@ mod tests {
                 bytes
             }
 
-            fn request(host: &Host, key: &str, literal: &str) -> InputControlRequest {
-                let mut request = host.request(key);
-                let InputControlOperation::SubmitPrompt(input) = &mut request.operation else {
-                    panic!("the prompt harness creates a prompt request")
-                };
-                input.literal = literal.into();
-                request
-            }
-
             fn turn(host: &mut Host) -> Option<SubmissionResult> {
                 if let Some(composer) = host
                     .coordinator
@@ -6996,7 +6962,7 @@ mod tests {
 
             fn start(host: &mut Host, key: &str, literal: &str) {
                 host.confirm_submissions = false;
-                let request = request(host, key, literal);
+                let request = host.submit_request(key, storage::InputKind::Prompt, literal);
                 assert!(host.handle(request).unwrap().is_none());
             }
 
@@ -7178,15 +7144,7 @@ mod tests {
                                 &host.fixture.conn,
                                 "member_input_operations",
                             );
-                            let mut input = request(host, "ordinary:over-limit", LITERAL);
-                            if kind == storage::InputKind::Exec {
-                                let InputControlOperation::SubmitPrompt(mut body) = input.operation
-                                else {
-                                    panic!("the harness creates a prompt body")
-                                };
-                                body.input_kind = kind;
-                                input.operation = InputControlOperation::SubmitExec(body);
-                            }
+                            let input = host.submit_request("ordinary:over-limit", kind, LITERAL);
                             let reply = submitted(
                                 host.handle(input)
                                     .unwrap()
@@ -7235,15 +7193,8 @@ mod tests {
                         encoded(),
                         |host| {
                             enable_paste(host);
-                            let mut input = request(host, "ordinary:mode-disabled", LITERAL);
-                            if kind == storage::InputKind::Exec {
-                                let InputControlOperation::SubmitPrompt(mut body) = input.operation
-                                else {
-                                    panic!("the harness creates a prompt body")
-                                };
-                                body.input_kind = kind;
-                                input.operation = InputControlOperation::SubmitExec(body);
-                            }
+                            let input =
+                                host.submit_request("ordinary:mode-disabled", kind, LITERAL);
                             assert!(host.handle(input).unwrap().is_none());
                             assert!(turn(host).is_none());
                             assert!(host.pty.offers.is_empty());
@@ -7306,7 +7257,7 @@ mod tests {
                         form(host);
                         let id = queued(
                             host,
-                            request(host, "prompt:queued-over-limit", LITERAL),
+                            host.request("prompt:queued-over-limit"),
                             "interaction_open",
                         );
                         host.show(SCREEN.to_vec());
@@ -7351,7 +7302,7 @@ mod tests {
             #[test]
             fn short_immediate_budget_queues_zero_bytes_then_uses_a_fresh_runner_budget() {
                 with_host(|host| {
-                    let request = request(host, "prompt:initial-budget", LITERAL);
+                    let request = host.request("prompt:initial-budget");
                     let reply = submitted(
                         host.handle_until(request, host.clock.now() + Duration::from_secs(1))
                             .unwrap()
@@ -7388,7 +7339,7 @@ mod tests {
                         form(host);
                         let id = queued(
                             host,
-                            request(host, "prompt:deferred-budget", LITERAL),
+                            host.request("prompt:deferred-budget"),
                             "interaction_open",
                         );
                         host.show(SCREEN.to_vec());
@@ -7687,7 +7638,7 @@ mod tests {
                         until_written(host, 1);
                         let later = queued(
                             host,
-                            request(host, "prompt:behind-uncertain", LITERAL),
+                            host.request("prompt:behind-uncertain"),
                             "earlier_input",
                         );
                         interrupt(host);
@@ -7729,16 +7680,12 @@ mod tests {
                     bytes.push(b'\r');
                     host.pty.expect_program(bytes);
                     assert!(
-                        host.handle(request(host, "prompt:legacy-uncertain", LITERAL))
+                        host.handle(host.request("prompt:legacy-uncertain"))
                             .unwrap()
                             .is_none()
                     );
                     until_written(host, 1 + LITERAL.len());
-                    let later = queued(
-                        host,
-                        request(host, "prompt:legacy-fifo", LITERAL),
-                        "earlier_input",
-                    );
+                    let later = queued(host, host.request("prompt:legacy-fifo"), "earlier_input");
                     interrupt(host);
                     let reply = finish(host, false);
                     assert_eq!(reply.status, SubmissionStatus::Uncertain);
@@ -7919,16 +7866,6 @@ mod tests {
                     }
                 }
 
-                fn exec_request(host: &Host, key: &str) -> InputControlRequest {
-                    let mut request = host.request(key);
-                    request.operation = InputControlOperation::SubmitExec(SubmitInput {
-                        operation_key: key.into(),
-                        input_kind: storage::InputKind::Exec,
-                        literal: LITERAL.into(),
-                    });
-                    request
-                }
-
                 #[test]
                 fn a_mismatched_prompt_or_exec_stays_uncertain_and_stops_the_fifo() {
                     let both =
@@ -7946,15 +7883,19 @@ mod tests {
                         with_catalog_host(both.clone(), program, |host| {
                             host.confirm_submissions = false;
                             let first = if exec {
-                                exec_request(host, "exec:pre-submit-fifo")
+                                host.submit_request(
+                                    "exec:pre-submit-fifo",
+                                    storage::InputKind::Exec,
+                                    LITERAL,
+                                )
                             } else {
-                                request(host, "prompt:pre-submit-fifo", LITERAL)
+                                host.request("prompt:pre-submit-fifo")
                             };
                             assert!(host.handle(first).unwrap().is_none());
                             until_written(host, literal_stage);
                             let later = queued(
                                 host,
-                                request(host, "prompt:behind-mismatch", LITERAL),
+                                host.request("prompt:behind-mismatch"),
                                 "earlier_input",
                             );
                             host.type_human(b"x");
@@ -7980,20 +7921,6 @@ mod tests {
             use crate::runtime::input::tests::ordinary_prompt::*;
 
             const ESCAPE: &[u8] = b"\x1b";
-
-            fn prompt_request(host: &Host, key: &str) -> InputControlRequest {
-                host.request(key)
-            }
-
-            fn exec_request(host: &Host, key: &str) -> InputControlRequest {
-                let mut request = host.request(key);
-                request.operation = InputControlOperation::SubmitExec(SubmitInput {
-                    operation_key: key.into(),
-                    input_kind: storage::InputKind::Exec,
-                    literal: LITERAL.into(),
-                });
-                request
-            }
 
             fn fallback_program(prefix: &[u8]) -> Vec<u8> {
                 let mut bytes = ESCAPE.to_vec();
@@ -8071,7 +7998,10 @@ mod tests {
             fn staged_fallback_without_an_operation_plan_escapes_settles_types_settles_and_enters()
             {
                 with_catalog_host(catalog(), fallback_program(b"! "), |host| {
-                    let reply = settle(host, exec_request(host, "exec:fallback"));
+                    let reply = settle(
+                        host,
+                        host.submit_request("exec:fallback", storage::InputKind::Exec, LITERAL),
+                    );
                     assert_eq!(reply.status, SubmissionStatus::Accepted);
                     assert_eq!(
                         host.pty.stage_bytes(),
@@ -8094,7 +8024,7 @@ mod tests {
                 with_host(|host| {
                     let url = format!("sqlite:///{}", host.fixture.conn.path().unwrap());
                     let placement = host.placement();
-                    until_literal_written(host, prompt_request(host, "prompt:locked"));
+                    until_literal_written(host, host.request("prompt:locked"));
                     assert!(
                         crate::pane_lock::PaneLock::try_acquire(&url, &placement)
                             .unwrap()
@@ -8121,7 +8051,7 @@ mod tests {
                         .unwrap()
                         .expect("the pane lock is free before submission");
                     assert!(
-                        host.handle(prompt_request(host, "prompt:busy-lock"))
+                        host.handle(host.request("prompt:busy-lock"))
                             .unwrap()
                             .is_none()
                     );
@@ -8179,7 +8109,7 @@ mod tests {
                 fn a_written_immediate_prompt_failing_in_advance_after_its_literal_records_uncertain_write_failed()
                  {
                     with_host(|host| {
-                        until_literal_written(host, prompt_request(host, "prompt:d1-literal"));
+                        until_literal_written(host, host.request("prompt:d1-literal"));
                         let id = host.hooks.input_id();
                         fail_advance_at_an_expired_deadline(host);
                         assert_recorded_uncertain_write_failed(host, id);
@@ -8191,7 +8121,7 @@ mod tests {
                  {
                     with_host(|host| {
                         host.confirm_submissions = false;
-                        until_literal_written(host, prompt_request(host, "prompt:d1-submit"));
+                        until_literal_written(host, host.request("prompt:d1-submit"));
                         let id = host.hooks.input_id();
                         host.clock
                             .advance(host.stage_settle + Duration::from_millis(50));
@@ -8210,7 +8140,7 @@ mod tests {
                 fn a_written_immediate_prompt_failing_in_its_pre_write_drain_records_uncertain_write_failed()
                  {
                     with_host(|host| {
-                        until_literal_written(host, prompt_request(host, "prompt:d2-drain"));
+                        until_literal_written(host, host.request("prompt:d2-drain"));
                         let id = host.hooks.input_id();
                         host.child_output(b"echo");
                         let deadline = expired(host);
@@ -8288,7 +8218,7 @@ mod tests {
                             host.pty.expect_program(program);
                             until_literal_written(
                                 host,
-                                prompt_request(host, "prompt:pending-question-notice"),
+                                host.request("prompt:pending-question-notice"),
                             );
                             host.show(native_fixture_bytes(&bundled_screen(
                                 "claude-2.1.312-question-pending-notice-1",
@@ -8440,10 +8370,7 @@ mod tests {
                     for case in STAGED_EVENTS {
                         with_interaction_host(|host| {
                             host.confirm_submissions = false;
-                            until_literal_written(
-                                host,
-                                prompt_request(host, "prompt:staged-event"),
-                            );
+                            until_literal_written(host, host.request("prompt:staged-event"));
                             if case.armed {
                                 until_armed(host);
                             }
@@ -8507,7 +8434,7 @@ mod tests {
                     ] {
                         with_interaction_host(|host| {
                             host.confirm_submissions = false;
-                            until_literal_written(host, prompt_request(host, "prompt:post-submit"));
+                            until_literal_written(host, host.request("prompt:post-submit"));
                             let reply =
                                 crate::runtime::input::tests::ordinary_prompt::composer_reliability::finish(
                                     host,
@@ -8540,7 +8467,7 @@ mod tests {
                 fn staged_terminal_replies_during_the_settle_still_write_the_submit_key() {
                     for terminal_reply in [FOCUS_REPLY, CURSOR_REPORT, OSC_REPLY] {
                         with_host(|host| {
-                            until_literal_written(host, prompt_request(host, "prompt:reply"));
+                            until_literal_written(host, host.request("prompt:reply"));
                             host.type_human(terminal_reply);
                             host.drain();
                             assert_eq!(
@@ -8907,16 +8834,6 @@ mod tests {
                     .collect()
             }
 
-            fn exec_request(host: &Host, key: &str) -> InputControlRequest {
-                let mut request = host.request(key);
-                request.operation = InputControlOperation::SubmitExec(SubmitInput {
-                    operation_key: key.into(),
-                    input_kind: storage::InputKind::Exec,
-                    literal: LITERAL.into(),
-                });
-                request
-            }
-
             fn cancel_queued(host: &mut Host, input_id: i64) {
                 let reply = host
                     .receipt(crate::runtime::ReceiptAction::Reconcile {
@@ -8981,7 +8898,7 @@ mod tests {
                     form(host);
                     let exec = queued(
                         host,
-                        exec_request(host, "exec:cancelled"),
+                        host.submit_request("exec:cancelled", storage::InputKind::Exec, LITERAL),
                         "interaction_open",
                     );
                     let after = queued(host, host.request("prompt:after-exec"), "interaction_open");
@@ -9199,17 +9116,7 @@ mod tests {
                     for kind in [storage::InputKind::Prompt, storage::InputKind::Exec] {
                         with_permission_host(Duration::from_secs(20), |host| {
                             let key = format!("{}:stalled-head", kind.as_str());
-                            let mut request = host.request(&key);
-                            let input = SubmitInput {
-                                operation_key: key,
-                                input_kind: kind,
-                                literal: LITERAL.into(),
-                            };
-                            request.operation = if kind == storage::InputKind::Exec {
-                                InputControlOperation::SubmitExec(input)
-                            } else {
-                                InputControlOperation::SubmitPrompt(input)
-                            };
+                            let request = host.submit_request(&key, kind, LITERAL);
                             form(host);
                             let head = queued(host, request, "interaction_open");
                             close_observed(host);
@@ -11381,23 +11288,28 @@ mod tests {
                     host
                 }
                 pub(crate) fn request(&self, key: &str) -> InputControlRequest {
-                    let run = &self.fixture.run;
+                    self.submit_request(key, storage::InputKind::Prompt, LITERAL)
+                }
+                pub(in crate::runtime::input) fn submit_request(
+                    &self,
+                    key: &str,
+                    input_kind: storage::InputKind,
+                    literal: &str,
+                ) -> InputControlRequest {
+                    let input = SubmitInput {
+                        operation_key: key.into(),
+                        input_kind,
+                        literal: literal.into(),
+                    };
                     InputControlRequest {
-                        identity: ControlIdentity {
-                            database_identity_json: run.database_identity_json.clone(),
-                            fleet_id: run.fleet_id,
-                            member_id: run.member_id,
-                            director_member_id: run.director_member_id,
-                            run_id: run.run_id,
-                            owner_epoch: run.owner_epoch,
-                            launch_nonce: run.launch_nonce.clone(),
-                        },
+                        identity: ControlIdentity::from_run(&self.fixture.run),
                         expires_at_mono_ns: self.expires,
-                        operation: InputControlOperation::SubmitPrompt(SubmitInput {
-                            operation_key: key.into(),
-                            input_kind: storage::InputKind::Prompt,
-                            literal: LITERAL.into(),
-                        }),
+                        operation: match input_kind {
+                            storage::InputKind::Prompt => {
+                                InputControlOperation::SubmitPrompt(input)
+                            }
+                            storage::InputKind::Exec => InputControlOperation::SubmitExec(input),
+                        },
                     }
                 }
                 pub(crate) fn show(&mut self, bytes: Vec<u8>) {
@@ -12363,6 +12275,7 @@ mod tests {
         use crate::runtime::PermissionRespondInput;
         use crate::runtime::PermissionResponseResult;
         use crate::runtime::input::tests::ordinary_prompt::support::Host;
+        use crate::runtime::input::tests::permission_inspection_contracts::current_ids;
         use crate::runtime::input::tests::permission_inspection_contracts::form;
         use crate::runtime::input::tests::permission_inspection_contracts::input_rows;
         use crate::runtime::input::tests::permission_inspection_contracts::inspect;
@@ -12610,18 +12523,9 @@ mod tests {
                         [LITERAL.as_bytes(), b"\r"].concat(),
                         [b"! ".as_slice(), LITERAL.as_bytes(), b"\r"].concat(),
                     ]);
-                    let mut prompt = h.request("prompt:dialog-a");
-                    prompt.operation = InputControlOperation::SubmitPrompt(SubmitInput {
-                        operation_key: "prompt:dialog-a".into(),
-                        input_kind: storage::InputKind::Prompt,
-                        literal: LITERAL.into(),
-                    });
-                    let mut exec = h.request("exec:dialog-a");
-                    exec.operation = InputControlOperation::SubmitExec(SubmitInput {
-                        operation_key: "exec:dialog-a".into(),
-                        input_kind: storage::InputKind::Exec,
-                        literal: LITERAL.into(),
-                    });
+                    let prompt =
+                        h.submit_request("prompt:dialog-a", storage::InputKind::Prompt, LITERAL);
+                    let exec = h.submit_request("exec:dialog-a", storage::InputKind::Exec, LITERAL);
                     let mut queued_ids = Vec::new();
                     for (case, request) in [("prompt", prompt), ("exec", exec)] {
                         let Some(InputControlReply::Submission(queued)) =
@@ -12969,6 +12873,20 @@ mod tests {
             });
         }
 
+        fn opened_ids(h: &mut Host, case: &str) -> (i64, i64, i64, i64) {
+            loop {
+                h.drain();
+                if let Some(ids) = current_ids(h) {
+                    return ids;
+                }
+                assert!(
+                    h.clock.now() < h.until,
+                    "the {case} opens within the fixture deadline"
+                );
+                h.clock.advance(Duration::from_millis(2));
+            }
+        }
+
         mod ask_user_question {
             use crate::runtime::input::tests::permission_response_contracts::*;
 
@@ -12980,24 +12898,6 @@ mod tests {
                 native_fixture_bytes(
                     &crate::coding_agent::detector::test_support::bundled_screen(id),
                 )
-            }
-
-            fn opened_ids(h: &mut Host) -> (i64, i64, i64, i64) {
-                loop {
-                    h.drain();
-                    let ids =
-                        crate::runtime::input::tests::permission_inspection_contracts::current_ids(
-                            h,
-                        );
-                    if let Some(ids) = ids {
-                        return ids;
-                    }
-                    assert!(
-                        h.clock.now() < h.until,
-                        "the AskUserQuestion form opens within the fixture deadline"
-                    );
-                    h.clock.advance(Duration::from_millis(2));
-                }
             }
 
             fn interaction(h: &Host, interaction_id: i64) -> (String, Option<String>) {
@@ -13015,7 +12915,7 @@ mod tests {
             fn ask_user_question_inspection_lists_no_choice_and_reports_no_tested_answer() {
                 with_claude_host("2.1.322", IDLE, |h, calls, _| {
                     h.child_output(fixture(FORM));
-                    let ids = opened_ids(h);
+                    let ids = opened_ids(h, "AskUserQuestion form");
                     let value = inspect(h, ids);
                     assert_eq!(
                         value.classification,
@@ -13046,7 +12946,7 @@ mod tests {
             fn a_prompt_during_the_form_queues_with_zero_bytes_and_drains_once_after_it_closes() {
                 with_claude_host("2.1.322", IDLE, |h, _, _| {
                     h.child_output(fixture(FORM));
-                    let (_, interaction_id, _, _) = opened_ids(h);
+                    let (_, interaction_id, _, _) = opened_ids(h, "AskUserQuestion form");
                     assert!(matches!(
                         h.controller.health(&h.writer).eligibility,
                         InputEligibility::Hold(_)
@@ -13055,12 +12955,11 @@ mod tests {
                     program.push(b'\r');
                     h.pty.expect_program(program.clone());
                     h.confirm_after_programs([program.clone()]);
-                    let mut prompt = h.request("prompt:ask-user-question");
-                    prompt.operation = InputControlOperation::SubmitPrompt(SubmitInput {
-                        operation_key: "prompt:ask-user-question".into(),
-                        input_kind: storage::InputKind::Prompt,
-                        literal: LITERAL.into(),
-                    });
+                    let prompt = h.submit_request(
+                        "prompt:ask-user-question",
+                        storage::InputKind::Prompt,
+                        LITERAL,
+                    );
                     let Some(InputControlReply::Submission(queued)) = h.handle(prompt).unwrap()
                     else {
                         panic!("a prompt during the form returns a Submission reply")
@@ -13134,24 +13033,6 @@ mod tests {
                 );
             }
 
-            fn opened_ids(h: &mut Host) -> (i64, i64, i64, i64) {
-                loop {
-                    h.drain();
-                    let ids =
-                        crate::runtime::input::tests::permission_inspection_contracts::current_ids(
-                            h,
-                        );
-                    if let Some(ids) = ids {
-                        return ids;
-                    }
-                    assert!(
-                        h.clock.now() < h.until,
-                        "the question opens within the fixture deadline"
-                    );
-                    h.clock.advance(Duration::from_millis(2));
-                }
-            }
-
             fn question(h: &mut Host, focused: &[&str]) -> (i64, i64, i64, i64) {
                 h.show(question_fixture_form(focused));
                 settled_ids(h)
@@ -13217,7 +13098,7 @@ mod tests {
             fn question_without_a_tested_plan_reports_unknown_capability_and_no_token() {
                 with_question(b"3", |h| {
                     h.show(question_notice_form());
-                    let ids = opened_ids(h);
+                    let ids = opened_ids(h, "question");
                     let value = inspect(h, ids);
                     assert_eq!(
                         value.classification,

@@ -3612,15 +3612,12 @@ pub(crate) mod test_support {
             .composer_text(&snapshot)?
             .map_or(Value::Null, |text| composer_text_value(&text));
         let mut answers = Map::new();
-        for plan in catalog.answer_plans(backend, &observed.rule_id) {
-            for matched in
-                detector.match_answers(&snapshot, &observed, std::slice::from_ref(&plan))?
-            {
-                answers.insert(
-                    plan.capability().answer_rule_id().to_owned(),
-                    json!({"focused_choice_id": matched.focused_choice_id()}),
-                );
-            }
+        let plans = catalog.answer_plans(backend, &observed.rule_id);
+        for matched in detector.match_answers(&snapshot, &observed, &plans)? {
+            answers.insert(
+                matched.plan().capability().answer_rule_id().to_owned(),
+                json!({"focused_choice_id": matched.focused_choice_id()}),
+            );
         }
         Ok(json!({
             "observe": observation_value(&observed),

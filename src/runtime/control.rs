@@ -2834,11 +2834,8 @@ mod tests {
             Err(error) => panic!("{value} decodes: {error}"),
         }
     }
-    /// The decoder accepts `good` and refuses `bad`; a failure names the caller's line and the
-    /// refused case's bytes.
     #[track_caller]
-    fn rejection(good: &Value, bad: &[u8]) -> CafleetError {
-        decoded(good);
+    fn rejection(bad: &[u8]) -> CafleetError {
         match decode_service_request(bad) {
             Err(error) => error,
             Ok(_) => panic!(
@@ -2893,17 +2890,23 @@ mod tests {
         json!({"protocol_version":1,"result":result})
     }
     #[track_caller]
-    fn decoded_reply(good: &Value, request: &Value) -> InputControlReply {
-        decode_input_reply(&bytes(good), &decoded(request))
-            .unwrap_or_else(|error| panic!("{good} decodes for {request}: {error}"))
+    fn decoded_reply(good: &Value, request: &InputControlRequest) -> InputControlReply {
+        match decode_input_reply(&bytes(good), request) {
+            Ok(reply) => reply,
+            Err(error) => {
+                let request = serde_json::to_value(Frame {
+                    protocol_version: CONTROL_PROTOCOL_VERSION,
+                    body: request,
+                })
+                .unwrap();
+                panic!("{good} decodes for {request}: {error}")
+            }
+        }
     }
-    /// The decoder accepts `good` and refuses `bad` for `request`; a failure names the caller's
-    /// line and the refused case's bytes.
     #[track_caller]
-    fn reject_reply(good: &Value, bad: &[u8], request: &Value) {
-        decoded_reply(good, request);
+    fn reject_reply(bad: &[u8], request: &InputControlRequest) {
         assert!(
-            decode_input_reply(bad, &decoded(request)).is_err(),
+            decode_input_reply(bad, request).is_err(),
             "invalid original reply rejects: {}",
             String::from_utf8_lossy(bad)
         );
@@ -3016,6 +3019,7 @@ mod tests {
     #[test]
     fn request_routing_distinguishes_malformed_objects_from_duplicate_kinds() {
         let input = Case::new().request("submit_prompt", None);
+        decoded(&input);
         let health = json!({"protocol_version":1,"kind":"health","identity":input["identity"]});
         let malformed = "malformed control request object";
         let duplicate = "malformed or duplicate control JSON fields";
@@ -3038,7 +3042,7 @@ mod tests {
             ),
         ];
         for (name, raw, expected) in cases {
-            assert_eq!(rejection(&input, &raw).message(), expected, "{name}");
+            assert_eq!(rejection(&raw).message(), expected, "{name}");
         }
     }
 
@@ -3047,8 +3051,9 @@ mod tests {
         let case = Case::new();
         for (kind, action) in OPERATIONS {
             let good = case.request(kind, action);
+            decoded(&good);
             for field in good.as_object().unwrap().keys() {
-                rejection(&good, &duplicate(&good, field));
+                rejection(&duplicate(&good, field));
             }
         }
     }
@@ -3091,9 +3096,10 @@ mod tests {
     #[test]
     fn request_identity_and_database_identity_reject_nested_raw_duplicates() {
         let good = Case::new().request("submit_prompt", None);
+        decoded(&good);
         for pointer in ["/identity", "/identity/database_identity_json"] {
             for field in good.pointer(pointer).unwrap().as_object().unwrap().keys() {
-                rejection(&good, &nested_duplicate(&good, pointer, field));
+                rejection(&nested_duplicate(&good, pointer, field));
             }
         }
     }
@@ -3102,15 +3108,16 @@ mod tests {
         let case = Case::new();
         for (kind, action) in OPERATIONS {
             let good = case.request(kind, action);
+            decoded(&good);
             for field in good.as_object().unwrap().keys() {
                 let mut bad = good.clone();
                 bad.as_object_mut().unwrap().remove(field);
-                rejection(&good, &bytes(&bad));
+                rejection(&bytes(&bad));
             }
             for field in good["identity"].as_object().unwrap().keys() {
                 let mut bad = good.clone();
                 bad["identity"].as_object_mut().unwrap().remove(field);
-                rejection(&good, &bytes(&bad));
+                rejection(&bytes(&bad));
             }
         }
     }
@@ -3119,60 +3126,66 @@ mod tests {
         let case = Case::new();
         let prompt = case.request("submit_prompt", None);
         let respond = case.request("permission_respond", None);
-        let retire = case.request("receipt", Some("retire"));
+        let retire = decoded(&case.request("receipt", Some("retire")));
+        let prompt_request = decoded(&prompt);
+        let respond_request = decoded(&respond);
 
         let mut float_expiry = prompt.clone();
         float_expiry["expires_at_mono_ns"] = json!(50_000_000_000.0);
-        rejection(&prompt, &bytes(&float_expiry));
+        rejection(&bytes(&float_expiry));
         let mut absent_choice = respond.clone();
         absent_choice.as_object_mut().unwrap().remove("choice");
-        rejection(&respond, &bytes(&absent_choice));
-        rejection(&respond, &duplicate(&respond, "decision"));
+        rejection(&bytes(&absent_choice));
+        rejection(&duplicate(&respond, "decision"));
 
         let accepted = reply(
             "submission",
             "submission",
             submission("accepted", "submitted", Some(13)),
         );
+        decoded_reply(&accepted, &prompt_request);
         let mut defaulted_delivery = accepted.clone();
         defaulted_delivery["result"]["submission"]
             .as_object_mut()
             .unwrap()
             .remove("delivery");
-        reject_reply(&accepted, &bytes(&defaulted_delivery), &prompt);
+        reject_reply(&bytes(&defaulted_delivery), &prompt_request);
         let mut float_input = accepted.clone();
         float_input["result"]["submission"]["input_id"] = json!(13.0);
-        reject_reply(&accepted, &bytes(&float_input), &prompt);
+        reject_reply(&bytes(&float_input), &prompt_request);
 
         let response = reply("permission_response", "response", case.response());
+        decoded_reply(&response, &respond_request);
         let mut flattened_delivery = response.clone();
         flattened_delivery["result"]["response"]["delivery"] =
             submission("accepted", "submitted", Some(13))["delivery"].clone();
-        reject_reply(&response, &bytes(&flattened_delivery), &respond);
+        reject_reply(&bytes(&flattened_delivery), &respond_request);
         let mut absent_response_choice = response.clone();
         absent_response_choice["result"]["response"]
             .as_object_mut()
             .unwrap()
             .remove("choice");
-        reject_reply(&response, &bytes(&absent_response_choice), &respond);
+        reject_reply(&bytes(&absent_response_choice), &respond_request);
 
         let retired = reply(
             "receipt",
             "receipt",
             json!({"status":"retired","input_id":13,"submission":null}),
         );
+        decoded_reply(&retired, &retire);
         let mut absent_unit = retired.clone();
         absent_unit["result"]["receipt"]
             .as_object_mut()
             .unwrap()
             .remove("submission");
-        reject_reply(&retired, &bytes(&absent_unit), &retire);
+        reject_reply(&bytes(&absent_unit), &retire);
     }
     #[test]
     fn request_unknown_fields_and_other_receipt_action_fields_reject() {
         let case = Case::new();
         for (kind, action) in OPERATIONS {
             let good = case.request(kind, action);
+            decoded(&good);
             for pointer in ["", "/identity"] {
                 let mut bad = good.clone();
                 bad.pointer_mut(pointer)
@@ -3180,7 +3193,7 @@ mod tests {
                     .as_object_mut()
                     .unwrap()
                     .insert("unexpected".into(), json!(true));
-                rejection(&good, &bytes(&bad));
+                rejection(&bytes(&bad));
             }
         }
         for (action, field, value) in [
@@ -3190,15 +3203,17 @@ mod tests {
             ("reconcile", "operation_key", json!("fixture:key")),
         ] {
             let good = case.request("receipt", Some(action));
+            decoded(&good);
             let mut bad = good.clone();
             bad[field] = value;
-            rejection(&good, &bytes(&bad));
+            rejection(&bytes(&bad));
         }
     }
     #[test]
     fn request_numeric_type_version_expiry_and_enum_domains_are_strict() {
         let case = Case::new();
         let good = case.request("permission_respond", None);
+        decoded(&good);
         for pointer in [
             "/protocol_version",
             "/expires_at_mono_ns",
@@ -3223,13 +3238,13 @@ mod tests {
             ] {
                 let mut bad = good.clone();
                 *bad.pointer_mut(pointer).unwrap() = invalid;
-                rejection(&good, &bytes(&bad));
+                rejection(&bytes(&bad));
             }
         }
         for invalid in [json!(2), json!(u64::MAX)] {
             let mut bad = good.clone();
             bad["protocol_version"] = invalid;
-            rejection(&good, &bytes(&bad));
+            rejection(&bytes(&bad));
         }
         let mut maximum = good.clone();
         maximum["expires_at_mono_ns"] = json!(u64::MAX);
@@ -3237,15 +3252,15 @@ mod tests {
         let overflow = String::from_utf8(bytes(&good))
             .unwrap()
             .replace("50000000000", "18446744073709551616");
-        rejection(&good, overflow.as_bytes());
+        rejection(overflow.as_bytes());
         let mut huge = good.clone();
         huge["event_id"] = json!(i64::MAX);
         decoded(&huge);
         huge["event_id"] = json!(u64::try_from(i64::MAX).unwrap() + 1);
-        rejection(&good, &bytes(&huge));
+        rejection(&bytes(&huge));
         let mut bad = good.clone();
         bad["decision"] = json!("ALLOW");
-        rejection(&good, &bytes(&bad));
+        rejection(&bytes(&bad));
         for (kind, action, field, invalid) in [
             ("submit_prompt", None, "input_kind", "permission_response"),
             ("receipt", Some("query"), "action", "unknown"),
@@ -3253,9 +3268,10 @@ mod tests {
             ("receipt", Some("reconcile"), "disposition", "unknown"),
         ] {
             let good = case.request(kind, action);
+            decoded(&good);
             let mut bad = good.clone();
             bad[field] = json!(invalid);
-            rejection(&good, &bytes(&bad));
+            rejection(&bytes(&bad));
         }
     }
     #[test]
@@ -3277,17 +3293,20 @@ mod tests {
             ("submit_prompt", "operation_key", json!(" ")),
         ] {
             let good = case.request(kind, None);
+            decoded(&good);
             let mut bad = good.clone();
             bad[field] = invalid;
-            rejection(&good, &bytes(&bad));
+            rejection(&bytes(&bad));
         }
         let good = case.request("submit_prompt", None);
+        decoded(&good);
         for byte in (0u8..=31).chain(std::iter::once(127)) {
             let mut bad = good.clone();
             bad["literal"] = json!(format!("a{}b", char::from(byte)));
-            rejection(&good, &bytes(&bad));
+            rejection(&bytes(&bad));
         }
         let good = case.request("permission_respond", None);
+        decoded(&good);
         for (field, invalid) in [
             ("expected_run_id", json!(case.fixture.run.run_id + 1)),
             (
@@ -3300,7 +3319,7 @@ mod tests {
         ] {
             let mut bad = good.clone();
             bad[field] = invalid;
-            rejection(&good, &bytes(&bad));
+            rejection(&bytes(&bad));
         }
     }
     #[test]
@@ -3330,10 +3349,11 @@ mod tests {
         let mut good = Case::new().request("permission_respond", None);
         let canaries = ["12bd".repeat(16)];
         good["request_token"] = json!(canaries[0]);
+        decoded(&good);
         for field in ["request_token", "decision", "expected_run_id"] {
             let mut bad = good.clone();
             bad[field] = json!("PRIVATE_INVALID_8d14");
-            let error = rejection(&good, &bytes(&bad));
+            let error = rejection(&bytes(&bad));
             for canary in canaries
                 .iter()
                 .map(String::as_str)
@@ -3344,13 +3364,14 @@ mod tests {
         }
         let mut good = Case::new().request("submit_prompt", None);
         good["literal"] = json!("PRIVATE_LITERAL_42a1");
-        let error = rejection(&good, &duplicate(&good, "literal"));
+        decoded(&good);
+        let error = rejection(&duplicate(&good, "literal"));
         assert!(!error.message().contains("PRIVATE_LITERAL_42a1"));
     }
 
     #[test]
     fn reply_structured_submission_states_decode_with_exact_scalar_values() {
-        let request = Case::new().request("submit_prompt", None);
+        let request = decoded(&Case::new().request("submit_prompt", None));
         for (status, stage, id) in [
             ("accepted", "submitted", Some(13)),
             ("queued", "zero_bytes", Some(13)),
@@ -3371,12 +3392,13 @@ mod tests {
 
     #[test]
     fn reply_queued_submission_requires_zero_bytes_a_durable_id_and_a_delivery_projection() {
-        let request = Case::new().request("submit_prompt", None);
+        let request = decoded(&Case::new().request("submit_prompt", None));
         let good = reply(
             "submission",
             "submission",
             submission("queued", "zero_bytes", Some(13)),
         );
+        decoded_reply(&good, &request);
         for (field, value) in [
             ("stage", json!("partial")),
             ("stage", json!("submitted")),
@@ -3394,19 +3416,19 @@ mod tests {
         ] {
             let mut bad = good.clone();
             bad["result"]["submission"][field] = value;
-            reject_reply(&good, &bytes(&bad), &request);
+            reject_reply(&bytes(&bad), &request);
         }
         let mut missing = good.clone();
         missing["result"]["submission"]
             .as_object_mut()
             .unwrap()
             .remove("delivery");
-        reject_reply(&good, &bytes(&missing), &request);
+        reject_reply(&bytes(&missing), &request);
     }
     #[test]
     fn permission_reply_domain_round_trips_every_valid_pair_in_public_field_order() {
         let case = Case::new();
-        let request = case.request("permission_respond", None);
+        let request = decoded(&case.request("permission_respond", None));
         let cases = [
             ("accepted", "submitted", None),
             ("accepted", "submitted", Some("confirmed")),
@@ -3435,7 +3457,7 @@ mod tests {
             let queued = submission("queued", "zero_bytes", Some(13));
             let envelope = reply("submission", "submission", queued.clone());
             let InputControlReply::Submission(result) =
-                decoded_reply(&envelope, &case.request(kind, None))
+                decoded_reply(&envelope, &decoded(&case.request(kind, None)))
             else {
                 panic!("{kind} returned a non-submission reply");
             };
@@ -3513,7 +3535,7 @@ mod tests {
     #[test]
     fn reply_permission_response_flattens_submission_into_public_shape() {
         let case = Case::new();
-        let request = case.request("permission_respond", None);
+        let request = decoded(&case.request("permission_respond", None));
         let payload = case.response();
         let good = reply("permission_response", "response", payload.clone());
         let actual = match decoded_reply(&good, &request) {
@@ -3533,7 +3555,7 @@ mod tests {
         assert_eq!(actual.key, AnswerKey::Decision(PermissionDecision::Allow));
         let mut nested = good.clone();
         nested["result"]["response"]["submission"] = submission("accepted", "submitted", Some(13));
-        reject_reply(&good, &bytes(&nested), &request);
+        reject_reply(&bytes(&nested), &request);
     }
 
     #[test]
@@ -3554,21 +3576,23 @@ mod tests {
             &"a".repeat(64),
         ] {
             let good = case.choice_request(choice);
-            match decoded(&good).operation {
+            let request = decoded(&good);
+            match &request.operation {
                 InputControlOperation::PermissionRespond(input) => {
                     assert_eq!(input.key, AnswerKey::Choice(choice.into()), "{choice}")
                 }
                 _ => panic!("permission response operation"),
             }
-            assert_frame(&encode_input_request(&decoded(&good)).unwrap(), &good);
+            assert_frame(&encode_input_request(&request).unwrap(), &good);
         }
         let good = case.choice_request("decline");
+        decoded(&good);
         let mut both = good.clone();
         both["decision"] = json!("deny");
-        rejection(&good, &bytes(&both));
+        rejection(&bytes(&both));
         let mut neither = good.clone();
         neither["choice"] = Value::Null;
-        rejection(&good, &bytes(&neither));
+        rejection(&bytes(&neither));
         for invalid in [
             json!("Decline"),
             json!("ask_later"),
@@ -3583,18 +3607,18 @@ mod tests {
         ] {
             let mut bad = good.clone();
             bad["choice"] = invalid;
-            rejection(&good, &bytes(&bad));
+            rejection(&bytes(&bad));
         }
         let mut missing = good.clone();
         missing.as_object_mut().unwrap().remove("choice");
-        rejection(&good, &bytes(&missing));
-        rejection(&good, &duplicate(&good, "choice"));
+        rejection(&bytes(&missing));
+        rejection(&duplicate(&good, "choice"));
     }
 
     #[test]
     fn reply_question_inspection_carries_its_supported_choices_and_no_decisions() {
         let case = Case::new();
-        let request = case.request("permission_inspect", None);
+        let request = decoded(&case.request("permission_inspect", None));
         for supported in [true, false] {
             let payload = case.question_inspection(supported);
             let good = reply("inspection", "request", payload.clone());
@@ -3653,19 +3677,19 @@ mod tests {
             let mut bad = good.clone();
             bad["result"]["request"]["supported_choices"] = choices;
             assert!(
-                decode_input_reply(&bytes(&bad), &decoded(&request)).is_err(),
+                decode_input_reply(&bytes(&bad), &request).is_err(),
                 "{case_name}"
             );
         }
         let mut both = good.clone();
         both["result"]["request"]["supported_decisions"] = json!(["allow"]);
-        reject_reply(&good, &bytes(&both), &request);
+        reject_reply(&bytes(&both), &request);
     }
 
     #[test]
     fn reply_choice_response_names_the_requested_choice_after_a_null_decision() {
         let case = Case::new();
-        let request = case.choice_request("decline");
+        let request = decoded(&case.choice_request("decline"));
         let good = reply(
             "permission_response",
             "response",
@@ -3686,13 +3710,14 @@ mod tests {
         ] {
             let mut bad = good.clone();
             bad["result"]["response"][field] = value;
-            reject_reply(&good, &bytes(&bad), &request);
+            reject_reply(&bytes(&bad), &request);
         }
-        let decision_request = case.request("permission_respond", None);
+        let decision_request = decoded(&case.request("permission_respond", None));
         let decision_good = reply("permission_response", "response", case.response());
+        decoded_reply(&decision_good, &decision_request);
         let mut chose = decision_good.clone();
         chose["result"]["response"]["choice"] = json!("decline");
-        reject_reply(&decision_good, &bytes(&chose), &decision_request);
+        reject_reply(&bytes(&chose), &decision_request);
     }
 
     #[test]
@@ -3720,7 +3745,7 @@ mod tests {
             response["output_seq"] = Value::Null;
             response["reason"] = json!(reason);
             let good = reply("permission_response", "response", response);
-            let actual = match decoded_reply(&good, &request) {
+            let actual = match decoded_reply(&good, &decoded(&request)) {
                 InputControlReply::PermissionResponse(actual) => actual,
                 _ => panic!("response result has exact kind"),
             };
@@ -3743,7 +3768,7 @@ mod tests {
             ("retire", "retired", Some(13), Value::Null),
             ("reconcile", "settled", Some(13), Value::Null),
         ] {
-            let request = case.request("receipt", Some(action));
+            let request = decoded(&case.request("receipt", Some(action)));
             let good = reply(
                 "receipt",
                 "receipt",
@@ -3772,16 +3797,17 @@ mod tests {
     }
     #[test]
     fn reply_envelope_requires_version_exact_fields_and_result_xor_text_error() {
-        let request = Case::new().request("submit_prompt", None);
+        let request = decoded(&Case::new().request("submit_prompt", None));
         let good = reply(
             "submission",
             "submission",
             submission("accepted", "submitted", Some(13)),
         );
+        decoded_reply(&good, &request);
         for field in ["protocol_version", "result"] {
             let mut bad = good.clone();
             bad.as_object_mut().unwrap().remove(field);
-            reject_reply(&good, &bytes(&bad), &request);
+            reject_reply(&bytes(&bad), &request);
         }
         for invalid in [
             Value::Null,
@@ -3793,20 +3819,20 @@ mod tests {
         ] {
             let mut bad = good.clone();
             bad["protocol_version"] = invalid;
-            reject_reply(&good, &bytes(&bad), &request);
+            reject_reply(&bytes(&bad), &request);
         }
         for invalid in [Value::Null, json!(true), json!({})] {
             let bad = json!({"protocol_version":1,"error":invalid});
-            reject_reply(&good, &bytes(&bad), &request);
+            reject_reply(&bytes(&bad), &request);
         }
         let mut both = good.clone();
         both["error"] = json!("fixture");
-        reject_reply(&good, &bytes(&both), &request);
+        reject_reply(&bytes(&both), &request);
         let mut extra = good.clone();
         extra["unexpected"] = json!(true);
-        reject_reply(&good, &bytes(&extra), &request);
-        reject_reply(&good, &duplicate(&good, "protocol_version"), &request);
-        reject_reply(&good, &duplicate(&good, "result"), &request);
+        reject_reply(&bytes(&extra), &request);
+        reject_reply(&duplicate(&good, "protocol_version"), &request);
+        reject_reply(&duplicate(&good, "result"), &request);
     }
     #[test]
     fn reply_original_objects_reject_nested_duplicates() {
@@ -3836,9 +3862,11 @@ mod tests {
                 vec!["/result", "/result/receipt", "/result/receipt/submission"],
             ),
         ] {
+            let request = decoded(&request);
+            decoded_reply(&good, &request);
             for path in paths {
                 for field in good.pointer(path).unwrap().as_object().unwrap().keys() {
-                    reject_reply(&good, &nested_duplicate(&good, path, field), &request);
+                    reject_reply(&nested_duplicate(&good, path, field), &request);
                 }
             }
         }
@@ -3876,6 +3904,8 @@ mod tests {
                 vec!["/result", "/result/receipt"],
             ),
         ] {
+            let request = decoded(&request);
+            decoded_reply(&good, &request);
             for path in paths {
                 for field in good.pointer(path).unwrap().as_object().unwrap().keys() {
                     let mut bad = good.clone();
@@ -3884,10 +3914,10 @@ mod tests {
                         .as_object_mut()
                         .unwrap()
                         .remove(field);
-                    reject_reply(&good, &bytes(&bad), &request);
+                    reject_reply(&bytes(&bad), &request);
                     let mut wrong_type = good.clone();
                     wrong_type.pointer_mut(path).unwrap()[field] = json!(true);
-                    reject_reply(&good, &bytes(&wrong_type), &request);
+                    reject_reply(&bytes(&wrong_type), &request);
                 }
                 let mut bad = good.clone();
                 bad.pointer_mut(path)
@@ -3895,16 +3925,16 @@ mod tests {
                     .as_object_mut()
                     .unwrap()
                     .insert("unexpected".into(), json!(true));
-                reject_reply(&good, &bytes(&bad), &request);
+                reject_reply(&bytes(&bad), &request);
             }
         }
-        let request = case.request("permission_inspect", None);
+        let request = decoded(&case.request("permission_inspect", None));
         let good = reply("inspection", "request", case.inspection(true));
         let mut private_evidence = good.clone();
         private_evidence["result"]["request"]["evidence"]["operation"] =
             json!("PRIVATE_EVIDENCE_1d7a");
         decoded_reply(&good, &request);
-        match decode_input_reply(&bytes(&private_evidence), &decoded(&request)) {
+        match decode_input_reply(&bytes(&private_evidence), &request) {
             Err(error) => assert!(!error.message().contains("PRIVATE_EVIDENCE_1d7a")),
             Ok(_) => panic!("invalid metadata evidence rejects before decoding success"),
         }
@@ -3920,14 +3950,15 @@ mod tests {
         ] {
             let mut bad = good.clone();
             bad["result"]["request"][field] = value;
-            reject_reply(&good, &bytes(&bad), &request);
+            reject_reply(&bytes(&bad), &request);
         }
-        let request = case.request("submit_prompt", None);
+        let request = decoded(&case.request("submit_prompt", None));
         let good = reply(
             "submission",
             "submission",
             submission("accepted", "submitted", Some(13)),
         );
+        decoded_reply(&good, &request);
         for (field, value) in [
             ("status", json!("unknown")),
             ("stage", json!("invented")),
@@ -3937,7 +3968,7 @@ mod tests {
         ] {
             let mut bad = good.clone();
             bad["result"]["submission"][field] = value;
-            reject_reply(&good, &bytes(&bad), &request);
+            reject_reply(&bytes(&bad), &request);
         }
     }
     #[test]
@@ -3970,9 +4001,11 @@ mod tests {
             ),
         ];
         for (index, (request, good)) in pairs.iter().enumerate() {
+            let request = decoded(request);
+            decoded_reply(good, &request);
             for (other, (_, alternative)) in pairs.iter().enumerate() {
                 if index != other {
-                    reject_reply(good, &bytes(alternative), request);
+                    reject_reply(&bytes(alternative), &request);
                 }
             }
         }
@@ -4008,37 +4041,41 @@ mod tests {
                 ],
             ),
         ] {
+            let request = decoded(&request);
+            decoded_reply(&good, &request);
             for field in fields {
                 let mut bad = good.clone();
                 bad["result"][payload][field] =
                     json!(good["result"][payload][field].as_i64().unwrap() + 1);
-                reject_reply(&good, &bytes(&bad), &request);
+                reject_reply(&bytes(&bad), &request);
             }
             if payload == "response" {
                 let mut bad = good.clone();
                 bad["result"][payload]["decision"] = json!("deny");
-                reject_reply(&good, &bytes(&bad), &request);
+                reject_reply(&bytes(&bad), &request);
             }
         }
-        let request = case.request("receipt", Some("query"));
+        let request = decoded(&case.request("receipt", Some("query")));
         let good = reply(
             "receipt",
             "receipt",
             json!({"status":"present","input_id":13,"submission":submission("accepted","submitted",Some(13))}),
         );
+        decoded_reply(&good, &request);
         let mut bad = good.clone();
         bad["result"]["receipt"]["submission"]["input_id"] = json!(14);
-        reject_reply(&good, &bytes(&bad), &request);
+        reject_reply(&bytes(&bad), &request);
         for (action, status) in [("retire", "retired"), ("reconcile", "settled")] {
-            let request = case.request("receipt", Some(action));
+            let request = decoded(&case.request("receipt", Some(action)));
             let good = reply(
                 "receipt",
                 "receipt",
                 json!({"status":status,"input_id":13,"submission":null}),
             );
+            decoded_reply(&good, &request);
             let mut bad = good.clone();
             bad["result"]["receipt"]["input_id"] = json!(14);
-            reject_reply(&good, &bytes(&bad), &request);
+            reject_reply(&bytes(&bad), &request);
         }
     }
 
@@ -4081,7 +4118,7 @@ mod tests {
             ),
         ];
         for (name, request, expected) in cases {
-            let actual = decoded_reply(&expected, &request);
+            let actual = decoded_reply(&expected, &decoded(&request));
             let encoded = encode_input_reply(Ok(&actual)).unwrap();
             assert_eq!(encoded, frame(&bytes(&expected)), "{name}");
             if request["kind"] == "permission_inspect" {
@@ -4093,7 +4130,7 @@ mod tests {
             &encode_input_reply(Err(&CafleetError::App("fixture failure".into()))).unwrap(),
             &expected,
         );
-        let request = case.request("submit_prompt", None);
+        let request = decoded(&case.request("submit_prompt", None));
         let base = reply(
             "submission",
             "submission",

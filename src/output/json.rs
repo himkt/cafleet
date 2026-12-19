@@ -61,14 +61,7 @@ pub(crate) fn member_activity(row: &MemberActivity) -> Value {
         "last_sent":row.last_sent,"last_recv":row.last_recv,"idle":row.idle})
 }
 
-#[cfg(test)]
-thread_local! {
-    pub(crate) static MESSAGE_PROJECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 pub(crate) fn message(row: &MessageRecord) -> Value {
-    #[cfg(test)]
-    MESSAGE_PROJECTIONS.with(|count| count.set(count.get() + 1));
     json!({"message_id":row.message_id,"from_member_id":row.from_member_id,
         "to_member_id":row.to_member_id,"created_at":row.created_at,"status_state":row.status.as_str(),
         "status_timestamp":row.status_timestamp,"text":row.text})
@@ -196,22 +189,10 @@ mod tests {
 
     mod delivery_outcomes {
         use crate::broker::runtime::DeliveryMethod;
-        use crate::broker::runtime::DeliveryProjection;
         use crate::broker::runtime::DeliveryStatus;
         use crate::broker::runtime::test_support::assert_key_order;
+        use crate::broker::runtime::test_support::projection;
         use serde_json::json;
-
-        fn projection(
-            status: DeliveryStatus,
-            method: Option<DeliveryMethod>,
-            reason: Option<&str>,
-        ) -> DeliveryProjection {
-            DeliveryProjection {
-                status,
-                method,
-                reason: reason.map(str::to_owned),
-            }
-        }
 
         #[test]
         fn prompt_and_exec_outcomes_append_delivery_and_dispatch_only_on_submission() {

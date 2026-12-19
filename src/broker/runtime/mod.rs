@@ -1083,6 +1083,18 @@ pub(crate) mod test_support {
         .into()
     }
 
+    pub(crate) fn projection(
+        status: DeliveryStatus,
+        method: Option<DeliveryMethod>,
+        reason: Option<&str>,
+    ) -> DeliveryProjection {
+        DeliveryProjection {
+            status,
+            method,
+            reason: reason.map(str::to_owned),
+        }
+    }
+
     pub(crate) fn assert_key_order(value: &Value, expected: &[&str]) {
         assert_eq!(
             value
