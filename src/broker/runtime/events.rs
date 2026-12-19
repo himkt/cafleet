@@ -2614,7 +2614,7 @@ mod tests {
             },
         ];
 
-        const RECONCILE_INSTRUCTION: &str = "Inspect the uncertain input and the member's pane, then settle the input with input reconcile from that evidence. Queued input and message previews resume once it settles.";
+        const RECONCILE_INSTRUCTION: &str = "Inspect the uncertain input and the member's pane, then settle the input with input reconcile from that evidence. The next eligible writer can proceed once the receipt and its independent write protections allow it.";
 
         fn blocked_transition(
             owner: &RunOwner,

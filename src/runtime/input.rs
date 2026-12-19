@@ -9250,7 +9250,7 @@ mod tests {
                     });
                 }
 
-                const RECONCILE_INSTRUCTION: &str = "Inspect the uncertain input and the member's pane, then settle the input with input reconcile from that evidence. Queued input and message previews resume once it settles.";
+                const RECONCILE_INSTRUCTION: &str = "Inspect the uncertain input and the member's pane, then settle the input with input reconcile from that evidence. The next eligible writer can proceed once the receipt and its independent write protections allow it.";
 
                 /// An uncertain prompt of the host's run, reserved and stopped outside the queue.
                 fn uncertain_blocker(host: &mut Host, key: &str) -> i64 {
