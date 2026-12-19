@@ -1,7 +1,7 @@
 # Register Directors from a Running PTY Relay
 
 **Status**: In Progress
-**Progress**: 1/6 tasks complete
+**Progress**: 6/6 tasks complete
 **Last Updated**: 2026-12-19
 
 ## Overview
@@ -10,11 +10,11 @@ In [issue #743](https://github.com/himkt/cafleet/issues/743), `cafleet launch --
 
 ## Success Criteria
 
-- [ ] A live Claude Code session can create a fleet and receive a preview from both `cafleet launch -- claude` and `cafleet launch -- claude --resume`. The resumed conversation keeps its PTY child, receives a complete preview and submits it exactly once.
-- [ ] An unregistered launch forwards every argument after the command and preserves the child's exit status. It opens no fleet database, queries no multiplexer and runs no native version probe, including when an explicit launch database is missing or the command has a familiar backend name.
-- [ ] Registration verifies a live caller and child, pane ownership, database identity, requested backend, interactive frontend and supported version. A failed check reports the condition and leaves the conversation running with no new fleet, Director or session row.
-- [ ] Only a committed binding and current verified chat permit automatic text or Enter. Noninteractive runs and shared-server callers without verified ownership cannot register. Concurrent requests across databases can produce at most one active binding per relay, and deleting the fleet releases that relay for another registration.
-- [ ] The CLI contract, user guide and bundled skills describe the same launch and registration behavior. Regression coverage includes the current supported Codex and OpenCode Director frontends.
+- [x] A live Claude Code session can create a fleet and receive a preview from both `cafleet launch -- claude` and `cafleet launch -- claude --resume`. The resumed conversation keeps its PTY child, receives a complete preview and submits it exactly once.
+- [x] An unregistered launch forwards every argument after the command and preserves the child's exit status. It opens no fleet database, queries no multiplexer and runs no native version probe, including when an explicit launch database is missing or the command has a familiar backend name.
+- [x] Registration verifies a live caller and child, pane ownership, database identity, requested backend, interactive frontend and supported version. A failed check reports the condition and leaves the conversation running with no new fleet, Director or session row.
+- [x] Only a committed binding and current verified chat permit automatic text or Enter. Noninteractive runs and shared-server callers without verified ownership cannot register. Concurrent requests across databases can produce at most one active binding per relay, and deleting the fleet releases that relay for another registration.
+- [x] The CLI contract, user guide and bundled skills describe the same launch and registration behavior. Regression coverage includes the current supported Codex and OpenCode Director frontends.
 
 ---
 
@@ -69,17 +69,17 @@ Reuse the existing recipient delivery path. Revalidate the committed session and
 
 ### Step 2: Add the registration channel to the generic relay
 
-- [ ] Replace launch classification and pre-spawn attachment with a registration-only endpoint, live peer and ancestry checks, and bounded request handling. Route `fleet create` through that channel before database dispatch while preserving its CLI output and exit behavior. <!-- completed: -->
+- [x] Replace launch classification and pre-spawn attachment with a registration-only endpoint, live peer and ancestry checks, and bounded request handling. Route `fleet create` through that channel before database dispatch while preserving its CLI output and exit behavior. <!-- completed: 2026-12-19T18:04 -->
 
 ### Step 3: Verify the running session
 
-- [ ] Verify the pane, database, actual executable and generation, supported version and interactive frontend in the registration worker. Add fixture-backed evidence for the busy tool-call path and exercise the verified launchers on Linux and macOS. <!-- completed: -->
+- [x] Verify the pane, database, actual executable and generation, supported version and interactive frontend in the registration worker. Add fixture-backed evidence for the busy tool-call path and exercise the verified launchers on Linux and macOS. <!-- completed: 2026-12-19T18:04 -->
 
 ### Step 4: Bind and activate after commit
 
-- [ ] Publish the complete session in the fleet transaction, activate the existing delivery path from committed state, and reconcile failures, interrupted replies, deletion, concurrent requests and child exit according to the lifecycle above. Keep `doctor` and fleet teardown compatible with the stored session records. <!-- completed: -->
+- [x] Publish the complete session in the fleet transaction, activate the existing delivery path from committed state, and reconcile failures, interrupted replies, deletion, concurrent requests and child exit according to the lifecycle above. Keep `doctor` and fleet teardown compatible with the stored session records. <!-- completed: 2026-12-19T18:04 -->
 
 ### Step 5: Verify the entry points and safety gates
 
-- [ ] Add regressions for literal argv, relay-only launch with absent database and mux, endpoint discovery with a filtered environment, request and reply size boundaries, verification refusals including degraded parsing, identical relative URLs in different directories, and database replacement. Inject child loss and deadline expiry after naming and before commit, then check rollback and the naming diagnostic. Verify that time spent in discovery reduces the budget available to naming and commit. Cover concurrent registration, release after deletion and zero automatic writes before commit or without fresh verified chat. Run `mise //:test`, `mise //:lint` and `mise //docs:build`. <!-- completed: -->
-- [ ] In tmux and herdr, exercise plain and resumed Claude, session-local Codex and standalone OpenCode Mini. Register Claude during a busy tool call and verify that preview text and Enter stay held until fresh verified chat. Send a unique short message that fits the complete preview format to the resumed session, verify the preview body in the same conversation, and observe exactly one automatic submission of that message. Verify that noninteractive and unowned shared-server calls create no fleet. <!-- completed: -->
+- [x] Add regressions for literal argv, relay-only launch with absent database and mux, endpoint discovery with a filtered environment, request and reply size boundaries, verification refusals including degraded parsing, identical relative URLs in different directories, and database replacement. Inject child loss and deadline expiry after naming and before commit, then check rollback and the naming diagnostic. Verify that time spent in discovery reduces the budget available to naming and commit. Cover concurrent registration, release after deletion and zero automatic writes before commit or without fresh verified chat. Run `mise //:test`, `mise //:lint` and `mise //docs:build`. <!-- completed: 2026-12-19T18:04 -->
+- [x] In tmux and herdr, exercise plain and resumed Claude, session-local Codex and standalone OpenCode Mini. Register Claude during a busy tool call and verify that preview text and Enter stay held until fresh verified chat. Send a unique short message that fits the complete preview format to the resumed session, verify the preview body in the same conversation, and observe exactly one automatic submission of that message. Verify that noninteractive and unowned shared-server calls create no fleet. <!-- completed: 2026-12-19T18:06 -->
