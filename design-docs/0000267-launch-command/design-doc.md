@@ -1,7 +1,7 @@
 # Run arbitrary commands through `cafleet launch`
 
 **Status**: Approved
-**Progress**: 3/5 tasks complete
+**Progress**: 5/5 tasks complete
 **Last Updated**: 2026-12-19
 
 ## Overview
@@ -10,10 +10,10 @@ Run `cafleet launch -- codex resume` to open Codex's native session picker. Run 
 
 ## Success Criteria
 
-- [ ] `codex resume`, `claude -p`, an executable path, and a wrapper all start with the supplied UTF-8 arguments in order. CAFleet leaves option validation and prompts to the command.
-- [ ] Arbitrary commands can run in an interactive terminal without a fleet database or multiplexer. CAFleet relays human input, output and terminal size changes. A relay-only launch performs zero agent probes and zero automatic message or submit writes.
-- [ ] An explicitly selected supported Director frontend can still register and receive previews on the existing verified path. An incompatible frontend, unverified version, different database or pane, or ineligible editor grants no authority to write a preview.
-- [ ] Installed and recommended host rules authorize the required broker verbs and leave `launch` to the host's normal approval policy.
+- [x] `codex resume`, `claude -p`, an executable path, and a wrapper all start with the supplied UTF-8 arguments in order. CAFleet leaves option validation and prompts to the command.
+- [x] Arbitrary commands can run in an interactive terminal without a fleet database or multiplexer. CAFleet relays human input, output and terminal size changes. A relay-only launch performs zero agent probes and zero automatic message or submit writes.
+- [x] An explicitly selected supported Director frontend can still register and receive previews on the existing verified path. An incompatible frontend, unverified version, different database or pane, or ineligible editor grants no authority to write a preview.
+- [x] Installed and recommended host rules authorize the required broker verbs and leave `launch` to the host's normal approval policy.
 
 ---
 
@@ -58,5 +58,17 @@ Replace the shipped Codex CAFleet-wide outside-sandbox allow and the recommended
 
 ### Step 3: Verify execution and registration
 
-- [ ] Exercise exact argv, including a path with spaces, an empty argument and a literal second `--`. Assert invalid UTF-8 exits 2 before spawn. Cover exit status, terminal cleanup and nested ordinary launch refusal. Verify bare Codex resume and Claude print run relay-only without database, mux, native probe or automatic input. <!-- completed: -->
-- [ ] Exercise candidate prerequisite failures, probe-before-spawn ordering, child publication cleanup, relay-only descendant refusal and verified delivery. Test the failed-probe and unsupported-version outcomes under the applicable registration policy. Verify the broker grant covers a URL after the verb. Verify a leading URL follows normal host review by default and that the optional grant covers only the matching URL and broker verb. Verify `launch` still follows normal host review. Run `mise //:test`, `mise //:lint` and `mise //docs:build`. <!-- completed: -->
+- [x] Exercise exact argv, including a path with spaces, an empty argument and a literal second `--`. Assert invalid UTF-8 exits 2 before spawn. Cover exit status, terminal cleanup and nested ordinary launch refusal. Verify bare Codex resume and Claude print run relay-only without database, mux, native probe or automatic input. <!-- completed: 2026-12-19T01:02 -->
+- [x] Exercise candidate prerequisite failures, probe-before-spawn ordering, child publication cleanup, relay-only descendant refusal and verified delivery. Test the failed-probe and unsupported-version outcomes under the applicable registration policy. Verify the broker grant covers a URL after the verb. Verify a leading URL follows normal host review by default and that the optional grant covers only the matching URL and broker verb. Verify `launch` still follows normal host review. Run `mise //:test`, `mise //:lint` and `mise //docs:build`. <!-- completed: 2026-12-19T01:02 -->
+
+## Verification (2026-12-19)
+
+The release CLI ran in disposable PTYs. Argument recorders confirmed exact tokens, including a second `--`, an empty argument, a path with spaces, Unicode and shell metacharacters. The actual `codex resume` opened the session picker and exited 0 on cancellation. With no prompt, `claude -p` returned Claude's own missing-input error. Its help exited 0. Invalid UTF-8 and an empty command exited 2.
+
+With no multiplexer or database, a shell received human input, inherited the environment, relayed standard error, observed a resize from 25×103 to 33×99 and returned 37. SIGTERM returned 143. The terminal settings were restored. A separate raw-mode round trip reproduced macOS's transient PENDIN flag. A nested command was refused. The test harness supplies isolated ancestry so the same checks can run inside a real Director.
+
+Controlled executables on tmux confirmed prerequisite and version-probe order. An absent default database ran the relay. An explicit missing database, an incompatible database and a wrong pane prevented the probe. Failed and unsupported probes stopped before spawn. Session insertion, child spawn and publication failures left no session. A relay-only descendant could not register.
+
+Codex 0.177.3 and OpenCode 2.4.5 registered through their explicit frontends on tmux 3.8 and herdr 0.9.5. Both held a queued message behind a human draft, delivered it after release and displayed the fetch notice for a long message. Candidate setup used private locations with existing native sign-in.
+
+The installed Codex rules passed 20 `codex execpolicy check` cases with and without an exact leading URL and verb grant. Both broker verbs matched with trailing URLs. An unmatched leading URL, another verb and `launch` stayed subject to host review. The recommended Claude prefixes were checked against the documented commands. `mise //:test`, `mise //:lint` and `mise //docs:build` passed.
