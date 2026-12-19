@@ -3984,6 +3984,126 @@ mod tests {
         }
 
         #[test]
+        fn codex_wrapped_startup_title_keeps_verified_chat_available() {
+            use super::super::{ComposerContext, ComposerPhase, ComposerSource};
+            use crate::coding_agent::catalog::ComposerOperation;
+
+            let catalog = ProfileCatalog::bundled();
+            let detector = Detector::new(catalog, CodingAgent::Codex, Some("0.177.3"));
+            let profile = catalog.director_profile(CodingAgent::Codex).unwrap();
+            let rail = "─".repeat(120);
+            let mut rows = vec![String::new(); 40];
+            rows[34].clone_from(&rail);
+            rows[36] = rail;
+            let status = concat!(
+                "  \x1b[38;2;246;226;183mgpt-5.4-mini default\x1b[39m · ",
+                "\x1b[38;2;171;223;167m/private/tmp/xxxxxxxxxxxxxx/workspace\x1b[39m",
+            );
+            let shortcuts = format!(
+                "{}{:63}⚠ \x1b[38;2;196;167;103m1 warning\x1b[39m · \x1b[1mf2\x1b[0m to view",
+                codex_footer(),
+                ""
+            );
+            let literal = "[cafleet #42 from #2] body: sample";
+            for (phase_name, phase, painted, expected) in [
+                (
+                    "idle",
+                    ComposerPhase::Admission,
+                    "\x1b[2mAsk Codex to do anything\x1b[0m",
+                    "",
+                ),
+                ("awaiting Enter", ComposerPhase::PreSubmit, literal, literal),
+                (
+                    "awaiting clearance",
+                    ComposerPhase::PreSubmit,
+                    "\x1b[2mAsk Codex to do anything\x1b[0m",
+                    "",
+                ),
+            ] {
+                rows[35] = format!("\x1b[1m›\x1b[0m {painted}");
+                for (role, source, rgb, title, tail) in [
+                    (
+                        "Director",
+                        ComposerSource::Director(profile),
+                        "148;226;213",
+                        "[cafleet #1 from #2] resume your work if something was",
+                        "runn…",
+                    ),
+                    (
+                        "member",
+                        ComposerSource::Member,
+                        "243;139;168",
+                        "Synthetic startup probe. Use no tools.",
+                        "sqlite:////private/t…",
+                    ),
+                ] {
+                    let titled = format!("{status} · \x1b[38;2;{rgb}m{title}\x1b[39m");
+                    let wrapped = format!("  \x1b[38;2;{rgb}m{tail}\x1b[39m");
+                    let foreign = format!("  \x1b[38;2;244;139;168m{tail}\x1b[39m");
+                    for (footer, preceding, continued, anchor, accepted) in [
+                        (
+                            "wrapped title",
+                            titled.as_str(),
+                            wrapped.as_str(),
+                            shortcuts.as_str(),
+                            true,
+                        ),
+                        (
+                            "different foreground",
+                            titled.as_str(),
+                            foreign.as_str(),
+                            shortcuts.as_str(),
+                            false,
+                        ),
+                        (
+                            "no title field",
+                            status,
+                            wrapped.as_str(),
+                            shortcuts.as_str(),
+                            false,
+                        ),
+                        (
+                            "foreign footer",
+                            titled.as_str(),
+                            wrapped.as_str(),
+                            "  foreign footer",
+                            false,
+                        ),
+                    ] {
+                        rows[37] = preceding.into();
+                        rows[38] = continued.into();
+                        rows[39] = anchor.into();
+                        let screen = replay(&rows, 40, 0, Some((35, 2)), Some(true));
+                        let inspection = detector
+                            .inspect_composer(
+                                &screen,
+                                ComposerContext {
+                                    source,
+                                    phase,
+                                    operation: ComposerOperation::Prompt,
+                                    fit_cols: screen.cols,
+                                    expected: None,
+                                },
+                            )
+                            .unwrap();
+                        assert_eq!(
+                            inspection.notification().map(|draft| draft.text.as_str()),
+                            accepted.then_some(expected),
+                            "{role}: {phase_name}, {footer}"
+                        );
+                        assert_eq!(
+                            inspection
+                                .insertion(literal, LiteralFraming::Plain)
+                                .is_some(),
+                            accepted,
+                            "{role}: {phase_name}, {footer}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
         fn codex_legacy_captures_require_status_before_the_final_blank() {
             use super::super::{
                 ComposerContext, ComposerLayout, ComposerPhase, ComposerSource, ExpectedComposer,
