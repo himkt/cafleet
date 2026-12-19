@@ -691,6 +691,57 @@ mod tests {
     }
 
     #[test]
+    fn director_sample_keeps_the_occupied_message_id_with_a_higher_priority_reason() {
+        for (reason, child_output, stopping) in [
+            ("paste_disabled", b"\x1b[?2004l".as_slice(), false),
+            ("draining", b"".as_slice(), true),
+        ] {
+            with_delivery(|fixture, director| {
+                let message = fixture.send("notification awaiting Enter");
+                let literal = fixture.literal(&message, "body: notification awaiting Enter");
+                fixture.step(director, Some(""), 0).unwrap();
+                assert_eq!(
+                    fixture.read(&message).status,
+                    broker::MessageStatus::Sent,
+                    "{reason}"
+                );
+                let staged = fixture.io.pty.written.clone();
+                assert_eq!(
+                    staged,
+                    format!("\x1b[200~{literal}\x1b[201~").as_bytes(),
+                    "{reason}"
+                );
+
+                fixture.io.terminate.store(stopping, Ordering::Release);
+                if !child_output.is_empty() {
+                    fixture
+                        .io
+                        .pty
+                        .output
+                        .chunks
+                        .push_back(child_output.to_vec());
+                }
+                fixture.step(director, Some(&literal), 1000).unwrap();
+
+                let (state, reported, id): (String, String, i64) = fixture
+                    .conn
+                    .query_row(
+                        "SELECT delivery_state,reason,message_id FROM director_sessions",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    (state.as_str(), reported.as_str(), id),
+                    ("held", reason, message.message_id),
+                    "{reason}"
+                );
+                assert_eq!(fixture.io.pty.written, staged, "{reason}");
+            });
+        }
+    }
+
+    #[test]
     fn director_queue_hint_blocks_admission_and_allows_pending_enter() {
         with_delivery(|fixture, director| {
             let first = fixture.send("wait for chat");
