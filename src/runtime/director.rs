@@ -751,6 +751,7 @@ mod tests {
                     argv: vec![
                         std::env::current_exe().unwrap().to_str().unwrap().into(),
                         "--ignored".into(),
+                        "--nocapture".into(),
                         "--exact".into(),
                         test_path!(director_startup_child).into(),
                     ],

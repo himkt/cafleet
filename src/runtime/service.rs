@@ -5560,6 +5560,7 @@ mod tests {
     mod message_delivery {
         use crate::broker::MessageStatus::{Queued, Sent, Uncertain};
         use crate::runtime::service::test_support::scenario::*;
+        use crate::time::Clock;
         use std::time::Duration;
 
         const BODY: &str = "first message";
@@ -5750,6 +5751,7 @@ mod tests {
                 runner.child.write_limit = Some(limit);
                 runner.step(Step::Message(BODY));
                 let queued = runner.message(BODY);
+                let started = runner.clock.wall_stamp();
                 runner.run_for(Duration::from_secs(3));
                 let literal = runner.message_line(BODY);
                 assert_eq!(runner.child.written, literal.as_bytes()[..limit], "{limit}");
@@ -5768,7 +5770,8 @@ mod tests {
                     assert_eq!(runner.message_status(BODY), Sent, "{limit}");
                 } else {
                     assert!(
-                        after_write.status_timestamp > queued.status_timestamp,
+                        (started..=runner.clock.wall_stamp())
+                            .contains(&after_write.status_timestamp),
                         "{limit}"
                     );
                     assert_eq!(runner.child.written, literal.as_bytes()[..limit], "{limit}");

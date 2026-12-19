@@ -1007,11 +1007,7 @@ mod tests {
                     .unwrap();
             };
             let inventory = |conn: &rusqlite::Connection, now| {
-                director_panes(conn)
-                    .unwrap()
-                    .pop()
-                    .unwrap()
-                    .checks(now, None)
+                director_panes(conn).unwrap().pop().unwrap().checks(now)
             };
             let check = |name: &str, rows: Vec<Check>, status: CheckStatus, expected: &[&str]| {
                 let detail = &rows[0].detail;
@@ -1183,7 +1179,7 @@ mod tests {
             assert_eq!(panes[2].placement.mux_pane_id.as_deref(), Some("%42"));
             for pane in panes {
                 assert!(pane.session.is_none());
-                let checks = pane.checks(Timestamp::now(), None);
+                let checks = pane.checks(Timestamp::now());
                 assert_eq!(checks[0].status, CheckStatus::Warn);
                 assert!(checks[0].detail.contains("no live Director launch binding"));
             }
