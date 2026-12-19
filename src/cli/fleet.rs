@@ -1,5 +1,4 @@
 use crate::broker;
-use crate::broker::CreatedFleet;
 use crate::broker::DeletedFleet;
 use crate::broker::DeletedMember;
 use crate::broker::MemberRecord;
@@ -17,20 +16,15 @@ use crate::multiplexer::CommandRunner;
 use crate::multiplexer::Multiplexer;
 use crate::multiplexer::MultiplexerContext;
 use crate::multiplexer::MuxBackend;
-use crate::multiplexer::caller;
-use crate::multiplexer::caller::Verification;
 use crate::multiplexer::layout::fleet_window_name;
-use crate::output::format_fleet_create;
 use crate::output::format_fleet_delete;
 use crate::output::format_fleet_list;
 use crate::output::format_fleet_show;
 use crate::pane_lock::PaneLock;
 use crate::pane_lock::lock_deletion;
 use crate::pane_lock::lock_path;
-use crate::runtime::ProcessTable;
-use crate::runtime::SystemProcessTable;
-use crate::runtime::director_session::Registration;
-use crate::runtime::system::SystemRunner;
+use crate::runtime::director_session::Session;
+use crate::runtime::registration;
 use crate::time::Deadline;
 use clap::Subcommand;
 use rusqlite::Connection;
@@ -80,18 +74,7 @@ pub(crate) fn run(
     deadline: crate::time::Deadline,
 ) -> Result<(), CafleetError> {
     match command {
-        FleetCommand::Create {
-            name,
-            coding_agent,
-            json,
-        } => create(
-            conn,
-            CreateRequest {
-                name: &name,
-                agent: coding_agent,
-            },
-            json,
-        ),
+        FleetCommand::Create { .. } => unreachable!("fleet create uses the registration channel"),
         FleetCommand::List { json } => {
             let fleets = broker::list_fleets(conn)?;
             emit(
@@ -126,24 +109,6 @@ pub(crate) fn run(
     }
 }
 
-pub(crate) struct CreateRequest<'a> {
-    pub(crate) name: &'a str,
-    pub(crate) agent: CodingAgent,
-}
-
-fn create(
-    conn: &mut Connection,
-    request: CreateRequest<'_>,
-    json: bool,
-) -> Result<(), CafleetError> {
-    let fleet = create_with(conn, request, Rc::new(SystemRunner), &SystemProcessTable)?;
-    emit(
-        json,
-        || crate::output::json::created_fleet(&fleet),
-        || format_fleet_create(&fleet),
-    )
-}
-
 fn pane_context_text(context: Option<&MultiplexerContext>) -> String {
     match context {
         Some(context) => format!(
@@ -154,67 +119,68 @@ fn pane_context_text(context: Option<&MultiplexerContext>) -> String {
     }
 }
 
-fn refusal(body: String) -> CafleetError {
-    CafleetError::App(format!("cafleet fleet create {body}"))
-}
-
-/// Every external read is injected; tests call this directly.
-pub(crate) fn create_with(
+pub(crate) fn register_director(
     conn: &mut Connection,
-    request: CreateRequest<'_>,
+    name: &str,
+    session: &Session,
     runner: Rc<dyn CommandRunner>,
-    table: &dyn ProcessTable,
-) -> Result<CreatedFleet, CafleetError> {
-    let ancestry = caller::walk(table);
-    let registration = Registration::discover(conn, &ancestry, table, request.agent)?;
-    let session = &registration.session;
+    deadline: Deadline,
+    verify: impl Fn(&Connection) -> crate::error::Result<()>,
+) -> crate::error::Result<Vec<u8>> {
+    deadline.remaining()?;
     let backend = MuxBackend::parse(&session.backend)?;
-    let mux = backend.for_server(&session.server, runner);
+    let mux = backend
+        .for_server(&session.server, runner)
+        .bounded(deadline);
     mux.ensure_available()?;
     let context = &session.context;
     let pane = &context.pane_id;
-    if mux.pane_context(pane)?.as_ref() != Some(context) {
-        return Err(refusal("pane context does not match cafleet launch".into()));
-    }
-    if !matches!(
-        caller::verify_pane(mux.as_ref(), table, &ancestry, pane)?,
-        Verification::Verified
-    ) {
-        return Err(refusal("cannot verify cafleet launch pane".into()));
-    }
     let mut attempted_fleet_id = None;
-    let result = broker::register_fleet(conn, request.name, |tx, fleet_id| {
-        registration.require_unbound(tx)?;
-        let window_name = fleet_window_name(fleet_id, 0);
-        attempted_fleet_id = Some(fleet_id);
-        let mux = mux.bounded(Deadline::new());
-        mux.rename_window(&context.window_id, &window_name)?;
-        let actual_name = mux.window_name(&context.window_id)?;
-        if actual_name != window_name {
-            return Err(CafleetError::App(format!(
-                "Director window name verification failed: expected {window_name:?}, found {actual_name:?}"
-            )));
-        }
-        let actual_context = mux.pane_context(pane)?;
-        if actual_context.as_ref() != Some(context) {
-            return Err(CafleetError::App(format!(
-                "Director pane context changed during window naming: expected {}, found {}",
-                pane_context_text(Some(context)),
-                pane_context_text(actual_context.as_ref())
-            )));
-        }
-        registration.bind(tx, fleet_id)?;
-        Ok(NewPlacement::director(
-            backend.name().into(),
-            context.session.clone(),
-            request.agent.name().into(),
-            session.server.clone(),
-            PlacementPane {
-                mux_window_id: context.window_id.clone(),
-                mux_window_name: window_name,
-                mux_pane_id: context.pane_id.clone(),
+    let result = with_database_budget(conn, deadline, |conn| {
+        broker::register_fleet(
+            conn,
+            name,
+            |tx, fleet_id| {
+                verify(tx)?;
+                let window_name = fleet_window_name(fleet_id, 0);
+                deadline.remaining()?;
+                attempted_fleet_id = Some(fleet_id);
+                mux.rename_window(&context.window_id, &window_name)?;
+                let actual_name = mux.window_name(&context.window_id)?;
+                if actual_name != window_name {
+                    return Err(CafleetError::App(format!(
+                        "Director window name verification failed: expected {window_name:?}, found {actual_name:?}"
+                    )));
+                }
+                let actual_context = mux.pane_context(pane)?;
+                if actual_context.as_ref() != Some(context) {
+                    return Err(CafleetError::App(format!(
+                        "Director pane context changed during window naming: expected {}, found {}",
+                        pane_context_text(Some(context)),
+                        pane_context_text(actual_context.as_ref())
+                    )));
+                }
+                deadline.remaining()?;
+                session.insert_bound(tx, fleet_id)?;
+                Ok(NewPlacement::director(
+                    backend.name().into(),
+                    context.session.clone(),
+                    session.agent.name().into(),
+                    session.server.clone(),
+                    PlacementPane {
+                        mux_window_id: context.window_id.clone(),
+                        mux_window_name: window_name,
+                        mux_pane_id: context.pane_id.clone(),
+                    },
+                ))
             },
-        ))
+            |tx, created| {
+                let reply = registration::success(&created)?;
+                deadline.remaining()?;
+                verify(tx)?;
+                Ok(reply)
+            },
+        )
     });
     result.map_err(|error| {
         let Some(fleet_id) = attempted_fleet_id else {
@@ -229,14 +195,6 @@ pub(crate) fn create_with(
                 "herdr --session {:?} tab get {:?}",
                 session.server, context.window_id
             ),
-        };
-        let error = match session.binding(conn) {
-            Ok(Some(binding)) => error.with_diagnostic(format!(
-                "cafleet launch is bound to fleet {} director={}; inspect 'cafleet fleet list' before retrying",
-                binding.fleet_id,binding.director_id
-            )),
-            Ok(None) => error,
-            Err(cause) => error.with_diagnostic(format!("cannot confirm registration: {cause}; check 'cafleet fleet list' with the selected database")),
         };
         error.with_diagnostic(format!(
             "fleet create naming attempt: fleet_id={fleet_id} backend={} server={:?} window_id={:?} pane_id={:?} requested_name={:?}; the terminal name may have changed. Inspect 'cafleet fleet list' and `{inspection}`. The attempted fleet ID can be reused after rollback.",
@@ -2302,8 +2260,7 @@ mod tests {
             }
 
             fn runner(&self) -> Rc<FakeRunner> {
-                let runner = FakeRunner::with_binary(self.backend.name());
-                runner
+                FakeRunner::with_binary(self.backend.name())
             }
 
             fn naming_replies(&self, name: &str) -> Rc<FakeRunner> {
@@ -2395,13 +2352,27 @@ mod tests {
             launch: &Launch,
             runner: Rc<dyn CommandRunner>,
         ) -> Result<Vec<u8>, CafleetError> {
-            register_director(conn, "alpha", &launch.session, runner, Deadline::new(), |_| Ok(()))
+            register_director(
+                conn,
+                "alpha",
+                &launch.session,
+                runner,
+                Deadline::new(),
+                |_| Ok(()),
+            )
         }
 
         fn assert_empty_registration(conn: &Connection) {
-            for table in ["director_sessions", "fleets", "members", "member_placements"] {
+            for table in [
+                "director_sessions",
+                "fleets",
+                "members",
+                "member_placements",
+            ] {
                 let count: i64 = conn
-                    .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0))
+                    .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                        row.get(0)
+                    })
                     .unwrap();
                 assert_eq!(count, 0, "{table}");
             }
@@ -2440,13 +2411,10 @@ mod tests {
                 let observer = Connection::open(conn.path().unwrap()).unwrap();
                 let binding = launch.session.binding(&observer).unwrap().unwrap();
                 let fleet = crate::broker::require_fleet(&observer, binding.fleet_id).unwrap();
-                let director = crate::broker::get_member(
-                    &observer,
-                    binding.director_id,
-                    binding.fleet_id,
-                )
-                .unwrap()
-                .unwrap();
+                let director =
+                    crate::broker::get_member(&observer, binding.director_id, binding.fleet_id)
+                        .unwrap()
+                        .unwrap();
                 assert_eq!(fleet.name, "alpha");
                 assert_eq!(fleet.director_member_id, binding.director_id);
                 assert_eq!(director.name, "Director");
@@ -2456,7 +2424,10 @@ mod tests {
                 assert_eq!(binding.placement.window_ordinal, 0);
                 assert_eq!(binding.placement.column_side, ColumnSide::Left);
                 assert_eq!(binding.placement, director.placement);
-                assert_eq!(crate::broker::director_placement(&observer, legacy).unwrap(), previous);
+                assert_eq!(
+                    crate::broker::director_placement(&observer, legacy).unwrap(),
+                    previous
+                );
                 assert_eq!(runner.run_argvs(), target.calls(name));
                 assert!(conn.is_autocommit());
 
@@ -2514,7 +2485,10 @@ mod tests {
                     }
                     assert_eq!(runner.run_argvs(), target.calls("cafleet-1-0"));
                     let binding = launch.session.binding(tx)?.expect("staged binding");
-                    assert_eq!(binding.placement.mux_window_name.as_deref(), Some("cafleet-1-0"));
+                    assert_eq!(
+                        binding.placement.mux_window_name.as_deref(),
+                        Some("cafleet-1-0")
+                    );
                     launch.stop_native();
                     Err(launch.session.binding(tx).unwrap_err())
                 },
@@ -2622,10 +2596,15 @@ mod tests {
                 }
 
                 fn run_for(&self, argv: &[String], timeout: Duration) -> Result<String, RunError> {
-                    assert!(timeout <= self.deadline.remaining().unwrap() + Duration::from_millis(10));
+                    assert!(
+                        timeout <= self.deadline.remaining().unwrap() + Duration::from_millis(10)
+                    );
                     assert_empty_registration(&self.observer);
                     let error = self.observer.execute_batch("BEGIN IMMEDIATE").unwrap_err();
-                    assert_eq!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy));
+                    assert_eq!(
+                        error.sqlite_error_code(),
+                        Some(rusqlite::ErrorCode::DatabaseBusy)
+                    );
                     self.runner.run(argv)
                 }
             }
@@ -2641,10 +2620,20 @@ mod tests {
                 deadline,
                 observer,
             });
-            register_director(&mut conn, "alpha", &launch.session, runner.clone(), deadline, |_| Ok(()))
-                .unwrap();
+            register_director(
+                &mut conn,
+                "alpha",
+                &launch.session,
+                runner.clone(),
+                deadline,
+                |_| Ok(()),
+            )
+            .unwrap();
             assert_eq!(runner.runner.run_argvs(), target.calls("cafleet-1-0"));
-            runner.observer.execute_batch("BEGIN IMMEDIATE; ROLLBACK").unwrap();
+            runner
+                .observer
+                .execute_batch("BEGIN IMMEDIATE; ROLLBACK")
+                .unwrap();
         }
 
         #[test]

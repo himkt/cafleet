@@ -6645,7 +6645,7 @@ pub(crate) mod native_capture {
                         mux_pane_id: context.pane_id.clone(),
                     },
                 );
-                let fleet = crate::broker::fleets::register_fleet(
+                let fleet = crate::broker::fleets::test_support::register_fleet_fixture(
                     conn,
                     &format!("native-{}", approved.id),
                     |_, _| Ok(director),

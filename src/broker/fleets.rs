@@ -37,19 +37,24 @@ pub(crate) fn require_fleet(conn: &Connection, fleet_id: i64) -> Result<FleetRec
         .ok_or_else(|| CafleetError::App(format!("fleet '{fleet_id}' not found.")))
 }
 
-pub(crate) fn register_fleet(
+pub(crate) fn register_fleet<T>(
     conn: &mut Connection,
     name: &str,
     director: impl FnOnce(&Connection, i64) -> Result<NewPlacement, CafleetError>,
-) -> Result<CreatedFleet, CafleetError> {
+    before_commit: impl FnOnce(&Connection, CreatedFleet) -> Result<T, CafleetError>,
+) -> Result<T, CafleetError> {
+    let deadline = crate::time::Deadline::inherited_or_new();
     let now = now_stamp();
+    deadline.remaining()?;
     let tx = conn.transaction()?;
     let result = (|| {
+        deadline.remaining()?;
         let fleet_id = tx.query_row(
             "INSERT INTO fleets (name, created_at) VALUES (?1, ?2) RETURNING fleet_id",
             params![name, now],
             |row| row.get(0),
         )?;
+        deadline.remaining()?;
         let director = director(&tx, fleet_id)?;
         assert!(
             director.pane.is_some()
@@ -57,13 +62,17 @@ pub(crate) fn register_fleet(
                 && director.column_side == crate::multiplexer::layout::ColumnSide::Left,
             "the Director placement records its pane in the Director window's left column"
         );
+        deadline.remaining()?;
         let director_id =
             insert_member_row(&tx, fleet_id, DIRECTOR_NAME, DIRECTOR_DESCRIPTION, &now)?;
+        deadline.remaining()?;
         insert_placement_row(&tx, director_id, &director, &now)?;
+        deadline.remaining()?;
         tx.execute(
             "UPDATE fleets SET director_member_id=?1 WHERE fleet_id=?2",
             params![director_id, fleet_id],
         )?;
+        deadline.remaining()?;
         let director = crate::broker::members::get_member(&tx, director_id, fleet_id)?
             .expect("the created root Director is active");
         let created = CreatedFleet {
@@ -72,6 +81,9 @@ pub(crate) fn register_fleet(
             created_at: now,
             director,
         };
+        deadline.remaining()?;
+        let prepared = before_commit(&tx, created)?;
+        deadline.remaining()?;
         tx.execute_batch("COMMIT").map_err(|error| {
             let error = CafleetError::from(error);
             if tx.is_autocommit() {
@@ -82,7 +94,7 @@ pub(crate) fn register_fleet(
                 error
             }
         })?;
-        Ok(created)
+        Ok(prepared)
     })();
     let error = match result {
         Ok(created) => return Ok(created),
@@ -220,10 +232,19 @@ pub(crate) fn delete_fleet_rows(conn: &Connection, fleet_id: i64) -> Result<usiz
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    use super::{CafleetError, CreatedFleet, NewPlacement};
     use rusqlite::Connection;
 
+    pub(crate) fn register_fleet_fixture(
+        conn: &mut Connection,
+        name: &str,
+        director: impl FnOnce(&Connection, i64) -> Result<NewPlacement, CafleetError>,
+    ) -> Result<CreatedFleet, CafleetError> {
+        super::register_fleet(conn, name, director, |_, created| Ok(created))
+    }
+
     pub(crate) fn create_fleet_fixture(conn: &mut Connection, name: &str) -> (i64, i64) {
-        let fleet = crate::broker::fleets::register_fleet(conn, name, |_, _| {
+        let fleet = register_fleet_fixture(conn, name, |_, _| {
             Ok(crate::broker::members::test_support::director_new_placement("%0"))
         })
         .unwrap();
@@ -235,6 +256,7 @@ pub(crate) mod test_support {
 mod tests {
     use crate::broker;
     use crate::broker::fleets::test_support::create_fleet_fixture;
+    use crate::broker::fleets::test_support::register_fleet_fixture as register_fleet;
     use crate::broker::fleets::*;
     use crate::broker::members::test_support::director_new_placement;
     use crate::broker::members::test_support::register;
