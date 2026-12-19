@@ -1265,8 +1265,9 @@ impl InputTurns {
         let due = self
             .preview_schedule
             .due(io.clock().now(), staged.is_some());
+        let allow_stage = due.inbox || due.draft;
         if (due.draft || (due.inbox && staged.is_none()))
-            && let Some(pane) = coordinator.message_pane(due.inbox)?
+            && let Some(pane) = coordinator.message_pane(allow_stage)?
         {
             let deadline = io.clock().now() + Duration::from_millis(200);
             match io.quiesce(coordinator, deadline) {
@@ -1277,10 +1278,11 @@ impl InputTurns {
                     if let Some(deadlines) = io.observe_exit(coordinator, conn)? {
                         return Ok(InputTurnOutcome::Shutdown(deadlines));
                     }
-                    io.advance_message(coordinator, conn, due.inbox, deadline)?;
+                    let result = io.advance_message(coordinator, conn, allow_stage, deadline);
                     if coordinator.staged_message_id() != staged {
                         self.preview_schedule.released();
                     }
+                    result?;
                 }
                 Err(failure) if failure.source.transient_storage() => {
                     coordinator.reset_message_quiet();

@@ -445,10 +445,11 @@ impl Director {
             return Ok(());
         };
         if due.draft || (due.inbox && staged.is_none()) {
-            self.drive(io, conn, &binding, now, due.inbox)?;
+            let result = self.drive(io, conn, &binding, now, due.inbox || due.draft);
             if self.marker.message_id() != staged {
                 self.preview_schedule.released();
             }
+            result?;
         }
         if now >= self.next_sample {
             self.next_sample = now + SAMPLE;

@@ -132,9 +132,11 @@ The [launched](#launch) Director checks for pending messages oldest first every 
 
 ### Automatic submission
 
-Both roles stage one notification at a time in verified chat. In a draft, CAFleet inserts at the native caret with a space on each side that borders text on the same line. With a committed pending write, a matching leading message and sender header qualifies for Enter after one quiet second, even with a clipped tail. Other verified nonempty chat with a known, different start qualifies after ten unchanged minutes. Empty, unreadable or blocked chat holds Enter. Input activity, visible edits and real size changes restart timing. A proven zero-byte Enter allows one retry after a new full interval.
+Both roles stage one notification at a time in verified chat. In a draft, CAFleet inserts at the native caret with a space on each side that borders text on the same line. With a committed pending write, a matching leading message and sender header qualifies for Enter on the first eligible inspection of fresh, verified chat, even with a clipped or changed tail. Other verified nonempty chat with a known, different start qualifies after ten unchanged minutes. Empty, unreadable or blocked chat holds Enter. Input activity, visible edits and real size changes reset the ten-minute interval. A proven zero-byte Enter allows one retry under the current editor rule, on the next eligible inspection for a matching header or after a new ten-minute interval for other text.
 
 Automatic Enter submits the whole editor, including any draft or replacement text. Keep unfinished or private text outside the editor until you intend to submit it. Follow [Director wake](director.md#director-wake) for release and recovery.
+
+After a qualifying submit, the first eligible inspection that sees fresh, verified empty chat releases the slot. CAFleet can stage the next queued message on that turn. If admission is held or the queue is empty, the next opportunity is the regular inbox check.
 
 Earlier [explicit input](#delivery-reporting) takes priority over new previews. Later prompt and exec requests wait for the occupied slot to release. Reconcile uncertain explicit input, and wait for fresh, verified empty chat after any possible explicit literal write before preview admission.
 

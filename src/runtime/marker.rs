@@ -5,7 +5,6 @@ use cafleet_terminal::input::{PASTE_END, PASTE_START};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const SHORT_QUIET: Duration = Duration::from_secs(1);
 const LONG_QUIET: Duration = Duration::from_secs(600);
 
 pub(super) fn notification_header(message_id: i64, sender_id: i64) -> String {
@@ -41,24 +40,13 @@ struct Cursor {
     alternate: Option<bool>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Candidate {
     LeadingHeader,
     OtherText,
     Empty,
 }
 
-impl Candidate {
-    fn interval(self) -> Duration {
-        match self {
-            Self::LeadingHeader | Self::Empty => SHORT_QUIET,
-            Self::OtherText => LONG_QUIET,
-        }
-    }
-}
-
 struct Quiet {
-    candidate: Candidate,
     cursor: Cursor,
     editor: NotificationText,
     since: Instant,
@@ -319,10 +307,21 @@ impl Marker {
         };
         let chat_proof = draft.chat_proof.get_or_insert_with(|| Arc::new(()));
         transport.verify_preview_chat(screen.screen_seq, chat_proof);
-        let Some(candidate) = draft.candidate(screen.screen_seq, editor) else {
-            draft.quiet = None;
-            return false;
-        };
+        match draft.candidate(screen.screen_seq, editor) {
+            Some(Candidate::LeadingHeader) => {
+                draft.quiet = None;
+                return true;
+            }
+            Some(Candidate::Empty) => {
+                self.staged = None;
+                return false;
+            }
+            Some(Candidate::OtherText) => {}
+            None => {
+                draft.quiet = None;
+                return false;
+            }
+        }
         let cursor = Cursor {
             rows: screen.rows,
             cols: screen.cols,
@@ -330,21 +329,12 @@ impl Marker {
             alternate: screen.alternate_screen,
         };
         if let Some(quiet) = &draft.quiet
-            && quiet.candidate == candidate
             && quiet.cursor == cursor
             && quiet.editor == *editor
         {
-            if now.duration_since(quiet.since) < candidate.interval() {
-                return false;
-            }
-            if candidate == Candidate::Empty {
-                self.staged = None;
-                return false;
-            }
-            return true;
+            return now.duration_since(quiet.since) >= LONG_QUIET;
         }
         draft.quiet = Some(Quiet {
-            candidate,
             cursor,
             editor: editor.clone(),
             since: now,
