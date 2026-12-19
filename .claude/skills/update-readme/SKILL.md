@@ -16,6 +16,6 @@ Retain the title, demo, pitch, Install, Documentation and License. Sync the pitc
 
 ## SPEC maintenance
 
-Apply [documentation ownership and update order](../../rules/documentation-maintenance.md#documentation-owners-and-update-triggers) for SPEC boundaries, numbering and detail. Reconcile the shipped binary and code against CLI options and defaults, environment, schema, native input, consuming poll, authored errors, JSON order, text layouts, runtime, multiplexer and backend behavior. Update related contracts together, remove obsolete concepts and describe current behavior affirmatively.
+Apply [documentation ownership and update order](../../rules/documentation-maintenance.md#documentation-owners-and-update-triggers) for SPEC boundaries, numbering and detail. Reconcile the shipped binary and code against CLI options and defaults, environment, schema, native input, recipient PTY delivery, authored errors, JSON order, text layouts, runtime, multiplexer and backend behavior. Update related contracts together, remove obsolete concepts and describe current behavior affirmatively.
 
 Retain exact current argv, SQL and error blocks, and reference bundled preset files by path. Verify `§` cross-references against the section headings. Report the focused validation performed and material limitations. Write all maintained artifacts in English.

@@ -8,30 +8,24 @@ Resolve your executing [backend](coding-agents.md) and [CAFleet core](SKILL.md),
 
 ## Supervision
 
-For automatic previews, start the native session through [`cafleet launch`](cli.md#launch) in a verified tmux or herdr pane. Use the same database for setup, launch, fleet creation and subsequent commands. Register one fleet at a time from the launched agent. A directly started agent can coordinate a fleet by polling.
+Start a [Director frontend](cli.md#launch) through `cafleet launch` in a verified tmux or herdr pane. Use the same database for setup, launch, fleet creation and subsequent commands. Register one fleet at a time from the attached Director session.
 
 ### Spawn Protocol
 
-1. Resolve BASE, each member's eligibility and model, and the host prerequisites before rendering its prompt. Run `cafleet doctor --json`; resolve actual issues and handle an unverified `multiplexer.caller_pane` during registration.
-2. Run `cafleet fleet create --name <name> --coding-agent <backend> --json`; keep the literal returned fleet and Director IDs and follow [Director pane identification](#director-pane-identification) on refusal. Pass the selected non-default database to this and every subsequent command.
+1. Resolve BASE, each member's eligibility and model, and the host prerequisites before rendering its prompt. Run `cafleet doctor --json`; resolve actual issues and check the reported cause of an unverified `multiplexer.caller_pane`.
+2. Run `cafleet fleet create --name <name> --coding-agent <backend> --json`; keep the literal returned fleet and Director IDs and follow [Director launch recovery](#director-launch-recovery) on refusal. Pass the selected non-default database to this and every subsequent command.
 3. [Render and validate](#canonical-spawn-prompt-skeleton) each role target in the selected backend's installation. [Create the member](#member-create), then record its ready and dispatch each assignment once its prerequisites exist, independent of other members. If a member sends `role-unavailable`, verify the path and heading, send the corrected reference or replace the member, then dispatch.
 4. Handle each [wake](#director-wake) until [Shutdown](#shutdown).
 
-### Director pane identification
+### Director launch recovery
 
-A wrapped Director uses its verified launch pane. On a launch mismatch check the executable, database, backend and placement before retrying. A directly started Director uses verified pane variables by default. Direct Codex sessions using a shared server usually require an explicit pane. For these direct sessions, follow the steps below.
-
-1. When `cafleet fleet create --name <name> --coding-agent <backend> --json` fails with `cannot verify this session's pane`, `cannot verify that … is this session's pane` or `cannot identify its … pane`, ask the user through {decision_surface} to run the command the error names (tmux or herdr, verbatim) in the Director pane and reply with the pane ID and server it shows. Run nothing in the Director pane yourself.
-2. Rerun `cafleet fleet create --name <name> --coding-agent <backend> --pane <pane-id> --mux-server <server> --json` with the tmux socket path or herdr session name.
-3. When it fails with `pane <pane-id> was not found on the <backend> server <server>` or the `--pane` form error, ask once more with the same command and the error. When the second rerun also fails, report its error to the user and stop.
-
-[Fleet commands](cli.md#fleet-commands) carries the exact refusals and guidance text.
+Verify the executable, database, backend and placement against the launch. When CAFleet cannot verify the pane, ask the operator through {decision_surface} to start `cafleet launch` from the intended tmux or herdr pane. Register from inside the verified session. Check `cafleet fleet list` before retrying after a naming error.
 
 ### Director wake
 
 Apply [Receive](SKILL.md#receive) with your Director ID. Keep a host-owned record of pending work and any required decisions. Broker traffic supplies neither a user answer nor host goal control.
 
-Use manual polling for direct or unsupported sessions and when [automatic delivery](cli.md#director-previews) is unavailable. A bound Director receives messages even after the last member exits. After launch exit, recover with the original ID and database. A new launch binds to the fleet it creates. For overdue work follow [Stall Response](#stall-response).
+A bound Director receives messages even after the last member exits. Use known-ID lookup on the original database for a missing reply and follow [Missing replies](https://www.himkt.dev/cafleet/concepts/members#missing-replies) to diagnose held or unavailable delivery. A new launch binds to the fleet it creates. For overdue work follow [Stall Response](#stall-response).
 
 #### Authorization-Scope Guard (CRITICAL)
 
@@ -43,7 +37,7 @@ Apply cancellation, decisions, unrecoverable failures and workflow gates to the 
 
 ### Stall Response
 
-Check the inbox, expected reply point and artifacts. Locate the pane with [`member list <fleet-id> --json`](cli.md#member-list) and inspect enough history with [`member capture <member-id> --lines <depth>`](cli.md#member-capture). Confirm progress from messages and artifacts. Quiet time and unread counts alone establish no failure.
+Check the expected reply point, known message IDs and artifacts. Locate the pane with [`member list <fleet-id> --json`](cli.md#member-list) and inspect enough history with [`member capture <member-id> --lines <depth>`](cli.md#member-capture). Confirm progress from messages and artifacts. Use the current pane and delivery evidence to determine whether work stalled.
 
 For a visible approval form without an `interaction_opened` event, apply [interaction authority](#consume-observed-interactions) and use authorized [manual keys](#member-press) or the operator's native answer.
 
@@ -286,7 +280,7 @@ A response answers one request through a tested profile plan and leaves host pol
 
 Record and [verify](#runtime-events) each `input_delivery_result`. Retain every `input_id` from stdout, events and uncertainty errors. Check the run, state and [`stop_cause`](cli.md#input-show-and-input-reconcile) with `cafleet input show INPUT_ID --json` and inspect the pane and composer diagnostic before selecting another key. An uncertain prompt or exec blocks the queue and previews until reconciliation.
 
-Only you record evidence-based `input reconcile`, for prompt and exec; its [CLI contract](cli.md#input-show-and-input-reconcile) owns the preconditions. Route a composer rule that never verifies empty as a bundled-profile defect. You never poll another member's inbox.
+Only you record evidence-based `input reconcile`, for prompt and exec; its [CLI contract](cli.md#input-show-and-input-reconcile) owns the preconditions. Route a composer rule that never verifies empty as a bundled-profile defect.
 
 [Verify](#runtime-events) each event below and record the named fields.
 

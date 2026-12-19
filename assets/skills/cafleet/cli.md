@@ -8,7 +8,7 @@ For command authority and procedures, see [Member](SKILL.md#member) and the [Dir
 |---|---|---|---|
 | `setup` | Initialize the version's database and install assets | — | no |
 | `doctor` | Diagnose multiplexer, database and agent assets | — | yes |
-| `launch` | Start an interactive Director session in a PTY | Native agent after `--` | no |
+| `launch` | Run a command in an interactive PTY | `COMMAND` after `--` | no |
 | `fleet create` | Register the calling Director atomically | — | yes |
 | `fleet list` / `fleet show` | Read fleet registry | `FLEET_ID` for show | yes |
 | `fleet delete` | End a fleet's ordinary members, then deregister the fleet | `FLEET_ID` | yes |
@@ -22,7 +22,6 @@ For command authority and procedures, see [Member](SKILL.md#member) and the [Dir
 | `input show` / `input reconcile` | Read / settle a durable input receipt | `INPUT_ID` | yes |
 | `permission inspect` / `permission respond` | Inspect / answer the current native permission request or question | `INTERACTION_ID` | yes |
 | `message send` | Persist a point-to-point message for the recipient's runner to preview | Sender/recipient flags | yes |
-| `message poll` | Read and consume incoming deliveries | `MEMBER_ID` | yes |
 | `message show` | Read one message | `MESSAGE_ID` | yes |
 
 `cafleet --version` prints `cafleet <version>` and exits 0. `cafleet help COMMAND…` equals `cafleet COMMAND… --help`; `cafleet` alone, or a group such as `cafleet fleet` without its subcommand, prints help to stderr and exits 2. Repeating a singleton option at one level (`--json --json`) exits 2. `--opt=value` equals `--opt value`.
@@ -58,7 +57,7 @@ Text output truncates message bodies at 200 codepoints; `--json` returns compact
 
 | Record | JSON fields |
 |---|---|
-| Message | `message_id,from_member_id,to_member_id,created_at,status_state,status_timestamp,text`; send and show wrap it as `message`, poll returns an array |
+| Message | `message_id,from_member_id,to_member_id,created_at,status_state,status_timestamp,text`; `message send` and `message show` return this record under the `message` key |
 | Fleet create | `fleet_id,name,created_at,director` |
 | Fleet list | Array of `fleet_id,name,created_at,director_member_id,member_count`; active members include the Director |
 | Fleet show | `fleet_id,name,created_at,deleted_at,director_member_id`; `deleted_at` is nullable |
@@ -68,13 +67,13 @@ Text output truncates message bodies at 200 codepoints; `--json` returns compact
 
 ### Member list output
 
-Roster rows are sorted by ascending `member_id`. Fields are `member_id,name,kind,placement,last_sent,last_recv,last_consumed,idle`. Kind is `director` or `member`; activity may be null, and `last_consumed` is the member's last consuming poll. The ordered placement keys are `backend,mux_session,mux_window_id,mux_window_name,window_ordinal,column_side,mux_pane_id,coding_agent,created_at`. Pending placement has null `mux_window_id`, `mux_window_name` and `mux_pane_id`. `column_side` is `left` or `right`. Managed windows use `cafleet-<fleet_id>-<ordinal>`, with ordinal `0` for the Director.
+Roster rows are sorted by ascending `member_id`. Fields are `member_id,name,kind,placement,last_sent,last_recv,idle`. Kind is `director` or `member`; activity may be null. The ordered placement keys are `backend,mux_session,mux_window_id,mux_window_name,window_ordinal,column_side,mux_pane_id,coding_agent,created_at`. Pending placement has null `mux_window_id`, `mux_window_name` and `mux_pane_id`. `column_side` is `left` or `right`. Managed windows use `cafleet-<fleet_id>-<ordinal>`, with ordinal `0` for the Director.
 
 Text prints `N members:` or `1 member:`, then columns `member_id name kind backend window pane_id idle` with the coding agent under `backend`. Pending placement prints `(pending)`; absent activity prints `-`. An empty roster prints only `0 members.`.
 
 ## `permissions.allow` coverage
 
-`Bash(cafleet message *)` covers broker operations, including `cafleet message poll ID --json`. Claude members receive it at spawn, and setup installs the Codex and OpenCode allow rules. An operator may keep `Bash(cafleet member prompt *)`, `Bash(cafleet member exec *)` and `Bash(cafleet member press *)` under ask to confirm each Director pane-input dispatch; ask outranks allow.
+Use recorded broker invocations with a trailing `--database-url URL` to match the scoped Codex and OpenCode grants. Claude members receive a broker group grant at spawn. Recommended Claude host grants use the individual `Bash(cafleet message send *)` and `Bash(cafleet message show *)` prefixes. A leading URL follows normal host review unless a separate grant matches that exact URL and verb. `launch` and Director-only commands follow normal host policy. An operator may keep `Bash(cafleet member prompt *)`, `Bash(cafleet member exec *)` and `Bash(cafleet member press *)` under ask to confirm each Director pane-input dispatch; ask outranks allow.
 
 ## Text bodies
 
@@ -82,47 +81,22 @@ Text prints `N members:` or `1 member:`, then columns `member_id name kind backe
 
 ## Launch
 
-Run `cafleet launch [--database-url URL] -- AGENT [ARGS...]` in an interactive tmux or herdr pane from the project directory. Launch uses native settings and permissions and leaves the session unbound until the agent runs `fleet create`. Use the same database for setup, launch, registration and polling.
+Run `cafleet launch [--database-url URL] -- COMMAND [ARG...]` with terminal stdin and stdout. The command and arguments must be UTF-8. CAFleet resolves a bare command through `PATH` and a token containing `/` as an executable path. The command receives the supplied arguments literally, including a second `--` and empty tokens. Missing syntax or invalid UTF-8 arguments exit 2. An unusable terminal, unresolved executable or enclosing launch exits 1. The relay returns the child's status, 128 plus its terminating signal, or 1 if it stops before observing an exit.
 
-| Arguments after `--` | Native mode |
+| First tokens after `--` | Director frontend |
 |---|---|
-| `claude [--model MODEL] [--continue \| --resume SESSION_ID]` | Interactive Claude Code |
-| `codex [resume (--last \| SESSION_ID)] [--model MODEL]` | Codex with `--no-daemon` |
-| `opencode [--model PROVIDER/MODEL] [--continue \| --session SESSION_ID]` | OpenCode `mini --standalone` |
+| Exactly `claude` | Claude Code |
+| `codex --no-daemon` with optional native arguments | Codex |
+| `opencode mini --standalone` with optional native arguments | OpenCode |
 
-Supply each option once in separate tokens. For Codex put the resume selector first. Other native options or positional prompts exit 2. A new session can register one active fleet at a time. After exit, members and the inbox remain. Use the same Director ID for manual polling of that fleet. A new launch receives previews only for a fleet it creates.
+Other commands, including `codex resume`, `claude -p`, paths and wrappers, run relay-only. This mode has no fleet database, native version probe or automatic input. A Director frontend also uses relay-only mode with a diagnostic outside a multiplexer or when the default database is absent. In a multiplexer, a candidate with an unavailable explicit database, an incompatible or unreadable database or an unverifiable pane exits 1 before spawn. A candidate that passes those checks must match the bundled `director_pty` frontend and exact native version. Failed probes and unsupported versions exit 1 before creating the session or spawning the interactive child.
+
+Use the same database for setup, Director attachment, registration and message lookup. One attached, unbound session can register one active fleet at a time. After exit, members and stored messages remain. Use the original database and message ID for lookup.
 
 ## Fleet commands
 
 The CLI derives `--coding-agent` choices for `fleet create`, `member create` and `setup` from the backend registry. An unsupported value exits 2 during argument parsing, before database or multiplexer access.
-`cafleet fleet create --name NAME --coding-agent AGENT [--pane PANE_ID [--mux-server SERVER]] [--json]` registers the calling Director's pane and multiplexer server as the root Director's placement without spawning; every later command targets that recorded server. Outside tmux and herdr it fails with `cafleet fleet create must be run inside a tmux or herdr session`. Registration checks process ancestry even with explicit placement. Under `cafleet launch`, the agent, executable, database identity and placement must match the live session. Check `fleet list` for an existing binding before retrying a failed registration.
-
-For direct sessions without `--pane`, it refuses a caller under the shared `codex app-server` and registers `TMUX_PANE` / `HERDR_PANE_ID` only when that pane's process is an ancestor of `cafleet`. With `--pane`, a direct session can name either multiplexer.
-
-| Input | Source, first match wins |
-|---|---|
-| Backend | The `--pane` form: `%N` (e.g. `%12`) is tmux, `<workspace>:<pane>` (e.g. `w4:p3N`) is herdr; else `TMUX`/`HERDR_ENV` detection |
-| tmux server | `--mux-server`; `TMUX` before its last two commas; the default server's `tmux display-message -p '#{socket_path}'`. With `--pane`, `TMUX` sources apply only when the environment detects tmux |
-| herdr session | `--mux-server`; `HERDR_SESSION`; the `herdr session list` row whose socket equals `HERDR_SOCKET_PATH`; `default`. With `--pane`, environment sources apply only when the environment detects herdr |
-| Director pane | `--pane`, checked only for existence on the server; else `TMUX_PANE` or `HERDR_PANE_ID`, verified against process ancestry |
-
-Each failure below exits 1 before any write; the last three arise only without `--pane`:
-
-| Condition | Error |
-|---|---|
-| tmux finds no server | `Error: no tmux server found; pass --mux-server <socket path>` |
-| The pane is not on the chosen server | `Error: pane <pane-id> was not found on the <backend> server <server>; pass --pane and --mux-server for the Director's pane` |
-| `--pane` is neither ID form | `Error: --pane <pane> is neither a tmux pane ID (%N) nor a herdr pane ID (<workspace>:<pane>)` |
-| A shared-server ancestor | `Error: cafleet fleet create cannot verify this session's pane: a shared <label> server (pid <pid>) runs this command, …` naming both multiplexers' guidance |
-| The env pane fails verification | `Error: cafleet fleet create cannot verify that <VAR>=<pane> is this session's pane: <cause>; …` naming the detected multiplexer's guidance |
-| `TMUX_PANE` or `HERDR_PANE_ID` is unset | `Error: cafleet fleet create cannot identify its <backend> pane because <VAR> is not set; …` naming the detected multiplexer's guidance |
-
-Each caller-verification refusal ends `then run cafleet fleet create with --pane <pane-id> --mux-server <server>`. The environment-pane refusal's `<cause>` is `the pane does not exist on the <backend> server <server>`, `this command runs in a nested PID namespace`, `the process ancestry could not be read: <read error>`, `the process ancestry stopped at pid <pid> before reaching pid 1` or `the pane's process <pane_pid> is not an ancestor of this command`. Follow [Director pane identification](director.md#director-pane-identification) for the operator procedure. The refusal includes this guidance.
-
-| Multiplexer | Guidance text in the refusal |
-|---|---|
-| tmux | `the tmux command prompt (the user presses the tmux prefix key in the Director pane, then types :display-message -d 0 "#{pane_id} #{socket_path}" and Enter; the status line shows the pane ID, then the server socket)` |
-| herdr | `! env -u HERDR_PANE_ID herdr --session <session> pane current --current (typed by the user into the Director's composer while the Director pane is focused; <session> is the herdr session the user attached, default unless herdr was started with --session <name>, and herdr session list shows the running sessions; the pane ID is result.pane.pane_id and the server is <session>)` |
+`cafleet fleet create --name NAME --coding-agent AGENT [--json]` requires a verified live, unbound Director attachment from [`cafleet launch`](#launch). The caller must descend from its native child, and the backend, executable, database identity and pane must match the recorded launch. Registration uses the recorded pane and server, without spawning. With no wrapper, it exits 1 with `cafleet fleet create requires a verified cafleet launch session. Start the Director with cafleet launch and retry from inside it.` Check `fleet list` for an existing binding before retrying a failed registration.
 
 Registration renames the Director's window or tab to `cafleet-<fleet_id>-0`, verifies the name and pane location, then commits. The rename and both verification calls share five seconds. A naming, verification or registration failure exits 1 with no success payload, even under `--json`, and rolls back. Its diagnostic names the attempted IDs and cause and says the terminal name may have changed. Inspect with `fleet list` and explicit-server multiplexer commands.
 
@@ -143,15 +117,11 @@ Each failure exits 1; only a member that cannot be ended leaves earlier members 
 
 ### `message send`
 
-`cafleet message send --from-member-id ID --to-member-id ID (TEXT | --file PATH) [--json]` persists one delivery and returns the ID in the text header or `message.message_id`. A pre-commit storage failure exits 1. The recipient's PTY loop processes `queued` messages oldest first. Self-sends start as `manual_only`. A complete write of the body or fetch notice changes the row to `sent` before Enter. A partial or uncertain write moves it to `manual_only`. See [Director previews](#director-previews).
-
-### `message poll`
-
-`cafleet message poll MEMBER_ID [--json]` consumes all incoming `queued` and `manual_only` records in one transaction, newest first. Each returned row shows `status_state=completed` and is absent from subsequent polls, including concurrent polls. An empty inbox prints `[]` or `No messages found.`, exit 0. Unknown or inactive member gives `Member ID not found`, exit 1. A pre-commit failure consumes nothing. Recover lost output after commit by known ID with `message show`.
+`cafleet message send --from-member-id ID --to-member-id ID (TEXT | --file PATH) [--json]` persists one delivery and returns the ID in the text header or `message.message_id`. A pre-commit storage failure exits 1. Every send starts `queued`, including self-sends. The recipient's PTY loop processes queued messages oldest first. A complete write of the body or fetch notice changes the row to `sent` before Enter. A partial or uncertain write moves it to `uncertain` and disarms Enter and future delivery attempts for that row. See [Director previews](#director-previews).
 
 ### `message show`
 
-`cafleet message show MESSAGE_ID [--json]` returns the full record, including consumed messages, without changing it.
+`cafleet message show MESSAGE_ID [--json]` reads a record by ID without changing it. JSON includes the exact stored body and PTY write state. The text envelope truncates the body to 200 scalars.
 
 ## Push notifications
 
@@ -166,7 +136,7 @@ The first form carries the complete rendered body. Newlines display as `⏎`, ta
 
 ### Director previews
 
-The [launched](#launch) Director checks for pending messages oldest first every 250 ms while bound, even with no active members. Supported versions use the profile selected at launch. Direct sessions and unverified versions use manual polling. Check `cafleet doctor` for delivery state, then follow [Director wake](director.md#director-wake).
+The [launched](#launch) Director checks for pending messages oldest first every 250 ms while bound, even with no active members. Check `cafleet doctor` for delivery state, then follow [Director wake](director.md#director-wake).
 
 ### Automatic submission
 
@@ -284,7 +254,7 @@ For request-bound decisions use [permission respond](#permission-respond).
 
 Writers share one lock per concrete pane; capture is read-only, and human input is independent.
 
-A multiplexer process failure names the backend and the full argv joined by spaces: `<backend> binary not found: <cause>`, `<backend> command was not started: <cause>: <argv>`, `<backend> command timed out at the pane input deadline: <argv>`, or `<backend> command failed: <argv>` followed by a `stderr: <stderr>` line. Multiplexer calls for caller discovery in `fleet create`, the `multiplexer` and `multiplexer.caller_pane` doctor rows, and `member capture` have no deadline. Other calls use the operation's deadline.
+A multiplexer process failure names the backend and the full argv joined by spaces: `<backend> binary not found: <cause>`, `<backend> command was not started: <cause>: <argv>`, `<backend> command timed out at the pane input deadline: <argv>`, or `<backend> command failed: <argv>` followed by a `stderr: <stderr>` line. Multiplexer calls for launch discovery, recorded pane verification before fleet registration, the `multiplexer` and `multiplexer.caller_pane` doctor rows, and `member capture` have no deadline. Other calls use the operation's deadline.
 
 Keys accept printable ASCII U+0021–U+007E, `Space`, `Escape`, `Enter`, `Tab`, `Backspace`, arrows, `F1`–`F12`, `Ctrl+a`–`Ctrl+z` and `Shift+Tab`. Printable case is preserved; names and modifiers are case-insensitive, control letters canonicalize lowercase.
 
@@ -399,7 +369,7 @@ A wrong-kind answer is a zero-byte `rejected` response (exit 1): `choice answers
 
 `cafleet setup [--coding-agent AGENT...]` initializes the version's database, then installs embedded skills, presets and extensions offline in registry order. Each repeatable `--coding-agent` takes one or more names. Setup installs each selected backend once, defaulting to all. The first failure exits 1: `failed to install skills into <skills_dir>: <error>`, `failed to install preset into <target>: <error>`, `failed to install extension into <target>: <error>` or a config-path error.
 
-Setup installs Codex `<codex home>/rules/cafleet.rules`, allowing every `cafleet` command; the OpenCode `cafleet` and `cafleet-ask` presets (shell rules for member `message send`, `message poll` and `message show`, `"cafleet": "deny"` tool permission) and plugin `<preset base>/plugins/cafleet.ts` with its `cafleet.executable` record. The plugin runs the CAFleet executable named in that record. Setup runs no backend command. Claude prints a skills line, Codex adds a preset line, and OpenCode prints preset and extension lines.
+Setup installs Codex `<codex home>/rules/cafleet.rules`, allowing the individual broker verb prefixes; the OpenCode `cafleet` and `cafleet-ask` presets (shell rules for member `message send` and `message show`, `"cafleet": "deny"` tool permission) and plugin `<preset base>/plugins/cafleet.ts` with its `cafleet.executable` record. The plugin runs the CAFleet executable named in that record. Setup runs no backend command. Claude prints a skills line, Codex adds a preset line, and OpenCode prints preset and extension lines.
 
 `cafleet doctor [--json]` runs every check, printing `<status> <name>: <detail>` rows or a JSON array of `name,status,detail` objects. Statuses are `ok`, `info`, `warn` and `error`; any `error` makes doctor exit 1 with `Error: doctor found errors` after printing.
 
@@ -416,7 +386,7 @@ When `database` is `ok`, one `member.<member_id>.runtime` row follows per active
 
 `<hint>` is ``inspect with `cafleet member show <member_id> --json`; if it does not recover, run `cafleet member delete <member_id>` and create a replacement member``. When the caller supplied `--database-url`, including an explicit default URL, both commands include that option with its value quoted as one shell argument.
 
-Each runtime row has a `member.<member_id>.geometry` row from the same probe. Each active fleet has a `fleet.<fleet_id>.director.delivery` row. Manual polling gives only `info` with the poll command. Otherwise delivery is `ok` when ready, `info` when held and `warn` when unavailable or missing a fresh sample, followed by `fleet.<fleet_id>.director.geometry`.
+Each runtime row has a `member.<member_id>.geometry` row from the same probe. Each active fleet has a `fleet.<fleet_id>.director.delivery` row. Delivery is `ok` when ready, `info` when held and `warn` for an unavailable, missing or stale sample or a missing or dead binding. A live binding also reports `fleet.<fleet_id>.director.geometry`. Follow [Missing replies](https://www.himkt.dev/cafleet/concepts/members#missing-replies) for the reported cause.
 
 Geometry detail starts with `run=<run_id>` for members or `director=<member_id>` for Directors.
 
@@ -426,7 +396,7 @@ Geometry detail starts with `run=<run_id>` for members or `director=<member_id>`
 | Below minimum | `warn` | `rows=<r> columns=<c> below the <backend> minimum <min_rows>x<min_columns>; previews shorten or hold until the pane grows`. Directors use `Director previews`. |
 | Otherwise | `ok` | `rows=<r> columns=<c>` |
 
-`multiplexer` reports `ok` `<backend> server=<server>`; the following `multiplexer.caller_pane` reports the [`fleet create` pane verification without `--pane`](#fleet-commands).
+`multiplexer` reports `ok` `<backend> server=<server>`; the following `multiplexer.caller_pane` reports the caller's pane verification for [launch](#launch).
 
 | Situation | `multiplexer` | `multiplexer.caller_pane` |
 |---|---|---|

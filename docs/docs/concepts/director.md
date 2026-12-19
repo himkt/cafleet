@@ -1,30 +1,28 @@
 # Director sessions
 
-Use `cafleet launch` for a Director that can receive automatic message previews. It opens your native agent in a pseudo-terminal (PTY), preserving its current directory, configuration and permissions. CAFleet forwards your keystrokes, mouse input and terminal resizes. The same process watches the chat editor and sends previews through that PTY. The multiplexer provides the pane and the layout for the fleet.
-
-If your native agent is already open, it can register a fleet directly and read replies with [manual polling](#manual-polling).
+`cafleet launch` runs a command in a pseudo-terminal (PTY) and forwards your input, terminal size changes and the command's output. In an interactive terminal, use `cafleet launch -- bash` to start a shell or `cafleet launch -- codex resume` to open Codex's session picker. The command receives your arguments as supplied and owns their interpretation.
 
 ## Launch and register
 
 1. Open an interactive shell in tmux or herdr in your project directory.
-2. Run `cafleet launch [--database-url URL] -- AGENT [ARGS...]`. Use the same [database](storage.md#backend) for setup and every command in this session.
-3. When you want a fleet, ask the launched agent to run `cafleet fleet create --name example --coding-agent AGENT` with its actual backend. Record the returned fleet and Director IDs.
+2. Run `cafleet launch [--database-url URL] -- COMMAND [ARG...]` with one of the Director frontends below. Use the same [database](storage.md#backend) for setup and registration.
+3. Ask the launched agent to run `cafleet fleet create --name example --coding-agent AGENT` with its actual backend. Record the returned fleet and Director IDs.
 
-| Arguments after `--` | Native session |
+| Command after `--` | Director frontend |
 |---|---|
-| <code>claude [--model MODEL] [--continue &#124; --resume SESSION_ID]</code> | Interactive Claude Code |
-| <code>codex [resume (--last &#124; SESSION_ID)] [--model MODEL]</code> | Codex with `--no-daemon` |
-| <code>opencode [--model PROVIDER/MODEL] [--continue &#124; --session SESSION_ID]</code> | OpenCode 2.2.0 or later in `mini --standalone` with the default agent |
+| `claude` | Claude Code with its configured defaults. Use exactly the command shown for a Director. |
+| `codex --no-daemon` | Codex with session-local tools. You can append native arguments, for example `resume --last`. |
+| `opencode mini --standalone` | OpenCode with a private server for CAFleet's goal plugin. You can append native arguments. |
 
-Use standalone OpenCode because its shared background service passes no client environment to plugins.
+CAFleet verifies the exact native version declared by the installed release's bundled `director_pty` capability. An invalid pane, unavailable explicit database, failed version probe or unsupported version stops Director startup with a diagnostic.
 
-Use separate tokens and specify each option at most once. For example, `cafleet launch -- codex resume --last` resumes the last native session. Enter prompts in the native editor after startup.
+A command outside the table, such as `claude -p`, a path or a wrapper script, uses the terminal relay alone. This mode opens no fleet database, performs no native version probe and supports no fleet registration or automatic previews. A Director frontend also runs relay-only with a diagnostic when you launch it outside a multiplexer or when the default database is absent.
 
 For a separate database, run these commands in your shell.
 
 ```bash
 cafleet setup --database-url sqlite:////tmp/director-example.db
-cafleet launch --database-url sqlite:////tmp/director-example.db -- codex
+cafleet launch --database-url sqlite:////tmp/director-example.db -- codex --no-daemon
 ```
 
 Then ask Codex to run the following command with its shell tool.
@@ -37,20 +35,12 @@ Each launch can host one active fleet at a time. If registration fails, check th
 
 ## Automatic submission
 
-After registration, a Director matching the bundled profile's frontend and exact version checks its inbox every 250 ms, even after the last member exits.
+After registration, the Director checks its inbox every 250 ms, even after the last member exits.
 
 Directors and members stage the oldest queued message in a verified empty chat editor as a [body or fetch notice](members.md#pane-size). The message becomes `sent` as soon as the complete text is written, before Enter.
 
-CAFleet presses Enter only for the unchanged text it wrote after one second with stable text, cursor and geometry. Dialogs, resizing and mouse motion restart the wait. Editing or manually submitting the draft cancels automatic submission. If the first Enter wrote zero bytes, CAFleet retries once after another quiet second. Inspect and submit or clear any retained draft before the next message can arrive.
+CAFleet presses Enter only for the unchanged text it wrote after one second with stable text, cursor and geometry. Dialogs, resizing and mouse motion restart the wait. Editing or manually submitting the draft cancels automatic submission. If the first Enter wrote zero bytes, CAFleet retries once after another quiet second. Follow [Missing replies](members.md#missing-replies) for held, uncertain or unavailable delivery.
 
-## Manual polling
+## Session exit
 
-Run `cafleet doctor` to check the active fleet's Director delivery and geometry. Use manual polling in a direct session, on a version without automatic previews or whenever delivery is held or uncertain. With Director ID 42 and the example database, run the following command.
-
-```bash
-cafleet message poll 42 --json --database-url sqlite:////tmp/director-example.db
-```
-
-Poll while the recipient is active. It consumes `queued` and `manual_only` messages newest first. Recover a `sent` message with `cafleet message show MESSAGE_ID --json` on the same database. See [Receive results](../mixed-backend-team.md#receive-results) for the Director's review procedure.
-
-Exiting the Director leaves members and the inbox intact. Keep the original IDs for polling, member commands and [teardown](members.md#teardown). A fresh launch receives automatic previews only for a fleet it creates. If forced termination leaves the outer shell in raw mode, run `stty sane` there.
+Exiting the Director leaves members and stored messages intact. Keep the original IDs and database for [message lookup](members.md#missing-replies), member commands and [teardown](members.md#teardown). A fresh launch receives previews for the fleet it registers. If forced termination leaves the outer shell in raw mode, run `stty sane` there.

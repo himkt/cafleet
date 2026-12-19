@@ -25,17 +25,6 @@ pub(crate) fn format_message(message: &MessageRecord) -> String {
     format!("{header}\n{body}")
 }
 
-pub(crate) fn format_messages(messages: &[MessageRecord]) -> String {
-    if messages.is_empty() {
-        return "No messages found.".into();
-    }
-    messages
-        .iter()
-        .map(format_message)
-        .collect::<Vec<_>>()
-        .join("\n\n")
-}
-
 pub(crate) fn format_message_sent(message: &MessageRecord) -> String {
     format!("Message sent.\n{}", format_message(message))
 }
@@ -500,14 +489,14 @@ mod tests {
             from_member_id: 2,
             to_member_id: 3,
             created_at: "created".into(),
-            status_timestamp: "acked".into(),
-            status: MessageStatus::Completed,
+            status_timestamp: "written".into(),
+            status: MessageStatus::Sent,
             text: format!("{}🙂a\nnext", "界".repeat(TEXT_BODY_LIMIT - 1)),
         };
         assert_eq!(
             format_message(&message),
             format!(
-                "[5 | from:2 | acked]\n{}🙂…",
+                "[5 | from:2 | written]\n{}🙂…",
                 "界".repeat(TEXT_BODY_LIMIT - 1)
             )
         );
@@ -518,12 +507,7 @@ mod tests {
         message.text = "界".repeat(TEXT_BODY_LIMIT);
         assert_eq!(
             format_message(&message),
-            format!("[5 | from:2 | acked]\n{}", message.text)
-        );
-        assert_eq!(format_messages(&[]), "No messages found.");
-        assert_eq!(
-            format_messages(&[message.clone(), message.clone()]),
-            format!("{0}\n\n{0}", format_message(&message))
+            format!("[5 | from:2 | written]\n{}", message.text)
         );
     }
 
@@ -555,7 +539,6 @@ mod tests {
             member,
             last_sent: None,
             last_recv: None,
-            last_consumed: None,
             idle: None,
         };
         assert_eq!(format_member_list(&[]), "0 members.");
@@ -627,7 +610,6 @@ mod tests {
                 },
                 last_sent: None,
                 last_recv: None,
-                last_consumed: None,
                 idle: Some(idle),
             }
         }

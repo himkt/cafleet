@@ -58,7 +58,7 @@ pub(crate) fn input_operation(row: &crate::broker::runtime::InputOperation) -> V
 pub(crate) fn member_activity(row: &MemberActivity) -> Value {
     json!({"member_id":row.member.member_id,"name":row.member.name,
         "kind":row.member.kind.as_str(),"placement":placement(&row.member.placement),
-        "last_sent":row.last_sent,"last_recv":row.last_recv,"last_consumed":row.last_consumed,"idle":row.idle})
+        "last_sent":row.last_sent,"last_recv":row.last_recv,"idle":row.idle})
 }
 
 #[cfg(test)]
@@ -157,8 +157,7 @@ mod tests {
         for (status, stored) in [
             (MessageStatus::Queued, "queued"),
             (MessageStatus::Sent, "sent"),
-            (MessageStatus::ManualOnly, "manual_only"),
-            (MessageStatus::Completed, "completed"),
+            (MessageStatus::Uncertain, "uncertain"),
         ] {
             let row = MessageRecord {
                 status,
@@ -363,7 +362,7 @@ mod tests {
         }
 
         #[test]
-        fn member_activity_names_the_latest_consumption_last_consumed_before_idle() {
+        fn member_activity_orders_send_and_receive_before_idle() {
             let activity = crate::broker::MemberActivity {
                 member: crate::broker::MemberRecord {
                     member_id: 4,
@@ -378,7 +377,6 @@ mod tests {
                 },
                 last_sent: None,
                 last_recv: Some("2026-11-13T00:00:01+00:00".into()),
-                last_consumed: Some("2026-11-13T00:00:02+00:00".into()),
                 idle: Some(3),
             };
             let value = crate::output::json::member_activity(&activity);
@@ -391,11 +389,9 @@ mod tests {
                     "placement",
                     "last_sent",
                     "last_recv",
-                    "last_consumed",
                     "idle",
                 ],
             );
-            assert_eq!(value["last_consumed"], "2026-11-13T00:00:02+00:00");
         }
 
         #[test]

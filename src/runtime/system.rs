@@ -52,6 +52,52 @@ fn is_executable_file(candidate: &Path) -> bool {
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
+pub(super) fn resolve_launch_executable(command: &str, cwd: &Path) -> super::Result<PathBuf> {
+    if command.contains('/') {
+        let path = cwd.join(command);
+        launch_execute_access(&path).map_err(|cause| {
+            super::error(format!("cannot resolve executable {command:?}: {cause}"))
+        })?;
+        return Ok(path);
+    }
+    let mut denied = None;
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let candidate = cwd.join(dir).join(command);
+            match launch_execute_access(&candidate) {
+                Ok(()) => return Ok(candidate),
+                Err(cause) => match cause.kind() {
+                    io::ErrorKind::NotFound
+                    | io::ErrorKind::NotADirectory
+                    | io::ErrorKind::InvalidInput => {}
+                    io::ErrorKind::PermissionDenied => {
+                        denied.get_or_insert(cause);
+                    }
+                    _ => {
+                        return Err(super::error(format!(
+                            "cannot access executable {candidate:?}: {cause}"
+                        )));
+                    }
+                },
+            }
+        }
+    }
+    Err(match denied {
+        Some(cause) => super::error(format!("cannot execute {command:?} from PATH: {cause}")),
+        None => super::error(format!("executable {command:?} not found on PATH")),
+    })
+}
+
+fn launch_execute_access(path: &Path) -> io::Result<()> {
+    if !path.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    nix::unistd::access(path, nix::unistd::AccessFlags::X_OK).map_err(io::Error::from)
+}
+
 pub(crate) struct SystemRunner;
 
 impl CommandRunner for SystemRunner {
@@ -494,6 +540,73 @@ mod tests {
     use nix::sys::wait::waitpid;
     use nix::unistd::Pid;
     use tempfile::TempDir;
+
+    #[test]
+    #[ignore = "owned launch resolution subprocess entry"]
+    fn launch_path_child() {
+        let cwd = std::env::current_dir().unwrap();
+        match resolve_launch_executable("launch-path-candidate", &cwd) {
+            Ok(path) => println!("selected={}", path.display()),
+            Err(cause) => {
+                eprintln!("{cause}");
+                std::process::exit(cause.exit_code());
+            }
+        }
+    }
+
+    fn launch_path_search(include_runnable: bool) -> std::process::Output {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let access_denied = dir.path().join("access-denied");
+        let runnable = dir.path().join("runnable");
+        for entry in [&access_denied, &runnable] {
+            std::fs::create_dir(entry).unwrap();
+        }
+        let mode = if nix::unistd::geteuid().is_root() {
+            0o640
+        } else {
+            0o641
+        };
+        for (entry, mode) in [(&access_denied, mode), (&runnable, 0o755)] {
+            let command = entry.join("launch-path-candidate");
+            std::fs::write(&command, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&command, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let mut entries = vec![access_denied];
+        if include_runnable {
+            entries.push(runnable);
+        }
+        crate::cli::test_support::run_test_child(
+            Command::new(std::env::current_exe().unwrap())
+                .current_dir(dir.path())
+                .env("PATH", std::env::join_paths(entries).unwrap()),
+            test_path!(launch_path_child),
+        )
+    }
+
+    #[test]
+    fn launch_path_search_continues_past_a_file_the_caller_cannot_execute() {
+        let output = launch_path_search(true);
+        assert!(output.status.success(), "{:?}", output);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let selected = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("selected="))
+            .unwrap();
+        assert!(
+            Path::new(selected).ends_with("runnable/launch-path-candidate"),
+            "{stdout}"
+        );
+    }
+
+    #[test]
+    fn launch_path_search_reports_permission_denied_when_its_only_match_is_inaccessible() {
+        let output = launch_path_search(false);
+        assert_eq!(output.status.code(), Some(1), "{:?}", output);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("Permission denied"), "{stderr}");
+    }
 
     #[test]
     fn native_executable_resolution_uses_the_first_absolute_path_entry_as_found() {

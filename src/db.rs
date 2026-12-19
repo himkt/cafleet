@@ -41,14 +41,31 @@ pub(crate) fn connect_read_only(database_url: &str) -> Result<Connection, Caflee
     connect_with_flags(database_url, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
 }
 
+pub(crate) fn database_exists(database_url: &str) -> Result<bool, CafleetError> {
+    let path = database_path(database_url)?;
+    std::path::Path::new(path)
+        .try_exists()
+        .map_err(|cause| CafleetError::App(format!("cannot inspect database at '{path}': {cause}")))
+}
+
+pub(crate) fn invocation_connection(
+    database_url: &str,
+    deadline: Deadline,
+) -> Result<Connection, CafleetError> {
+    let missing_database = || CafleetError::App("no cafleet database; run 'cafleet setup'".into());
+    classify_existing_schema(database_url, deadline).require_current()?;
+    let mut conn = open_existing(database_url, false)?.ok_or_else(missing_database)?;
+    with_database_budget(&mut conn, deadline, |conn| {
+        classify_selected_schema(conn, database_url).require_current()
+    })?;
+    Ok(conn)
+}
+
 pub(crate) fn open_existing(
     database_url: &str,
     read_only: bool,
 ) -> Result<Option<Connection>, CafleetError> {
-    let path = database_path(database_url)?;
-    if !std::path::Path::new(path).try_exists().map_err(|cause| {
-        CafleetError::App(format!("cannot inspect database at '{path}': {cause}"))
-    })? {
+    if !database_exists(database_url)? {
         return Ok(None);
     }
     let conn = if read_only {
@@ -100,7 +117,7 @@ pub(crate) fn initialize(conn: &mut Connection, database_url: &str) -> Result<()
     tx.commit().map_err(failed)
 }
 
-pub(crate) const APPLICATION_ID: i64 = 1128351298;
+pub(crate) const APPLICATION_ID: i64 = 1128351299;
 
 #[derive(Debug)]
 pub(crate) enum SchemaState {
@@ -996,8 +1013,8 @@ mod tests {
                  INSERT INTO messages(message_id, from_member_id, to_member_id, created_at, status_state, status_timestamp, text) VALUES
                     (7, 1, 2, 'created-7', 'queued', 'created-7', 'pending unicode 世界'),
                     (8, 1, 2, 'created-8', 'sent', 'status-8', 'sent'),
-                    (9, 2, 1, 'created-9', 'completed', 'status-9', 'completed'),
-                    (10, 1, 1, 'created-10', 'manual_only', 'created-10', 'self-send');"
+                    (9, 2, 1, 'created-9', 'uncertain', 'status-9', 'uncertain'),
+                    (10, 1, 1, 'created-10', 'queued', 'created-10', 'self-send');"
             ).unwrap();
         require_current(&conn).unwrap();
         let before = table_snapshot(&conn, |_| true);
@@ -1010,7 +1027,7 @@ mod tests {
 
     #[test]
     fn initialization_records_the_identity_and_version() {
-        assert_eq!(APPLICATION_ID, 1128351298);
+        assert_eq!(APPLICATION_ID, 1128351299);
         let conn = initialized_memory_conn();
         assert_eq!(
             conn.query_row("PRAGMA application_id", [], |row| row.get::<_, i64>(0))
@@ -1030,10 +1047,35 @@ mod tests {
     }
 
     #[test]
+    fn message_indexes_support_received_activity_and_queued_order() {
+        let conn = initialized_memory_conn();
+        for (name, expected) in [
+            (
+                "idx_messages_to_member_created_at",
+                &["to_member_id", "created_at"][..],
+            ),
+            (
+                "idx_messages_queued_head",
+                &["to_member_id", "created_at", "message_id"][..],
+            ),
+        ] {
+            let mut stmt = conn
+                .prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")
+                .unwrap();
+            let columns = stmt
+                .query_map([name], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(columns, expected, "{name}");
+        }
+    }
+
+    #[test]
     fn incompatible_files_are_left_byte_identical() {
         for (name, damage) in [
             ("cafleet_v8.db", "PRAGMA application_id=1128351288"),
-            ("same_version.db", "PRAGMA application_id=1128351297"),
+            ("same_version.db", "PRAGMA application_id=1128351298"),
             (
                 "cafleet_0.0.0.db",
                 "UPDATE cafleet_database SET cafleet_version='0.0.0'",

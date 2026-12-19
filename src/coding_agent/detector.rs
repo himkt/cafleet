@@ -4673,15 +4673,15 @@ mod tests {
 
         #[test]
         fn opencode_warmed_editor_rejects_a_hard_split_despite_a_valid_status_change() {
-            let fixture = "opencode-2.3.0-director-preview-after-turn-tmux-120-1";
+            let fixture = "opencode-2.4.5-director-preview-after-turn-tmux-120-1";
             let screen = replay_as_captured(
                 fixture,
                 |rows| {
-                    rows[35] = "┃ check the test results".into();
-                    rows[36] = "┃ before the handoff".into();
-                    rows[38] = rows[38].replacen("Build", "Plan ", 1);
+                    rows[15] = "┃ check the test results".into();
+                    rows[16] = "┃ before the handoff".into();
+                    rows[18] = rows[18].replacen("Build", "Plan ", 1);
                 },
-                Some((36, 20)),
+                Some((16, 20)),
             );
             let result = observe(
                 CodingAgent::Opencode,
@@ -4689,7 +4689,7 @@ mod tests {
                 Some("check the test results before the handoff"),
             );
             assert_eq!(result.kind, ObservationKind::ComposerText);
-            assert_eq!(result.region, editable(35, 37));
+            assert_eq!(result.region, editable(15, 17));
             assert_eq!(result.comparison, Some(CompareOutcome::Contradicts));
         }
 

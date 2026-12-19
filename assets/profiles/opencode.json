@@ -337,7 +337,7 @@
           "opencode-2.3.0-director-plain-380-tmux-80-1",
           "opencode-2.3.0-director-wrap-herdr-120-1",
           "opencode-2.3.0-director-wrap-tmux-120-1",
-          "opencode-2.3.0-director-preview-after-turn-tmux-120-1",
+          "opencode-2.4.5-director-preview-after-turn-tmux-120-1",
           "opencode-2.3.0-director-preview-after-turn-herdr-120-1"
         ]
       }
@@ -716,7 +716,7 @@
           "opencode-2.3.0-director-plain-380-tmux-80-1",
           "opencode-2.3.0-director-wrap-herdr-120-1",
           "opencode-2.3.0-director-wrap-tmux-120-1",
-          "opencode-2.3.0-director-preview-after-turn-tmux-120-1",
+          "opencode-2.4.5-director-preview-after-turn-tmux-120-1",
           "opencode-2.3.0-director-preview-after-turn-herdr-120-1",
           "opencode-2.4.5-composer-259-herdr-director-draft-119",
           "opencode-2.4.5-composer-259-herdr-director-warm-119",
@@ -26941,129 +26941,99 @@
       },
       "painted_cols": 80
     },
-    "opencode-2.3.0-director-preview-after-turn-tmux-120-1": {
-      "native_version": "2.3.0",
+    "opencode-2.4.5-director-preview-after-turn-tmux-120-1": {
+      "native_version": "2.4.5",
       "composer_evidence": [
         {
           "operation": "prompt",
           "multiplexer": "tmux",
           "kind": "unsubmitted_literal",
-          "expected_literal": "[cafleet msg 101 from 2 2026-11-23T12:36:00.123456+00:00] Please review the updated parser change in src/parser.rs and reply with your findings when you are done. [cafleet] Resume your work if something was still running."
+          "expected_literal": "[cafleet #101 from #2] resume your work if something was running | body: Please review the updated parser change in src/parser.rs and reply with your findings when you are done."
         }
       ],
       "rows": 39,
       "cols": 120,
       "alternate_screen": false,
       "screen_seq": 1,
-      "cursor_row": 36,
-      "cursor_col": 108,
+      "cursor_row": 16,
+      "cursor_col": 63,
       "lines": [
-        "polled: none                  ",
-        "polled: none                  ",
-        "polled: none                  ",
-        "polled: none                  ",
-        "polled: none                  ",
-        "polled: none                  ",
-        "polled: none                  ",
-        "polled: none                  ",
         "",
-        "› [cafleet msg 15 from 2 2026-11-23T12:28:34.730431+00:00] probe long body 15                                           ",
-        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-        "bbbbb [cafleet] Resume your work if something was still running.                                                        ",
+        "▪ oc mini v2.4.5 · /private/tmp/cfpla_l23p_",
         "",
-        "polled: 15                    ",
+        "› [cafleet #1 from #1] resume your work if something was running | body: Reply only ACK",
         "",
-        "› [cafleet msg 16 from 2 2026-11-23T12:28:37.750076+00:00] Body is 265 characters; run cafleet message poll 1 --json to ",
-        "read it. [cafleet] Resume your work if something was still running.                                                     ",
+        "ACK",
         "",
-        "polled: 16                    ",
+        "Build · GPT-6 Luna · 782ms",
         "",
-        "› [cafleet msg 17 from 2 2026-11-23T12:28:44.779324+00:00] settle race probe [cafleet] Resume your work if something was",
-        "still running.                ",
+        "› [cafleet #2 from #1] resume your work if something was running | fetch: cafleet message show 2 --json",
         "",
-        "polled: 17                    ",
+        "FETCH",
         "",
-        "› Run exactly this shell command: touch /tmp/cfp25/opencode-tmux-perm-probe                                             ",
+        "Build · GPT-6 Luna · 5.1s",
         "",
-        "Step interrupted              ",
+        "┃ [cafleet #101 from #2] resume your work if something was running | body: Please review the updated parser change in",
+        "┃ src/parser.rs and reply with your findings when you are done.",
         "",
-        "› [cafleet msg 18 from 2 2026-11-23T12:29:30.065232+00:00] interaction hold probe [cafleet] Resume your work if         ",
-        "something was still running.  ",
+        "Build · GPT-6 Luna · 8.4K (1%) · OpenCode Go · ctrl+p menu",
         "",
-        "polled: 18                    ",
-        "                                                                                                                        ",
-        "┃ [cafleet msg 101 from 2 2026-11-23T12:36:00.123456+00:00] Please review the updated parser change in src/parser.rs    ",
-        "┃ and reply with your findings when you are done. [cafleet] Resume your work if something was still running.            ",
-        "                                                                                                                        ",
-        "Build · GPT-6 Luna [medium] · 13.2K (1%) · OpenCode Go · ctrl+p menu                                                    "
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        ""
       ],
       "masked_rows": [],
       "cell_styles": [
         {
-          "row": 0,
+          "row": 1,
           "start_col": 0,
-          "end_col": 12,
+          "end_col": 9,
           "faint": false,
           "foreground": {
             "kind": "indexed",
-            "index": 255
+            "index": 15
           }
         },
         {
           "row": 1,
-          "start_col": 0,
-          "end_col": 12,
+          "start_col": 9,
+          "end_col": 43,
           "faint": false,
           "foreground": {
             "kind": "indexed",
-            "index": 255
-          }
-        },
-        {
-          "row": 2,
-          "start_col": 0,
-          "end_col": 12,
-          "faint": false,
-          "foreground": {
-            "kind": "indexed",
-            "index": 255
+            "index": 8
           }
         },
         {
           "row": 3,
           "start_col": 0,
-          "end_col": 12,
+          "end_col": 87,
           "faint": false,
           "foreground": {
             "kind": "indexed",
-            "index": 255
-          }
-        },
-        {
-          "row": 4,
-          "start_col": 0,
-          "end_col": 12,
-          "faint": false,
-          "foreground": {
-            "kind": "indexed",
-            "index": 255
+            "index": 15
           }
         },
         {
           "row": 5,
           "start_col": 0,
-          "end_col": 12,
-          "faint": false,
-          "foreground": {
-            "kind": "indexed",
-            "index": 255
-          }
-        },
-        {
-          "row": 6,
-          "start_col": 0,
-          "end_col": 12,
+          "end_col": 3,
           "faint": false,
           "foreground": {
             "kind": "indexed",
@@ -27073,37 +27043,37 @@
         {
           "row": 7,
           "start_col": 0,
-          "end_col": 12,
+          "end_col": 5,
           "faint": false,
           "foreground": {
             "kind": "indexed",
-            "index": 255
+            "index": 15
+          }
+        },
+        {
+          "row": 7,
+          "start_col": 5,
+          "end_col": 26,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 8
           }
         },
         {
           "row": 9,
           "start_col": 0,
-          "end_col": 77,
+          "end_col": 103,
           "faint": false,
           "foreground": {
             "kind": "indexed",
-            "index": 255
-          }
-        },
-        {
-          "row": 10,
-          "start_col": 0,
-          "end_col": 120,
-          "faint": false,
-          "foreground": {
-            "kind": "indexed",
-            "index": 255
+            "index": 15
           }
         },
         {
           "row": 11,
           "start_col": 0,
-          "end_col": 120,
+          "end_col": 5,
           "faint": false,
           "foreground": {
             "kind": "indexed",
@@ -27111,151 +27081,65 @@
           }
         },
         {
-          "row": 12,
+          "row": 13,
           "start_col": 0,
-          "end_col": 64,
+          "end_col": 5,
           "faint": false,
           "foreground": {
             "kind": "indexed",
-            "index": 255
+            "index": 15
           }
         },
         {
-          "row": 14,
-          "start_col": 0,
-          "end_col": 10,
+          "row": 13,
+          "start_col": 5,
+          "end_col": 25,
           "faint": false,
           "foreground": {
             "kind": "indexed",
-            "index": 255
+            "index": 8
+          }
+        },
+        {
+          "row": 15,
+          "start_col": 0,
+          "end_col": 1,
+          "faint": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 118,
+            "g": 153,
+            "b": 254
+          }
+        },
+        {
+          "row": 15,
+          "start_col": 1,
+          "end_col": 117,
+          "faint": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
           }
         },
         {
           "row": 16,
           "start_col": 0,
-          "end_col": 119,
-          "faint": false,
-          "foreground": {
-            "kind": "indexed",
-            "index": 255
-          }
-        },
-        {
-          "row": 17,
-          "start_col": 0,
-          "end_col": 67,
-          "faint": false,
-          "foreground": {
-            "kind": "indexed",
-            "index": 255
-          }
-        },
-        {
-          "row": 19,
-          "start_col": 0,
-          "end_col": 10,
-          "faint": false,
-          "foreground": {
-            "kind": "indexed",
-            "index": 255
-          }
-        },
-        {
-          "row": 21,
-          "start_col": 0,
-          "end_col": 120,
-          "faint": false,
-          "foreground": {
-            "kind": "indexed",
-            "index": 255
-          }
-        },
-        {
-          "row": 22,
-          "start_col": 0,
-          "end_col": 14,
-          "faint": false,
-          "foreground": {
-            "kind": "indexed",
-            "index": 255
-          }
-        },
-        {
-          "row": 24,
-          "start_col": 0,
-          "end_col": 10,
-          "faint": false,
-          "foreground": {
-            "kind": "indexed",
-            "index": 255
-          }
-        },
-        {
-          "row": 26,
-          "start_col": 0,
-          "end_col": 75,
-          "faint": false,
-          "foreground": {
-            "kind": "indexed",
-            "index": 255
-          }
-        },
-        {
-          "row": 28,
-          "start_col": 0,
-          "end_col": 16,
-          "faint": false,
-          "foreground": {
-            "kind": "indexed",
-            "index": 167
-          }
-        },
-        {
-          "row": 30,
-          "start_col": 0,
-          "end_col": 111,
-          "faint": false,
-          "foreground": {
-            "kind": "indexed",
-            "index": 255
-          }
-        },
-        {
-          "row": 31,
-          "start_col": 0,
-          "end_col": 28,
-          "faint": false,
-          "foreground": {
-            "kind": "indexed",
-            "index": 255
-          }
-        },
-        {
-          "row": 33,
-          "start_col": 0,
-          "end_col": 10,
-          "faint": false,
-          "foreground": {
-            "kind": "indexed",
-            "index": 255
-          }
-        },
-        {
-          "row": 35,
-          "start_col": 0,
           "end_col": 1,
           "faint": false,
           "foreground": {
             "kind": "rgb",
-            "r": 92,
-            "g": 156,
-            "b": 245
+            "r": 118,
+            "g": 153,
+            "b": 254
           }
         },
         {
-          "row": 35,
+          "row": 16,
           "start_col": 1,
-          "end_col": 2,
+          "end_col": 63,
           "faint": false,
           "foreground": {
             "kind": "rgb",
@@ -27265,67 +27149,19 @@
           }
         },
         {
-          "row": 35,
-          "start_col": 2,
-          "end_col": 116,
-          "faint": false,
-          "foreground": {
-            "kind": "rgb",
-            "r": 238,
-            "g": 238,
-            "b": 238
-          }
-        },
-        {
-          "row": 36,
-          "start_col": 0,
-          "end_col": 1,
-          "faint": false,
-          "foreground": {
-            "kind": "rgb",
-            "r": 92,
-            "g": 156,
-            "b": 245
-          }
-        },
-        {
-          "row": 36,
-          "start_col": 1,
-          "end_col": 2,
-          "faint": false,
-          "foreground": {
-            "kind": "rgb",
-            "r": 255,
-            "g": 255,
-            "b": 255
-          }
-        },
-        {
-          "row": 36,
-          "start_col": 2,
-          "end_col": 108,
-          "faint": false,
-          "foreground": {
-            "kind": "rgb",
-            "r": 238,
-            "g": 238,
-            "b": 238
-          }
-        },
-        {
-          "row": 38,
+          "row": 18,
           "start_col": 0,
           "end_col": 5,
           "faint": false,
           "foreground": {
             "kind": "rgb",
-            "r": 92,
-            "g": 156,
-            "b": 245
+            "r": 118,
+            "g": 153,
+            "b": 254
           }
         },
         {
-          "row": 38,
+          "row": 18,
           "start_col": 5,
           "end_col": 8,
           "faint": false,
@@ -27337,21 +27173,21 @@
           }
         },
         {
-          "row": 38,
+          "row": 18,
           "start_col": 8,
-          "end_col": 27,
+          "end_col": 18,
           "faint": false,
           "foreground": {
             "kind": "rgb",
-            "r": 238,
-            "g": 238,
-            "b": 238
+            "r": 255,
+            "g": 255,
+            "b": 255
           }
         },
         {
-          "row": 38,
-          "start_col": 27,
-          "end_col": 57,
+          "row": 18,
+          "start_col": 18,
+          "end_col": 47,
           "faint": false,
           "foreground": {
             "kind": "rgb",
@@ -27361,21 +27197,21 @@
           }
         },
         {
-          "row": 38,
-          "start_col": 57,
-          "end_col": 63,
+          "row": 18,
+          "start_col": 47,
+          "end_col": 53,
           "faint": false,
           "foreground": {
             "kind": "rgb",
-            "r": 238,
-            "g": 238,
-            "b": 238
+            "r": 255,
+            "g": 255,
+            "b": 255
           }
         },
         {
-          "row": 38,
-          "start_col": 63,
-          "end_col": 68,
+          "row": 18,
+          "start_col": 53,
+          "end_col": 58,
           "faint": false,
           "foreground": {
             "kind": "rgb",
@@ -27410,11 +27246,11 @@
             {
               "kind": "text",
               "items": [
-                "[cafleet msg 101 from 2 2026-11-23T12:36:00.123456+00:00] Please review the updated parser change in src/parser.rs",
+                "[cafleet #101 from #2] resume your work if something was running | body: Please review the updated parser change in",
                 {
                   "break": true
                 },
-                "and reply with your findings when you are done. [cafleet] Resume your work if something was still running."
+                "src/parser.rs and reply with your findings when you are done."
               ]
             }
           ]

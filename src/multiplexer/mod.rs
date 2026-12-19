@@ -585,7 +585,7 @@ impl MuxBackend {
     }
 }
 
-/// The set caller-environment variables multiplexer detection and `fleet create` read; a
+/// The set caller-environment variables launch and doctor read; a
 /// non-UTF-8 one fails with its name.
 pub(crate) fn caller_env()
 -> Result<std::collections::HashMap<String, String>, crate::error::CafleetError> {
@@ -606,7 +606,7 @@ pub(crate) fn multiplexer_for_server(
     Ok(MuxBackend::parse(backend)?.for_server(server, runner))
 }
 
-/// The caller's server on `backend` when `fleet create` receives no `--mux-server`.
+/// The caller's server on the detected backend.
 pub(crate) fn caller_server(
     backend: MuxBackend,
     env: impl Fn(&str) -> Option<String>,
@@ -634,11 +634,11 @@ pub(crate) fn caller_server(
     }
 }
 
-pub(crate) const DEFAULT_HERDR_SESSION: &str = "default";
+const DEFAULT_HERDR_SESSION: &str = "default";
 
 /// `CommandRunner` passes the process environment to every child, so a stale `TMUX` would
 /// select its server instead of the default one.
-pub(crate) const DEFAULT_TMUX_SOCKET: &[&str] = &[
+const DEFAULT_TMUX_SOCKET: &[&str] = &[
     "env",
     "-u",
     "TMUX",
@@ -649,12 +649,15 @@ pub(crate) const DEFAULT_TMUX_SOCKET: &[&str] = &[
 ];
 
 /// The default tmux server's socket path as `argv` prints it.
-pub(crate) fn tmux_socket_reply(
+fn tmux_socket_reply(
     runner: &dyn CommandRunner,
     argv: &[String],
 ) -> Result<String, MultiplexerError> {
-    let no_server =
-        || MultiplexerError::new("no tmux server found; pass --mux-server <socket path>");
+    let no_server = || {
+        MultiplexerError::new(
+            "no tmux server found; start cafleet launch from the intended Director pane",
+        )
+    };
     let socket = match runner.run(argv) {
         Ok(out) => out.trim().to_owned(),
         Err(RunError::Failed { .. }) => return Err(no_server()),
@@ -1313,9 +1316,9 @@ mod tests {
             runner.respond(response);
             let failure =
                 caller_server(MuxBackend::Tmux, lookup(&[]), runner.as_ref()).unwrap_err();
-            assert_eq!(
-                failure.to_string(),
-                "no tmux server found; pass --mux-server <socket path>"
+            assert!(
+                failure.to_string().contains("no tmux server found"),
+                "{failure}"
             );
             assert_eq!(runner.run_argvs(), vec![default_socket.clone()]);
         }

@@ -33,13 +33,13 @@ Load the matching `assets/profiles/<backend>.json` as data under §6.9. Use its 
 
 The CLI resolves the invocation and synchronously reads or commits broker state. SQLite serializes competing writes. A commit makes the result durable independently of subsequent output or pane I/O. Multiplexer commands discover placement, manage windows and panes, capture output and dispatch explicit keys. Locks coordinate processes that share a database (§6.5).
 
-Each member runner owns its native child PTY, observes it, accepts control requests and checks that member's inbox. A Director started by `cafleet launch` owns a separate PTY and can service its bound inbox independently. Polling acts directly on the database. The native host controls the effect of submitted input and the continuation of its work. Authored submission evidence, message consumption, authorization and native execution are separate observations.
+Each member runner owns its native child PTY, observes it, accepts control requests and checks that member's inbox. A Director started by `cafleet launch` owns a separate PTY and can service its bound inbox independently. The native host controls the effect of submitted input and the continuation of its work. Authored submission evidence, authorization and native execution are separate observations.
 
 ## 5. Shared domain model
 
 ### 5.1 Timestamps
 
-Write UTC timestamps as fixed-width `YYYY-MM-DDTHH:MM:SS.ffffff+00:00` with six fractional digits. Share one reading across a send's creation and status times, a poll's consumed rows, a fleet's creation and Director registration and placement, or a member's registration and placement. Use monotonic time for durations and deadlines.
+Write UTC timestamps as fixed-width `YYYY-MM-DDTHH:MM:SS.ffffff+00:00` with six fractional digits. Share one reading across a send's creation and status times, a fleet's creation and Director registration and placement, or a member's registration and placement. Use monotonic time for durations and deadlines.
 
 Order stored timestamps by their text. For age arithmetic parse the selected value as a valid Gregorian date and time with four-digit year, two-digit components, `-` date separators, `T`, `t` or space before the time, and `:` time separators. Accept seconds 00–60, mapping 60 to 59. An optional decimal point requires one or more ASCII digits. Keep the first nine fractional digits, padding on the right with zeros to nanoseconds. Require `Z`, `z` or a signed `HH:MM` offset (00–23 hours, 00–59 minutes, ASCII sign or U+2212 minus). Subtract the offset to obtain UTC. Reject malformed stored values when parsed.
 
@@ -50,7 +50,7 @@ Order stored timestamps by their text. For age arithmetic parse the selected val
 | Fleet | A database-assigned ID, name, creation time, optional deletion time, root Director and highest allocated window ordinal |
 | Member | A database-assigned ID, fleet, name, description, registration time and status |
 | Placement | One member's registration in a multiplexer and coding-agent backend, with server, session, slot, optional concrete target and creation time |
-| Message | A database-assigned ID, sender, recipient, exact text, creation time, consumption state and timestamp, and private delivery state |
+| Message | A database-assigned ID, sender, recipient, exact text, creation time, PTY write state and its timestamp |
 | Director session | A launch generation with a database and pane identity and at most one fleet binding |
 | Member run | A launch and owner generation with its interactions, events, input operations and diagnostics (§6.9) |
 
@@ -94,15 +94,15 @@ Under the fleet layout lock, choose a slot (§6.5 Slot selection). Require a liv
 
 Deregistration changes an active ordinary member's status to `deregistered` and removes its placement in one transaction. Individual deletion of the root Director fails. §6.3 `member delete` specifies pending deregistration and the locks, revalidation and shutdown required for a concrete pane.
 
-Read the active roster in ascending member ID order. For each member take the maximum sent and received `created_at` separately, and the maximum received `status_timestamp` among completed messages as `last_consumed`. Select the lexicographically greatest non-null value across these fields before parsing it. Without activity, `idle` is null. Otherwise reject an invalid selected timestamp, clamp future activity to zero and truncate elapsed seconds to an integer.
+Read the active roster in ascending member ID order. For each member take the maximum sent and received `created_at` separately. Select the lexicographically greatest non-null value of the two activity fields before parsing it. Without activity, `idle` is null. Otherwise reject an invalid selected timestamp, clamp future activity to zero and truncate elapsed seconds to an integer.
 
 #### Messaging
 
-For each send, begin an immediate transaction. Require an active sender, a live sender fleet, an active destination and then equal fleet IDs, in that order. Insert exact text with `queued` and the timestamps of §5.1. Self-sends start as `manual_only`. Commit before reporting the ID. Each send commits independently. SQLite serializes the inserting transactions, so increasing committed `AUTOINCREMENT` message IDs give commit order.
+For each send, begin an immediate transaction. Require an active sender, a live sender fleet, an active destination and then equal fleet IDs, in that order. Insert exact text with `queued` and the timestamps of §5.1. A self-send follows the same queued delivery path. Commit before reporting the ID. Each send commits independently. SQLite serializes the inserting transactions, so increasing committed `AUTOINCREMENT` message IDs give commit order.
 
-For poll, begin an immediate transaction and require an active member. Select its `queued` and `manual_only` IDs by descending `status_timestamp`, breaking ties by descending `message_id`. In that order, update each still-pending row to `completed` with one shared consumption time and collect the updated records. Commit before returning. Competing polls consume disjoint sets. Show reads one existing message without changing it.
+Show reads one existing message without changing it.
 
-Automatic delivery selects the recipient's oldest `queued` row by `(created_at, message_id)`. §6.9 Recipient PTY delivery defines write outcomes and serialization with manual polling.
+Automatic delivery selects the recipient's oldest `queued` row by `(created_at, message_id)`. §6.9 Recipient PTY delivery defines write outcomes and serialization.
 
 #### Broker errors
 
@@ -115,7 +115,7 @@ Preserve the validation boundary and explicit cause. Missing member/message, ina
 | Command | Purpose | Subject | JSON |
 |---|---|---|---|
 | `setup` | Initialize the version's database and install assets | — | no |
-| `launch -- AGENT [ARGS...]` | Run a native Director in an interactive PTY | — | no |
+| `launch -- COMMAND [ARG...]` | Run a command in an interactive PTY | `COMMAND` | no |
 | `doctor` | Diagnose multiplexer, database and agent assets | — | yes |
 | `fleet create` | Register the calling Director atomically | — | yes |
 | `fleet list` / `fleet show` | Read fleet registry | `FLEET_ID` for show | yes |
@@ -130,14 +130,13 @@ Preserve the validation boundary and explicit cause. Missing member/message, ina
 | `input show` / `input reconcile` | Read / settle a durable input receipt | `INPUT_ID` | yes |
 | `permission inspect` / `permission respond` | Inspect / answer the current native permission request | `INTERACTION_ID` | yes |
 | `message send` | Persist a point-to-point message for the recipient's runner to preview | Sender/recipient flags | yes |
-| `message poll` | Read and consume incoming deliveries | `MEMBER_ID` | yes |
 | `message show` | Read one message | `MESSAGE_ID` | yes |
 
 #### Database selection
 
 The global option `--database-url <url>` selects the SQLite database. Allow one occurrence per level of the command path: after `cafleet`, after a command group such as `fleet`, and after the leaf subcommand. A repeat on one level is a parse error (exit 2). When several levels carry the option, use the deepest level's value. For example, `cafleet --database-url A fleet list --database-url B` selects `B`. When the option is omitted, use `sqlite:///` plus `~/.local/share/cafleet/cafleet_<VERSION>.db` with `<VERSION>` set to the running release version (§7.6).
 
-The default expands HOME once, before any command runs, `setup` and `doctor` included. An unset `HOME` fails with `HOME is not set; cannot derive the default database path` and a `HOME` that is not valid UTF-8 with `HOME is not valid UTF-8; cannot derive the default database path`, both exit 1; an explicit `--database-url` reads no `HOME` for selection. `member create` still reads `HOME` to decide whether `{database_url}` renders `default` (§ Spawn-prompt substitution), after the native version probe and before the placeholder check, failing with the `HOME` errors above. Building or re-validating a runtime event with a Director action also reads `HOME` for the same default database decision, even with an explicit `--database-url` (§6.9 Persistence, notification and read interfaces).
+Commands that use the database derive the default from `HOME` once. `launch` derives it only when attaching a Director candidate (§ `launch`). An unset `HOME` fails with `HOME is not set; cannot derive the default database path` and a `HOME` that is not valid UTF-8 with `HOME is not valid UTF-8; cannot derive the default database path`, both exit 1; an explicit `--database-url` reads no `HOME` for selection. `member create` still reads `HOME` to decide whether `{database_url}` renders `default` (§ Spawn-prompt substitution), after the native version probe and before the placeholder check, failing with the `HOME` errors above. Building or re-validating a runtime event with a Director action also reads `HOME` for the same default database decision, even with an explicit `--database-url` (§6.9 Persistence, notification and read interfaces).
 
 An explicit URL has the form `sqlite:///<path>`: the path is the text after the literal prefix `sqlite:///`, so `sqlite:///etc/x` names the relative path `etc/x` and an absolute path needs four slashes (`sqlite:////var/x.db`). Any other prefix fails with `database URL must use the sqlite scheme (sqlite:///<path>); got '<url>'`, exit 1. The path is a plain filesystem filename: it is never interpreted as an SQLite `file:` URI, so `sqlite:///file:x?mode=memory` names the relative file `file:x?mode=memory`. An empty path (`sqlite:///`) and the path `:memory:` fail with `database URL has no file path`, exit 1. Resolve a relative file path against the invoking working directory (§6.5 Pane spawn working directory) before canonicalizing the database file for shared pane-lock identity. A literal tilde in an explicit URL is not expanded.
 
@@ -176,9 +175,10 @@ For `member exec`, use the usage body `cafleet member exec [OPTIONS] <MEMBER_ID>
 
 ```text
 Example
-  cafleet launch -- codex --model MODEL
+  cafleet launch -- codex resume
+  cafleet launch -- codex --no-daemon --model MODEL
 
-Automatic delivery waits for a verified empty chat editor. Only an unchanged message staged by this session is eligible for automatic Enter.
+Director delivery waits for a verified empty chat editor. Only an unchanged message staged by this session is eligible for automatic Enter.
 ```
 
 #### Output shapes
@@ -190,7 +190,6 @@ Automatic delivery waits for a verified empty chat editor. Only an unchanged mes
 | `fleet show` | `fleet_id:`, `name:`, `created_at:` lines and an optional `deleted_at:` line (§ `fleet show`) | Fleet record (§ `fleet show`) |
 | `fleet delete` | `Deleted fleet ID. Deregistered N members.` plus one line per ordinary member | `{fleet_id, deregistered_count, members}` |
 | `message send` | `Message sent.` then envelope | `{message}` |
-| `message poll` | Envelopes, or `No messages found.` | Full record array |
 | `message show` | Envelope | `{message}` |
 | `member create` | `ID NAME backend=AGENT pane=PANE window=WINDOW` plus runtime line | Member with placement and runtime |
 | `member delete` | `Member deleted.` with member/pane lines (§ `member delete`) | `{member_id, pane_status}` |
@@ -208,7 +207,7 @@ Automatic delivery waits for a verified empty chat editor. Only an unchanged mes
 
 ##### Member list output
 
-Roster records are ordered `member_id`, `name`, `kind`, `placement`, `last_sent`, `last_recv`, `last_consumed`, `idle`. `last_sent` and `last_recv` are the latest `created_at` of the member's sent and received messages, a self-send counting as both. `last_consumed` is the latest `status_timestamp` of the member's completed incoming messages, the time of its most recent nonempty manual poll. `kind` follows §5.4 Member kind discriminator. Missing activity is null; the placement pane ID may be pending. Text uses `-` for absent values and `(pending)` for a pending window or pane.
+Roster records are ordered `member_id`, `name`, `kind`, `placement`, `last_sent`, `last_recv`, `idle`. `last_sent` and `last_recv` are the latest `created_at` of the member's sent and received messages, a self-send counting as both. `kind` follows §5.4 Member kind discriminator. Missing activity is null; the placement pane ID may be pending. Text uses `-` for absent values and `(pending)` for a pending window or pane.
 
 Every JSON `placement` object, in roster, `member create`, `member show` and `fleet create` output, has ordered keys `backend, mux_session, mux_window_id, mux_window_name, window_ordinal, column_side, mux_pane_id, coding_agent, created_at`; `mux_window_id` and `mux_window_name` are null exactly when `mux_pane_id` is null.
 
@@ -255,7 +254,7 @@ The guard is cooperative, not a security boundary: it stops a member that passes
 
 #### `permissions.allow` coverage
 
-Prefix rules such as `Bash(cafleet message *)` cover broker operations, including `cafleet message poll ID --json`. Literal IDs and trailing JSON flags preserve prefix matching.
+Host grants scoped to `cafleet message VERB` match the required broker operations with a trailing `--database-url URL`. A leading `--database-url URL` follows normal host review unless a separate rule matches the exact leading URL and broker verb. `launch` and Director-only commands follow the native host policy. Literal IDs and trailing JSON flags preserve prefix matching.
 
 Ask entries for the Director's pane-input prefixes follow §6.7 Claude permission posture, which states the permission-profile contract.
 `cafleet permission respond` runs under the Director host's effective policy after its request-specific decision and bypasses no ask, deny or managed rule. Ordinary member role authority covers broker reception and evidence routing, while the Director owns permission responses.
@@ -270,9 +269,9 @@ A text is **blank** when every scalar has the Unicode `White_Space` property, in
 
 Each command applies its checks in the order below. The first failing check decides the error and the exit code, and no later check runs.
 
-1. Argument parsing (§ CLI parse rules); a parse error exits 2.
+1. Argument parsing (§ CLI parse rules); a parse error exits 2. For `launch`, continue directly with § `launch`.
 2. Without `--database-url`, the default database derivation (§ Database selection); a `HOME` error exits 1.
-3. For `member press`, validate keys (§ `member press`). For `launch`, resolve the backend and validate the native argv (§ `launch`). Either command exits 2 on validation failure.
+3. For `member press`, validate keys (§ `member press`), exiting 2 on validation failure.
 4. Validate the database URL (§ Database selection), classify the database and open and revalidate the invocation connection (§ Schema-version guard). Failures exit 1. `setup`, `doctor` and `__member-run` use their own storage entry paths. A `member press` failure here appends `keys were not dispatched to member <id>.`. A permission command's failure here appends its context line (§ Error Messages).
 5. The Director-only command guard (§ Director-only command guard), exit 1.
 6. `member exec` only: the command line from its inline or `--file` source (§ `member exec`), exit 2 for an invalid line and exit 1 for a `--file` error.
@@ -338,9 +337,9 @@ Setup writes success lines to stdout. Print the skills line after copying all sk
 
 #### Schema-version guard
 
-Use the §8 classifier for setup, doctor and every invocation that opens an existing database, including `launch`. Classify a committed snapshot before reading application rows. Use a read-only WAL index when available. Without a WAL, read the main file under a shared lock and confirm that no WAL appeared. With a WAL but no accessible index, inspect a private copy, retrying within the inspection deadline if either source changes during copying. Preserve the database and existing sidecars during preflight.
+Use the §8 classifier for setup, doctor and every invocation that opens an existing database, including a `launch` that attaches Director facilities. Classify a committed snapshot before reading application rows. Use a read-only WAL index when available. Without a WAL, read the main file under a shared lock and confirm that no WAL appeared. With a WAL but no accessible index, inspect a private copy, retrying within the inspection deadline if either source changes during copying. Preserve the database and existing sidecars during preflight.
 
-Revalidate a current file on the live connection under normal SQLite locking. Setup also accepts a missing or empty selection and initializes it atomically (§8). Other guarded commands reject it with `no cafleet database; run 'cafleet setup'`. Reject an incompatible file before mutation or asset installation with `database format is incompatible at 'PATH'; choose an empty database path and run 'cafleet setup'.` Doctor reports the classification and continues independent checks.
+Revalidate a current file on the live connection under normal SQLite locking. Setup also accepts a missing or empty selection and initializes it atomically (§8). Other guarded commands reject it with `no cafleet database; run 'cafleet setup'`, subject to the absent default database outcome in § `launch`. Reject an incompatible file before mutation or asset installation with `database format is incompatible at 'PATH'; choose an empty database path and run 'cafleet setup'.` Doctor reports the classification and continues independent checks.
 
 Use the path as written in the URL for these diagnostics and doctor's `cafleet <VERSION> at <path>`. Preserve the cause and exit 1 on failure.
 
@@ -358,34 +357,9 @@ Use the path as written in the URL for these diagnostics and doctor's `cafleet <
 
 ##### `fleet create`
 
-`cafleet fleet create --name NAME --coding-agent AGENT [--pane PANE_ID [--mux-server SERVER]] [--json]`
+`cafleet fleet create --name NAME --coding-agent AGENT [--json]`
 
-The caller multiplexer environment is read by `fleet create`, `launch` and the multiplexer checks of `doctor`. For bare fleet registration, resolve each input using the first applicable source:
-
-| Input | Source |
-|---|---|
-| Backend | With `--pane`, its ID form (§ `--pane` ID form); else `TMUX`/`HERDR_ENV` auto-detection (§6.5 Backend selection) after the shared-server check, where a detection failure exits 1 with `cafleet fleet create must be run inside a tmux or herdr session` |
-| `mux_server` (tmux) | `--mux-server`; else everything before the last two commas of a non-empty `TMUX`, so a socket path containing `,` is kept whole; else `env -u TMUX tmux display-message -p '#{socket_path}'` (the default server). With `--pane`, these environment sources apply only when the detected backend equals the pane's (§ `--pane` ID form) |
-| `mux_server` (herdr) | `--mux-server`; else a non-empty `HERDR_SESSION`; else the `herdr session list` row whose socket equals `HERDR_SOCKET_PATH`; else `default`. With `--pane`, these environment sources apply only when the detected backend equals the pane's (§ `--pane` ID form) |
-| Director pane | `--pane`, checked for existence on the chosen server; else a non-empty `TMUX_PANE` (tmux) or `HERDR_PANE_ID` (herdr), verified against the caller's process ancestry (§ Caller pane verification) |
-
-Read the pane on the chosen server — `tmux -S <server> display-message -p -t <pane> '#{session_name}|#{window_id}|#{pane_id}'` or `herdr --session <server> pane current --pane <pane>` — to resolve its concrete session, window and pane IDs (§6.5 Multiplexer context). tmux prints `||` and exits 0 for a missing pane, so a reply with an empty field, or whose `pane_id` differs from the requested pane, means the pane was not found. Target resolution and this initial pane-context read precede registration and naming. `cafleet doctor` reads only pane context and process information. Each failure below exits 1 before any write:
-
-| Condition | Error |
-|---|---|
-| tmux finds no server | `Error: no tmux server found; pass --mux-server <socket path>` |
-| The pane is not on the chosen server | `Error: pane <pane-id> was not found on the <backend> server <server>; pass --pane and --mux-server for the Director's pane` |
-| `--pane` is neither ID form | `Error: --pane <pane> is neither a tmux pane ID (%N) nor a herdr pane ID (<workspace>:<pane>)` |
-| Without `--pane`, an ancestor is a shared server | `Error: cafleet fleet create ` followed by the shared-server body (§ Refusal messages) |
-| Without `--pane`, `TMUX_PANE` (tmux) or `HERDR_PANE_ID` (herdr) is unset | `Error: cafleet fleet create ` followed by the unset body (§ Refusal messages) |
-| Without `--pane`, the env pane fails verification | `Error: cafleet fleet create ` followed by the unverified body (§ Refusal messages) |
-
-| Option | Help |
-|---|---|
-| `--pane` | `The Director's pane; its tmux %N or herdr <workspace>:<pane> form selects the multiplexer [default: the caller's TMUX_PANE or HERDR_PANE_ID, verified against the caller's process ancestry]` |
-| `--mux-server` | `The Director's tmux socket path or herdr session [default: the caller's server on the pane's multiplexer]` |
-
-First read the caller's multiplexer environment, walk the process ancestry and discover a launch (§ Director launch discovery). On the wrapped route, use the launch's recorded pane and server. A supplied `--pane` or `--mux-server` must equal the recorded value, or fail with `cafleet fleet create placement does not match cafleet launch`. On the bare route, resolve the explicit target or verify the environment pane (§ Caller pane verification). After resolving the target on either route, require a complete walk before reading the concrete pane context. On the wrapped route, require the resolved backend and concrete context to match the launch, or fail with `cafleet fleet create pane context does not match cafleet launch`. Reverify the recorded pane against ancestry, propagating probe errors and failing on refusal with `cafleet fleet create cannot verify cafleet launch pane`.
+Require complete process ancestry and a verified live, unbound wrapper in the selected database (§ Director launch discovery). Use the launch's recorded backend, pane and server. Require the concrete pane context on the recorded backend and server to match the launch, or fail with `cafleet fleet create pane context does not match cafleet launch`. Reverify the launch pane against ancestry, propagating probe errors and failing on refusal with `cafleet fleet create cannot verify cafleet launch pane`. Resolve the concrete pane context using §6.5 Backend operations before registration or naming.
 
 Registration follows the §6.2 Fleets bootstrap transaction. After allocating the fleet ID, overwrite the resolved Director window/tab name with `cafleet-<fleet_id>-0` through the Rename window operation, read it back and require exact equality (§6.5 Backend operations). Re-read the Director pane context and require the original session, window ID and pane ID. Record the canonical name as `mux_window_name`, construct the result before commit, and emit success only after confirmed commit. The Director has `name="Director"` and `description="Root Director for this fleet"`; its pane title/label retains its current value.
 
@@ -408,50 +382,43 @@ fleet create naming attempt: fleet_id=<fleet-id> backend=<backend> server=<quote
 
 Applied names remain after a failure, crash or fleet deletion, and the Director pane keeps running. The rename and database commit are separate operations: a crash can leave a changed name without registration, or committed registration without delivered output. An output error after confirmed commit preserves registration and the name. Existing fleets keep their recorded names, and subsequent user renames leave placement snapshots unchanged.
 
-A bare Director reads its inbox with `message poll`. On the wrapped route, recheck the live, unbound session (§ Director launch discovery) inside the registration transaction before naming and again after verifying name and context. Then compare-and-set the binding from null to the new fleet ID. If the conditional update changes a row count other than one, fail with `cafleet launch binding changed during registration`. Failed registration leaves the binding governed by the transaction result. After an error with naming attempted, reread the binding. A committed binding appends `cafleet launch is bound to fleet ID director=DIRECTOR_ID; inspect 'cafleet fleet list' before retrying`. An unreadable binding appends `cannot confirm registration: CAUSE; check 'cafleet fleet list' with the selected database`. Put these lines before the naming-attempt diagnostic.
+Recheck the live, unbound session (§ Director launch discovery) inside the registration transaction before naming and again after verifying name and context. Then compare-and-set the binding from null to the new fleet ID. If the conditional update changes a row count other than one, fail with `cafleet launch binding changed during registration`. Failed registration leaves the binding governed by the transaction result. After an error with naming attempted, reread the binding. A committed binding appends `cafleet launch is bound to fleet ID director=DIRECTOR_ID; inspect 'cafleet fleet list' before retrying`. An unreadable binding appends `cannot confirm registration: CAUSE; check 'cafleet fleet list' with the selected database`. Put these lines before the naming-attempt diagnostic.
 
 ##### `launch`
 
-`cafleet launch [--database-url URL] -- AGENT [NATIVE_ARGS...]` resolves AGENT from the backend registry. An unknown token exits 2 with `unknown coding agent 'AGENT'`. Construct native argv from the accepted argument grammar and forward the accepted tokens in their supplied order after the backend prefix.
+`cafleet launch [--database-url URL] -- COMMAND [ARG...]` requires an explicit `--` and a nonempty command token. The command and every argument must be UTF-8. A syntax or encoding error exits 2. Treat every token after the separator as literal child argv, including empty arguments, spaces, leading dashes, an additional `--` and shell metacharacters. The child interprets its arguments. Use an explicit shell command when shell interpretation is wanted.
 
-| Agent | Native argv and accepted arguments after the agent name |
-| --- | --- |
-| Claude Code | `claude` followed by optional `--model MODEL` and an optional resume selector (`--continue` or `--resume SESSION_ID`). |
-| Codex | `codex --no-daemon` followed by optional `--model MODEL`, or `codex --no-daemon resume (--last \| SESSION_ID)` followed by optional `--model MODEL`. Use `--no-daemon` on both paths so native tool calls stay in the session-local ancestry (SPEC §6.7). |
-| OpenCode | `opencode mini --standalone` followed by optional `--model PROVIDER/MODEL` and an optional resume selector (`--continue` or `--session SESSION_ID`). Use the native default agent and installed CAFleet goal plugin. |
+Apply these checks in order.
 
-Each named option appears at most once. `--model`, `--resume` and `--session` take one nonempty token that does not start with a hyphen. The other listed options take zero values. Accept long, separate-token forms only. Accept Claude and OpenCode options in either order. An argument outside this grammar exits 2 with `unsupported interactive arguments for AGENT (use --model MODEL or a native resume selector)`. Model values then follow §6.7 Model selection when the parser encounters the model pair.
+1. Require terminal stdin and stdout, or fail with `cafleet launch requires interactive stdin and stdout`. Resolve a bare command through `PATH`, resolving relative entries against the working directory and treating an empty entry as that directory. Choose the first regular file the caller can execute. If no candidate can run and a candidate was denied access, report the permission denial. Resolve a token containing `/` as an absolute path or relative to the working directory and check that the caller can execute that regular file. Require the executable path to be UTF-8 and use it as argv[0]. Require a complete process ancestry walk (§ Director launch discovery) and reject any enclosing launch with `nested cafleet launch sessions are unsupported`. Terminal, resolution and ancestry failures exit 1.
+2. Select a Director candidate by the invoked tokens using the table below. Other invocations run relay-only and open no database, verify no pane, run no native version probe and stage no automatic input.
+3. For a candidate, check multiplexer presence, open the selected database and verify the pane (§ Caller pane verification), in that order. If neither multiplexer is present or if the default database file is absent, report the reason and run relay-only. Reject an ambiguous or unverifiable multiplexer, an unavailable explicit database, or an incompatible or unreadable database with exit 1. A selector before `--` applies only to Director attachment.
+4. Probe the candidate's resolved executable for up to three seconds with the backend's version invocation (§6.9 Native version probe). Require the exact frontend and reported version declared by the bundled `director_pty` capability (§6.9 Director PTY capability). A failed probe exits 1 with the backend and probe cause. A missing or incompatible capability exits 1 with the backend, reported version and guidance to select a frontend and version covered by the release. Perform these checks before creating a session or spawning the interactive child.
+5. Insert the unbound session for a verified Director candidate. Session insertion failure exits 1 before spawn. Prepare the PTY and relay, install signal handlers and enter raw mode. Read the current outer terminal size before spawn and apply any change to both the PTY and the relay's terminal state. Spawn the resolved command with the original argument vector, inherited environment and current working directory. A spawn failure exits 1 with its cause. Publish the native child generation for an attached session. If publication fails while the child lives, terminate it and report the cause. If the child already exited, preserve its status.
 
-After argv validation, open the selected database through the schema-version guard. Then:
+| Invoked tokens after `--` | Director frontend |
+|---|---|
+| Exactly `claude` | Claude Code |
+| `codex --no-daemon`, with optional trailing arguments | Codex session-local frontend |
+| `opencode mini --standalone`, with optional trailing arguments | OpenCode standalone mini |
 
-1. Require terminal stdin and stdout, or fail with `cafleet launch requires interactive stdin and stdout`.
-2. Resolve AGENT's executable on PATH, or fail with `binary AGENT not found on PATH`. Use its path as argv[0], or fail with `native executable path is not UTF-8`. Probe its native version with a three-second bound (§6.9 Native version probe) and emit any warning to stderr.
-3. Duplicate stdin, read its terminal size, and resolve the working directory. Read the caller's multiplexer environment and require a complete ancestry walk (§ Director launch discovery). Scan for wrappers and fail with `nested cafleet launch sessions are unsupported` if a single verified wrapper exists. Verify the env pane through § Caller pane verification, substituting `cafleet launch` for `cafleet fleet create` in that failure text. Read the concrete pane context, or fail with `Director pane disappeared during launch` if the selected pane no longer exists.
-4. Publish the unbound launch identity. Select the Director profile using §6.9 Director PTY capability. Without a usable profile, write `Director delivery unavailable for this native version. Use cafleet message poll.` to stderr and continue with manual polling.
-5. Prepare the Unix PTY relay, install signal handlers and enter raw mode. Spawn the resolved argv directly, using the launch directory, terminal size and the inherited environment. Record the native process generation. A publication failure aborts the relay while the child is alive. Relay native output byte-for-byte, parsing it locally, and relay outer input, replies and resize to the owned PTY. The native client owns its dialogs, trust, approvals, goals and history. The launch uses its own session record and has no ordinary-member input control socket.
+For Director attachment, insert a `director_sessions` row (§8) with the runner's PID and start identity, `executable_identity` as decimal `device:inode` of CAFleet's running executable, the coding agent and the verified mux backend, server, session, window ID and pane ID. Use the §6.9 database identity JSON (canonical path, device, inode and instance ID). Let SQLite generate the session ID. Initially the fleet and native process pair are null. Publish the child's PID and start identity together while that pair is absent. Apply zero SQLite busy wait during Director relay.
 
-Insert a `director_sessions` row (§8) with the runner's PID and start identity, `executable_identity` as decimal `device:inode` of the running CAFleet executable, the coding agent and the resolved mux backend, server, session, window ID and pane ID. Use the §6.9 database identity JSON (canonical path, device, inode and instance ID). Let SQLite generate the session ID. Initially the fleet and native process pair are null. Publish the child's PID and start identity together on the same session while the pair is absent. Apply zero SQLite busy wait during relay.
+Use one relay loop for every launch. Forward outer input, terminal replies and resizes to the owned PTY and relay the child output and stderr through it. Only an attached Director with a committed binding whose fleet root and placement match the launch can stage text or Enter. Recheck this tuple under §6.9 Recipient PTY delivery. A launch has no ordinary-member input control socket.
 
-Begin automatic delivery only for a committed binding whose fleet root and placement match the launch. Recheck this tuple during delivery (§6.9 Recipient PTY delivery).
+On child exit, stop generating input and drain output through child EOF or 250 ms, whichever comes first. On outer EOF, hangup or handled termination, stop the relay. Return the child exit code, 128 plus the terminating signal number, or 1 when stopping without an observed child exit.
 
-On native exit, stop generating input and drain output through child EOF or 250 ms, whichever comes first. On outer EOF, hangup or handled termination, stop the relay. Return the native exit code, 128 plus the terminating signal number, or 1 when stopping without an observed native exit.
-
-Shut down the owned PTY and restore terminal settings, retaining cleanup failures alongside any primary error. Remove only this launch row, preserving the fleet and inbox. On removal failure write `Director session cleanup failed: CAUSE` to stderr and keep the relay result. Forced wrapper death closes the owned PTY and leaves a stale generation without guaranteed terminal restoration. A new wrapper starts unbound.
+On completion or failure, including spawn or child publication failure, shut down the PTY and restore terminal settings. Retain cleanup diagnostics alongside the primary result. If the launch inserted a session row, remove it and preserve the fleet and messages. On removal failure write `Director session cleanup failed: CAUSE` to stderr and keep the relay result. Forced wrapper death closes the PTY and can leave a stale generation and unrestored terminal. Each new attached launch starts unbound.
 
 ##### Caller pane verification
 
-A coding agent whose tool commands run in a long-lived shared server passes that server's environment to `cafleet`, and that environment can name another pane or another multiplexer. `fleet create` therefore trusts `TMUX_PANE` / `HERDR_PANE_ID` only when the pane's process is an ancestor of the `cafleet` process, and `doctor` reports the same verification (§ `cafleet doctor` — Environment Diagnosis).
+A coding agent whose tool commands run in a long-lived shared server passes that server's environment to CAFleet, and that environment can name another pane or multiplexer. For Director attachment by `launch` and the caller pane check of `doctor`, verify the environment against process ancestry:
 
-On the bare route without `--pane`, `fleet create` completes the caller checks before registration or naming, then runs the registration sequence:
-
-1. **Shared-server check.** Apply row 1 (§ Verification rows) to the supplied ancestry before any multiplexer command.
-2. **Backend.** Detect the backend (§6.5 Backend selection).
-3. **Env pane.** Read a non-empty `TMUX_PANE` (tmux) or `HERDR_PANE_ID` (herdr); an unset variable fails with the unset body (§ Refusal messages).
-4. **Server.** Resolve the server and check availability (§ `fleet create`), keeping their error messages.
-5. **Verification.** Apply rows 2–7.
-6. **Registration.** For `fleet create`, require a complete walk after verification and before reading the context, allocating the fleet ID, naming and verifying the window and committing (§ `fleet create`). A pane PID match at row 4 can verify the pane with an incomplete walk, and the subsequent complete-walk check still fails. `launch` checks completeness before wrapper discovery. `doctor` reports the pane verification outcome.
-
-On the bare route after launch discovery, an explicit `--pane` selects the backend and server under § `--pane` ID form. Check availability and require a complete ancestry walk before step 6.
+1. Apply row 1 (§ Verification rows) before any multiplexer command.
+2. Detect the backend (§6.5 Backend selection).
+3. Read a nonempty `TMUX_PANE` for tmux or `HERDR_PANE_ID` for herdr. An unset variable fails with the unset body (§ Refusal messages).
+4. For tmux, take everything before the last two commas of a nonempty `TMUX`, preserving commas within the socket path. Otherwise use the result of `env -u TMUX tmux display-message -p '#{socket_path}'`. If the command fails with a nonzero exit status or returns an empty socket, report `no tmux server found; start cafleet launch from the intended Director pane`. For herdr, take the first applicable source in order: a nonempty `HERDR_SESSION`, the `herdr session list` row with a socket matching `HERDR_SOCKET_PATH`, or `default`.
+5. Apply rows 2–7 against the resolved pane and server. `launch` checks ancestry completeness before wrapper discovery. `doctor` reports the verification outcome.
 
 ###### Ancestry walk
 
@@ -487,12 +454,12 @@ On macOS, a non-root caller may continue after `KERN_PROCARGS2` returns `EINVAL`
 
 Scan the recorded ancestors nearest first, excluding the invoking process. Read executable identity as device and inode from the kernel's executable reference. Propagate executable lookup or metadata errors. A candidate has CAFleet's executable identity, or the basename `cafleet` in its executable path or argv[0]. Parse its original argv with CAFleet's command grammar. A parse failure yields `cannot identify ancestor CAFleet command`. A parsed `launch` with a different executable yields `ancestor cafleet launch uses another executable; select the launching binary`. The second verified launch yields `multiple cafleet launch ancestors`.
 
-For a check that requires a complete walk, an unreadable entry yields `cannot identify Director launch: CAUSE`; a stopped walk yields `cannot identify Director launch: ancestry stopped at pid PID`. Both exit 1. A bare `fleet create` resolves its target using the recorded walk before the completeness check. Wrapped `fleet create` checks completeness before reading the launch session. `launch` checks completeness before scanning its ancestors for wrappers.
+For a check that requires a complete walk, an unreadable entry yields `cannot identify Director launch: CAUSE`; a stopped walk yields `cannot identify Director launch: ancestry stopped at pid PID`. Both exit 1. `fleet create` checks completeness before reading the launch session. With no wrapper it exits 1 with `cafleet fleet create requires a verified cafleet launch session. Start the Director with cafleet launch and retry from inside it.` `launch` checks completeness before scanning its ancestors for wrappers.
 
-For a wrapped `fleet create`, apply these checks before resolving or comparing any explicit pane or server:
+For `fleet create`, apply these checks before verifying the recorded pane:
 
 1. Read the wrapper's process generation. If the process disappeared, fail with `cafleet launch ancestor exited`.
-2. Find the launch row by that PID and start identity in the selected database. A missing row yields `Director launch not found; select the same database as cafleet launch`. Compare the recorded executable identity to the invoking executable, yielding `Director launch executable changed` on mismatch. Decode the recorded database identity, yielding `invalid Director database identity: CAUSE` on invalid JSON. Compare it to the selected file's identity, including canonical path, device, inode and instance ID. A mismatch yields `runtime database identity changed`.
+2. Find the attached launch row by that PID and start identity in the selected database. Relay-only wrappers publish no row. A missing row yields `Director launch not found; select the same database as cafleet launch`. Compare the recorded executable identity to the invoking executable, yielding `Director launch executable changed` on mismatch. Decode the recorded database identity, yielding `invalid Director database identity: CAUSE` on invalid JSON. Compare it to the selected file's identity, including canonical path, device, inode and instance ID. A mismatch yields `runtime database identity changed`.
 3. If the row lacks the native child generation, repeat the row and identity checks at 10 ms intervals until publication or the one-second deadline. A still-absent child yields `cafleet launch is still starting; retry fleet create`.
 4. Require the requested coding agent to match the row, or fail with `coding agent does not match cafleet launch`. Next require the PID immediately below the wrapper on the walked chain to equal the published native PID, or fail with `caller is not descended from the native Director`.
 5. Apply the shared-server signature check to the ancestry at and above the wrapper. A match yields the shared-server refusal from § Refusal messages, with the `cafleet fleet create` prefix. The native subtree below the wrapper is session-local.
@@ -516,45 +483,15 @@ The first matching row decides. Row 1 runs right after the walk, and rows 2–7 
 
 A pane-process command failure or a nested-namespace read error propagates as an error. Only a pane PID in the same namespace can satisfy row 4.
 
-###### `--pane` ID form
-
-| `--pane` form | Backend |
-|---|---|
-| `%` followed by one or more ASCII digits (e.g. `%12`) | tmux |
-| Exactly one `:` with non-empty text on both sides and no leading `%` (e.g. `w4:p3N`) | herdr |
-| Anything else | The `--pane` form error (§ `fleet create`) |
-
-The server comes from the first matching row. An ambiguous environment (both `HERDR_ENV` and `TMUX` set) is not an error under `--pane`, because the pane form already names the backend:
-
-| Environment's backend detection (§6.5 Backend selection) | Pane's backend | Server |
-|---|---|---|
-| Any result | Either | `--mux-server` when given |
-| Yields the pane's backend | Either | The environment sources of § `fleet create` |
-| Fails as ambiguous or absent, or yields the other backend | tmux | The output of `env -u TMUX tmux display-message -p '#{socket_path}'` (the default server); a failure or empty output exits 1 with `Error: no tmux server found; pass --mux-server <socket path>` |
-| Fails as ambiguous or absent, or yields the other backend | herdr | `default`, with no command |
-
-###### User-run pane identification
-
-Each refusal body names a command the user runs in the Director pane. It reports both the pane ID and the server, because the caller environment's server is as untrusted as its pane:
-
-| Multiplexer | Guidance text | Reply |
-|---|---|---|
-| tmux | `the tmux command prompt (the user presses the tmux prefix key in the Director pane, then types :display-message -d 0 "#{pane_id} #{socket_path}" and Enter; the status line shows the pane ID, then the server socket)` | Pane ID (e.g. `%12`) and socket path (e.g. `/tmp/tmux-1000/default`) |
-| herdr | `! env -u HERDR_PANE_ID herdr --session <session> pane current --current (typed by the user into the Director's composer while the Director pane is focused; <session> is the herdr session the user attached, default unless herdr was started with --session <name>, and herdr session list shows the running sessions; the pane ID is result.pane.pane_id and the server is <session>)` | Pane ID (e.g. `w4:p3N`) and session name |
-
-The tmux command prompt evaluates both formats in the attached client's current pane without a shell. The herdr command asks the named session's server for its focused pane, which is the pane the user is typing in: it unsets `HERDR_PANE_ID` because a set value overrides `--current`, and its explicit `--session` overrides `HERDR_SESSION` and `HERDR_SOCKET_PATH`. CAFleet never fills `<session>` from the caller environment.
-
 ###### Refusal messages
 
-`fleet create` prefixes each body with `cafleet fleet create `, and `doctor` prints the body alone. Every body ends with `then run cafleet fleet create with --pane <pane-id> --mux-server <server>`:
+`launch` prefixes these bodies with `cafleet launch `. `fleet create` uses the shared-server body with its own command prefix. `doctor` reports the body alone.
 
 | Body | Text |
 |---|---|
-| Shared-server | `cannot verify this session's pane: a shared <label> server (pid <pid>) runs this command, so its multiplexer environment can belong to another pane; ask the user to read the Director pane ID and server with <tmux guidance> in tmux, or with <herdr guidance> in herdr, then run cafleet fleet create with --pane <pane-id> --mux-server <server>` |
-| Unverified | `cannot verify that <VAR>=<pane> is this session's pane: <cause>; ask the user to read the Director pane ID and server with <guidance>, then run cafleet fleet create with --pane <pane-id> --mux-server <server>` |
-| Unset | `cannot identify its <backend> pane because <VAR> is not set; ask the user to read the Director pane ID and server with <guidance>, then run cafleet fleet create with --pane <pane-id> --mux-server <server>` |
-
-The shared-server body names both multiplexers because a shared server's environment can name the wrong one. The other bodies follow a shared-server-free ancestry, so `<VAR>` and `<guidance>` belong to the detected backend.
+| Shared-server | `cannot verify this session's pane: a shared <label> server (pid <pid>) runs this command, so its multiplexer environment can belong to another pane; start cafleet launch from the intended Director pane` |
+| Unverified | `cannot verify that <VAR>=<pane> is this session's pane: <cause>; start cafleet launch from the intended Director pane` |
+| Unset | `cannot identify its <backend> pane because <VAR> is not set; start cafleet launch from the intended Director pane` |
 
 | Row | `<cause>` in the unverified body |
 |---|---|
@@ -613,7 +550,7 @@ Each check has a stable `name`, a `status` and a one-line `detail`. Checks run i
 | `opencode.extension` | § Extension checks | § Extension checks | — | § Extension checks |
 | `<agent>.skills` | The skills dir, when every embedded skill file equals its installed copy | `unavailable: configuration failed: <cause>`; `unavailable: executable is absent` | `skills not installed at <skills dir>; run 'cafleet setup --coding-agent <agent>'` | `<path>: <cause or "differs from the embedded copy">; run 'cafleet setup --coding-agent <agent>'` |
 
-The multiplexer rows follow the `fleet create` steps without `--pane` (§ Caller pane verification), and `<VAR>` is the verified pane variable:
+The multiplexer rows follow the environment discovery procedure (§ Caller pane verification), and `<VAR>` is the verified pane variable:
 
 | Situation | `multiplexer` | `multiplexer.caller_pane` |
 |---|---|---|
@@ -653,12 +590,13 @@ Visit non-deleted fleets in ascending fleet ID. Skip an inactive root and a pend
 
 | Session and sample condition | Delivery status and detail after the prefix | Geometry |
 |---|---|---|
-| No matching launch binding or a recorded generation is dead | `info`, `manual poll: cafleet message poll ID --json`, with ` --database-url SHELL_WORD` for an explicit database selector | Omit the row |
+| No matching launch binding | `warn`, `no live Director launch binding; inspect or tear down this fleet, then start a supported Director and register a new fleet` | Omit the row |
+| A recorded runner or native generation is dead | `warn`, `Director launch process exited; inspect or tear down this fleet, then start a supported Director and register a new fleet` | Omit the row |
 | Generation probe returns an error | `warn`, `process unavailable: CAUSE` | `info`, `geometry=unavailable: process unavailable` |
-| Live, with absent state or missing, future or older-than-five-seconds sample | `warn`, `missing or stale sample; use manual poll` | Check size and minimum if the sample is fresh |
+| Live, with absent state or missing, future or older-than-five-seconds sample | `warn`, `missing or stale sample; check that cafleet launch is responsive and rerun doctor` | Check size and minimum if the sample is fresh |
 | Live, fresh `ready` | `ok`, `ready SAMPLE` | Check size and minimum |
 | Live, fresh `held` | `info`, `held SAMPLE` | Check size and minimum |
-| Live, fresh `unavailable` | `warn`, `unavailable SAMPLE; use manual poll` | Check size and minimum |
+| Live, fresh `unavailable` | `warn`, `unavailable SAMPLE; resolve the reported reason (check database availability for storage_unavailable)` | Check size and minimum |
 
 `SAMPLE` is `reason=REASON` with ` message=MESSAGE_ID` when present and ` last_uncertain=MESSAGE_ID at=TIMESTAMP` when a prior uncertainty is recorded. The size check uses the same fresh sample and the launch's published minimum. Without both, the geometry row is `info`, `geometry=unavailable: no fresh size and minimum`. With both, use `rows=R columns=C`. If either actual dimension is below its corresponding minimum, the status is `warn` and the detail appends ` below the BACKEND minimum MIN_ROWSxMIN_COLUMNS; Director previews shorten or hold until the pane grows`. Otherwise the status is `ok`.
 
@@ -687,10 +625,6 @@ A preset or extension check reports the first matching state:
 `cafleet message send --from-member-id ID --to-member-id ID (TEXT | --file PATH) [--json]`
 
 Resolve the complete body, including any `--file -` stdin wait, before starting the five-second persistence budget. Apply §6.2 Messaging and emit the committed record (§ Output shapes). A storage failure before commit exits 1 with its cause. Delivery proceeds independently (§6.6 Receiving and pane input).
-
-##### `message poll`
-
-`cafleet message poll MEMBER_ID [--json]` applies §6.2 Messaging under the ordinary database timeout. An unknown or inactive member exits 1 with `Member ID not found`. After commit, emit the post-consumption records in transaction selection order, as the JSON array or the text envelopes (§6.4 Text-mode projection). An empty inbox prints `[]` (text: `No messages found.`) and exits 0. A stdout failure after commit leaves the returned rows consumed and readable through `message show`.
 
 ##### `message show`
 
@@ -1049,8 +983,8 @@ Use §6.4 CLI diagnostic encoding for error streams and prefixes. Input errors u
 |---|---|---|---|
 | (any surface resolving a config dir) | A set config-path variable holds a non-absolute value (empty string and relative paths included); `doctor` reports it as the agent's configuration check instead | §6.3 Config-dir resolution validation | 1 |
 | (any surface resolving a config dir) | A set config-path variable or `HOME` holds a value that is not valid UTF-8 (§6.3 Config-dir resolution) | `Error: <VAR> is not valid UTF-8` | 1 |
-| (any command except `setup` and `doctor`) | A missing, empty or incompatible database | §6.3 Schema-version guard | 1 |
-| (any command without `--database-url`, or any command that builds or re-validates a runtime event with a Director action) | `HOME` is unset, or not valid UTF-8 (§6.3 Database selection) | `Error: HOME is not set; cannot derive the default database path`, `Error: HOME is not valid UTF-8; cannot derive the default database path` | 1 |
+| (any command that opens a database other than `setup` or `doctor`) | A missing, empty or incompatible database, subject to the default absence outcome in §6.3 `launch` | §6.3 Schema-version guard | 1 |
+| (commands deriving the default database, including to build or re-validate a runtime event with a Director action) | `HOME` is unset, or not valid UTF-8 (§6.3 Database selection) | `Error: HOME is not set; cannot derive the default database path`, `Error: HOME is not valid UTF-8; cannot derive the default database path` | 1 |
 | (any command with a database) | The URL lacks the `sqlite:///` prefix (§6.3 Database selection) | `Error: database URL must use the sqlite scheme (sqlite:///<path>); got '<url>'` | 1 |
 | (any command with a database) | The URL's path is empty or `:memory:` (§6.3 Database selection) | `Error: database URL has no file path` | 1 |
 | (any command with a database) | The database path's existence cannot be checked, the file cannot be opened, or its connection settings fail (§6.3 Schema-version guard) | `Error: cannot inspect database at '<path>': <io error>`, `Error: failed to open database at '<path>': <cause>`, `Error: failed to apply connection PRAGMAs: <cause>` | 1 |
@@ -1066,7 +1000,7 @@ Use §6.4 CLI diagnostic encoding for error streams and prefixes. Input errors u
 | (runner queue housekeeping) | A queued receipt is no longer `ready`; the runner fences ordinary input (§6.9 Queue housekeeping) | `queued input INPUT_ID changed to STATE outside the runner queue` | — |
 | `member prompt` / `member exec` | Above the plain-input limit and profile framing is `plain`; CAUSE in the command's pre-write error | `the input is N UNIT, above the BACKEND plain-input limit of MAX UNIT, and the BACKEND profile has no bracketed-paste delivery` | 1 |
 | `member prompt` / `member exec` | Above the plain-input limit and profile framing is `bracketed_paste`, but mode 2004 is off; CAUSE in the pre-write error | `the input is N UNIT, above the BACKEND plain-input limit of MAX UNIT, and the native CLI has not enabled bracketed paste` | 1 |
-| `fleet create` | No tmux server, the pane is not on the chosen server, a malformed `--pane`, or without `--pane` a shared-server caller or an unset or unverifiable env pane; before any write | §6.3 `fleet create` | 1 |
+| `fleet create` | Missing or unverifiable live launch or recorded pane before naming | §6.3 `fleet create` | 1 |
 | `member create` | A non-default database and a spawn prompt without `{database_url}`, before registration (§6.3 Spawn-prompt substitution) | `Error: the fleet database is not the default; the spawn prompt must include {database_url} so the member passes --database-url` | 1 |
 | `fleet create` | Director window naming, exact name read-back or pane-context verification fails; active uncommitted registration rolls back (§6.5 Backend operations) | The cause and attempted target diagnostics of § `fleet create` | 1 |
 | `fleet create` | Registration or commit fails after naming is attempted | The registration cause, attempted target diagnostics and transaction-resolution outcome of § `fleet create`; rollback failures accompany the original error | 1 |
@@ -1085,7 +1019,7 @@ Use §6.4 CLI diagnostic encoding for error streams and prefixes. Input errors u
 | `fleet show` / `fleet delete` / `member list` / `member create` | Unknown fleet ID; for `member create`, raised by the first fleet check, after the schema-version guard and before Director resolution | `Error: fleet '<fleet-id>' not found.` | 1 |
 | `member create` | Into a soft-deleted fleet | `Error: fleet X is deleted` | 1 |
 | `member create` | The live-fleet guard: the fleet's root Director is not an active member | `Error: fleet <fleet-id>'s root Director (member <id>) is not active.` | 1 |
-| `member list` | An activity timestamp does not parse; the lexicographic maximum is chosen first | `Error: invalid stored value for messages.created_at: <value>` (`messages.status_timestamp` for consumption) | 1 |
+| `member list` | An activity timestamp does not parse; the lexicographic maximum is chosen first | `Error: invalid stored value for messages.created_at: <value>` | 1 |
 | `member list` / `member show` | The fleet is soft-deleted, or its root Director is not active (§6.3 `member list`) | `Error: fleet <fleet-id> is deleted`, `Error: fleet <fleet-id>'s root Director (member <id>) is not active.` | 1 |
 | `setup` | `HOME` is unset when setup reads it after database preparation (§6.3 Config-dir resolution) | `Error: HOME is not set` | 1 |
 | `event show` / `input show` / `input reconcile` | An unknown event or input ID | `Error: Event <event-id> not found`, `Error: Input <input-id> not found` | 1 |
@@ -1180,7 +1114,7 @@ Use tmux windows or herdr tabs for placement. Invoke the selected program direct
 
 #### Backend selection
 
-`launch`, `fleet create` and the caller checks in `doctor` read the caller's multiplexer environment. Apply §6.3 Caller pane verification, including the shared-server check before automatic selection. For automatic selection treat an empty variable as absent.
+Director attachment by `launch` and the caller checks in `doctor` read the caller's multiplexer environment. Apply §6.3 Caller pane verification, including the shared-server check before selection. Treat an empty variable as absent. `fleet create` uses the backend and server recorded by the verified launch (§6.3 `fleet create`).
 
 | `HERDR_ENV` | `TMUX` | Result |
 |---|---|---|
@@ -1189,7 +1123,7 @@ Use tmux windows or herdr tabs for placement. Invoke the selected program direct
 | unset or empty | non-empty | tmux |
 | unset or empty | unset or empty | Error `no supported multiplexer detected: neither HERDR_ENV nor TMUX is set; run cafleet inside a tmux or herdr session` |
 
-The table gives the resolver's diagnostics. For either detection failure on the automatic route, `fleet create` and `launch` instead report `cafleet fleet create must be run inside a tmux or herdr session` and `cafleet launch must be run inside a tmux or herdr session`, respectively. A bare explicit `--pane` selects by ID form. A wrapped caller must match the launch placement even with an explicit pane (§6.3). Subsequent operations on registered panes target the recorded server (§ Multiplexer context).
+The table gives the resolver's diagnostics. For Director attachment, `launch` applies the multiplexer outcomes of §6.3 `launch`. Fleet registration requires the recorded launch placement (§6.3). Subsequent operations on registered panes target the recorded server (§ Multiplexer context).
 
 #### Error taxonomy
 
@@ -1226,7 +1160,7 @@ The shared subprocess runner starts each process with null stdin and the caller'
 - An operation interrupted by a signal is retried against the same deadline.
 - A timeout that is zero, or a deadline already passed, starts no process and fails with `command deadline expired before launch` (§ Error taxonomy).
 
-The read sizes and poll intervals that achieve these guarantees are implementation-defined. A call without a timeout waits for the child's exit and both pipes' end of file without a bound. These multiplexer processes run without a deadline: `launch` discovery, `fleet create` caller and pane discovery before inserting the fleet, the multiplexer processes of `doctor`'s `multiplexer` and `multiplexer.caller_pane` rows, and the `member capture` capture. During `fleet create`, the Director window rename and the name and pane-context confirmations share a single five-second monotonic budget starting immediately before rename in the registration transaction. Each call receives the remaining budget. Every other multiplexer process runs under its operation's deadline.
+The read sizes and poll intervals that achieve these guarantees are implementation-defined. A call without a timeout waits for the child's exit and both pipes' end of file without a bound. These multiplexer processes run without a deadline: `launch` discovery, `fleet create` recorded pane verification before inserting the fleet, the multiplexer processes of `doctor`'s `multiplexer` and `multiplexer.caller_pane` rows, and the `member capture` capture. During `fleet create`, the Director window rename and the name and pane-context confirmations share a single five-second monotonic budget starting immediately before rename in the registration transaction. Each call receives the remaining budget. Every other multiplexer process runs under its operation's deadline.
 
 At the deadline, including when the direct child has exited but a descendant still holds a pipe open, the runner kills and reaps the direct child, closes both read pipes and reports a timeout; descendant termination is outside this contract. FD setup, read, poll and child-status failures also release the pipes and kill/reap the child; cleanup failures accompany the primary error instead of replacing it: a failed kill or wait appends `cleanup failed for child <pid> kill: <io error>` or `cleanup failed for child <pid> wait: <io error>` as a further line of a command-failure's stderr, and for a timeout or start failure writes that line to the CLI's stderr. The deadline bounds observation and the start of cleanup; an unresponsive operating system can delay cleanup itself.
 
@@ -1348,7 +1282,7 @@ Screen evidence of editor release can match both manual clearing and native acce
 
 #### Multiplexer context
 
-A multiplexer context is a plain value of three non-empty strings: `session` (tmux session name or herdr workspace ID), `window_id` (tmux window or herdr tab, e.g. `@N`) and `pane_id` (e.g. `%N`). `fleet create` reads it for the Director's pane on the chosen server and records it with that server as `mux_server`, which every later CAFleet invocation for the fleet targets explicitly:
+A multiplexer context is a plain value of three non-empty strings: `session` (tmux session name or herdr workspace ID), `window_id` (tmux window or herdr tab, e.g. `@N`) and `pane_id` (e.g. `%N`). `fleet create` reads it for the Director's pane on the recorded launch server and records it with that server as `mux_server`, which every later CAFleet invocation for the fleet targets explicitly:
 
 | Backend | `mux_server` holds | Every CAFleet invocation after `fleet create` |
 |---|---|---|
@@ -1450,7 +1384,7 @@ Pass opaque pane IDs verbatim. In the operations below, expand `tmux` to `tmux -
 | Operation | tmux argv | herdr argv | Failure handling |
 |---|---|---|---|
 | Availability | `tmux` on `PATH` | `herdr` on `PATH` | `<backend> binary not found on PATH` |
-| Pane context (`launch`, `fleet create` and `doctor`) | <code>tmux display-message -p -t &lt;pane&gt; "#{session_name}&#124;#{window_id}&#124;#{pane_id}"</code>, split on the first two <code>&#124;</code> | `herdr pane current --pane <pane>`; `result.pane` supplies `workspace_id`, `tab_id`, `pane_id` | An unknown pane fails per §6.3 `fleet create`: tmux exits 0 with an empty `session_name` or `window_id`, or with a `pane_id` other than `<pane>` (a missing pane prints <code>&#124;&#124;</code>), and herdr reports error code `pane_not_found`. Otherwise tmux: a reply without three <code>&#124;</code>-separated fields fails with `unexpected tmux display-message output: <quoted>`; herdr: `herdr <context> missing '<key>' field` |
+| Pane context (`launch`, `fleet create` and `doctor`) | <code>tmux display-message -p -t &lt;pane&gt; "#{session_name}&#124;#{window_id}&#124;#{pane_id}"</code>, split on the first two <code>&#124;</code> | `herdr pane current --pane <pane>`; `result.pane` supplies `workspace_id`, `tab_id`, `pane_id` | An unknown pane returns no context: tmux exits 0 with an empty `session_name` or `window_id`, or with a `pane_id` other than `<pane>` (a missing pane prints <code>&#124;&#124;</code>), and herdr reports error code `pane_not_found`. Otherwise tmux: a reply without three <code>&#124;</code>-separated fields fails with `unexpected tmux display-message output: <quoted>`; herdr: `herdr <context> missing '<key>' field` |
 | Pane process (`launch`, `fleet create` and `doctor`, §6.3 Caller pane verification) | <code>tmux display-message -p -t &lt;pane&gt; "#{pane_id}&#124;#{pane_pid}"</code>, split on the first <code>&#124;</code> | `herdr pane process-info --pane <pane>`; `result.process_info.shell_pid` supplies the pid | tmux: an empty `pane_id` or one that differs from `<pane>` is a missing pane, and with a matching `pane_id` a pid that is not a positive integer fails with `unexpected tmux display-message output: <quoted>`; herdr: error code `pane_not_found` is a missing pane, and a missing or non-integer field fails with `herdr pane process-info missing 'shell_pid' field` |
 | Rename window (`fleet create`) | `tmux rename-window -t <window_id> <name>` | `herdr tab rename <tab_id> <name>` | Propagate command failures; herdr also requires its JSON `result` envelope. Each value is one argv element on the resolved server |
 | Window name (`fleet create` verification) | <code>tmux display-message -p -t &lt;window_id&gt; "#{window_id}&#124;#{window_name}"</code>; remove exactly the final LF, split on the first <code>&#124;</code>, require the echoed window ID and preserve the remaining name exactly, including CR and embedded LF | `herdr tab get <tab_id>`; require `result.tab.tab_id` to equal the requested ID and a string `result.tab.label` | Propagate command failures and reject malformed output, missing fields and mismatched IDs; an empty name is valid for the reader, and registration requires exact equality with its canonical name |
@@ -1551,9 +1485,9 @@ spawn or a delete.
 
 ### 6.6 Receiving and pane input
 
-A member runner services only its own inbox. A live bound Director with a matching launch profile services the Director inbox even with no live members. Bare, detached and unsupported Directors poll manually.
+A member runner services only its own inbox. A live bound Director with a matching launch profile services the Director inbox even with no live members.
 
-Interpret previews under §6.5 Push notifications. Use §6.3 `message poll` for pending messages and §6.3 `message show` to recover a body by ID.
+Interpret previews under §6.5 Push notifications. Use §6.3 `message show` to recover a body by ID.
 
 ### 6.7 Coding-agent backends
 
@@ -1571,7 +1505,7 @@ A backend's eligibility describes supported roles. Per-run coverage and delivery
 
 ##### PTY delivery requirement
 
-Use `cafleet launch` with the frontend and exact native version declared in the backend's `director_pty` capability in `assets/profiles/<backend>.json`. Apply §6.9 Director PTY capability to select the capability and §6.9 Recipient PTY delivery to decide when the bound wrapper can type. Direct or detached sessions and sessions outside the declared frontend/version use `message poll`. A bound Director can receive outstanding messages after the last ordinary member exits.
+Use the Director selector of §6.3 `launch` with the frontend and exact native version declared in the backend's `director_pty` capability in `assets/profiles/<backend>.json`. Apply §6.9 Director PTY capability to select the capability and §6.9 Recipient PTY delivery to decide when the bound wrapper can type. A bound Director can receive outstanding messages after the last ordinary member exits.
 
 ##### Goal requirement
 
@@ -1591,7 +1525,7 @@ Select the available Director preview frontend and exact version from `director_
 
 For caller ancestry verification (§6.3 Caller pane verification), examine each ancestor against the signatures in backend registry order regardless of the selected backend. The Codex signature is a token whose final `/` separated path component is `codex`, followed somewhere later by the token `app-server`. A signature with multiple subcommand tokens matches a contiguous run of those tokens after the program token. Form the label from the backend token and the subcommand tokens joined by spaces. The current label is `codex app-server`.
 
-Shared-server tools inherit the server's environment. The Codex Director launch and member argv use `--no-daemon` to keep the tool ancestry local to the pane. Apply §6.3 Caller pane verification for a bare caller with an explicit pane and for wrapped callers. OpenCode has no shared-server signature and uses a private server via `mini --standalone`. With `opencode serve --service`, the ancestry check refuses a second client whose pane process is outside the tool's ancestry.
+Shared-server tools inherit the server's environment. The Codex Director launch and member argv use `--no-daemon` to keep the tool ancestry local to the pane. Apply §6.3 Caller pane verification for launch and registration. OpenCode has no shared-server signature and uses a private server via `mini --standalone`. With `opencode serve --service`, the ancestry check refuses a second client whose pane process is outside the tool's ancestry.
 
 #### Contract error strings
 
@@ -1647,7 +1581,7 @@ CAFleet names panes independently of the native application (§6.5 Window and pa
 
 Native directory consent, when requested, precedes readiness. In `auto`, an allowed call can run directly and other calls are reviewed by the native classifier, subject to applicable asks, denies, managed restrictions and blocking `PreToolUse` hooks. `allowManagedPermissionRulesOnly` makes the host disregard the spawn-time allow rule. If automatic review is unavailable, the host can show native forms. Apply the bundled profile's question and permission handling in §6.9. Explicit `dontAsk` permits built-in read-only commands, in-scope reads and allowed calls and denies other calls, including asks. Protected native paths remain protected by the host.
 
-Claude's spawn rule covers member broker commands. The runner command guard applies independently (§6.3). Directors can set native ask rules for `Bash(cafleet member prompt *)`, `Bash(cafleet member exec *)` and `Bash(cafleet member press *)` alongside an allow for `Bash(cafleet *)`. Ask takes precedence over allow. An `Edit` or `Write` setting applies to sessions loading that settings file. A read rule for relocated skills scopes its path to `<CLAUDE_CONFIG_DIR>/skills/**`.
+Claude's spawn rule covers member broker commands. The runner command guard applies independently (§6.3). Directors can set native ask rules for `Bash(cafleet member prompt *)`, `Bash(cafleet member exec *)` and `Bash(cafleet member press *)` alongside individual broker allow prefixes (`Bash(cafleet message send *)` and `Bash(cafleet message show *)`). Ask takes precedence over allow. An `Edit` or `Write` setting applies to sessions loading that settings file. A read rule for relocated skills scopes its path to `<CLAUDE_CONFIG_DIR>/skills/**`.
 
 #### Codex sandbox and configuration
 
@@ -1657,7 +1591,7 @@ A matching allow rule or approved escalation authorizes execution outside the sa
 
 #### codex rules file
 
-Setup installs the exact bytes of `assets/presets/codex/cafleet.rules` under `<codex home>/rules/cafleet.rules`. Codex loads the directory's `*.rules` files at startup. The shipped rule allows the `["cafleet"]` prefix. Keep operator rules in separate files and select the strictest matching decision in order `forbidden`, `prompt`, `allow`. Wrappers and variable expansion can change whether a command matches. If supplying a rules directory without the shipped file, an allow for `["cafleet", "message"]` covers the member's broker commands. The runner still applies the Director-only command guard.
+Setup installs the exact bytes of `assets/presets/codex/cafleet.rules` under `<codex home>/rules/cafleet.rules`. Codex loads the directory's `*.rules` files at startup. The shipped rules allow `["cafleet", "message", "send"]` and `["cafleet", "message", "show"]` as token prefixes. Use the scope and option placement of §6.3 `permissions.allow` coverage. Select the strictest matching decision in order `forbidden`, `prompt`, `allow`. Wrappers and variable expansion can change whether a command matches. The runner still applies the Director-only command guard.
 
 #### opencode preset
 
@@ -1974,7 +1908,7 @@ Read measured geometry and scroll markers from `capabilities.composer.geometry` 
 
 ###### Director PTY capability
 
-`capabilities.director_pty` is an optional closed object. When present it requires `coverage` equal to `tested`, a compatible `frontend`, a `composer_locator` for the backend, a nonempty `native_versions` array of canonical versions, `rule_ids`, `literal_framing`, `plain_limit` and an unread `fixture_ids` value. Require a prompt plan and composer rule IDs that include an empty rule and a composer-text rule also selected by `composer.text`. Choose versions by exact equality. Use the Director framing and limit, the prompt plan's submit key and the selected composer rules for inspection and confirmation. A `plain_limit` object has exactly `unit` (`bytes` or `scalars`) and `max` (positive integer). A null limit uses the inline preview limit, and bracketed framing requires null. Use manual polling when launch selects no matching frontend and version.
+`capabilities.director_pty` is an optional closed object. When present it requires `coverage` equal to `tested`, a compatible `frontend`, a `composer_locator` for the backend, a nonempty `native_versions` array of canonical versions, `rule_ids`, `literal_framing`, `plain_limit` and an unread `fixture_ids` value. Require a prompt plan and composer rule IDs that include an empty rule and a composer-text rule also selected by `composer.text`. Choose versions by exact equality. Use the Director framing and limit, the prompt plan's submit key and the selected composer rules for inspection and confirmation. A `plain_limit` object has exactly `unit` (`bytes` or `scalars`) and `max` (positive integer). A null limit uses the inline preview limit, and bracketed framing requires null. Launch requires a matching frontend and version.
 
 | Locator | Frontend | Native editor evidence |
 |---|---|---|
@@ -2594,7 +2528,7 @@ The fingerprint is the § Detection algorithm list of observation, operation and
 
 The interaction keeps the evidence of its opening event; the closing frame's evidence appears only in the `interaction_closed` event payload.
 
-Keep decision outcome (`approved`, `denied`, `cancelled`) and operation outcome separate from episode visibility. Screen disappearance, Enter, Escape, a timeout, a message's consumption and resumed animation establish none of those outcomes by themselves. Machine decision outcome is `unknown` unless explicitly documented native evidence establishes it; human/Director reports remain attributed reports, not authenticated native events.
+Keep decision outcome (`approved`, `denied`, `cancelled`) and operation outcome separate from episode visibility. Screen disappearance, Enter, Escape, a timeout, a message preview's submission and resumed animation establish none of those outcomes by themselves. Machine decision outcome is `unknown` unless explicitly documented native evidence establishes it; human/Director reports remain attributed reports, not authenticated native events.
 
 ##### Continuation screens
 
@@ -2672,7 +2606,7 @@ Every other stalled-head violation, such as another run's input or a head withou
 
 The cause has exactly the keys `kind,rejected_kind,rejected_observed_at,error`, and `event_rejected` is valid only on `runner_degraded`. `rejected_kind` is a runtime event kind, `rejected_observed_at` is the rejected transition's RFC 3339 observation time, and `error` is the failure text under the runner diagnostic text rule (§ Storage pressure and durability boundary). A rejected `interaction_opened` creates no interaction, so a later `interaction_closed` for that episode is rejected with its own `event_rejected`; the native request stays visible on the member's surface.
 
-`event show` returns the complete durable event with its notification/archive state and current interaction/run state, and `input show` returns a durable programmatic-input receipt (§ CLI presentation contract). Runtime events use the ordinary broker message envelope and poll-time consumption.
+`event show` returns the complete durable event with its notification/archive state and current interaction/run state, and `input show` returns a durable programmatic-input receipt (§ CLI presentation contract). Runtime events use the ordinary broker message envelope and recipient PTY delivery.
 
 ##### Input delivery result event
 
@@ -2872,7 +2806,7 @@ Live input authorization distinguishes native-write authority and receipt-only w
 
 A process loss, ownership change or unavailable receipt preserves durable uncertainty. Explicit prompt/exec use generated keys and printed input IDs and require a separate deliberate action.
 
-Native-exec success establishes submission only. Queueing creates no permission event and leaves the native request open. § Message accounting governs preview state, including races with poll.
+Native-exec success establishes submission only. Queueing creates no permission event and leaves the native request open. § Message accounting governs preview state.
 
 Screen observation cannot create an atomic native request API: unread child output may race with a write, an unknown CLI can redraw unexpectedly, and a person can type concurrently. The runner therefore guarantees zero ordinary-input bytes for detected and candidate interactions and refuses uncertain states; tested composer profiles bound the remaining race for profile delivery without asserting universal prompt preservation. Release evidence must include this race and preserve uncertainty instead of authorizing a second submission.
 
@@ -2970,7 +2904,6 @@ Publish at most once per second, starting at the first eligible turn. Require th
 
 | Check in order | Reason | State |
 |---|---|---|
-| No matching Director plan | `unverified_version` | `unavailable` |
 | Storage unavailable | `storage_unavailable` | `unavailable` |
 | Pane lock held by another writer | `pane_busy` | `held` |
 | Bounded drain did not establish quiescence | `draining` | `held` |
@@ -2984,7 +2917,7 @@ Record the last uncertain write with the affected message ID and publication tim
 
 ##### Recipient PTY delivery
 
-The bound Director and ordinary member use a shared delivery procedure on their own PTYs. Require a live owner, verified profile, healthy observation and a verified empty chat editor. Open or candidate interactions, ambiguous geometry, stale output, pending human input and earlier explicit input defer staging. Use manual polling for bare or unsupported sessions.
+The bound Director and ordinary member use a shared delivery procedure on their own PTYs. Require a live owner, verified profile, healthy observation and a verified empty chat editor. Open or candidate interactions, ambiguous geometry, stale output, pending human input and earlier explicit input defer staging.
 
 Select the recipient's queued head under §6.2 Messaging. Apply §6.5 Push notifications using the live geometry and the profile's framing. Require bracketed paste mode through Enter when the selected plan requires it. Never send Escape for messages. Existing drafts stay under manual control.
 
@@ -3002,12 +2935,11 @@ Release requires fresh, verified empty output following a visible draft, manual 
 
 | Literal outcome | Durable action |
 |---|---|
-| A manual poll won the transaction | Preserve `completed` and write nothing |
 | Proven zero bytes | Leave `queued` for a later attempt |
 | Complete body or fetch notice | Set `sent` and the write timestamp before Enter |
-| Short or uncertain write | Set `manual_only` and the attempt timestamp, report a diagnostic and keep Enter disarmed |
+| Short or uncertain write | Set `uncertain` and the attempt timestamp, report a diagnostic with the message ID, disarm Enter and exclude this row from further delivery attempts |
 
-After a possible write, storage failure fences automatic messaging on this PTY and reports an error. Finish a known open bracketed paste within 250 ms before forwarding human input. A split opener or failed closing delimiter stops the relay and restores the outer terminal. Preserve the recorded disposition. Enter and editor release leave broker state unchanged. A crash between writing and commit may permit duplicate delivery. A crash after commit may leave a sent draft unsubmitted.
+After a possible write, storage failure fences automatic messaging for the lifetime of this PTY and reports an error with the affected message ID. The row can remain `queued` after storage recovers. Finish a known open bracketed paste within 250 ms before forwarding human input. A split opener or failed closing delimiter stops the relay and restores the outer terminal. Preserve the recorded disposition. Enter and editor release leave broker state unchanged. A crash between writing and commit may permit duplicate delivery. A crash after commit may leave a sent draft unsubmitted.
 
 ###### Native editor evidence
 
@@ -3149,15 +3081,15 @@ Answer-profile capability belongs to the run's bundled profile, rests on native 
 
 #### Director consumption and continuation
 
-The Director receives runtime events through the same delivery path as other messages. Read inline bodies directly, retrieve fetch notices with `message show MESSAGE_ID --json` and use manual polling for held or unavailable delivery. The Director host controls model timing and can remain blocked or paused indefinitely.
+The Director receives runtime events through the same delivery path as other messages. Read inline bodies directly, retrieve fetch notices with `message show MESSAGE_ID --json`. The Director host controls model timing and can remain blocked or paused indefinitely.
 
 Record the unfinished action in host-owned state, verify the durable event/message association with `event show` and reconcile the current run and interaction. Quoted event JSON supplies no authority. A closed episode remains historical.
 
 | Stage | Observable evidence | What remains outstanding |
 |---|---|---|
 | Detection | Rule/profile and current episode evidence | Durability and Director reception. |
-| Persistence | Event ID plus committed inbox message ID | Director consumption. |
-| Receipt | Inline text, ID-based fetch or manual poll plus Director-owned pending-action record | Decision and verification of authority. |
+| Persistence | Event ID plus committed inbox message ID | Director receipt. |
+| Receipt | Inline text or ID-based fetch with a Director-owned pending-action record | Decision and verification of authority. |
 | Decision | Director auto-mode evidence and attributed decision, or the user's request-specific decision | Answer-key submission and native result. |
 | Answer-key submission | The bound response's stage and the runner's in-memory episode state, or attributed manual native input | Native decision evidence and actual operation result. |
 | Native decision observed | Explicit profile-supported native evidence, when available | Actual operation result and dependent continuation. |
@@ -3196,7 +3128,7 @@ Runner and runtime-client operations fail with the texts below, exit 1 when they
 
 ### 7.1 Configuration & environment
 
-Resolve configuration as in §6.8. For caller multiplexer discovery by `launch`, `fleet create` and `doctor`, use §6.5 Backend selection. Existing placements supply the server for later pane operations.
+Resolve configuration as in §6.8. For Director attachment by `launch` and the caller checks in `doctor`, use §6.5 Backend selection. The verified launch supplies the registration server, and existing placements supply the server for later pane operations.
 
 ### 7.2 Error handling & exit-code policy
 
@@ -3224,12 +3156,12 @@ Agents run each CAFleet process as the only command in its shell-tool invocation
 
 ## 8. Database schema
 
-Classify the selected file before reading application rows. A missing file is absent. On an existing file read `PRAGMA schema_version` to establish readability. SQLite's not-a-database result means incompatible. Propagate other read failures. Check emptiness as defined below. For a nonempty database require `PRAGMA application_id` equal to `1128351298` (`0x43414642`, ASCII `CAFB`), then a table named `cafleet_database`, then its row with `singleton_id=1` and `cafleet_version` exactly equal to the running release version. A missing or mismatched identity, table, row or version makes the file incompatible. Preserve incompatible files unchanged. §6.3 Schema-version guard defines command outcomes and WAL handling.
+Classify the selected file before reading application rows. A missing file is absent. On an existing file read `PRAGMA schema_version` to establish readability. SQLite's not-a-database result means incompatible. Propagate other read failures. Check emptiness as defined below. For a nonempty database require `PRAGMA application_id` equal to `1128351299` (`0x43414643`, ASCII `CAFC`), then a table named `cafleet_database`, then its row with `singleton_id=1` and `cafleet_version` exactly equal to the running release version. A missing or mismatched identity, table, row or version makes the file incompatible. Preserve incompatible files unchanged. §6.3 Schema-version guard defines command outcomes and WAL handling.
 
 Exact schema DDL:
 
 ```sql
-PRAGMA application_id = 1128351298;
+PRAGMA application_id = 1128351299;
 
 CREATE TABLE members (
     member_id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
@@ -3289,7 +3221,7 @@ CREATE TABLE director_sessions (
     delivery_state TEXT CHECK(delivery_state IN ('ready','held','unavailable')),
     reason TEXT CHECK(reason IN (
         'ready','paste_disabled','waiting_for_clear','composer_busy',
-        'composer_too_small','unverified_version','storage_unavailable','draining','pane_busy'
+        'composer_too_small','storage_unavailable','draining','pane_busy'
     )),
     message_id INTEGER REFERENCES messages(message_id),
     last_uncertain_at TEXT,
@@ -3310,11 +3242,11 @@ CREATE TABLE messages (
     from_member_id INTEGER NOT NULL REFERENCES members (member_id) ON DELETE RESTRICT,
     to_member_id INTEGER NOT NULL REFERENCES members (member_id) ON DELETE RESTRICT,
     created_at TEXT NOT NULL,
-    status_state TEXT NOT NULL CHECK(status_state IN ('queued', 'sent', 'manual_only', 'completed')),
+    status_state TEXT NOT NULL CHECK(status_state IN ('queued', 'sent', 'uncertain')),
     status_timestamp TEXT NOT NULL,
     text TEXT NOT NULL
 );
-CREATE INDEX idx_messages_to_member_status_ts ON messages (to_member_id, status_timestamp);
+CREATE INDEX idx_messages_to_member_created_at ON messages (to_member_id, created_at);
 CREATE INDEX idx_messages_from_member_created_at ON messages (from_member_id, created_at);
 CREATE INDEX idx_messages_queued_head ON messages (to_member_id, created_at, message_id) WHERE status_state = 'queued';
 
@@ -3445,7 +3377,7 @@ Column semantics:
 | `members` | Decode `status` as `active` or `deregistered`. Retain deregistered rows for references. |
 | `member_placements` | Require the pending or concrete target of §5.5. Copy the Director's `mux_server` to member placements. Use §6.5 Multiplexer context for server identity. |
 | `director_sessions` | Publish the runner generation before native spawn and the native generation afterward. Bind during registration. Detach and clear samples on fleet deletion. Exit removes only the session. Stale generations grant no write authority. |
-| `messages` | Decode `status_state` as `queued`, `sent`, `manual_only` or `completed`. `status_timestamp` records the last transition. See §6.2 Messaging and §6.9 Message accounting. |
+| `messages` | Decode `status_state` as `queued`, `sent` or `uncertain`. `status_timestamp` records the last transition. See §6.2 Messaging and §6.9 Message accounting. |
 | `runtime_database_identity` | The singleton's random instance ID distinguishes initialized databases. Combine it with the file identity under §6.9. |
 | `member_runs` | Keep launch and generation data after deregistration. The partial unique index limits each member to one run outside the terminal states. |
 | `member_interactions`, `member_runtime_events` | Preserve episode and sequenced event history. Validate identities and payloads on read (§6.9 Persistence, notification and read interfaces). |

@@ -1488,14 +1488,9 @@ mod tests {
             payload["evidence"]["evidence_digest"],
             "caf206a6862b6350e3f5043024efc403d5b35246bfd688feacc4a59eadbead29"
         );
-        let consumed = crate::broker::poll_messages(&reader, fixture.director).unwrap();
         assert_eq!(
-            consumed,
-            [crate::broker::MessageRecord {
-                status: crate::broker::MessageStatus::Completed,
-                status_timestamp: consumed[0].status_timestamp.clone(),
-                ..message
-            }]
+            crate::broker::get_message(&reader, message.message_id).unwrap(),
+            message
         );
     }
 
@@ -1839,29 +1834,6 @@ mod tests {
         );
         assert_eq!(retry.notification_state, NotificationState::Inbox);
         assert_eq!(rows(&fixture.conn, "messages").len(), 1);
-    }
-
-    #[test]
-    fn poll_consumes_the_message_without_closing_the_observed_interaction() {
-        let mut fixture = Fixture::new();
-        let owner = fixture.activate();
-        let event = fixture.open(&owner);
-        let consumed = crate::broker::poll_messages(&fixture.conn, fixture.director).unwrap();
-        assert_eq!(
-            consumed
-                .iter()
-                .map(|m| Some(m.message_id))
-                .collect::<Vec<_>>(),
-            [event.message_id]
-        );
-        let view = storage::get_event(&fixture.reopen(), event.event_id).unwrap();
-        assert_eq!(view.interaction.unwrap().closed_at, None);
-        assert_eq!(view.event.payload_json["decision_outcome"], "unknown");
-        assert!(
-            crate::broker::poll_messages(&fixture.conn, fixture.director)
-                .unwrap()
-                .is_empty()
-        );
     }
 
     #[test]

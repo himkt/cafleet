@@ -6,7 +6,6 @@
     "shell": {
       "*": "ask",
       "cafleet message send *": "allow",
-      "cafleet message poll *": "allow",
       "cafleet message show *": "allow"
     },
     "read": {

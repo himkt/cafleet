@@ -341,8 +341,8 @@
               "codex-0.169.0-composer-prompt-paste-placeholder-1024-literal-herdr-81-1",
               "codex-0.169.0-composer-prompt-wrap-literal-tmux-120-1",
               "codex-0.169.0-composer-prompt-paste-2000-literal-tmux-120-1",
-              "codex-0.170.0-composer-geometry-idle-empty-herdr-12x120-1",
-              "codex-0.170.0-composer-geometry-idle-empty-herdr-12x80-1",
+              "codex-0.177.3-composer-geometry-idle-empty-herdr-12x120-1",
+              "codex-0.177.3-composer-geometry-idle-empty-herdr-12x80-1",
               "codex-0.170.0-composer-geometry-idle-empty-herdr-9x120-1",
               "codex-0.170.0-composer-geometry-idle-empty-herdr-9x80-1",
               "codex-0.170.0-composer-geometry-idle-empty-tmux-12x120-1",
@@ -353,8 +353,8 @@
               "codex-0.170.0-composer-geometry-idle-hold-herdr-2x10-1",
               "codex-0.170.0-composer-geometry-idle-hold-herdr-4x40-1",
               "codex-0.170.0-composer-geometry-idle-hold-tmux-2x10-1",
-              "codex-0.170.0-composer-geometry-idle-one-herdr-12x120-1",
-              "codex-0.170.0-composer-geometry-idle-one-herdr-12x80-1",
+              "codex-0.177.3-composer-geometry-idle-one-herdr-12x120-1",
+              "codex-0.177.3-composer-geometry-idle-one-herdr-12x80-1",
               "codex-0.170.0-composer-geometry-idle-one-herdr-9x120-1",
               "codex-0.170.0-composer-geometry-idle-one-herdr-9x80-1",
               "codex-0.170.0-composer-geometry-idle-one-tmux-12x120-1",
@@ -21009,8 +21009,8 @@
         "answers": {}
       }
     },
-    "codex-0.170.0-composer-geometry-idle-empty-herdr-12x120-1": {
-      "native_version": "0.170.0",
+    "codex-0.177.3-composer-geometry-idle-empty-herdr-12x120-1": {
+      "native_version": "0.177.3",
       "composer_evidence": [
         {
           "operation": "prompt",
@@ -21029,16 +21029,16 @@
       "cursor_col": null,
       "multiplexer": "herdr",
       "lines": [
-        "› You are probe member 9 for CAFleet composer geometry measurements; do no repository work. When a cafleet message arr… ",
+        "                                                                                                                        ",
         " ",
-        "• cafleet message poll 9 --database-url sqlite:////tmp/cf0248/hd.db --json の結果は []",
-        "  でした。受信メッセージはありません。",
+        "▸ Worked for 5s • 09:32                                                                                                 ",
         " ",
-        "  Worked for 6s • 08:57                                                                                                 ",
+        "• FETCH",
+        "  └ Tip: Use /keymap to configure keyboard shortcuts.",
         " ",
-        " ",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
         "› Ask Codex to do anything",
-        "",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
         "",
         "  ← for agents · ? for shortcuts                                                               ⚠ 1 warning · f2 to view"
       ],
@@ -21065,19 +21065,7 @@
         {
           "row": 0,
           "start_col": 0,
-          "end_col": 2,
-          "faint": true,
-          "foreground": {
-            "kind": "rgb",
-            "r": 238,
-            "g": 238,
-            "b": 238
-          }
-        },
-        {
-          "row": 0,
-          "start_col": 2,
-          "end_col": 119,
+          "end_col": 120,
           "faint": false,
           "foreground": {
             "kind": "rgb",
@@ -21089,14 +21077,41 @@
         {
           "row": 2,
           "start_col": 0,
+          "end_col": 120,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 4,
+          "start_col": 0,
           "end_col": 2,
           "faint": true,
           "foreground": null
         },
         {
-          "row": 2,
-          "start_col": 84,
-          "end_col": 86,
+          "row": 5,
+          "start_col": 0,
+          "end_col": 4,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 5,
+          "start_col": 4,
+          "end_col": 8,
+          "faint": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 243,
+            "g": 139,
+            "b": 168
+          },
+          "bold": true
+        },
+        {
+          "row": 5,
+          "start_col": 13,
+          "end_col": 20,
           "faint": false,
           "foreground": {
             "kind": "rgb",
@@ -21106,11 +21121,24 @@
           }
         },
         {
-          "row": 5,
+          "row": 7,
           "start_col": 0,
-          "end_col": 23,
-          "faint": true,
-          "foreground": null
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          }
+        },
+        {
+          "row": 8,
+          "start_col": 0,
+          "end_col": 2,
+          "faint": false,
+          "foreground": null,
+          "bold": true
         },
         {
           "row": 8,
@@ -21118,6 +21146,34 @@
           "end_col": 26,
           "faint": true,
           "foreground": null
+        },
+        {
+          "row": 9,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          }
+        },
+        {
+          "row": 11,
+          "start_col": 2,
+          "end_col": 4,
+          "faint": false,
+          "foreground": null,
+          "bold": true
+        },
+        {
+          "row": 11,
+          "start_col": 17,
+          "end_col": 19,
+          "faint": false,
+          "foreground": null,
+          "bold": true
         },
         {
           "row": 11,
@@ -21130,6 +21186,14 @@
             "g": 167,
             "b": 103
           }
+        },
+        {
+          "row": 11,
+          "start_col": 109,
+          "end_col": 112,
+          "faint": false,
+          "foreground": null,
+          "bold": true
         }
       ],
       "expected_observation": {
@@ -21165,8 +21229,8 @@
         "answers": {}
       }
     },
-    "codex-0.170.0-composer-geometry-idle-empty-herdr-12x80-1": {
-      "native_version": "0.170.0",
+    "codex-0.177.3-composer-geometry-idle-empty-herdr-12x80-1": {
+      "native_version": "0.177.3",
       "composer_evidence": [
         {
           "operation": "prompt",
@@ -21185,16 +21249,16 @@
       "cursor_col": null,
       "multiplexer": "herdr",
       "lines": [
-        "› You are probe member 9 for CAFleet composer geometry measurements; do no rep… ",
+        "                                                                                ",
         " ",
-        "• cafleet message poll 9 --database-url sqlite:////tmp/cf0248/hd.db --json",
-        "  の結果は [] でした。受信メッセージはありません。",
+        "▸ Worked for 5s • 09:32                                                         ",
         " ",
-        "  Worked for 6s • 08:57                                                         ",
+        "• FETCH",
+        "  └ Tip: Use /keymap to configure keyboard shortcuts.",
         " ",
-        " ",
+        "────────────────────────────────────────────────────────────────────────────────",
         "› Ask Codex to do anything",
-        " ",
+        "────────────────────────────────────────────────────────────────────────────────",
         "",
         "  ← for agents · ? for shortcuts                       ⚠ 1 warning · f2 to view"
       ],
@@ -21221,19 +21285,7 @@
         {
           "row": 0,
           "start_col": 0,
-          "end_col": 2,
-          "faint": true,
-          "foreground": {
-            "kind": "rgb",
-            "r": 238,
-            "g": 238,
-            "b": 238
-          }
-        },
-        {
-          "row": 0,
-          "start_col": 2,
-          "end_col": 79,
+          "end_col": 80,
           "faint": false,
           "foreground": {
             "kind": "rgb",
@@ -21245,14 +21297,41 @@
         {
           "row": 2,
           "start_col": 0,
+          "end_col": 80,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 4,
+          "start_col": 0,
           "end_col": 2,
           "faint": true,
           "foreground": null
         },
         {
-          "row": 3,
-          "start_col": 11,
-          "end_col": 13,
+          "row": 5,
+          "start_col": 0,
+          "end_col": 4,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 5,
+          "start_col": 4,
+          "end_col": 8,
+          "faint": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 243,
+            "g": 139,
+            "b": 168
+          },
+          "bold": true
+        },
+        {
+          "row": 5,
+          "start_col": 13,
+          "end_col": 20,
           "faint": false,
           "foreground": {
             "kind": "rgb",
@@ -21262,11 +21341,24 @@
           }
         },
         {
-          "row": 5,
+          "row": 7,
           "start_col": 0,
-          "end_col": 23,
-          "faint": true,
-          "foreground": null
+          "end_col": 80,
+          "faint": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          }
+        },
+        {
+          "row": 8,
+          "start_col": 0,
+          "end_col": 1,
+          "faint": false,
+          "foreground": null,
+          "bold": true
         },
         {
           "row": 8,
@@ -21274,6 +21366,34 @@
           "end_col": 26,
           "faint": true,
           "foreground": null
+        },
+        {
+          "row": 9,
+          "start_col": 0,
+          "end_col": 80,
+          "faint": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          }
+        },
+        {
+          "row": 11,
+          "start_col": 2,
+          "end_col": 3,
+          "faint": false,
+          "foreground": null,
+          "bold": true
+        },
+        {
+          "row": 11,
+          "start_col": 17,
+          "end_col": 18,
+          "faint": false,
+          "foreground": null,
+          "bold": true
         },
         {
           "row": 11,
@@ -21286,6 +21406,14 @@
             "g": 167,
             "b": 103
           }
+        },
+        {
+          "row": 11,
+          "start_col": 69,
+          "end_col": 71,
+          "faint": false,
+          "foreground": null,
+          "bold": true
         }
       ],
       "expected_observation": {
@@ -22285,8 +22413,8 @@
         "answers": {}
       }
     },
-    "codex-0.170.0-composer-geometry-idle-one-herdr-12x120-1": {
-      "native_version": "0.170.0",
+    "codex-0.177.3-composer-geometry-idle-one-herdr-12x120-1": {
+      "native_version": "0.177.3",
       "composer_evidence": [
         {
           "operation": "prompt",
@@ -22311,16 +22439,16 @@
       "cursor_col": null,
       "multiplexer": "herdr",
       "lines": [
-        "› You are probe member 9 for CAFleet composer geometry measurements; do no repository work. When a cafleet message arr… ",
+        "› [cafleet #2 from #1] resume your work if something was running | fetch: cafleet message show 2 --json                 ",
+        "                                                                                                                        ",
         " ",
-        "• cafleet message poll 9 --database-url sqlite:////tmp/cf0248/hd.db --json の結果は []",
-        "  でした。受信メッセージはありません。",
+        "▸ Worked for 5s • 09:32                                                                                                 ",
         " ",
-        "  Worked for 6s • 08:57                                                                                                 ",
+        "• FETCH",
         " ",
-        " ",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
         "› QX one row",
-        "",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
         "",
         "                                                                                               ⚠ 1 warning · f2 to view"
       ],
@@ -22333,6 +22461,17 @@
       "cell_backgrounds": [
         {
           "row": 0,
+          "start_col": 0,
+          "end_col": 120,
+          "bg": {
+            "kind": "rgb",
+            "r": 68,
+            "g": 68,
+            "b": 68
+          }
+        },
+        {
+          "row": 1,
           "start_col": 0,
           "end_col": 120,
           "bg": {
@@ -22354,12 +22493,13 @@
             "r": 238,
             "g": 238,
             "b": 238
-          }
+          },
+          "bold": true
         },
         {
           "row": 0,
           "start_col": 2,
-          "end_col": 119,
+          "end_col": 120,
           "faint": false,
           "foreground": {
             "kind": "rgb",
@@ -22369,30 +22509,62 @@
           }
         },
         {
-          "row": 2,
+          "row": 1,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 238,
+            "g": 238,
+            "b": 238
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": true,
+          "foreground": null
+        },
+        {
+          "row": 5,
           "start_col": 0,
           "end_col": 2,
           "faint": true,
           "foreground": null
         },
         {
-          "row": 2,
-          "start_col": 84,
-          "end_col": 86,
+          "row": 7,
+          "start_col": 0,
+          "end_col": 120,
           "faint": false,
           "foreground": {
             "kind": "rgb",
-            "r": 166,
-            "g": 227,
-            "b": 161
+            "r": 128,
+            "g": 128,
+            "b": 128
           }
         },
         {
-          "row": 5,
+          "row": 8,
           "start_col": 0,
-          "end_col": 23,
-          "faint": true,
-          "foreground": null
+          "end_col": 2,
+          "faint": false,
+          "foreground": null,
+          "bold": true
+        },
+        {
+          "row": 9,
+          "start_col": 0,
+          "end_col": 120,
+          "faint": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          }
         },
         {
           "row": 11,
@@ -22405,6 +22577,14 @@
             "g": 167,
             "b": 103
           }
+        },
+        {
+          "row": 11,
+          "start_col": 109,
+          "end_col": 112,
+          "faint": false,
+          "foreground": null,
+          "bold": true
         }
       ],
       "expected_observation": {
@@ -22440,8 +22620,8 @@
         "answers": {}
       }
     },
-    "codex-0.170.0-composer-geometry-idle-one-herdr-12x80-1": {
-      "native_version": "0.170.0",
+    "codex-0.177.3-composer-geometry-idle-one-herdr-12x80-1": {
+      "native_version": "0.177.3",
       "composer_evidence": [
         {
           "operation": "prompt",
@@ -22466,16 +22646,16 @@
       "cursor_col": null,
       "multiplexer": "herdr",
       "lines": [
-        "› You are probe member 9 for CAFleet composer geometry measurements; do no rep… ",
+        "  cafleet message show 2 --json                                                 ",
+        "                                                                                ",
         " ",
-        "• cafleet message poll 9 --database-url sqlite:////tmp/cf0248/hd.db --json",
-        "  の結果は [] でした。受信メッセージはありません。",
+        "▸ Worked for 5s • 09:32                                                         ",
         " ",
-        "  Worked for 6s • 08:57                                                         ",
+        "• FETCH",
         " ",
-        " ",
+        "────────────────────────────────────────────────────────────────────────────────",
         "› QX one row",
-        " ",
+        "────────────────────────────────────────────────────────────────────────────────",
         "",
         "                                                       ⚠ 1 warning · f2 to view"
       ],
@@ -22496,25 +22676,24 @@
             "g": 68,
             "b": 68
           }
+        },
+        {
+          "row": 1,
+          "start_col": 0,
+          "end_col": 80,
+          "bg": {
+            "kind": "rgb",
+            "r": 68,
+            "g": 68,
+            "b": 68
+          }
         }
       ],
       "cell_styles": [
         {
           "row": 0,
           "start_col": 0,
-          "end_col": 2,
-          "faint": true,
-          "foreground": {
-            "kind": "rgb",
-            "r": 238,
-            "g": 238,
-            "b": 238
-          }
-        },
-        {
-          "row": 0,
-          "start_col": 2,
-          "end_col": 79,
+          "end_col": 80,
           "faint": false,
           "foreground": {
             "kind": "rgb",
@@ -22524,30 +22703,62 @@
           }
         },
         {
-          "row": 2,
+          "row": 1,
           "start_col": 0,
-          "end_col": 2,
-          "faint": true,
-          "foreground": null
+          "end_col": 80,
+          "faint": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 238,
+            "g": 238,
+            "b": 238
+          }
         },
         {
           "row": 3,
-          "start_col": 11,
-          "end_col": 13,
-          "faint": false,
-          "foreground": {
-            "kind": "rgb",
-            "r": 166,
-            "g": 227,
-            "b": 161
-          }
+          "start_col": 0,
+          "end_col": 80,
+          "faint": true,
+          "foreground": null
         },
         {
           "row": 5,
           "start_col": 0,
-          "end_col": 23,
+          "end_col": 2,
           "faint": true,
           "foreground": null
+        },
+        {
+          "row": 7,
+          "start_col": 0,
+          "end_col": 80,
+          "faint": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          }
+        },
+        {
+          "row": 8,
+          "start_col": 0,
+          "end_col": 1,
+          "faint": false,
+          "foreground": null,
+          "bold": true
+        },
+        {
+          "row": 9,
+          "start_col": 0,
+          "end_col": 80,
+          "faint": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          }
         },
         {
           "row": 11,
@@ -22560,6 +22771,14 @@
             "g": 167,
             "b": 103
           }
+        },
+        {
+          "row": 11,
+          "start_col": 69,
+          "end_col": 71,
+          "faint": false,
+          "foreground": null,
+          "bold": true
         }
       ],
       "expected_observation": {

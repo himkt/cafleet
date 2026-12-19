@@ -321,19 +321,12 @@ pub(crate) fn deregister_member_rows(
 }
 
 fn idle_seconds(row: &MemberActivity, now: jiff::Timestamp) -> Result<Option<i64>, CafleetError> {
-    let latest = [
-        ("messages.created_at", &row.last_sent),
-        ("messages.created_at", &row.last_recv),
-        ("messages.status_timestamp", &row.last_consumed),
-    ]
-    .into_iter()
-    .filter_map(|(field, value)| value.as_ref().map(|value| (field, value)))
-    .max_by_key(|(_, value)| *value);
-    let Some((field, latest)) = latest else {
+    let latest = row.last_sent.iter().chain(&row.last_recv).max();
+    let Some(latest) = latest else {
         return Ok(None);
     };
     let parsed = parse_rfc3339(latest).map_err(|_| CafleetError::InvalidStoredValue {
-        field: field.into(),
+        field: "messages.created_at".into(),
         value: latest.clone(),
     })?;
     let age = now
@@ -352,8 +345,7 @@ pub(crate) fn list_members(
     let mut stmt = conn.prepare(&format!(
         "SELECT {},
                 (SELECT MAX(created_at) FROM messages WHERE from_member_id=m.member_id),
-                (SELECT MAX(created_at) FROM messages WHERE to_member_id=m.member_id),
-                (SELECT MAX(status_timestamp) FROM messages WHERE to_member_id=m.member_id AND status_state='completed')
+                (SELECT MAX(created_at) FROM messages WHERE to_member_id=m.member_id)
          {MEMBER_FROM}
          WHERE m.fleet_id=?1 AND m.status='active'
          ORDER BY m.member_id",
@@ -364,7 +356,6 @@ pub(crate) fn list_members(
             member: member_row(row)?,
             last_sent: row.get(ACTIVITY_OFFSET)?,
             last_recv: row.get(ACTIVITY_OFFSET + 1)?,
-            last_consumed: row.get(ACTIVITY_OFFSET + 2)?,
             idle: None,
         })
     })?;
@@ -647,7 +638,7 @@ mod tests {
             rows[1].last_recv.as_deref(),
             Some(message.created_at.as_str())
         );
-        assert_eq!(rows[1].last_consumed, None);
+        assert!((0..=5).contains(&rows[1].idle.unwrap()));
         assert_eq!(rows[2].member.placement.mux_pane_id, None);
         assert_eq!(
             (
@@ -657,14 +648,6 @@ mod tests {
             ),
             (None, None, None)
         );
-        let consumed = broker::poll_messages(&conn, worker).unwrap();
-        assert_eq!(consumed.len(), 1);
-        let consumed_rows = list_members(&conn, fleet).unwrap();
-        assert_eq!(
-            consumed_rows[1].last_consumed,
-            Some(consumed[0].status_timestamp.clone())
-        );
-        assert!((0..=5).contains(&consumed_rows[1].idle.unwrap()));
         conn.execute(
             "UPDATE fleets SET director_member_id=?1 WHERE fleet_id=?2",
             params![worker, fleet],
@@ -678,7 +661,7 @@ mod tests {
     }
 
     #[test]
-    fn roster_counts_self_sends_in_both_directions_and_only_polls_as_consumption() {
+    fn roster_counts_self_sends_in_both_directions_by_creation_time() {
         let mut conn = initialized_memory_conn();
         let (fleet, director) = create_fleet_fixture(&mut conn, "delivery-activity");
         let worker = register(&mut conn, fleet, "worker", Some("%2"));
@@ -701,28 +684,10 @@ mod tests {
         assert_eq!(activity.member.member_id, worker);
         assert_eq!(activity.last_sent.as_deref(), Some(self_created));
         assert_eq!(activity.last_recv.as_deref(), Some(self_created));
-        assert_eq!(activity.last_consumed, None);
         assert!(activity.idle.unwrap() > 0);
-
-        let polled = broker::poll_messages(&conn, worker).unwrap();
-        assert_eq!(polled.len(), 1);
-        assert_eq!(polled[0].message_id, own.message_id);
-        let rows = list_members(&conn, fleet).unwrap();
-        let activity = &rows[1];
-        assert_eq!(activity.last_sent.as_deref(), Some(self_created));
-        assert_eq!(activity.last_recv.as_deref(), Some(self_created));
-        assert_eq!(
-            activity.last_consumed,
-            Some(polled[0].status_timestamp.clone())
-        );
-        assert!((0..=5).contains(&activity.idle.unwrap()));
     }
 
-    fn activity(
-        sent: Option<&str>,
-        received: Option<&str>,
-        consumed: Option<&str>,
-    ) -> MemberActivity {
+    fn activity(sent: Option<&str>, received: Option<&str>) -> MemberActivity {
         MemberActivity {
             member: MemberRecord {
                 member_id: 1,
@@ -748,7 +713,6 @@ mod tests {
             },
             last_sent: sent.map(str::to_owned),
             last_recv: received.map(str::to_owned),
-            last_consumed: consumed.map(str::to_owned),
             idle: None,
         }
     }
@@ -756,45 +720,41 @@ mod tests {
     #[test]
     fn idle_clamps_future_activity_to_zero() {
         let now = "2026-01-01T00:00:00Z".parse().unwrap();
-        let row = activity(None, None, Some("2026-01-01T00:01:00Z"));
+        let row = activity(None, Some("2026-01-01T00:01:00Z"));
         assert_eq!(idle_seconds(&row, now).unwrap(), Some(0));
     }
 
     #[test]
-    fn idle_measures_from_a_consumption_later_than_every_send_and_receipt() {
+    fn idle_measures_from_the_latest_send_or_receipt() {
         let now = "2026-01-01T00:00:00Z".parse().unwrap();
-        let row = activity(
-            Some("2025-12-31T23:00:00Z"),
-            Some("2025-12-31T23:00:00Z"),
-            Some("2025-12-31T23:59:30Z"),
-        );
-        assert_eq!(idle_seconds(&row, now).unwrap(), Some(30));
+        let older = Some("2025-12-31T23:00:00Z");
+        let latest = Some("2025-12-31T23:59:30.500Z");
+        for (name, row) in [
+            ("send", activity(latest, older)),
+            ("receipt", activity(older, latest)),
+        ] {
+            assert_eq!(idle_seconds(&row, now).unwrap(), Some(29), "{name}");
+        }
     }
 
     #[test]
     fn idle_is_absent_without_activity_and_refuses_a_corrupt_latest_timestamp() {
         let now = "2026-01-01T00:00:00Z".parse().unwrap();
-        assert_eq!(
-            idle_seconds(&activity(None, None, None), now).unwrap(),
-            None
-        );
-        for (row, field) in [
+        assert_eq!(idle_seconds(&activity(None, None), now).unwrap(), None);
+        for (name, row) in [
             (
-                activity(Some("z-invalid"), Some("2025-12-31T23:59:50Z"), None),
-                "messages.created_at",
+                "send",
+                activity(Some("z-invalid"), Some("2025-12-31T23:59:50Z")),
             ),
-            (
-                activity(None, Some("2025-12-31T23:59:50Z"), Some("z-invalid")),
-                "messages.status_timestamp",
-            ),
+            ("receipt", activity(None, Some("z-invalid"))),
         ] {
             assert!(
                 matches!(
                     idle_seconds(&row, now),
-                    Err(CafleetError::InvalidStoredValue { field: actual, value })
-                        if actual == field && value == "z-invalid"
+                    Err(CafleetError::InvalidStoredValue { field, value })
+                        if field == "messages.created_at" && value == "z-invalid"
                 ),
-                "{field}"
+                "{name}"
             );
         }
     }
@@ -805,7 +765,6 @@ mod tests {
         let row = activity(
             Some("2026-01-01 08:00:00+09:00"),
             Some("2025-12-31T23:59:50Z"),
-            None,
         );
         assert_eq!(idle_seconds(&row, now).unwrap(), Some(3600));
     }
@@ -1097,7 +1056,7 @@ mod tests {
             ("2025-12-31T23:59:59.950000+00:00", 1),
         ];
         for (stamp, seconds) in cases {
-            let row = activity(Some(stamp), None, None);
+            let row = activity(Some(stamp), None);
             assert_eq!(idle_seconds(&row, now).unwrap(), Some(seconds), "{stamp}");
         }
     }

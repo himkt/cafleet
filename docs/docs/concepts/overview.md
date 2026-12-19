@@ -14,7 +14,7 @@ CAFleet coordinates independent coding-agent sessions in tmux or herdr through d
 | broker | The CLI's synchronous SQLite data-access layer | [Storage](storage.md) |
 | message | One point-to-point delivery, whose original body remains readable by ID after delivery | [Output and formatting](https://github.com/himkt/cafleet/blob/main/SPEC.md#64-output--formatting) |
 | Message preview | The recipient's PTY displays the rendered body or a command to fetch it by ID | [Pane size](members.md#pane-size) |
-| Director delivery | The bound Director's PTY receives previews while the editor is available. Direct sessions receive messages through manual poll | [Director sessions](director.md) |
+| Director delivery | The bound Director's PTY receives previews while the editor is available | [Director sessions](director.md) |
 | runner | The owned PTY observer and input arbiter for a member run | [Member permission events](members.md#member-permission-events) |
 | runtime event | A durable typed terminal/lifecycle observation linked to the Director’s inbox | [Member runtime](https://github.com/himkt/cafleet/blob/main/SPEC.md#69-member-pty-runtime) |
 | coding-agent backend | The selected agent binary recorded in a placement | [Coding agents](coding-agents.md) |
@@ -39,7 +39,7 @@ The [subcommand summary](https://github.com/himkt/cafleet/blob/main/SPEC.md#subc
 
 ## Design document workflow
 
-Develop a feature through a reviewed design and an implementation. Give your coding agent one plain request per stage. The `cafleet-design-doc` skill dispatches the requested workflow, and each assigned teammate starts from the role section named in its prompt and loads both `cafleet` and `cafleet-design-doc` using its [backend's skill mechanism](coding-agents.md). Read durable coordination with `message show` (a poll consumes what it returns, so leave polling to the inbox owner) and inspect the team’s visible panes with `member capture`; the Director receives replies and checks evidence for as long as the fleet exists.
+Develop a feature through a reviewed design and an implementation. Give your coding agent one plain request per stage. The `cafleet-design-doc` skill dispatches the requested workflow, and each assigned teammate starts from the role section named in its prompt and loads both `cafleet` and `cafleet-design-doc` using its [backend's skill mechanism](coding-agents.md). Read durable coordination with `message show` and inspect the team’s visible panes with `member capture`; the Director receives replies and checks evidence for as long as the fleet exists.
 
 ### Prompts
 

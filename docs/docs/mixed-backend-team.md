@@ -28,7 +28,7 @@ Resolve diagnosis issues. For this example, use `cafleet launch -- claude` in yo
 cafleet fleet create --name demo --coding-agent claude
 ```
 
-Example output `1 director=2` identifies fleet 1 and Director 2. Creation registers the calling pane and server and binds this session to the fleet. A direct session may require [explicit placement](concepts/members.md#director-pane-verification) and uses manual polling.
+Example output `1 director=2` identifies fleet 1 and Director 2. Creation registers the calling pane and server and binds this session to the fleet.
 
 ### Create and dispatch a member
 
@@ -66,11 +66,7 @@ A successful send returns the stored message ID in the text message header or in
 
 ### Receive results
 
-Read the [inline body or fetch notice](concepts/members.md#pane-size). When delivery is held or unavailable, use the original Director ID and database for [manual polling](concepts/director.md#manual-polling).
-
-```bash
-cafleet message poll 2 --json
-```
+Read the [inline body or fetch notice](concepts/members.md#pane-size) in the Director editor. For held or unavailable delivery, follow [Missing replies](concepts/members.md#missing-replies).
 
 Record each message's ID, sender, required action and artifact pointers. Keep deferred questions and approvals in host-owned task state. For a missing message or text left in the editor, follow [generated input recovery](concepts/members.md#deliver-generated-input).
 
@@ -106,7 +102,7 @@ For a failed or uncertain attempt, inspect the pane and [resolve the receipt](co
 
 ### Close the fleet
 
-While the Director is active, poll for outstanding replies, recover missing messages by ID and resolve pending work and approvals. Then [close the fleet](concepts/members.md#teardown).
+While the Director is active, read outstanding PTY replies and recover missing messages by ID and resolve pending work and approvals. Then [close the fleet](concepts/members.md#teardown).
 
 ```bash
 cafleet fleet delete 1

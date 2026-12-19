@@ -2238,10 +2238,13 @@ mod tests {
         assert_eq!(outcome.run.status, RunStatus::Exited);
         assert_eq!(outcome.run.exit_code, Some(7));
         assert_eq!(outcome.run.resolved_mode, "approve-for-me");
-        let messages =
-            crate::broker::poll_messages(&fixture.conn, outcome.run.director_member_id).unwrap();
-        assert_eq!(messages.len(), 1);
-        let payload: serde_json::Value = serde_json::from_str(&messages[0].text).unwrap();
+        let message = crate::broker::messaging::oldest_queued_message(
+            &fixture.conn,
+            outcome.run.director_member_id,
+        )
+        .unwrap()
+        .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&message.text).unwrap();
         assert_eq!(payload["kind"], "runner_exited");
         assert_eq!(payload["cause"]["exit_code"], 7);
     }

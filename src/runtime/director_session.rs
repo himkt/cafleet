@@ -1,15 +1,10 @@
-use super::{
-    ProcessIdentity, ProcessTable, SystemProcessTable, TerminalSize, ensure, ensure_same_database,
-    error,
-};
+use super::{ProcessIdentity, ProcessTable, TerminalSize, ensure, ensure_same_database, error};
 use crate::broker::{self, Placement};
 use crate::coding_agent::CodingAgent;
 use crate::error::Result;
 use crate::multiplexer::{MultiplexerContext, caller};
-use crate::runtime::system::SystemRunner;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
-use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,35 +46,7 @@ fn executable_identity() -> Result<String> {
 }
 
 impl Session {
-    pub(crate) fn register(conn: &Connection, agent: CodingAgent) -> Result<Self> {
-        let env = crate::multiplexer::caller_env()?;
-        let ancestry = caller::walk(&SystemProcessTable);
-        require_complete(&ancestry)?;
-        ensure(
-            wrapper(&ancestry, &SystemProcessTable)?.is_none(),
-            "nested cafleet launch sessions are unsupported",
-        )?;
-        let (target, pane) = crate::cli::fleet::verified_env_pane(
-            &env,
-            Rc::new(SystemRunner),
-            &SystemProcessTable,
-            &ancestry,
-        )
-        .map_err(|cause| {
-            error(
-                cause
-                    .to_string()
-                    .replace("cafleet fleet create", "cafleet launch"),
-            )
-        })?;
-        let context = target
-            .mux
-            .pane_context(&pane)?
-            .ok_or_else(|| error("Director pane disappeared during launch"))?;
-        Self::insert(conn, agent, target.backend.name(), target.server, context)
-    }
-
-    fn insert(
+    pub(super) fn insert(
         conn: &Connection,
         agent: CodingAgent,
         backend: &str,
@@ -236,7 +203,7 @@ fn wrapper(ancestry: &caller::Ancestry, table: &dyn ProcessTable) -> Result<Opti
     Ok(found)
 }
 
-pub(crate) fn require_complete(ancestry: &caller::Ancestry) -> Result<()> {
+fn require_complete(ancestry: &caller::Ancestry) -> Result<()> {
     match &ancestry.end {
         caller::WalkEnd::Complete => Ok(()),
         caller::WalkEnd::Unreadable { cause } => {
@@ -246,6 +213,16 @@ pub(crate) fn require_complete(ancestry: &caller::Ancestry) -> Result<()> {
             "cannot identify Director launch: ancestry stopped at pid {pid}"
         ))),
     }
+}
+
+pub(super) fn launch_ancestry(table: &dyn ProcessTable) -> Result<caller::Ancestry> {
+    let ancestry = caller::walk(table);
+    require_complete(&ancestry)?;
+    ensure(
+        wrapper(&ancestry, table)?.is_none(),
+        "nested cafleet launch sessions are unsupported",
+    )?;
+    Ok(ancestry)
 }
 
 pub(crate) struct Registration {
@@ -258,11 +235,11 @@ impl Registration {
         ancestry: &caller::Ancestry,
         table: &dyn ProcessTable,
         agent: CodingAgent,
-    ) -> Result<Option<Self>> {
-        let Some(index) = wrapper(ancestry, table)? else {
-            return Ok(None);
-        };
+    ) -> Result<Self> {
         require_complete(ancestry)?;
+        let index = wrapper(ancestry, table)?.ok_or_else(|| {
+            error("cafleet fleet create requires a verified cafleet launch session. Start the Director with cafleet launch and retry from inside it.")
+        })?;
         let pid = ancestry.entries[index].0;
         let runner =
             ProcessIdentity::read(pid)?.ok_or_else(|| error("cafleet launch ancestor exited"))?;
@@ -303,7 +280,7 @@ impl Registration {
         }
         let result = Self { session };
         result.require_unbound(conn)?;
-        Ok(Some(result))
+        Ok(result)
     }
 
     pub(crate) fn require_unbound(&self, conn: &Connection) -> Result<()> {
@@ -345,12 +322,13 @@ impl Registration {
 pub(crate) mod test_support {
     use super::*;
     use crate::runtime::test_support::FixtureProcessTable;
+    use std::cell::RefCell;
     use std::process::{Child, Command};
 
     pub(crate) struct Launch {
         pub(crate) session: Session,
         pub(crate) table: FixtureProcessTable,
-        child: Child,
+        child: RefCell<Child>,
     }
 
     impl Launch {
@@ -369,7 +347,21 @@ pub(crate) mod test_support {
             .unwrap()
         }
         pub(crate) fn new(conn: &Connection) -> Self {
-            let session = Self::starting(conn);
+            Self::published(conn, Self::starting(conn))
+        }
+
+        pub(crate) fn at(
+            conn: &Connection,
+            backend: &str,
+            server: &str,
+            context: MultiplexerContext,
+        ) -> Self {
+            let session =
+                Session::insert(conn, CodingAgent::Codex, backend, server.into(), context).unwrap();
+            Self::published(conn, session)
+        }
+
+        fn published(conn: &Connection, session: Session) -> Self {
             let child = Command::new("sleep").arg("60").spawn().unwrap();
             let native = ProcessIdentity::read(i64::from(child.id()))
                 .unwrap()
@@ -393,7 +385,15 @@ pub(crate) mod test_support {
             Self {
                 session,
                 table,
-                child,
+                child: RefCell::new(child),
+            }
+        }
+
+        pub(crate) fn stop_native(&self) {
+            let mut child = self.child.borrow_mut();
+            if child.try_wait().unwrap().is_none() {
+                child.kill().unwrap();
+                child.wait().unwrap();
             }
         }
 
@@ -404,7 +404,6 @@ pub(crate) mod test_support {
                 &self.table,
                 CodingAgent::Codex,
             )
-            .unwrap()
             .unwrap();
             broker::register_fleet(conn, "bound", |tx, fleet_id| {
                 reg.bind(tx, fleet_id)?;
@@ -427,8 +426,7 @@ pub(crate) mod test_support {
 
     impl Drop for Launch {
         fn drop(&mut self) {
-            self.child.kill().unwrap();
-            self.child.wait().unwrap();
+            self.stop_native();
         }
     }
 }
@@ -438,6 +436,36 @@ mod tests {
     use super::test_support::Launch;
     use super::*;
     use crate::db::test_support::initialized_file_conn;
+    use crate::runtime::test_support::FixtureProcessTable;
+
+    #[test]
+    fn launch_ancestry_rejects_an_enclosing_relay_only_wrapper_and_incomplete_walks() {
+        let ordinary = FixtureProcessTable::new(30)
+            .process(30, 20, &["cafleet", "launch", "--", "tool"])
+            .process(20, 1, &["/bin/sh"]);
+        assert!(launch_ancestry(&ordinary).is_ok());
+        for (name, table, expected) in [
+            (
+                "nested relay-only launch",
+                FixtureProcessTable::new(30)
+                    .process(30, 20, &["cafleet", "launch", "--", "tool"])
+                    .process(20, 10, &["/bin/sh"])
+                    .process(10, 1, &["cafleet", "launch", "--", "bash"]),
+                "nested cafleet launch sessions are unsupported",
+            ),
+            (
+                "unreadable",
+                FixtureProcessTable::new(30)
+                    .process(30, 20, &["cafleet", "launch", "--", "tool"])
+                    .unreadable(20, "ancestry probe failed"),
+                "cannot identify Director launch: ancestry probe failed",
+            ),
+        ] {
+            let error = launch_ancestry(&table).expect_err("ancestry must be refused");
+            assert_eq!(error.exit_code(), 1, "{name}: {error}");
+            assert_eq!(error.message(), expected, "{name}");
+        }
+    }
 
     #[test]
     fn discovery_rejects_copied_and_replaced_files_even_with_the_same_instance() {
@@ -472,7 +500,9 @@ mod tests {
         let launch = Launch::new(&conn);
         assert!(launch.session.binding(&conn).unwrap().is_none());
         let bound = launch.bind(&mut conn);
-        broker::send_message(&mut conn, bound.director_id, bound.director_id, "retained").unwrap();
+        let retained =
+            broker::send_message(&mut conn, bound.director_id, bound.director_id, "retained")
+                .unwrap();
         for change in [
             "PRAGMA application_id=1128351289",
             "UPDATE cafleet_database SET cafleet_version='different'",
@@ -494,8 +524,8 @@ mod tests {
         launch.session.remove(&conn).unwrap();
         assert!(launch.session.binding(&conn).is_err());
         assert_eq!(
-            broker::poll_messages(&conn, bound.director_id).unwrap()[0].text,
-            "retained"
+            broker::get_message(&conn, retained.message_id).unwrap(),
+            retained
         );
         assert_eq!(
             broker::require_live_fleet(&conn, bound.fleet_id)
@@ -517,7 +547,6 @@ mod tests {
             &launch.table,
             CodingAgent::Codex,
         )
-        .unwrap()
         .unwrap();
         let bound = launch.bind(&mut conn);
         let conflict = broker::register_fleet(&mut other, "contender", |tx, _| {

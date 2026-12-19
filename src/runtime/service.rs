@@ -4347,15 +4347,6 @@ pub(crate) mod test_support {
                 self.message(body).status
             }
 
-            /// The messages the run's member polls now, consuming them.
-            pub(crate) fn poll(&self) -> Vec<crate::broker::MessageRecord> {
-                crate::broker::messaging::poll_messages(
-                    &self.fixture.conn,
-                    self.fixture.run.member_id,
-                )
-                .unwrap()
-            }
-
             /// Switches how the synthetic child paints text it receives from now on.
             pub(crate) fn set_paint(&self, paint: Paint) {
                 self.paint
@@ -5567,8 +5558,9 @@ mod tests {
     }
 
     mod message_delivery {
-        use crate::broker::MessageStatus::{Completed, ManualOnly, Queued, Sent};
+        use crate::broker::MessageStatus::{Queued, Sent, Uncertain};
         use crate::runtime::service::test_support::scenario::*;
+        use crate::time::Clock;
         use std::time::Duration;
 
         const BODY: &str = "first message";
@@ -5640,7 +5632,6 @@ mod tests {
             assert_eq!(runner.child.written, expected.as_bytes());
             assert_eq!(runner.message(BODY), first);
             assert_eq!(runner.message_status(NEXT), Sent);
-            assert!(runner.poll().is_empty());
         }
 
         #[test]
@@ -5669,19 +5660,22 @@ mod tests {
         }
 
         #[test]
-        fn a_poll_before_the_pane_becomes_available_prevents_literal_injection() {
+        fn a_held_pane_preserves_the_queued_message_until_released() {
             let mut runner = Runner::message_runner(Paint::Whole);
             runner.step(Step::HoldPane);
             runner.step(Step::Message(BODY));
+            let queued = runner.message(BODY);
             runner.run_for(Duration::from_secs(1));
             assert!(runner.child.written.is_empty());
-            let records = runner.poll();
-            assert_eq!(records.len(), 1);
-            assert_eq!(records[0].status, Completed);
+            assert_eq!(queued.status, Queued);
+            assert_eq!(runner.message(BODY), queued);
             runner.step(Step::ReleasePane);
             runner.run_for(Duration::from_secs(3));
-            assert!(runner.child.written.is_empty());
-            assert_eq!(runner.message(BODY), records[0]);
+            assert_eq!(
+                runner.child.written,
+                format!("{}\r", runner.message_line(BODY)).as_bytes()
+            );
+            assert_eq!(runner.message_status(BODY), Sent);
         }
 
         #[test]
@@ -5691,16 +5685,17 @@ mod tests {
 
             let mut runner = Runner::message_runner(Paint::Whole);
             let url = format!("sqlite:///{}", runner.fixture.conn.path().unwrap());
-            let poller = crate::db::connect(&url).unwrap();
-            poller.busy_timeout(Duration::ZERO).unwrap();
-            let member = runner.fixture.run.member_id;
+            let mut rival = crate::db::connect(&url).unwrap();
+            rival.busy_timeout(Duration::ZERO).unwrap();
             let competed = Rc::new(Cell::new(false));
             let signal = competed.clone();
             runner.child.before_next_write = Some(Box::new(move || {
-                let poll = crate::broker::poll_messages(&poller, member);
-                assert!(
-                    poll.is_err(),
-                    "poll acquires no writer during the literal: {poll:?}"
+                let error = rival
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .unwrap_err();
+                assert_eq!(
+                    error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy)
                 );
                 signal.set(true);
                 Ok(())
@@ -5709,19 +5704,17 @@ mod tests {
             runner.run_for(Duration::from_secs(3));
             assert!(competed.get());
             assert_eq!(runner.message_status(BODY), Sent);
-            assert!(runner.poll().is_empty());
         }
 
         #[test]
-        fn an_unverified_composer_leaves_the_body_for_manual_recovery() {
+        fn an_unverified_composer_preserves_the_queued_message() {
             let mut runner = Runner::unverified(None);
             runner.step(Step::Message(BODY));
+            let queued = runner.message(BODY);
             runner.run_for(Duration::from_secs(3));
             assert!(runner.child.written.is_empty());
-            assert_eq!(runner.message_status(BODY), Queued);
-            let recovered = runner.poll();
-            assert_eq!(recovered.len(), 1);
-            assert_eq!(recovered[0].text, BODY);
+            assert_eq!(queued.status, Queued);
+            assert_eq!(runner.message(BODY), queued);
         }
 
         #[test]
@@ -5752,26 +5745,37 @@ mod tests {
         }
 
         #[test]
-        fn a_zero_byte_literal_keeps_the_head_queued_and_a_short_literal_is_recoverable() {
-            for (limit, status) in [(0, Queued), (20, ManualOnly)] {
+        fn zero_byte_literals_retry_and_short_literals_stay_uncertain() {
+            for (limit, status) in [(0, Queued), (20, Uncertain)] {
                 let mut runner = Runner::message_runner(Paint::Whole);
                 runner.child.write_limit = Some(limit);
                 runner.step(Step::Message(BODY));
+                let queued = runner.message(BODY);
+                let started = runner.clock.wall_stamp();
                 runner.run_for(Duration::from_secs(3));
                 let literal = runner.message_line(BODY);
                 assert_eq!(runner.child.written, literal.as_bytes()[..limit], "{limit}");
-                assert_eq!(runner.message_status(BODY), status, "{limit}");
+                let after_write = runner.message(BODY);
+                assert_eq!(after_write.status, status, "{limit}");
+                assert_eq!(after_write.text, BODY, "{limit}");
                 runner.child.write_limit = None;
+                runner.run_for(Duration::from_secs(4));
                 if limit == 0 {
-                    runner.run_for(Duration::from_secs(4));
-                    assert_eq!(runner.child.written, format!("{literal}\r").as_bytes());
-                    assert_eq!(runner.message_status(BODY), Sent);
+                    assert_eq!(after_write, queued, "{limit}");
+                    assert_eq!(
+                        runner.child.written,
+                        format!("{literal}\r").as_bytes(),
+                        "{limit}"
+                    );
+                    assert_eq!(runner.message_status(BODY), Sent, "{limit}");
                 } else {
-                    let polled = runner.poll();
-                    assert_eq!(polled.len(), 1);
-                    assert_eq!(polled[0].text, BODY);
-                    runner.run_for(Duration::from_secs(3));
-                    assert_eq!(runner.child.written, literal.as_bytes()[..limit]);
+                    assert!(
+                        (started..=runner.clock.wall_stamp())
+                            .contains(&after_write.status_timestamp),
+                        "{limit}"
+                    );
+                    assert_eq!(runner.child.written, literal.as_bytes()[..limit], "{limit}");
+                    assert_eq!(runner.message(BODY), after_write, "{limit}");
                 }
             }
         }
@@ -5847,7 +5851,7 @@ mod tests {
         }
 
         #[test]
-        fn an_unfinishable_paste_leaves_the_message_manual_only() {
+        fn an_unfinishable_paste_leaves_the_message_uncertain() {
             use crate::runtime::TerminalSize;
             use std::cell::Cell;
             use std::rc::Rc;
@@ -5878,8 +5882,8 @@ mod tests {
                     .find_map(|_| runner.try_turn().err())
                     .expect("an unfinishable paste fails the relay");
                 assert_eq!(runner.child.written.len(), limit, "{name}: {failure}");
-                assert_eq!(runner.message_status(BODY), ManualOnly, "{name}");
-                assert_eq!(runner.poll()[0].text, BODY, "{name}");
+                assert_eq!(runner.message_status(BODY), Uncertain, "{name}");
+                assert_eq!(runner.message(BODY).text, BODY, "{name}");
             }
         }
 
@@ -5896,16 +5900,34 @@ mod tests {
                 )
                 .unwrap();
             runner.step(Step::Message(BODY));
+            let queued = runner.message(BODY);
             runner.run_for(Duration::from_secs(3));
             let literal = runner.message_line(BODY);
             assert_eq!(runner.child.written, literal.as_bytes());
-            assert_eq!(runner.message_status(BODY), Queued);
-            assert_eq!(runner.poll()[0].text, BODY);
+            assert_eq!(queued.status, Queued);
+            assert_eq!(runner.message(BODY), queued);
+
+            runner
+                .fixture
+                .conn
+                .execute_batch("DROP TRIGGER fail_sent_record")
+                .unwrap();
             runner.repaint(Paint::Empty);
             runner.step(Step::Message(NEXT));
+            let next = runner.message(NEXT);
+            let attempted = std::rc::Rc::new(std::cell::Cell::new(false));
+            let signal = attempted.clone();
+            runner.child.before_next_write = Some(Box::new(move || {
+                signal.set(true);
+                Ok(())
+            }));
             runner.run_for(Duration::from_secs(4));
+
+            assert!(!attempted.get());
             assert_eq!(runner.child.written, literal.as_bytes());
-            assert_eq!(runner.message_status(NEXT), Queued);
+            assert_eq!(runner.message(BODY), queued);
+            assert_eq!(next.status, Queued);
+            assert_eq!(runner.message(NEXT), next);
         }
 
         #[test]

@@ -314,7 +314,7 @@ fn gather(inputs: &DoctorInputs<'_>) -> Report {
             checks.push(member_geometry_check(run.member_id, &run, &probe));
         }
         for director in directors {
-            checks.extend(director.checks(now, database_url));
+            checks.extend(director.checks(now));
         }
         checks.extend(agents);
         Report { checks }
@@ -492,7 +492,7 @@ impl DirectorHealth {
 }
 
 impl DirectorPane {
-    fn checks(self, now: Timestamp, database_url: Option<&str>) -> Vec<Check> {
+    fn checks(self, now: Timestamp) -> Vec<Check> {
         let id = self.director_member_id;
         let name = format!("fleet.{}.director", self.fleet_id);
         let delivery = |status, detail: String| {
@@ -502,17 +502,16 @@ impl DirectorPane {
                 format!("director={id} {detail}"),
             )
         };
-        let manual = || {
+        let recreate = |reason| {
             vec![delivery(
-                CheckStatus::Info,
+                CheckStatus::Warn,
                 format!(
-                    "manual poll: {}",
-                    crate::cli::poll_command(id, database_url)
+                    "{reason}; inspect or tear down this fleet, then start a supported Director and register a new fleet"
                 ),
             )]
         };
         let Some(session) = self.session else {
-            return manual();
+            return recreate("no live Director launch binding");
         };
         let unavailable = |reason: String| {
             Check::new(
@@ -522,7 +521,7 @@ impl DirectorPane {
             )
         };
         match session.live() {
-            Ok(false) => return manual(),
+            Ok(false) => return recreate("Director launch process exited"),
             Err(cause) => {
                 return vec![
                     delivery(CheckStatus::Warn, format!("process unavailable: {cause}")),
@@ -539,11 +538,15 @@ impl DirectorPane {
             Some("held") => (CheckStatus::Info, format!("held {}", session.detail)),
             Some(_) => (
                 CheckStatus::Warn,
-                format!("unavailable {}; use manual poll", session.detail),
+                format!(
+                    "unavailable {}; resolve the reported reason (check database availability for storage_unavailable)",
+                    session.detail
+                ),
             ),
             None => (
                 CheckStatus::Warn,
-                "missing or stale sample; use manual poll".into(),
+                "missing or stale sample; check that cafleet launch is responsive and rerun doctor"
+                    .into(),
             ),
         };
         let geometry = match session.dimensions.filter(|_| fresh) {
@@ -972,7 +975,7 @@ mod tests {
         use crate::db::test_support::{initialized_memory_conn, trace_statements};
 
         #[test]
-        fn director_inventory_checks_only_the_live_launch_sample_and_its_published_minimum() {
+        fn director_inventory_renders_delivery_state_and_recovery_guidance() {
             use crate::runtime::{
                 TerminalSize,
                 director_session::{Sample, test_support::Launch},
@@ -988,15 +991,8 @@ mod tests {
                 "private",
             )
             .unwrap();
-            let checks = |now| {
-                director_panes(&conn)
-                    .unwrap()
-                    .pop()
-                    .unwrap()
-                    .checks(now, None)
-            };
             let size = TerminalSize { rows: 9, cols: 80 };
-            let publish = |state, reason, minimum, message_id| {
+            let publish = |state, reason, minimum, message_id, uncertain_message_id| {
                 launch
                     .session
                     .publish_sample(
@@ -1008,72 +1004,120 @@ mod tests {
                             state,
                             reason,
                             message_id,
-                            uncertain_message_id: message_id,
+                            uncertain_message_id,
                         },
                     )
-                    .unwrap()
+                    .unwrap();
             };
+            let inventory = |conn: &rusqlite::Connection, now| {
+                director_panes(conn).unwrap().pop().unwrap().checks(now)
+            };
+            let check = |name: &str, rows: Vec<Check>, status: CheckStatus, expected: &[&str]| {
+                let detail = &rows[0].detail;
+                assert_eq!(rows[0].status, status, "{name}: {detail}");
+                assert!(rows[0].name.ends_with(".director.delivery"), "{name}");
+                for part in expected {
+                    assert!(
+                        detail.contains(part),
+                        "{name}: expected {part:?} in {detail:?}"
+                    );
+                }
+                assert!(!detail.contains("private"), "{name}");
+                let row_name = rows[0].name.clone();
+                let detail = detail.clone();
+                let report = Report { checks: rows };
+                let rendered = render(&report, Mode::Text);
+                assert_eq!(
+                    rendered.lines().next().unwrap(),
+                    format!("{} {row_name}: {detail}", status.as_str()),
+                    "{name}"
+                );
+                let json: serde_json::Value =
+                    serde_json::from_str(&render(&report, Mode::Json)).unwrap();
+                assert_eq!(
+                    json[0],
+                    serde_json::json!({"name": row_name, "status": status.as_str(), "detail": detail}),
+                    "{name}"
+                );
+            };
+            check(
+                "no sample",
+                inventory(&conn, Timestamp::now()),
+                CheckStatus::Warn,
+                &["responsive", "doctor"],
+            );
 
-            let missing = checks(Timestamp::now());
-            assert_eq!(missing[0].status, CheckStatus::Warn);
-            assert_eq!(missing[1].status, CheckStatus::Info);
-            publish("unavailable", "unverified_version", None, None);
-            let unavailable = checks(Timestamp::now());
-            assert_eq!(unavailable[0].status, CheckStatus::Warn);
-            assert!(unavailable[0].detail.contains("unverified_version"));
-            assert_eq!(unavailable[1].status, CheckStatus::Info);
-            publish(
-                "held",
-                "waiting_for_clear",
-                Some(TerminalSize { rows: 10, cols: 80 }),
-                Some(message.message_id),
-            );
-            let held = checks(Timestamp::now());
-            assert_eq!(held[0].status, CheckStatus::Info);
-            assert_eq!(held[1].status, CheckStatus::Warn);
-            publish("ready", "ready", Some(size), None);
+            let id = message.message_id;
+            let current = format!("message={id}");
+            let uncertain = format!("last_uncertain={id}");
+            for (state, reason, minimum, message_id, uncertain_id, status, geometry, detail) in [
+                (
+                    "unavailable",
+                    "storage_unavailable",
+                    None,
+                    Some(id),
+                    Some(id),
+                    CheckStatus::Warn,
+                    CheckStatus::Info,
+                    vec!["storage_unavailable", "database", &current, &uncertain],
+                ),
+                (
+                    "held",
+                    "waiting_for_clear",
+                    Some(TerminalSize { rows: 10, cols: 80 }),
+                    Some(id),
+                    None,
+                    CheckStatus::Info,
+                    CheckStatus::Warn,
+                    vec!["held", "waiting_for_clear", &current],
+                ),
+                (
+                    "ready",
+                    "ready",
+                    Some(size),
+                    None,
+                    None,
+                    CheckStatus::Ok,
+                    CheckStatus::Ok,
+                    vec!["ready", &uncertain],
+                ),
+            ] {
+                publish(state, reason, minimum, message_id, uncertain_id);
+                let checks = inventory(&conn, Timestamp::now());
+                assert_eq!(checks[1].status, geometry, "{state}");
+                check(state, checks, status, &detail);
+            }
             let now = Timestamp::now();
-            let ready = checks(now);
-            assert_eq!(ready[0].status, CheckStatus::Ok);
-            assert!(
-                ready[0]
-                    .detail
-                    .contains(&format!("last_uncertain={}", message.message_id))
-            );
-            assert!(!ready[0].detail.contains("private"));
-            assert_eq!(ready[1].status, CheckStatus::Ok);
-            let copy = dir.path().join("selected database.db");
-            std::fs::copy(conn.path().unwrap(), &copy).unwrap();
-            let settings = Settings::for_database(&copy);
-            let (database_check, _, mut copied) = database(&settings);
-            assert_eq!(database_check.status, CheckStatus::Ok);
-            let copy_checks = copied
-                .pop()
-                .unwrap()
-                .checks(now, Some(&settings.database_url));
-            assert_eq!(copy_checks.len(), 1);
-            assert_eq!(copy_checks[0].status, CheckStatus::Info);
-            assert_eq!(
-                copy_checks[0].detail,
-                format!(
-                    "director={0} manual poll: cafleet message poll {0} --json --database-url '{1}'",
-                    bound.director_id, settings.database_url
-                )
-            );
             for seconds in [-6, 6] {
-                let stale = checks(
+                let stale = inventory(
+                    &conn,
                     now.checked_add(jiff::SignedDuration::from_secs(seconds))
                         .unwrap(),
                 );
-                assert_eq!(stale[0].status, CheckStatus::Warn);
-                assert_eq!(stale[1].status, CheckStatus::Info);
+                assert_eq!(stale[1].status, CheckStatus::Info, "{seconds}");
+                check(
+                    "stale sample",
+                    stale,
+                    CheckStatus::Warn,
+                    &["stale", "responsive", "doctor"],
+                );
             }
+
             conn.execute("UPDATE director_sessions SET native_started_at='stale'", [])
                 .unwrap();
-            let manual = checks(now);
-            assert_eq!(manual.len(), 1);
-            assert_eq!(manual[0].status, CheckStatus::Info);
-            assert!(manual[0].detail.contains("manual poll"));
+            check(
+                "dead session",
+                inventory(&conn, now),
+                CheckStatus::Warn,
+                &["Director launch process exited", "register a new fleet"],
+            );
+            conn.execute("DELETE FROM director_sessions", []).unwrap();
+            check(
+                "absent session",
+                inventory(&conn, now),
+                CheckStatus::Warn,
+                &["no live Director launch binding", "register a new fleet"],
+            );
         }
 
         #[test]
@@ -1138,10 +1182,9 @@ mod tests {
             assert_eq!(panes[2].placement.mux_pane_id.as_deref(), Some("%42"));
             for pane in panes {
                 assert!(pane.session.is_none());
-                let checks = pane.checks(Timestamp::now(), None);
-                assert_eq!(checks.len(), 1);
-                assert_eq!(checks[0].status, CheckStatus::Info);
-                assert!(checks[0].detail.contains("manual poll"));
+                let checks = pane.checks(Timestamp::now());
+                assert_eq!(checks[0].status, CheckStatus::Warn);
+                assert!(checks[0].detail.contains("no live Director launch binding"));
             }
             assert_eq!(statements.len(), 1, "{statements:?}");
         }
