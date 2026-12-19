@@ -707,6 +707,49 @@ mod tests {
     }
 
     #[test]
+    fn director_holds_the_first_message_on_a_busy_codex_composer_until_fresh_idle() {
+        with_delivery(|fixture, director| {
+            let size = TerminalSize {
+                rows: 50,
+                cols: 160,
+            };
+            fixture.io.transport.resize(&mut fixture.io.pty, size).unwrap();
+            let message = fixture.send("ready for the next turn");
+            let composer = concat!(
+                "\x1b[47;1H\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m",
+                "\x1b[49;1H  GPT-6.3-Astra high fast · /private/tmp/capture · Context 0% used",
+                "\x1b[50;1H  \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts",
+                "\x1b[47;3H",
+            );
+            let busy = concat!(
+                "\x1b[?1049h\x1b[2J",
+                "\x1b[27;1H\x1b[2m    ▸ Running /bin/sleep 25\x1b[0m",
+                "\x1b[44;1H\x1b[2m◦ Working (5s • \x1b[0;1mesc\x1b[0;2m to interrupt) · ",
+                "1 background terminal running · /ps to view · /stop to close\x1b[0m",
+            );
+            fixture.io.pty.output.chunks.push_back(
+                [busy.as_bytes(), composer.as_bytes()].concat(),
+            );
+            fixture.step(director, None, 0).unwrap();
+            assert!(fixture.io.pty.written.is_empty(), "the first turn is busy");
+            assert_eq!(fixture.read(&message), message);
+            fixture.step(director, None, 1500).unwrap();
+            assert!(fixture.io.pty.written.is_empty(), "stale busy frame");
+            assert_eq!(fixture.read(&message), message);
+
+            let finished = "\x1b[27;1H\x1b[2K• \x1b[1mRan\x1b[0m /bin/sleep 25\x1b[44;1H\x1b[2K";
+            fixture.io.pty.output.chunks.push_back(
+                [finished.as_bytes(), composer.as_bytes()].concat(),
+            );
+            fixture.step(director, None, 250).unwrap();
+            let literal = fixture.literal(&message, "body: ready for the next turn");
+            let staged = format!("\x1b[200~{literal}\x1b[201~");
+            assert_eq!(fixture.io.pty.written, staged.as_bytes());
+            assert_eq!(fixture.read(&message).status, broker::MessageStatus::Sent);
+        });
+    }
+
+    #[test]
     fn director_queue_hint_blocks_admission_and_allows_pending_enter() {
         with_delivery(|fixture, director| {
             let first = fixture.send("wait for chat");
