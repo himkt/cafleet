@@ -12,6 +12,45 @@ mod tests {
     use std::time::Instant;
 
     #[test]
+    fn snapshot_capture_refuses_a_degraded_parser_and_keeps_forwarding_output() {
+        use super::{Relay, SnapshotRequest};
+        use crate::runtime::TerminalSize;
+        use crate::runtime::test_support::virtual_clock;
+        use crate::runtime::transport::ScreenObserver;
+        use crate::runtime::transport::test_support::{FakeDisplay, FakeInput, FakePty};
+        use crate::time::Clock;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let clock = virtual_clock();
+        let mut relay = Relay::new(
+            TerminalSize {
+                rows: 40,
+                cols: 120,
+            },
+            clock.clone(),
+            (FakeInput::default(), FakeDisplay::default()),
+            FakePty::new(b"native output", 32),
+        )
+        .unwrap();
+        let (reply, _response) = mpsc::channel();
+        let request = SnapshotRequest {
+            deadline: Deadline::until(clock.now() + Duration::from_secs(1)),
+            reply,
+        };
+
+        let healthy = request.capture(&mut relay).unwrap();
+        assert!(healthy.view().contents().contains("native output"));
+        relay.observer.parser_failure().unwrap();
+        relay.pty.output.chunks.push_back(b" continues".to_vec());
+
+        let refusal = request.capture(&mut relay).unwrap_err();
+        assert_eq!(refusal.message(), "Director terminal parser is degraded");
+        assert_eq!(relay.terminal.1.bytes, b"native output continues");
+        assert!(relay.pty.written.is_empty());
+    }
+
+    #[test]
     fn database_verification_accepts_the_open_file_and_its_canonical_alias() {
         let dir = tempfile::tempdir().unwrap();
         let conn = initialized_file_conn(&dir);

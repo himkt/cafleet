@@ -713,7 +713,11 @@ mod tests {
                 rows: 50,
                 cols: 160,
             };
-            fixture.io.transport.resize(&mut fixture.io.pty, size).unwrap();
+            fixture
+                .io
+                .transport
+                .resize(&mut fixture.io.pty, size)
+                .unwrap();
             let message = fixture.send("ready for the next turn");
             let composer = concat!(
                 "\x1b[47;1H\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m",
@@ -727,9 +731,12 @@ mod tests {
                 "\x1b[44;1H\x1b[2m◦ Working (5s • \x1b[0;1mesc\x1b[0;2m to interrupt) · ",
                 "1 background terminal running · /ps to view · /stop to close\x1b[0m",
             );
-            fixture.io.pty.output.chunks.push_back(
-                [busy.as_bytes(), composer.as_bytes()].concat(),
-            );
+            fixture
+                .io
+                .pty
+                .output
+                .chunks
+                .push_back([busy.as_bytes(), composer.as_bytes()].concat());
             fixture.step(director, None, 0).unwrap();
             assert!(fixture.io.pty.written.is_empty(), "the first turn is busy");
             assert_eq!(fixture.read(&message), message);
@@ -738,9 +745,12 @@ mod tests {
             assert_eq!(fixture.read(&message), message);
 
             let finished = "\x1b[27;1H\x1b[2K• \x1b[1mRan\x1b[0m /bin/sleep 25\x1b[44;1H\x1b[2K";
-            fixture.io.pty.output.chunks.push_back(
-                [finished.as_bytes(), composer.as_bytes()].concat(),
-            );
+            fixture
+                .io
+                .pty
+                .output
+                .chunks
+                .push_back([finished.as_bytes(), composer.as_bytes()].concat());
             fixture.step(director, None, 250).unwrap();
             let literal = fixture.literal(&message, "body: ready for the next turn");
             let staged = format!("\x1b[200~{literal}\x1b[201~");
@@ -1110,18 +1120,20 @@ mod tests {
         let mut launch = harness.runtime(&database_url, &["relay"]);
         launch.wait_for("ready for input");
         let uid = nix::unistd::geteuid().as_raw();
-        let socket = std::path::PathBuf::from(format!(
-            "/tmp/cafleet-director-{uid}/{}.sock",
-            launch.pid
-        ));
+        let socket =
+            std::path::PathBuf::from(format!("/tmp/cafleet-director-{uid}/{}.sock", launch.pid));
 
         let mut first = UnixStream::connect(&socket).unwrap();
         first.write_all(&2_u32.to_be_bytes()).unwrap();
         first.write_all(b"{").unwrap();
-        first.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        first
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
 
         let mut second = UnixStream::connect(&socket).unwrap();
-        second.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        second
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
         let mut length = [0; 4];
         second.read_exact(&mut length).unwrap();
         let length = u32::from_be_bytes(length);

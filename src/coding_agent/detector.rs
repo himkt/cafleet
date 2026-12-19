@@ -3353,7 +3353,10 @@ mod tests {
                     (45, &border),
                     (46, "❯\u{a0}"),
                     (47, &border),
-                    (49, "  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt"),
+                    (
+                        49,
+                        "  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt",
+                    ),
                 ],
             );
             let codex_busy = |command, working, status| {
@@ -3366,7 +3369,10 @@ mod tests {
                         (43, working),
                         (46, "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m"),
                         (48, status),
-                        (49, "  \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts"),
+                        (
+                            49,
+                            "  \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts",
+                        ),
                     ],
                 )
             };
@@ -3440,8 +3446,7 @@ mod tests {
             lines[35] = &border;
             lines[36] = "❯\u{a0}";
             lines[37] = &border;
-            lines[39] =
-                "  ⏵⏵ auto mode on (shift+tab to cycle) · gh auth login for PR status · esc to interrupt";
+            lines[39] = "  ⏵⏵ auto mode on (shift+tab to cycle) · gh auth login for PR status · esc to interrupt";
             let screen = TerminalState::replay(&ScreenCapture {
                 rows: 40,
                 cols: 120,
