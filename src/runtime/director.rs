@@ -857,7 +857,7 @@ mod tests {
             } else {
                 ""
             };
-            outer
+            let process = outer
                 .spawn(&SpawnSpec {
                     argv: vec![
                         std::env::current_exe().unwrap().to_str().unwrap().into(),
@@ -887,6 +887,7 @@ mod tests {
             RunningLaunch {
                 outer,
                 output: Vec::new(),
+                pid: process.pid,
             }
         }
 
@@ -898,6 +899,7 @@ mod tests {
     struct RunningLaunch {
         outer: PtySession,
         output: Vec<u8>,
+        pid: i64,
     }
 
     impl RunningLaunch {
@@ -1051,6 +1053,67 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_registration_is_refused_while_the_worker_waits_and_the_pty_stays_responsive() {
+        use std::io::{ErrorKind, Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        let harness = LaunchHarness::new();
+        let conn = initialized_file_conn(&harness.dir);
+        let database_url = format!("sqlite:///{}", conn.path().unwrap());
+        harness.stub(
+            "relay",
+            "printf 'ready for input\\n'\nIFS= read -r input\nprintf 'child received <%s>\\n' \"$input\"\nIFS= read -r input\n[ \"$input\" = exit ]",
+        );
+        let mut launch = harness.runtime(&database_url, &["relay"]);
+        launch.wait_for("ready for input");
+        let uid = nix::unistd::geteuid().as_raw();
+        let socket = std::path::PathBuf::from(format!(
+            "/tmp/cafleet-director-{uid}/{}.sock",
+            launch.pid
+        ));
+
+        let mut first = UnixStream::connect(&socket).unwrap();
+        first.write_all(&2_u32.to_be_bytes()).unwrap();
+        first.write_all(b"{").unwrap();
+        first.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+
+        let mut second = UnixStream::connect(&socket).unwrap();
+        second.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut length = [0; 4];
+        second.read_exact(&mut length).unwrap();
+        let length = u32::from_be_bytes(length);
+        assert!((1..=65_536).contains(&length), "{length}");
+        let mut body = vec![0; length as usize];
+        second.read_exact(&mut body).unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reply["status"], "refused");
+        assert!(
+            reply["error"]
+                .as_str()
+                .unwrap()
+                .contains("registration already in progress"),
+            "{reply}"
+        );
+
+        let input = b"human input\n";
+        assert_eq!(launch.outer.try_write(input).unwrap(), input.len());
+        launch.wait_for("child received <human input>");
+        let pending = first.read(&mut [0]).unwrap_err();
+        assert!(
+            matches!(pending.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+            "{pending}"
+        );
+
+        let exit = b"exit\n";
+        assert_eq!(launch.outer.try_write(exit).unwrap(), exit.len());
+        let output = launch.finish(0);
+        assert!(output.contains("outer terminal restored"), "{output}");
+        assert!(!socket.exists(), "the relay socket survives shutdown");
+        assert_eq!(director_session_count(&conn), 0);
+        assert!(crate::broker::list_fleets(&conn).unwrap().is_empty());
+    }
+
+    #[test]
     fn launch_returns_the_conventional_signal_status_and_restores_the_terminal() {
         let harness = LaunchHarness::new();
         harness.stub("signals", "kill -TERM $$");
@@ -1111,7 +1174,13 @@ mod tests {
         for (name, use_tmux, explicit_database, command, args) in [
             ("plain Claude", false, true, "claude", &[][..]),
             ("resumed Claude", true, true, "claude", &["--resume"][..]),
-            ("standalone Codex", true, false, "codex", &["--no-daemon"][..]),
+            (
+                "standalone Codex",
+                true,
+                false,
+                "codex",
+                &["--no-daemon"][..],
+            ),
             (
                 "standalone OpenCode",
                 true,
@@ -1173,7 +1242,10 @@ mod tests {
         let input = b"keep running\n";
         assert_eq!(launch.outer.try_write(input).unwrap(), input.len());
         let output = launch.finish(23);
-        assert!(output.contains("native received <keep running>"), "{output}");
+        assert!(
+            output.contains("native received <keep running>"),
+            "{output}"
+        );
         assert!(output.contains("outer terminal restored"), "{output}");
         assert_eq!(director_session_count(&conn), 0);
         assert!(!harness.dir.path().join("attempts").exists());
@@ -1216,12 +1288,7 @@ mod tests {
     }
 
     impl DeliveryFixture {
-        fn step(
-            &mut self,
-            director: &mut Director<'_>,
-            text: Option<&str>,
-            millis: u64,
-        ) -> Result<()> {
+        fn step(&mut self, director: &mut Director, text: Option<&str>, millis: u64) -> Result<()> {
             self.clock.advance(Duration::from_millis(millis));
             if let Some(text) = text {
                 self.io
@@ -1250,7 +1317,7 @@ mod tests {
         }
     }
 
-    fn with_delivery(test: impl FnOnce(&mut DeliveryFixture, &mut Director<'_>)) {
+    fn with_delivery(test: impl FnOnce(&mut DeliveryFixture, &mut Director)) {
         let dir = tempfile::tempdir().unwrap();
         let mut conn = initialized_file_conn(&dir);
         let settings = Settings::new(Some(format!("sqlite:///{}", conn.path().unwrap()))).unwrap();

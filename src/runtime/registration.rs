@@ -72,7 +72,10 @@ mod tests {
         payload.resize(MAX_PAYLOAD as usize, b' ');
         let (stored, peer) = read_request(frame(&payload)).unwrap();
         assert_eq!(stored.name, input["name"].as_str().unwrap());
-        assert_eq!(stored.coding_agent, crate::coding_agent::CodingAgent::Claude);
+        assert_eq!(
+            stored.coding_agent,
+            crate::coding_agent::CodingAgent::Claude
+        );
         assert_eq!(stored.database_identity, input["database_identity"]);
         assert_eq!(
             stored.deadline_monotonic_ns,
@@ -97,8 +100,14 @@ mod tests {
             ("truncated payload", vec![0, 0, 0, 2, b'{']),
             ("invalid UTF-8", frame(&[0xff])),
             ("malformed JSON", frame(b"{")),
-            ("missing coding agent", frame(&serde_json::to_vec(&missing).unwrap())),
-            ("unsupported version", frame(&serde_json::to_vec(&version).unwrap())),
+            (
+                "missing coding agent",
+                frame(&serde_json::to_vec(&missing).unwrap()),
+            ),
+            (
+                "unsupported version",
+                frame(&serde_json::to_vec(&version).unwrap()),
+            ),
         ];
         for (name, bytes) in cases {
             assert!(read_request(bytes).is_err(), "{name}");
@@ -121,7 +130,7 @@ mod tests {
 
     #[test]
     fn endpoint_reserves_a_private_socket_until_it_is_dropped() {
-        let uid = rustix::process::geteuid().as_raw();
+        let uid = nix::unistd::geteuid().as_raw();
         let root = std::path::PathBuf::from(format!("/tmp/cafleet-director-{uid}"));
         let path = root.join(format!("{}.sock", std::process::id()));
         let endpoint = Endpoint::bind().unwrap();
@@ -135,7 +144,10 @@ mod tests {
         assert_eq!(socket.uid(), uid);
         assert!(endpoint.accept().unwrap().is_none());
         assert!(Endpoint::bind().is_err());
-        assert_eq!(std::fs::symlink_metadata(&path).unwrap().ino(), socket.ino());
+        assert_eq!(
+            std::fs::symlink_metadata(&path).unwrap().ino(),
+            socket.ino()
+        );
 
         let _client = UnixStream::connect(&path).unwrap();
         assert!(endpoint.accept().unwrap().is_some());
@@ -178,15 +190,14 @@ mod tests {
     fn success_reply_uses_existing_director_shape_and_rejects_oversized_placement() {
         let mut fleet = created_fleet();
         let frame = success(&fleet).unwrap();
-        let output = crate::output::json::created_fleet(&fleet);
         assert_eq!(
             reply(&frame),
             json!({
                 "version": 1,
                 "status": "created",
-                "fleet_id": output["fleet_id"],
-                "created_at": output["created_at"],
-                "director": output["director"]
+                "fleet_id": fleet.fleet_id,
+                "created_at": fleet.created_at,
+                "director": crate::output::json::member(&fleet.director)
             })
         );
         let mut window = fleet.director.placement.mux_window_name.take().unwrap();
@@ -194,7 +205,13 @@ mod tests {
         fleet.director.placement.mux_window_name = Some(window);
         let maximum = success(&fleet).unwrap();
         assert_eq!(maximum.len(), MAX_PAYLOAD as usize + 4);
-        fleet.director.placement.mux_window_name.as_mut().unwrap().push('x');
+        fleet
+            .director
+            .placement
+            .mux_window_name
+            .as_mut()
+            .unwrap()
+            .push('x');
         assert!(success(&fleet).is_err());
     }
 

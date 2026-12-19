@@ -3214,9 +3214,158 @@ mod tests {
                 let profile = catalog.director_pty(agent, version).expect(fixture);
                 let detector = Detector::new(catalog, agent, Some(version));
                 let screen = replay_as_captured(fixture, |_| {}, None);
-                let result = detector.verify_director_frontend(profile, &screen);
-                assert!(result.is_ok(), "{fixture}: {result:?}");
+                let state = detector
+                    .verify_director_frontend(profile, &screen)
+                    .unwrap_or_else(|error| panic!("{fixture}: {error}"));
+                assert!(matches!(state, FrontendState::Idle), "{fixture}");
             }
+        }
+
+        fn busy_screen(
+            cols: u16,
+            editor: u16,
+            alternate: bool,
+            evidence: &[(u16, &str)],
+        ) -> ScreenSnapshot {
+            let rows = 50;
+            let mut lines = vec![""; usize::from(rows)];
+            for &(row, text) in evidence {
+                lines[usize::from(row)] = text;
+            }
+            TerminalState::replay(&ScreenCapture {
+                rows,
+                cols,
+                cursor: Some((editor, 2)),
+                alternate_screen: Some(alternate),
+                body: lines.join("\n"),
+            })
+            .unwrap()
+        }
+
+        #[test]
+        fn registration_accepts_measured_busy_chat_and_running_shell_frames() {
+            let border = "─".repeat(160);
+            let claude_tool = busy_screen(
+                160,
+                46,
+                true,
+                &[
+                    (8, "⏺ Running /bin/sleep 25 · 3s"),
+                    (43, "✢ Forming… (7s · ↓ 55 tokens)"),
+                    (45, &border),
+                    (46, "❯\u{a0}"),
+                    (47, &border),
+                    (49, "  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt"),
+                ],
+            );
+            let codex_busy = |command, working, status| {
+                busy_screen(
+                    160,
+                    46,
+                    true,
+                    &[
+                        command,
+                        (43, working),
+                        (46, "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m"),
+                        (48, status),
+                        (49, "  \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts"),
+                    ],
+                )
+            };
+            let codex_tool = codex_busy(
+                (26, "\x1b[2m    ▸ Running /bin/sleep 25\x1b[0m"),
+                "\x1b[2m◦ Working (5s • \x1b[0;1mesc\x1b[0;2m to interrupt) · \
+                 1 background terminal running · /ps to view · /stop to close\x1b[0m",
+                "  GPT-6.3-Astra high fast · /private/tmp/capture · Context 0% used",
+            );
+            let codex_shell = codex_busy(
+                (20, "• \x1b[1mRunning\x1b[0m /bin/sleep 25"),
+                "• \x1b[2mWorking (11s • \x1b[0;1mesc\x1b[0;2m to interrupt)\x1b[0m",
+                "  GPT-6.3-Astra default · /private/tmp/capture",
+            );
+            let opencode_busy = |editor_row, mode| {
+                let gutter = "\x1b[38;2;118;153;254m";
+                let hint = "\x1b[38;2;128;128;128m";
+                let key = "\x1b[38;2;255;255;255m";
+                let editor = format!("{gutter}┃{key}{:118}", "");
+                let footer = format!(
+                    "{gutter}🯧{key} esc interrupt{hint} · {gutter}Build{hint} · \
+                     {mode} · {key}ctrl+p{hint} menu"
+                );
+                busy_screen(
+                    119,
+                    editor_row,
+                    false,
+                    &[
+                        (editor_row - 2, "▪ oc mini v2.4.5 · /private/tmp/capture"),
+                        (editor_row, &editor),
+                        (editor_row + 2, &footer),
+                    ],
+                )
+            };
+            let opencode_tool = opencode_busy(
+                12,
+                "\x1b[38;2;255;255;255mGPT-6 Luna\x1b[38;2;128;128;128m · OpenCode Go",
+            );
+            let opencode_shell = opencode_busy(
+                8,
+                "\x1b[38;2;255;255;255mgpt-6-luna\x1b[38;2;128;128;128m · opencode-go",
+            );
+
+            let catalog = ProfileCatalog::bundled();
+            for (agent, version, case, screen) in [
+                (Claude, "2.1.337", "chat tool", claude_tool),
+                (Codex, "0.177.3", "chat tool", codex_tool),
+                (Codex, "0.177.3", "running shell", codex_shell),
+                (Opencode, "2.4.5", "chat tool", opencode_tool),
+                (Opencode, "2.4.5", "running shell", opencode_shell),
+            ] {
+                let profile = catalog.director_pty(agent, version).unwrap();
+                let detector = Detector::new(catalog, agent, Some(version));
+                let state = detector
+                    .verify_director_frontend(profile, &screen)
+                    .unwrap_or_else(|error| panic!("{agent:?} {case}: {error}"));
+                assert!(matches!(state, FrontendState::Busy), "{agent:?} {case}");
+            }
+        }
+
+        #[test]
+        fn registration_accepts_the_herdr_claude_busy_footer_with_pr_status() {
+            let catalog = ProfileCatalog::bundled();
+            let profile = catalog.director_pty(Claude, "2.1.337").unwrap();
+            let detector = Detector::new(catalog, Claude, Some("2.1.337"));
+            let border = "─".repeat(119);
+            let mut lines = vec![""; 40];
+            lines[24] = "  Waiting 25 seconds for the fixture gate · 19s";
+            lines[25] = "  ⎿  $ /bin/sleep 25 (19s)";
+            lines[32] = "✽ Forming… (23s · ↓ 91 tokens)";
+            lines[35] = &border;
+            lines[36] = "❯\u{a0}";
+            lines[37] = &border;
+            lines[39] =
+                "  ⏵⏵ auto mode on (shift+tab to cycle) · gh auth login for PR status · esc to interrupt";
+            let screen = TerminalState::replay(&ScreenCapture {
+                rows: 40,
+                cols: 120,
+                cursor: None,
+                alternate_screen: None,
+                body: lines.join("\n"),
+            })
+            .unwrap();
+
+            let state = detector.verify_director_frontend(profile, &screen).unwrap();
+            assert!(matches!(state, FrontendState::Busy));
+        }
+
+        #[test]
+        fn registration_refuses_an_unsubmitted_codex_shell_draft() {
+            let catalog = ProfileCatalog::bundled();
+            let fixture = "codex-0.177.3-composer-259-tmux-member-exec-120";
+            let screen = replay_as_captured(fixture, |_| {}, None);
+            let profile = catalog.director_pty(Codex, "0.177.3").unwrap();
+            let detector = Detector::new(catalog, Codex, Some("0.177.3"));
+            let result = detector.verify_director_frontend(profile, &screen);
+            assert!(result.is_err(), "{fixture}: {result:?}");
         }
 
         #[test]
