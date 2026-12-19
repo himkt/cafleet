@@ -149,10 +149,11 @@ mod tests {
     use crate::coding_agent::test_support::executable_stub;
     use crate::runtime::ProcessIdentity;
     use crate::time::Deadline;
+    use std::io::{BufRead, BufReader, Write};
     use std::os::unix::fs::symlink;
     use std::os::unix::process::CommandExt;
     use std::path::Path;
-    use std::process::Command;
+    use std::process::{Command, Stdio};
 
     #[test]
     #[ignore = "owned subprocess for native Director identity tests"]
@@ -214,5 +215,95 @@ mod tests {
 
         let stale = verify_image(&executable, directory.path(), "stale generation");
         assert!(!stale.contains("--version"), "{stale}");
+    }
+
+    #[test]
+    #[ignore = "owned subprocess for shell exec identity verification"]
+    fn inspect_shell_exec_identity_child() {
+        let directory = std::env::current_dir().unwrap();
+        let image = directory.join("native").canonicalize().unwrap();
+        let shim = executable_stub(
+            &directory,
+            "shim",
+            "printf 'shim ready\n'\nIFS= read -r proceed || exit 1\nexec \"$1\"",
+        );
+        let mut child = Command::new(shim)
+            .arg(&image)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        assert_eq!(line.trim_end(), "shim ready");
+        let pid = i64::from(child.id());
+        let generation = ProcessIdentity::read(pid).unwrap().unwrap();
+        let shell = super::executable_identity(pid).unwrap();
+
+        input.write_all(b"exec\n").unwrap();
+        line.clear();
+        output.read_line(&mut line).unwrap();
+        assert_eq!(line.trim_end(), "native ready");
+        assert_eq!(ProcessIdentity::read(pid).unwrap().unwrap(), generation);
+        assert_ne!(super::executable_identity(pid).unwrap(), shell);
+        assert!(!directory.join("version-probe").exists());
+
+        let native = Native::verify(&generation, CodingAgent::Codex, Deadline::new()).unwrap();
+        assert_eq!(native.agent, CodingAgent::Codex);
+        assert_eq!(native.version, "0.177.3");
+        assert_eq!(native.child, generation);
+        assert_eq!(
+            std::fs::read(directory.join("version-probe")).unwrap(),
+            b"--version\n"
+        );
+        native.recheck().unwrap();
+        input.write_all(b"q").unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn shell_shim_exec_keeps_the_child_generation_and_probes_the_absolute_native_image() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("native.c");
+        let image = directory.path().join("native");
+        std::fs::write(
+            &source,
+            r#"
+#include <stdio.h>
+#include <string.h>
+
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--version") == 0) {
+        FILE *marker = fopen("version-probe", "w");
+        if (!marker) return 1;
+        if (fprintf(marker, "%s\n", argv[1]) < 0 || fclose(marker) != 0) return 1;
+        puts("codex-cli 0.177.3");
+        return 0;
+    }
+    puts("native ready");
+    fflush(stdout);
+    return getchar() == 'q' ? 0 : 1;
+}
+"#,
+        )
+        .unwrap();
+        let built = Command::new("cc")
+            .arg(&source)
+            .arg("-o")
+            .arg(&image)
+            .output()
+            .unwrap();
+        assert!(built.status.success(), "{built:?}");
+        symlink(&image, directory.path().join("codex")).unwrap();
+
+        let output = run_test_child(
+            Command::new(std::env::current_exe().unwrap())
+                .current_dir(directory.path())
+                .env("PATH", directory.path()),
+            test_path!(inspect_shell_exec_identity_child),
+        );
+        assert!(output.status.success(), "{output:?}");
     }
 }
