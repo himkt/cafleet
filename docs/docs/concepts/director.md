@@ -1,22 +1,20 @@
 # Director sessions
 
-`cafleet launch` runs a command in a pseudo-terminal (PTY) and forwards your input, terminal size changes and the command's output. In an interactive terminal, use `cafleet launch -- bash` to start a shell or `cafleet launch -- codex resume` to open Codex's session picker. The command receives your arguments as supplied and owns their interpretation.
+`cafleet launch` runs a command in a pseudo-terminal (PTY) and forwards your input, terminal size changes and the command's output. The command receives your arguments as supplied and owns their interpretation. The relay opens a fleet database, queries the multiplexer and probes the native version only when registration requests those checks.
 
 ## Launch and register
 
 1. Open an interactive shell in tmux or herdr in your project directory.
-2. Run `cafleet launch [--database-url URL] -- COMMAND [ARG...]` with one of the Director frontends below. Use the same [database](storage.md#backend) for setup and registration.
-3. Ask the launched agent to run `cafleet fleet create --name example --coding-agent AGENT` with its actual backend. Record the returned fleet and Director IDs.
+2. Run `cafleet launch [--database-url URL] -- COMMAND [ARG...]` with the native frontend you use. Select the same [database](storage.md#backend) for setup, launch and fleet creation. With an explicit URL, use an absolute path so both processes resolve the same file.
+3. Enter the interactive conversation. Ask the launched agent to run `cafleet fleet create --name example --coding-agent AGENT` with its actual backend. Record the returned fleet and Director IDs.
 
-| Command after `--` | Director frontend |
+| Native launch example | Director frontend |
 |---|---|
-| `claude` | Claude Code with its configured defaults. Use exactly the command shown for a Director. |
-| `codex --no-daemon` | Codex with session-local tools. You can append native arguments, for example `resume --last`. |
-| `opencode mini --standalone` | OpenCode with a private server for CAFleet's goal plugin. You can append native arguments. |
+| `cafleet launch -- claude` or `cafleet launch -- claude --resume` | Claude Code. With `--resume`, choose the conversation, then ask Claude to register from that conversation. |
+| `cafleet launch -- codex --no-daemon` | Codex with session-local tools. Append native arguments such as `resume --last` to resume in that frontend. |
+| `cafleet launch -- opencode mini --standalone` | OpenCode Mini with a private server for CAFleet's goal plugin. Append native arguments as needed. |
 
-CAFleet verifies the exact native version declared by the installed release's bundled `director_pty` capability. An invalid pane, unavailable explicit database, failed version probe or unsupported version stops Director startup with a diagnostic.
-
-A command outside the table, such as `claude -p`, a path or a wrapper script, uses the terminal relay alone. This mode opens no fleet database, performs no native version probe and supports no fleet registration or automatic previews. A Director frontend also runs relay-only with a diagnostic when you launch it outside a multiplexer or when the default database is absent.
+Fleet creation verifies the running native executable and the exact frontend and version covered by the installed release. It checks the [pane](members.md#director-pane-verification), the database and positive evidence of interactive chat. A supported busy tool-call frame can qualify for registration. Automatic previews and Enter wait for the committed binding and fresh verified chat.
 
 For a separate database, run these commands in your shell.
 
@@ -31,7 +29,11 @@ Then ask Codex to run the following command with its shell tool.
 cafleet fleet create --name example --coding-agent codex --database-url sqlite:////tmp/director-example.db
 ```
 
-Each launch can host one active fleet at a time. If registration fails, check the executable, database, backend and [pane](members.md#director-pane-verification) against the launch and check `cafleet fleet list` before retrying. Deleting the fleet releases the session for another registration.
+### Recover registration
+
+Each launch can host one active fleet at a time. If registration is refused, use its diagnostic to fix the reported condition while the conversation stays open. For example, finish selecting a conversation, correct `--coding-agent` or initialize the selected database with `cafleet setup`. Retry from the same live conversation once the condition is resolved. If the relay started in the wrong pane or with the wrong database selector, start it with the intended pane or selector and resume the conversation there.
+
+If a request timed out or disconnected before the outcome arrived, run `cafleet fleet list` with the selected database before retrying. A repeat request against an active binding reports its fleet and Director IDs. After a naming failure the window or tab may already show the attempted name. Use the reported inspection command to check it. Deleting the fleet releases the relay for another registration in the same conversation.
 
 ## Automatic submission
 

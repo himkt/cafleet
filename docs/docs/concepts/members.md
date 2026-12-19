@@ -10,7 +10,7 @@ Members send `ready` first. The Director can assign work once it receives that m
 
 ### Director pane verification
 
-[Start the Director](director.md#launch-and-register) in the intended tmux or herdr pane. CAFleet verifies that the pane belongs to the wrapper's process ancestry. On registration the executable, database, backend and recorded pane must match the live launch. If CAFleet cannot verify the pane, start `cafleet launch` directly from the intended pane and retry from inside the new session. `cafleet doctor` reports caller-pane verification as a read-only check.
+[Start the Director](director.md#launch-and-register) in the intended tmux or herdr pane. During fleet creation CAFleet verifies that the pane owns both the relay and the registering tool call. Use [registration recovery](director.md#recover-registration) if the check fails. `cafleet doctor` reports caller-pane verification as a read-only check.
 
 ## Pane layout
 

@@ -1,7 +1,7 @@
 # Register Directors from a Running PTY Relay
 
-**Status**: Approved
-**Progress**: 0/6 tasks complete
+**Status**: In Progress
+**Progress**: 1/6 tasks complete
 **Last Updated**: 2026-12-19
 
 ## Overview
@@ -65,7 +65,7 @@ Reuse the existing recipient delivery path. Revalidate the committed session and
 
 ### Step 1: Update the contracts
 
-- [ ] Update `SPEC.md` first, including launch, registration discovery, database selection, refusal diagnostics and the `director_sessions` lifecycle. Align the Director user and contributor guides and the bundled CLI and Director skills, including the Claude resume flow and recovery in the live session. <!-- completed: -->
+- [x] Update `SPEC.md` first, including launch, registration discovery, database selection, refusal diagnostics and the `director_sessions` lifecycle. Align the Director user and contributor guides and the bundled CLI and Director skills, including the Claude resume flow and recovery in the live session. <!-- completed: 2026-12-19T17:49 -->
 
 ### Step 2: Add the registration channel to the generic relay
 

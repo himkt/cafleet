@@ -51,7 +51,7 @@ Order stored timestamps by their text. For age arithmetic parse the selected val
 | Member | A database-assigned ID, fleet, name, description, registration time and status |
 | Placement | One member's registration in a multiplexer and coding-agent backend, with server, session, slot, optional concrete target and creation time |
 | Message | A database-assigned ID, sender, recipient, exact text, creation time, PTY write state and its timestamp |
-| Director session | A launch generation with a database and pane identity and at most one fleet binding |
+| Director session | The verified relay and native child generations recorded with their database, pane and fleet binding |
 | Member run | A launch and owner generation with its interactions, events, input operations and diagnostics (§6.9) |
 
 ### 5.3 Enums
@@ -84,7 +84,7 @@ Classify the selected file under §8 before using application rows. Apply §6.3 
 
 For a live-fleet check, require the fleet row, reject a non-null `deleted_at`, then require an active Director row belonging to that fleet. A command that needs a placement also validates the placement.
 
-After §6.3 `fleet create` verifies the caller, begin a transaction and insert the fleet to allocate its ID. Perform the launch binding checks, window naming and context confirmation in the order given there. Insert the active root Director and concrete placement at ordinal `0`, column `left`. Backfill `director_member_id`, read back the result inside the transaction and commit. The original pane stays with the Director. §6.3 defines the effects of failure on the window and transaction.
+After §6.3 `fleet create` verifies the running session, begin a transaction and insert the fleet to allocate its ID. Perform the registration checks, window naming and context confirmation in the order given there. Insert the active root Director and concrete placement at ordinal `0`, column `left`, and record the bound Director session (§6.9 Director registration lifecycle). Backfill `director_member_id`, read back the result inside the transaction and commit subject to the final registration checks. The original pane stays with the Director. §6.3 defines the effects of failure on the window and transaction.
 
 At final fleet deletion, in one immediate transaction clear the launch binding and its samples, set `deleted_at` only if null, deregister remaining active members and delete all the fleet's placements. Keep messages and runtime history. A repeated deletion counts zero new deregistrations. §6.3 `fleet delete` defines the earlier per-member commits and partial outcomes.
 
@@ -136,7 +136,7 @@ Preserve the validation boundary and explicit cause. Missing member/message, ina
 
 The global option `--database-url <url>` selects the SQLite database. Allow one occurrence per level of the command path: after `cafleet`, after a command group such as `fleet`, and after the leaf subcommand. A repeat on one level is a parse error (exit 2). When several levels carry the option, use the deepest level's value. For example, `cafleet --database-url A fleet list --database-url B` selects `B`. When the option is omitted, use `sqlite:///` plus `~/.local/share/cafleet/cafleet_<VERSION>.db` with `<VERSION>` set to the running release version (§7.6).
 
-Commands that use the database derive the default from `HOME` once. `launch` derives it only when attaching a Director candidate (§ `launch`). An unset or invalid UTF-8 `HOME` during derivation causes exit 1 (§ Error Messages). Explicit URL selection skips this read. `member create` still reads `HOME` to decide whether `{database_url}` renders `default` (§ Spawn-prompt substitution), after the native version probe and before the placeholder check. Building or re-validating a runtime event with a Director action also reads `HOME` for the same default database decision, even with an explicit `--database-url` (§6.9 Persistence, notification and read interfaces).
+Commands that use the database derive the default from `HOME` once. `launch` retains its raw selector, working directory and environment and resolves its selection only on a registration request (§ Director registration evidence). An unset or invalid UTF-8 `HOME` during derivation causes exit 1 (§ Error Messages). Explicit URL selection skips this read. `member create` still reads `HOME` to decide whether `{database_url}` renders `default` (§ Spawn-prompt substitution), after the native version probe and before the placeholder check. Building or re-validating a runtime event with a Director action also reads `HOME` for the same default database decision, even with an explicit `--database-url` (§6.9 Persistence, notification and read interfaces).
 
 An explicit URL has the form `sqlite:///<path>`: the path is the text after the literal prefix `sqlite:///`, so `sqlite:///etc/x` names the relative path `etc/x` and an absolute path needs four slashes (`sqlite:////var/x.db`). An invalid prefix, an empty path or `:memory:` fails with exit 1 (§ Error Messages). The path is a plain filesystem filename: it is never interpreted as an SQLite `file:` URI, so `sqlite:///file:x?mode=memory` names the relative file `file:x?mode=memory`. Resolve a relative file path against the invoking working directory (§6.5 Pane spawn working directory) before canonicalizing the database file for shared pane-lock identity. A literal tilde in an explicit URL is not expanded.
 
@@ -269,7 +269,7 @@ A text is **blank** when every scalar has the Unicode `White_Space` property, in
 
 Each command applies its checks in the order below. The first failing check decides the error and the exit code, and no later check runs.
 
-1. Argument parsing (§ CLI parse rules); a parse error exits 2. For `launch`, continue directly with § `launch`.
+1. Argument parsing (§ CLI parse rules); a parse error exits 2. For `launch` or `fleet create`, continue directly with the command's own section.
 2. Without `--database-url`, the default database derivation (§ Database selection); a `HOME` error exits 1.
 3. For `member press`, validate keys (§ `member press`), exiting 2 on validation failure.
 4. Validate the database URL (§ Database selection), classify the database and open and revalidate the invocation connection (§ Schema-version guard). Failures exit 1. `setup`, `doctor` and `__member-run` use their own storage entry paths. A `member press` failure here appends `keys were not dispatched to member <id>.`. A permission command's failure here appends its context line (§ Error Messages).
@@ -334,9 +334,9 @@ Setup writes success lines to stdout. Print the skills line after copying all sk
 
 #### Schema-version guard
 
-Use the §8 classifier for setup, doctor and every invocation that opens an existing database, including a `launch` that attaches Director facilities. Classify a committed snapshot before reading application rows. Use a read-only WAL index when available. Without a WAL, read the main file under a shared lock and confirm that no WAL appeared. With a WAL but no accessible index, inspect a private copy, retrying within the inspection deadline if either source changes during copying. Preserve the database and existing sidecars during preflight.
+Use the §8 classifier for setup, doctor and every existing database open, including both registration peers. Classify a committed snapshot before reading application rows. Use a read-only WAL index when available. Without a WAL, read the main file under a shared lock and confirm that no WAL appeared. With a WAL but no accessible index, inspect a private copy, retrying within the inspection deadline if either source changes during copying. Preserve the database and existing sidecars during preflight.
 
-Revalidate a current file on the live connection under normal SQLite locking. Setup also accepts a missing or empty selection and initializes it atomically (§8). Other guarded commands reject it, subject to the absent default database outcome in § `launch`. Reject an incompatible file before mutation or asset installation (§ Error Messages). Doctor reports the classification and continues independent checks.
+Revalidate a current file on the live connection under normal SQLite locking. Setup also accepts a missing or empty selection and initializes it atomically (§8). Other guarded opens require an existing initialized database. Reject an incompatible file before mutation or asset installation (§ Error Messages). Doctor reports the classification and continues independent checks.
 
 Use the path as written in the URL for diagnostics and doctor's `cafleet <VERSION> at <path>`. Preserve the cause and exit 1 on inspection, open, connection settings, initialization and other SQLite failures, including later operations (§ Error Messages).
 
@@ -348,9 +348,9 @@ Use the path as written in the URL for diagnostics and doctor's `cafleet <VERSIO
 
 `cafleet fleet create --name NAME --coding-agent AGENT [--json]`
 
-Require complete process ancestry and a verified live, unbound wrapper in the selected database (§ Director launch discovery). Use the launch's recorded backend, pane and server. Require the concrete pane context on the recorded backend and server to match the launch, or fail with `cafleet fleet create pane context does not match cafleet launch`. Reverify the launch pane against ancestry, propagating probe errors and failing on refusal with `cafleet fleet create cannot verify cafleet launch pane`. Resolve the concrete pane context using §6.5 Backend operations before registration or naming.
+Dispatch the command before general database opening. Start one five-second deadline after argument parsing, before ancestry discovery or database opening. Connect to the verified live relay (§ Director launch discovery and §6.9 Director registration channel). The relay verifies the running session (§ Director registration evidence) and owns the registration transaction. Charge ancestry, socket I/O, pane lookup and naming, the frontend snapshot, and SQLite open, busy waits and transaction work to the same deadline. Check expiry before each blocking operation and immediately before commit.
 
-Registration follows the §6.2 Fleets bootstrap transaction. After allocating the fleet ID, overwrite the resolved Director window/tab name with `cafleet-<fleet_id>-0` through the Rename window operation, read it back and require exact equality (§6.5 Backend operations). Re-read the Director pane context and require the original session, window ID and pane ID. Record the canonical name as `mux_window_name`, construct the result before commit, and emit success only after confirmed commit. The Director has `name="Director"` and `description="Root Director for this fleet"`; its pane title/label retains its current value.
+Registration follows the §6.2 Fleets bootstrap transaction. After allocating the fleet ID, recheck both process generations, executable identities, database identity and pane ownership. Overwrite the resolved Director window/tab name with `cafleet-<fleet_id>-0` through the Rename window operation, read it back and require exact equality (§6.5 Backend operations). Re-read the Director pane context and require the original session, window ID and pane ID. Record the canonical name as `mux_window_name`. After inserting the Director, placement and session and encoding and size-checking the success response, repeat the identity and ownership checks immediately before commit. Emit success only after confirmed commit. The Director has `name="Director"` and `description="Root Director for this fleet"`; its pane title/label retains its current value.
 
 Any naming, verification, insertion or result-construction failure exits 1 and rolls back active uncommitted registration, with no success payload even under `--json`. Keep the registration transaction open until the commit result is known: a failed commit rolls back an active transaction, or reports the registry outcome as unconfirmed if SQLite already ended it. Append a rollback failure to the original error. Once naming is attempted, diagnostics identify the attempted fleet ID, backend/server, concrete window and pane IDs, requested name and cause, describe the terminal name as potentially changed, and direct inspection through `fleet list` and explicit-server multiplexer commands. A rolled-back fleet ID can be reused.
 
@@ -371,7 +371,7 @@ fleet create naming attempt: fleet_id=<fleet-id> backend=<backend> server=<quote
 
 Applied names remain after a failure, crash or fleet deletion, and the Director pane keeps running. The rename and database commit are separate operations: a crash can leave a changed name without registration, or committed registration without delivered output. An output error after confirmed commit preserves registration and the name. Existing fleets keep their recorded names, and subsequent user renames leave placement snapshots unchanged.
 
-Recheck the live, unbound session (§ Director launch discovery) inside the registration transaction before naming and again after verifying name and context. Then compare-and-set the binding from null to the new fleet ID. If the conditional update changes a row count other than one, fail with `cafleet launch binding changed during registration`. Failed registration leaves the binding governed by the transaction result. After an error with naming attempted, reread the binding. A committed binding appends `cafleet launch is bound to fleet ID director=DIRECTOR_ID; inspect 'cafleet fleet list' before retrying`. An unreadable binding appends `cannot confirm registration: CAUSE; check 'cafleet fleet list' with the selected database`. Put these lines before the naming-attempt diagnostic.
+A refusal identifies the failed check and gives applicable recovery guidance. A database identity refusal names both canonical selections and the mismatch. A frontend refusal directs the caller to enter the supported interactive frontend and retry. An active binding refuses registration with `cafleet launch already bound to fleet ID director=DIRECTOR_ID`. A timeout or disconnect after the complete request is sent and before a definitive reply exits 1 with an uncertain outcome and guidance to inspect `cafleet fleet list` in the selected database before retrying. The relay reconciles the transaction outcome under §6.9 Director registration lifecycle. Every refusal leaves the terminal relay and child running.
 
 ##### `launch`
 
@@ -380,34 +380,23 @@ Recheck the live, unbound session (§ Director launch discovery) inside the regi
 Apply these checks in order.
 
 1. Require terminal stdin and stdout, or fail with `cafleet launch requires interactive stdin and stdout`. Resolve a bare command through `PATH`, resolving relative entries against the working directory and treating an empty entry as that directory. Choose the first regular file the caller can execute. If no candidate can run and a candidate was denied access, report the permission denial. Resolve a token containing `/` as an absolute path or relative to the working directory and check that the caller can execute that regular file. Require the executable path to be UTF-8 and use it as argv[0]. Require a complete process ancestry walk (§ Director launch discovery) and reject any enclosing launch with `nested cafleet launch sessions are unsupported`. Terminal, resolution and ancestry failures exit 1.
-2. Select a Director candidate by the invoked tokens using the table below. Other invocations run relay-only and open no database, verify no pane, run no native version probe and stage no automatic input.
-3. For a candidate, check multiplexer presence, open the selected database and verify the pane (§ Caller pane verification), in that order. If neither multiplexer is present or if the default database file is absent, report the reason and run relay-only. Reject an ambiguous or unverifiable multiplexer, an unavailable explicit database, or an incompatible or unreadable database with exit 1. A selector before `--` applies only to Director attachment.
-4. Probe the candidate's resolved executable for up to three seconds with the backend's version invocation (§6.9 Native version probe). Require the exact frontend and reported version declared by the bundled `director_pty` capability (§6.9 Director PTY capability). A failed probe exits 1 with the backend and probe cause. A missing or incompatible capability exits 1 with the backend, reported version and guidance to select a frontend and version covered by the release. Perform these checks before creating a session or spawning the interactive child.
-5. Insert the unbound session for a verified Director candidate. Session insertion failure exits 1 before spawn. Prepare the PTY and relay, install signal handlers and enter raw mode. Read the current outer terminal size before spawn and apply any change to both the PTY and the relay's terminal state. Spawn the resolved command with the original argument vector, inherited environment and current working directory. A spawn failure exits 1 with its cause. Publish the native child generation for an attached session. If publication fails while the child lives, terminate it and report the cause. If the child already exited, preserve its status.
+2. Retain the selector before `--` and the launch working directory and environment for registration. Prepare the PTY and relay, install signal handlers and enter raw mode. Read the current outer terminal size before spawn and apply any change to both the PTY and the relay's terminal state. Spawn the resolved command with its original arguments, inherited environment and current working directory. A spawn failure exits 1 with its cause. Record the direct PTY child's PID and start identity and provide the registration endpoint under §6.9 Director registration channel.
 
-| Invoked tokens after `--` | Director frontend |
-|---|---|
-| Exactly `claude` | Claude Code |
-| `codex --no-daemon`, with optional trailing arguments | Codex session-local frontend |
-| `opencode mini --standalone`, with optional trailing arguments | OpenCode standalone mini |
-
-For Director attachment, insert a `director_sessions` row (§8) with the runner's PID and start identity, `executable_identity` as decimal `device:inode` of CAFleet's running executable, the coding agent and the verified mux backend, server, session, window ID and pane ID. Use the §6.9 database identity JSON (canonical path, device, inode and instance ID). Let SQLite generate the session ID. Initially the fleet and native process pair are null. Publish the child's PID and start identity together while that pair is absent. Apply zero SQLite busy wait during Director relay.
-
-Use one relay loop for every launch. Forward outer input, terminal replies and resizes to the owned PTY and relay the child output and stderr through it. Only an attached Director with a committed binding whose fleet root and placement match the launch can stage text or Enter. Recheck this tuple under §6.9 Recipient PTY delivery. A launch has no ordinary-member input control socket.
+Use one relay loop for every launch. Forward outer input, terminal replies and resizes to the owned PTY and relay the child output and stderr through it. Until a registration request, the relay opens no fleet database, queries no multiplexer and runs no native version probe. This holds for any child command or database selector. Only an activated binding can stage automatic text or Enter (§6.9 Director registration lifecycle and Recipient PTY delivery). A launch has no ordinary-member input control socket.
 
 On child exit, stop generating input and drain output through child EOF or 250 ms, whichever comes first. On outer EOF, hangup or handled termination, stop the relay. Return the child exit code, 128 plus the terminating signal number, or 1 when stopping without an observed child exit.
 
-On completion or failure, including spawn or child publication failure, shut down the PTY and restore terminal settings. Retain cleanup diagnostics alongside the primary result. If the launch inserted a session row, remove it and preserve the fleet and messages. On removal failure write `Director session cleanup failed: CAUSE` to stderr and keep the relay result. Forced wrapper death closes the PTY and can leave a stale generation and unrestored terminal. Each new attached launch starts unbound.
+On completion or failure, shut down the PTY, apply §6.9 Director registration lifecycle cleanup and restore terminal settings. Retain cleanup diagnostics alongside the primary result. On session row removal failure write `Director session cleanup failed: CAUSE` to stderr and keep the relay result. Forced wrapper death closes the PTY and can leave a stale generation and unrestored terminal. Each new relay starts unbound.
 
 ##### Caller pane verification
 
-A coding agent whose tool commands run in a long-lived shared server passes that server's environment to CAFleet, and that environment can name another pane or multiplexer. For Director attachment by `launch` and the caller pane check of `doctor`, verify the environment against process ancestry:
+A coding agent whose tool commands run in a long-lived shared server passes that server's environment to CAFleet, and that environment can name another pane or multiplexer. For Director registration use the relay's inherited environment and live ancestry. For `doctor` use the caller's environment and ancestry. Verify the environment against the applicable ancestry:
 
 1. Apply row 1 (§ Verification rows) before any multiplexer command.
 2. Detect the backend (§6.5 Backend selection).
 3. Read a nonempty `TMUX_PANE` for tmux or `HERDR_PANE_ID` for herdr. An unset variable fails with the unset body (§ Refusal messages).
 4. For tmux, take everything before the last two commas of a nonempty `TMUX`, preserving commas within the socket path. Otherwise use the result of `env -u TMUX tmux display-message -p '#{socket_path}'`. If the command fails with a nonzero exit status or returns an empty socket, report `no tmux server found; start cafleet launch from the intended Director pane`. For herdr, take the first applicable source in order: a nonempty `HERDR_SESSION`, the `herdr session list` row with a socket matching `HERDR_SOCKET_PATH`, or `default`.
-5. Apply rows 2–7 against the resolved pane and server. `launch` checks ancestry completeness before wrapper discovery. `doctor` reports the verification outcome.
+5. Apply rows 2–7 against the resolved pane and server. Registration also requires the verified pane process to be an ancestor of the registering caller in a common PID namespace. `doctor` reports the caller verification outcome.
 
 ###### Ancestry walk
 
@@ -443,18 +432,16 @@ On macOS, a non-root caller may continue after `KERN_PROCARGS2` returns `EINVAL`
 
 Scan the recorded ancestors nearest first, excluding the invoking process. Read executable identity as device and inode from the kernel's executable reference. Propagate executable lookup or metadata errors. A candidate has CAFleet's executable identity, or the basename `cafleet` in its executable path or argv[0]. Parse its original argv with CAFleet's command grammar. A parse failure yields `cannot identify ancestor CAFleet command`. A parsed `launch` with a different executable yields `ancestor cafleet launch uses another executable; select the launching binary`. The second verified launch yields `multiple cafleet launch ancestors`.
 
-For a check that requires a complete walk, an unreadable entry yields `cannot identify Director launch: CAUSE`; a stopped walk yields `cannot identify Director launch: ancestry stopped at pid PID`. Both exit 1. `fleet create` checks completeness before reading the launch session. With no wrapper it exits 1 with `cafleet fleet create requires a verified cafleet launch session. Start the Director with cafleet launch and retry from inside it.` `launch` checks completeness before scanning its ancestors for wrappers.
+Both commands require a complete walk before scanning. An unreadable entry yields `cannot identify Director launch: CAUSE`; a stopped walk yields `cannot identify Director launch: ancestry stopped at pid PID`. Both exit 1. Detect an unowned shared-server ancestor before any multiplexer command and report the shared-server refusal (§ Refusal messages). With no wrapper, `fleet create` exits 1 with `cafleet fleet create requires a verified cafleet launch session. Start the Director with cafleet launch and retry from inside it.`
 
-For `fleet create`, apply these checks before verifying the recorded pane:
+For `fleet create`, verify the relay's process generation, derive its socket from its PID, then verify the socket and the peer UID and PID and recheck that generation (§6.9 Director registration channel). If the relay disappeared, fail with `cafleet launch ancestor exited`. The relay verifies the kernel-reported caller's executable and complete ancestry. Require the chain to include the relay's actual direct PTY child PID and its original live generation. The verified child subtree can host session-local tool workers. These failures exit 1 before naming or registration.
 
-1. Read the wrapper's process generation. If the process disappeared, fail with `cafleet launch ancestor exited`.
-2. Find the attached launch row by that PID and start identity in the selected database. Relay-only wrappers publish no row. A missing row yields `Director launch not found; select the same database as cafleet launch`. Compare the recorded executable identity to the invoking executable, yielding `Director launch executable changed` on mismatch. Decode the recorded database identity, yielding `invalid Director database identity: CAUSE` on invalid JSON. Compare it to the selected file's identity, including canonical path, device, inode and instance ID. A mismatch yields `runtime database identity changed`.
-3. If the row lacks the native child generation, repeat the row and identity checks at 10 ms intervals until publication or the one-second deadline. A still-absent child yields `cafleet launch is still starting; retry fleet create`.
-4. Require the requested coding agent to match the row, or fail with `coding agent does not match cafleet launch`. Next require the PID immediately below the wrapper on the walked chain to equal the published native PID, or fail with `caller is not descended from the native Director`.
-5. Apply the shared-server signature check to the ancestry at and above the wrapper. A match yields the shared-server refusal from § Refusal messages, with the `cafleet fleet create` prefix. The native subtree below the wrapper is session-local.
-6. Reread the launch row with the identity checks in step 2 and require the same session snapshot and both recorded process generations alive, or fail with `Director launch identity changed`. Propagate process probe errors. If the session is bound, resolve its live fleet and root Director, then fail with `cafleet launch already bound to fleet ID director=DIRECTOR_ID`.
+###### Director registration evidence
 
-Each failure here exits 1 before naming or registration. Repeat the step 6 recheck inside the registration transaction as specified in § `fleet create`.
+1. Verify pane ownership and the full pane context on the relay's inherited multiplexer backend and server (§ Caller pane verification and §6.5 Backend operations).
+2. The CLI opens its own selected existing database and sends its identity. The relay independently opens its own selected existing database (§ Database selection) and compares canonical path, device, inode and instance ID (§6.9). Treat the peer's path as comparison data. Use the relay connection for the transaction and recheck the identity of the open file and the current selected path before commit and activation.
+3. Read the direct PTY child's executable from the kernel and require its file identity to match the installed native executable resolved for the requested backend in the launch environment. Absolute paths and symlinks qualify by identity. A shim qualifies if it executes the native binary in the original child generation. Require the native frontend itself to occupy the direct child. Pin the §6.9 Native version probe to that executable and cap it at three seconds or the remaining deadline, whichever is shorter. Recheck executable identity across the probe and before commit.
+4. Require the exact frontend and version declared by the bundled `director_pty` capability and current positive interactive evidence from the same child (§6.9 Director PTY capability). For Codex and OpenCode, also require session-local tool execution through that child. Select the frontend from the observed session. Refuse degraded parser health and unknown or ambiguous frames, including pickers and generic output. Busy evidence can qualify the registration request while its native tool call is running.
 
 ###### Verification rows
 
@@ -474,7 +461,7 @@ A pane-process command failure or a nested-namespace read error propagates as an
 
 ###### Refusal messages
 
-`launch` prefixes these bodies with `cafleet launch `. `fleet create` uses the shared-server body with its own command prefix. `doctor` reports the body alone.
+`fleet create` prefixes these bodies with `cafleet fleet create `. `doctor` reports the body alone.
 
 | Body | Text |
 |---|---|
@@ -504,7 +491,7 @@ A pane-process command failure or a nested-namespace read error propagates as an
 
 1. **Lock.** Lock every active concrete placement in sorted key order and revalidate the placement set, retrying contention every 50 milliseconds; a set change releases every acquired lock and restarts within the same deadline. Contention until the deadline releases every acquired lock, leaves every pane and registry row unchanged and exits 1 with `fleet ID pane input remained busy for 5 seconds at member MEMBER_ID; fleet was not deleted.` After all pane locks, acquire the fleet layout lock once within the layout lock wait (60 s) (§6.5 Fleet window layout), moving the deadline later by the wait's duration; expiry exits 1 with the fleet delete busy error (§6.3 Error Messages) and leaves every member unchanged.
 2. **End members.** Under the held locks and shared deadline, apply the concrete cleanup procedure in § `member delete` to each active ordinary member with a concrete pane, in lock-key order. Keep the root Director's pane open.
-3. **Deregister the fleet.** One transaction revalidates the remaining concrete placement set, stamps deletion, clears any launch binding and its diagnostic sample, deregisters the remaining active members (the root Director and members with pending placement) and removes their placements. The unbound wrapper continues to run and can register another fleet.
+3. **Deregister the fleet.** One transaction revalidates the remaining concrete placement set, stamps deletion, clears any launch binding and its diagnostic sample, deregisters the remaining active members (the root Director and members with pending placement) and removes their placements. The live relay releases the binding under §6.9 Director registration lifecycle and continues forwarding the same PTY.
 
 The first member cleanup failure stops the command before fleet deregistration. Previously ended members stay deregistered with closed panes. The failing member retains any shutdown, recovery or pane-close effect achieved before its error (§ `member delete`). Later members have received no cleanup effects. The command exits 1 with `fleet ID was not deleted: member MEMBER_ID: CAUSE. Members already deleted: IDS.`, where `CAUSE` is the member deletion cause with every trailing `.` of its last line removed, retaining internal lines, and `IDS` joins the already ended member IDs in lock-key order with `, `, or renders `none`. A placement-set change after cleanup began exits 1 with `fleet ID placement or runtime ownership changed during cleanup; fleet was not deleted.` A retry resumes with the remaining registered members.
 
@@ -989,7 +976,7 @@ Use §6.4 CLI diagnostic encoding for error streams and prefixes. Input errors u
 | (runner queue housekeeping) | A queued receipt is no longer `ready`; the runner fences ordinary input (§6.9 Queue housekeeping) | `queued input INPUT_ID changed to STATE outside the runner queue` | — |
 | `member prompt` / `member exec` | Above the plain-input limit and profile framing is `plain`; CAUSE in the command's pre-write error | `the input is N UNIT, above the BACKEND plain-input limit of MAX UNIT, and the BACKEND profile has no bracketed-paste delivery` | 1 |
 | `member prompt` / `member exec` | Above the plain-input limit and profile framing is `bracketed_paste`, but mode 2004 is off; CAUSE in the pre-write error | `the input is N UNIT, above the BACKEND plain-input limit of MAX UNIT, and the native CLI has not enabled bracketed paste` | 1 |
-| `fleet create` | Missing or unverifiable live launch or recorded pane before naming | §6.3 `fleet create` | 1 |
+| `fleet create` | Missing relay, unverifiable running session, or unconfirmed request outcome | §6.3 `fleet create`, Director launch discovery and Director registration evidence | 1 |
 | `member create` | A non-default database and a spawn prompt without `{database_url}`, before registration (§6.3 Spawn-prompt substitution) | `Error: the fleet database is not the default; the spawn prompt must include {database_url} so the member passes --database-url` | 1 |
 | `fleet create` | Director window naming, exact name read-back or pane-context verification fails; active uncommitted registration rolls back (§6.5 Backend operations) | The cause and attempted target diagnostics of § `fleet create` | 1 |
 | `fleet create` | Registration or commit fails after naming is attempted | The registration cause, attempted target diagnostics and transaction-resolution outcome of § `fleet create`; rollback failures accompany the original error | 1 |
@@ -1102,7 +1089,7 @@ Use tmux windows or herdr tabs for placement. Invoke the selected program direct
 
 #### Backend selection
 
-Director attachment by `launch` and the caller checks in `doctor` read the caller's multiplexer environment. Apply §6.3 Caller pane verification, including the shared-server check before selection. Treat an empty variable as absent. `fleet create` uses the backend and server recorded by the verified launch (§6.3 `fleet create`).
+Director registration reads the relay's multiplexer environment. The caller checks in `doctor` read the caller's environment. Apply §6.3 Caller pane verification, including the shared-server check before selection. Treat an empty variable as absent.
 
 | `HERDR_ENV` | `TMUX` | Result |
 |---|---|---|
@@ -1111,7 +1098,7 @@ Director attachment by `launch` and the caller checks in `doctor` read the calle
 | unset or empty | non-empty | tmux |
 | unset or empty | unset or empty | Error `no supported multiplexer detected: neither HERDR_ENV nor TMUX is set; run cafleet inside a tmux or herdr session` |
 
-The table gives the resolver's diagnostics. For Director attachment, `launch` applies the multiplexer outcomes of §6.3 `launch`. Fleet registration requires the recorded launch placement (§6.3). Subsequent operations on registered panes target the recorded server (§ Multiplexer context).
+The table gives the resolver's diagnostics. Fleet registration requires a verified pane (§6.3 Director registration evidence). Subsequent operations on registered panes target the recorded server (§ Multiplexer context).
 
 #### Error taxonomy
 
@@ -1148,7 +1135,7 @@ The shared subprocess runner starts each process with null stdin and the caller'
 - An operation interrupted by a signal is retried against the same deadline.
 - A timeout that is zero, or a deadline already passed, starts no process and fails with `command deadline expired before launch` (§ Error taxonomy).
 
-The read sizes and poll intervals that achieve these guarantees are implementation-defined. A call without a timeout waits for the child's exit and both pipes' end of file without a bound. These multiplexer processes run without a deadline: `launch` discovery, `fleet create` recorded pane verification before inserting the fleet, the multiplexer processes of `doctor`'s `multiplexer` and `multiplexer.caller_pane` rows, and the `member capture` capture. During `fleet create`, the Director window rename and the name and pane-context confirmations share a single five-second monotonic budget starting immediately before rename in the registration transaction. Each call receives the remaining budget. Every other multiplexer process runs under its operation's deadline.
+The read sizes and poll intervals that achieve these guarantees are implementation-defined. A call without a timeout waits for the child's exit and both pipes' end of file without a bound. The multiplexer processes of `doctor`'s `multiplexer` and `multiplexer.caller_pane` rows and the `member capture` capture run without a deadline. Every other multiplexer process receives the remaining time under its operation's deadline, including all discovery, naming and confirmation calls under §6.3 `fleet create`.
 
 At the deadline, including when the direct child has exited but a descendant still holds a pipe open, the runner kills and reaps the direct child, closes both read pipes and reports a timeout; descendant termination is outside this contract. FD setup, read, poll and child-status failures also release the pipes and kill/reap the child; cleanup failures accompany the primary error instead of replacing it: a failed kill or wait appends `cleanup failed for child <pid> kill: <io error>` or `cleanup failed for child <pid> wait: <io error>` as a further line of a command-failure's stderr, and for a timeout or start failure writes that line to the CLI's stderr. The deadline bounds observation and the start of cleanup; an unresponsive operating system can delay cleanup itself.
 
@@ -1270,7 +1257,7 @@ Screen evidence of editor release can match both manual clearing and native acce
 
 #### Multiplexer context
 
-A multiplexer context is a plain value of three non-empty strings: `session` (tmux session name or herdr workspace ID), `window_id` (tmux window or herdr tab, e.g. `@N`) and `pane_id` (e.g. `%N`). `fleet create` reads it for the Director's pane on the recorded launch server and records it with that server as `mux_server`, which every later CAFleet invocation for the fleet targets explicitly:
+A multiplexer context is a plain value of three non-empty strings: `session` (tmux session name or herdr workspace ID), `window_id` (tmux window or herdr tab, e.g. `@N`) and `pane_id` (e.g. `%N`). `fleet create` resolves it for the Director's pane on the verified server and records it with that server as `mux_server`, which every later CAFleet invocation for the fleet targets explicitly:
 
 | Backend | `mux_server` holds | Every CAFleet invocation after `fleet create` |
 |---|---|---|
@@ -1372,8 +1359,8 @@ Pass opaque pane IDs verbatim. In the operations below, expand `tmux` to `tmux -
 | Operation | tmux argv | herdr argv | Failure handling |
 |---|---|---|---|
 | Availability | `tmux` on `PATH` | `herdr` on `PATH` | `<backend> binary not found on PATH` |
-| Pane context (`launch`, `fleet create` and `doctor`) | <code>tmux display-message -p -t &lt;pane&gt; "#{session_name}&#124;#{window_id}&#124;#{pane_id}"</code>, split on the first two <code>&#124;</code> | `herdr pane current --pane <pane>`; `result.pane` supplies `workspace_id`, `tab_id`, `pane_id` | An unknown pane returns no context: tmux exits 0 with an empty `session_name` or `window_id`, or with a `pane_id` other than `<pane>` (a missing pane prints <code>&#124;&#124;</code>), and herdr reports error code `pane_not_found`. Otherwise tmux: a reply without three <code>&#124;</code>-separated fields fails with `unexpected tmux display-message output: <quoted>`; herdr: `herdr <context> missing '<key>' field` |
-| Pane process (`launch`, `fleet create` and `doctor`, §6.3 Caller pane verification) | <code>tmux display-message -p -t &lt;pane&gt; "#{pane_id}&#124;#{pane_pid}"</code>, split on the first <code>&#124;</code> | `herdr pane process-info --pane <pane>`; `result.process_info.shell_pid` supplies the pid | tmux: an empty `pane_id` or one that differs from `<pane>` is a missing pane, and with a matching `pane_id` a pid that is not a positive integer fails with `unexpected tmux display-message output: <quoted>`; herdr: error code `pane_not_found` is a missing pane, and a missing or non-integer field fails with `herdr pane process-info missing 'shell_pid' field` |
+| Pane context (`fleet create` and `doctor`) | <code>tmux display-message -p -t &lt;pane&gt; "#{session_name}&#124;#{window_id}&#124;#{pane_id}"</code>, split on the first two <code>&#124;</code> | `herdr pane current --pane <pane>`; `result.pane` supplies `workspace_id`, `tab_id`, `pane_id` | An unknown pane returns no context: tmux exits 0 with an empty `session_name` or `window_id`, or with a `pane_id` other than `<pane>` (a missing pane prints <code>&#124;&#124;</code>), and herdr reports error code `pane_not_found`. Otherwise tmux: a reply without three <code>&#124;</code>-separated fields fails with `unexpected tmux display-message output: <quoted>`; herdr: `herdr <context> missing '<key>' field` |
+| Pane process (`fleet create` and `doctor`, §6.3 Caller pane verification) | <code>tmux display-message -p -t &lt;pane&gt; "#{pane_id}&#124;#{pane_pid}"</code>, split on the first <code>&#124;</code> | `herdr pane process-info --pane <pane>`; `result.process_info.shell_pid` supplies the pid | tmux: an empty `pane_id` or one that differs from `<pane>` is a missing pane, and with a matching `pane_id` a pid that is not a positive integer fails with `unexpected tmux display-message output: <quoted>`; herdr: error code `pane_not_found` is a missing pane, and a missing or non-integer field fails with `herdr pane process-info missing 'shell_pid' field` |
 | Rename window (`fleet create`) | `tmux rename-window -t <window_id> <name>` | `herdr tab rename <tab_id> <name>` | Propagate command failures; herdr also requires its JSON `result` envelope. Each value is one argv element on the resolved server |
 | Window name (`fleet create` verification) | <code>tmux display-message -p -t &lt;window_id&gt; "#{window_id}&#124;#{window_name}"</code>; remove exactly the final LF, split on the first <code>&#124;</code>, require the echoed window ID and preserve the remaining name exactly, including CR and embedded LF | `herdr tab get <tab_id>`; require `result.tab.tab_id` to equal the requested ID and a string `result.tab.label` | Propagate command failures and reject malformed output, missing fields and mismatched IDs; an empty name is valid for the reader, and registration requires exact equality with its canonical name |
 | Window height (`member create`) | `tmux display-message -p -t <window_id> "#{window_height}"`; the anchors are ignored | `herdr pane layout --pane <anchor>` for each anchor in order; the first successful `result.layout.area.height` is the height | tmux: output that is not a positive integer, including the empty line of a missing window, fails with `unexpected tmux display-message output: <quoted>`; herdr: a reply without the area fails with `herdr pane layout missing 'area' field`, any failure moves to the next anchor, and the read fails with the last anchor's error only when no anchor answers |
@@ -1493,7 +1480,7 @@ A backend's eligibility describes supported roles. Per-run coverage and delivery
 
 ##### PTY delivery requirement
 
-Use the Director selector of §6.3 `launch` with the frontend and exact native version declared in the backend's `director_pty` capability in `assets/profiles/<backend>.json`. Apply §6.9 Director PTY capability to select the capability and §6.9 Recipient PTY delivery to decide when the bound wrapper can type. A bound Director can receive outstanding messages after the last ordinary member exits.
+Verify the running frontend under §6.3 Director registration evidence and require the exact native version declared in the backend's `director_pty` capability in `assets/profiles/<backend>.json`. Apply §6.9 Director PTY capability to select the capability and §6.9 Recipient PTY delivery to decide when the bound relay can type. A bound Director can receive outstanding messages after the last ordinary member exits.
 
 ##### Goal requirement
 
@@ -1513,7 +1500,7 @@ Select the available Director preview frontend and exact version from `director_
 
 For caller ancestry verification (§6.3 Caller pane verification), examine each ancestor against the signatures in backend registry order regardless of the selected backend. The Codex signature is a token whose final `/` separated path component is `codex`, followed somewhere later by the token `app-server`. A signature with multiple subcommand tokens matches a contiguous run of those tokens after the program token. Form the label from the backend token and the subcommand tokens joined by spaces. The current label is `codex app-server`.
 
-Shared-server tools inherit the server's environment. The Codex Director launch and member argv use `--no-daemon` to keep the tool ancestry local to the pane. Apply §6.3 Caller pane verification for launch and registration. OpenCode has no shared-server signature and uses a private server via `mini --standalone`. With `opencode serve --service`, the ancestry check refuses a second client whose pane process is outside the tool's ancestry.
+Shared-server tools inherit the server's environment. Use Codex `--no-daemon` to keep the tool ancestry local to the pane. Apply §6.3 Director launch discovery and Caller pane verification during registration. OpenCode has no shared-server signature and uses a private server via `mini --standalone`. With `opencode serve --service`, the ancestry check refuses a second client whose pane process is outside the tool's ancestry.
 
 #### Contract error strings
 
@@ -1681,6 +1668,8 @@ Launch is independent of every profile capability; detection, composer, submissi
 The version probe below runs that exact path, and the same path is `argv[0]` of the runner's literal child argv; the pane's own `PATH` and shell configuration play no part in selecting the native executable. A selected path that is not valid UTF-8 fails argv construction with `native executable must be an absolute UTF-8 path (got <path>)`, exit 1.
 
 ##### Native version probe
+
+Director registration uses the same invocation, output bounds and version parser below, with the verified executable and deadline under §6.3 Director registration evidence. Probe failure refuses registration with the backend and cause.
 
 `member create` records the installed native version of the resolved backend as diagnostic metadata: the version appears in the run record, the event evidence object and `permission inspect`, and it selects nothing. After launch-policy validation and the backend availability check, and before registration, it runs the resolved executable (§ Native executable resolution) with exactly the argument `--version`, so each backend reports its own version. The probe has null stdin and captures at most 4096 bytes each of stdout and stderr. It runs after slot selection and before spawn-prompt validation, under the smaller of two seconds and the remaining ten-second creation budget. A probe still running at its bound is killed.
 
@@ -1897,13 +1886,15 @@ Read measured geometry and scroll markers from `capabilities.composer.geometry` 
 
 ###### Director PTY capability
 
-`capabilities.director_pty` is an optional closed object. When present it requires `coverage` equal to `tested`, a compatible `frontend`, a `composer_locator` for the backend, a nonempty `native_versions` array of canonical versions, `rule_ids`, `literal_framing`, `plain_limit` and an unread `fixture_ids` value. Require a prompt plan and composer rule IDs that include an empty rule and a composer-text rule also selected by `composer.text`. Choose versions by exact equality. Use the Director framing and limit, the prompt plan's submit key and the selected composer rules for inspection and confirmation. A `plain_limit` object has exactly `unit` (`bytes` or `scalars`) and `max` (positive integer). A null limit uses the inline preview limit, and bracketed framing requires null. Launch requires a matching frontend and version.
+`capabilities.director_pty` is an optional closed object. When present it requires `coverage` equal to `tested`, a compatible `frontend`, a `composer_locator` for the backend, a nonempty `native_versions` array of canonical versions, `rule_ids`, `literal_framing`, `plain_limit` and an unread `fixture_ids` value. Require a prompt plan and composer rule IDs that include an empty rule and a composer-text rule also selected by `composer.text`. Choose versions by exact equality. Use the Director framing and limit, the prompt plan's submit key and the selected composer rules for inspection and confirmation. A `plain_limit` object has exactly `unit` (`bytes` or `scalars`) and `max` (positive integer). A null limit uses the inline preview limit, and bracketed framing requires null.
 
 | Locator | Frontend | Native editor evidence |
 |---|---|---|
 | `claude_frame` | `claude` | Native composer borders and the chat editor between them. An independently styled native placeholder verifies emptiness, as does a bare editor that the prompt glyph's style and the native footer row certify. Compare styles relative to the other native parts (§ Recipient PTY delivery). The fit reserves both borders and the physical tail after the closing border, including blank status rows. |
 | `codex_editor` | `codex_no_daemon` | Styled prompt or measured chat draft prefix, native insets and shortcut, selected status item or warning chrome. A styled queue instruction can share its row with a verified right-aligned native goal or context indicator, including a combined goal and context slot. A frame with known mode must match the editor rule's alternate-screen selector. A footer-free draft requires the readable editor boundary at the physical viewport edge. |
 | `opencode_mini` | `opencode_mini_standalone` | Contiguous native edit rows, their adjoining boundaries and positive chat input mode evidence from a footer styled relative to the gutter (§ Recipient PTY delivery, OpenCode bare editor). The busy footer can establish chat mode through its complete styled interrupt, optional pending and chat mode fields when the menu hint is absent. Both startup and conversation layouts require the whole editor to be visible. |
+
+Select the Director registration classifier by the exact frontend and version from this capability. Require a current snapshot after parsing pending PTY output, with an explicit parser health result. Registration accepts a positively identified interactive composer or a frontend-specific busy frame. Measure both against live fixtures for the exact native version, including confusable unsupported frames. Keep registration busy-frame rules separate from the `rule_ids` for delivery. A busy classification grants registration evidence only; automatic delivery requires a fresh independently verified chat editor.
 
 ###### Cursor-free classification
 
@@ -2885,9 +2876,37 @@ Each live runner uses the shared schedule in § Recipient PTY delivery while its
 
 Keep messages queued while the runner is unavailable (§6.2 Messaging).
 
+##### Director registration channel
+
+On Linux and macOS the registration-only Unix socket is `/tmp/cafleet-director-<effective-uid>/<relay-pid>.sock`. Require the per-user directory to be a real directory owned by the effective UID with mode `0700` and reject symlinks. Check socket ownership and type before connecting or replacing a stale entry. Replace a leftover entry for the relay's own PID only after establishing that it has no live peer. On normal exit remove the relay's own endpoint. On creation failure report that registration is unavailable and continue the terminal relay.
+
+On both platforms use kernel-supplied peer UID and PID and reject missing or unverifiable credentials. Both peers verify the credentials against the process identities of §6.3 Director launch discovery. Discovery uses the fixed path and requires no inherited registration variable.
+
+Use one request and one reply per connection. Prefix each UTF-8 JSON payload with its unsigned four-byte big-endian byte length from 1 through 65,536 inclusive.
+
+| Frame | Fields |
+|---|---|
+| Request | `version: 1`, `name: string`, `coding_agent: string`, `database_identity` in the runtime identity shape, `deadline_monotonic_ns: u64` |
+| Success | `version: 1`, `status: "created"`, `fleet_id`, `created_at`, `director` in the existing `fleet create` output shape |
+| Refusal | `version: 1`, `status: "refused"`, `error: string`, `diagnostics: string[]` |
+
+The CLI supplies the request name in normal output (§6.3 Output shapes). Reject malformed or oversized requests before naming. Size-check success before commit. Refusals preserve the error category and recovery guidance; truncate variable diagnostics at character boundaries to fit the frame.
+
+The request deadline is the CLI's absolute deadline on the host's `CLOCK_MONOTONIC`, in nanoseconds. Bound the initial read to five seconds from accept. Refuse an expired request or one claiming more than five seconds remaining, and use the received deadline for remaining work (§6.3 `fleet create`).
+
+##### Director registration lifecycle
+
+Admit at most one in-flight registration per relay and one active binding across all databases. Hold the slot while the worker outcome is uncertain. Run blocking process, multiplexer and SQLite checks in a bounded worker. The relay loop keeps forwarding the same PTY, owns all PTY writes and services snapshot requests even if parser health is degraded.
+
+Insert the `director_sessions` row in the fleet transaction with the live relay and child PID/start pairs, CAFleet executable identity as decimal `device:inode`, selected database identity JSON, coding agent, verified multiplexer backend, server, session, window and pane, and new fleet ID. SQLite allocates the session ID. Continue to read historical rows with a nullable child pair. Refusing a request before commit leaves no new row.
+
+After commit, pass the verified session, exact capability and connection to the relay. Switch to zero SQLite busy wait. Check the open file and selected path identities, current child identity, and read back the committed session, fleet, root Director and placement before activating delivery. Activation uses the database outcome even if the requester's connection closes. Reconcile an uncertain commit by the relay generation and intended session in the same database. Confirmed rollback frees the slot, confirmed binding permits activation after the same checks, and unavailable readback holds the slot while the relay retries.
+
+When fleet deletion detaches the session and clears its samples, confirm that detachment, cancel the old delivery state and remove the detached row before accepting another registration. Match the relay generation when removing a row. On child exit or relay shutdown, cancel outstanding work at its next checkpoint and complete bounded cleanup. A commit that won the race with shutdown stays durable. Remove the matching session row on normal exit and preserve the fleet and messages. An incomplete cleanup leaves stale generations without write authority.
+
 ##### Director delivery samples
 
-Read the launch binding on each due inbox turn (§ Recipient PTY delivery). A binding change disarms Enter and preserves the occupied slot on the same PTY until release. While bound, use the shared schedule. Defer on storage errors. An unbound launch relays the terminal without sampling.
+Read the activated binding on each due inbox turn (§ Recipient PTY delivery). Hold input while the binding is uncertain and cancel staged input on confirmed binding loss. While bound, use the shared schedule. Defer on storage errors. An unbound launch relays the terminal without sampling.
 
 Publish at most once per second, starting at the first eligible turn. Require the same database identity and update only the matching session and fleet. Record the UTC observation time, current rows and columns, the selected profile's minimum pair when available and the current preview ID if any. Store no editor text. A failed sample update leaves the relay running and retains unpublished uncertainty for the next attempt.
 
@@ -2911,6 +2930,8 @@ The bound Director and ordinary member use the same delivery procedure, with one
 **Schedule.** Check the inbox on the first live delivery turn and every 250 ms thereafter. Inspect an occupied slot on its first occupied turn and every 50 ms thereafter. Advance each due monotonic deadline from the current turn, even when work is held. Inspect once on a coincident turn and handle the occupied slot first. Only a due inbox turn with a free slot can read the queued head. Release clears the occupied deadline. Continue transport forwarding, activity tracking and invalidation between inspections.
 
 **Admission.** Require a live binding or run owner, healthy observation, a current unambiguous profile-verified chat editor and no pending human input. Verified empty and nonempty editors qualify under the profile guards for modes, menus, permission requests, questions and candidate interactions. A Codex native queue hint vetoes literal admission. With an occupied slot awaiting Enter, the same hint permits comparison and Enter at the ordinary threshold for an independently verified editor.
+
+For a Director, require § Director registration lifecycle activation and a fresh verified chat editor for both staging and Enter. Hold input during storage unavailability, parser degradation, binding uncertainty or a change of the verified child identity. Revalidate the committed session, fleet root and placement under the write transaction for each stage.
 
 Before literal admission or either Enter timer, require a verified empty editor, a complete whitespace-only draft or the first non-whitespace character from a verified logical start. A leading `/` or `!` at that position requires validated profile evidence that it is literal chat, including after a command menu closes. Hold when the start is unknown or clipping hides the first non-whitespace character. A leading space can establish a header mismatch while the command guard still holds. OpenCode Mini uses the same gutter for the first row and continuations. Require a draft shorter than the native text window to establish its start. Apply the same limit to the projected editor when selecting the body or fetch notice.
 
@@ -3143,7 +3164,7 @@ Runner and runtime-client operations fail with the texts below, exit 1 when they
 
 ### 7.1 Configuration & environment
 
-Resolve configuration as in §6.8. For Director attachment by `launch` and the caller checks in `doctor`, use §6.5 Backend selection. The verified launch supplies the registration server, and existing placements supply the server for later pane operations.
+Resolve configuration as in §6.8. Director registration and `doctor` use §6.5 Backend selection. Existing placements supply the server for later pane operations.
 
 ### 7.2 Error handling & exit-code policy
 
@@ -3391,7 +3412,7 @@ Column semantics:
 | `fleets` | A committed fleet has a root Director. A live fleet has null `deleted_at` and an active Director with a concrete placement. §6.2 Fleets defines bootstrap and soft deletion. |
 | `members` | Decode `status` as `active` or `deregistered`. Retain deregistered rows for references. |
 | `member_placements` | Require the pending or concrete target of §5.5. Copy the Director's `mux_server` to member placements. Use §6.5 Multiplexer context for server identity. |
-| `director_sessions` | Publish the runner generation before native spawn and the native generation afterward. Bind during registration. Detach and clear samples on fleet deletion. Exit removes only the session. Stale generations grant no write authority. |
+| `director_sessions` | Store the generation-bound record under §6.9 Director registration lifecycle. |
 | `messages` | Decode `status_state` as `queued`, `sent` or `uncertain`. `status_timestamp` records the last transition. See §6.2 Messaging and §6.9 Message accounting. |
 | `runtime_database_identity` | The singleton's random instance ID distinguishes initialized databases. Combine it with the file identity under §6.9. |
 | `member_runs` | Keep launch and generation data after deregistration. The partial unique index limits each member to one run outside the terminal states. |
