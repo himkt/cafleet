@@ -1,7 +1,7 @@
 # Move terminal behavior into the coding agent backends
 
 **Status**: In Progress
-**Progress**: 7/9 tasks complete
+**Progress**: 9/9 tasks complete
 **Last Updated**: 2026-12-19
 
 ## Overview
@@ -10,7 +10,7 @@ Each backend has one embedded profile, and Rust already identifies its native ed
 
 ## Success Criteria
 
-- [ ] Every registered backend implements its terminal behavior directly in Rust. The ordinary release build excludes native recordings from its inputs and executable when the screen tree is present, and a clean release build succeeds with the tree absent.
+- [x] Every registered backend implements its terminal behavior directly in Rust. The ordinary release build excludes native recordings from its inputs and executable when the screen tree is present, and a clean release build succeeds with the tree absent.
 - [x] Every screen in the migration baseline replays with its original expected results. Every existing citation and native measurement passes against the new implementation.
 - [x] The same terminal traces yield the same input bytes, timing decisions, events and receipts. Existing databases and clients continue to use `method=profile`.
 - [x] A reimplementer can determine each backend's behavior from the release specification and assets without consulting Rust.
@@ -80,8 +80,8 @@ Reject duplicate JSON keys, duplicate screen IDs across files, wrong backend ide
 
 ### Step 4: Verify the release
 
-- [ ] Run `mise //:test`, `mise //:typecheck`, `mise //:lint` and `mise //docs:build`. With the screen tree present, run `mise //:build`. Verify that release build dependencies and generated embed tables exclude the screen tree, and inspect `target/release/cafleet` for the absence of recording-only screen IDs. Repeat `mise //:build` with an empty build output directory and the screen tree absent in a disposable checkout. Record the binary sizes under the same toolchain and flags. <!-- completed: -->
-- [ ] Repeat the [backend acceptance checks](../../docs/docs/contributing.md#extend-a-coding-agent-backend) for both roles on tmux and herdr. Record versions, configuration, geometry, notification receipt, explicit delivery and permission outcomes here. Mark unavailable cases as unverified. <!-- completed: -->
+- [x] Run `mise //:test`, `mise //:typecheck`, `mise //:lint` and `mise //docs:build`. With the screen tree present, run `mise //:build`. Verify that release build dependencies and generated embed tables exclude the screen tree, and inspect `target/release/cafleet` for the absence of recording-only screen IDs. Repeat `mise //:build` with an empty build output directory and the screen tree absent in a disposable checkout. Record the binary sizes under the same toolchain and flags. <!-- completed: 2026-12-19T12:57 -->
+- [x] Repeat the [backend acceptance checks](../../docs/docs/contributing.md#extend-a-coding-agent-backend) for both roles on tmux and herdr. Record versions, configuration, geometry, notification receipt, explicit delivery and permission outcomes here. Mark unavailable cases as unverified. <!-- completed: 2026-12-19T12:57 -->
 
 ## Verification notes
 
@@ -92,3 +92,24 @@ The baseline rerun with `mise //:test -- -- --test-threads=4` passed 1,604 tests
 The migration's nine `native_conformance` tests passed before and after moving editor boundaries into the backend modules. They compared the original and Rust detectors over every recording, modified terminal frames and the version and payload boundaries. The missing-answer test retained all referenced screens and rejected the missing citation.
 
 The runtime now uses the backend entry points. The registration check with Codex 0.177.3 and a current startup screen left delivery unbound, with zero session rows and zero PTY writes. All 1,438 workspace tests passed with four test threads, with 13 ignored subprocess entry points. The typed tests preserve the public delivery token, explicit input limits and staged writes. The default parallel run also reproduced the baseline pane-lock failure.
+
+### Release checks on 2026-12-19
+
+At `a06a3947`, `mise //:test` passed with default parallelism (1,438 passed and 13 ignored). An earlier run during concurrent builds missed the closing call in the two-second recovery test at `src/cli/fleet.rs:1752`. Both that test and the receipt test passed on the final run. `mise //:typecheck`, `mise //:lint`, `mise //docs:build` and `mise //:build` passed.
+
+The workspace release measured 9,424,720 bytes, down 5,501,600 bytes. Under Rust 1.100.1 on aarch64-apple-darwin with the same default release flags, separate archived checkouts measured 14,942,832 bytes at the baseline and 9,441,232 bytes at the candidate. Clean candidate builds with and without the screen tree produced byte-identical executables. All 733 recording IDs appeared in the baseline executable and none appeared in either candidate. Release dependencies, generated asset tables, build-script inputs and disposable setup installations excluded the screen tree. Generated SQL matched the baseline byte for byte.
+
+### Live checks on 2026-12-19
+
+CAFleet 0.39.2 at `a06a3947` ran native clients with disposable homes, working directories, databases, multiplexer sessions and a loopback provider. Each run started with fresh IDs. Both roles registered in every combination. Dimensions are rows × columns observed by `doctor` for Member and Director, respectively. Tmux started at 46 × 260 before the split and resized to 32 × 180 during editing. Herdr used pane zoom. Message IDs refer to confirmed delivery to the indicated role within each run. Explicit delivery means input 1 reached the provider as a prompt and input 2 executed the temporary marker command, both with `method=profile`.
+
+| Native configuration | Host and dimensions | Confirmed results | Limits and unverified cases |
+|---|---|---|---|
+| Claude Code 2.1.337, default policy, prompt suggestions off for Director | tmux 3.8, 46 × 130 and 46 × 129 | Explicit delivery. Member 1–8 with edited draft and resize in run 5. Director 8–15 and final report 16 after Member deletion in run 2. | Run 2 held the Member draft. Run 5 timed out during Director FIFO. A Bash approval menu produced no actionable event. |
+| Same Claude configuration | herdr 0.9.5, 38 × 57 and 40 × 119 | Explicit delivery. Member 1–8 and Director 9–16, including FIFO, long text, fetch notices and resized drafts. Final report 17 in run 5. | Run 2 started editing before the prior receipt cleared. The approval menu produced no actionable event on either run. |
+| Codex 0.177.3, no daemon, workspace-write, on-request | tmux 3.8, 46 × 130 and 46 × 129 | Explicit delivery. Member 1–4 and Director 6–9 reached the provider in order in run 4. In run 7, allow for event 1 and interaction 1 created the expected marker. | Long input remained unconfirmed, including uncertain Director message 10. The deny response closed the interaction but the provider result was unverified. |
+| Same Codex configuration | herdr 0.9.5, 38 × 57 and 40 × 119 | Director 1–4 reached the provider in order in run 4. | The Member prompt stayed queued. Explicit exec, later Member notifications, permission outcomes and long Director input remain unverified. |
+| OpenCode 2.4.5 Mini standalone, `opencode-go/gpt-6-luna`, `cafleet-ask` Member | tmux 3.8, 46 × 130 and 32 × 89 | Explicit delivery. Member 1–8 and Director 9–16 in run 6, including FIFO, long text, fetch notices and resized drafts. | No actionable permission event arrived. The final-report menu precondition was unverified. |
+| Same OpenCode configuration | herdr 0.9.5, 38 × 57 and 40 × 119 | Director 1–8 in run 6, including long text, fetch notice and resized draft. | Member prompt 1 remained queued. Subsequent Member operations, permissions and the final-report menu precondition remain unverified. |
+
+Runs 1–3 exposed startup timing and probe assumptions about ANSI styling and wrapped output. Later runs waited for the native editor to settle and checked the rendered marker. The probe kept the backend admission checks intact. The archived baseline also held Codex long submissions and the narrow herdr Member prompt, and displayed a Claude approval menu without a managed event. Account-backed automatic approval modes, newer frontends and all live fault or permission cases without an observed result remain unverified. These checks establish migration evidence only. Full release acceptance remains open.
