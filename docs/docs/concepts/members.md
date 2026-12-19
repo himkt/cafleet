@@ -67,9 +67,9 @@ See the [doctor checks](https://github.com/himkt/cafleet/blob/main/SPEC.md#cafle
 sqlite3 -readonly '/tmp/director-example.db' 'SELECT message_id, from_member_id, status_state, status_timestamp FROM messages WHERE to_member_id = 42 ORDER BY created_at DESC, message_id DESC LIMIT 20;'
 ```
 
-After a resize, allow the editor to repaint. The next message and waiting explicit input stay queued while CAFleet checks the retained draft. During recovery, an empty editor that qualifies for release must stay verified and stable for one second. If the full draft reappears before release, CAFleet keeps the editor occupied and starts checking the draft again.
+For `waiting_for_clear`, inspect the editor for the occupied message. After a resize, allow chat to repaint. Blanks before a submit keep the slot occupied and later messages and explicit input waiting. A qualifying submit followed by fresh, verified empty chat stable for one second releases the slot.
 
-For a retained draft that needs manual recovery, compare the entire rendered body or fetch notice with the stored message and check the native transcript for prior submission. Submit an intact draft only if the transcript confirms that it still needs submission. Clear short, altered or unverifiable text. An unseen draft stays occupied across empty repaints. Manual submission from verified chat followed by fresh, verified empty output can release it. If you submit after resizing, wait until the chat editor has repainted in the new geometry. Use a fresh PTY if you cannot verify the draft and the marker remains occupied.
+For manual recovery, compare the full editor with the stored message and check the native transcript for prior submission. Press Enter from verified chat only when you intend to send everything in the editor. Clearing alone keeps the slot occupied, and later replacement text can qualify for [automatic submission](director.md#automatic-submission). Use a fresh PTY if the frontend supplies no usable release evidence.
 
 After a possible write that storage could not record, the PTY holds automatic delivery for its remaining lifetime. The row can still be `queued`. If `storage_unavailable` persists after storage recovers, record the diagnostic ID, inspect the editor and transcript, and look up the stored state before replacing the session. A replacement member has a new recipient ID. A fresh Director launch registers a new fleet. Confirm prior submission before asking the sender to resend.
 
@@ -120,7 +120,7 @@ On a verified run the runner checks the whole editor before typing and before En
 
 Inspect `cafleet input show INPUT_ID --json` for the [delivery result](https://github.com/himkt/cafleet/blob/main/SPEC.md#delivery-reporting) and `stop_cause`. Check `cafleet member show MEMBER_ID --json` for the composer diagnostic and inspect the pane before clearing or submitting leftover text. A manual clear can look like submission.
 
-If a queued attempt expires before typing, it settles as `not_submitted` and the queue resumes. An `uncertain` receipt pauses queued input and previews until the Director uses [input reconciliation](https://github.com/himkt/cafleet/blob/main/SPEC.md#runtime-event-and-input-commands) with pane evidence. Settlement sends no input.
+If a queued attempt expires before typing, it settles as `not_submitted` and the queue resumes. An `uncertain` receipt pauses queued input and previews until the Director uses [input reconciliation](https://github.com/himkt/cafleet/blob/main/SPEC.md#runtime-event-and-input-commands) with pane evidence. After a possible prompt or command write, previews also wait for fresh, verified empty chat after that write. Settlement sends no input.
 
 ### Stalled queues
 

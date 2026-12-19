@@ -27,7 +27,7 @@ Apply [Receive](SKILL.md#receive) with your Director ID. Keep a host-owned recor
 
 A bound Director receives messages even after the last member exits. Use known-ID lookup on the original database for a missing reply and follow [Missing replies](https://www.himkt.dev/cafleet/concepts/members#missing-replies) to diagnose held or unavailable delivery. A new launch binds to the fleet it creates. For overdue work follow [Stall Response](#stall-response).
 
-After a resize, allow the recipient's chat editor to repaint. Wait for the full, unchanged preview to settle for a fresh second. Later messages and explicit input wait for the editor to clear. During recovery, a verified clear must remain stable for a second. For manual recovery, follow the Missing replies procedure above and wait for verified chat in the new geometry before forwarding Enter.
+After a resize, allow verified chat to repaint. For `waiting_for_clear`, inspect the indicated message and the full editor before forwarding Enter, which submits all editor text. Later messages and explicit input wait for a qualifying submit and a fresh, verified empty editor stable for one second. Clearing alone holds the slot. Use the Missing replies procedure above when release evidence is unavailable.
 
 #### Authorization-Scope Guard (CRITICAL)
 
@@ -280,7 +280,7 @@ A response answers one request through a tested profile plan and leaves host pol
 
 ### Reconcile generated input
 
-Record and [verify](#runtime-events) each `input_delivery_result`. Retain every `input_id` from stdout, events and uncertainty errors. Check the run, state and [`stop_cause`](cli.md#input-show-and-input-reconcile) with `cafleet input show INPUT_ID --json` and inspect the pane and composer diagnostic before selecting another key. An uncertain prompt or exec blocks the queue and previews until reconciliation.
+Record and [verify](#runtime-events) each `input_delivery_result`. Retain every `input_id` from stdout, events and uncertainty errors. Check the run, state and [`stop_cause`](cli.md#input-show-and-input-reconcile) with `cafleet input show INPUT_ID --json` and inspect the pane and composer diagnostic before selecting another key. Resolve uncertain prompt and exec receipts before resuming queued input. Preview admission after a possible explicit literal write also requires fresh, verified empty chat after that write.
 
 Only you record evidence-based `input reconcile`, for prompt and exec; its [CLI contract](cli.md#input-show-and-input-reconcile) owns the preconditions. Route a composer rule that never verifies empty as a bundled-profile defect.
 
@@ -296,7 +296,7 @@ On `input_delivery_stalled` with `director_action.kind=reconcile_uncertain_input
 
 1. Run its `inspect_argv` (`input show BLOCKER_ID --json`), reading `state` and `stop_cause`. When it is no longer `uncertain`, the queue has resumed: record that and stop; a further uncertain input gets its own event.
 2. Establish from a capture and routed member evidence whether it was submitted.
-3. Use the [reconcile command](cli.md#input-show-and-input-reconcile) with `blocked_by_input_id`, your Director ID, the evidence reference and the fleet's selected database. Choose `submitted` or `not-submitted` from the evidence, or `abandoned-uncertain` when the evidence is inconclusive. Queued input and previews then resume unprompted.
+3. Use the [reconcile command](cli.md#input-show-and-input-reconcile) with `blocked_by_input_id`, your Director ID, the evidence reference and the fleet's selected database. Choose `submitted` or `not-submitted` from the evidence, or `abandoned-uncertain` when the evidence is inconclusive. Queued input resumes when eligible. After a possible literal write, preview admission also requires fresh, verified empty chat.
 
 On `runner_degraded` with `cause.kind=event_rejected` (`rejected_kind`, `rejected_observed_at`, `error`), the runner replaced an event it could not store and kept working:
 
