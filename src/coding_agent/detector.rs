@@ -10,6 +10,7 @@ use crate::coding_agent::catalog::ComposerText;
 use crate::coding_agent::catalog::ComposerTextSpec;
 use crate::coding_agent::catalog::CursorRule;
 use crate::coding_agent::catalog::DirectorComposerLocator;
+use crate::coding_agent::catalog::DirectorFrontend;
 use crate::coding_agent::catalog::DirectorPty;
 use crate::coding_agent::catalog::EditorTextEvidence;
 use crate::coding_agent::catalog::FocusStyle;
@@ -136,6 +137,12 @@ pub(crate) enum ComposerGuard {
     Menu,
     Mode,
     Queue,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrontendState {
+    Idle,
+    Busy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -690,6 +697,38 @@ impl<'a> DirectorRows<'a> {
         })
     }
 
+    fn director_busy_rows(&self, frontend: DirectorFrontend, editable: ScreenRegion) -> usize {
+        match frontend {
+            DirectorFrontend::Claude => (editable.bottom + 1..self.range().end)
+                .filter(|&row| {
+                    self.claude_native_mode_line(row)
+                        && self.claude_interrupt_hint(row, self.cell(editable.top, 0).fgcolor())
+                })
+                .count(),
+            DirectorFrontend::CodexNoDaemon => {
+                let first = self.range().start.max(editable.top.saturating_sub(4));
+                (first..editable.top)
+                    .filter(|&row| {
+                        self.at(row).strip_prefix(['•', '◦']).is_some_and(|line| {
+                            line.starts_with(" Working (")
+                                && line.contains(" • esc to interrupt)")
+                                && self.cell(row, 2).dim()
+                        })
+                    })
+                    .count()
+            }
+            DirectorFrontend::OpencodeMiniStandalone => {
+                let footer = self.at(editable.bottom + 1);
+                usize::from(footer.split_once(" · ").is_some_and(|(prefix, _)| {
+                    prefix.split_once(' ').is_some_and(|(spinner, control)| {
+                        spinner.chars().count() == 1
+                            && matches!(control, "esc interrupt" | "esc stop")
+                    })
+                }))
+            }
+        }
+    }
+
     #[cfg(test)]
     fn synthetic_editors(&self, max_rows: u16, box_editor: bool) -> Vec<DirectorEditor> {
         if !self.whole() {
@@ -842,7 +881,11 @@ impl<'a> DirectorRows<'a> {
             let line = self.at(row);
             let tail = line
                 .strip_prefix("  ⏵⏵ auto mode on (shift+tab to cycle)")
-                .or_else(|| line.strip_prefix("  ⏸ manual mode on"));
+                .or_else(|| line.strip_prefix("  ⏸ manual mode on"))
+                .map(|tail| {
+                    tail.strip_prefix(" · gh auth login for PR status")
+                        .unwrap_or(tail)
+                });
             matches!(
                 tail,
                 Some(
@@ -2603,6 +2646,53 @@ impl Detector {
             profile: catalog.profile(backend).cloned(),
         }
     }
+
+    pub(crate) fn verify_director_frontend(
+        &self,
+        profile: &DirectorPty,
+        screen: &ScreenSnapshot,
+    ) -> Result<FrontendState> {
+        let frontend = profile.frontend();
+        let refuse = || {
+            CafleetError::App(format!(
+                "cannot verify the {} interactive Director frontend; enter the supported interactive chat and retry",
+                self.backend.name()
+            ))
+        };
+        if frontend.backend() != self.backend
+            || !self
+                .version
+                .as_deref()
+                .is_some_and(|version| profile.supports_version(version))
+        {
+            return Err(refuse());
+        }
+        let inspection = self.inspect_composer(
+            screen,
+            ComposerContext {
+                source: ComposerSource::Director(profile),
+                phase: ComposerPhase::Admission,
+                operation: ComposerOperation::Prompt,
+                fit_cols: screen.cols,
+                expected: None,
+            },
+        )?;
+        let editor = inspection
+            .editor
+            .filter(|editor| {
+                editor.mode == ComposerMode::Chat && !editor.clipped && !editor.scrolled
+            })
+            .ok_or_else(refuse)?;
+        let rows = DirectorRows::new(screen)?;
+        match (
+            inspection.guard,
+            rows.director_busy_rows(frontend, editor.editable),
+        ) {
+            (ComposerGuard::Clear, 0) => Ok(FrontendState::Idle),
+            (ComposerGuard::Clear | ComposerGuard::Queue, 1) => Ok(FrontendState::Busy),
+            _ => Err(refuse()),
+        }
+    }
     /// The composer text of `screen`: the one `composer.text` rule matching the screen bounds
     /// the rows, read with the profile's prefixes after dropping suggestion-styled cells; `None`
     /// when no rule or several rules match, or the first row lacks the first prefix.
@@ -3194,19 +3284,27 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     mod director_registration {
-        use super::super::Detector;
+        use super::super::{Detector, FrontendState};
         use crate::coding_agent::CodingAgent::{Claude, Codex, Opencode};
         use crate::coding_agent::catalog::ProfileCatalog;
         use crate::coding_agent::catalog::test_support::bundled_fixture_value;
         use crate::coding_agent::detector::test_support::{replay_as_captured, screen_of};
+        use crate::multiplexer::ScreenCapture;
+        use crate::runtime::{ScreenSnapshot, TerminalState};
 
         #[test]
         fn registration_accepts_live_idle_composers_for_the_exact_frontend() {
             let catalog = ProfileCatalog::bundled();
             for (agent, fixture) in [
-                (Claude, "claude-2.1.337-composer-259-herdr-director-warm-119"),
+                (
+                    Claude,
+                    "claude-2.1.337-composer-259-herdr-director-warm-119",
+                ),
                 (Codex, "codex-0.177.3-composer-259-tmux-member-clear-120"),
-                (Opencode, "opencode-2.4.5-composer-259-tmux-member-clear-120"),
+                (
+                    Opencode,
+                    "opencode-2.4.5-composer-259-tmux-member-clear-120",
+                ),
             ] {
                 let version = bundled_fixture_value(fixture)["native_version"]
                     .as_str()
