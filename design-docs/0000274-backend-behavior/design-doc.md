@@ -1,7 +1,7 @@
 # Move terminal behavior into the coding agent backends
 
 **Status**: In Progress
-**Progress**: 2/9 tasks complete
+**Progress**: 4/9 tasks complete
 **Last Updated**: 2026-12-19
 
 ## Overview
@@ -11,7 +11,7 @@ Each backend has one embedded profile, and Rust already identifies its native ed
 ## Success Criteria
 
 - [ ] Every registered backend implements its terminal behavior directly in Rust. The ordinary release build excludes native recordings from its inputs and executable when the screen tree is present, and a clean release build succeeds with the tree absent.
-- [ ] Every screen in the migration baseline replays with its original expected results. Every existing citation and native measurement passes against the new implementation.
+- [x] Every screen in the migration baseline replays with its original expected results. Every existing citation and native measurement passes against the new implementation.
 - [ ] The same terminal traces yield the same input bytes, timing decisions, events and receipts. Existing databases and clients continue to use `method=profile`.
 - [x] A reimplementer can determine each backend's behavior from the release specification and assets without consulting Rust.
 
@@ -69,8 +69,8 @@ Reject duplicate JSON keys, duplicate screen IDs across files, wrong backend ide
 
 ### Step 2: Port behavior with parity checks
 
-- [ ] Separate shared answer, editor and submission types from [catalog.rs](../../src/coding_agent/catalog.rs). Add inline conformance validation and run it against the baseline implementation. Delete a required `answer/<answer_rule_id>` citation from the test input while leaving all its screens present, and assert that validation reports the missing subject. <!-- completed: -->
-- [ ] Port one backend at a time. Compare both paths over all its captures and synthetic boundary cases, including conflict resolution, missing capabilities, exact versions, paste limits, focus changes, altered footers and resized drafts. Compare plans and staged bytes in addition to screen observations. Resolve differences before switching callers. <!-- completed: -->
+- [x] Separate shared answer, editor and submission types from [catalog.rs](../../src/coding_agent/catalog.rs). Add inline conformance validation and run it against the baseline implementation. Delete a required `answer/<answer_rule_id>` citation from the test input while leaving all its screens present, and assert that validation reports the missing subject. <!-- completed: 2026-12-19T12:31 -->
+- [x] Port one backend at a time. Compare both paths over all its captures and synthetic boundary cases, including conflict resolution, missing capabilities, exact versions, paste limits, focus changes, altered footers and resized drafts. Compare plans and staged bytes in addition to screen observations. Resolve differences before switching callers. <!-- completed: 2026-12-19T12:31 -->
 
 ### Step 3: Switch callers and remove the catalog
 
@@ -88,3 +88,5 @@ Reject duplicate JSON keys, duplicate screen IDs across files, wrong backend ide
 At `1111a8723091f48fbd1b7bcf97fe0ba34867f869`, `mise //:build` produced a 14,926,320-byte release executable. The bundled catalog replay passed. Extraction preserved all 733 distinct screen IDs, their complete JSON values and 50 ordered citation lists. The baseline workspace run failed in `live_receipt_cli_reconciles_real_exec_history_and_preserves_repeat_evidence` at the pane lock acquisition. The isolated rerun passed.
 
 The baseline rerun with `mise //:test -- -- --test-threads=4` passed 1,604 tests with 13 ignored subprocess entry points. The release specification covers every migrated observation and answer ID. The executable database schema is unchanged.
+
+The migration's nine `native_conformance` tests passed before and after moving editor boundaries into the backend modules. They compared the original and Rust detectors over every recording, modified terminal frames and the version and payload boundaries. The missing-answer test retained all referenced screens and rejected the missing citation.

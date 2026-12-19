@@ -1,5 +1,6 @@
 use crate::coding_agent::catalog::LiteralFraming;
 use crate::coding_agent::catalog::TextWrap;
+use std::borrow::Cow;
 use unicode_width::UnicodeWidthChar;
 
 /// How much text a composer shows at a pane size: its profile-level `composer.geometry` with a
@@ -31,7 +32,7 @@ pub(crate) enum TextWindow {
     },
     /// The window of the last `(min_rows, rows)` step at or below the pane height.
     Steps {
-        steps: Vec<(u16, u16)>,
+        steps: Cow<'static, [(u16, u16)]>,
         uncapped_from: Option<u16>,
     },
 }
@@ -41,7 +42,7 @@ pub(crate) enum TextWindow {
 pub(crate) enum ReservedRows {
     Fixed(u16),
     /// The reserved rows of the last `(min_rows, rows)` step at or below the pane height.
-    Steps(Vec<(u16, u16)>),
+    Steps(Cow<'static, [(u16, u16)]>),
 }
 
 /// A bracketed literal of at least `min_scalars` scalars renders as `rows` placeholder rows.

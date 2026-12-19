@@ -60,10 +60,10 @@ pub(crate) fn valid_choice_id(value: &str) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AnswerCapability {
-    backend: CodingAgent,
-    request_rule_id: String,
-    answer_rule_id: String,
-    key: AnswerKey,
+    pub(super) backend: CodingAgent,
+    pub(super) request_rule_id: String,
+    pub(super) answer_rule_id: String,
+    pub(super) key: AnswerKey,
 }
 impl AnswerCapability {
     pub(crate) fn backend(&self) -> CodingAgent {
@@ -385,16 +385,16 @@ impl LiteralFraming {
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum LiteralUnit {
+pub(super) enum LiteralUnit {
     Bytes,
     Scalars,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PlainLiteralLimit {
-    unit: LiteralUnit,
-    max: std::num::NonZeroU64,
+pub(super) struct PlainLiteralLimit {
+    pub(super) unit: LiteralUnit,
+    pub(super) max: std::num::NonZeroU64,
 }
 
 #[derive(Deserialize)]
@@ -603,8 +603,8 @@ pub(super) struct Answer {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct AnswerStage {
-    bytes: Vec<u8>,
-    gate: Option<StageGate>,
+    pub(super) bytes: Vec<u8>,
+    pub(super) gate: Option<StageGate>,
 }
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum StageGate {
@@ -635,11 +635,11 @@ impl AnswerStage {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct AnswerPlan {
-    capability: AnswerCapability,
-    choice_id: String,
-    choice_scope: ChoiceScope,
-    focus_matcher_id: String,
-    stages: Vec<AnswerStage>,
+    pub(super) capability: AnswerCapability,
+    pub(super) choice_id: String,
+    pub(super) choice_scope: ChoiceScope,
+    pub(super) focus_matcher_id: String,
+    pub(super) stages: Vec<AnswerStage>,
 }
 impl AnswerPlan {
     pub(crate) fn capability(&self) -> &AnswerCapability {
@@ -1012,12 +1012,74 @@ fn anchored_end(regex: &Regex, text: &str) -> Option<usize> {
         .map(|found| found.end())
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct EditorFormat<'a> {
+    #[cfg(test)]
+    rule_id: &'a str,
+    prefixes: &'a TextPrefixes,
+    framed: bool,
+    pub(super) wrap: TextWrap,
+    scroll_marker: Option<&'a Regex>,
+}
+
 impl ComposerTextSpec {
     /// The wrap mode of the regions `rule` bounds: its `text_wrap` over the profile's `wrap`.
     pub(super) fn wrap_of(&self, rule: &Rule) -> TextWrap {
         rule.text_wrap.unwrap_or(self.wrap)
     }
 
+    pub(super) fn format<'a>(&'a self, rule: &'a Rule) -> EditorFormat<'a> {
+        EditorFormat {
+            #[cfg(test)]
+            rule_id: &rule.id,
+            prefixes: rule.text_prefixes.as_ref().unwrap_or(&self.prefixes),
+            framed: rule.text_framed.unwrap_or(self.framed),
+            wrap: self.wrap_of(rule),
+            scroll_marker: rule.scroll_marker.as_ref(),
+        }
+    }
+
+    pub(super) fn native_format<'a>(
+        &'a self,
+        scroll_marker: Option<&'a Regex>,
+    ) -> EditorFormat<'a> {
+        EditorFormat {
+            #[cfg(test)]
+            rule_id: &self.rule_ids[0],
+            prefixes: &self.prefixes,
+            framed: self.framed,
+            wrap: self.wrap,
+            scroll_marker,
+        }
+    }
+
+    pub(super) fn native(
+        id: &str,
+        first_prefix: &Regex,
+        continuation_prefix: &Regex,
+        framed: bool,
+        placeholder: Option<&Regex>,
+    ) -> Self {
+        Self {
+            rule_ids: vec![id.to_owned()],
+            prefixes: TextPrefixes {
+                first_prefix: first_prefix.clone(),
+                continuation_prefix: continuation_prefix.clone(),
+            },
+            mode_prefix: Some("!".into()),
+            framed,
+            wrap: TextWrap::Word,
+            placeholders: placeholder
+                .into_iter()
+                .map(|regex| Placeholder {
+                    regex: regex.clone(),
+                    unit: PlaceholderUnit::Scalars,
+                })
+                .collect(),
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn read_editor(
         &self,
         rule: &Rule,
@@ -1026,11 +1088,21 @@ impl ComposerTextSpec {
         geometry: &ComposerGeometry,
         evidence: EditorTextEvidence,
     ) -> Option<ComposerText> {
+        self.read_formatted_editor(self.format(rule), screen, editable, geometry, evidence)
+    }
+
+    pub(super) fn read_formatted_editor(
+        &self,
+        format: EditorFormat<'_>,
+        screen: &ScreenSnapshot,
+        editable: ScreenRegion,
+        geometry: &ComposerGeometry,
+        evidence: EditorTextEvidence,
+    ) -> Option<ComposerText> {
         if editable.top >= editable.bottom
             || editable.top < screen.covered_rows.start
             || editable.bottom > screen.covered_rows.end
-            || (rule.text_framed.unwrap_or(self.framed)
-                && editable.top == screen.covered_rows.start)
+            || (format.framed && editable.top == screen.covered_rows.start)
         {
             return None;
         }
@@ -1044,7 +1116,7 @@ impl ComposerTextSpec {
         let painted_width = geometry
             .text_columns(screen.painted_cols)
             .map_or(width, |painted| painted.min(width));
-        let prefixes = rule.text_prefixes.as_ref().unwrap_or(&self.prefixes);
+        let prefixes = format.prefixes;
         let mut rows = (editable.top..editable.bottom)
             .map(|row| {
                 let first = row == editable.top;
@@ -1057,7 +1129,7 @@ impl ComposerTextSpec {
                 let alternate_prefix =
                     (first && evidence.scrolled).then_some(&prefixes.continuation_prefix);
                 Self::read_editor_row(
-                    rule,
+                    format.scroll_marker,
                     screen,
                     row,
                     (prefix, alternate_prefix),
@@ -1082,7 +1154,7 @@ impl ComposerTextSpec {
                     let codex_wrap = matches!(
                         evidence.layout,
                         ComposerLayout::CodexBlankInsets | ComposerLayout::CodexHorizontalRules
-                    ) && self.wrap_of(rule) == TextWrap::Word
+                    ) && format.wrap == TextWrap::Word
                         && row.first_word_width > previous.remaining
                         && (previous.payload.ends_with('-')
                             || (previous.payload.ends_with(':') && row.payload.starts_with('{')));
@@ -1094,7 +1166,7 @@ impl ComposerTextSpec {
                             word_width: row.first_word_width,
                             next_cell_width: row.first_cell_width,
                             terminal_wrap: previous.terminal_wrap || codex_wrap,
-                            word_wrap: self.wrap_of(rule) == TextWrap::Word,
+                            word_wrap: format.wrap == TextWrap::Word,
                         },
                     );
                 }
@@ -1124,7 +1196,7 @@ impl ComposerTextSpec {
             #[cfg(test)]
             rows: rows.len(),
             #[cfg(test)]
-            rule_id: rule.id.clone(),
+            rule_id: format.rule_id.to_owned(),
             #[cfg(test)]
             segments: collapsed.clone().unwrap_or_else(|| visible.clone()),
             mode_prefix: self.mode_prefix.clone(),
@@ -1136,7 +1208,7 @@ impl ComposerTextSpec {
                 mode: evidence.mode,
                 visible,
                 rows,
-                wrap: self.wrap_of(rule),
+                wrap: format.wrap,
                 collapsed,
                 opaque_offset,
                 trailing_blank_rows,
@@ -1189,7 +1261,7 @@ impl ComposerTextSpec {
     }
 
     fn read_editor_row(
-        rule: &Rule,
+        scroll_marker: Option<&Regex>,
         screen: &ScreenSnapshot,
         row: u16,
         (prefix, alternate_prefix): (&Regex, Option<&Regex>),
@@ -1220,7 +1292,7 @@ impl ComposerTextSpec {
         }
         let scroll_gutter = cell(last_col).dim() && matches!(cell(last_col).contents(), "↑" | "↓");
         if scroll_gutter
-            && let Some(marker) = &rule.scroll_marker
+            && let Some(marker) = scroll_marker
             && let Some(found) = marker.find_iter(&painted).last()
             && found.end() == painted.len()
         {
@@ -1337,26 +1409,33 @@ impl ComposerTextSpec {
         window: Option<usize>,
         can_mark_scroll: impl Fn(usize) -> bool,
     ) -> Option<ComposerText> {
-        self.read_rows(rule, region, rows, clipped, window, can_mark_scroll)
+        self.read_rows(
+            self.format(rule),
+            region,
+            rows,
+            clipped,
+            window,
+            can_mark_scroll,
+        )
     }
 
     #[cfg(test)]
-    fn read_rows(
+    pub(super) fn read_rows(
         &self,
-        rule: &Rule,
+        format: EditorFormat<'_>,
         region: crate::coding_agent::detector::ScreenRegion,
         rows: &[String],
         clipped: bool,
         window: Option<usize>,
         can_mark_scroll: impl Fn(usize) -> bool,
     ) -> Option<ComposerText> {
-        let prefixes = rule.text_prefixes.as_ref().unwrap_or(&self.prefixes);
-        let wrap = self.wrap_of(rule);
-        let framed = rule.text_framed.unwrap_or(self.framed);
+        let prefixes = format.prefixes;
+        let wrap = format.wrap;
+        let framed = format.framed;
         let stripped = rows
             .iter()
             .enumerate()
-            .map(|(index, row)| match &rule.scroll_marker {
+            .map(|(index, row)| match format.scroll_marker {
                 Some(marker) if can_mark_scroll(index) => (
                     marker.replace_all(row, "").into_owned(),
                     marker.is_match(row),
@@ -1395,7 +1474,7 @@ impl ComposerTextSpec {
             joined.push_str(content);
             count += 1;
         }
-        let scrolled = match &rule.scroll_marker {
+        let scrolled = match format.scroll_marker {
             Some(_) => marked,
             None => window.is_some_and(|window| count >= window),
         };
@@ -1405,7 +1484,7 @@ impl ComposerTextSpec {
             #[cfg(test)]
             rows: count,
             #[cfg(test)]
-            rule_id: rule.id.clone(),
+            rule_id: format.rule_id.to_owned(),
             segments: self.segments(&joined, &breaks)?,
             mode_prefix: self.mode_prefix.clone(),
             clipped,
@@ -1847,6 +1926,43 @@ impl DirectorComposerLocator {
 }
 
 impl DirectorPty {
+    #[cfg(test)]
+    #[allow(
+        dead_code,
+        reason = "Release conformance uses this after the catalog switch"
+    )]
+    pub(super) fn plain_limit(&self) -> Option<(LiteralUnit, u64)> {
+        self.plain_limit.map(|limit| (limit.unit, limit.max.get()))
+    }
+
+    pub(super) fn native(
+        composer_locator: DirectorComposerLocator,
+        version: &str,
+        idle_rule: &str,
+        suggestion_rule: &str,
+        text_rule: &str,
+        literal_framing: LiteralFraming,
+        plain_limit: Option<PlainLiteralLimit>,
+    ) -> Self {
+        Self {
+            composer_locator,
+            native_versions: vec![
+                crate::coding_agent::NativeVersion::parse(version)
+                    .expect("the supported native version must be canonical SemVer"),
+            ],
+            rule_ids: [idle_rule, suggestion_rule, text_rule]
+                .map(str::to_owned)
+                .into(),
+            literal_framing,
+            plain_limit,
+        }
+    }
+
+    pub(super) fn supports_version(&self, version: &str) -> bool {
+        crate::coding_agent::NativeVersion::parse(version)
+            .is_some_and(|version| self.native_versions.contains(&version))
+    }
+
     pub(crate) fn composer_locator(&self) -> DirectorComposerLocator {
         self.composer_locator
     }
@@ -2562,7 +2678,7 @@ fn text_window(value: &Value) -> Field<TextWindow, String> {
             None => return Err(field("uncapped_from")),
         };
         Ok(TextWindow::Steps {
-            steps,
+            steps: steps.into(),
             uncapped_from,
         })
     } else {
@@ -2577,7 +2693,7 @@ fn reserved_rows(value: &Value) -> Field<ReservedRows, String> {
     match value.as_object() {
         Some(object) if object.len() == 1 && object.contains_key("steps") => {
             steps(&object["steps"], 0)
-                .map(ReservedRows::Steps)
+                .map(|steps| ReservedRows::Steps(steps.into()))
                 .ok_or_else(|| "reserved_rows.steps".to_owned())
         }
         _ => Err("reserved_rows".to_owned()),
@@ -2924,13 +3040,23 @@ pub(super) struct ComposerSubmission {
 }
 
 pub(crate) struct ComposerPlan {
-    operation: ComposerOperation,
-    submit: Vec<u8>,
-    literal_framing: LiteralFraming,
-    plain_literal_limit: Option<PlainLiteralLimit>,
+    pub(super) operation: ComposerOperation,
+    pub(super) submit: Vec<u8>,
+    pub(super) literal_framing: LiteralFraming,
+    pub(super) plain_literal_limit: Option<PlainLiteralLimit>,
 }
 
 impl ComposerPlan {
+    #[cfg(test)]
+    #[allow(
+        dead_code,
+        reason = "Release conformance uses this after the catalog switch"
+    )]
+    pub(super) fn plain_limit(&self) -> Option<(LiteralUnit, u64)> {
+        self.plain_literal_limit
+            .map(|limit| (limit.unit, limit.max.get()))
+    }
+
     pub(crate) const MAX_PAYLOAD_BYTES: usize = 65536;
 
     pub(crate) fn max_literal_bytes(&self, framing: LiteralFraming) -> usize {

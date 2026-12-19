@@ -1,6 +1,12 @@
 pub(crate) mod catalog;
+mod claude;
+mod codex;
 pub(crate) mod detector;
+mod dispatch;
 pub(crate) mod geometry;
+mod native_match;
+mod native_plan;
+mod opencode;
 
 use crate::broker::runtime::Coverage;
 use crate::broker::runtime::ModeSource;

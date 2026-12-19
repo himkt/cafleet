@@ -20,12 +20,14 @@ use crate::coding_agent::catalog::NotificationDraft;
 use crate::coding_agent::catalog::NotificationRows;
 use crate::coding_agent::catalog::Profile;
 use crate::coding_agent::catalog::ProfileCatalog;
-use crate::coding_agent::catalog::Region;
 use crate::coding_agent::catalog::Rule;
 use crate::coding_agent::catalog::ScreenSelector;
 use crate::coding_agent::catalog::SuggestionStyle;
+use crate::coding_agent::codex::codex_visible_rows_cap;
+use crate::coding_agent::geometry::ComposerGeometry;
 use crate::coding_agent::geometry::Headroom;
 use crate::coding_agent::geometry::LiveComposer;
+use crate::coding_agent::native_match::{Bounds, FocusStyle as NativeFocusStyle, NativeMatch};
 use crate::error::CafleetError;
 use crate::error::Result;
 use crate::runtime::ScreenSnapshot;
@@ -336,6 +338,7 @@ pub(crate) struct Detector {
     backend: CodingAgent,
     version: Option<String>,
     profile: Option<Profile>,
+    native: bool,
 }
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct AnswerMatch {
@@ -383,11 +386,11 @@ impl AnswerMatch {
             && self.focus == other.focus
     }
 }
-struct LogicalLine {
-    text: String,
+pub(super) struct LogicalLine {
+    pub(super) text: String,
     start: u16,
     end: u16,
-    boundaries: Vec<(u16, u16)>,
+    pub(super) boundaries: Vec<(u16, u16)>,
 }
 pub(crate) struct RowCell<'a> {
     pub(crate) col: u16,
@@ -428,7 +431,7 @@ pub(crate) fn row_cells(screen: &ScreenSnapshot, row: u16, width: u16) -> Result
 }
 /// `clips` maps a panel row to its separator column; such a row keeps only the cells left of
 /// the separator and always ends its logical line.
-fn clipped_logical_lines(
+pub(super) fn clipped_logical_lines(
     screen: &ScreenSnapshot,
     clips: &BTreeMap<u16, u16>,
 ) -> Result<Vec<LogicalLine>> {
@@ -464,7 +467,7 @@ fn clipped_logical_lines(
     Ok(lines)
 }
 /// The separator column of every panel row, when every panel row shares one column.
-fn panel_clips(screen: &ScreenSnapshot, separator: char) -> BTreeMap<u16, u16> {
+pub(super) fn panel_clips(screen: &ScreenSnapshot, separator: char) -> BTreeMap<u16, u16> {
     let mut glyph = [0; 4];
     let glyph = &*separator.encode_utf8(&mut glyph);
     let mut clips = BTreeMap::new();
@@ -546,7 +549,68 @@ fn captured(
         .filter(|s| !s.is_empty())
         .cloned()
 }
-type Candidate = (usize, usize, ScreenRegion);
+pub(super) type Candidate = (usize, usize, ScreenRegion);
+
+pub(super) struct NativeEditor {
+    pub(super) locator: DirectorComposerLocator,
+    pub(super) text_rule: &'static str,
+    pub(super) bounds: Bounds<'static>,
+    pub(super) chat_footer: Option<(u16, &'static regex::Regex)>,
+    pub(super) suggestion: SuggestionStyle,
+    pub(super) spec: ComposerTextSpec,
+    pub(super) scroll_marker: Option<&'static regex::Regex>,
+    pub(super) geometry: ComposerGeometry,
+}
+
+struct LegacyEditor<'a> {
+    profile: &'a Profile,
+    spec: &'a ComposerTextSpec,
+    text: &'a Rule,
+    idle: Vec<&'a Rule>,
+}
+
+impl<'a> LegacyEditor<'a> {
+    fn select(profile: &'a Profile, source: ComposerSource<'_>) -> Option<Self> {
+        let spec = profile.composer_text.as_ref()?;
+        let texts = composer_text_rules(profile, spec)
+            .into_iter()
+            .filter(|rule| {
+                rule.kind == ObservationKind::ComposerText
+                    && match source {
+                        ComposerSource::Member => true,
+                        ComposerSource::Director(delivery) => {
+                            delivery.rule_ids().contains(&rule.id)
+                        }
+                    }
+            })
+            .collect::<Vec<_>>();
+        let [text] = texts.as_slice() else {
+            return None;
+        };
+        let idle = profile
+            .rules
+            .iter()
+            .filter(|rule| Self::selects_idle(profile, source, rule))
+            .collect();
+        Some(Self {
+            profile,
+            spec,
+            text,
+            idle,
+        })
+    }
+
+    fn selects_idle(profile: &Profile, source: ComposerSource<'_>, rule: &Rule) -> bool {
+        rule.kind == ObservationKind::ComposerEmpty
+            && match source {
+                ComposerSource::Member => profile
+                    .composer
+                    .as_ref()
+                    .is_some_and(|composer| composer.rules.contains(&rule.id)),
+                ComposerSource::Director(delivery) => delivery.rule_ids().contains(&rule.id),
+            }
+    }
+}
 
 /// The profile's `composer.text` rules, in declaration order.
 fn composer_text_rules<'a>(profile: &'a Profile, spec: &ComposerTextSpec) -> Vec<&'a Rule> {
@@ -594,14 +658,14 @@ fn composer_bottom(rule: &Rule, region: ScreenRegion, screen: &ScreenSnapshot) -
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct DirectorEditor {
-    editable: ScreenRegion,
-    clipped: bool,
-    layout: ComposerLayout,
-    mode: ComposerMode,
+pub(super) struct DirectorEditor {
+    pub(super) editable: ScreenRegion,
+    pub(super) clipped: bool,
+    pub(super) layout: ComposerLayout,
+    pub(super) mode: ComposerMode,
 }
 
-fn prompt_mode(cell: Cell<'_>) -> ComposerMode {
+pub(super) fn prompt_mode(cell: Cell<'_>) -> ComposerMode {
     if cell.contents() == "!" {
         ComposerMode::Shell
     } else {
@@ -609,16 +673,8 @@ fn prompt_mode(cell: Cell<'_>) -> ComposerMode {
     }
 }
 
-fn codex_visible_rows_cap(rows: u16) -> u16 {
-    // The native cap includes the textarea's two insets.
-    let composer_rows = ((u32::from(rows) * 2 / 3) as u16).max(8).min(rows);
-    composer_rows.saturating_sub(2)
-}
-
-const CODEX_MODAL_TAIL_ROWS: u16 = 24;
-
-struct DirectorRows<'a> {
-    screen: &'a ScreenSnapshot,
+pub(super) struct DirectorRows<'a> {
+    pub(super) screen: &'a ScreenSnapshot,
     text: Vec<String>,
 }
 
@@ -636,32 +692,37 @@ impl<'a> DirectorRows<'a> {
         Ok(Self { screen, text })
     }
 
-    fn at(&self, row: u16) -> &str {
+    pub(super) fn at(&self, row: u16) -> &str {
         &self.text[usize::from(row - self.screen.covered_rows.start)]
     }
 
-    fn range(&self) -> std::ops::Range<u16> {
+    pub(super) fn range(&self) -> std::ops::Range<u16> {
         self.screen.covered_rows.clone()
     }
 
-    fn whole(&self) -> bool {
+    pub(super) fn whole(&self) -> bool {
         self.range() == (0..self.screen.rows)
     }
 
-    fn cell(&self, row: u16, col: u16) -> Cell<'_> {
+    pub(super) fn cell(&self, row: u16, col: u16) -> Cell<'_> {
         self.screen
             .view()
             .cell(row, col)
             .expect("Director frame coordinates are inside the replay")
     }
 
-    fn cell_at_text(&self, row: u16, needle: &str) -> Option<Cell<'_>> {
+    pub(super) fn cell_at_text(&self, row: u16, needle: &str) -> Option<Cell<'_>> {
         let (before, _) = self.at(row).split_once(needle)?;
         let column = unicode_width::UnicodeWidthStr::width(before);
         self.screen.view().cell(row, u16::try_from(column).ok()?)
     }
 
-    fn text_cells(&self, row: u16, before: &str, text: &str) -> impl Iterator<Item = Cell<'_>> {
+    pub(super) fn text_cells(
+        &self,
+        row: u16,
+        before: &str,
+        text: &str,
+    ) -> impl Iterator<Item = Cell<'_>> {
         let start = before.len();
         let end = start + text.len();
         assert!(
@@ -679,7 +740,7 @@ impl<'a> DirectorRows<'a> {
             .filter_map(move |(at, cell)| (at >= start).then_some(cell))
     }
 
-    fn has_foreground(&self, row: u16, before: &str, text: &str, color: Color) -> bool {
+    pub(super) fn has_foreground(&self, row: u16, before: &str, text: &str, color: Color) -> bool {
         self.text_cells(row, before, text)
             .all(|cell| cell.fgcolor() == color)
     }
@@ -727,831 +788,25 @@ impl<'a> DirectorRows<'a> {
             .collect()
     }
 
-    fn scroll_gutter(&self, row: u16) -> bool {
-        self.scroll_arrow(row).is_some()
-    }
-
-    fn scroll_arrow(&self, row: u16) -> Option<&str> {
-        self.screen
-            .painted_cols
-            .checked_sub(1)
-            .and_then(|col| self.screen.view().cell(row, col))
-            .filter(|cell| cell.dim() && matches!(cell.contents(), "↑" | "↓"))
-            .map(Cell::contents)
-    }
-
-    fn claude_border(&self, row: u16, marker: bool) -> bool {
-        let text = self.at(row);
-        let width = unicode_width::UnicodeWidthStr::width(text);
-        let color = self.cell(row, 0).fgcolor();
-        text.starts_with('─')
-            && self.claude_border_width(width, color)
-            && if marker {
-                text.split_once(" ↑ ")
-                    .and_then(|(_, rest)| rest.split_once(" more "))
-                    .is_some_and(|(count, tail)| {
-                        !count.is_empty()
-                            && count.bytes().all(|byte| byte.is_ascii_digit())
-                            && tail.starts_with('─')
-                    })
-            } else {
-                text.chars().all(|ch| ch == '─')
-                    && (0..width as u16).all(|col| self.cell(row, col).fgcolor() == color)
-            }
-    }
-
-    fn claude_border_width(&self, width: usize, color: Color) -> bool {
-        let screen_width = usize::from(self.screen.painted_cols);
-        if color == Color::Default {
-            width == screen_width
-        } else {
-            (screen_width.saturating_sub(2)..=screen_width).contains(&width)
-        }
-    }
-
-    fn claude_opening_border(&self, row: u16) -> bool {
-        if self.claude_border(row, false) {
-            return true;
-        }
-        let text = self.at(row);
-        let Some((rule, name)) = text
-            .strip_suffix(" ─")
-            .and_then(|border| border.split_once(' '))
-        else {
-            return false;
-        };
-        let color = self.cell(row, 0).fgcolor();
-        let width = unicode_width::UnicodeWidthStr::width(text);
-        rule.starts_with("──")
-            && rule.chars().all(|glyph| glyph == '─')
-            && !name.is_empty()
-            && name.trim() == name
-            && !name.chars().all(|glyph| glyph == '─')
-            && self.claude_border_width(width, color)
-            && self.has_foreground(row, "", text, color)
-    }
-
-    fn claude_prompt(&self, row: u16) -> bool {
-        matches!(self.cell(row, 0).contents(), "❯" | "!")
-            && self.cell(row, 1).contents() == "\u{a0}"
-    }
-
-    fn claude_editors(&self, max_rows: u16) -> Vec<DirectorEditor> {
-        let range = self.range();
-        range
-            .clone()
-            .filter_map(|top| {
-                let clipped = self.claude_border(top, true);
-                if !clipped
-                    && !(top > range.start
-                        && self.claude_prompt(top)
-                        && self.claude_opening_border(top - 1))
-                {
-                    return None;
-                }
-                let bottom = (top + 1..range.end.min(top.saturating_add(max_rows)))
-                    .find(|&row| self.claude_border(row, false))?;
-                if (top + 1..bottom).any(|row| !self.edit_continuation(row)) {
-                    return None;
-                }
-                let opening = if clipped { top } else { top - 1 };
-                let border = self.cell(opening, 0).fgcolor();
-                if self.cell(bottom, 0).fgcolor() != border
-                    || unicode_width::UnicodeWidthStr::width(self.at(opening))
-                        != unicode_width::UnicodeWidthStr::width(self.at(bottom))
-                    || (border == Color::Default && !self.has_claude_mode_footer(bottom))
-                {
-                    return None;
-                }
-                let first_edit = top + u16::from(clipped);
-                (first_edit < bottom).then(|| DirectorEditor {
-                    editable: ScreenRegion {
-                        top: first_edit,
-                        bottom,
-                    },
-                    clipped,
-                    layout: ComposerLayout::ClaudeFrame,
-                    mode: prompt_mode(self.cell(first_edit, 0)),
-                })
-            })
-            .collect()
-    }
-
-    fn has_claude_mode_footer(&self, closure: u16) -> bool {
-        let mut hints = (closure + 1..self.range().end).filter(|&row| {
-            let line = self.at(row);
-            let tail = line
-                .strip_prefix("  ⏵⏵ auto mode on (shift+tab to cycle)")
-                .or_else(|| line.strip_prefix("  ⏸ manual mode on"))
-                .map(|tail| {
-                    tail.strip_prefix(" · gh auth login for PR status")
-                        .unwrap_or(tail)
-                });
-            matches!(
-                tail,
-                Some(
-                    "" | " · ← for agents"
-                        | " · esc to interrupt"
-                        | " · esc to interrupt · ← for agents"
-                        | " · ? for shortcuts"
-                        | " · ? for shortcuts · ← for agents"
-                )
-            )
-        });
-        hints.next().is_some_and(|row| {
-            hints.next().is_none()
-                && (row + 1..self.range().end).all(|row| {
-                    matches!(self.at(row).trim_start_matches(' '), ""
-                        | "Update available! Run: mise upgrade claude"
-                        | "tmux focus-events off · add 'set -g focus-events on' to ~/.tmux.conf and reattach for focus tracking")
-                })
-        })
-    }
-
-    fn claude_reserved_rows_for(&self, editable: ScreenRegion, source: ComposerSource<'_>) -> u16 {
-        let end = match source {
-            ComposerSource::Director(_) => self.screen.rows,
-            ComposerSource::Member => (editable.bottom + 1..self.range().end)
-                .rev()
-                .find(|&row| !self.at(row).is_empty())
-                .map_or(editable.bottom + 1, |row| row + 1),
-        };
-        1 + (end - editable.bottom)
-    }
-
-    /// A bare Claude Director editor is empty by its prompt glyph's style: always at idle, where
-    /// the glyph keeps the default colour and no native signal separates a spaces-only draft, and
-    /// during a running turn, where the glyph takes the theme's secondary colour, only while the
-    /// native footer row carries the interrupt hint in that same colour, which Claude hides for
-    /// any draft.
-    pub(crate) fn claude_bare_editor_empty(
-        &self,
-        editor_row: u16,
-        footer_rows: std::ops::Range<u16>,
-    ) -> bool {
-        let glyph = self.cell(editor_row, 0).fgcolor();
-        glyph == Color::Default
-            || footer_rows
-                .rev()
-                .find(|&row| self.claude_native_mode_line(row))
-                .is_some_and(|row| self.claude_interrupt_hint(row, glyph))
-    }
-
-    fn claude_native_mode_line(&self, row: u16) -> bool {
-        let Some(mode) = self.at(row).split(" · ").next() else {
-            return false;
-        };
-        let mode = mode.strip_suffix(" (shift+tab to cycle)").unwrap_or(mode);
-        (mode.starts_with("  ⏵⏵ ") || mode.starts_with("  ⏸ ")) && mode.ends_with(" mode on")
-    }
-
-    fn claude_interrupt_hint(&self, row: u16, secondary: Color) -> bool {
-        const HINT: &str = " · esc to interrupt";
-        let text = self.at(row);
-        text.match_indices(HINT)
-            .find(|(at, _)| {
-                let rest = &text[at + HINT.len()..];
-                rest.is_empty() || rest.starts_with(" · ")
-            })
-            .is_some_and(|(at, _)| self.has_foreground(row, &text[..at], HINT, secondary))
-    }
-
-    /// The single foreground shared by every cell of `text`, when it is a theme colour.
-    fn uniform_foreground(&self, row: u16, before: &str, text: &str) -> Option<Color> {
+    pub(super) fn uniform_foreground(&self, row: u16, before: &str, text: &str) -> Option<Color> {
         let mut cells = self.text_cells(row, before, text);
         let color = cells.next()?.fgcolor();
         (color != Color::Default && cells.all(|cell| cell.fgcolor() == color)).then_some(color)
     }
 
-    fn claude_competing_prompt(&self, edit: ScreenRegion, clipped: bool) -> bool {
-        let opening = edit.top - u16::from(clipped);
-        self.range().any(|row| {
-            !(opening..edit.bottom).contains(&row)
-                && (self.claude_prompt(row) || self.claude_border(row, true))
-        })
-    }
-
-    fn edit_continuation(&self, row: u16) -> bool {
+    pub(super) fn edit_continuation(&self, row: u16) -> bool {
         self.at(row).is_empty() || self.at(row).starts_with("  ")
     }
 
-    fn codex_shortcuts(&self, row: u16) -> bool {
-        self.at(row).starts_with("  ← for agents · ? for shortcuts")
-            && ["←", "?"]
-                .iter()
-                .all(|key| self.cell_at_text(row, key).is_some_and(Cell::bold))
-    }
-
-    fn codex_warning_footer(&self, row: u16) -> bool {
-        self.at(row).contains("⚠ ")
-            && self.at(row).contains(" warning")
-            && self.at(row).contains("f2 to")
-            && self.cell_at_text(row, "f2").is_some_and(Cell::bold)
-    }
-
-    fn codex_queue_hint(&self, row: u16) -> Option<bool> {
-        let text = self.at(row);
-        let key = text.trim_start_matches(' ').split(' ').next();
-        if !matches!(key, Some("t" | "ta" | "tab")) {
-            return None;
-        }
-        let tail = text
-            .strip_prefix("  tab to queue message")
-            .or_else(|| text.strip_prefix("  tab to queue"));
-        Some(tail.is_some_and(|tail| {
-            let label = tail.trim_start_matches(' ');
-            (2..5).all(|col| {
-                let key = self.cell(row, col);
-                key.bold() && !key.dim() && !key.inverse()
-            }) && (tail.is_empty()
-                || (label.len() < tail.len()
-                    && (label.starts_with("⚠ ") && self.codex_warning_footer(row)
-                        || self.codex_right_slot(row, text, label))))
-        }))
-    }
-
-    fn codex_right_slot(&self, row: u16, text: &str, label: &str) -> bool {
-        use unicode_width::UnicodeWidthStr;
-
-        const TOKENS: &str = r"(?:[0-9]+|[0-9]+(?:\.[0-9]{1,2})?[KMBT])";
-        static LABEL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            let time = r"(?:[0-9]+[sm]|[0-9]+h(?: [0-9]+m)?|[0-9]+d [0-9]+h [0-9]+m)";
-            regex::Regex::new(&format!(
-                r"\A(?:Pursuing goal(?: \((?:{time}|{TOKENS} / {TOKENS})\))?|Goal achieved(?: \((?:{time}|{TOKENS} tokens)\))?)\z"
-            ))
-            .expect("valid Codex goal label grammar")
-        });
-        static CONTEXT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new(&format!(
-                r"\A(?:(?:0|[1-9][0-9]?|100)% context left|{TOKENS} used)\z"
-            ))
-            .expect("valid Codex context usage grammar")
-        });
-        let Some(inset @ 0..=2) = usize::from(self.screen.painted_cols).checked_sub(text.width())
-        else {
-            return false;
-        };
-        let context_inset =
-            inset <= 1 || (self.screen.cursor.is_none() && self.screen.alternate_screen.is_none());
-        let secondary = self.cell(row, 5).fgcolor();
-        let has_style = |before, field, foreground| {
-            self.text_cells(row, before, field).all(|cell| {
-                cell.fgcolor() == foreground
-                    && cell.bgcolor() == Color::Default
-                    && !cell.bold()
-                    && !cell.dim()
-                    && !cell.inverse()
-            })
-        };
-        let slot_start = text.len() - label.len();
-        if CONTEXT.is_match(label) {
-            return context_inset && has_style(&text[..slot_start], label, secondary);
-        }
-        let goal = if let Some((goal, context)) = label.split_once(" · ") {
-            if !context_inset
-                || !CONTEXT.is_match(context)
-                || !has_style(
-                    &text[..slot_start + goal.len()],
-                    &label[goal.len()..],
-                    secondary,
-                )
-            {
-                return false;
-            }
-            goal
-        } else {
-            if inset > 1 {
-                return false;
-            }
-            label
-        };
-        LABEL.is_match(goal)
-            && self
-                .text_cells(row, &text[..slot_start], goal)
-                .next()
-                .is_some_and(|lead| has_style(&text[..slot_start], goal, lead.fgcolor()))
-    }
-
-    fn codex_status_items(&self, row: u16) -> bool {
-        self.at(row)
-            .strip_prefix("  ")
-            .is_some_and(|text| text.split(" · ").any(Self::codex_status_item))
-            || self.at(row).contains("% context left")
-    }
-
-    fn codex_status_item(item: &str) -> bool {
-        item.starts_with("GPT-")
-            || item.starts_with("gpt-")
-            || item.starts_with("Context ")
-            || item.starts_with('/')
-            || item.starts_with("~/")
-            || item.contains("% context left")
-            || item.contains("% used")
-            || item.contains(" tokens")
-    }
-
-    fn codex_status_continuation(&self, row: u16) -> bool {
-        let Some(continued) = self.at(row).strip_prefix("  ") else {
-            return false;
-        };
-        self.at(row - 1).ends_with('·')
-            || self.at(row - 1).ends_with('-')
-                && continued
-                    .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
-    }
-
-    fn codex_footer_anchor(&self, row: u16) -> Option<bool> {
-        self.codex_queue_hint(row).or_else(|| {
-            (self.codex_shortcuts(row) || self.codex_warning_footer(row)).then_some(true)
-        })
-    }
-
-    fn codex_wrapped_status_title(&self, row: u16) -> bool {
-        const SEPARATOR: &str = " · ";
-        let next = row + 1;
-        if !self.range().contains(&next) || self.codex_footer_anchor(next) != Some(true) {
-            return false;
-        }
-        let previous_row = row - 1;
-        let previous = self.at(previous_row);
-        let Some((model, remainder)) = previous
-            .strip_prefix("  ")
-            .and_then(|status| status.split_once(SEPARATOR))
-        else {
-            return false;
-        };
-        let Some((path, title)) = remainder.split_once(SEPARATOR) else {
-            return false;
-        };
-        let Some(continued) = self
-            .at(row)
-            .strip_prefix("  ")
-            .filter(|title| !title.is_empty() && !title.starts_with(char::is_whitespace))
-        else {
-            return false;
-        };
-        if !(model.starts_with("gpt-") || model.starts_with("GPT-"))
-            || !(path.starts_with('/') || path.starts_with("~/"))
-            || title.is_empty()
-            || Self::codex_status_item(title)
-        {
-            return false;
-        }
-        let title_prefix = &previous[..previous.len() - title.len()];
-        let status = title_prefix
-            .strip_suffix(SEPARATOR)
-            .expect("title follows its separator");
-        let Some(foreground) = self.uniform_foreground(previous_row, title_prefix, title) else {
-            return false;
-        };
-        self.text_cells(previous_row, status, SEPARATOR)
-            .all(|cell| cell.fgcolor() != foreground)
-            && self
-                .text_cells(previous_row, title_prefix, title)
-                .chain(self.text_cells(row, "  ", continued))
-                .all(|cell| {
-                    cell.fgcolor() == foreground
-                        && cell.bgcolor() == Color::Default
-                        && !cell.bold()
-                        && !cell.dim()
-                        && !cell.inverse()
-                        && !cell.italic()
-                        && !cell.underline()
-                })
-    }
-
-    fn codex_footer(&self, first: u16, shell_prompt: Option<Cell<'_>>) -> bool {
-        let mut items = false;
-        let mut anchor = false;
-        for row in first..self.range().end {
-            if self.at(row).trim_start_matches(' ') == "Shell mode" {
-                return items
-                    && !anchor
-                    && row + 1 == self.range().end
-                    && shell_prompt.is_some_and(|prompt| self.codex_shell_footer(row, prompt));
-            }
-            if items && !anchor && row + 1 == self.range().end && self.at(row).is_empty() {
-                break;
-            }
-            if let Some(verified) = self.codex_footer_anchor(row) {
-                if !verified {
-                    return false;
-                }
-                anchor = true;
-            } else if !anchor && self.codex_status_items(row) {
-                items = true;
-            } else if anchor
-                || !items
-                || row == first
-                || !(self.codex_status_continuation(row) || self.codex_wrapped_status_title(row))
-            {
-                return false;
-            }
-        }
-        shell_prompt.is_none() && (anchor || items)
-    }
-
-    fn codex_shell_footer(&self, row: u16, prompt: Cell<'_>) -> bool {
-        const LABEL: &str = "Shell mode";
-        let text = self.at(row);
-        let Some(prefix) = text.strip_suffix(LABEL) else {
-            return false;
-        };
-        let accent = prompt.fgcolor();
-        text.len() + 1 == usize::from(self.screen.painted_cols)
-            && accent != Color::Default
-            && self.text_cells(row, prefix, LABEL).all(|cell| {
-                cell.fgcolor() == accent
-                    && cell.bgcolor() == Color::Default
-                    && !cell.bold()
-                    && !cell.dim()
-                    && !cell.inverse()
-            })
-    }
-
-    fn codex_prompt(&self, row: u16) -> bool {
-        let prompt = self.cell(row, 0);
-        matches!(prompt.contents(), "›" | "!")
-            && prompt.bold()
-            && !prompt.dim()
-            && !prompt.inverse()
-            && self.cell(row, 1).contents().trim().is_empty()
-    }
-
-    fn codex_editors(&self, rule: &Region, styles: &[SuggestionStyle]) -> Vec<DirectorEditor> {
-        if matches!(
-            (rule.screen, self.screen.alternate_screen),
-            (ScreenSelector::Alternate, Some(false)) | (ScreenSelector::Primary, Some(true))
-        ) {
-            return Vec::new();
-        }
-        let range = self.range();
-        if range.len() < 3 {
-            return Vec::new();
-        }
-        let shortcuts = range.end - 1;
-        let mut closures = (range.start + 1..range.end.saturating_sub(1))
-            .filter(|&row| self.at(row).is_empty() && self.codex_footer(row + 1, None))
-            .map(|row| (row, false, false))
-            .collect::<Vec<_>>();
-        if range.len() >= 4 {
-            let inset = shortcuts - 2;
-            if self.codex_shortcuts(shortcuts)
-                && self.at(inset).is_empty()
-                && self.at(inset + 1).is_empty()
-            {
-                closures.push((inset, false, true));
-            }
-        }
-        if self.whole() && self.at(range.end - 1).is_empty() {
-            closures.push((range.end - 1, true, false));
-        }
-        let mut editors = (range.start + 1..range.end)
-            .filter(|&top| {
-                self.at(top - 1).is_empty()
-                    && (self.codex_prompt(top)
-                        || (self.scroll_gutter(top)
-                            && (self.edit_continuation(top) || self.at(top).starts_with("› "))))
-            })
-            .flat_map(|top| {
-                closures
-                    .iter()
-                    .copied()
-                    .filter_map(move |(bottom, at_edge, blank_status)| {
-                        if bottom <= top
-                            || bottom - top > rule.max_rows
-                            || !(top + 1..bottom).all(|row| self.edit_continuation(row))
-                            || (blank_status && self.codex_edit_blank(bottom))
-                            || (!blank_status
-                                && bottom == top + 2
-                                && bottom + 1 == shortcuts
-                                && self.codex_shortcuts(shortcuts)
-                                && self.at(top + 1).is_empty()
-                                && !self.has_distinct_trailing_spaces(
-                                    top,
-                                    DirectorComposerLocator::CodexEditor,
-                                )
-                                && self.empty_placeholder(top, styles))
-                            || (at_edge
-                                && (bottom - top != codex_visible_rows_cap(self.screen.rows)
-                                    || !(top..bottom).any(|row| self.scroll_gutter(row))))
-                        {
-                            return None;
-                        }
-                        Some(DirectorEditor {
-                            editable: ScreenRegion { top, bottom },
-                            clipped: at_edge || !self.codex_prompt(top),
-                            layout: ComposerLayout::CodexBlankInsets,
-                            mode: prompt_mode(self.cell(top, 0)),
-                        })
-                    })
-            })
-            .collect::<Vec<_>>();
-        for top in range.start + 1..range.end - 1 {
-            let Some(opening) = self.codex_rule_color(top - 1) else {
-                continue;
-            };
-            let prompt = self.codex_prompt(top);
-            if !prompt && !(self.scroll_gutter(top) && self.edit_continuation(top)) {
-                continue;
-            }
-            let Some(bottom) = (top + 1
-                ..range
-                    .end
-                    .min(top.saturating_add(rule.max_rows).saturating_add(1)))
-                .find(|&row| !self.edit_continuation(row))
-            else {
-                continue;
-            };
-            let mode = prompt_mode(self.cell(top, 0));
-            let shell = (mode == ComposerMode::Shell).then(|| self.cell(top, 0));
-            if self.codex_rule_color(bottom) == Some(opening)
-                && self.codex_footer(bottom + 1, shell)
-            {
-                editors.push(DirectorEditor {
-                    editable: ScreenRegion { top, bottom },
-                    clipped: !prompt,
-                    layout: ComposerLayout::CodexHorizontalRules,
-                    mode,
-                });
-            }
-        }
-        editors
-    }
-
-    fn codex_edit_blank(&self, row: u16) -> bool {
-        self.scroll_gutter(row) || self.screen.view().row_wrapped(row)
-    }
-
-    fn codex_rule_color(&self, row: u16) -> Option<Color> {
-        let width = self.screen.painted_cols;
-        let first = self.cell(row, 0);
-        (width > 0
-            && (0..width).all(|col| {
-                let cell = self.cell(row, col);
-                cell.contents() == "─"
-                    && cell.fgcolor() == first.fgcolor()
-                    && cell.bgcolor() == first.bgcolor()
-                    && cell.bold() == first.bold()
-                    && cell.dim() == first.dim()
-                    && cell.inverse() == first.inverse()
-                    && cell.italic() == first.italic()
-                    && cell.underline() == first.underline()
-            }))
-        .then(|| first.fgcolor())
-    }
-
-    fn opencode_editors(&self, max_rows: u16, idle: &Region) -> Vec<DirectorEditor> {
-        if !self.whole() || self.screen.alternate_screen == Some(true) {
-            return Vec::new();
-        }
-        let edit = |row| self.at(row) == "┃" || self.at(row).starts_with("┃ ");
-        (1..self.range().end.saturating_sub(2))
-            .filter(|&top| edit(top) && self.at(top - 1).is_empty())
-            .filter_map(|top| {
-                let bottom = (top + 1..self.range().end).find(|&row| !edit(row))?;
-                let footer = bottom + 1;
-                let gutter = self.cell(top, 0).fgcolor();
-                if bottom - top > max_rows
-                    || !self.range().contains(&footer)
-                    || !self.at(bottom).is_empty()
-                    || gutter == Color::Default
-                    || footer - (bottom - 1) >= idle.max_rows
-                    || (top..bottom).any(|row| self.cell(row, 0).fgcolor() != gutter)
-                {
-                    return None;
-                }
-                let mode = if self.opencode_mode_line(footer, &idle.end, gutter) {
-                    ComposerMode::Chat
-                } else if self.opencode_shell_mode(footer) {
-                    ComposerMode::Shell
-                } else {
-                    return None;
-                };
-                Some(DirectorEditor {
-                    editable: ScreenRegion { top, bottom },
-                    clipped: false,
-                    layout: ComposerLayout::OpencodeMini,
-                    mode,
-                })
-            })
-            .collect()
-    }
-
-    fn opencode_shell_mode(&self, row: u16) -> bool {
-        let text = self.at(row);
-        let prefix = if let Some((spinner, after_spinner)) = text.split_once(' ')
-            && spinner.chars().count() == 1
-            && after_spinner.starts_with("esc interrupt · ")
-        {
-            &text[..spinner.len() + " esc interrupt · ".len()]
-        } else if text.starts_with("Shell · ") {
-            "Shell · "
-        } else {
-            return false;
-        };
-        let Some(tail) = text[prefix.len()..].strip_prefix("esc normal") else {
-            return false;
-        };
-        if !(tail.is_empty() || tail.starts_with(" · ")) {
-            return false;
-        }
-        let Some(key) = self.uniform_foreground(row, prefix, "esc") else {
-            return false;
-        };
-        self.uniform_foreground(row, &text[..prefix.len() + 3], " normal")
-            .is_some_and(|hint| hint != key)
-            && (prefix == "Shell · "
-                || self.has_foreground(
-                    row,
-                    &prefix[..prefix.find(' ').expect("spinner separator") + 1],
-                    "esc",
-                    key,
-                ))
-    }
-
-    /// Reads the footer through the theme's relative styling, so a palette change
-    /// keeps it recognizable: the mode name shares the editor gutter's colour,
-    /// every separator and hint shares one secondary colour, and each key
-    /// differs from that secondary colour.
-    fn opencode_mode_line(&self, row: u16, mode: &regex::Regex, gutter: Color) -> bool {
-        const SEPARATOR: &str = " · ";
-        const MENU: &str = " · ctrl+p menu";
-
-        let text = self.at(row);
-        if !mode.is_match(text) {
-            return false;
-        }
-        let Some((first, _)) = text.split_once(SEPARATOR) else {
-            return false;
-        };
-        let Some(secondary) = self
-            .text_cells(row, first, SEPARATOR)
-            .next()
-            .map(Cell::fgcolor)
-        else {
-            return false;
-        };
-        let key = |before: &str, key: &str| {
-            let mut cells = self.text_cells(row, before, key);
-            cells.next().is_some_and(|lead| {
-                let color = lead.fgcolor();
-                color != secondary && cells.all(|cell| cell.fgcolor() == color)
-            })
-        };
-
-        let mut prefix = 0;
-        let busy = first.split_once(' ').filter(|(spinner, control)| {
-            spinner.chars().count() == 1 && matches!(*control, "esc interrupt" | "esc stop")
-        });
-        if let Some((spinner, control)) = busy {
-            if !key(&text[..spinner.len() + 1], control) {
-                return false;
-            }
-            prefix = first.len() + SEPARATOR.len();
-        } else if !text.ends_with(MENU)
-            && !self.opencode_compact_idle_footer(row, first, secondary, gutter)
-        {
-            return false;
-        }
-        if let Some(pending) = text[prefix..].strip_prefix("ctrl+x q ") {
-            let Some((count, _)) = pending.split_once(" pending · ") else {
-                return false;
-            };
-            let hint_start = prefix + "ctrl+x q".len();
-            let hint_end = hint_start + 1 + count.len() + " pending · ".len();
-            if count.is_empty()
-                || count.starts_with('0')
-                || !count.bytes().all(|byte| byte.is_ascii_digit())
-                || !key(&text[..prefix], "ctrl+x q")
-                || !self.has_foreground(
-                    row,
-                    &text[..hint_start],
-                    &text[hint_start..hint_end],
-                    secondary,
-                )
-            {
-                return false;
-            }
-            prefix = hint_end;
-        }
-        let tail = &text[prefix..];
-        let Some((agent, _)) = tail.split_once(SEPARATOR) else {
-            return false;
-        };
-        mode.is_match(tail)
-            && gutter != secondary
-            && self.has_foreground(row, &text[..prefix], agent, gutter)
-            && self.has_foreground(row, &text[..prefix + agent.len()], SEPARATOR, secondary)
-            && (!text.ends_with(MENU)
-                || (key(&text[..text.len() - "ctrl+p menu".len()], "ctrl+p")
-                    && self.has_foreground(
-                        row,
-                        &text[..text.len() - " menu".len()],
-                        " menu",
-                        secondary,
-                    )))
-    }
-
-    fn opencode_compact_idle_footer(
-        &self,
-        row: u16,
-        agent: &str,
-        secondary: Color,
-        gutter: Color,
-    ) -> bool {
-        const SEPARATOR: &str = " · ";
-        const MEASURED_COMPACT_COLUMNS: u16 = 57;
-        static USAGE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new(r"\A[0-9]+(?:\.[0-9]+)?[KMB]? \([0-9]+%\)\z")
-                .expect("valid OpenCode usage format")
-        });
-        if self.screen.painted_cols > MEASURED_COMPACT_COLUMNS {
-            return false;
-        }
-        let text = self.at(row);
-        let model_start = agent.len() + SEPARATOR.len();
-        let mut fields = text[model_start..].split(SEPARATOR);
-        let (Some(model), Some(usage), Some(provider), None) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
-        else {
-            return false;
-        };
-        !model.is_empty()
-            && !provider.is_empty()
-            && USAGE.is_match(usage)
-            && self
-                .uniform_foreground(row, &text[..model_start], model)
-                .is_some_and(|color| color != secondary && color != gutter)
-            && self.has_foreground(
-                row,
-                &text[..model_start + model.len()],
-                &text[model_start + model.len()..],
-                secondary,
-            )
-    }
-
-    fn codex_partial_approval(&self, mut rows: std::ops::Range<u16>) -> bool {
-        let bounds = rows.clone();
-        rows.any(|choice| {
-            let Some(label) = self.at(choice).strip_prefix("› ") else {
-                return false;
-            };
-            if !(label.starts_with("1. Yes, proceed")
-                || label.starts_with("2. Yes, and don't ask again")
-                || label.starts_with("3. No, and tell Codex what to do differently"))
-            {
-                return false;
-            }
-            let focus = self.cell(choice, 0);
-            if !focus.inverse() && (!focus.bold() || focus.dim()) {
-                return false;
-            }
-            let first = bounds
-                .start
-                .max(choice.saturating_sub(CODEX_MODAL_TAIL_ROWS - 1));
-            let end = bounds.end.min(choice.saturating_add(CODEX_MODAL_TAIL_ROWS));
-            (first..choice)
-                .any(|row| self.at(row) == "  Would you like to run the following command?")
-                || (choice + 1..end)
-                    .any(|row| self.at(row) == "  Press enter to confirm or esc to cancel")
-        })
-    }
-
     fn native_menu(&self, locator: DirectorComposerLocator, check_partial_approval: bool) -> bool {
-        let mut rows = self.range();
         match locator {
-            DirectorComposerLocator::ClaudeFrame => rows.any(|row| {
-                self.at(row).starts_with("  ←/→ to adjust · ")
-                    && self.at(row).ends_with("Enter to save · Esc to cancel")
-            }),
-            DirectorComposerLocator::CodexEditor => {
-                let bottom_controls = rows.end.saturating_sub(CODEX_MODAL_TAIL_ROWS);
-                let first = self.screen.cursor.map_or(rows.start, |(cursor, _)| {
-                    bottom_controls.min(cursor.saturating_sub(CODEX_MODAL_TAIL_ROWS - 1))
-                });
-                let mut controls = rows.start.max(first)..rows.end;
-                (check_partial_approval && self.codex_partial_approval(controls.clone()))
-                    || controls.any(|row| {
-                        let text = self.at(row).trim_start();
-                        ((text == "Select Model and Effort"
-                            || text.starts_with("Select Reasoning Effort"))
-                            && self.cell_at_text(row, "Select").is_some_and(Cell::bold))
-                            || (text.starts_with("enter select · esc back")
-                                && self.cell_at_text(row, "enter").is_some_and(Cell::bold))
-                    })
-            }
-            DirectorComposerLocator::OpencodeMini => rows.any(|row| {
-                matches!(self.at(row).trim(), "Commands" | "Select model")
-                    && self
-                        .cell_at_text(row, self.at(row).trim())
-                        .is_some_and(|cell| cell.bold() && cell.bgcolor() != Color::Default)
-            }),
+            DirectorComposerLocator::ClaudeFrame => self.claude_menu(),
+            DirectorComposerLocator::CodexEditor => self.codex_menu(check_partial_approval),
+            DirectorComposerLocator::OpencodeMini => self.opencode_menu(),
         }
     }
 
-    fn empty_placeholder(&self, row: u16, styles: &[SuggestionStyle]) -> bool {
+    pub(super) fn empty_placeholder(&self, row: u16, styles: &[SuggestionStyle]) -> bool {
         (2..self.screen.cols).any(|col| !self.cell(row, col).contents().trim().is_empty())
             && styles
                 .iter()
@@ -1560,36 +815,11 @@ impl<'a> DirectorRows<'a> {
 
     /// OpenCode draws its placeholder in the secondary colour of the footer's separators, which
     /// typed text never takes.
-    fn opencode_placeholder(&self, row: u16, footer: u16) -> bool {
-        let Some((first, _)) = self.at(footer).split_once(" · ") else {
-            return false;
-        };
-        let secondary = self
-            .text_cells(footer, first, " · ")
-            .next()
-            .expect("the footer separator has painted cells")
-            .fgcolor();
-        let Some(placeholder) = self
-            .at(row)
-            .strip_prefix("┃ ")
-            .filter(|text| !text.trim().is_empty())
-        else {
-            return false;
-        };
-        self.has_foreground(row, "┃ ", placeholder, secondary)
-    }
-
-    fn opencode_empty_padding(&self, row: u16) -> bool {
-        let margin = self.cell(row, 1).fgcolor();
-        let mut padding = 2..self.screen.painted_cols;
-        !padding.is_empty()
-            && padding.all(|column| {
-                let cell = self.cell(row, column);
-                cell.contents().trim().is_empty() && cell.fgcolor() == margin
-            })
-    }
-
-    fn has_distinct_trailing_spaces(&self, row: u16, locator: DirectorComposerLocator) -> bool {
+    pub(super) fn has_distinct_trailing_spaces(
+        &self,
+        row: u16,
+        locator: DirectorComposerLocator,
+    ) -> bool {
         let end = self.screen.painted_cols;
         let start = (2..end)
             .rfind(|&col| !matches!(self.cell(row, col).contents(), "" | " "))
@@ -1702,7 +932,7 @@ fn match_rule<'a>(
 }
 /// A capture without cursor or screen-mode data: cursor conditions read as `any`, the screen
 /// selector is ignored and exactly one candidate must satisfy the region matchers.
-fn cursor_free(screen: &ScreenSnapshot) -> bool {
+pub(super) fn cursor_free(screen: &ScreenSnapshot) -> bool {
     screen.cursor.is_none() || screen.alternate_screen.is_none()
 }
 fn frame_guard_holds(rule: &Rule, lines: &[LogicalLine]) -> bool {
@@ -1722,7 +952,13 @@ fn qualifying_regions(
     lines: &[LogicalLine],
 ) -> Vec<Candidate> {
     region_candidates(
-        &rule.region,
+        Bounds {
+            screen: rule.region.screen,
+            start: &rule.region.start,
+            end: &rule.region.end,
+            max_rows: rule.region.max_rows,
+            cursor: rule.region.cursor,
+        },
         rule.suggestion,
         rule.kind == ObservationKind::ComposerText,
         screen,
@@ -1731,8 +967,8 @@ fn qualifying_regions(
 }
 /// With `first_later_end`, each start row's only candidate ends at the first later row that
 /// matches `end_pattern`, as a `composer_text` region does.
-fn region_candidates(
-    region_rule: &Region,
+pub(super) fn region_candidates(
+    region_rule: Bounds<'_>,
     suggestion: Option<SuggestionStyle>,
     first_later_end: bool,
     screen: &ScreenSnapshot,
@@ -1804,7 +1040,7 @@ fn region_candidates(
 /// A composer drawn on the screen's last rows has no later end row; the screen's bottom edge
 /// closes its region, and every row of it is composer text.
 fn bottom_closed(
-    region_rule: &Region,
+    region_rule: Bounds<'_>,
     cursor: Option<(u16, u16)>,
     screen: &ScreenSnapshot,
     lines: &[LogicalLine],
@@ -1825,7 +1061,11 @@ fn bottom_closed(
     qualified.then_some((start, end, region))
 }
 /// `row`'s text without cells drawn in any of `styles`, trailing blanks trimmed.
-fn typed_row(screen: &ScreenSnapshot, row: u16, styles: &[SuggestionStyle]) -> Result<String> {
+pub(super) fn typed_row(
+    screen: &ScreenSnapshot,
+    row: u16,
+    styles: &[SuggestionStyle],
+) -> Result<String> {
     Ok(painted_row(screen, row, styles)?.trim_end().to_owned())
 }
 
@@ -1997,9 +1237,12 @@ fn majority_background(screen: &ScreenSnapshot, row: u16) -> Option<Color> {
 }
 /// The focused choice is the one label painted on a single background that differs from its
 /// row's majority background, with no other label carrying such a background.
-fn background_focus(screen: &ScreenSnapshot, matched: &Matched) -> Option<String> {
+fn background_focus<'a>(
+    screen: &ScreenSnapshot,
+    labels: impl IntoIterator<Item = (&'a str, &'a [(u16, u16)])>,
+) -> Option<String> {
     let mut focused = Vec::new();
-    for (choice, cells) in &matched.label_cells {
+    for (choice, cells) in labels {
         let &(row, _) = cells.first()?;
         let row_background = majority_background(screen, row)?;
         let backgrounds = cells
@@ -2015,7 +1258,7 @@ fn background_focus(screen: &ScreenSnapshot, matched: &Matched) -> Option<String
         focused.push(choice);
     }
     match focused.as_slice() {
-        [choice] => Some((*choice).clone()),
+        [choice] => Some((*choice).to_owned()),
         _ => None,
     }
 }
@@ -2064,7 +1307,13 @@ fn answer_match(
             .clone(),
     };
     let focused_choice = match style {
-        Some(FocusStyle::Background) => background_focus(screen, matched),
+        Some(FocusStyle::Background) => background_focus(
+            screen,
+            matched
+                .label_cells
+                .iter()
+                .map(|(choice, cells)| (choice.as_str(), cells.as_slice())),
+        ),
         Some(FocusStyle::Marker) => marker_focus(rule, matched, plan.focus_matcher_id()),
         None => None,
     };
@@ -2093,15 +1342,106 @@ fn answer_match(
     }
 }
 /// `base` with the fields every matched rule records: its id, operation and excerpt.
-fn evidence(base: &Value, rule: &Rule, operation: Option<&str>, excerpt: &str) -> Value {
+fn evidence(base: &Value, rule: &str, operation: Option<&str>, excerpt: &str) -> Value {
     let mut evidence = base.clone();
-    evidence["rule_id"] = json!(rule.id);
+    evidence["rule_id"] = json!(rule);
     evidence["operation"] = json!(operation);
     evidence["operation_rows"] = json!(operation.map(|text| text.split('\n').count()));
     evidence["excerpt"] = json!(excerpt);
     evidence
 }
+
+struct ObservationMatch<'a> {
+    id: &'a str,
+    priority: i64,
+    kind: ObservationKind,
+    region: ScreenRegion,
+    operation: Option<&'a str>,
+    excerpt: &'a str,
+    choices: Vec<String>,
+    verified: bool,
+    continues: Option<&'a str>,
+}
+
+fn native_answer_match(
+    matched: &NativeMatch,
+    observed: &ScreenObservation,
+    screen: &ScreenSnapshot,
+    plan: &AnswerPlan,
+) -> AnswerMatch {
+    let focus = matched
+        .focus
+        .as_ref()
+        .expect("native answer form has a focus anchor");
+    let (capture, focused_choice) = match focus.style {
+        NativeFocusStyle::Independent => (focus.raw.clone(), None),
+        NativeFocusStyle::Background => (
+            focus.raw.clone(),
+            background_focus(
+                screen,
+                matched
+                    .choices
+                    .iter()
+                    .map(|choice| (choice.id, choice.cells.as_slice())),
+            ),
+        ),
+        NativeFocusStyle::Marker => (
+            serde_json::to_string(
+                &matched
+                    .choices
+                    .iter()
+                    .map(|choice| (choice.id, choice.line))
+                    .collect::<Vec<_>>(),
+            )
+            .expect("focus layout serializes"),
+            crate::coding_agent::native_match::unique(
+                matched
+                    .choices
+                    .iter()
+                    .filter(|choice| choice.line == focus.line),
+            )
+            .map(|choice| choice.id.to_owned()),
+        ),
+    };
+    let recorded_focus = match focus.style {
+        NativeFocusStyle::Independent => capture.clone(),
+        _ => serde_json::to_string(&(&capture, &focused_choice)).expect("focus strings serialize"),
+    };
+    AnswerMatch {
+        plan: plan.clone(),
+        semantic: observed
+            .fingerprint
+            .clone()
+            .expect("complete interaction fingerprint"),
+        choices: matched
+            .choices
+            .iter()
+            .map(|choice| choice.label.clone())
+            .collect(),
+        choice_label: matched
+            .choices
+            .iter()
+            .find(|choice| choice.id == plan.choice_id())
+            .expect("native answer choice was observed")
+            .label
+            .clone(),
+        focus: recorded_focus,
+        focus_capture: capture,
+        focused_choice,
+        output_seq: screen.screen_seq,
+    }
+}
+
 impl Detector {
+    #[cfg(test)]
+    pub(crate) fn native(backend: CodingAgent, version: Option<&str>) -> Self {
+        Self {
+            backend,
+            version: version.map(str::to_owned),
+            profile: None,
+            native: true,
+        }
+    }
     #[cfg(test)]
     pub(crate) fn director_composer(
         &self,
@@ -2148,18 +1488,15 @@ impl Detector {
         context: ComposerContext<'_>,
     ) -> Result<ComposerInspection> {
         let lines = self.screen_lines(screen)?;
-        let locator = match context.source {
-            ComposerSource::Member => match self.backend {
-                CodingAgent::Claude => DirectorComposerLocator::ClaudeFrame,
-                CodingAgent::Codex => DirectorComposerLocator::CodexEditor,
-                CodingAgent::Opencode => DirectorComposerLocator::OpencodeMini,
-            },
-            ComposerSource::Director(delivery) => delivery.composer_locator(),
+        let observed = if self.native {
+            self.native_observation(screen, self.backend.native_interactions(screen)?)?
+        } else {
+            self.observe_lines(screen, lines.as_ref(), |_, rule| {
+                rule.continuation.is_some() || matches!(rule.kind, ObservationKind::Interaction(_))
+            })?
         };
         let mut inspection = ComposerInspection {
-            observation: self.observe_lines(screen, lines.as_ref(), |_, rule| {
-                rule.continuation.is_some() || matches!(rule.kind, ObservationKind::Interaction(_))
-            })?,
+            observation: observed,
             editor: None,
             occupancy: ComposerOccupancy::Unknown,
             guard: ComposerGuard::Clear,
@@ -2176,44 +1513,55 @@ impl Detector {
             inspection.guard = ComposerGuard::Interaction;
             inspection.reason = None;
         }
-        let Some(lines) = &lines else {
-            return Ok(inspection);
-        };
-        let profile = lines.profile;
-        let Some(spec) = &profile.composer_text else {
-            return Ok(inspection);
-        };
         if screen.painted_cols < 2 || screen.covered_rows.is_empty() {
             return Ok(inspection);
         }
-        let selected = |rule: &Rule| match context.source {
-            ComposerSource::Member => true,
-            ComposerSource::Director(delivery) => delivery.rule_ids().contains(&rule.id),
-        };
-        let rules = composer_text_rules(profile, spec);
-        let text_rules = rules
-            .into_iter()
-            .filter(|rule| rule.kind == ObservationKind::ComposerText && selected(rule))
-            .collect::<Vec<_>>();
-        let [rule] = text_rules.as_slice() else {
-            return Ok(inspection);
-        };
-        let idle_selected = |rule: &Rule| {
-            rule.kind == ObservationKind::ComposerEmpty
-                && match context.source {
-                    ComposerSource::Member => profile
-                        .composer
-                        .as_ref()
-                        .is_some_and(|composer| composer.rules.contains(&rule.id)),
-                    ComposerSource::Director(_) => selected(rule),
-                }
-        };
-        let styles = profile
-            .rules
-            .iter()
-            .filter(|rule| idle_selected(rule))
-            .filter_map(|rule| rule.suggestion)
-            .collect::<Vec<_>>();
+        let native = self.native.then(|| self.backend.native_editor());
+        let legacy = lines
+            .as_ref()
+            .and_then(|lines| LegacyEditor::select(lines.profile, context.source));
+        let (locator, spec, format, rule_id, selector, max_rows, styles, chat_footer, geometry) =
+            if let Some(editor) = native {
+                (
+                    editor.locator,
+                    &editor.spec,
+                    editor.spec.native_format(editor.scroll_marker),
+                    editor.text_rule,
+                    editor.bounds.screen,
+                    editor.bounds.max_rows,
+                    std::slice::from_ref(&editor.suggestion).to_vec(),
+                    editor.chat_footer,
+                    Some(editor.geometry.clone()),
+                )
+            } else if let Some(editor) = &legacy {
+                (
+                    match context.source {
+                        ComposerSource::Member => match self.backend {
+                            CodingAgent::Claude => DirectorComposerLocator::ClaudeFrame,
+                            CodingAgent::Codex => DirectorComposerLocator::CodexEditor,
+                            CodingAgent::Opencode => DirectorComposerLocator::OpencodeMini,
+                        },
+                        ComposerSource::Director(delivery) => delivery.composer_locator(),
+                    },
+                    editor.spec,
+                    editor.spec.format(editor.text),
+                    editor.text.id.as_str(),
+                    editor.text.region.screen,
+                    editor.text.region.max_rows,
+                    editor
+                        .idle
+                        .iter()
+                        .filter_map(|rule| rule.suggestion)
+                        .collect(),
+                    editor
+                        .idle
+                        .first()
+                        .map(|rule| (rule.region.max_rows, &rule.region.end)),
+                    editor.profile.composer_geometry(&editor.text.id),
+                )
+            } else {
+                return Ok(inspection);
+            };
         let rows = DirectorRows::new(screen)?;
         if !rows.whole()
             && (locator != DirectorComposerLocator::CodexEditor
@@ -2228,28 +1576,24 @@ impl Detector {
             inspection.reason = None;
         }
         let candidates = match locator {
-            DirectorComposerLocator::ClaudeFrame => rows.claude_editors(rule.region.max_rows),
-            DirectorComposerLocator::CodexEditor => rows.codex_editors(&rule.region, &styles),
-            DirectorComposerLocator::OpencodeMini => profile
-                .rules
-                .iter()
-                .find(|rule| idle_selected(rule))
-                .map(|idle| rows.opencode_editors(rule.region.max_rows, &idle.region))
+            DirectorComposerLocator::ClaudeFrame => rows.claude_editors(max_rows),
+            DirectorComposerLocator::CodexEditor => rows.codex_editors(selector, max_rows, &styles),
+            DirectorComposerLocator::OpencodeMini => chat_footer
+                .map(|(footer_rows, footer)| rows.opencode_editors(max_rows, footer_rows, footer))
                 .unwrap_or_default(),
         };
         #[cfg(test)]
-        let candidates = match (context.source, rule.id.as_str()) {
+        let candidates = match (context.source, rule_id) {
             (
                 ComposerSource::Member,
                 crate::coding_agent::catalog::test_support::SYNTHETIC_TEXT_RULE,
-            ) => rows.synthetic_editors(rule.region.max_rows, false),
+            ) => rows.synthetic_editors(max_rows, false),
             (ComposerSource::Member, "box-text")
-                if profile
-                    .rules
-                    .iter()
-                    .any(|rule| rule.id == "box-empty" && idle_selected(rule)) =>
+                if legacy.as_ref().is_some_and(|editor| {
+                    editor.idle.iter().any(|rule| rule.id == "box-empty")
+                }) =>
             {
-                rows.synthetic_editors(rule.region.max_rows, true)
+                rows.synthetic_editors(max_rows, true)
             }
             _ => candidates,
         };
@@ -2329,7 +1673,15 @@ impl Detector {
                 || (layout.is_synthetic()
                     && matches!(rows.at(editable.top), "Synthetic state" | ">")));
         let idle = (bare_clear || suggestion)
-            .then(|| self.observe_lines(screen, Some(lines), |_, rule| idle_selected(rule)))
+            .then(|| {
+                if self.native {
+                    self.native_observation(screen, self.backend.native_empty_matches(screen)?)
+                } else {
+                    self.observe_lines(screen, lines.as_ref(), |profile, rule| {
+                        LegacyEditor::selects_idle(profile, context.source, rule)
+                    })
+                }
+            })
             .transpose()?
             .filter(|idle| {
                 idle.kind == ObservationKind::ComposerEmpty
@@ -2378,35 +1730,33 @@ impl Detector {
             && inspection.guard == ComposerGuard::Clear)
             .then_some(ComposerReason::UnprovenEmpty);
 
-        let live = profile
-            .composer_geometry(&rule.id)
-            .map(|geometry| LiveComposer {
-                rows: screen.rows,
-                cols: context.fit_cols,
-                geometry,
-                wrap: spec.wrap_of(rule),
-                measured_reserved_rows: if layout.is_synthetic() {
-                    None
-                } else {
-                    match locator {
-                        DirectorComposerLocator::ClaudeFrame => {
-                            Some(rows.claude_reserved_rows_for(editable, context.source))
-                        }
-                        DirectorComposerLocator::OpencodeMini => Some(3),
-                        DirectorComposerLocator::CodexEditor => None,
+        let live = geometry.map(|geometry| LiveComposer {
+            rows: screen.rows,
+            cols: context.fit_cols,
+            geometry,
+            wrap: format.wrap,
+            measured_reserved_rows: if layout.is_synthetic() {
+                None
+            } else {
+                match locator {
+                    DirectorComposerLocator::ClaudeFrame => {
+                        Some(rows.claude_reserved_rows_for(editable, context.source))
                     }
-                },
-                wrap_margin_columns: u16::from(
-                    !layout.is_synthetic() && locator == DirectorComposerLocator::ClaudeFrame,
-                ),
-                visible_rows_cap: (!layout.is_synthetic()
-                    && locator == DirectorComposerLocator::CodexEditor)
-                    .then(|| codex_visible_rows_cap(screen.rows)),
-            });
+                    DirectorComposerLocator::OpencodeMini => Some(3),
+                    DirectorComposerLocator::CodexEditor => None,
+                }
+            },
+            wrap_margin_columns: u16::from(
+                !layout.is_synthetic() && locator == DirectorComposerLocator::ClaudeFrame,
+            ),
+            visible_rows_cap: (!layout.is_synthetic()
+                && locator == DirectorComposerLocator::CodexEditor)
+                .then(|| codex_visible_rows_cap(screen.rows)),
+        });
         let editor = InspectedEditor {
             editable,
             layout,
-            rule_id: rule.id.clone(),
+            rule_id: rule_id.to_owned(),
             mode,
             clipped,
             scrolled: scrolled || (clipped && locator == DirectorComposerLocator::ClaudeFrame),
@@ -2465,8 +1815,8 @@ impl Detector {
         if let Some(live) = &editor.live
             && inspection.occupancy == ComposerOccupancy::Draft
             && (editor.mode == ComposerMode::Chat || comparing_shell)
-            && let Some(text) = spec.read_editor(
-                rule,
+            && let Some(text) = spec.read_formatted_editor(
+                format,
                 screen,
                 editor.editable,
                 &live.geometry,
@@ -2544,6 +1894,9 @@ impl Detector {
     }
 
     pub(crate) fn answer_plans(&self, request: &str) -> Vec<AnswerPlan> {
+        if self.native {
+            return self.backend.native_answer_plans(request);
+        }
         self.profile
             .as_ref()
             .expect("a matched request has a selected profile")
@@ -2551,6 +1904,9 @@ impl Detector {
     }
 
     pub(crate) fn composer_minimum(&self) -> Option<(u16, u16)> {
+        if self.native {
+            return self.backend.composer_minimum();
+        }
         let geometry = self.profile.as_ref()?.composer_geometry.as_ref()?;
         Some((geometry.min_rows, geometry.min_columns))
     }
@@ -2563,6 +1919,25 @@ impl Detector {
         observed: &ScreenObservation,
         plans: &[AnswerPlan],
     ) -> Result<Vec<AnswerMatch>> {
+        if self.native {
+            if plans.is_empty() || observed.match_evidence != MatchEvidence::Complete {
+                return Ok(Vec::new());
+            }
+            let matches = self.backend.native_interactions(screen)?;
+            let Some(matched) = matches
+                .iter()
+                .find(|matched| matched.id == observed.rule_id)
+            else {
+                return Ok(Vec::new());
+            };
+            return Ok(plans
+                .iter()
+                .map(|plan| {
+                    debug_assert_eq!(plan.capability().request_rule_id(), matched.id);
+                    native_answer_match(matched, observed, screen, plan)
+                })
+                .collect());
+        }
         let Some(profile) = &self.profile else {
             return Ok(Vec::new());
         };
@@ -2605,6 +1980,7 @@ impl Detector {
             backend,
             version: version.map(str::to_owned),
             profile: catalog.profile(backend).cloned(),
+            native: false,
         }
     }
     /// The composer text of `screen`: the one `composer.text` rule matching the screen bounds
@@ -2612,6 +1988,41 @@ impl Detector {
     /// when no rule or several rules match, or the first row lacks the first prefix.
     #[cfg(test)]
     pub(crate) fn composer_text(&self, screen: &ScreenSnapshot) -> Result<Option<ComposerText>> {
+        if self.native {
+            let Some(matched) = self.backend.native_draft_match(screen)? else {
+                return Ok(None);
+            };
+            let editor = self.backend.native_editor();
+            let bottom = matched
+                .composer_bottom
+                .expect("draft match has composer bounds");
+            let rows = (matched.region.top..bottom)
+                .map(|row| typed_row(screen, row, &[]))
+                .collect::<Result<Vec<_>>>()?;
+            let can_mark_scroll = |index| {
+                if self.backend != CodingAgent::Codex {
+                    return true;
+                }
+                let row = matched.region.top + u16::try_from(index).expect("text rows fit in u16");
+                screen
+                    .painted_cols
+                    .checked_sub(1)
+                    .and_then(|column| screen.view().cell(row, column))
+                    .is_some_and(|cell| cell.dim() && matches!(cell.contents(), "↑" | "↓"))
+            };
+            return Ok(editor.spec.read_rows(
+                editor.spec.native_format(editor.scroll_marker),
+                matched.region,
+                &rows,
+                bottom == screen.rows,
+                Some(
+                    editor
+                        .geometry
+                        .visible_text_rows(screen.rows, Headroom::Zero),
+                ),
+                can_mark_scroll,
+            ));
+        }
         let Some(profile) = &self.profile else {
             return Ok(None);
         };
@@ -2662,6 +2073,35 @@ impl Detector {
         &self,
         screen: &ScreenSnapshot,
     ) -> Result<Option<LiveComposer>> {
+        if self.native {
+            let Some(matched) = self.backend.native_draft_match(screen)? else {
+                return Ok(None);
+            };
+            let editor = self.backend.native_editor();
+            let mut measured_reserved_rows = None;
+            if self.backend == CodingAgent::Claude
+                && matched.composer_bottom != Some(matched.region.bottom)
+            {
+                let mut reserved = 2;
+                for row in (matched.region.bottom..screen.rows).rev() {
+                    if !typed_row(screen, row, &[])?.is_empty() {
+                        reserved += row + 1 - matched.region.bottom;
+                        break;
+                    }
+                }
+                measured_reserved_rows = Some(reserved);
+            }
+            return Ok(Some(LiveComposer {
+                rows: screen.rows,
+                cols: screen.cols,
+                geometry: editor.geometry.clone(),
+                wrap: editor.spec.native_format(editor.scroll_marker).wrap,
+                measured_reserved_rows,
+                wrap_margin_columns: u16::from(self.backend == CodingAgent::Claude),
+                visible_rows_cap: (self.backend == CodingAgent::Codex)
+                    .then(|| codex_visible_rows_cap(screen.rows)),
+            }));
+        }
         let Some(profile) = &self.profile else {
             return Ok(None);
         };
@@ -2711,9 +2151,11 @@ impl Detector {
                 expected: None,
             },
         )?;
-        if self.profile.as_ref().is_some_and(|profile| {
-            profile.composer.is_some() && profile.submissions.iter().any(Option::is_some)
-        }) || inspection.guard == ComposerGuard::Menu
+        if self.native
+            || self.profile.as_ref().is_some_and(|profile| {
+                profile.composer.is_some() && profile.submissions.iter().any(Option::is_some)
+            })
+            || inspection.guard == ComposerGuard::Menu
         {
             return Ok(inspection);
         }
@@ -2738,6 +2180,17 @@ impl Detector {
         screen: &ScreenSnapshot,
         composer_rules: &[String],
     ) -> Result<ScreenObservation> {
+        if self.native {
+            let mut matched = self.backend.native_interactions(screen)?;
+            let mut composers = self.backend.native_empty_matches(screen)?;
+            composers.extend(self.backend.native_draft_match(screen)?);
+            matched.extend(
+                composers
+                    .into_iter()
+                    .filter(|matched| composer_rules.iter().any(|id| id == matched.id)),
+            );
+            return self.native_observation(screen, matched);
+        }
         self.observe_where(screen, |_, rule| {
             rule.continuation.is_some()
                 || matches!(rule.kind, ObservationKind::Interaction(_))
@@ -2763,19 +2216,8 @@ impl Detector {
         lines: Option<&ScreenLines<'_>>,
         selected: impl Fn(&Profile, &Rule) -> bool,
     ) -> Result<ScreenObservation> {
-        let mut observation = ScreenObservation {
-            kind: ObservationKind::Unknown,
-            rule_id: "unmatched-screen".into(),
-            match_evidence: MatchEvidence::Absent,
-            matched_region: None,
-            raw_evidence: json!({"backend":self.backend.name(),"native_version":self.version,"rule_id":"unmatched-screen","screen_seq":screen.screen_seq,"operation":null,"operation_rows":null,"choices":null,"excerpt":null,"truncated":false}),
-            fingerprint: None,
-            verified_noninteraction: false,
-            output_seq: screen.screen_seq,
-            continues_rule_id: None,
-        };
         let Some(lines) = lines else {
-            return Ok(observation);
+            return Ok(self.reduce_observation(screen, Vec::new()));
         };
         let profile = lines.profile;
         let mut matched = profile
@@ -2787,14 +2229,99 @@ impl Detector {
         if cursor_free(screen) {
             retain_live_composer(&mut matched, screen)?;
         }
-        let Some(priority) = matched.iter().map(|m| m.rule.priority).max() else {
-            return Ok(observation);
+        Ok(self.reduce_observation(
+            screen,
+            matched
+                .iter()
+                .map(|matched| ObservationMatch {
+                    id: &matched.rule.id,
+                    priority: matched.rule.priority,
+                    kind: matched.rule.kind,
+                    region: matched.region,
+                    operation: matched.operation.as_deref(),
+                    excerpt: &matched.excerpt,
+                    choices: matched.choices.clone(),
+                    verified: matched.rule.verified,
+                    continues: matched
+                        .rule
+                        .continuation
+                        .as_ref()
+                        .map(|continuation| continuation.rule_id.as_str()),
+                })
+                .collect(),
+        ))
+    }
+
+    fn native_observation(
+        &self,
+        screen: &ScreenSnapshot,
+        mut matched: Vec<NativeMatch>,
+    ) -> Result<ScreenObservation> {
+        if cursor_free(screen)
+            && let Some(lowest) = matched
+                .iter()
+                .filter_map(|matched| matched.composer_bottom)
+                .max()
+        {
+            matched.retain(|matched| {
+                matched
+                    .composer_bottom
+                    .is_none_or(|bottom| bottom == lowest)
+            });
+        }
+        Ok(self.reduce_observation(
+            screen,
+            matched
+                .iter()
+                .map(|matched| ObservationMatch {
+                    id: matched.id,
+                    priority: matched.priority,
+                    kind: matched.kind,
+                    region: matched.region,
+                    operation: matched.operation.as_deref(),
+                    excerpt: &matched.excerpt,
+                    choices: matched
+                        .choices
+                        .iter()
+                        .map(|choice| choice.label.clone())
+                        .collect(),
+                    verified: matched.verified_noninteraction,
+                    continues: matched.continues,
+                })
+                .collect(),
+        ))
+    }
+
+    fn reduce_observation(
+        &self,
+        screen: &ScreenSnapshot,
+        mut matched: Vec<ObservationMatch<'_>>,
+    ) -> ScreenObservation {
+        let mut observation = ScreenObservation {
+            kind: ObservationKind::Unknown,
+            rule_id: "unmatched-screen".into(),
+            match_evidence: MatchEvidence::Absent,
+            matched_region: None,
+            raw_evidence: json!({"backend":self.backend.name(),"native_version":self.version,"rule_id":"unmatched-screen","screen_seq":screen.screen_seq,"operation":null,"operation_rows":null,"choices":null,"excerpt":null,"truncated":false}),
+            fingerprint: None,
+            verified_noninteraction: false,
+            output_seq: screen.screen_seq,
+            continues_rule_id: None,
         };
-        matched.retain(|m| m.rule.priority == priority);
-        matched.sort_by(|a, b| a.rule.id.cmp(&b.rule.id));
+        let Some(priority) = matched.iter().map(|m| m.priority).max() else {
+            return observation;
+        };
+        matched.retain(|m| m.priority == priority);
+        matched.sort_by(|a, b| a.id.cmp(&b.id));
         let mut parts = matched
             .iter()
-            .map(|m| (m.rule.kind.name(), m.operation.clone(), m.choices.clone()))
+            .map(|m| {
+                (
+                    m.kind.name(),
+                    m.operation.map(str::to_owned),
+                    m.choices.clone(),
+                )
+            })
             .collect::<Vec<SemanticPart>>();
         parts.sort();
         parts.dedup();
@@ -2803,41 +2330,29 @@ impl Detector {
         observation.kind = if conflict {
             if matched
                 .iter()
-                .any(|m| matches!(m.rule.kind, ObservationKind::Interaction(_)))
+                .any(|m| matches!(m.kind, ObservationKind::Interaction(_)))
             {
                 ObservationKind::Interaction(InteractionClass::UnknownInteraction)
             } else {
                 ObservationKind::Unknown
             }
         } else {
-            best.rule.kind
+            best.kind
         };
-        observation.rule_id = best.rule.id.clone();
+        observation.rule_id = best.id.to_owned();
         observation.match_evidence = if conflict {
             MatchEvidence::Conflicting
         } else {
             MatchEvidence::Complete
         };
         observation.matched_region = Some(best.region);
-        observation.verified_noninteraction = !conflict && best.rule.verified;
+        observation.verified_noninteraction = !conflict && best.verified;
         if observation.kind == ObservationKind::PermissionContinuation {
-            observation.continues_rule_id = best
-                .rule
-                .continuation
-                .as_ref()
-                .map(|continuation| continuation.rule_id.clone());
+            observation.continues_rule_id = best.continues.map(str::to_owned);
         }
-        let operation = if conflict {
-            None
-        } else {
-            best.operation.as_deref()
-        };
-        observation.raw_evidence = evidence(
-            &observation.raw_evidence,
-            best.rule,
-            operation,
-            &best.excerpt,
-        );
+        let operation = if conflict { None } else { best.operation };
+        observation.raw_evidence =
+            evidence(&observation.raw_evidence, best.id, operation, &best.excerpt);
         observation.raw_evidence["choices"] = if conflict {
             Value::Null
         } else {
@@ -2849,7 +2364,7 @@ impl Detector {
         ) {
             observation.fingerprint = Some(SemanticFingerprint { parts });
         }
-        Ok(observation)
+        observation
     }
 }
 
