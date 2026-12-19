@@ -1,7 +1,7 @@
 # Submit automatic notifications one at a time
 
 **Status**: In Progress
-**Progress**: 1/5 tasks complete
+**Progress**: 3/5 tasks complete
 **Last Updated**: 2026-12-19
 
 ## Overview
@@ -104,8 +104,8 @@ An automatic Enter submits the whole native editor. With the caret at the start 
 
 ### Step 2: Share admission, timing and release
 
-- [ ] Update `src/runtime/preview.rs` and the profile detector and geometry interfaces for active-chat inspection, nonempty caret mapping and combined fit. Preserve explicit input's comparison and fit rules. In `src/runtime/input.rs`, separate preview admission from the empty-editor check used for explicit delivery. Track explicit literal protection independently of observation events and receipt settlement, and preserve existing arbitration. <!-- completed: -->
-- [ ] Replace exact-text and resize-recovery state in `src/runtime/marker.rs` with slot state and monotonic candidate timing. Keep `src/runtime/director.rs` and the member `InputTurns` on the shared delivery path. In `src/runtime/transport.rs`, keep freshness and verified manual submit evidence and make redundant size reports a no-op. Preserve the current write guard and accounting sequence for both roles. <!-- completed: -->
+- [x] Update `src/runtime/preview.rs` and the profile detector and geometry interfaces for active-chat inspection, nonempty caret mapping and combined fit. Preserve explicit input's comparison and fit rules. In `src/runtime/input.rs`, separate preview admission from the empty-editor check used for explicit delivery. Track explicit literal protection independently of observation events and receipt settlement, and preserve existing arbitration. <!-- completed: 2026-12-19T11:44 -->
+- [x] Replace exact-text and resize-recovery state in `src/runtime/marker.rs` with slot state and monotonic candidate timing. Keep `src/runtime/director.rs` and the member `InputTurns` on the shared delivery path. In `src/runtime/transport.rs`, keep freshness and verified manual submit evidence and make redundant size reports a no-op. Preserve the current write guard and accounting sequence for both roles. <!-- completed: 2026-12-19T11:44 -->
 
 ### Step 3: Verify submission and release
 

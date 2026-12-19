@@ -6,15 +6,15 @@ use rusqlite::{Connection, TransactionBehavior};
 use crate::broker::{self, MessageRecord, MessageStatus};
 use crate::coding_agent::catalog::{ComposerPlan, LiteralFraming};
 use crate::coding_agent::detector::{
-    ComposerContext, ComposerInspection, ComposerPhase, ComposerSource, ExpectedComposer,
+    ComposerContext, ComposerInspection, ComposerPhase, ComposerSource,
 };
-use crate::coding_agent::geometry::Headroom;
 use crate::coding_agent::{ComposerOperation, Detector};
 use crate::db::with_database_budget;
 use crate::error::CafleetError;
 use crate::time::{Clock, Deadline};
 
-use super::marker::{Marker, close_paste};
+use super::marker::{Marker, close_paste, notification_header};
+use super::transport::PreviewReadiness;
 use super::{ByteInput, ProgrammaticWrite, PtyIo, Result, ScreenSnapshot, Transport};
 
 #[derive(Default)]
@@ -104,24 +104,15 @@ fn fold_body(text: &str) -> Option<String> {
     Some(folded)
 }
 
-fn header(message: &MessageRecord) -> String {
-    format!(
-        "[cafleet #{} from #{}] resume your work if something was running",
-        message.message_id, message.from_member_id,
-    )
-}
-
 fn select_literal(
     message: &MessageRecord,
     inspection: &ComposerInspection,
     plan: &ComposerPlan,
     framing: LiteralFraming,
     plain_allowed: impl Fn(&str) -> bool,
-) -> Result<Option<(String, Vec<u8>)>> {
-    let Some(live) = inspection.live_composer() else {
-        return Ok(None);
-    };
-    let head = header(message);
+) -> Result<Option<Vec<u8>>> {
+    let header = notification_header(message.message_id, message.from_member_id);
+    let head = format!("{header} resume your work if something was running");
     let body = fold_body(&message.text).map(|body| format!("{head} | body: {body}"));
     let fetch = std::iter::once_with(|| {
         format!(
@@ -130,12 +121,11 @@ fn select_literal(
         )
     });
     for literal in body.into_iter().chain(fetch) {
-        if literal.len() <= plan.max_literal_bytes(framing)
+        if let Some(literal) = inspection.insertion(&literal, framing)
+            && literal.len() <= plan.max_literal_bytes(framing)
             && (framing != LiteralFraming::Plain || plain_allowed(&literal))
-            && live.fits_visible(&literal, framing, Headroom::Zero)
         {
-            let bytes = plan.literal_stage(&literal, framing)?;
-            return Ok(Some((literal, bytes)));
+            return Ok(Some(plan.literal_stage(&literal, framing)?));
         }
     }
     Ok(None)
@@ -151,29 +141,31 @@ impl Preview {
         detector: &Detector,
         source: ComposerSource<'_>,
         screen: ScreenSnapshot,
-        literal: Option<&str>,
+        occupied: bool,
     ) -> Result<Self> {
         #[cfg(test)]
         test_support::record_inspection();
-        let expected = literal.map(|text| [text]);
         let inspection = detector.inspect_composer(
             &screen,
             ComposerContext {
                 source,
-                phase: if expected.is_some() {
+                phase: if occupied {
                     ComposerPhase::PreSubmit
                 } else {
                     ComposerPhase::Admission
                 },
                 operation: ComposerOperation::Prompt,
                 fit_cols: screen.cols,
-                expected: expected.as_ref().map(|chunks| ExpectedComposer {
-                    chunks,
-                    require_visible_literal: true,
-                }),
+                expected: None,
             },
         )?;
         Ok(Self { screen, inspection })
+    }
+
+    pub(super) fn verified_empty(&self) -> bool {
+        self.inspection
+            .notification()
+            .is_some_and(|editor| editor.complete && editor.text.is_empty())
     }
 }
 
@@ -202,7 +194,7 @@ enum Action {
     Enter,
     Literal {
         id: i64,
-        text: String,
+        sender: i64,
         bytes: Vec<u8>,
     },
 }
@@ -214,6 +206,7 @@ pub(super) struct Delivery<'a> {
     pub(super) framing: LiteralFraming,
     pub(super) allow_stage: bool,
     pub(super) deadline: Instant,
+    pub(super) resize_pending: &'a dyn Fn() -> bool,
 }
 
 impl Delivery<'_> {
@@ -233,6 +226,7 @@ impl Delivery<'_> {
             framing,
             allow_stage,
             deadline,
+            resize_pending,
         } = self;
         marker.track(io.transport);
         let Some(proof) = io.transport.take_input_drain() else {
@@ -250,7 +244,7 @@ impl Delivery<'_> {
         if !io.transport.preview_screen_current() || io.transport.manual_input_pending() {
             return Ok(DeliveryReport::held("draining"));
         }
-        let text = inspection.chat_text();
+        let editor = inspection.notification();
         let requires_paste = if marker.busy() {
             marker.requires_paste()
         } else {
@@ -260,17 +254,20 @@ impl Delivery<'_> {
             marker.reset_quiet();
             return Ok(DeliveryReport::held("paste_disabled"));
         }
-        let enter = marker.observe(io.clock.now(), io.transport, screen, text.as_deref());
+        let enter = marker.observe(io.clock.now(), io.transport, screen, editor);
         if marker.fenced() {
             return Ok(DeliveryReport::held("storage_unavailable"));
         }
         let action = if enter {
             Action::Enter
-        } else if marker.busy() || text.as_deref() != Some("") || !allow_stage {
+        } else if marker.busy() || !allow_stage || !editor.is_some_and(|editor| editor.admission) {
             return Ok(DeliveryReport::held("composer_busy"));
         } else {
             if framing == LiteralFraming::BracketedPaste && !io.transport.bracketed_paste() {
                 return Ok(DeliveryReport::held("paste_disabled"));
+            }
+            if resize_pending() {
+                return Ok(DeliveryReport::held("draining"));
             }
             let queued = with_database_budget(conn, Deadline::until(deadline), |conn| {
                 conn.busy_handler(Some(|_| false))?;
@@ -287,14 +284,13 @@ impl Delivery<'_> {
             }) else {
                 return Ok(DeliveryReport::held("ready"));
             };
-            let Some((text, bytes)) =
-                select_literal(&message, inspection, plan, framing, plain_allowed)?
+            let Some(bytes) = select_literal(&message, inspection, plan, framing, plain_allowed)?
             else {
                 return Ok(DeliveryReport::held("composer_too_small"));
             };
             Action::Literal {
                 id: message.message_id,
-                text,
+                sender: message.from_member_id,
                 bytes,
             }
         };
@@ -319,12 +315,26 @@ impl Delivery<'_> {
                     bytes
                 }
             };
-            if halted()
-                || !io
-                    .transport
-                    .preview_ready(&proof, io.outer, io.pty, deadline)?
-                || halted()
-            {
+            if halted() {
+                marker.reset_quiet();
+                return Ok(());
+            }
+            if resize_pending() {
+                report.reason = "draining";
+                return Ok(());
+            }
+            let readiness = io
+                .transport
+                .preview_ready(&proof, io.outer, io.pty, deadline)?;
+            if halted() || matches!(readiness, PreviewReadiness::Changed) {
+                marker.reset_quiet();
+                return Ok(());
+            }
+            if resize_pending() {
+                report.reason = "draining";
+                return Ok(());
+            }
+            if matches!(readiness, PreviewReadiness::Interrupted) {
                 marker.reset_quiet();
                 return Ok(());
             }
@@ -355,16 +365,14 @@ impl Delivery<'_> {
                             diagnostic,
                         ));
                     }
-                    return Ok(());
+                    Ok(())
                 }
-                Action::Literal { .. } if unwritten => return Ok(()),
-                Action::Literal { id, text, .. } => {
+                Action::Literal { .. } if unwritten => Ok(()),
+                Action::Literal { id, sender, .. } => {
                     may_have_written = true;
-                    marker.stage(*id, text, io.transport, framing);
                     let status = match write {
                         Ok(ProgrammaticWrite::Complete { .. }) => MessageStatus::Sent,
                         outcome => {
-                            marker.cancel();
                             let diagnostic = match outcome {
                                 Ok(ProgrammaticWrite::Partial { bytes }) => {
                                     short = Some(bytes);
@@ -382,11 +390,18 @@ impl Delivery<'_> {
                             MessageStatus::Uncertain
                         }
                     };
-                    broker::record_message_write(&tx, *id, status, &io.clock.wall_stamp())?;
+                    let complete = status == MessageStatus::Sent;
+                    let recorded =
+                        broker::record_message_write(&tx, *id, status, &io.clock.wall_stamp())
+                            .and_then(|()| tx.commit().map_err(Into::into));
+                    if complete && recorded.is_ok() {
+                        marker.stage(*id, *sender, io.transport, framing);
+                    } else {
+                        marker.hold_possible_write(*id, *sender, io.transport, framing);
+                    }
+                    recorded
                 }
             }
-            tx.commit()?;
-            Ok(())
         });
 
         let cleanup = match (&action, short) {
@@ -660,7 +675,13 @@ mod tests {
         ) -> (Option<String>, &'static str) {
             let (preview, deadline) = self.drain(advance, bytes);
             let report = self.deliver(&preview, deadline, halted);
-            (preview.inspection.chat_text(), report.reason)
+            (
+                preview
+                    .inspection
+                    .notification()
+                    .map(|draft| draft.text.clone()),
+                report.reason,
+            )
         }
     }
 
@@ -713,13 +734,14 @@ mod tests {
         let width = usize::from(cols);
         let (first_row, first_prefix, continuation_prefix) = match agent {
             CodingAgent::Claude => (34, "❯\u{a0}", "  "),
-            CodingAgent::Opencode => (4, "┃ ", "┃ "),
+            CodingAgent::Opencode => (3, "┃ ", "┃ "),
             CodingAgent::Codex => unreachable!("Codex uses a synthetic composer frame"),
         };
         let (first, second) = body.split_at(width - first_prefix.chars().count() - 2);
         let first = format!("{first_prefix}{first}");
         let second = format!("{continuation_prefix}{second}");
         screen["cols"] = cols.into();
+        screen["cursor_row"] = (first_row + 1).into();
         screen["cursor_col"] = second.chars().count().into();
         let lines = screen["lines"].as_array_mut().unwrap();
         for line in lines.iter_mut() {
@@ -762,7 +784,7 @@ mod tests {
                     115
                 },
             };
-            let (version, literal, frame, resized) = match agent {
+            let (version, frame, resized) = match agent {
                 CodingAgent::Claude | CodingAgent::Opencode => {
                     let (version, fixture) = if agent == CodingAgent::Claude {
                         ("2.1.325", "claude-2.1.325-director-wrap-tmux-120-1")
@@ -772,7 +794,6 @@ mod tests {
                     let body = format!("{HEADER} {}Z", "a".repeat(170));
                     (
                         version,
-                        body.clone(),
                         native_wrap_frame(agent, fixture, wide.cols, &body),
                         native_wrap_frame(agent, fixture, narrow.cols, &body),
                     )
@@ -781,7 +802,7 @@ mod tests {
                     let literal = format!("{HEADER} {}end", "wrapped draft ".repeat(12));
                     let frame = codex_composer_frame(wide, &literal);
                     let resized = codex_composer_frame(narrow, &literal);
-                    ("0.177.3", literal, frame, resized)
+                    ("0.177.3", frame, resized)
                 }
             };
             let profile = catalog.director_profile(agent).unwrap();
@@ -798,7 +819,10 @@ mod tests {
                     let mut replay =
                         Replay::new(agent, version, source, wide, LiteralFraming::Plain);
                     let (text, _) = replay.step(0, &frame, false);
-                    assert_eq!(text.as_deref(), Some(literal.as_str()), "{name}");
+                    assert!(
+                        text.as_deref().is_some_and(|text| text.starts_with(HEADER)),
+                        "{name}: {text:?}"
+                    );
                     assert!(
                         replay.pty.written.is_empty() && replay.marker.busy(),
                         "{name}"
@@ -818,7 +842,10 @@ mod tests {
                     }
                     let repaint_advance = if split { 0 } else { 900 };
                     let (text, _) = replay.step(repaint_advance, &resized, false);
-                    assert_eq!(text.as_deref(), Some(literal.as_str()), "{name}");
+                    assert!(
+                        text.as_deref().is_some_and(|text| text.starts_with(HEADER)),
+                        "{name}: {text:?}"
+                    );
                     assert!(
                         replay.pty.written.is_empty() && replay.marker.busy(),
                         "{name}"
@@ -828,7 +855,10 @@ mod tests {
                     if restore {
                         replay.resize(wide);
                         let (text, _) = replay.step(1, &frame, false);
-                        assert_eq!(text.as_deref(), Some(literal.as_str()), "{name}");
+                        assert!(
+                            text.as_deref().is_some_and(|text| text.starts_with(HEADER)),
+                            "{name}: {text:?}"
+                        );
                         replay.step(999, b"", false);
                         assert!(replay.pty.written.is_empty(), "{name}");
                     }
@@ -837,6 +867,79 @@ mod tests {
                     replay.step(2000, b"", false);
                     assert_eq!(replay.pty.written, replay.plan.submit(), "{name}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_changed_tail_after_split_resize_submits_once_without_a_full_repaint() {
+        let catalog = ProfileCatalog::bundled();
+        let wide = TerminalSize {
+            rows: 39,
+            cols: 120,
+        };
+        for &agent in CodingAgent::all() {
+            let narrow = TerminalSize {
+                rows: wide.rows,
+                cols: 115,
+            };
+            let (version, frame, first_row) = match agent {
+                CodingAgent::Claude => (
+                    "2.1.337",
+                    native_wrap_frame(
+                        agent,
+                        "claude-2.1.325-director-wrap-tmux-120-1",
+                        wide.cols,
+                        &format!("{HEADER} {}", "a".repeat(170)),
+                    ),
+                    35,
+                ),
+                CodingAgent::Opencode => (
+                    "2.4.5",
+                    native_wrap_frame(
+                        agent,
+                        "opencode-2.3.0-director-wrap-tmux-120-1",
+                        wide.cols,
+                        &format!("{HEADER} {}", "a".repeat(170)),
+                    ),
+                    4,
+                ),
+                CodingAgent::Codex => (
+                    "0.177.3",
+                    codex_composer_frame(wide, &format!("{HEADER} {}", "aa ".repeat(60))),
+                    wide.rows - 3,
+                ),
+            };
+            let profile = catalog.director_profile(agent).unwrap();
+            for (role, source) in [
+                ("Director", ComposerSource::Director(profile)),
+                ("member", ComposerSource::Member),
+            ] {
+                let name = format!("{} {role}", agent.name());
+                let mut replay = Replay::new(agent, version, source, wide, LiteralFraming::Plain);
+                replay.step(0, &frame, false);
+                replay.resize(narrow);
+                replay.step(500, b"\x1b[0m", false);
+                let (row, col) = replay.transport.snapshot().cursor.expect("painted cursor");
+                let tail_col = HEADER.len() + 4;
+                let update = format!("\x1b[{first_row};{tail_col}HX\x1b[{};{}H", row + 1, col + 1);
+                let (preview, deadline) = replay.drain(400, update.as_bytes());
+                let visible = &preview
+                    .inspection
+                    .notification()
+                    .unwrap_or_else(|| panic!("{name}: valid header after a tail-only repaint"))
+                    .text;
+                assert!(
+                    visible.starts_with(&format!("{HEADER} X")),
+                    "{name}: {visible:?}"
+                );
+                replay.deliver(&preview, deadline, false);
+                replay.step(999, b"", false);
+                assert!(replay.pty.written.is_empty(), "{name}");
+                replay.step(1, b"", false);
+                assert_eq!(replay.pty.written, replay.plan.submit(), "{name}");
+                replay.step(1000, b"", false);
+                assert_eq!(replay.pty.written, replay.plan.submit(), "{name}");
             }
         }
     }
@@ -1019,8 +1122,8 @@ mod tests {
     #[test]
     fn combined_geometry_uses_fetch_when_only_the_shorter_insert_fits() {
         let size = TerminalSize { rows: 14, cols: 80 };
-        let body = "body ".repeat(75);
-        let draft = "synthetic draft ".repeat(11) + "end";
+        let body = "body ".repeat(87);
+        let draft = "synthetic draft ".repeat(4) + "end";
         for (name, editor, uses_fetch) in [
             ("empty composer", "", false),
             ("nonempty composer", draft.as_str(), true),
@@ -1033,7 +1136,7 @@ mod tests {
                 LiteralFraming::Plain,
             );
             let queued = replay.queue(&body);
-            replay.step(0, &codex_composer_frame(size, editor), false);
+            let (_, reason) = replay.step(0, &codex_composer_frame(size, editor), false);
             let head = format!(
                 "[cafleet #{} from #{}] resume your work if something was running",
                 queued.message_id, queued.from_member_id
@@ -1046,7 +1149,7 @@ mod tests {
             } else {
                 format!("{head} | body: {}␠", body.trim_end())
             };
-            assert_eq!(replay.pty.written, expected.as_bytes(), "{name}");
+            assert_eq!(replay.pty.written, expected.as_bytes(), "{name}: {reason}");
             assert!(replay.marker.busy(), "{name}");
             assert_eq!(
                 broker::get_message(&replay.conn, queued.message_id)

@@ -13,15 +13,17 @@ use crate::coding_agent::catalog::DirectorComposerLocator;
 use crate::coding_agent::catalog::DirectorPty;
 use crate::coding_agent::catalog::EditorTextEvidence;
 use crate::coding_agent::catalog::FocusStyle;
+use crate::coding_agent::catalog::LiteralFraming;
 use crate::coding_agent::catalog::MarginRows;
 use crate::coding_agent::catalog::MatcherScope;
+use crate::coding_agent::catalog::NotificationDraft;
+use crate::coding_agent::catalog::NotificationRows;
 use crate::coding_agent::catalog::Profile;
 use crate::coding_agent::catalog::ProfileCatalog;
 use crate::coding_agent::catalog::Region;
 use crate::coding_agent::catalog::Rule;
 use crate::coding_agent::catalog::ScreenSelector;
 use crate::coding_agent::catalog::SuggestionStyle;
-#[cfg(test)]
 use crate::coding_agent::geometry::Headroom;
 use crate::coding_agent::geometry::LiveComposer;
 use crate::error::CafleetError;
@@ -182,19 +184,67 @@ pub(crate) struct ComposerInspection {
     reason: Option<ComposerReason>,
     cursor_known: bool,
     structural_bare_clear: bool,
-    chat_text: Option<String>,
+    notification: Option<NotificationText>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct NotificationText {
+    pub(crate) text: String,
+    pub(crate) complete: bool,
+    pub(crate) caret: Option<usize>,
+    pub(crate) admission: bool,
+    extent: Option<NotificationExtent>,
+    rows: Option<NotificationRows>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct NotificationExtent {
+    editable: ScreenRegion,
+    layout: ComposerLayout,
+    painted_cols: u16,
+    clipped: bool,
+    scrolled: bool,
+}
+
+impl NotificationText {
+    #[cfg(test)]
+    pub(crate) fn for_test(text: &str) -> Self {
+        Self {
+            text: text.to_owned(),
+            complete: true,
+            caret: Some(text.len()),
+            admission: true,
+            extent: None,
+            rows: None,
+        }
+    }
 }
 
 impl ComposerInspection {
-    pub(crate) fn chat_text(&self) -> Option<String> {
-        if self.guard != ComposerGuard::Clear || self.live_composer().is_none() {
-            return None;
-        }
-        match self.occupancy {
-            ComposerOccupancy::Empty | ComposerOccupancy::Suggestion => Some(String::new()),
-            ComposerOccupancy::Draft => self.chat_text.clone(),
-            ComposerOccupancy::Unknown => None,
-        }
+    pub(crate) fn notification(&self) -> Option<&NotificationText> {
+        self.notification.as_ref()
+    }
+
+    pub(crate) fn insertion(&self, literal: &str, framing: LiteralFraming) -> Option<String> {
+        let draft = self.notification().filter(|draft| draft.admission)?;
+        let (before, after) = draft
+            .text
+            .split_at(draft.caret.expect("admission certifies a caret"));
+        let leading = if before.is_empty() || before.ends_with('\n') {
+            ""
+        } else {
+            " "
+        };
+        let trailing = if after.is_empty() || after.starts_with('\n') {
+            ""
+        } else {
+            " "
+        };
+        let insertion = [leading, literal, trailing].concat();
+        let combined = [before, &insertion, after].concat();
+        self.live_composer()?
+            .fits_visible_insertion(&insertion, &combined, framing, Headroom::Zero)
+            .then_some(insertion)
     }
 
     pub(crate) fn live_composer(&self) -> Option<&LiveComposer> {
@@ -670,11 +720,16 @@ impl<'a> DirectorRows<'a> {
     }
 
     fn scroll_gutter(&self, row: u16) -> bool {
+        self.scroll_arrow(row).is_some()
+    }
+
+    fn scroll_arrow(&self, row: u16) -> Option<&str> {
         self.screen
             .painted_cols
             .checked_sub(1)
             .and_then(|col| self.screen.screen.cell(row, col))
-            .is_some_and(|cell| cell.dim() && matches!(cell.contents(), "↑" | "↓"))
+            .filter(|cell| cell.dim() && matches!(cell.contents(), "↑" | "↓"))
+            .map(vt100::Cell::contents)
     }
 
     fn claude_border(&self, row: u16, marker: bool) -> bool {
@@ -2051,7 +2106,7 @@ impl Detector {
             reason: Some(ComposerReason::UnsupportedLayout),
             cursor_known: screen.cursor.is_some(),
             structural_bare_clear: false,
-            chat_text: None,
+            notification: None,
         };
         if inspection.observation.kind != ObservationKind::Unknown
             || inspection.observation.match_evidence == MatchEvidence::Conflicting
@@ -2245,14 +2300,13 @@ impl Detector {
             && matches!(context.phase, ComposerPhase::PreSubmit)
             && context.operation == ComposerOperation::Exec
             && context.expected.is_some();
+        let queue_hint = locator == DirectorComposerLocator::CodexEditor
+            && (editable.bottom + 1..screen.covered_rows.end)
+                .any(|row| rows.codex_queue_hint(row) == Some(true));
         if inspection.guard == ComposerGuard::Clear {
             if mode == ComposerMode::Shell && !comparing_shell {
                 inspection.guard = ComposerGuard::Mode;
-            } else if locator == DirectorComposerLocator::CodexEditor
-                && inspection.occupancy != ComposerOccupancy::Draft
-                && (editable.bottom + 1..screen.covered_rows.end)
-                    .any(|row| rows.codex_queue_hint(row) == Some(true))
-            {
+            } else if queue_hint && inspection.occupancy != ComposerOccupancy::Draft {
                 inspection.guard = ComposerGuard::Queue;
             }
         }
@@ -2297,6 +2351,44 @@ impl Detector {
             live,
             require_visible_literal: empty && inspection.guard == ComposerGuard::Clear,
         };
+        let notification_chat = matches!(
+            inspection.guard,
+            ComposerGuard::Clear | ComposerGuard::Queue
+        ) && mode == ComposerMode::Chat
+            && screen.cursor.is_some()
+            && rows.cursor_inside(editable);
+        let known_start = match layout {
+            ComposerLayout::CodexBlankInsets | ComposerLayout::CodexHorizontalRules => {
+                rows.codex_prompt(editable.top)
+                    && !(editable.top..editable.bottom)
+                        .any(|row| rows.scroll_arrow(row) == Some("↑"))
+            }
+            ComposerLayout::ClaudeFrame => !clipped,
+            _ => true,
+        };
+        let extent = NotificationExtent {
+            editable,
+            layout,
+            painted_cols: screen.painted_cols,
+            clipped: editor.clipped,
+            scrolled: editor.scrolled,
+        };
+        if notification_chat
+            && editor.live.is_some()
+            && matches!(
+                inspection.occupancy,
+                ComposerOccupancy::Empty | ComposerOccupancy::Suggestion
+            )
+        {
+            inspection.notification = Some(NotificationText {
+                text: String::new(),
+                complete: true,
+                caret: Some(0),
+                admission: !queue_hint,
+                extent: Some(extent.clone()),
+                rows: None,
+            });
+        }
         if let Some(live) = &editor.live
             && inspection.occupancy == ComposerOccupancy::Draft
             && (editor.mode == ComposerMode::Chat || comparing_shell)
@@ -2313,18 +2405,35 @@ impl Detector {
                 },
             )
         {
-            inspection.chat_text = text.chat_text();
             if let Some(expected) = context.expected {
                 inspection.comparison = text.compare_operation(
                     expected.chunks,
                     context.operation,
                     expected.require_visible_literal,
                 );
-                if expected.require_visible_literal
-                    && inspection.comparison == CompareOutcome::Complete
-                {
-                    inspection.chat_text = Some(expected.chunks.concat());
+            }
+            if notification_chat
+                && known_start
+                && let Some(NotificationDraft {
+                    text,
+                    complete,
+                    caret,
+                    rows,
+                }) = text.into_notification_draft()
+                && match text.chars().find(|ch| !ch.is_whitespace()) {
+                    Some('/' | '!') => false,
+                    Some(_) => true,
+                    None => complete && !text.is_empty(),
                 }
+            {
+                inspection.notification = Some(NotificationText {
+                    text,
+                    complete,
+                    caret,
+                    admission: !queue_hint && complete && caret.is_some(),
+                    extent: Some(extent),
+                    rows: Some(rows),
+                });
             }
         }
 
@@ -3232,7 +3341,11 @@ mod tests {
                             },
                         )
                         .unwrap();
-                    assert_eq!(result.chat_text().as_deref(), Some(text), "{text:?}");
+                    assert_eq!(
+                        result.notification().map(|draft| draft.text.as_str()),
+                        Some(text),
+                        "{text:?}"
+                    );
                     assert_eq!(
                         result.comparison == CompareOutcome::Complete,
                         text == literal
@@ -3412,7 +3525,7 @@ mod tests {
         }
 
         #[test]
-        fn chat_text_uses_only_the_active_editor_and_preserves_prefix_boundaries() {
+        fn notification_text_uses_the_active_editor_and_preserves_prefix_boundaries() {
             use super::super::{ComposerContext, ComposerPhase, ComposerSource};
             use crate::coding_agent::catalog::ComposerOperation;
             let backend = CodingAgent::Codex;
@@ -3447,7 +3560,11 @@ mod tests {
                             },
                         )
                         .unwrap();
-                    assert_eq!(inspection.chat_text().as_deref(), expected, "{name}");
+                    assert_eq!(
+                        inspection.notification().map(|draft| draft.text.as_str()),
+                        expected,
+                        "{name}"
+                    );
                 }
             }
         }

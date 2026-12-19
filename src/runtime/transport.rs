@@ -55,6 +55,13 @@ pub(crate) enum ProgrammaticWrite {
     Pending,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PreviewReadiness {
+    Ready,
+    Interrupted,
+    Changed,
+}
+
 pub(crate) trait ByteInput {
     fn try_read(&mut self, bytes: &mut [u8]) -> io::Result<usize>;
 }
@@ -89,12 +96,14 @@ pub(crate) struct TransportLimits {
 }
 pub(crate) struct Transport {
     terminal: TerminalState,
+    size: TerminalSize,
     limits: TransportLimits,
     input: VecDeque<u8>,
     display: VecDeque<u8>,
     outer_eof: bool,
     child_eof: bool,
     manual_output_boundary: Option<u64>,
+    explicit_literal_boundary: Option<u64>,
     // The marker can revoke chat verification without changing already forwarded submit evidence.
     preview_chat: std::cell::RefCell<Option<(u64, std::sync::Weak<()>)>>,
     forwarded_input_bytes: usize,
@@ -193,12 +202,14 @@ impl Transport {
         )?;
         Ok(Self {
             terminal: TerminalState::new(size)?,
+            size,
             limits,
             input: VecDeque::new(),
             display: VecDeque::new(),
             outer_eof: false,
             child_eof: false,
             manual_output_boundary: None,
+            explicit_literal_boundary: None,
             preview_chat: std::cell::RefCell::new(None),
             forwarded_input_bytes: 0,
             pending_submits: VecDeque::new(),
@@ -372,10 +383,15 @@ impl Transport {
         Ok(count)
     }
     pub(crate) fn resize(&mut self, pty: &mut impl PtyIo, size: TerminalSize) -> Result<()> {
+        if size == self.size {
+            return Ok(());
+        }
         self.invalidate_input_drain();
         size.validate()?;
         pty.resize(size)?;
-        self.terminal.resize(size)
+        self.terminal.resize(size)?;
+        self.size = size;
+        Ok(())
     }
     fn invalidate_input_drain(&mut self) {
         self.input_drain = None;
@@ -456,6 +472,25 @@ impl Transport {
             && self
                 .manual_output_boundary
                 .is_none_or(|boundary| self.terminal.child_output_seq > boundary)
+    }
+
+    pub(super) fn explicit_literal_blocks_preview(
+        &mut self,
+        verified_empty: bool,
+        proof: Option<&DrainedInput>,
+    ) -> bool {
+        if let Some(boundary) = self.explicit_literal_boundary
+            && verified_empty
+            && self.preview_screen_current()
+            && !self.manual_input_pending()
+            && proof.or(self.input_drain.as_ref()).is_some_and(|proof| {
+                proof.output_seq() == self.screen_seq()
+                    && proof.observes_child_output_after(boundary)
+            })
+        {
+            self.explicit_literal_boundary = None;
+        }
+        self.explicit_literal_boundary.is_some()
     }
     pub(super) fn resize_generation(&self) -> u64 {
         self.terminal.resize_seq
@@ -607,11 +642,11 @@ impl Transport {
         outer: &mut impl ByteInput,
         pty: &mut impl PtyIo,
         deadline: Instant,
-    ) -> Result<bool> {
+    ) -> Result<PreviewReadiness> {
         self.preview_turn = None;
         self.validate_permission(proof, deadline)?;
         if self.manual_input_pending() || !self.preview_screen_current() {
-            return Ok(false);
+            return Ok(PreviewReadiness::Changed);
         }
         let human = read_classified(
             outer,
@@ -623,9 +658,10 @@ impl Transport {
             match human {
                 AvailableRead::Data(bytes) => self.retain_human(bytes),
                 AvailableRead::Eof => self.close_outer(),
+                AvailableRead::Interrupted => return Ok(PreviewReadiness::Interrupted),
                 _ => {}
             }
-            return Ok(false);
+            return Ok(PreviewReadiness::Changed);
         }
         check_deadline(self.clock.now(), deadline)?;
         let capacity =
@@ -636,13 +672,14 @@ impl Transport {
             match child {
                 AvailableRead::Data(bytes) => self.deferred_child_bytes = Some(bytes),
                 AvailableRead::Eof => self.child_eof = true,
+                AvailableRead::Interrupted => return Ok(PreviewReadiness::Interrupted),
                 _ => {}
             }
-            return Ok(false);
+            return Ok(PreviewReadiness::Changed);
         }
         check_deadline(self.clock.now(), deadline)?;
         self.preview_turn = Some(proof.turn);
-        Ok(true)
+        Ok(PreviewReadiness::Ready)
     }
 
     pub(super) fn write_preview(
@@ -678,6 +715,13 @@ impl Transport {
         check_deadline(self.clock.now(), effective)?;
         guard.mark_io_possible();
         let result = pty.try_write(bytes);
+        let may_have_written = match &result {
+            Ok(count) => *count > 0,
+            Err(cause) => !matches!(cause.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted),
+        };
+        if may_have_written && guard.writes_composer_literal() {
+            self.explicit_literal_boundary = Some(self.screen_seq());
+        }
         let recorded = guard.record_write_result(&result, bytes.len());
         if let Err(recording) = recorded {
             return Err(match result {
@@ -2591,11 +2635,11 @@ mod tests {
     #[test]
     fn preview_final_readiness_preserves_late_input_and_consumes_authority_once() {
         with_harness(|h| {
-            for (name, outer, child, ready) in [
-                ("quiet", "", "", true),
-                ("manual key", "\r", "", false),
-                ("redraw", "", "dialog", false),
-                ("both", "draft", "dialog", false),
+            for (name, outer, child, readiness) in [
+                ("quiet", "", "", PreviewReadiness::Ready),
+                ("manual key", "\r", "", PreviewReadiness::Changed),
+                ("redraw", "", "dialog", PreviewReadiness::Changed),
+                ("both", "draft", "dialog", PreviewReadiness::Changed),
             ] {
                 let mut transport = h.transport(64, 64, 64);
                 h.seal(&mut transport);
@@ -2606,9 +2650,10 @@ mod tests {
                     transport
                         .preview_ready(&proof, &mut human, &mut pty, h.until)
                         .unwrap(),
-                    ready,
+                    readiness,
                     "{name}"
                 );
+                let ready = readiness == PreviewReadiness::Ready;
                 let outcome = transport.write_preview(&proof, &mut pty, b"\r", h.until);
                 assert_eq!(
                     matches!(outcome, Ok(ProgrammaticWrite::Complete { bytes: 1 })),
@@ -2628,6 +2673,60 @@ mod tests {
                     "{name}"
                 );
                 assert_eq!(transport.snapshot().screen.contents(), child, "{name}");
+            }
+        });
+    }
+
+    #[test]
+    fn interrupted_preview_read_requires_a_new_proof_with_the_same_screen() {
+        with_harness(|h| {
+            for site in [Site::Human, Site::Child] {
+                let mut transport = h.transport(64, 64, 64);
+                h.seal(&mut transport);
+                let proof = transport.take_input_drain().unwrap();
+                let sequence = transport.screen_seq();
+                let mut human = Reader::new(Site::Human, &h.trace, []);
+                let mut pty = DrainPty::new(&h.trace);
+                match site {
+                    Site::Human => human.steps.push_back(Read::Interrupted),
+                    Site::Child => pty.reader.steps.push_back(Read::Interrupted),
+                    _ => unreachable!(),
+                }
+
+                assert_eq!(
+                    transport
+                        .preview_ready(&proof, &mut human, &mut pty, h.until)
+                        .unwrap(),
+                    PreviewReadiness::Interrupted,
+                    "{site:?}"
+                );
+                assert_eq!(transport.screen_seq(), sequence, "{site:?}");
+                assert!(
+                    transport
+                        .write_preview(&proof, &mut pty, b"\r", h.until)
+                        .is_err(),
+                    "{site:?}"
+                );
+                assert!(pty.bytes.is_empty(), "{site:?}");
+
+                h.seal(&mut transport);
+                let fresh = transport.take_input_drain().unwrap();
+                assert_eq!(transport.screen_seq(), sequence, "{site:?}");
+                assert_eq!(
+                    transport
+                        .preview_ready(&fresh, &mut human, &mut pty, h.until)
+                        .unwrap(),
+                    PreviewReadiness::Ready,
+                    "{site:?}"
+                );
+                assert!(
+                    matches!(
+                        transport.write_preview(&fresh, &mut pty, b"\r", h.until),
+                        Ok(ProgrammaticWrite::Complete { bytes: 1 })
+                    ),
+                    "{site:?}"
+                );
+                assert_eq!(pty.bytes, b"\r", "{site:?}");
             }
         });
     }

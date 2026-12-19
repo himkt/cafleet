@@ -1,9 +1,15 @@
 use super::{PtyIo, Result, ScreenSnapshot, Transport, ensure, error, io_error, nap_until};
 use crate::coding_agent::catalog::LiteralFraming;
+use crate::coding_agent::detector::NotificationText;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const QUIET: Duration = Duration::from_secs(1);
+const SHORT_QUIET: Duration = Duration::from_secs(1);
+const LONG_QUIET: Duration = Duration::from_secs(600);
+
+pub(super) fn notification_header(message_id: i64, sender_id: i64) -> String {
+    format!("[cafleet #{message_id} from #{sender_id}]")
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Activity {
@@ -30,14 +36,36 @@ impl Activity {
 struct Cursor {
     rows: u16,
     cols: u16,
-    position: Option<(u16, u16)>,
+    position: (u16, u16),
     alternate: Option<bool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Candidate {
-    Exact,
+    LeadingHeader,
+    OtherText,
     Empty,
+}
+
+impl Candidate {
+    fn interval(self) -> Duration {
+        match self {
+            Self::LeadingHeader | Self::Empty => SHORT_QUIET,
+            Self::OtherText => LONG_QUIET,
+        }
+    }
+}
+
+struct Quiet {
+    candidate: Candidate,
+    cursor: Cursor,
+    editor: NotificationText,
+    since: Instant,
+}
+
+enum SlotPhase {
+    AwaitingEnter,
+    AwaitingClearance { submit_boundary: Option<u64> },
 }
 
 pub(super) struct Marker {
@@ -47,18 +75,58 @@ pub(super) struct Marker {
 
 struct Staged {
     message_id: i64,
-    literal: String,
+    sender_id: i64,
     framing: LiteralFraming,
-    armed: bool,
-    can_release: bool,
+    phase: SlotPhase,
     chat_proof: Option<Arc<()>>,
-    after_output: u64,
-    submit_at_stage: u64,
+    payload_boundary: u64,
+    verified_submit: u64,
     activity: Activity,
-    recovering: bool,
     observation_gap_count: Option<u64>,
-    quiet: Option<(Candidate, Cursor, Instant)>,
+    quiet: Option<Quiet>,
     attempts: u8,
+}
+
+impl Staged {
+    fn disarm(&mut self) {
+        if matches!(self.phase, SlotPhase::AwaitingEnter) {
+            self.phase = SlotPhase::AwaitingClearance {
+                submit_boundary: None,
+            };
+        }
+        self.quiet = None;
+    }
+
+    fn submitted(&mut self, boundary: u64) {
+        self.phase = SlotPhase::AwaitingClearance {
+            submit_boundary: Some(boundary),
+        };
+        self.quiet = None;
+    }
+
+    fn candidate(&self, screen_seq: u64, editor: &NotificationText) -> Option<Candidate> {
+        if screen_seq <= self.payload_boundary {
+            return None;
+        }
+        match self.phase {
+            SlotPhase::AwaitingEnter if !editor.text.is_empty() => {
+                let header = notification_header(self.message_id, self.sender_id);
+                if editor.text.starts_with(&header) {
+                    Some(Candidate::LeadingHeader)
+                } else if editor.complete || !header.starts_with(&editor.text) {
+                    Some(Candidate::OtherText)
+                } else {
+                    None
+                }
+            }
+            SlotPhase::AwaitingClearance {
+                submit_boundary: Some(boundary),
+            } if screen_seq > boundary && editor.complete && editor.text.is_empty() => {
+                Some(Candidate::Empty)
+            }
+            _ => None,
+        }
+    }
 }
 
 impl Marker {
@@ -67,10 +135,6 @@ impl Marker {
             staged: None,
             fenced: false,
         }
-    }
-
-    pub(super) fn expected(&self) -> Option<&str> {
-        self.staged.as_ref().map(|draft| draft.literal.as_str())
     }
 
     pub(super) fn message_id(&self) -> Option<i64> {
@@ -90,24 +154,57 @@ impl Marker {
     pub(super) fn stage(
         &mut self,
         message_id: i64,
-        literal: &str,
+        sender_id: i64,
         transport: &Transport,
         framing: LiteralFraming,
+    ) {
+        self.occupy(
+            message_id,
+            sender_id,
+            transport,
+            framing,
+            SlotPhase::AwaitingEnter,
+        );
+    }
+
+    pub(super) fn hold_possible_write(
+        &mut self,
+        message_id: i64,
+        sender_id: i64,
+        transport: &Transport,
+        framing: LiteralFraming,
+    ) {
+        self.occupy(
+            message_id,
+            sender_id,
+            transport,
+            framing,
+            SlotPhase::AwaitingClearance {
+                submit_boundary: None,
+            },
+        );
+    }
+
+    fn occupy(
+        &mut self,
+        message_id: i64,
+        sender_id: i64,
+        transport: &Transport,
+        framing: LiteralFraming,
+        phase: SlotPhase,
     ) {
         assert!(!self.busy(), "message would overlap an occupied editor");
         let chat_proof = Arc::new(());
         transport.verify_preview_chat(transport.screen_seq(), &chat_proof);
         self.staged = Some(Staged {
             message_id,
-            literal: literal.into(),
+            sender_id,
             framing,
-            armed: true,
-            can_release: false,
+            phase,
             chat_proof: Some(chat_proof),
-            after_output: transport.screen_seq(),
-            submit_at_stage: transport.manual_submit_generation(),
+            payload_boundary: transport.screen_seq(),
+            verified_submit: transport.manual_submit_generation(),
             activity: Activity::read(transport),
-            recovering: false,
             observation_gap_count: None,
             quiet: None,
             attempts: 0,
@@ -116,8 +213,7 @@ impl Marker {
 
     pub(super) fn cancel(&mut self) {
         if let Some(draft) = self.staged.as_mut() {
-            draft.armed = false;
-            draft.quiet = None;
+            draft.disarm();
         }
     }
 
@@ -143,24 +239,19 @@ impl Marker {
         let Some(draft) = self.staged.as_mut() else {
             return;
         };
-        if let Some((submit, boundary)) = transport.verified_manual_submit()
-            && submit > draft.submit_at_stage
-        {
-            draft.can_release = true;
-            draft.after_output = draft.after_output.max(boundary);
-        }
         let activity = Activity::read(transport);
         if draft.activity != activity {
             draft.quiet = None;
-            if draft.activity.editor != activity.editor || draft.activity.submit != activity.submit
-            {
-                draft.armed = false;
-            }
-            if draft.activity.resize != activity.resize {
-                draft.recovering = true;
-                draft.after_output = draft.after_output.max(activity.resize);
+            if draft.activity.submit != activity.submit {
+                draft.disarm();
             }
             draft.activity = activity;
+        }
+        if let Some((submit, boundary)) = transport.verified_manual_submit()
+            && submit > draft.verified_submit
+        {
+            draft.verified_submit = submit;
+            draft.submitted(boundary);
         }
         if transport.manual_input_pending() || !transport.preview_screen_current() {
             draft.quiet = None;
@@ -187,13 +278,13 @@ impl Marker {
             .staged
             .as_mut()
             .expect("Enter requires a staged message");
-        assert!(draft.armed && draft.attempts < 2);
+        assert!(matches!(draft.phase, SlotPhase::AwaitingEnter) && draft.attempts < 2);
         draft.attempts += 1;
         draft.quiet = None;
-        draft.armed = proven_unwritten && draft.attempts < 2;
         if !proven_unwritten {
-            draft.can_release = true;
-            draft.after_output = transport.screen_seq();
+            draft.submitted(transport.screen_seq());
+        } else if draft.attempts == 2 {
+            draft.disarm();
         }
     }
 
@@ -202,7 +293,7 @@ impl Marker {
         now: Instant,
         transport: &Transport,
         screen: &ScreenSnapshot,
-        text: Option<&str>,
+        editor: Option<&NotificationText>,
     ) -> bool {
         self.track(transport);
         let Some(draft) = self.staged.as_mut() else {
@@ -211,7 +302,7 @@ impl Marker {
         if transport.manual_input_pending() {
             return false;
         }
-        let Some(text) = text.filter(|_| {
+        let Some(editor) = editor.filter(|_| {
             transport.preview_screen_current()
                 && transport.observation_complete()
                 && (draft.framing != LiteralFraming::BracketedPaste || transport.bracketed_paste())
@@ -220,55 +311,43 @@ impl Marker {
             draft.quiet = None;
             return false;
         };
-        let chat_proof = draft.chat_proof.get_or_insert_with(|| Arc::new(()));
-        transport.verify_preview_chat(screen.screen_seq, chat_proof);
-        if screen.screen_seq <= draft.after_output {
-            return false;
-        }
-        let candidate = if text == draft.literal {
-            draft.can_release = true;
-            Candidate::Exact
-        } else if text.is_empty() && draft.can_release {
-            if !draft.recovering {
-                self.staged = None;
-                return false;
-            }
-            Candidate::Empty
-        } else {
-            if !draft.recovering && !text.is_empty() {
-                draft.can_release = true;
-                if !draft.literal.starts_with(text) {
-                    draft.armed = false;
-                }
-            }
+        let Some(position) = screen.cursor else {
+            draft.chat_proof = None;
             draft.quiet = None;
             return false;
         };
-        if candidate == Candidate::Exact && screen.cursor.is_none() {
+        let chat_proof = draft.chat_proof.get_or_insert_with(|| Arc::new(()));
+        transport.verify_preview_chat(screen.screen_seq, chat_proof);
+        let Some(candidate) = draft.candidate(screen.screen_seq, editor) else {
             draft.quiet = None;
             return false;
-        }
+        };
         let cursor = Cursor {
             rows: screen.rows,
             cols: screen.cols,
-            position: screen.cursor,
+            position,
             alternate: screen.alternate_screen,
         };
-        if let Some((previous_candidate, previous_cursor, since)) = &draft.quiet
-            && *previous_candidate == candidate
-            && *previous_cursor == cursor
+        if let Some(quiet) = &draft.quiet
+            && quiet.candidate == candidate
+            && quiet.cursor == cursor
+            && quiet.editor == *editor
         {
-            if now.duration_since(*since) < QUIET {
+            if now.duration_since(quiet.since) < candidate.interval() {
                 return false;
             }
             if candidate == Candidate::Empty {
                 self.staged = None;
                 return false;
             }
-            draft.recovering = false;
-            return draft.armed;
+            return true;
         }
-        draft.quiet = Some((candidate, cursor, now));
+        draft.quiet = Some(Quiet {
+            candidate,
+            cursor,
+            editor: editor.clone(),
+            since: now,
+        });
         false
     }
 }

@@ -739,6 +739,18 @@ pub(crate) struct InputGuard<'a> {
 }
 
 impl InputGuard<'_> {
+    pub(super) fn writes_composer_literal(&self) -> bool {
+        matches!(
+            &self.retained.selection,
+            RetainedSelection::Composer {
+                method,
+                next_stage,
+                closing: false,
+                ..
+            } if *next_stage == usize::from(*method == storage::DeliveryMethod::Fallback)
+        )
+    }
+
     pub(super) fn begin_write(
         &mut self,
         transport: &Transport,
@@ -2314,10 +2326,15 @@ impl InputCoordinator {
         if halted
             || self.pending.is_some()
             || self.finalization.is_some()
-            || ordinary_blocker(&observation.status()).is_some()
+            || !Self::preview_observation_eligible(observation)
         {
             self.marker.reset_quiet();
         }
+    }
+
+    fn preview_observation_eligible(observation: &ObservationController) -> bool {
+        let status = observation.status();
+        ordinary_blocker(&status).is_none() && !status.retained_draft
     }
 
     pub(super) fn message_pane(&mut self, allow_stage: bool) -> Result<Option<PaneLock>> {
@@ -2349,11 +2366,12 @@ impl InputCoordinator {
         allow_stage: bool,
         deadline: Instant,
         halted: impl Fn() -> bool,
+        resize_pending: impl Fn() -> bool,
     ) -> Result<()> {
         let clock = self.services.clock.clone();
         let screen = transport.snapshot();
         self.marker.track(transport);
-        if halted() || ordinary_blocker(&observation.status()).is_some() {
+        if halted() || !Self::preview_observation_eligible(observation) {
             self.marker.reset_quiet();
             return Ok(());
         }
@@ -2361,8 +2379,10 @@ impl InputCoordinator {
             &self.composer_reader,
             ComposerSource::Member,
             screen,
-            self.marker.expected(),
+            self.marker.busy(),
         )?;
+        let explicit_literal_blocks =
+            transport.explicit_literal_blocks_preview(preview.verified_empty(), None);
         let plan = self
             .services
             .catalog
@@ -2379,10 +2399,9 @@ impl InputCoordinator {
             } else {
                 LiteralFraming::Plain
             },
-            allow_stage: allow_stage
-                && self.queue.is_empty()
-                && Self::composer_eligible(observation),
+            allow_stage: allow_stage && self.queue.is_empty() && !explicit_literal_blocks,
             deadline,
+            resize_pending: &resize_pending,
         }
         .drive(
             conn,
@@ -4567,6 +4586,7 @@ impl InputCoordinator {
         };
         let before_stage = guard.retained.stage;
         let before_count = guard.retained.written_bytes;
+        let literal_stage = guard.writes_composer_literal();
         let bytes = guard.retained.selection.remaining(&stage)?;
         let write = transport.write_programmatic(pty, bytes, &mut guard, write_deadline);
         if guard.deferred && matches!(write, Err(CafleetError::DeadlineExceeded)) {
@@ -4628,14 +4648,6 @@ impl InputCoordinator {
             Ok(outcome)
         });
         let point = self.retained_checkpoint(id)?;
-        let literal_stage = self
-            .pending
-            .as_ref()
-            .and_then(PendingInput::composer)
-            .is_some_and(|composer| {
-                composer.written_stages
-                    == usize::from(composer.method == storage::DeliveryMethod::Fallback)
-            });
         if point.written_bytes > 0
             && let Some(composer) = self.pending.as_mut().and_then(PendingInput::composer_mut)
         {
@@ -5234,6 +5246,14 @@ impl InputCoordinator {
                         })
                     });
                 let bare_clear = inspection.structural_bare_clear();
+                if !retained
+                    && Self::composer_eligible(observation)
+                    && inspection
+                        .notification()
+                        .is_some_and(|editor| editor.complete && editor.text.is_empty())
+                {
+                    transport.explicit_literal_blocks_preview(true, Some(&proof));
+                }
                 if !retained
                     && now < verify_by
                     && let Some(editor) = editor

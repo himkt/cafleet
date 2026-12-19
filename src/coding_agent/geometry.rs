@@ -85,10 +85,20 @@ impl LiveComposer {
         framing: LiteralFraming,
         headroom: Headroom,
     ) -> bool {
+        self.fits_visible_insertion(literal, literal, framing, headroom)
+    }
+
+    pub(super) fn fits_visible_insertion(
+        &self,
+        literal: &str,
+        combined: &str,
+        framing: LiteralFraming,
+        headroom: Headroom,
+    ) -> bool {
         self.geometry.collapsed_rows(literal, framing).is_none()
             && self
                 .geometry
-                .expanded_rows(literal, self.fit_columns())
+                .expanded_rows(combined, self.fit_columns())
                 .is_some_and(|rows| rows <= self.available_rows(headroom))
     }
 

@@ -445,7 +445,7 @@ impl<'a> Director<'a> {
         now: Instant,
     ) -> Result<()> {
         self.marker.track(&io.transport);
-        if io.terminate.load(Ordering::Acquire) || io.resize.load(Ordering::Acquire) {
+        if io.terminate.load(Ordering::Acquire) {
             self.marker.reset_quiet();
         }
         let staged = self.marker.message_id();
@@ -527,7 +527,7 @@ impl<'a> Director<'a> {
             &self.detector,
             ComposerSource::Director(self.profile),
             io.transport.snapshot(),
-            self.marker.expected(),
+            self.marker.busy(),
         )?;
         let plan = self
             .catalog
@@ -544,6 +544,7 @@ impl<'a> Director<'a> {
             framing: self.profile.literal_framing(),
             allow_stage,
             deadline,
+            resize_pending: &|| resize.load(Ordering::Acquire),
         }
         .drive(
             conn,
@@ -559,7 +560,7 @@ impl<'a> Director<'a> {
                 binding_lost = session.binding(tx)?.as_ref() != Some(binding);
                 Ok(!binding_lost)
             },
-            || terminate.load(Ordering::Acquire) || resize.load(Ordering::Acquire),
+            || terminate.load(Ordering::Acquire),
         );
         if binding_lost {
             self.marker.cancel();

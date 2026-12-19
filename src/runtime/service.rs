@@ -1150,18 +1150,21 @@ impl RunnerLoop<'_> {
         )?;
         let native = &mut self.native;
         if self.resize.swap(false, Ordering::AcqRel) {
+            let generation = native.transport.resize_generation();
             native
                 .transport
                 .resize(native.pty, terminal_size(self.terminal)?)?;
-            #[cfg(test)]
-            let mut observer = native.controller.observer_for(
-                native.writer,
-                native.clock,
-                ObservationPhase::Resize,
-            );
-            #[cfg(not(test))]
-            let mut observer = native.controller.observer(native.writer, native.clock);
-            observer.observe(&native.transport.snapshot())?;
+            if native.transport.resize_generation() != generation {
+                #[cfg(test)]
+                let mut observer = native.controller.observer_for(
+                    native.writer,
+                    native.clock,
+                    ObservationPhase::Resize,
+                );
+                #[cfg(not(test))]
+                let mut observer = native.controller.observer(native.writer, native.clock);
+                observer.observe(&native.transport.snapshot())?;
+            }
         }
         let coordinator = started(&mut self.coordinator);
         let progress = coordinator.progress_with_manual(native.transport, |transport| {
@@ -1322,10 +1325,7 @@ impl InputTurns {
         io: &mut impl InputTurnIo,
     ) -> Result<InputTurnOutcome> {
         self.housekeep_queue(coordinator, conn, io)?;
-        coordinator.track_message_eligibility(
-            io.controller(),
-            io.terminate_requested() || io.resize_requested(),
-        );
+        coordinator.track_message_eligibility(io.controller(), io.terminate_requested());
         let staged = coordinator.staged_message_id();
         let due = self
             .preview_schedule
@@ -1572,7 +1572,8 @@ impl InputTurnIo for LoopIo<'_, '_> {
             self.native.controller,
             allow_stage,
             deadline,
-            || terminate.load(Ordering::Acquire) || resize.load(Ordering::Acquire),
+            || terminate.load(Ordering::Acquire),
+            || resize.load(Ordering::Acquire),
         )
     }
     fn terminate_requested(&self) -> bool {
@@ -2341,7 +2342,8 @@ pub(crate) mod test_support {
             crate::runtime::service::test_support::input_service::native::run(path);
         }
         pub(crate) const NATIVE_ENV: &str = "CAFLEET_REVIEW_SERVICE_INPUT_NATIVE";
-        pub(crate) const SYNTHETIC_EMPTY: &[u8] = b"\x1b[2J\x1b[23;1HSynthetic state\r\nState end";
+        pub(crate) const SYNTHETIC_EMPTY: &[u8] =
+            b"\x1b[2J\x1b[23;1HSynthetic state\r\nState end\x1b[23;3H";
         /// A manual line that makes the native child show a detected permission form instead of
         /// journaling it; the next journaled line restores the composer screen.
         pub(crate) const FORM_LINE: &str = "show-permission-form";
