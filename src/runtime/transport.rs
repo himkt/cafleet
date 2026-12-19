@@ -2784,7 +2784,7 @@ mod tests {
     }
 
     #[test]
-    fn profile_submit_sequence_spans_reads_and_ignores_terminal_replies() {
+    fn preview_submit_sequence_spans_reads_and_ignores_terminal_replies() {
         let mut transport = transport();
         transport.set_preview_submit(b"xyx");
         let mut pty = FakePty::new(b"", 1);

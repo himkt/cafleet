@@ -10,17 +10,18 @@ use crate::coding_agent::AnswerPlan;
 use crate::coding_agent::AnswerStage;
 use crate::coding_agent::CodingAgent;
 use crate::coding_agent::ComposerOperation;
-use crate::coding_agent::ProfileCatalog;
 use crate::coding_agent::StageGate;
-use crate::coding_agent::catalog::AnswerKey;
-use crate::coding_agent::catalog::CompareOutcome;
-use crate::coding_agent::catalog::{ComposerMode, LiteralFraming};
 use crate::coding_agent::coding_agent;
 use crate::coding_agent::detector::{
     ComposerContext, ComposerGuard, ComposerInspection, ComposerLayout, ComposerOccupancy,
     ComposerPhase, ComposerSource, ExpectedComposer, ScreenRegion,
 };
 use crate::coding_agent::geometry::Headroom;
+use crate::coding_agent::terminal::AnswerKey;
+use crate::coding_agent::terminal::CompareOutcome;
+use crate::coding_agent::terminal::{ComposerMode, LiteralFraming};
+#[cfg(test)]
+use crate::coding_agent::test_support::BehaviorOverride;
 use crate::db::bounded_by_inherited;
 use crate::db::with_database_budget;
 use crate::error::CafleetError;
@@ -157,13 +158,28 @@ pub(crate) trait InputHooks: Send + Sync {
 }
 
 pub(crate) struct InputServices {
-    pub(crate) catalog: ProfileCatalog,
+    #[cfg(test)]
+    pub(crate) behavior: Option<BehaviorOverride>,
     pub(crate) token_source: Box<dyn RequestTokenSource>,
     pub(crate) clock: Arc<dyn crate::time::Clock>,
     #[cfg(test)]
     pub(crate) stage_settle_override: Option<Duration>,
     #[cfg(test)]
     pub(crate) hooks: Arc<dyn InputHooks>,
+}
+
+impl InputServices {
+    fn composer_plan(
+        &self,
+        backend: CodingAgent,
+        operation: ComposerOperation,
+    ) -> Option<crate::coding_agent::terminal::ComposerPlan> {
+        #[cfg(test)]
+        if let Some(behavior) = &self.behavior {
+            return behavior.composer_plan(operation);
+        }
+        backend.composer_plan(operation)
+    }
 }
 
 pub(crate) struct InputCoordinator {
@@ -1928,22 +1944,31 @@ impl InputCoordinator {
     }
 
     pub(super) fn configure_transport(
-        catalog: &ProfileCatalog,
+        #[cfg(test)] behavior: Option<&BehaviorOverride>,
         run: &RunRecord,
         transport: &mut Transport,
     ) -> Result<()> {
         let backend =
             coding_agent(&run.backend).ok_or_else(|| error("member run backend is unknown"))?;
-        if let Some(plan) = catalog.composer_plan(backend, ComposerOperation::Prompt) {
+        let plan = backend.composer_plan(ComposerOperation::Prompt);
+        #[cfg(test)]
+        let plan = if let Some(behavior) = behavior {
+            behavior.composer_plan(ComposerOperation::Prompt)
+        } else {
+            plan
+        };
+        if let Some(plan) = plan {
             transport.set_preview_submit(plan.submit());
         }
         Ok(())
     }
 
     fn verified_composer(&self, operation: ComposerOperation) -> bool {
-        self.services
-            .catalog
-            .verified_composer(self.backend, operation)
+        self.composer_reader.composer_minimum().is_some()
+            && self
+                .services
+                .composer_plan(self.backend, operation)
+                .is_some()
     }
 
     fn attempt_requirement(&self, operation: ComposerOperation, stages: usize) -> Result<Duration> {
@@ -2218,7 +2243,7 @@ impl InputCoordinator {
         operation: ComposerOperation,
         literal: &str,
     ) -> Result<DeliveryChoice> {
-        let Some(plan) = self.services.catalog.composer_plan(self.backend, operation) else {
+        let Some(plan) = self.services.composer_plan(self.backend, operation) else {
             return Ok(DeliveryChoice::Ready(DeliverySelection {
                 method: storage::DeliveryMethod::Fallback,
                 reason: Some("submission_plan_unavailable"),
@@ -2235,9 +2260,9 @@ impl InputCoordinator {
         let framing = if self.bracketed_paste {
             plan.literal_framing()
         } else {
-            crate::coding_agent::catalog::LiteralFraming::Plain
+            crate::coding_agent::terminal::LiteralFraming::Plain
         };
-        let bracketed = framing == crate::coding_agent::catalog::LiteralFraming::BracketedPaste;
+        let bracketed = framing == crate::coding_agent::terminal::LiteralFraming::BracketedPaste;
         let verified = self.verified_composer(operation);
         let require_visible_literal = verified && observation.require_visible_literal();
         if !bracketed && !plan.plain_literal_allowed(literal) {
@@ -2372,7 +2397,6 @@ impl InputCoordinator {
             transport.explicit_literal_blocks_preview(preview.verified_empty(), None);
         let plan = self
             .services
-            .catalog
             .composer_plan(self.backend, ComposerOperation::Prompt)
             .expect("verified member prompt plan");
         let before = transport.human_generation();
@@ -3195,7 +3219,6 @@ impl InputCoordinator {
                     && !Self::composer_eligible(observation)
                     && self
                         .services
-                        .catalog
                         .composer_plan(self.backend, head.operation)
                         .is_some();
                 if matches!(blocker, Some(OrdinaryBlocker::Interaction)) || waiting_for_composer {
@@ -5473,7 +5496,13 @@ impl InputCoordinator {
             Ok(member.placement)
         })?;
         let backend = coding_agent(&run.backend).ok_or_else(|| error("unknown input backend"))?;
-        let composer_reader = crate::coding_agent::Detector::new(&services.catalog, backend, None);
+        let composer_reader = crate::coding_agent::Detector::new(backend, None);
+        #[cfg(test)]
+        let composer_reader = if let Some(behavior) = &services.behavior {
+            composer_reader.with_test_behavior(behavior.clone())
+        } else {
+            composer_reader
+        };
         Ok(Self {
             composer_reader,
             placement,
@@ -5669,7 +5698,7 @@ mod tests {
     #[test]
     fn staged_bracketed_message_submits_on_the_first_inspection_after_paste_mode_returns() {
         use crate::broker::MessageStatus::Sent;
-        use crate::coding_agent::catalog::LiteralFraming;
+        use crate::coding_agent::terminal::LiteralFraming;
         use crate::runtime::TerminalSize;
         use crate::runtime::service::test_support::scenario::{Paint, Runner, Step};
         use std::cell::Cell;
@@ -6223,11 +6252,11 @@ mod tests {
 
         #[test]
         fn prompt_reservation_and_each_hook_require_a_fresh_drain_before_one_real_write() {
-            let profile = HostProfile {
+            let config = HostConfig {
                 stage_settle: crate::runtime::input::composer_submit_settle(CodingAgent::Codex),
-                ..HostProfile::metadata()
+                ..HostConfig::metadata()
             };
-            with_profile_host(catalog(), encoded(), profile, |h| {
+            with_host_config(prompt_behavior(), encoded(), config, |h| {
                 let id = h.arm("prompt:fixture-complete");
                 assert!(h.advance().is_none());
                 assert!(
@@ -6570,7 +6599,7 @@ mod tests {
 
             #[test]
             fn operations_exec_selects_its_native_shell_plan_and_requires_its_own_coverage() {
-                let exec_catalog = Some(BehaviorOverride::composer(ComposerCase {
+                let exec_behavior = Some(BehaviorOverride::composer(ComposerCase {
                     prompt: None,
                     exec: Some(SubmissionCase {
                         submit: b"kl".to_vec(),
@@ -6581,7 +6610,7 @@ mod tests {
                 let mut expected = b"! ".to_vec();
                 expected.extend_from_slice(LITERAL.as_bytes());
                 expected.extend_from_slice(b"kl");
-                with_catalog_host(exec_catalog, expected.clone(), |host| {
+                with_behavior_host(exec_behavior, expected.clone(), |host| {
                     let key = format!("exec:{}:{}", host.fixture.run.run_id, "b".repeat(64));
                     let input = host.submit_request(&key, storage::InputKind::Exec, LITERAL);
                     let reply = complete(host, input);
@@ -6612,10 +6641,10 @@ mod tests {
 
             fn after_native_submit(fixture_id: &str, body: impl FnOnce(&mut Host)) {
                 use crate::coding_agent::ComposerOperation;
-                use crate::coding_agent::catalog::LiteralFraming;
+                use crate::coding_agent::terminal::LiteralFraming;
 
                 let (backend, file) =
-                    crate::coding_agent::catalog::test_support::bundled_file(fixture_id);
+                    crate::coding_agent::terminal::test_support::bundled_file(fixture_id);
                 let screens = file["screens"].as_object().unwrap();
                 let fixture = &screens[fixture_id];
                 let native_version = fixture["native_version"].as_str().unwrap();
@@ -6629,22 +6658,22 @@ mod tests {
                     assert!(fixture_id.contains("-composer-prompt-"), "{fixture_id}");
                     ComposerOperation::Prompt
                 };
-                let catalog = None;
+                let behavior = None;
                 let plan = backend.composer_plan(operation).unwrap();
                 let literal = "printf native-verification";
                 assert!(plan.plain_literal_allowed(literal));
                 let stages = plan.stages(literal, LiteralFraming::Plain).unwrap();
                 let staged = std::str::from_utf8(&stages[0]).unwrap();
                 let expected = stages.concat();
-                with_profile_host(
-                    catalog,
+                with_host_config(
+                    behavior,
                     expected.clone(),
-                    HostProfile {
+                    HostConfig {
                         backend,
                         native_version: Some(native_version),
                         size,
                         screen: staged_native_editor(backend, size, ""),
-                        ..HostProfile::metadata()
+                        ..HostConfig::metadata()
                     },
                     |host| {
                         host.confirm_submissions = false;
@@ -6930,15 +6959,15 @@ mod tests {
             #[test]
             fn positive_short_literal_writes_continue_without_settling_between_chunks() {
                 let literal = "あ".repeat(4000);
-                crate::runtime::input::tests::ordinary_prompt::support::with_profile_host(
+                crate::runtime::input::tests::ordinary_prompt::support::with_host_config(
                     configured(LiteralFraming::Plain, None),
                     program(&literal, false),
-                    crate::runtime::input::tests::ordinary_prompt::support::HostProfile {
+                    crate::runtime::input::tests::ordinary_prompt::support::HostConfig {
                         size: TerminalSize {
                             rows: 110,
                             cols: 80,
                         },
-                        ..crate::runtime::input::tests::ordinary_prompt::support::HostProfile::metadata()
+                        ..crate::runtime::input::tests::ordinary_prompt::support::HostConfig::metadata()
                     },
                     |host| {
                         host.pty.short = Some(1000);
@@ -6983,7 +7012,7 @@ mod tests {
             #[test]
             fn a_stop_inside_a_utf8_scalar_closes_paste_and_remains_uncertain() {
                 let literal = "あいう";
-                with_catalog_host(
+                with_behavior_host(
                     permission_configured(LiteralFraming::BracketedPaste, None),
                     program(literal, true),
                     |host| {
@@ -7006,7 +7035,7 @@ mod tests {
 
             #[test]
             fn a_stop_inside_the_opening_marker_does_not_emit_a_close_marker() {
-                with_catalog_host(
+                with_behavior_host(
                     permission_configured(LiteralFraming::BracketedPaste, None),
                     program(LITERAL, true),
                     |host| {
@@ -7044,7 +7073,7 @@ mod tests {
             fn bracketed_framing_follows_mode_changes_before_the_first_write() {
                 let cases = [("enable paste", true), ("disable paste", false)];
                 for (name, enabled) in cases {
-                    with_catalog_host(
+                    with_behavior_host(
                         configured(LiteralFraming::BracketedPaste, None),
                         program(LITERAL, enabled),
                         |host| {
@@ -7080,7 +7109,7 @@ mod tests {
 
             fn assert_immediate_limit_rejection(kind: storage::InputKind) {
                 for framing in [LiteralFraming::Plain, LiteralFraming::BracketedPaste] {
-                    with_catalog_host(
+                    with_behavior_host(
                         configured(framing, Some(PlainLimitCase::Bytes(1))),
                         encoded(),
                         |host| {
@@ -7132,7 +7161,7 @@ mod tests {
             #[test]
             fn zero_byte_reselection_refuses_with_the_actual_ready_receipt_and_projection() {
                 for kind in [storage::InputKind::Prompt, storage::InputKind::Exec] {
-                    with_catalog_host(
+                    with_behavior_host(
                         configured(
                             LiteralFraming::BracketedPaste,
                             Some(PlainLimitCase::Bytes(1)),
@@ -7197,7 +7226,7 @@ mod tests {
 
             #[test]
             fn queued_prompt_over_the_limit_settles_not_submitted_and_advances() {
-                with_catalog_host(
+                with_behavior_host(
                     permission_configured(LiteralFraming::Plain, Some(PlainLimitCase::Bytes(1))),
                     encoded(),
                     |host| {
@@ -7279,7 +7308,7 @@ mod tests {
 
             #[test]
             fn deferred_head_budget_check_includes_the_verification_window() {
-                with_catalog_host(
+                with_behavior_host(
                     permission_configured(LiteralFraming::Plain, None),
                     encoded(),
                     |host| {
@@ -7334,7 +7363,7 @@ mod tests {
 
             #[test]
             fn a_newly_opened_interaction_without_editor_evidence_leaves_the_submit_unconfirmed() {
-                with_catalog_host(
+                with_behavior_host(
                     permission_configured(LiteralFraming::Plain, None),
                     encoded(),
                     |host| {
@@ -7357,10 +7386,10 @@ mod tests {
                 let mut composer = composer_case();
                 composer.prompt.as_mut().unwrap().submit = b"kl".to_vec();
                 composer.exec = Some(SubmissionCase::default());
-                let catalog = Some(BehaviorOverride::composer(composer));
+                let behavior = Some(BehaviorOverride::composer(composer));
                 let mut bytes = LITERAL.as_bytes().to_vec();
                 bytes.extend_from_slice(b"kl");
-                with_catalog_host(catalog, bytes, |host| {
+                with_behavior_host(behavior, bytes, |host| {
                     start(host, "prompt:short-submit", LITERAL);
                     until_written(host, LITERAL.len());
                     host.pty.short = Some(1);
@@ -7431,7 +7460,7 @@ mod tests {
             #[test]
             fn known_open_paste_write_failure_attempts_close_and_preserves_the_primary_failure() {
                 for close_fails in [false, true] {
-                    with_catalog_host(
+                    with_behavior_host(
                         configured(LiteralFraming::BracketedPaste, None),
                         program(LITERAL, true),
                         |host| {
@@ -7470,7 +7499,7 @@ mod tests {
 
             #[test]
             fn known_open_paste_checkpoint_failure_closes_before_terminal_settlement() {
-                with_catalog_host(
+                with_behavior_host(
                     configured(LiteralFraming::BracketedPaste, None),
                     program(LITERAL, true),
                     |host| {
@@ -7506,7 +7535,7 @@ mod tests {
             #[test]
             fn failed_or_partial_close_stages_record_write_failed() {
                 for failed in [false, true] {
-                    with_catalog_host(
+                    with_behavior_host(
                         permission_configured(LiteralFraming::BracketedPaste, None),
                         program(LITERAL, true),
                         |host| {
@@ -7545,7 +7574,7 @@ mod tests {
 
             #[test]
             fn a_stop_inside_the_closing_marker_closes_paste_and_keeps_short_write_uncertainty() {
-                with_catalog_host(
+                with_behavior_host(
                     permission_configured(LiteralFraming::BracketedPaste, None),
                     program(LITERAL, true),
                     |host| {
@@ -7569,7 +7598,7 @@ mod tests {
 
             #[test]
             fn verified_fifo_advances_past_uncertain_and_holds_the_following_ordinary_head() {
-                with_catalog_host(
+                with_behavior_host(
                     permission_configured(LiteralFraming::Plain, None),
                     program("あxx", false),
                     |host| {
@@ -7611,8 +7640,8 @@ mod tests {
             fn a_nonverified_run_keeps_the_fifo_stopped_behind_an_uncertain_prompt() {
                 let mut behavior = permission_configured(LiteralFraming::Plain, None).unwrap();
                 behavior.composer.as_mut().unwrap().prompt = None;
-                let catalog = Some(behavior);
-                with_catalog_host(catalog, encoded(), |host| {
+                let behavior = Some(behavior);
+                with_behavior_host(behavior, encoded(), |host| {
                     host.confirm_submissions = false;
                     let mut bytes = b"\x1b".to_vec();
                     bytes.extend_from_slice(LITERAL.as_bytes());
@@ -7703,9 +7732,7 @@ mod tests {
                             host.child_output(screen);
                             hold_for(host, crate::runtime::input::PRE_SUBMIT_WINDOW / 2);
                             host.child_output(
-                                crate::coding_agent::test_support::synthetic_composer_echo(
-                                    LITERAL,
-                                ),
+                                crate::coding_agent::test_support::synthetic_composer_echo(LITERAL),
                             );
                             let reply = finish(host, true);
                             assert_eq!(reply.status, SubmissionStatus::Accepted, "{case}");
@@ -7747,7 +7774,7 @@ mod tests {
                         ("the placeholder count", None, true),
                         ("one extra scalar", Some(b"y".as_slice()), false),
                     ] {
-                        with_catalog_host(catalog(), program(&literal, false), |host| {
+                        with_behavior_host(prompt_behavior(), program(&literal, false), |host| {
                             start(host, "prompt:pre-submit-placeholder", &literal);
                             until_written(host, literal.len());
                             if let Some(typed) = typed {
@@ -7819,7 +7846,7 @@ mod tests {
                         } else {
                             (encoded(), LITERAL.len())
                         };
-                        with_catalog_host(both.clone(), program, |host| {
+                        with_behavior_host(both.clone(), program, |host| {
                             host.confirm_submissions = false;
                             let first = if exec {
                                 host.submit_request(
@@ -7887,7 +7914,7 @@ mod tests {
                 }
             }
 
-            pub(super) fn permission_catalog() -> Option<BehaviorOverride> {
+            pub(super) fn inspection_behavior() -> Option<BehaviorOverride> {
                 Some(permission_behavior(PermissionScenario::Inspection))
             }
 
@@ -7922,7 +7949,7 @@ mod tests {
             #[test]
             fn staged_fallback_without_an_operation_plan_escapes_settles_types_settles_and_enters()
             {
-                with_catalog_host(catalog(), fallback_program(b"! "), |host| {
+                with_behavior_host(prompt_behavior(), fallback_program(b"! "), |host| {
                     let reply = settle(
                         host,
                         host.submit_request("exec:fallback", storage::InputKind::Exec, LITERAL),
@@ -8183,12 +8210,10 @@ mod tests {
                 }
 
                 fn candidate_form(host: &mut Host) {
-                    host.show(
-                        crate::coding_agent::test_support::inspection_fixture_form(
-                            "write candidate.txt",
-                            "synthetic-only",
-                        ),
-                    );
+                    host.show(crate::coding_agent::test_support::inspection_fixture_form(
+                        "write candidate.txt",
+                        "synthetic-only",
+                    ));
                     assert_eq!(
                         host.controller.health(&host.writer).eligibility,
                         InputEligibility::Hold(GateReason::Candidate)
@@ -8196,10 +8221,10 @@ mod tests {
                 }
 
                 fn with_interaction_host(body: impl FnOnce(&mut Host)) {
-                    with_profile_host(
-                        permission_catalog(),
+                    with_host_config(
+                        inspection_behavior(),
                         encoded(),
-                        HostProfile::metadata(),
+                        HostConfig::metadata(),
                         body,
                     );
                 }
@@ -8442,7 +8467,7 @@ mod tests {
             use crate::broker::runtime::DeliveryProjection;
             use crate::broker::runtime::DeliveryStatus;
             use crate::pane_lock::PaneLock;
-            use crate::runtime::input::tests::ordinary_prompt::staged_delivery::permission_catalog;
+            use crate::runtime::input::tests::ordinary_prompt::staged_delivery::inspection_behavior;
             use crate::runtime::input::tests::ordinary_prompt::*;
 
             pub(super) fn form(host: &mut Host) {
@@ -8454,10 +8479,10 @@ mod tests {
             }
 
             pub(super) fn with_permission_host(until: Duration, body: impl FnOnce(&mut Host)) {
-                with_profile_host_until(
-                    permission_catalog(),
+                with_host_config_until(
+                    inspection_behavior(),
                     encoded(),
-                    HostProfile::metadata(),
+                    HostConfig::metadata(),
                     Instant::now() + until,
                     body,
                 );
@@ -8469,12 +8494,12 @@ mod tests {
                 until: Duration,
                 body: impl FnOnce(&mut Host),
             ) {
-                with_profile_host_until(
-                    permission_catalog(),
+                with_host_config_until(
+                    inspection_behavior(),
                     encoded(),
-                    HostProfile {
+                    HostConfig {
                         clock_lead: Duration::ZERO,
-                        ..HostProfile::metadata()
+                        ..HostConfig::metadata()
                     },
                     Instant::now() + until,
                     body,
@@ -8650,12 +8675,10 @@ mod tests {
             #[test]
             fn queue_drains_after_a_candidate_clears() {
                 with_permission_host(Duration::from_secs(8), |host| {
-                    host.show(
-                        crate::coding_agent::test_support::inspection_fixture_form(
-                            "write candidate.txt",
-                            "synthetic-only",
-                        ),
-                    );
+                    host.show(crate::coding_agent::test_support::inspection_fixture_form(
+                        "write candidate.txt",
+                        "synthetic-only",
+                    ));
                     assert_eq!(
                         host.controller.health(&host.writer).eligibility,
                         InputEligibility::Hold(GateReason::Candidate)
@@ -9854,11 +9877,14 @@ mod tests {
                 Some(BehaviorOverride::composer(composer))
             }
 
-            fn with_geometry_host(catalog: Option<BehaviorOverride>, body: impl FnOnce(&mut Host)) {
-                with_profile_host_until(
-                    catalog,
+            fn with_geometry_host(
+                behavior: Option<BehaviorOverride>,
+                body: impl FnOnce(&mut Host),
+            ) {
+                with_host_config_until(
+                    behavior,
                     encoded(),
-                    HostProfile::metadata(),
+                    HostConfig::metadata(),
                     Instant::now() + Duration::from_secs(60),
                     |host| {
                         host.coordinator.set_stall_bound(STALL_BOUND);
@@ -9892,7 +9918,7 @@ mod tests {
                     ),
                     (
                         "an unmatched screen at the minimum",
-                        catalog,
+                        prompt_behavior,
                         UNRELATED,
                         InputEligibility::Hold(GateReason::Unknown),
                     ),
@@ -9909,8 +9935,8 @@ mod tests {
                         InputEligibility::Hold(GateReason::Unknown),
                     ),
                 ];
-                for (name, catalog, screen, eligibility) in cases {
-                    with_geometry_host(catalog(), |host| {
+                for (name, make_behavior, screen, eligibility) in cases {
+                    with_geometry_host(make_behavior(), |host| {
                         host.show(screen.to_vec());
                         assert_eq!(host.controller.status().eligibility, eligibility, "{name}");
                     });
@@ -9951,7 +9977,7 @@ mod tests {
 
             #[test]
             fn a_prompt_in_an_unsupported_layout_queues_as_composer_busy() {
-                with_geometry_host(catalog(), |host| {
+                with_geometry_host(prompt_behavior(), |host| {
                     host.show(UNRELATED.to_vec());
                     let id = queued(host, host.request("prompt:unselectable"), "composer_busy");
                     hold_turns(host);
@@ -9970,11 +9996,11 @@ mod tests {
 
             const DRAFT: &[u8] = b"\x1b[2J\x1b[23;1HSynthetic draft\r\nDraft end";
 
-            pub(super) fn busy_catalog() -> Option<BehaviorOverride> {
-                catalog()
+            pub(super) fn busy_behavior() -> Option<BehaviorOverride> {
+                prompt_behavior()
             }
 
-            fn permission_busy_catalog() -> Option<BehaviorOverride> {
+            fn inspection_busy_behavior() -> Option<BehaviorOverride> {
                 Some(permission_behavior(PermissionScenario::Inspection))
             }
 
@@ -9996,14 +10022,14 @@ mod tests {
 
             /// A host whose deadline only bounds a hang, so suite load cannot fail a delivery.
             pub(super) fn with_busy_host(
-                catalog: Option<BehaviorOverride>,
+                behavior: Option<BehaviorOverride>,
                 expected_program: Vec<u8>,
                 body: impl FnOnce(&mut Host),
             ) {
-                with_profile_host_until(
-                    catalog,
+                with_host_config_until(
+                    behavior,
                     expected_program,
-                    HostProfile::metadata(),
+                    HostConfig::metadata(),
                     Instant::now() + Duration::from_secs(60),
                     body,
                 );
@@ -10019,7 +10045,7 @@ mod tests {
             #[test]
             fn composer_busy_queues_with_zero_bytes_and_drains_by_profile_when_the_composer_empties()
              {
-                with_busy_host(busy_catalog(), encoded(), |host| {
+                with_busy_host(busy_behavior(), encoded(), |host| {
                     host.show(DRAFT.to_vec());
                     assert!(matches!(
                         host.controller.health(&host.writer).eligibility,
@@ -10039,18 +10065,18 @@ mod tests {
                 );
                 let cases: [Case; 2] = [
                     (
-                        crate::runtime::input::tests::ordinary_prompt::staged_delivery::permission_catalog,
+                        crate::runtime::input::tests::ordinary_prompt::staged_delivery::inspection_behavior,
                         crate::runtime::input::tests::ordinary_prompt::deferred_queue::form,
                         "interaction_open",
                     ),
                     (
-                        busy_catalog,
+                        busy_behavior,
                         |host| host.show(DRAFT.to_vec()),
                         "composer_busy",
                     ),
                 ];
-                for (catalog, block, reason) in cases {
-                    with_busy_host(catalog(), encoded(), |host| {
+                for (make_behavior, block, reason) in cases {
+                    with_busy_host(make_behavior(), encoded(), |host| {
                         let key = "prompt:blocked-after-selection";
                         let request = host.request(key);
                         assert!(
@@ -10080,7 +10106,7 @@ mod tests {
 
             #[test]
             fn composer_busy_does_not_hold_a_working_member_whose_composer_row_is_empty() {
-                with_busy_host(catalog(), encoded(), |host| {
+                with_busy_host(prompt_behavior(), encoded(), |host| {
                     host.show(
                         b"\x1b[2J\x1b[21;1HWorking\x1b[23;1HSynthetic state\r\nState end".to_vec(),
                     );
@@ -10122,10 +10148,10 @@ mod tests {
             #[test]
             fn composer_busy_requeues_a_started_deferred_attempt_with_zero_bytes_before_its_first_stage()
              {
-                with_profile_host_until(
-                    permission_busy_catalog(),
+                with_host_config_until(
+                    inspection_busy_behavior(),
                     encoded(),
-                    HostProfile::metadata(),
+                    HostConfig::metadata(),
                     Instant::now() + Duration::from_secs(60),
                     |host| {
                         crate::runtime::input::tests::ordinary_prompt::deferred_queue::form(host);
@@ -10181,7 +10207,7 @@ mod tests {
             #[test]
             fn composer_busy_requeued_immediate_input_keeps_its_place_ahead_of_later_queued_input()
             {
-                with_busy_host(busy_catalog(), encoded(), |host| {
+                with_busy_host(busy_behavior(), encoded(), |host| {
                     let first = host.request("prompt:first");
                     assert!(
                         host.handle(first).unwrap().is_none(),
@@ -10525,14 +10551,14 @@ mod tests {
 
             /// Input services whose token source refuses use, naming `purpose` in the panic.
             pub(in crate::runtime::input) fn services(
-                catalog: Option<BehaviorOverride>,
+                behavior: Option<BehaviorOverride>,
                 hooks: Arc<dyn InputHooks>,
                 stage_settle: Duration,
                 purpose: &'static str,
                 clock: &Arc<TestClock>,
             ) -> InputServices {
                 InputServices {
-                    behavior: catalog,
+                    behavior,
                     token_source: Box::new(PanicTokens(purpose)),
                     clock: clock.clone(),
                     hooks,
@@ -10560,7 +10586,7 @@ mod tests {
                 }
             }
 
-            pub(super) fn catalog() -> Option<BehaviorOverride> {
+            pub(super) fn prompt_behavior() -> Option<BehaviorOverride> {
                 Some(BehaviorOverride::composer(composer_case()))
             }
 
@@ -10605,7 +10631,7 @@ mod tests {
                     .unwrap()
             }
 
-            pub(in crate::runtime::input) struct HostProfile<'a> {
+            pub(in crate::runtime::input) struct HostConfig<'a> {
                 pub(crate) backend: crate::coding_agent::CodingAgent,
                 pub(crate) native_version: Option<&'a str>,
                 pub(crate) size: TerminalSize,
@@ -10617,7 +10643,7 @@ mod tests {
             }
             pub(in crate::runtime::input) const TEST_STAGE_SETTLE: Duration =
                 Duration::from_millis(50);
-            impl HostProfile<'_> {
+            impl HostConfig<'_> {
                 pub(crate) fn metadata() -> Self {
                     Self {
                         backend: crate::coding_agent::CodingAgent::Codex,
@@ -10899,7 +10925,7 @@ mod tests {
 
             impl RunnerFixture {
                 pub(in crate::runtime::input) fn new(
-                    catalog: Option<&BehaviorOverride>,
+                    behavior: Option<&BehaviorOverride>,
                     selection: Option<RunSelection>,
                     size: TerminalSize,
                     limits: TransportLimits,
@@ -10909,7 +10935,7 @@ mod tests {
                     let mut writer_fixture = WriterFixture::new();
                     let fixture = &mut writer_fixture.fixture;
                     if let Some(selection) = selection {
-                        let coverage = catalog.map_or_else(
+                        let coverage = behavior.map_or_else(
                             || selection.backend.detection_coverage(),
                             BehaviorOverride::detection_coverage,
                         );
@@ -10926,7 +10952,8 @@ mod tests {
                     let budget = until.saturating_duration_since(Instant::now());
                     let clock = Arc::new(TestClock::starting_at(Instant::now() + clock_lead));
                     let until = clock.now() + budget;
-                    let mut controller = ObservationController::new(&fixture.run, catalog).unwrap();
+                    let mut controller =
+                        ObservationController::new(&fixture.run, behavior).unwrap();
                     let mut writer = EventWriter::start_with_hooks(
                         format!("sqlite:///{}", writer_fixture.fixture.conn.path().unwrap()),
                         writer_fixture.fixture.run.clone(),
@@ -10947,7 +10974,7 @@ mod tests {
                     fixture.run = storage::get_run(&fixture.conn, fixture.run.run_id).unwrap();
                     assert_eq!(fixture.run.status, storage::RunStatus::Running);
                     let mut transport = Transport::new(size, limits, clock.clone()).unwrap();
-                    InputCoordinator::configure_transport(catalog, &fixture.run, &mut transport)
+                    InputCoordinator::configure_transport(behavior, &fixture.run, &mut transport)
                         .unwrap();
                     controller
                         .started(&fixture.run, &transport.snapshot(), &writer, clock.as_ref())
@@ -11035,50 +11062,47 @@ mod tests {
                     Self::until(Instant::now() + Duration::from_secs(5))
                 }
                 fn until(until: Instant) -> Self {
-                    Self::build(catalog, encoded(), HostProfile::metadata(), until)
+                    Self::build(prompt_behavior, encoded(), HostConfig::metadata(), until)
                 }
-                fn with_catalog(
-                    catalog: Option<BehaviorOverride>,
+                fn with_behavior(
+                    behavior: Option<BehaviorOverride>,
                     expected_program: Vec<u8>,
-                    profile: HostProfile,
+                    config: HostConfig,
                 ) -> Self {
                     Self::build(
-                        || catalog,
+                        || behavior,
                         expected_program,
-                        profile,
+                        config,
                         Instant::now() + Duration::from_secs(5),
                     )
                 }
                 fn build(
-                    catalog: impl FnOnce() -> Option<BehaviorOverride>,
+                    build_behavior: impl FnOnce() -> Option<BehaviorOverride>,
                     expected_program: Vec<u8>,
-                    profile: HostProfile,
+                    config: HostConfig,
                     until: Instant,
                 ) -> Self {
                     assert!(
                         Instant::now() < until,
                         "original fixture construction deadline"
                     );
-                    let HostProfile {
+                    let HostConfig {
                         backend,
                         native_version,
                         size,
                         screen,
                         stage_settle,
                         clock_lead,
-                    } = profile;
-                    let catalog = catalog();
+                    } = config;
+                    let behavior = build_behavior();
                     let painter = if screen == SCREEN {
-                        Some(
-                            crate::coding_agent::test_support::synthetic_composer_painter(
-                            ),
-                        )
+                        Some(crate::coding_agent::test_support::synthetic_composer_painter())
                     } else {
-                        crate::coding_agent::catalog::test_support::native_composer_painter(
+                        crate::coding_agent::terminal::test_support::native_composer_painter(
                             backend, size, &screen,
                         )
                     };
-                    let composer_selected = catalog.as_ref().map_or_else(
+                    let composer_selected = behavior.as_ref().map_or_else(
                         || backend.composer_minimum().is_some(),
                         |behavior| behavior.composer.is_some(),
                     );
@@ -11092,7 +11116,7 @@ mod tests {
                         clock,
                         until,
                     } = RunnerFixture::new(
-                        catalog.as_ref(),
+                        behavior.as_ref(),
                         Some(RunSelection {
                             backend,
                             native_version,
@@ -11119,7 +11143,7 @@ mod tests {
                         &fixture.run,
                         lock,
                         services(
-                            catalog,
+                            behavior,
                             hooks.clone(),
                             stage_settle,
                             "ordinary Prompt",
@@ -11445,30 +11469,33 @@ mod tests {
             ) {
                 with_owned_host(Host::until(until), body);
             }
-            pub(in crate::runtime::input) fn with_catalog_host(
-                catalog: Option<BehaviorOverride>,
+            pub(in crate::runtime::input) fn with_behavior_host(
+                behavior: Option<BehaviorOverride>,
                 expected_program: Vec<u8>,
                 body: impl FnOnce(&mut Host),
             ) {
-                with_profile_host(catalog, expected_program, HostProfile::metadata(), body);
+                with_host_config(behavior, expected_program, HostConfig::metadata(), body);
             }
-            pub(in crate::runtime::input) fn with_profile_host(
-                catalog: Option<BehaviorOverride>,
+            pub(in crate::runtime::input) fn with_host_config(
+                behavior: Option<BehaviorOverride>,
                 expected_program: Vec<u8>,
-                profile: HostProfile,
+                config: HostConfig,
                 body: impl FnOnce(&mut Host),
             ) {
-                with_owned_host(Host::with_catalog(catalog, expected_program, profile), body);
+                with_owned_host(
+                    Host::with_behavior(behavior, expected_program, config),
+                    body,
+                );
             }
-            pub(in crate::runtime::input) fn with_profile_host_until(
-                catalog: Option<BehaviorOverride>,
+            pub(in crate::runtime::input) fn with_host_config_until(
+                behavior: Option<BehaviorOverride>,
                 expected_program: Vec<u8>,
-                profile: HostProfile,
+                config: HostConfig,
                 until: Instant,
                 body: impl FnOnce(&mut Host),
             ) {
                 with_owned_host(
-                    Host::build(|| catalog, expected_program, profile, until),
+                    Host::build(|| behavior, expected_program, config, until),
                     body,
                 );
             }
@@ -11485,16 +11512,16 @@ mod tests {
         use crate::broker::runtime::Coverage;
         use crate::broker::runtime::InteractionClass;
         use crate::broker::runtime::PermissionDecision;
-        use crate::coding_agent::test_support::inspection_fixture_form;
         pub(super) use crate::coding_agent::detector::test_support::native_fixture_bytes;
         use crate::coding_agent::test_support::PermissionScenario;
+        use crate::coding_agent::test_support::inspection_fixture_form;
         use crate::runtime::PermissionInspectInput;
         use crate::runtime::PermissionInspection;
         use crate::runtime::RuntimePaths;
         use crate::runtime::input::tests::ordinary_prompt::support::Host;
-        use crate::runtime::input::tests::ordinary_prompt::support::HostProfile;
+        use crate::runtime::input::tests::ordinary_prompt::support::HostConfig;
         use crate::runtime::input::tests::ordinary_prompt::support::permission_behavior;
-        use crate::runtime::input::tests::ordinary_prompt::support::with_profile_host;
+        use crate::runtime::input::tests::ordinary_prompt::support::with_host_config;
         use crate::runtime::input::*;
         use crate::time::Clock as _;
         use rusqlite::OptionalExtension;
@@ -11541,18 +11568,18 @@ mod tests {
         pub(super) fn with_inspection(
             body: impl FnOnce(&mut Host, Arc<AtomicUsize>, Arc<AtomicBool>),
         ) {
-            with_definition(
+            with_permission_scenario(
                 PermissionScenario::Inspection,
                 b"unused-program~".to_vec(),
                 body,
             );
         }
-        pub(super) fn with_definition(
+        pub(super) fn with_permission_scenario(
             permission: PermissionScenario,
             expected_program: Vec<u8>,
             body: impl FnOnce(&mut Host, Arc<AtomicUsize>, Arc<AtomicBool>),
         ) {
-            with_definition_profile(permission, expected_program, HostProfile::metadata(), body);
+            with_permission_host_config(permission, expected_program, HostConfig::metadata(), body);
         }
 
         pub(super) fn with_claude_inspection(
@@ -11566,10 +11593,10 @@ mod tests {
             idle_fixture: &str,
             body: impl FnOnce(&mut Host, Arc<AtomicUsize>, Arc<AtomicBool>),
         ) {
-            with_profile_host(
+            with_host_config(
                 None,
                 b"unused-program~".to_vec(),
-                HostProfile {
+                HostConfig {
                     backend: crate::coding_agent::CodingAgent::Claude,
                     native_version: Some(native_version),
                     size: crate::runtime::TerminalSize {
@@ -11579,7 +11606,7 @@ mod tests {
                     screen: native_fixture_bytes(
                         &crate::coding_agent::detector::test_support::bundled_screen(idle_fixture),
                     ),
-                    ..HostProfile::metadata()
+                    ..HostConfig::metadata()
                 },
                 |h| with_counted_tokens(h, body),
             );
@@ -11594,15 +11621,15 @@ mod tests {
                 rows: 36,
                 cols: 120,
             };
-            with_profile_host(
+            with_host_config(
                 None,
                 b"\r".to_vec(),
-                HostProfile {
+                HostConfig {
                     backend: crate::coding_agent::CodingAgent::Opencode,
                     native_version: Some("2.1.4"),
                     size,
                     screen: opencode_verification_screen_with_width(size.cols, &[""], 3),
-                    ..HostProfile::metadata()
+                    ..HostConfig::metadata()
                 },
                 |h| with_counted_tokens(h, body),
             );
@@ -11621,16 +11648,16 @@ mod tests {
             body(h, calls, fail);
         }
 
-        fn with_definition_profile(
+        fn with_permission_host_config(
             permission: PermissionScenario,
             expected_program: Vec<u8>,
-            profile: HostProfile,
+            config: HostConfig,
             body: impl FnOnce(&mut Host, Arc<AtomicUsize>, Arc<AtomicBool>),
         ) {
-            with_profile_host(
+            with_host_config(
                 Some(permission_behavior(permission)),
                 expected_program,
-                profile,
+                config,
                 |h| with_counted_tokens(h, body),
             );
         }
@@ -11713,12 +11740,12 @@ mod tests {
 
         #[test]
         fn a_run_without_a_recorded_native_version_gets_a_tested_permission_answer() {
-            with_definition_profile(
+            with_permission_host_config(
                 PermissionScenario::Inspection,
                 b"unused-program~".to_vec(),
-                HostProfile {
+                HostConfig {
                     native_version: None,
-                    ..HostProfile::metadata()
+                    ..HostConfig::metadata()
                 },
                 |h, calls, _| {
                     assert_eq!(h.fixture.run.native_version, None);
@@ -12146,7 +12173,7 @@ mod tests {
     }
     mod permission_response_contracts {
         use crate::broker::runtime::PermissionDecision;
-        use crate::coding_agent::catalog::AnswerKey;
+        use crate::coding_agent::terminal::AnswerKey;
         use crate::coding_agent::test_support::PermissionScenario;
         use crate::runtime::PermissionInspection;
         use crate::runtime::PermissionRespondInput;
@@ -12164,8 +12191,8 @@ mod tests {
         use crate::runtime::input::tests::permission_inspection_contracts::stable_form;
         use crate::runtime::input::tests::permission_inspection_contracts::with_claude_host;
         use crate::runtime::input::tests::permission_inspection_contracts::with_claude_inspection;
-        use crate::runtime::input::tests::permission_inspection_contracts::with_definition;
         use crate::runtime::input::tests::permission_inspection_contracts::with_inspection;
+        use crate::runtime::input::tests::permission_inspection_contracts::with_permission_scenario;
         use crate::runtime::input::*;
         use crate::time::Clock as _;
         use std::sync::atomic::Ordering;
@@ -12725,7 +12752,7 @@ mod tests {
         #[test]
         fn permission_response_positive_short_later_stage_keeps_cumulative_uncertainty_without_tail()
          {
-            with_definition(
+            with_permission_scenario(
                 PermissionScenario::InspectionShortFinal,
                 b"ok".to_vec(),
                 |h, _, _| {
@@ -12903,9 +12930,11 @@ mod tests {
             use crate::runtime::input::tests::permission_response_contracts::*;
 
             fn with_question(program: &[u8], body: impl FnOnce(&mut Host)) {
-                with_definition(PermissionScenario::Question, program.to_vec(), |h, _, _| {
-                    body(h)
-                });
+                with_permission_scenario(
+                    PermissionScenario::Question,
+                    program.to_vec(),
+                    |h, _, _| body(h),
+                );
             }
 
             fn question(h: &mut Host, focused: &[&str]) -> (i64, i64, i64, i64) {
@@ -12951,7 +12980,7 @@ mod tests {
 
             #[test]
             fn question_with_one_tested_plan_names_its_answer_rule() {
-                with_definition(
+                with_permission_scenario(
                     PermissionScenario::QuestionDeclineOnly,
                     b"\x0e\r".to_vec(),
                     |h, _, _| {
@@ -13183,9 +13212,11 @@ mod tests {
             type Outcome = std::result::Result<Option<PermissionResponseResult>, InputFailure>;
 
             fn with_gated(body: impl FnOnce(&mut Host, Arc<AtomicUsize>)) {
-                with_definition(PermissionScenario::Gated, b"\r".to_vec(), |h, calls, _| {
-                    body(h, calls)
-                });
+                with_permission_scenario(
+                    PermissionScenario::Gated,
+                    b"\r".to_vec(),
+                    |h, calls, _| body(h, calls),
+                );
             }
 
             fn gated_form(h: &mut Host, focus: &str) -> (i64, i64, i64, i64) {

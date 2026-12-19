@@ -1,6 +1,6 @@
 use super::{PtyIo, Result, ScreenSnapshot, Transport, ensure, error, io_error, nap_until};
-use crate::coding_agent::catalog::LiteralFraming;
 use crate::coding_agent::detector::NotificationText;
+use crate::coding_agent::terminal::LiteralFraming;
 use cafleet_terminal::input::{PASTE_END, PASTE_START};
 use std::sync::Arc;
 use std::time::{Duration, Instant};

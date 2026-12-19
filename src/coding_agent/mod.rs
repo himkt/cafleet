@@ -1,4 +1,3 @@
-pub(crate) mod catalog;
 mod claude;
 mod codex;
 pub(crate) mod detector;
@@ -7,20 +6,20 @@ pub(crate) mod geometry;
 mod native_match;
 mod native_plan;
 mod opencode;
+pub(crate) mod terminal;
 
 use crate::broker::runtime::Coverage;
 use crate::broker::runtime::ModeSource;
-pub(crate) use crate::coding_agent::catalog::AnswerPlan;
-pub(crate) use crate::coding_agent::catalog::AnswerStage;
-pub(crate) use crate::coding_agent::catalog::ComposerOperation;
-pub(crate) use crate::coding_agent::catalog::ProfileCatalog;
-pub(crate) use crate::coding_agent::catalog::StageGate;
 pub(crate) use crate::coding_agent::detector::AnswerMatch;
 pub(crate) use crate::coding_agent::detector::Detector;
 pub(crate) use crate::coding_agent::detector::MatchEvidence;
 pub(crate) use crate::coding_agent::detector::ObservationKind;
 pub(crate) use crate::coding_agent::detector::ScreenObservation;
 pub(crate) use crate::coding_agent::detector::SemanticFingerprint;
+pub(crate) use crate::coding_agent::terminal::AnswerPlan;
+pub(crate) use crate::coding_agent::terminal::AnswerStage;
+pub(crate) use crate::coding_agent::terminal::ComposerOperation;
+pub(crate) use crate::coding_agent::terminal::StageGate;
 use crate::config::EnvLookup;
 use crate::error::CafleetError;
 use clap::ValueEnum;
@@ -474,9 +473,8 @@ pub(crate) struct NativeLaunchIdentity {
 pub(crate) fn native_launch_identity(
     backend: CodingAgent,
     probe: Result<String, CafleetError>,
-    catalog: &ProfileCatalog,
 ) -> NativeLaunchIdentity {
-    let coverage = catalog.detection_coverage(backend);
+    let coverage = backend.detection_coverage();
     match probe {
         Ok(version) => NativeLaunchIdentity {
             native_version: Some(version),
@@ -582,12 +580,12 @@ pub(crate) mod test_support {
     use super::native_match::{Bounds, FocusStyle, NativeMatch, ScreenLines, native_pattern};
     use super::{CodingAgent, ComposerOperation, native_plan};
     use crate::broker::runtime::{Coverage, InteractionClass, PermissionDecision};
-    use crate::coding_agent::catalog::{
+    use crate::coding_agent::detector::ObservationKind;
+    use crate::coding_agent::geometry::{ComposerGeometry, ReservedRows, TextWindow};
+    use crate::coding_agent::terminal::{
         AnswerKey, AnswerPlan, ChoiceScope, ComposerPlan, CursorRule, LiteralFraming,
         ScreenSelector, StageGate, TextWrap,
     };
-    use crate::coding_agent::detector::ObservationKind;
-    use crate::coding_agent::geometry::{ComposerGeometry, ReservedRows, TextWindow};
     use crate::runtime::ScreenSnapshot;
 
     pub(crate) const SYNTHETIC_VERSION: &str = "0.0.1-synthetic";

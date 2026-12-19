@@ -1,12 +1,9 @@
 use super::CodingAgent;
-use super::catalog::{
-    AnswerKey, AnswerPlan, ChoiceScope, ComposerOperation, ComposerPlan,
-    ComposerTextSpec, CursorRule, DirectorComposerLocator, DirectorPty, LiteralFraming,
-    ScreenSelector, StageGate, SuggestionStyle, TextWrap,
-};
+#[cfg(test)]
+use super::detector::typed_row;
 use super::detector::{
     ComposerLayout, ComposerSource, DirectorEditor, DirectorRows, NativeEditor, ObservationKind,
-    ScreenRegion, prompt_mode, typed_row,
+    ScreenRegion, prompt_mode,
 };
 use super::geometry::{ComposerGeometry, ReservedRows, TextWindow};
 use super::native_match::{
@@ -14,6 +11,11 @@ use super::native_match::{
     region_capture,
 };
 use super::native_plan::{answer, decision_answers, scalars, submission};
+use super::terminal::{
+    AnswerKey, AnswerPlan, ChoiceScope, ComposerOperation, ComposerPlan, ComposerTextSpec,
+    CursorRule, DirectorComposerLocator, DirectorPty, LiteralFraming, ScreenSelector, StageGate,
+    SuggestionStyle, TextWrap,
+};
 use crate::broker::runtime::InteractionClass;
 use crate::error::Result;
 use crate::runtime::ScreenSnapshot;
@@ -209,8 +211,6 @@ impl DirectorRows<'_> {
             .is_some_and(|(at, _)| self.has_foreground(row, &text[..at], HINT, secondary))
     }
 
-    /// The single foreground shared by every cell of `text`, when it is a theme colour.
-
     pub(super) fn claude_competing_prompt(&self, edit: ScreenRegion, clipped: bool) -> bool {
         let opening = edit.top - u16::from(clipped);
         self.range().any(|row| {
@@ -330,6 +330,7 @@ pub(super) fn empty_matches(screen: &ScreenSnapshot) -> Result<Vec<NativeMatch>>
     Ok(idle.into_iter().chain(suggestion).collect())
 }
 
+#[cfg(test)]
 pub(super) fn draft_match(screen: &ScreenSnapshot) -> Result<Option<NativeMatch>> {
     let lines = ScreenLines::new(screen, None)?;
     let mut matched = lines.composer(

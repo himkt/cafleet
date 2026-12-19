@@ -1,7 +1,7 @@
 # Move terminal behavior into the coding agent backends
 
 **Status**: In Progress
-**Progress**: 4/9 tasks complete
+**Progress**: 7/9 tasks complete
 **Last Updated**: 2026-12-19
 
 ## Overview
@@ -12,7 +12,7 @@ Each backend has one embedded profile, and Rust already identifies its native ed
 
 - [ ] Every registered backend implements its terminal behavior directly in Rust. The ordinary release build excludes native recordings from its inputs and executable when the screen tree is present, and a clean release build succeeds with the tree absent.
 - [x] Every screen in the migration baseline replays with its original expected results. Every existing citation and native measurement passes against the new implementation.
-- [ ] The same terminal traces yield the same input bytes, timing decisions, events and receipts. Existing databases and clients continue to use `method=profile`.
+- [x] The same terminal traces yield the same input bytes, timing decisions, events and receipts. Existing databases and clients continue to use `method=profile`.
 - [x] A reimplementer can determine each backend's behavior from the release specification and assets without consulting Rust.
 
 ---
@@ -69,14 +69,14 @@ Reject duplicate JSON keys, duplicate screen IDs across files, wrong backend ide
 
 ### Step 2: Port behavior with parity checks
 
-- [x] Separate shared answer, editor and submission types from [catalog.rs](../../src/coding_agent/catalog.rs). Add inline conformance validation and run it against the baseline implementation. Delete a required `answer/<answer_rule_id>` citation from the test input while leaving all its screens present, and assert that validation reports the missing subject. <!-- completed: 2026-12-19T12:31 -->
+- [x] Separate shared answer, editor and submission types into [terminal.rs](../../src/coding_agent/terminal.rs). Add inline conformance validation and run it against the baseline implementation. Delete a required `answer/<answer_rule_id>` citation from the test input while leaving all its screens present, and assert that validation reports the missing subject. <!-- completed: 2026-12-19T12:31 -->
 - [x] Port one backend at a time. Compare both paths over all its captures and synthetic boundary cases, including conflict resolution, missing capabilities, exact versions, paste limits, focus changes, altered footers and resized drafts. Compare plans and staged bytes in addition to screen observations. Resolve differences before switching callers. <!-- completed: 2026-12-19T12:31 -->
 
 ### Step 3: Switch callers and remove the catalog
 
-- [ ] Route launch, placement, observation, recovery, input, preview and Director registration through the typed entry points. Remove catalog arguments, clones and stored references. <!-- completed: -->
-- [ ] Replace synthetic JSON mutation with typed test builders. Pass named scenarios and typed parameters through the re-executed runner tests in `service.rs` and `input_client.rs`. Preserve capture provenance and fault injection. <!-- completed: -->
-- [ ] Delete `ProfileCatalog`, executable profile assets, schema-only tests, transitional comparisons and unused dependencies. Check references across code, documentation, skills and rules, retaining the public delivery contract. <!-- completed: -->
+- [x] Route launch, placement, observation, recovery, input, preview and Director registration through the typed entry points. Remove catalog arguments, clones and stored references. <!-- completed: 2026-12-19T12:50 -->
+- [x] Replace synthetic JSON mutation with typed test builders. Pass named scenarios and typed parameters through the re-executed runner tests in `service.rs` and `input_client.rs`. Preserve capture provenance and fault injection. <!-- completed: 2026-12-19T12:50 -->
+- [x] Delete `ProfileCatalog`, executable profile assets, schema-only tests, transitional comparisons and unused dependencies. Check references across code, documentation, skills and rules, retaining the public delivery contract. <!-- completed: 2026-12-19T12:50 -->
 
 ### Step 4: Verify the release
 
@@ -90,3 +90,5 @@ At `1111a8723091f48fbd1b7bcf97fe0ba34867f869`, `mise //:build` produced a 14,926
 The baseline rerun with `mise //:test -- -- --test-threads=4` passed 1,604 tests with 13 ignored subprocess entry points. The release specification covers every migrated observation and answer ID. The executable database schema is unchanged.
 
 The migration's nine `native_conformance` tests passed before and after moving editor boundaries into the backend modules. They compared the original and Rust detectors over every recording, modified terminal frames and the version and payload boundaries. The missing-answer test retained all referenced screens and rejected the missing citation.
+
+The runtime now uses the backend entry points. The registration check with Codex 0.177.3 and a current startup screen left delivery unbound, with zero session rows and zero PTY writes. All 1,438 workspace tests passed with four test threads, with 13 ignored subprocess entry points. The typed tests preserve the public delivery token, explicit input limits and staged writes. The default parallel run also reproduced the baseline pane-lock failure.

@@ -1,7 +1,7 @@
-use super::catalog::{AnswerPlan, ComposerOperation, ComposerPlan, DirectorPty};
 use super::detector::NativeEditor;
 use super::geometry::ComposerGeometry;
 use super::native_match::NativeMatch;
+use super::terminal::{AnswerPlan, ComposerOperation, ComposerPlan, DirectorPty};
 use super::{CodingAgent, claude, codex, opencode};
 use crate::broker::runtime::Coverage;
 use crate::error::Result;
@@ -48,16 +48,6 @@ impl CodingAgent {
         }
     }
 
-    #[cfg(test)]
-    #[allow(
-        dead_code,
-        reason = "Release conformance uses this after the catalog switch"
-    )]
-    pub(super) fn native_geometry_for_rule(self, rule: &str) -> Option<&'static ComposerGeometry> {
-        let editor = self.native_editor();
-        (editor.text_rule == rule).then_some(&editor.geometry)
-    }
-
     pub(super) fn native_editor(self) -> &'static NativeEditor {
         match self {
             Self::Claude => claude::editor(),
@@ -74,6 +64,7 @@ impl CodingAgent {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn native_draft_match(self, screen: &ScreenSnapshot) -> Result<Option<NativeMatch>> {
         match self {
             Self::Claude => claude::draft_match(screen),
@@ -99,10 +90,6 @@ impl CodingAgent {
     }
 
     #[cfg(test)]
-    #[allow(
-        dead_code,
-        reason = "Release conformance uses this after the catalog switch"
-    )]
     pub(crate) fn conformance_answer_plans(self) -> Vec<AnswerPlan> {
         match self {
             Self::Claude => claude::all_answer_plans().collect(),
@@ -112,10 +99,6 @@ impl CodingAgent {
     }
 
     #[cfg(test)]
-    #[allow(
-        dead_code,
-        reason = "Release conformance uses this after the catalog switch"
-    )]
     pub(crate) fn conformance_continuation_rules(self) -> &'static [&'static str] {
         match self {
             Self::Claude | Self::Codex => &[],

@@ -1,11 +1,9 @@
 use crate::broker::stored_enum;
 use crate::coding_agent::CodingAgent;
-use crate::coding_agent::ProfileCatalog;
 use crate::error::CafleetError;
 use crate::multiplexer::MuxBackend;
 
-/// The slot floor: a member's pane keeps at least this many rows whatever its profile's
-/// minimum, so delivery degrades only after a resize.
+/// The slot floor reserves room for a member even when its editor needs fewer rows.
 pub(crate) const DEFAULT_MIN_ROWS: i64 = 14;
 pub(crate) const MAX_PANES_PER_COLUMN: i64 = 8;
 
@@ -19,16 +17,9 @@ fn pane_chrome_rows(multiplexer: MuxBackend) -> i64 {
     }
 }
 
-/// The rows a member of `backend` takes in a column: the larger of the floor and its profile's
-/// minimum, plus the pane chrome.
-pub(crate) fn slot_rows(
-    catalog: &ProfileCatalog,
-    backend: CodingAgent,
-    multiplexer: MuxBackend,
-) -> i64 {
-    let minimum = catalog
-        .composer_minimum(backend)
-        .map_or(DEFAULT_MIN_ROWS, |(min_rows, _)| i64::from(min_rows));
+/// The larger of the slot floor and measured editor minimum, plus the pane chrome.
+fn slot_rows_for_minimum(minimum: Option<(u16, u16)>, multiplexer: MuxBackend) -> i64 {
+    let minimum = minimum.map_or(DEFAULT_MIN_ROWS, |(min_rows, _)| i64::from(min_rows));
     DEFAULT_MIN_ROWS.max(minimum) + pane_chrome_rows(multiplexer)
 }
 
@@ -71,15 +62,18 @@ pub(crate) fn fleet_window_name(fleet_id: i64, ordinal: i64) -> String {
 fn admits(
     height: i64,
     members: &[ColumnMember],
-    catalog: &ProfileCatalog,
+    minimum: &impl Fn(CodingAgent) -> Option<(u16, u16)>,
     creating: CodingAgent,
     multiplexer: MuxBackend,
 ) -> bool {
     let count = i64::try_from(members.len()).expect("a column's member count fits i64") + 1;
     let largest = members
         .iter()
-        .map(|member| slot_rows(catalog, member.backend, multiplexer))
-        .chain(std::iter::once(slot_rows(catalog, creating, multiplexer)))
+        .map(|member| slot_rows_for_minimum(minimum(member.backend), multiplexer))
+        .chain(std::iter::once(slot_rows_for_minimum(
+            minimum(creating),
+            multiplexer,
+        )))
         .max()
         .expect("the creating member has a slot");
     count <= MAX_PANES_PER_COLUMN && height.div_euclid(count) >= largest
@@ -92,9 +86,26 @@ thread_local! {
 
 pub(crate) fn choose_slot(
     fleet_id: i64,
+    windows: impl Iterator<Item = Result<WindowOccupancy, CafleetError>>,
+    last_window_ordinal: i64,
+    creating: CodingAgent,
+    multiplexer: MuxBackend,
+) -> Result<SlotChoice, CafleetError> {
+    choose_slot_with_minimum(
+        fleet_id,
+        windows,
+        last_window_ordinal,
+        CodingAgent::composer_minimum,
+        creating,
+        multiplexer,
+    )
+}
+
+fn choose_slot_with_minimum(
+    fleet_id: i64,
     mut windows: impl Iterator<Item = Result<WindowOccupancy, CafleetError>>,
     last_window_ordinal: i64,
-    catalog: &ProfileCatalog,
+    minimum: impl Fn(CodingAgent) -> Option<(u16, u16)>,
     creating: CodingAgent,
     multiplexer: MuxBackend,
 ) -> Result<SlotChoice, CafleetError> {
@@ -110,7 +121,7 @@ pub(crate) fn choose_slot(
         SLOT_EVALUATIONS.with(|count| count.set(count.get() + 1));
         let fits = |members: &[ColumnMember]| {
             (window.ordinal > 0 && members.is_empty())
-                || admits(window.height, members, catalog, creating, multiplexer)
+                || admits(window.height, members, &minimum, creating, multiplexer)
         };
         if window.ordinal > 0 && fits(&window.left) {
             return Ok(SlotChoice::Existing {
@@ -152,7 +163,7 @@ mod tests {
     }
 
     #[test]
-    fn a_slot_is_the_larger_of_the_floor_and_the_profile_minimum_plus_the_pane_chrome() {
+    fn a_slot_is_the_larger_of_the_floor_and_the_backend_minimum_plus_the_pane_chrome() {
         assert_eq!(DEFAULT_MIN_ROWS, 14);
         for (name, min_rows, backend, multiplexer, expected) in [
             (

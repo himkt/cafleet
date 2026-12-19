@@ -10,9 +10,10 @@ use crate::broker::runtime::RuntimeEventKind;
 use crate::broker::stored_enum;
 use crate::coding_agent::AnswerMatch;
 use crate::coding_agent::Detector;
-use crate::coding_agent::ProfileCatalog;
 use crate::coding_agent::detector::ComposerInspection;
 use crate::coding_agent::geometry::LiveComposer;
+#[cfg(test)]
+use crate::coding_agent::test_support::BehaviorOverride;
 use crate::runtime::*;
 use std::time::Duration;
 use std::time::Instant;
@@ -203,7 +204,10 @@ impl ScreenObserver for OrderedObservation<'_> {
     }
 }
 impl ObservationController {
-    pub(crate) fn new(run: &RunRecord, catalog: &ProfileCatalog) -> Result<Self> {
+    pub(crate) fn new(
+        run: &RunRecord,
+        #[cfg(test)] behavior: Option<&BehaviorOverride>,
+    ) -> Result<Self> {
         ensure(
             run.run_id > 0
                 && run.owner_epoch > 0
@@ -218,11 +222,17 @@ impl ObservationController {
         )?;
         let backend = crate::coding_agent::coding_agent(&run.backend)
             .ok_or_else(|| error("unknown observer backend"))?;
-        ensure(
-            catalog.detection_coverage(backend) == run.coverage,
-            "observer coverage mismatch",
-        )?;
-        let detector = Detector::new(catalog, backend, run.native_version.as_deref());
+        let coverage = backend.detection_coverage();
+        #[cfg(test)]
+        let coverage = behavior.map_or(coverage, BehaviorOverride::detection_coverage);
+        ensure(coverage == run.coverage, "observer coverage mismatch")?;
+        let detector = Detector::new(backend, run.native_version.as_deref());
+        #[cfg(test)]
+        let detector = if let Some(behavior) = behavior {
+            detector.with_test_behavior(behavior.clone())
+        } else {
+            detector
+        };
         Ok(Self {
             run: run.clone(),
             composer_minimum: detector.composer_minimum(),
@@ -982,14 +992,12 @@ impl ObservationController {
                 .composer_inspection()
                 .is_some_and(ComposerInspection::require_visible_literal)
     }
-    /// Whether the latest observed pane is below the profile's minimum size; a profile
-    /// without composer geometry declares no minimum.
+    /// Whether the latest observation is below the backend's measured composer minimum.
     pub(crate) fn below_minimum(&self) -> bool {
         self.pane_geometry()
             .is_some_and(|geometry| geometry.below_minimum)
     }
-    /// The latest observed pane size against the profile's minimum, or `None` before the
-    /// child's first screen or for a profile without composer geometry.
+    /// Compare the current pane size with the measured minimum after the first observation.
     fn pane_geometry(&self) -> Option<PaneGeometry> {
         let (min_rows, min_columns) = self.composer_minimum?;
         let (rows, columns) = self.pane_size.filter(|_| self.started)?;
@@ -7080,7 +7088,7 @@ pub(crate) enum GateReason {
     Candidate,
     Interaction,
     Unknown,
-    /// No rule matches a pane below the profile's minimum size.
+    /// No rule matches a pane below the backend's measured minimum.
     Geometry,
     ObserverUnavailable,
     Gap,
@@ -7471,7 +7479,7 @@ pub(crate) struct ObservationHealth {
     pub(crate) geometry: Option<PaneGeometry>,
 }
 
-/// The live pane size against the profile's minimum.
+/// The live pane size against the backend's composer minimum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PaneGeometry {
@@ -7677,10 +7685,10 @@ pub(crate) mod test_support {
 mod tests {
     use crate::coding_agent::CodingAgent;
     use crate::coding_agent::detector::test_support::*;
+    use crate::coding_agent::test_support::{BehaviorOverride, PermissionScenario};
     use crate::coding_agent::test_support::{
         SYNTHETIC_VERSION as VERSION, gated_fixture_form, gated_reason_dialog,
     };
-    use crate::coding_agent::test_support::{BehaviorOverride, PermissionScenario};
     use crate::runtime::observation::test_support::*;
     use crate::runtime::observation::*;
     use serde_json::json;
@@ -8454,7 +8462,11 @@ mod tests {
     #[test]
     fn health_geometry_reports_below_minimum_consistent_with_its_sizes() {
         for (name, geometry, valid) in [
-            ("no profile geometry or no child", None, true),
+            (
+                "composer geometry unavailable or child not started",
+                None,
+                true,
+            ),
             ("at the minimum", Some(pane(9, 80, false)), true),
             ("above the minimum", Some(pane(24, 120, false)), true),
             ("rows below the minimum", Some(pane(8, 80, true)), true),
@@ -8604,8 +8616,7 @@ mod tests {
             assert_eq!(reason, "process_exited");
         }
         #[test]
-        fn service_run_of_a_backend_with_a_profile_emits_no_coverage_unknown_whatever_its_version()
-        {
+        fn a_backend_with_detection_coverage_emits_no_coverage_unknown_whatever_its_version() {
             for (native, coverage, expected) in [
                 (Some("0.164.0"), storage::Coverage::Tested, 0),
                 (Some("0.0.1"), storage::Coverage::Tested, 0),
@@ -8647,7 +8658,7 @@ mod tests {
         #[test]
         fn runner_resize_detector_failure_keeps_actual_resized_service_and_native_child() {
             let mut fixture = ServiceFixture::configured(false, |fixture, spec| {
-                configure(fixture, spec, Fault::ResizeDetector)
+                configure(fixture, spec, DetectorFault::Resize)
             });
             let started = fixture.start_running();
             quiet(&mut fixture, "form-resize-failure");
@@ -8667,13 +8678,13 @@ mod tests {
         fn runner_detector_failures_keep_transport_and_typed_metadata() {
             for (fault, form, fired, diagnostic) in [
                 (
-                    Fault::ChildOutputDetector,
+                    DetectorFault::ChildOutput,
                     "form-output-failure",
                     "ChildOutput/Detector",
                     "detector_unavailable",
                 ),
                 (
-                    Fault::QuietTimerDetector,
+                    DetectorFault::QuietTimer,
                     "form-quiet-failure",
                     "QuietTimer/Detector",
                     "detector_unavailable",
@@ -8729,7 +8740,7 @@ mod tests {
         }
 
         #[test]
-        fn observer_initialization_requires_the_backends_profile_detection_coverage() {
+        fn observer_initialization_requires_the_backends_detection_coverage() {
             for (backend, native_version, coverage, accepted) in [
                 (
                     "codex",
@@ -8922,8 +8933,8 @@ mod tests {
             command: [&str; 2],
             trailer_col: usize,
         ) -> Vec<u8> {
-            use crate::coding_agent::catalog::test_support::bundled_fixture_value;
             use crate::coding_agent::detector::test_support::{fixture_alternate, fixture_bytes};
+            use crate::coding_agent::terminal::test_support::bundled_fixture_value;
 
             let screen = bundled_fixture_value(id);
             let cols = usize::try_from(screen["cols"].as_u64().unwrap()).unwrap();

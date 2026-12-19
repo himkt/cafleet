@@ -413,7 +413,7 @@ impl ShutdownHost for LiveShutdown<'_> {
 
 pub(crate) struct RunnerDependencies {
     #[cfg(test)]
-    pub(crate) catalog: &'static crate::coding_agent::ProfileCatalog,
+    pub(crate) behavior: Option<crate::coding_agent::test_support::BehaviorOverride>,
     pub(crate) clock: Arc<dyn crate::time::Clock>,
     pub(crate) diagnostics: crate::runtime::diagnostics::RunnerDiagnostics,
     #[cfg(test)]
@@ -437,7 +437,7 @@ pub(crate) fn run(settings: &Settings, descriptor_path: &Path) -> Result<i32> {
         descriptor_path,
         RunnerDependencies {
             #[cfg(test)]
-            catalog: crate::coding_agent::ProfileCatalog::bundled(),
+            behavior: None,
             clock: Arc::new(crate::time::SystemClock),
             diagnostics: crate::runtime::diagnostics::RunnerDiagnostics::default(),
             #[cfg(test)]
@@ -466,10 +466,6 @@ pub(crate) fn run_service(
     let mut services = services;
     let clock = services.clock.clone();
     let shutdown_deadlines = || ShutdownDeadlines::starting_now(clock.as_ref());
-    #[cfg(not(test))]
-    let catalog = crate::coding_agent::ProfileCatalog::bundled();
-    #[cfg(test)]
-    let catalog = services.catalog;
 
     let mut conn = crate::db::connect(&settings.database_url)?;
     crate::db::classify_selected_schema(&conn, &settings.database_url).require_current()?;
@@ -525,7 +521,12 @@ pub(crate) fn run_service(
         },
         clock.clone(),
     )?;
-    InputCoordinator::configure_transport(catalog, &run, &mut transport)?;
+    InputCoordinator::configure_transport(
+        #[cfg(test)]
+        services.behavior.as_ref(),
+        &run,
+        &mut transport,
+    )?;
     let listener = UnixListener::bind(&artifacts.paths.control_socket).map_err(|cause| {
         error(format!(
             "cannot bind private runtime control socket: {cause}"
@@ -537,7 +538,11 @@ pub(crate) fn run_service(
     )
     .map_err(io_error)?;
     listener.set_nonblocking(true).map_err(io_error)?;
-    let mut controller = ObservationController::new(&run, catalog)?;
+    let mut controller = ObservationController::new(
+        &run,
+        #[cfg(test)]
+        services.behavior.as_ref(),
+    )?;
     controller.share_diagnostics(services.diagnostics.clone());
     #[cfg(test)]
     if let Some(hooks) = services.observation_hooks.take() {
@@ -583,7 +588,8 @@ pub(crate) fn run_service(
         listener: &listener,
         terminate: &terminate,
         resize: &resize,
-        catalog,
+        #[cfg(test)]
+        behavior: services.behavior.take(),
         clock: clock.clone(),
         #[cfg(test)]
         capture: services.capture.take(),
@@ -741,7 +747,8 @@ struct RunnerLoop<'a> {
     listener: &'a UnixListener,
     terminate: &'a AtomicBool,
     resize: &'a AtomicBool,
-    catalog: &'static crate::coding_agent::ProfileCatalog,
+    #[cfg(test)]
+    behavior: Option<crate::coding_agent::test_support::BehaviorOverride>,
     clock: Arc<dyn crate::time::Clock>,
     #[cfg(test)]
     capture: Option<crate::runtime::observation::native_capture::NativeCapturePort>,
@@ -1028,7 +1035,8 @@ impl RunnerLoop<'_> {
             &self.run,
             self.lock.clone(),
             InputServices {
-                catalog: self.catalog.clone(),
+                #[cfg(test)]
+                behavior: self.behavior.clone(),
                 token_source: Box::new(SystemRequestTokens),
                 clock: self.clock.clone(),
                 #[cfg(test)]
@@ -1717,9 +1725,9 @@ pub(crate) mod test_support {
                 Self::LimitedInput(config) => {
                     let mut composer = ComposerCase::default();
                     let framing = match config.framing {
-                        InputFraming::Plain => crate::coding_agent::catalog::LiteralFraming::Plain,
+                        InputFraming::Plain => crate::coding_agent::terminal::LiteralFraming::Plain,
                         InputFraming::BracketedPaste => {
-                            crate::coding_agent::catalog::LiteralFraming::BracketedPaste
+                            crate::coding_agent::terminal::LiteralFraming::BracketedPaste
                         }
                     };
                     for plan in [composer.prompt.as_mut(), composer.exec.as_mut()] {
@@ -1749,7 +1757,7 @@ pub(crate) mod test_support {
         pub(crate) scenario: ServiceScenario,
         pub(crate) input_stage_settle_ms: Option<u64>,
         pub(crate) seed_diagnostics: Option<u64>,
-        pub(crate) observation_fault: Option<injected_failures::Fault>,
+        pub(crate) observation_fault: Option<injected_failures::DetectorFault>,
     }
 
     impl ServiceConfiguration {
@@ -3289,40 +3297,30 @@ pub(crate) mod test_support {
         }
         #[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
         #[serde(rename_all = "snake_case")]
-        pub(crate) enum Fault {
-            ChildOutputDetector,
-            QuietTimerDetector,
-            ResizeDetector,
-            ShutdownDetector,
+        pub(crate) enum DetectorFault {
+            ChildOutput,
+            QuietTimer,
+            Resize,
+            ShutdownDrain,
         }
 
-        impl Fault {
+        impl DetectorFault {
             pub(super) fn hooks(self, directory: &Path) -> Arc<dyn ObservationHooks> {
-                let (site, operation) = match self {
-                    Self::ChildOutputDetector => (
-                        ObservationPhase::ChildOutput,
-                        ObservationOperation::Detector,
-                    ),
-                    Self::QuietTimerDetector => {
-                        (ObservationPhase::QuietTimer, ObservationOperation::Detector)
-                    }
-                    Self::ResizeDetector => {
-                        (ObservationPhase::Resize, ObservationOperation::Detector)
-                    }
-                    Self::ShutdownDetector => (
-                        ObservationPhase::ShutdownDrain,
-                        ObservationOperation::Detector,
-                    ),
+                let site = match self {
+                    Self::ChildOutput => ObservationPhase::ChildOutput,
+                    Self::QuietTimer => ObservationPhase::QuietTimer,
+                    Self::Resize => ObservationPhase::Resize,
+                    Self::ShutdownDrain => ObservationPhase::ShutdownDrain,
                 };
                 Arc::new(Hooks {
                     site,
-                    operation,
+                    operation: ObservationOperation::Detector,
                     directory: directory.to_path_buf(),
                 })
             }
         }
 
-        pub(crate) fn configure(fixture: &mut Fixture, spec: &mut SpawnSpec, fault: Fault) {
+        pub(crate) fn configure(fixture: &mut Fixture, spec: &mut SpawnSpec, fault: DetectorFault) {
             observation_services::configure(
                 fixture,
                 spec,
@@ -3432,8 +3430,8 @@ pub(crate) mod test_support {
         use crate::broker::runtime as storage;
         use crate::coding_agent::CodingAgent;
         use crate::coding_agent::ComposerOperation;
-        use crate::coding_agent::catalog::LiteralFraming;
         use crate::coding_agent::geometry::TextWindow;
+        use crate::coding_agent::terminal::LiteralFraming;
         use crate::coding_agent::test_support::{
             BehaviorOverride, ComposerCase, PermissionScenario, PlainLimitCase, SYNTHETIC_VERSION,
         };
@@ -3706,7 +3704,7 @@ pub(crate) mod test_support {
         }
 
         fn native_screen(id: &str) -> NativeScreen {
-            let (backend, file) = crate::coding_agent::catalog::test_support::bundled_file(id);
+            let (backend, file) = crate::coding_agent::terminal::test_support::bundled_file(id);
             let screen = &file["screens"][id];
             let dimension = |key: &str| u16::try_from(screen[key].as_u64().unwrap()).unwrap();
             NativeScreen {
@@ -3899,7 +3897,7 @@ pub(crate) mod test_support {
                         let size = native.size;
                         Some(Box::new(move |typed| codex_composer_frame(size, typed)))
                     } else {
-                        crate::coding_agent::catalog::test_support::native_composer_painter(
+                        crate::coding_agent::terminal::test_support::native_composer_painter(
                             native.backend,
                             native.size,
                             &screen_bytes(screen),
@@ -5457,7 +5455,7 @@ mod tests {
         #[test]
         fn shutdown_detector_failure_records_gap_before_truthful_native_exit() {
             let mut fixture = ServiceFixture::configured(false, |fixture, spec| {
-                configure(fixture, spec, Fault::ShutdownDetector);
+                configure(fixture, spec, DetectorFault::ShutdownDrain);
                 install_trap(
                     spec,
                     "printf \"\\033[2J\\033[19;1HSynthetic permission request\\r\\nOperation: write shutdown-failure.txt\\r\\n> Allow once\\r\\n  Deny once\\r\\nRequest form: synthetic-only\\r\\nSelection: \"; sleep 0.2; exit 0",
@@ -5668,7 +5666,7 @@ mod tests {
 
     mod message_delivery {
         use crate::broker::MessageStatus::{Queued, Sent, Uncertain};
-        use crate::coding_agent::catalog::LiteralFraming;
+        use crate::coding_agent::terminal::LiteralFraming;
         use crate::runtime::service::test_support::scenario::*;
         use crate::time::Clock;
         use std::time::Duration;
@@ -6377,7 +6375,7 @@ mod tests {
                 .controller
                 .health(&runner.writer)
                 .geometry
-                .expect("a profile with geometry reports the live pane");
+                .expect("a backend with composer geometry reports the live pane");
             (
                 geometry.rows,
                 geometry.columns,
@@ -6415,7 +6413,7 @@ mod tests {
         use crate::time::Clock;
 
         use crate::coding_agent::ComposerOperation;
-        use crate::coding_agent::catalog::LiteralFraming;
+        use crate::coding_agent::terminal::LiteralFraming;
         use crate::coding_agent::test_support::ComposerCase;
         use crate::db::test_support::FaultPlan;
         use crate::runtime::service::test_support::scenario::*;

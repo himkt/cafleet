@@ -1,5 +1,5 @@
 use super::CodingAgent;
-use super::catalog::{
+use super::terminal::{
     AnswerCapability, AnswerKey, AnswerPlan, AnswerStage, ChoiceScope, ComposerOperation,
     ComposerPlan, LiteralFraming, LiteralUnit, PlainLiteralLimit, StageGate,
 };

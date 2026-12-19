@@ -3474,7 +3474,7 @@ mod tests {
     }
 
     mod permission_history {
-        use crate::coding_agent::catalog::AnswerKey;
+        use crate::coding_agent::terminal::AnswerKey;
         use crate::config::Settings;
         use crate::error::CafleetError;
         use crate::runtime::input_client::test_support::*;

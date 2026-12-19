@@ -8,9 +8,9 @@ use crate::broker::runtime::InteractionClass;
 use crate::broker::runtime::PermissionDecision;
 use crate::broker::runtime::RunRecord;
 use crate::broker::stored_enum;
-use crate::coding_agent::catalog::AnswerKey;
-use crate::coding_agent::catalog::ChoiceScope;
-use crate::coding_agent::catalog::valid_choice_id;
+use crate::coding_agent::terminal::AnswerKey;
+use crate::coding_agent::terminal::ChoiceScope;
+use crate::coding_agent::terminal::valid_choice_id;
 use crate::runtime::*;
 use serde::Deserializer;
 use serde::de::DeserializeOwned;
@@ -272,7 +272,7 @@ impl Serialize for PermissionResponseResult {
 /// The wire's separate `decision` and `choice` fields, exactly one of them non-null.
 mod answer_wire {
     use crate::broker::runtime::PermissionDecision;
-    use crate::coding_agent::catalog::AnswerKey;
+    use crate::coding_agent::terminal::AnswerKey;
     use serde::Deserialize;
     use serde::Deserializer;
     use serde::Serialize;
@@ -1537,7 +1537,7 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use crate::coding_agent::catalog::AnswerKey;
+    use crate::coding_agent::terminal::AnswerKey;
     use crate::runtime::control::test_support::feed_values;
     use crate::runtime::control::test_support::independent_frame as frame;
     use crate::runtime::control::*;

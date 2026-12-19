@@ -3,9 +3,9 @@ use super::marker::Marker;
 use super::preview::{Delivery, MessagePty, Preview, PreviewSchedule};
 use super::service::SignalGuards;
 use super::*;
-use crate::coding_agent::catalog::DirectorPty;
 use crate::coding_agent::detector::ComposerSource;
-use crate::coding_agent::{CodingAgent, ComposerOperation, Detector, ProfileCatalog};
+use crate::coding_agent::terminal::DirectorPty;
+use crate::coding_agent::{CodingAgent, ComposerOperation, Detector};
 use crate::config::Settings;
 use crate::db::invocation_connection;
 use crate::multiplexer::caller;
@@ -21,15 +21,31 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-fn director_profile(agent: CodingAgent, version: &str) -> Result<&'static DirectorPty> {
-    ProfileCatalog::bundled()
-        .director_pty(agent, version)
+fn director_pty(agent: CodingAgent, version: &str) -> Result<&'static DirectorPty> {
+    agent
+        .director_pty(version)
         .ok_or_else(|| {
             error(format!(
                 "Director delivery unavailable for {} {version}; select a frontend and version covered by the installed CAFleet release",
                 agent.name()
             ))
         })
+}
+
+fn verify_registration_editor(
+    agent: CodingAgent,
+    version: &str,
+    pty: &DirectorPty,
+    screen: crate::runtime::ScreenSnapshot,
+    observer_failed: bool,
+    screen_current: bool,
+) -> Result<()> {
+    let detector = Detector::new(agent, Some(version));
+    let preview = Preview::inspect(&detector, ComposerSource::Director(pty), screen, false)?;
+    ensure(
+        !observer_failed && screen_current && preview.chat_editor(),
+        "fleet create requires an interactive chat editor",
+    )
 }
 
 const SAMPLE: Duration = Duration::from_secs(1);
@@ -141,20 +157,36 @@ impl Relay {
         )?;
         let version =
             agent.probe_native_version(&executable, self.clock.now() + Duration::from_secs(3))?;
-        let profile = director_profile(agent, &version)?;
+        self.attach_after_probe(
+            child,
+            table,
+            database_url,
+            (agent, &version),
+            database,
+            delivery,
+        )
+    }
+}
+
+impl<T: RelayTerminal, P: PtyIo> Relay<T, P> {
+    fn attach_after_probe(
+        &mut self,
+        child: &ProcessIdentity,
+        table: &dyn ProcessTable,
+        database_url: Option<String>,
+        (agent, version): (CodingAgent, &str),
+        database: serde_json::Value,
+        delivery: &mut Option<(Director, Connection)>,
+    ) -> Result<()> {
+        let pty_capability = director_pty(agent, version)?;
         self.drain(self.clock.now() + Duration::from_millis(200))?;
-        let detector = Detector::new(ProfileCatalog::bundled(), agent, Some(&version));
-        let preview = Preview::inspect(
-            &detector,
-            ComposerSource::Director(profile),
+        verify_registration_editor(
+            agent,
+            version,
+            pty_capability,
             self.transport.snapshot(),
-            false,
-        )?;
-        ensure(
-            !self.observer.failed
-                && self.transport.preview_screen_current()
-                && preview.chat_editor(),
-            "fleet create requires an interactive chat editor",
+            self.observer.failed,
+            self.transport.preview_screen_current(),
         )?;
         if let Some((_, conn)) = delivery.as_ref() {
             return ensure_same_database(conn, &database);
@@ -179,13 +211,12 @@ impl Relay {
             session,
             settings,
             agent,
-            &version,
-            profile,
+            version,
+            pty_capability,
             self.clock.now(),
         );
-        let plan = director
-            .catalog
-            .composer_plan(agent, ComposerOperation::Prompt)
+        let plan = agent
+            .composer_plan(ComposerOperation::Prompt)
             .expect("validated Director prompt plan");
         self.transport.set_preview_submit(plan.submit());
         *delivery = Some((director, conn));
@@ -367,8 +398,7 @@ struct Director {
     session: Session,
     settings: Settings,
     agent: CodingAgent,
-    catalog: &'static ProfileCatalog,
-    profile: &'static DirectorPty,
+    pty_capability: &'static DirectorPty,
     detector: Detector,
     binding: Option<Binding>,
     binding_available: bool,
@@ -385,17 +415,15 @@ impl Director {
         settings: Settings,
         agent: CodingAgent,
         version: &str,
-        profile: &'static DirectorPty,
+        pty_capability: &'static DirectorPty,
         now: Instant,
     ) -> Self {
-        let catalog = ProfileCatalog::bundled();
         Self {
             session,
             settings,
             agent,
-            catalog,
-            profile,
-            detector: Detector::new(catalog, agent, Some(version)),
+            pty_capability,
+            detector: Detector::new(agent, Some(version)),
             binding: None,
             binding_available: false,
             marker: Marker::new(),
@@ -470,8 +498,8 @@ impl Director {
                             cols: screen.cols,
                         },
                         minimum: self
-                            .catalog
-                            .composer_minimum(self.agent)
+                            .agent
+                            .composer_minimum()
                             .map(|(rows, cols)| TerminalSize { rows, cols }),
                         state,
                         reason: self.reason,
@@ -505,13 +533,13 @@ impl Director {
         io.drain(deadline)?;
         let preview = Preview::inspect(
             &self.detector,
-            ComposerSource::Director(self.profile),
+            ComposerSource::Director(self.pty_capability),
             io.transport.snapshot(),
             self.marker.busy(),
         )?;
         let plan = self
-            .catalog
-            .composer_plan(self.agent, ComposerOperation::Prompt)
+            .agent
+            .composer_plan(ComposerOperation::Prompt)
             .expect("validated Director prompt plan");
         let session = &self.session;
         let terminate = &io.terminate;
@@ -522,7 +550,7 @@ impl Director {
             recipient: binding.director_id,
             marker: &mut self.marker,
             plan: &plan,
-            framing: self.profile.literal_framing(),
+            framing: self.pty_capability.literal_framing(),
             allow_stage,
             deadline,
             resize_pending: &|| resize.load(Ordering::Acquire),
@@ -536,7 +564,7 @@ impl Director {
                 clock: io.clock.as_ref(),
             },
             &preview,
-            |literal| self.profile.plain_literal_allowed(literal),
+            |literal| self.pty_capability.plain_literal_allowed(literal),
             |tx| {
                 binding_lost = session.binding(tx)?.as_ref() != Some(binding);
                 Ok(!binding_lost)
@@ -800,11 +828,7 @@ mod tests {
             ("0.177.3-beta.1", false),
             ("invalid", false),
         ] {
-            assert_eq!(
-                director_profile(agent, version).is_ok(),
-                supported,
-                "{version}"
-            );
+            assert_eq!(director_pty(agent, version).is_ok(), supported, "{version}");
         }
     }
 
@@ -1163,6 +1187,43 @@ mod tests {
     }
 
     #[test]
+    fn registration_with_a_supported_version_leaves_delivery_unbound_for_a_bad_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = initialized_file_conn(&dir);
+        let database_url = format!("sqlite:///{}", conn.path().unwrap());
+        let database = crate::broker::runtime::database_identity(&conn).unwrap();
+        let child = ProcessIdentity::current().unwrap();
+        let table = crate::runtime::test_support::FixtureProcessTable::new(child.pid);
+        let frame = b"\x1b[?1049h\x1b[2J\x1b[1;1HStarting Codex";
+        let mut relay = TestRelay::new(
+            SIZE,
+            virtual_clock(),
+            (FakeInput::default(), FakeDisplay::default()),
+            FakePty::new(frame, frame.len()),
+        )
+        .unwrap();
+        let mut delivery = None;
+        let cause = relay
+            .attach_after_probe(
+                &child,
+                &table,
+                Some(database_url),
+                (CodingAgent::Codex, "0.177.3"),
+                database,
+                &mut delivery,
+            )
+            .unwrap_err();
+        assert_eq!(
+            cause.message(),
+            "fleet create requires an interactive chat editor"
+        );
+        assert!(relay.transport.preview_screen_current());
+        assert!(delivery.is_none());
+        assert_eq!(director_session_count(&conn), 0);
+        assert!(relay.pty.written.is_empty());
+    }
+
+    #[test]
     fn launch_waits_for_registration_and_keeps_relaying_after_refusal() {
         let mut harness = LaunchHarness::new();
         harness.tmux("$PPID");
@@ -1288,13 +1349,13 @@ mod tests {
         io.transport.set_preview_submit(b"\r");
         let agent = CodingAgent::Codex;
         let version = "0.177.3";
-        let profile = director_profile(agent, version).unwrap();
+        let pty_capability = director_pty(agent, version).unwrap();
         let mut director = Director::new(
             launch.session.clone(),
             settings,
             agent,
             version,
-            profile,
+            pty_capability,
             clock.now(),
         );
         let mut fixture = DeliveryFixture {

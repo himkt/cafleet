@@ -10,7 +10,6 @@ use crate::cli::emit;
 use crate::cli::resolve_body;
 use crate::cli::resolve_command_body;
 use crate::coding_agent::CodingAgent;
-use crate::coding_agent::ProfileCatalog;
 use crate::coding_agent::SpawnProbe;
 use crate::coding_agent::coding_agent;
 use crate::config::Settings;
@@ -278,7 +277,6 @@ fn choose_member_slot(
     director: &crate::broker::Placement,
     creating: CodingAgent,
 ) -> Result<SlotChoice, CafleetError> {
-    let catalog = ProfileCatalog::bundled();
     let multiplexer = crate::multiplexer::MuxBackend::parse(&director.backend)?;
     let director_pane = director
         .mux_pane_id
@@ -340,7 +338,6 @@ fn choose_member_slot(
         fleet_id,
         std::iter::once(Ok(director_occupancy)).chain(overflow),
         last_window_ordinal,
-        catalog,
         creating,
         multiplexer,
     )
@@ -442,7 +439,6 @@ pub(crate) fn create_with_layout_wait(
     backend.validate_model(model)?;
     backend.validate_effort(effort)?;
     let policy = backend.resolve_policy(args.permission_mode.as_deref())?;
-    let catalog = ProfileCatalog::bundled();
 
     let prompt_body = resolve_body(args.body.prompt.as_deref(), args.body.file.as_deref())?;
 
@@ -479,7 +475,7 @@ pub(crate) fn create_with_layout_wait(
     let target = slot_target(&slot, &director.mux_session);
     let version_deadline = deadline.min(Instant::now() + Duration::from_secs(2));
     let version = backend.probe_native_version(&executable, version_deadline);
-    let native = crate::coding_agent::native_launch_identity(backend, version, catalog);
+    let native = crate::coding_agent::native_launch_identity(backend, version);
     if let Some(warning) = &native.warning {
         eprintln!("{warning}");
     }

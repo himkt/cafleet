@@ -1,12 +1,8 @@
 use super::CodingAgent;
-use super::catalog::{
-    AnswerPlan, ComposerMode, ComposerOperation, ComposerPlan, ComposerTextSpec, CursorRule,
-    DirectorComposerLocator, DirectorPty, LiteralFraming, ScreenSelector, StageGate,
-    SuggestionStyle, TextWrap,
-};
+#[cfg(test)]
+use super::detector::typed_row;
 use super::detector::{
     ComposerLayout, DirectorEditor, DirectorRows, NativeEditor, ObservationKind, ScreenRegion,
-    typed_row,
 };
 use super::geometry::{ComposerGeometry, ReservedRows, TextWindow};
 use super::native_match::{
@@ -14,6 +10,11 @@ use super::native_match::{
     region_capture,
 };
 use super::native_plan::{decision_answers, scalars, submission};
+use super::terminal::{
+    AnswerPlan, ComposerMode, ComposerOperation, ComposerPlan, ComposerTextSpec, CursorRule,
+    DirectorComposerLocator, DirectorPty, LiteralFraming, ScreenSelector, StageGate,
+    SuggestionStyle, TextWrap,
+};
 use crate::broker::runtime::InteractionClass;
 use crate::error::Result;
 use crate::runtime::ScreenSnapshot;
@@ -377,6 +378,7 @@ pub(super) fn empty_matches(screen: &ScreenSnapshot) -> Result<Vec<NativeMatch>>
     Ok(idle.into_iter().chain(suggestion).collect())
 }
 
+#[cfg(test)]
 pub(super) fn draft_match(screen: &ScreenSnapshot) -> Result<Option<NativeMatch>> {
     let lines = ScreenLines::new(screen, None)?;
     let mut matched = lines.composer(

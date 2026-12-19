@@ -1,8 +1,8 @@
-use super::catalog::{CursorRule, ScreenSelector, SuggestionStyle};
 use super::detector::{
     Candidate, LogicalLine, ObservationKind, ScreenRegion, clipped_logical_lines, cursor_free,
     panel_clips, region_candidates,
 };
+use super::terminal::{CursorRule, ScreenSelector, SuggestionStyle};
 use crate::error::Result;
 use crate::runtime::ScreenSnapshot;
 use regex::{Captures, Regex};
@@ -108,7 +108,7 @@ pub(super) struct Region<'a> {
 }
 
 impl<'a> Region<'a> {
-    pub(super) fn line(&self, regex: &Regex) -> Option<LineMatch<'a>> {
+    pub(super) fn line<'r>(&self, regex: &'r Regex) -> Option<LineMatch<'a, 'r>> {
         unique(self.lines.iter().enumerate().flat_map(|(index, line)| {
             regex
                 .captures_iter(&line.text)
@@ -116,6 +116,7 @@ impl<'a> Region<'a> {
                     index,
                     line,
                     captures,
+                    regex,
                 })
         }))
     }
@@ -129,13 +130,14 @@ impl<'a> Region<'a> {
     }
 }
 
-pub(super) struct LineMatch<'a> {
+pub(super) struct LineMatch<'a, 'r> {
     index: usize,
     line: &'a LogicalLine,
     captures: Captures<'a>,
+    regex: &'r Regex,
 }
 
-impl<'a> LineMatch<'a> {
+impl<'a> LineMatch<'a, '_> {
     pub(super) fn operation(&self) -> Option<&'a str> {
         self.captures
             .name("operation")
@@ -156,12 +158,19 @@ impl<'a> LineMatch<'a> {
     }
 
     pub(super) fn focus(self, style: FocusStyle) -> NativeFocus {
-        let captures = &self.captures;
-        let raw = serde_json::to_string(&("focus", &captures[0], BTreeMap::<&str, &str>::new()))
-            .expect("focus strings serialize");
         NativeFocus {
             line: self.index,
-            raw,
+            full: self.captures[0].to_owned(),
+            captures: self
+                .regex
+                .capture_names()
+                .flatten()
+                .filter_map(|name| {
+                    self.captures
+                        .name(name)
+                        .map(|value| (name.to_owned(), value.as_str().to_owned()))
+                })
+                .collect(),
             style,
         }
     }
@@ -210,8 +219,16 @@ pub(super) enum FocusStyle {
 
 pub(super) struct NativeFocus {
     pub(super) line: usize,
-    pub(super) raw: String,
+    full: String,
+    captures: BTreeMap<String, String>,
     pub(super) style: FocusStyle,
+}
+
+impl NativeFocus {
+    pub(super) fn capture(&self, matcher: &str) -> String {
+        serde_json::to_string(&(matcher, &self.full, &self.captures))
+            .expect("focus strings serialize")
+    }
 }
 
 pub(super) struct NativeMatch {

@@ -1,10 +1,9 @@
-use crate::coding_agent::catalog::LiteralFraming;
-use crate::coding_agent::catalog::TextWrap;
+use crate::coding_agent::terminal::LiteralFraming;
+use crate::coding_agent::terminal::TextWrap;
 use std::borrow::Cow;
 use unicode_width::UnicodeWidthChar;
 
-/// How much text a composer shows at a pane size: its profile-level `composer.geometry` with a
-/// rule's `text_geometry` fields applied.
+/// How much text the native composer shows at a pane size.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ComposerGeometry {
     pub(crate) margin_columns: u16,
@@ -23,6 +22,7 @@ pub(crate) struct ComposerGeometry {
 /// The composer's internal window `W(rows)`, past which the native scrolls its text.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum TextWindow {
+    #[cfg(test)]
     Unbounded,
     /// `max(min, floor(fraction × rows) − offset)`.
     Fraction {
@@ -156,6 +156,7 @@ impl ComposerGeometry {
     /// The composer window `W(rows)`, or `None` when it is unbounded.
     pub(super) fn window(&self, rows: u16) -> Option<usize> {
         match &self.text_window {
+            #[cfg(test)]
             TextWindow::Unbounded => None,
             TextWindow::Fraction {
                 fraction,
@@ -307,9 +308,9 @@ impl Rows {
 
 #[cfg(test)]
 mod tests {
-    use crate::coding_agent::catalog::LiteralFraming;
-    use crate::coding_agent::catalog::TextWrap;
     use crate::coding_agent::geometry::*;
+    use crate::coding_agent::terminal::LiteralFraming;
+    use crate::coding_agent::terminal::TextWrap;
     use crate::coding_agent::test_support::ComposerCase;
 
     mod visible_text_rows {
