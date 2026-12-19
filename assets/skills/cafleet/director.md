@@ -27,7 +27,7 @@ Apply [Receive](SKILL.md#receive) with your Director ID. Keep a host-owned recor
 
 A bound Director receives messages even after the last member exits. Use known-ID lookup on the original database for a missing reply and follow [Missing replies](https://www.himkt.dev/cafleet/concepts/members#missing-replies) to diagnose held or unavailable delivery. A new launch binds to the fleet it creates. For overdue work follow [Stall Response](#stall-response).
 
-After a resize, allow verified chat to repaint. For `waiting_for_clear`, inspect the indicated message and the full editor before forwarding Enter, which submits all editor text. Later messages and explicit input wait for a qualifying submit and a fresh, verified empty editor stable for one second. Clearing alone holds the slot. Use the Missing replies procedure above when release evidence is unavailable.
+After a resize, allow verified chat to repaint. For `waiting_for_clear`, inspect the indicated message and the full editor before forwarding Enter, which submits all editor text. A possibly written automatic Enter or a verified manual submit qualifies the slot for release on the first inspection that sees fresh, verified empty chat. Clearing alone holds the slot. Release allows the next queued notification to stage on the same turn, subject to explicit input priority. Use the Missing replies procedure above when release evidence is unavailable.
 
 #### Authorization-Scope Guard (CRITICAL)
 

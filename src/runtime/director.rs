@@ -445,10 +445,11 @@ impl Director {
             return Ok(());
         };
         if due.draft || (due.inbox && staged.is_none()) {
-            self.drive(io, conn, &binding, now, due.inbox)?;
+            let result = self.drive(io, conn, &binding, now, due.inbox || due.draft);
             if self.marker.message_id() != staged {
                 self.preview_schedule.released();
             }
+            result?;
         }
         if now >= self.next_sample {
             self.next_sample = now + SAMPLE;
@@ -576,7 +577,7 @@ mod tests {
         use crate::broker::MessageStatus::{Queued, Sent};
 
         for (name, left, right, quiet_ms) in [
-            ("start", "", "draft text", 1000),
+            ("start", "", "draft text", 0),
             ("middle", "draft", "text", 600_000),
             ("end", "draft text", "", 600_000),
         ] {
@@ -627,9 +628,11 @@ mod tests {
                 );
                 let combined = format!("{left}{inserted}{right}");
                 fixture.step(director, Some(&combined), 50).unwrap();
-                fixture.step(director, None, quiet_ms - 50).unwrap();
-                assert_eq!(fixture.io.pty.written, staged.as_bytes(), "{name}");
-                fixture.step(director, None, 50).unwrap();
+                if quiet_ms > 0 {
+                    fixture.step(director, None, quiet_ms - 50).unwrap();
+                    assert_eq!(fixture.io.pty.written, staged.as_bytes(), "{name}");
+                    fixture.step(director, None, 50).unwrap();
+                }
                 assert_eq!(
                     fixture.io.pty.written,
                     [staged.as_bytes(), b"\r"].concat(),
@@ -717,9 +720,6 @@ mod tests {
             assert_eq!(fixture.io.pty.written, staged.as_bytes());
             let sent = fixture.read(&first);
             fixture.io.pty.output.chunks.push_back(frame);
-            fixture.step(director, None, 50).unwrap();
-            fixture.step(director, None, 999).unwrap();
-            assert_eq!(fixture.io.pty.written, staged.as_bytes());
             fixture.step(director, None, 50).unwrap();
             let submitted = [staged.as_bytes(), b"\r"].concat();
             assert_eq!(fixture.io.pty.written, submitted);
@@ -1258,17 +1258,10 @@ mod tests {
             fixture.step(director, Some(""), 2000).unwrap();
             assert_eq!(fixture.io.pty.written, written);
             fixture.step(director, Some(&literal), 100).unwrap();
-            fixture.step(director, None, 900).unwrap();
-            assert_eq!(fixture.io.pty.written, written);
-            fixture.step(director, None, 150).unwrap();
             written.push(b'\r');
             assert_eq!(fixture.io.pty.written, written);
             assert_eq!(fixture.read(&first), staged);
             fixture.step(director, Some(""), 300).unwrap();
-            fixture.step(director, None, 300).unwrap();
-            assert_eq!(fixture.io.pty.written, written);
-            assert_eq!(fixture.read(&next), next);
-            fixture.step(director, None, 750).unwrap();
             let second_literal = fixture.literal(&next, "body: next message");
             written.extend_from_slice(format!("\x1b[200~{second_literal}\x1b[201~").as_bytes());
             assert_eq!(fixture.io.pty.written, written);
@@ -1282,68 +1275,128 @@ mod tests {
     }
 
     #[test]
-    fn director_inspects_once_on_coincident_turns_and_admits_only_at_inbox_deadlines() {
-        use crate::broker::MessageStatus::{Queued, Sent};
+    fn director_admits_on_release_and_preserves_the_regular_inbox_deadline() {
+        use crate::broker::MessageStatus::Sent;
         use crate::runtime::preview::test_support::{Counts, take_counts};
 
-        for (name, empty_at, early_check, released_at, reads_at_release) in [
-            ("slot-only release", 1100, Some(2099), 2149, 0),
-            ("coincident release", 1250, None, 2250, 1),
+        for (name, release_at, queued_before_release) in [
+            ("B queued on release", 102, true),
+            ("B queued after release", 102, false),
+            ("coincident release", 250, true),
+            ("late coincident release", 300, true),
         ] {
             with_delivery(|fixture, director| {
                 let first = fixture.send("first message");
-                let next = fixture.send("next message");
+                let mut next = queued_before_release.then(|| fixture.send("next message"));
                 let literal = fixture.literal(&first, "body: first message");
-                let expected = format!("\x1b[200~{literal}\x1b[201~");
+                let staged = format!("\x1b[200~{literal}\x1b[201~");
+                let submitted = format!("{staged}\r");
                 take_counts();
+                let mut previous = 0;
                 let mut step =
-                    |fixture: &mut DeliveryFixture, text, advance, inspections, head_reads| {
-                        fixture.step(director, text, advance).unwrap();
+                    |fixture: &mut DeliveryFixture, text, elapsed: u64, inspections, head_reads| {
+                        fixture.step(director, text, elapsed - previous).unwrap();
+                        previous = elapsed;
                         assert_eq!(
                             take_counts(),
                             Counts {
                                 inspections,
                                 head_reads
                             },
-                            "{name}: {advance} ms advance"
+                            "{name}: at {elapsed} ms"
                         );
                     };
                 step(fixture, Some(""), 0, 1, 1);
                 let sent = fixture.read(&first);
                 assert_eq!(sent.status, Sent, "{name}");
                 assert_eq!(sent.status_timestamp, fixture.clock.wall_stamp(), "{name}");
-                step(fixture, Some(&literal), 50, 1, 0);
-                step(fixture, None, 49, 0, 0);
-                step(fixture, None, 1, 1, 0);
-                step(fixture, None, 150, 1, 0);
-                step(fixture, None, 750, 1, 0);
-                step(fixture, None, 49, 0, 0);
-                assert_eq!(fixture.io.pty.written, expected.as_bytes(), "{name}");
-                step(fixture, None, 1, 1, 0);
-                let submitted = [expected.as_bytes(), b"\r"].concat();
-                assert_eq!(fixture.io.pty.written, submitted, "{name}");
-                step(fixture, Some(""), empty_at - 1050, 1, 0);
-                if let Some(early) = early_check {
-                    step(fixture, None, early - empty_at, 1, 0);
-                    assert_eq!(fixture.io.pty.written, submitted, "{name}");
-                    assert_eq!(fixture.read(&next).status, Queued, "{name}");
-                    step(fixture, None, released_at - early, 1, reads_at_release);
-                    assert_eq!(fixture.read(&next).status, Queued, "{name}");
-                    step(fixture, None, 200, 1, 1);
-                } else {
-                    step(fixture, None, released_at - empty_at, 1, reads_at_release);
+                step(fixture, None, 2, 1, 0);
+                assert_eq!(fixture.io.pty.written, staged.as_bytes(), "{name}");
+                step(fixture, Some(&literal), 52, 1, 0);
+                assert_eq!(fixture.io.pty.written, submitted.as_bytes(), "{name}");
+                step(fixture, None, 101, 0, 0);
+                step(fixture, Some(""), release_at, 1, 1);
+                if !queued_before_release {
+                    assert_eq!(fixture.io.pty.written, submitted.as_bytes(), "{name}");
+                    step(fixture, None, 103, 0, 0);
+                    next = Some(fixture.send("next message"));
+                    step(fixture, None, 150, 0, 0);
+                    step(fixture, None, 249, 0, 0);
+                    let queued = next.as_ref().unwrap();
+                    assert_eq!(fixture.read(queued), *queued, "{name}");
+                    assert_eq!(fixture.io.pty.written, submitted.as_bytes(), "{name}");
+                    step(fixture, None, 250, 1, 1);
                 }
+                let next = next.expect("the trace queues a second message");
                 assert_eq!(fixture.read(&first), sent, "{name}");
-                assert_eq!(fixture.read(&next).status, Sent, "{name}");
-                let next_literal = fixture.literal(&next, "body: next message");
-                let next_framed = format!("\x1b[200~{next_literal}\x1b[201~");
+                let next_sent = fixture.read(&next);
+                assert_eq!(next_sent.status, Sent, "{name}");
                 assert_eq!(
-                    fixture.io.pty.written,
-                    [submitted.as_slice(), next_framed.as_bytes()].concat(),
+                    next_sent.status_timestamp,
+                    fixture.clock.wall_stamp(),
                     "{name}"
                 );
+                let next_literal = fixture.literal(&next, "body: next message");
+                let staged_b = format!("{submitted}\x1b[200~{next_literal}\x1b[201~");
+                assert_eq!(fixture.io.pty.written, staged_b.as_bytes(), "{name}");
+                let stage_at = if queued_before_release {
+                    release_at
+                } else {
+                    250
+                };
+                step(fixture, Some(&next_literal), stage_at + 2, 1, 0);
+                let submitted_b = format!("{staged_b}\r");
+                assert_eq!(fixture.io.pty.written, submitted_b.as_bytes(), "{name}");
+                step(fixture, Some(&literal), stage_at + 600_002, 1, 0);
+                assert_eq!(fixture.io.pty.written, submitted_b.as_bytes(), "{name}");
+                assert_eq!(fixture.read(&next), next_sent, "{name}");
             });
         }
+    }
+
+    #[test]
+    fn director_forwards_pending_human_input_before_admitting_on_release() {
+        use crate::broker::MessageStatus::Sent;
+        use crate::runtime::preview::test_support::{Counts, take_counts};
+
+        with_delivery(|fixture, director| {
+            let first = fixture.send("first message");
+            let next = fixture.send("next message");
+            let literal = fixture.literal(&first, "body: first message");
+            let submitted = format!("\x1b[200~{literal}\x1b[201~\r");
+            fixture.step(director, Some(""), 0).unwrap();
+            fixture.step(director, None, 2).unwrap();
+            fixture.step(director, Some(&literal), 50).unwrap();
+            assert_eq!(fixture.io.pty.written, submitted.as_bytes());
+
+            fixture.io.pty.blocked = true;
+            fixture.io.terminal.0.chunks.push_back(b"x".to_vec());
+            take_counts();
+            fixture.step(director, Some(""), 50).unwrap();
+            assert_eq!(take_counts().head_reads, 0);
+            assert_eq!(director.marker.message_id(), Some(first.message_id));
+            assert_eq!(fixture.read(&next), next);
+            assert_eq!(fixture.io.pty.written, submitted.as_bytes());
+
+            fixture.io.pty.blocked = false;
+            fixture.step(director, None, 2).unwrap();
+            assert_eq!(fixture.io.pty.written, format!("{submitted}x").as_bytes());
+            assert_eq!(take_counts(), Counts::default());
+            fixture.step(director, Some(""), 48).unwrap();
+            assert_eq!(
+                take_counts(),
+                Counts {
+                    inspections: 1,
+                    head_reads: 1
+                }
+            );
+            let next_literal = fixture.literal(&next, "body: next message");
+            assert_eq!(
+                fixture.io.pty.written,
+                format!("{submitted}x\x1b[200~{next_literal}\x1b[201~").as_bytes()
+            );
+            assert_eq!(fixture.read(&next).status, Sent);
+        });
     }
 
     #[test]
@@ -1432,7 +1485,7 @@ mod tests {
     }
 
     #[test]
-    fn director_restarts_quiet_time_after_keyboard_activity() {
+    fn director_requires_fresh_child_output_after_keyboard_activity() {
         use crate::broker::MessageStatus::{Queued, Sent};
         use crate::runtime::preview::test_support::take_counts;
 
@@ -1442,7 +1495,7 @@ mod tests {
             let literal = fixture.literal(&first, "body: editable message");
             fixture.step(director, Some(""), 0).unwrap();
             let before = fixture.io.pty.written.clone();
-            fixture.step(director, Some(&literal), 100).unwrap();
+            fixture.step(director, Some(""), 100).unwrap();
             take_counts();
             fixture.io.terminal.0.chunks.push_back(b"x".to_vec());
             fixture.step(director, None, 10).unwrap();
@@ -1451,9 +1504,6 @@ mod tests {
             fixture.step(director, None, 1000).unwrap();
             assert_eq!(fixture.io.pty.written, [before.as_slice(), b"x"].concat());
             fixture.step(director, Some(&literal), 1100).unwrap();
-            fixture.step(director, None, 950).unwrap();
-            assert_eq!(fixture.io.pty.written, [before.as_slice(), b"x"].concat());
-            fixture.step(director, None, 50).unwrap();
             assert_eq!(fixture.io.pty.written, [before.as_slice(), b"x\r"].concat());
             assert_eq!(fixture.read(&first).status, Sent);
             assert_eq!(fixture.read(&next).status, Queued);
@@ -1462,16 +1512,15 @@ mod tests {
 
     #[test]
     fn director_waits_for_a_submit_before_releasing_a_permanent_blank() {
-        use crate::broker::MessageStatus::{Queued, Sent};
+        use crate::broker::MessageStatus::Sent;
 
         with_delivery(|fixture, director| {
             let first = fixture.send("first message");
             let next = fixture.send("next message");
-            let literal = fixture.literal(&first, "body: first message");
             fixture.step(director, Some(""), 0).unwrap();
             let sent = fixture.read(&first);
             let initial_bytes = fixture.io.pty.written.clone();
-            fixture.step(director, Some(&literal), 50).unwrap();
+            fixture.step(director, Some(""), 50).unwrap();
             let resized = TerminalSize {
                 rows: SIZE.rows,
                 cols: SIZE.cols - 5,
@@ -1506,11 +1555,6 @@ mod tests {
                 .chunks
                 .push_back(codex_composer_frame(resized, ""));
             fixture.step(director, None, 250).unwrap();
-            fixture.step(director, None, 999).unwrap();
-            assert_eq!(fixture.io.pty.written, submitted);
-            assert_eq!(fixture.read(&next).status, Queued);
-            fixture.step(director, None, 50).unwrap();
-            fixture.step(director, None, 250).unwrap();
             let next_sent = fixture.read(&next);
             assert_eq!(next_sent.status, Sent);
             let next_literal = fixture.literal(&next, "body: next message");
@@ -1523,19 +1567,15 @@ mod tests {
     }
 
     #[test]
-    fn director_reuses_elapsed_quiet_time_after_a_pending_duplicate_resize() {
+    fn director_submits_on_the_first_inspection_after_a_pending_duplicate_resize() {
         with_delivery(|fixture, director| {
             let message = fixture.send("resize while due");
             let literal = fixture.literal(&message, "body: resize while due");
             fixture.step(director, Some(""), 0).unwrap();
             let staged = fixture.io.pty.written.clone();
             let sent = fixture.read(&message);
-            fixture.step(director, Some(&literal), 50).unwrap();
-            fixture.step(director, None, 950).unwrap();
-            assert_eq!(fixture.io.pty.written, staged);
-
             fixture.io.resize.store(true, Ordering::Release);
-            fixture.step(director, None, 50).unwrap();
+            fixture.step(director, Some(&literal), 50).unwrap();
             assert_eq!(fixture.io.pty.written, staged);
             let sequence = fixture.io.transport.screen_seq();
             fixture.io.resize.store(false, Ordering::Release);
@@ -1565,11 +1605,9 @@ mod tests {
                 fixture.step(director, Some(""), 0).unwrap();
                 let first_sent = fixture.read(&first);
                 fixture.step(director, Some(&first_literal), 50).unwrap();
-                fixture.step(director, None, 1000).unwrap();
                 let submitted_a = format!("\x1b[200~{first_literal}\x1b[201~\r");
                 assert_eq!(fixture.io.pty.written, submitted_a.as_bytes(), "{name}");
                 fixture.step(director, Some(""), 250).unwrap();
-                fixture.step(director, None, 1000).unwrap();
                 assert_eq!(director.marker.message_id(), None, "{name}");
 
                 let second = fixture.send("B");
@@ -1589,7 +1627,6 @@ mod tests {
                 let shown = if before_second_write {
                     format!("{first_literal} {second_literal}")
                 } else {
-                    fixture.step(director, Some(&second_literal), 50).unwrap();
                     first_literal.clone()
                 };
                 fixture.step(director, Some(&shown), 50).unwrap();
@@ -1635,9 +1672,8 @@ mod tests {
                     .binding
                     .clone()
                     .expect("the first turn verifies the binding");
-                fixture.step(director, Some(&literal), 50).unwrap();
                 if draft_only {
-                    fixture.step(director, None, 950).unwrap();
+                    fixture.step(director, None, 250).unwrap();
                 }
                 assert_eq!(fixture.io.pty.written, staged_bytes, "{name}");
 
@@ -1658,7 +1694,7 @@ mod tests {
                 );
                 take_counts();
                 fixture
-                    .step(director, None, if draft_only { 50 } else { 950 })
+                    .step(director, Some(&literal), if draft_only { 50 } else { 250 })
                     .unwrap();
                 assert_eq!(
                     take_counts(),
@@ -1758,16 +1794,12 @@ mod tests {
             assert_eq!(fixture.io.pty.written, staged);
 
             fixture.step(director, Some(&literal), 100).unwrap();
-            fixture.step(director, None, 900).unwrap();
-            assert_eq!(fixture.io.pty.written, staged);
-
-            fixture.step(director, None, 150).unwrap();
             assert_eq!(fixture.io.pty.written, [staged.as_slice(), b"\r"].concat());
         });
     }
 
     #[test]
-    fn director_starts_a_new_quiet_interval_after_a_dialog_releases_the_exact_draft() {
+    fn director_submits_the_exact_draft_on_the_first_verified_frame_after_a_dialog() {
         use crate::broker::MessageStatus::Sent;
 
         with_delivery(|fixture, director| {
@@ -1776,10 +1808,6 @@ mod tests {
             fixture.step(director, Some(""), 0).unwrap();
             let staged = fixture.io.pty.written.clone();
             assert_eq!(staged, format!("\x1b[200~{literal}\x1b[201~").as_bytes());
-            fixture.step(director, Some(&literal), 100).unwrap();
-            fixture.step(director, None, 700).unwrap();
-            assert_eq!(fixture.io.pty.written, staged);
-
             fixture
                 .io
                 .pty
@@ -1792,9 +1820,6 @@ mod tests {
             assert_eq!(fixture.read(&message).status, Sent);
 
             fixture.step(director, Some(&literal), 100).unwrap();
-            fixture.step(director, None, 900).unwrap();
-            assert_eq!(fixture.io.pty.written, staged);
-            fixture.step(director, None, 150).unwrap();
             assert_eq!(fixture.io.pty.written, [staged.as_slice(), b"\r"].concat());
         });
     }

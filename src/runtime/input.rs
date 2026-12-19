@@ -5667,7 +5667,7 @@ pub(super) fn receive_input_expiration(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn staged_bracketed_message_waits_for_paste_mode_and_a_new_quiet_second() {
+    fn staged_bracketed_message_submits_on_the_first_inspection_after_paste_mode_returns() {
         use crate::broker::MessageStatus::Sent;
         use crate::runtime::TerminalSize;
         use crate::runtime::service::test_support::scenario::{Paint, Runner, Step};
@@ -5703,15 +5703,12 @@ mod tests {
         let literal = runner.message_line(BODY);
         let framed = format!("\x1b[200~{literal}\x1b[201~").into_bytes();
         assert_eq!(runner.child.written, framed);
-        runner.run_for(Duration::from_millis(400));
         runner.child.draw(b"\x1b[?2004l".to_vec());
         runner.run_for(Duration::from_secs(2));
         assert_eq!(runner.child.written, framed);
 
         runner.child.draw(b"\x1b[?2004h".to_vec());
-        runner.run_for(Duration::from_millis(900));
-        assert_eq!(runner.child.written, framed);
-        runner.run_for(Duration::from_millis(300));
+        runner.run_for(Duration::from_millis(100));
         assert_eq!(runner.child.written, [framed.as_slice(), b"\r"].concat());
         assert_eq!(runner.message_status(BODY), Sent);
     }
