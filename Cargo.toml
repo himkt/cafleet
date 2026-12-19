@@ -1,3 +1,8 @@
+[workspace]
+members = ["crates/cafleet-terminal"]
+default-members = ["."]
+resolver = "3"
+
 [package]
 name = "cafleet"
 version = "0.39.1"
@@ -7,13 +12,11 @@ edition = "2024"
 unsafe_code = "deny"
 
 [dependencies]
+cafleet-terminal = { path = "crates/cafleet-terminal", features = ["pty"] }
 clap = { version = "4", features = ["derive"] }
-nix = { version = "0.32", features = ["signal", "fs", "poll", "term", "process", "user", "socket"] }
-portable-pty = "0.9"
-filedescriptor = "0.8"
+nix = { version = "0.32", features = ["signal", "fs", "poll", "process", "user", "socket"] }
 jiff = { version = "1.1.1", default-features = false, features = ["std"] }
-vt100 = "0.18.1"
-rustix = { version = "1", features = ["termios", "time"] }
+rustix = { version = "1", features = ["time"] }
 signal-hook = "0.4"
 regex = "1"
 rusqlite = { version = "0.43", features = ["bundled", "hooks"] }
@@ -25,7 +28,9 @@ tempfile = "3"
 unicode-width = "0.2"
 
 [dev-dependencies]
+nix = { version = "0.32", features = ["term"] }
 rusqlite = { version = "0.43", features = ["trace"] }
+rustix = { version = "1", features = ["termios"] }
 
 [profile.dev.package."*"]
 opt-level = 2

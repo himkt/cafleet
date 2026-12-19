@@ -28,6 +28,7 @@ use crate::pane_lock::PaneLock;
 use crate::runtime::preview::{Delivery, MessagePty, Preview};
 use crate::runtime::*;
 use crate::time::Deadline;
+use cafleet_terminal::input::{PASTE_END, PASTE_START};
 use rusqlite::Connection;
 use rusqlite::TransactionBehavior;
 use std::collections::BTreeMap;
@@ -52,8 +53,6 @@ const POST_SUBMIT_VERIFICATION: Duration = Duration::from_secs(2);
 const BARE_CLEAR_CONFIRMATION: Duration = Duration::from_millis(50);
 pub(crate) const PRE_SUBMIT_WINDOW: Duration = Duration::from_secs(1);
 const PASTE_CLOSE_RESERVE: Duration = Duration::from_millis(250);
-const PASTE_OPEN: &[u8] = b"\x1b[200~";
-const PASTE_CLOSE: &[u8] = b"\x1b[201~";
 const FALLBACK_ESCAPE: u8 = 0x1b;
 const FALLBACK_ENTER: u8 = 0x0d;
 const ANSWER_ALREADY_SENT: &str = "an answer was already sent for this episode";
@@ -557,8 +556,8 @@ fn composer_stage_text(operation: ComposerOperation, literal: &[u8]) -> Result<[
         .strip_prefix(prefix)
         .ok_or_else(|| error("composer literal stage lacks its operation prefix"))?;
     let body = body
-        .strip_prefix(PASTE_OPEN)
-        .and_then(|framed| framed.strip_suffix(PASTE_CLOSE))
+        .strip_prefix(PASTE_START)
+        .and_then(|framed| framed.strip_suffix(PASTE_END))
         .unwrap_or(body);
     let body = std::str::from_utf8(body).map_err(|_| error("composer literal is not UTF-8"))?;
     let prefix = std::str::from_utf8(prefix).expect("operation prefixes are UTF-8");
@@ -779,7 +778,7 @@ impl InputGuard<'_> {
             } => {
                 if *closing {
                     ensure(
-                        bytes == PASTE_CLOSE,
+                        bytes == PASTE_END,
                         "paste cleanup writes only its closing marker",
                     )?;
                     self.permit = GuardPermit::ConsumedPreIo;
@@ -2895,7 +2894,7 @@ impl InputCoordinator {
         let literal_index = usize::from(composer.method == storage::DeliveryMethod::Fallback);
         let staged = &composer.stages[literal_index];
         let chunks = composer_stage_text(composer.operation, staged)?;
-        let framing = if staged[composer.operation.prefix().len()..].starts_with(PASTE_OPEN) {
+        let framing = if staged[composer.operation.prefix().len()..].starts_with(PASTE_START) {
             "bracketed_paste"
         } else {
             "plain"
@@ -4413,7 +4412,7 @@ impl InputCoordinator {
     fn prepare_paste_close(&mut self, id: AttemptKey, stop: ComposerStop) -> Result<()> {
         let pending = self.pending.as_mut().expect("stopped composer remains");
         pending.composer_mut().expect("ordinary composer").stop = Some(stop);
-        pending.bytes = Arc::from(PASTE_CLOSE);
+        pending.bytes = Arc::from(PASTE_END);
         pending.phase = InputPhase::Closing;
         let retained = self.operations.get_mut(&id).expect("stopped input remains");
         let RetainedSelection::Composer { closing, .. } = &mut retained.selection else {
@@ -4485,15 +4484,15 @@ impl InputCoordinator {
         let prefix = composer.operation.prefix().len();
         let bracketed = literal
             .get(prefix..)
-            .is_some_and(|bytes| bytes.starts_with(PASTE_OPEN));
+            .is_some_and(|bytes| bytes.starts_with(PASTE_START));
         let complete_prefix = std::str::from_utf8(&literal[..written]).is_ok()
             && (!bracketed
                 || written <= prefix
-                || (written >= prefix + PASTE_OPEN.len()
-                    && written <= literal.len() - PASTE_CLOSE.len())
+                || (written >= prefix + PASTE_START.len()
+                    && written <= literal.len() - PASTE_END.len())
                 || written == literal.len());
         let needs_close =
-            bracketed && written >= prefix + PASTE_OPEN.len() && written < literal.len();
+            bracketed && written >= prefix + PASTE_START.len() && written < literal.len();
         Ok((
             ComposerStop {
                 cause,
@@ -5086,7 +5085,7 @@ impl InputCoordinator {
             clock: self.services.clock.clone(),
             exclusion: std::marker::PhantomData,
         };
-        let written = transport.write_programmatic(pty, PASTE_CLOSE, &mut guard, effective);
+        let written = transport.write_programmatic(pty, PASTE_END, &mut guard, effective);
         drop(guard);
         let effective = if deferred {
             self.services.clock.now() + DEFERRED_FINALIZATION
@@ -8554,7 +8553,7 @@ mod tests {
                             .iter()
                             .map(|offer| String::from_utf8_lossy(offer).into_owned())
                             .collect::<Vec<_>>(),
-                        host.transport.snapshot().screen.contents()
+                        host.transport.snapshot().view().contents()
                     );
                     housekeep(host);
                     host.drain();

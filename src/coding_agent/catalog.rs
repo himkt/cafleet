@@ -12,6 +12,8 @@ use crate::coding_agent::geometry::TextWindow;
 use crate::error::CafleetError;
 use crate::error::Result;
 use crate::runtime::ScreenSnapshot;
+use cafleet_terminal::input::{PASTE_END, PASTE_START};
+use cafleet_terminal::screen::{Cell, Color};
 use regex::Regex;
 use serde::Deserialize;
 use serde::Deserializer;
@@ -376,7 +378,7 @@ impl LiteralFraming {
     fn markers(self) -> (&'static [u8], &'static [u8]) {
         match self {
             Self::Plain => (b"", b""),
-            Self::BracketedPaste => (b"\x1b[200~", b"\x1b[201~"),
+            Self::BracketedPaste => (PASTE_START, PASTE_END),
         }
     }
 }
@@ -503,7 +505,7 @@ pub(super) enum CursorRule {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SuggestionStyle {
     Faint,
-    Foreground(vt100::Color),
+    Foreground(Color),
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -529,10 +531,10 @@ fn suggestion_style(raw: RawSuggestion) -> Result<SuggestionStyle> {
     match (raw.style.faint, raw.style.foreground) {
         (Some(true), None) => Ok(SuggestionStyle::Faint),
         (None, Some(RawColour::Indexed { index })) => {
-            Ok(SuggestionStyle::Foreground(vt100::Color::Idx(index)))
+            Ok(SuggestionStyle::Foreground(Color::Indexed(index)))
         }
         (None, Some(RawColour::Rgb { r, g, b })) => {
-            Ok(SuggestionStyle::Foreground(vt100::Color::Rgb(r, g, b)))
+            Ok(SuggestionStyle::Foreground(Color::Rgb(r, g, b)))
         }
         _ => Err(invalid(
             "a suggestion style is exactly {\"faint\": true} or one indexed or rgb foreground",
@@ -857,7 +859,7 @@ pub(super) struct NotificationDraft {
     pub(super) rows: NotificationRows,
 }
 
-fn paint_style(cell: &vt100::Cell) -> (vt100::Color, vt100::Color, bool, bool, bool, bool, bool) {
+fn paint_style(cell: Cell<'_>) -> (Color, Color, bool, bool, bool, bool, bool) {
     (
         cell.fgcolor(),
         cell.bgcolor(),
@@ -871,15 +873,15 @@ fn paint_style(cell: &vt100::Cell) -> (vt100::Color, vt100::Color, bool, bool, b
 
 pub(super) fn claude_block_cursor(screen: &ScreenSnapshot, row: u16) -> Option<u16> {
     let (cursor_row, col) = screen.cursor?;
-    if cursor_row != row || !screen.screen.hide_cursor() {
+    if cursor_row != row || !screen.view().hide_cursor() {
         return None;
     }
-    let cell = screen.screen.cell(row, col)?;
+    let cell = screen.view().cell(row, col)?;
     (cell.contents() == " "
         && paint_style(cell)
             == (
-                vt100::Color::Default,
-                vt100::Color::Default,
+                Color::Default,
+                Color::Default,
                 false,
                 false,
                 true,
@@ -1169,20 +1171,17 @@ impl ComposerTextSpec {
         marker.into_iter().chain(segment).min()
     }
 
-    fn codex_inset_padding(
-        screen: &ScreenSnapshot,
-        editable: ScreenRegion,
-    ) -> Option<&vt100::Cell> {
+    fn codex_inset_padding(screen: &ScreenSnapshot, editable: ScreenRegion) -> Option<Cell<'_>> {
         let top = editable.top.checked_sub(1)?;
         let bottom = editable.bottom;
         if !screen.covered_rows.contains(&top) || !screen.covered_rows.contains(&bottom) {
             return None;
         }
-        let sample = screen.screen.cell(top, 0)?;
+        let sample = screen.view().cell(top, 0)?;
         let style = paint_style(sample);
         let uniform = [top, bottom].into_iter().all(|row| {
             (0..screen.painted_cols).all(|col| {
-                let cell = screen.screen.cell(row, col).expect("covered inset cell");
+                let cell = screen.view().cell(row, col).expect("covered inset cell");
                 cell.contents() == " " && paint_style(cell) == style
             })
         });
@@ -1195,13 +1194,13 @@ impl ComposerTextSpec {
         row: u16,
         (prefix, alternate_prefix): (&Regex, Option<&Regex>),
         (width, painted_width): (usize, usize),
-        inset_padding: Option<&vt100::Cell>,
+        inset_padding: Option<Cell<'_>>,
         block_cursor: Option<usize>,
     ) -> Option<EditorRow> {
         let last_col = screen.painted_cols.checked_sub(1)?;
         let cell = |col| {
             screen
-                .screen
+                .view()
                 .cell(row, col)
                 .expect("editor row inside screen")
         };
@@ -1279,8 +1278,8 @@ impl ComposerTextSpec {
             .unwrap_or(rendered_end);
         let proven_end = styled_end.max(cursor_end);
         let default_style = (
-            vt100::Color::Default,
-            vt100::Color::Default,
+            Color::Default,
+            Color::Default,
             false,
             false,
             false,
@@ -1316,7 +1315,7 @@ impl ComposerTextSpec {
             painted_remaining: (payload_start + painted_width).saturating_sub(proven_end),
             first_cell_width,
             first_word_width,
-            terminal_wrap: screen.screen.row_wrapped(row),
+            terminal_wrap: screen.view().row_wrapped(row),
             caret,
             cursor_suffix: cursor_end.saturating_sub(styled_end),
             painted_suffix: styled_end > rendered_end,
@@ -5116,7 +5115,7 @@ pub(crate) mod test_support {
         let (row, _) = snapshot
             .cursor
             .expect("a replayed runner screen has a cursor");
-        let lines: Vec<String> = snapshot.screen.rows(0, snapshot.cols).collect();
+        let lines: Vec<String> = snapshot.view().rows(0, snapshot.cols).collect();
         let line = lines
             .get(usize::from(row))
             .expect("the cursor row is on the screen")
@@ -7459,6 +7458,8 @@ mod tests {
 
         #[test]
         fn fixture_replay_applies_each_style_run_and_keeps_its_background() {
+            use cafleet_terminal::screen::Color;
+
             let mut fixture = screen("faint grey both plain");
             fixture["cell_backgrounds"] =
                 json!([{"row":0,"start_col":11,"end_col":15,"bg":{"kind":"indexed","index":4}}]);
@@ -7473,28 +7474,28 @@ mod tests {
                 true,
                 None,
             );
-            let cell = |col: u16| replayed.screen.cell(0, col).unwrap().clone();
+            let cell = |col: u16| replayed.view().cell(0, col).unwrap();
             assert_eq!(
-                replayed.screen.contents_between(0, 0, 0, 21),
+                replayed.view().contents_between(0, 0, 0, 21),
                 "faint grey both plain"
             );
             for col in 0..5 {
                 assert!(cell(col).dim(), "column {col} is faint");
-                assert_eq!(cell(col).fgcolor(), vt100::Color::Default);
+                assert_eq!(cell(col).fgcolor(), Color::Default);
             }
             for col in 6..10 {
                 assert!(!cell(col).dim(), "column {col}");
-                assert_eq!(cell(col).fgcolor(), vt100::Color::Idx(8));
+                assert_eq!(cell(col).fgcolor(), Color::Indexed(8));
             }
             for col in 11..15 {
                 assert!(cell(col).dim(), "column {col}");
-                assert_eq!(cell(col).fgcolor(), vt100::Color::Rgb(10, 20, 30));
-                assert_eq!(cell(col).bgcolor(), vt100::Color::Idx(4));
+                assert_eq!(cell(col).fgcolor(), Color::Rgb(10, 20, 30));
+                assert_eq!(cell(col).bgcolor(), Color::Indexed(4));
             }
             for col in [5, 10, 15, 16, 20] {
                 assert!(!cell(col).dim(), "column {col} keeps the default style");
-                assert_eq!(cell(col).fgcolor(), vt100::Color::Default);
-                assert_eq!(cell(col).bgcolor(), vt100::Color::Default);
+                assert_eq!(cell(col).fgcolor(), Color::Default);
+                assert_eq!(cell(col).bgcolor(), Color::Default);
             }
         }
 
@@ -14606,8 +14607,8 @@ mod tests {
             assert_eq!(replayed.cursor, None);
             assert_eq!(replayed.alternate_screen, None);
             assert_eq!(
-                replayed.screen.contents(),
-                recorded.screen.contents(),
+                replayed.view().contents(),
+                recorded.view().contents(),
                 "the rows replay at their positions"
             );
         }

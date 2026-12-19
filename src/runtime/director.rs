@@ -1,7 +1,7 @@
 use super::director_session::{Binding, Sample, Session, launch_ancestry};
 use super::marker::Marker;
 use super::preview::{Delivery, MessagePty, Preview, PreviewSchedule};
-use super::service::{NonblockingFile, SignalGuards};
+use super::service::SignalGuards;
 use super::*;
 use crate::coding_agent::catalog::DirectorPty;
 use crate::coding_agent::detector::ComposerSource;
@@ -11,9 +11,8 @@ use crate::db::{database_exists, invocation_connection};
 use crate::multiplexer::{MuxBackend, caller};
 use crate::pane_lock::PaneLock;
 use crate::time::{Clock, Deadline, SystemClock};
-use filedescriptor::FileDescriptor;
+use cafleet_terminal::attached::{self, AttachedTerminal};
 use rusqlite::Connection;
-use std::io::IsTerminal;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::{
@@ -61,7 +60,7 @@ pub(crate) fn run(
         ));
     };
     ensure(
-        std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+        attached::is_terminal(&std::io::stdin()) && attached::is_terminal(&std::io::stdout()),
         "cafleet launch requires interactive stdin and stdout",
     )?;
     let cwd = std::env::current_dir().map_err(io_error)?;
@@ -73,10 +72,7 @@ pub(crate) fn run(
     let candidate = director_candidate(&argv);
     argv[0] = executable_arg.into();
 
-    let terminal = FileDescriptor::dup(&std::io::stdin())
-        .map_err(io_error)?
-        .as_file()
-        .map_err(io_error)?;
+    let terminal = AttachedTerminal::new(&std::io::stdin()).map_err(io_error)?;
     let clock = Arc::new(SystemClock);
     let mut attachment = match candidate {
         Some(agent) => DirectorAttachment::prepare(
@@ -90,13 +86,13 @@ pub(crate) fn run(
         None => None,
     };
     let result = (|| {
-        let initial_size = terminal_size(&terminal)?;
-        let mut relay = Relay::prepare(initial_size, clock)?;
+        let initial_size = terminal.size().map_err(io_error)?.into();
+        let mut relay = Relay::prepare(initial_size, clock, terminal)?;
         let _signals = SignalGuards::new(relay.terminate.clone(), relay.resize.clone())?;
-        let mut guard = RawTerminalGuard::enter(&terminal)?;
+        relay.terminal.enter_raw().map_err(io_error)?;
         let result = (|| {
             relay.resize.store(false, Ordering::Release);
-            let size = terminal_size(&terminal)?;
+            let size = relay.terminal.size().map_err(io_error)?.into();
             if size != initial_size {
                 relay.transport.resize(&mut relay.pty, size)?;
             }
@@ -108,12 +104,11 @@ pub(crate) fn run(
             };
             let child = relay.pty.spawn_launch(&spec)?;
             match &mut attachment {
-                Some(attachment) => attachment.serve(&mut relay, &terminal, &child),
-                None => relay.serve(&terminal, |_, _| Ok(())),
+                Some(attachment) => attachment.serve(&mut relay, &child),
+                None => relay.serve(|_, _| Ok(())),
             }
         })();
-        let result = CafleetError::merge_cleanup(result, relay.shutdown());
-        CafleetError::merge_cleanup(result, guard.restore())
+        CafleetError::merge_cleanup(result, relay.shutdown())
     })();
     if let Some(attachment) = attachment
         && let Err(cause) = attachment.session.remove(&attachment.conn)
@@ -185,15 +180,10 @@ impl DirectorAttachment {
         }))
     }
 
-    fn serve(
-        &mut self,
-        relay: &mut Relay,
-        terminal: &std::fs::File,
-        child: &ProcessIdentity,
-    ) -> Result<i32> {
+    fn serve(&mut self, relay: &mut Relay, child: &ProcessIdentity) -> Result<i32> {
         if let Err(cause) = self.session.publish_child(&self.conn, child) {
             return match relay.pty.try_wait() {
-                Ok(Some(_)) => relay.serve(terminal, |_, _| Ok(())),
+                Ok(Some(_)) => relay.serve(|_, _| Ok(())),
                 Ok(None) => Err(cause),
                 Err(probe) => Err(cause.with_diagnostic(format!("checking native exit: {probe}"))),
             };
@@ -212,15 +202,22 @@ impl DirectorAttachment {
             .composer_plan(self.agent, ComposerOperation::Prompt)
             .expect("validated Director prompt plan");
         relay.transport.set_preview_submit(plan.submit());
-        relay.serve(terminal, |io, now| {
-            director.advance(io, &mut self.conn, now)
-        })
+        relay.serve(|io, now| director.advance(io, &mut self.conn, now))
     }
 }
 
-struct Relay<I = NonblockingFile, P = PtySession, D = NonblockingFile> {
-    input: I,
-    output: D,
+trait RelayTerminal {
+    fn endpoints(&mut self) -> Result<(impl ByteInput + '_, impl Display + '_)>;
+}
+
+impl RelayTerminal for AttachedTerminal {
+    fn endpoints(&mut self) -> Result<(impl ByteInput + '_, impl Display + '_)> {
+        AttachedTerminal::endpoints(self).map_err(io_error)
+    }
+}
+
+struct Relay<T = AttachedTerminal, P = PtySession> {
+    terminal: T,
     pty: P,
     transport: Transport,
     clock: Arc<dyn Clock>,
@@ -261,27 +258,26 @@ impl ScreenObserver for RelayObserver {
 }
 
 impl Relay {
-    fn prepare(size: TerminalSize, clock: Arc<dyn Clock>) -> Result<Self> {
+    fn prepare(
+        size: TerminalSize,
+        clock: Arc<dyn Clock>,
+        terminal: AttachedTerminal,
+    ) -> Result<Self> {
         let pty = PtySession::prepare(size, clock.clone())?;
-        Self::new(
-            size,
-            clock,
-            NonblockingFile::new(&std::io::stdin())?,
-            pty,
-            NonblockingFile::new(&std::io::stdout())?,
-        )
+        let mut relay = Self::new(size, clock, terminal, pty)?;
+        relay
+            .terminal
+            .configure_nonblocking(&std::io::stdout())
+            .map_err(io_error)?;
+        Ok(relay)
     }
-    fn serve(
-        &mut self,
-        terminal: &std::fs::File,
-        mut advance: impl FnMut(&mut Self, Instant) -> Result<()>,
-    ) -> Result<i32> {
+    fn serve(&mut self, mut advance: impl FnMut(&mut Self, Instant) -> Result<()>) -> Result<i32> {
         let mut exit = None;
         let mut until = None;
         loop {
             if self.resize.swap(false, Ordering::AcqRel) && exit.is_none() {
-                self.transport
-                    .resize(&mut self.pty, terminal_size(terminal)?)?;
+                let size = self.terminal.size().map_err(io_error)?.into();
+                self.transport.resize(&mut self.pty, size)?;
             }
             let progress = self.tick()?;
             let now = self.clock.now();
@@ -321,10 +317,11 @@ impl Relay {
         let deadlines = ShutdownDeadlines::starting_now(self.clock.as_ref());
         let cleanup = self.pty.shutdown(deadlines);
         let result = (|| {
+            let (_, mut output) = self.terminal.endpoints().map_err(io_error)?;
             while self.transport.pending_display_bytes() > 0
                 && self.clock.now() < deadlines.storage_deadline()
             {
-                self.transport.flush_display(&mut self.output)?;
+                self.transport.flush_display(&mut output)?;
                 if self.transport.pending_display_bytes() > 0 {
                     nap_until(self.clock.as_ref(), deadlines.storage_deadline());
                 }
@@ -334,13 +331,12 @@ impl Relay {
                 &cleanup.diagnostics.join(", "),
             )
         })();
-        let result = CafleetError::merge_cleanup(result, self.output.restore());
-        CafleetError::merge_cleanup(result, self.input.restore())
+        CafleetError::merge_cleanup(result, self.terminal.restore().map_err(io_error))
     }
 }
 
-impl<I: ByteInput, P: PtyIo, D: Display> Relay<I, P, D> {
-    fn new(size: TerminalSize, clock: Arc<dyn Clock>, input: I, pty: P, output: D) -> Result<Self> {
+impl<T: RelayTerminal, P: PtyIo> Relay<T, P> {
+    fn new(size: TerminalSize, clock: Arc<dyn Clock>, terminal: T, pty: P) -> Result<Self> {
         let transport = Transport::new(
             size,
             TransportLimits {
@@ -354,8 +350,7 @@ impl<I: ByteInput, P: PtyIo, D: Display> Relay<I, P, D> {
             pty,
             transport,
             clock,
-            input,
-            output,
+            terminal,
             terminate: Arc::default(),
             resize: Arc::default(),
             observer: RelayObserver::default(),
@@ -365,18 +360,16 @@ impl<I: ByteInput, P: PtyIo, D: Display> Relay<I, P, D> {
         self.terminate.load(Ordering::Acquire)
     }
     fn tick(&mut self) -> Result<TransportProgress> {
-        self.transport.tick(
-            &mut self.input,
-            &mut self.pty,
-            &mut self.output,
-            &mut self.observer,
-        )
+        let (mut input, mut output) = self.terminal.endpoints()?;
+        self.transport
+            .tick(&mut input, &mut self.pty, &mut output, &mut self.observer)
     }
     fn drain(&mut self, deadline: Instant) -> Result<()> {
+        let (mut input, mut output) = self.terminal.endpoints()?;
         self.transport.quiesce_for_input(
-            &mut self.input,
+            &mut input,
             &mut self.pty,
-            &mut self.output,
+            &mut output,
             &mut self.observer,
             deadline,
         )?;
@@ -440,7 +433,7 @@ impl<'a> Director<'a> {
 
     fn turn(
         &mut self,
-        io: &mut Relay<impl ByteInput, impl PtyIo, impl Display>,
+        io: &mut Relay<impl RelayTerminal, impl PtyIo>,
         conn: &mut Connection,
         now: Instant,
     ) -> Result<()> {
@@ -509,7 +502,7 @@ impl<'a> Director<'a> {
 
     fn drive(
         &mut self,
-        io: &mut Relay<impl ByteInput, impl PtyIo, impl Display>,
+        io: &mut Relay<impl RelayTerminal, impl PtyIo>,
         conn: &mut Connection,
         binding: &Binding,
         now: Instant,
@@ -537,6 +530,7 @@ impl<'a> Director<'a> {
         let terminate = &io.terminate;
         let resize = &io.resize;
         let mut binding_lost = false;
+        let (mut input, _) = io.terminal.endpoints()?;
         let report = Delivery {
             recipient: binding.director_id,
             marker: &mut self.marker,
@@ -550,7 +544,7 @@ impl<'a> Director<'a> {
             conn,
             MessagePty {
                 transport: &mut io.transport,
-                outer: &mut io.input,
+                outer: &mut input,
                 pty: &mut io.pty,
                 clock: io.clock.as_ref(),
             },
@@ -809,14 +803,31 @@ mod tests {
             1,
             &["cafleet", "launch", "--", "fixture"],
         );
+        use crate::runtime::service::test_support::terminal_state;
+
         let stdin = std::io::stdin();
-        let before = (!cli_entry).then(|| nix::sys::termios::tcgetattr(&stdin).unwrap());
+        let stdout = std::io::stdout();
+        let before = (!cli_entry).then(|| {
+            let input = terminal_state(&stdin);
+            assert_eq!(
+                terminal_state(&stdout),
+                input,
+                "the launch fixture shares terminal settings"
+            );
+            input
+        });
         let result = run(database_url, argv, &table);
         if let Some(before) = before {
-            let after = nix::sys::termios::tcgetattr(&stdin).unwrap();
-            let flags = nix::sys::termios::LocalFlags::ICANON | nix::sys::termios::LocalFlags::ECHO;
-            assert_eq!(before.local_flags & flags, flags);
-            assert_eq!(after.local_flags & flags, before.local_flags & flags);
+            assert_eq!(
+                terminal_state(&stdin),
+                before,
+                "Director restores attached stdin"
+            );
+            assert_eq!(
+                terminal_state(&stdout),
+                before,
+                "Director restores attached stdout"
+            );
             println!("outer terminal restored");
         }
         match result {
@@ -1370,7 +1381,29 @@ mod tests {
         rows: 40,
         cols: 120,
     };
-    type TestRelay = Relay<FakeInput, FakePty, FakeDisplay>;
+    impl ByteInput for &mut FakeInput {
+        fn try_read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+            (**self).try_read(bytes)
+        }
+    }
+
+    impl Display for &mut FakeDisplay {
+        fn try_write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            (**self).try_write(bytes)
+        }
+
+        fn try_flush(&mut self) -> std::io::Result<()> {
+            (**self).try_flush()
+        }
+    }
+
+    impl RelayTerminal for (FakeInput, FakeDisplay) {
+        fn endpoints(&mut self) -> Result<(impl ByteInput + '_, impl Display + '_)> {
+            Ok((&mut self.0, &mut self.1))
+        }
+    }
+
+    type TestRelay = Relay<(FakeInput, FakeDisplay), FakePty>;
 
     struct DeliveryFixture {
         conn: Connection,
@@ -1435,9 +1468,8 @@ mod tests {
         let mut io = Relay::new(
             SIZE,
             clock.clone(),
-            FakeInput::default(),
+            (FakeInput::default(), FakeDisplay::default()),
             FakePty::new(b"\x1b[?2004h", 32),
-            FakeDisplay::default(),
         )
         .unwrap();
         io.transport.set_preview_submit(b"\r");
@@ -1666,7 +1698,7 @@ mod tests {
             let before = fixture.io.pty.written.clone();
             fixture.step(director, Some(&literal), 100).unwrap();
             take_counts();
-            fixture.io.input.chunks.push_back(b"x".to_vec());
+            fixture.io.terminal.0.chunks.push_back(b"x".to_vec());
             fixture.step(director, None, 10).unwrap();
             assert_eq!(take_counts().inspections, 0);
             assert_eq!(fixture.io.pty.written, [before.as_slice(), b"x"].concat());
@@ -1715,7 +1747,7 @@ mod tests {
             assert_eq!(fixture.read(&next), next);
             assert_eq!(fixture.io.pty.written, initial_bytes);
 
-            fixture.io.input.chunks.push_back(b"\r".to_vec());
+            fixture.io.terminal.0.chunks.push_back(b"\r".to_vec());
             fixture.step(director, None, 50).unwrap();
             fixture.step(director, None, 2000).unwrap();
             let submitted = [initial_bytes.as_slice(), b"\r"].concat();

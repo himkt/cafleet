@@ -1,6 +1,7 @@
 use super::{PtyIo, Result, ScreenSnapshot, Transport, ensure, error, io_error, nap_until};
 use crate::coding_agent::catalog::LiteralFraming;
 use crate::coding_agent::detector::NotificationText;
+use cafleet_terminal::input::{PASTE_END, PASTE_START};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -358,12 +359,14 @@ pub(super) fn close_paste(
     bytes: &[u8],
     written: usize,
 ) -> Result<()> {
-    let closing = b"\x1b[201~";
-    if !bytes.starts_with(b"\x1b[200~") {
+    if !bytes.starts_with(PASTE_START) {
         return Ok(());
     }
-    ensure(written >= 6, "interrupted paste opening marker")?;
-    let mut pending = &closing[written.saturating_sub(bytes.len() - closing.len())..];
+    ensure(
+        written >= PASTE_START.len(),
+        "interrupted paste opening marker",
+    )?;
+    let mut pending = &PASTE_END[written.saturating_sub(bytes.len() - PASTE_END.len())..];
     let deadline = clock.now() + Duration::from_millis(250);
     while !pending.is_empty() {
         ensure(clock.now() < deadline, "closing bracketed paste timed out")?;

@@ -2,7 +2,6 @@ use crate::broker::runtime::RunnerDiagnosticEntry;
 use crate::broker::runtime::RunnerDiagnosticSource;
 use crate::broker::runtime::diagnostic_text;
 use std::collections::VecDeque;
-use std::io::IsTerminal;
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -66,7 +65,10 @@ impl RunnerDiagnostics {
     }
 
     pub(crate) fn record(&self, source: RunnerDiagnosticSource, message: &str, at: &str) {
-        if echo_to_stderr(source, std::io::stderr().is_terminal()) {
+        if echo_to_stderr(
+            source,
+            cafleet_terminal::attached::is_terminal(&std::io::stderr()),
+        ) {
             eprintln!("member runtime: {message}");
         }
         let mut buffer = self.buffer();

@@ -25,7 +25,7 @@ run = [{ task = "//:install" }, { task = "//:skill-install" }]
 description = "Install the CLI and the working-tree skills"
 
 [tasks.test]
-run = "RUST_TEST_THREADS=${RUST_TEST_THREADS:-$(cpus=$(if [ \"$(uname)\" = Darwin ]; then sysctl -n hw.logicalcpu; else nproc; fi); echo $(( cpus < 32 ? cpus : 32 )))} cargo test --bin cafleet"
+run = "RUST_TEST_THREADS=${RUST_TEST_THREADS:-$(cpus=$(if [ \"$(uname)\" = Darwin ]; then sysctl -n hw.logicalcpu; else nproc; fi); echo $(( cpus < 32 ? cpus : 32 )))} cargo test --workspace"
 description = "Run inline unit tests (positional args forward to the cargo test harness)"
 
 [tasks.coverage]
@@ -33,16 +33,84 @@ run = "cargo llvm-cov --bin cafleet --summary-only"
 description = "Report line coverage of the inline unit tests"
 
 [tasks.lint]
-run = ["cargo clippy --all-targets -- -D warnings", "cargo fmt --check"]
-description = "Run clippy (deny warnings) and the rustfmt check"
+run = [
+  { task = "//:terminal-boundary" },
+  { task = "//:lint-cafleet" },
+  "cargo clippy --workspace --exclude cafleet --features cafleet-terminal/pty --all-targets -- -D warnings",
+  "cargo fmt --all --check",
+]
+description = "Check terminal ownership, lint the workspace and verify formatting"
+
+[tasks.terminal-boundary]
+run = '''
+node --input-type=module -e '
+import { execFileSync } from "node:child_process";
+
+function cargo(args) {
+  return execFileSync("cargo", args, {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+}
+
+const metadata = JSON.parse(cargo(["metadata", "--format-version", "1", "--no-deps", "--locked"]));
+const root = metadata.packages.find(({ name }) => name === "cafleet");
+const terminal = metadata.packages.find(({ name }) => name === "cafleet-terminal");
+const privatePackages = new Set(["vt100", "portable-pty", "filedescriptor"]);
+const terminalFeatures = new Map([["nix", "term"], ["rustix", "termios"]]);
+const errors = [];
+for (const dependency of root.dependencies) {
+  const { name, kind, features, rename, target } = dependency;
+  const alias = rename ?? name;
+  const location = [kind ?? "normal", target, alias].filter(Boolean).join(" ");
+  if (privatePackages.has(name)) {
+    errors.push(`CAFleet declares private terminal dependency ${name} (${location})`);
+  }
+  const terminalFeature = terminalFeatures.get(name);
+  if (kind === "dev" || terminalFeature === undefined) continue;
+  if (features.includes(terminalFeature)) {
+    errors.push(`CAFleet requests ${name}/${terminalFeature} (${location})`);
+  }
+  for (const [feature, forwarded] of Object.entries(root.features)) {
+    if (forwarded.includes(`${alias}/${terminalFeature}`) || forwarded.includes(`${alias}?/${terminalFeature}`)) {
+      errors.push(`CAFleet feature ${feature} forwards ${name}/${terminalFeature} (${location})`);
+    }
+  }
+}
+
+const ptyPackages = new Set(["portable-pty", "filedescriptor", ...terminalFeatures.keys()]);
+for (const dependency of terminal.dependencies) {
+  if (terminal.features.pty.includes(`dep:${dependency.rename ?? dependency.name}`)) {
+    ptyPackages.add(dependency.name);
+  }
+}
+const portableGraph = cargo([
+  "tree", "--locked", "-p", "cafleet-terminal", "--edges", "normal", "--prefix", "none", "--format", "{p}",
+]);
+for (const name of new Set(portableGraph.trim().split("\n").map((line) => line.split(/\s/)[0]))) {
+  if (ptyPackages.has(name)) {
+    errors.push(`The portable cafleet-terminal dependency graph contains ${name}`);
+  }
+}
+if (errors.length > 0) {
+  for (const error of errors) console.error(error);
+  process.exitCode = 1;
+}
+'
+'''
+description = "Verify root dependency declarations and the portable terminal dependency graph"
+
+[tasks.lint-cafleet]
+run = "CLIPPY_CONF_DIR=src cargo clippy -p cafleet --all-targets -- --no-deps -D warnings -D clippy::disallowed_methods -D clippy::disallowed_types"
+description = "Lint CAFleet production code and inline tests with the terminal API boundary"
 
 [tasks.format]
-run = "cargo fmt"
+run = "cargo fmt --all"
 description = "Format the Rust sources with rustfmt"
 
 [tasks.typecheck]
-run = "cargo check"
-description = "Type-check the package without producing a binary"
+run = ["cargo check --workspace --all-targets", "cargo check -p cafleet-terminal --lib"]
+description = "Type-check the workspace and the standalone portable terminal library"
 
 [tasks.install]
 run = "cargo install --path ."

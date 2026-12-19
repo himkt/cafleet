@@ -29,6 +29,7 @@ use crate::coding_agent::geometry::LiveComposer;
 use crate::error::CafleetError;
 use crate::error::Result;
 use crate::runtime::ScreenSnapshot;
+use cafleet_terminal::screen::{Cell, Color};
 use serde_json::Value;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -401,7 +402,7 @@ pub(crate) fn row_cells(screen: &ScreenSnapshot, row: u16, width: u16) -> Result
         .rev()
         .find(|&col| {
             screen
-                .screen
+                .view()
                 .cell(row, col)
                 .is_some_and(|c| c.has_contents() || c.is_wide_continuation())
         })
@@ -409,7 +410,7 @@ pub(crate) fn row_cells(screen: &ScreenSnapshot, row: u16, width: u16) -> Result
     let mut cells = Vec::new();
     for col in 0..end {
         let cell = screen
-            .screen
+            .view()
             .cell(row, col)
             .ok_or_else(|| CafleetError::App("screen cell geometry mismatch".into()))?;
         if cell.is_wide_continuation() {
@@ -454,7 +455,7 @@ fn clipped_logical_lines(
             *line.boundaries.last_mut().expect("cell end boundary") = (row, col + width);
         }
         if clips.contains_key(&row)
-            || !screen.screen.row_wrapped(row)
+            || !screen.view().row_wrapped(row)
             || row + 1 == screen.covered_rows.end
         {
             lines.push(current.take().expect("current logical line"));
@@ -469,7 +470,7 @@ fn panel_clips(screen: &ScreenSnapshot, separator: char) -> BTreeMap<u16, u16> {
     let mut clips = BTreeMap::new();
     for row in screen.covered_rows.clone() {
         let column = (40..screen.cols.saturating_sub(1)).find(|&col| {
-            let cell = |col| screen.screen.cell(row, col);
+            let cell = |col| screen.view().cell(row, col);
             match (cell(col - 1), cell(col), cell(col + 1)) {
                 (Some(before), Some(at), Some(after)) => {
                     at.contents() == glyph
@@ -600,7 +601,7 @@ struct DirectorEditor {
     mode: ComposerMode,
 }
 
-fn prompt_mode(cell: &vt100::Cell) -> ComposerMode {
+fn prompt_mode(cell: Cell<'_>) -> ComposerMode {
     if cell.contents() == "!" {
         ComposerMode::Shell
     } else {
@@ -647,20 +648,20 @@ impl<'a> DirectorRows<'a> {
         self.range() == (0..self.screen.rows)
     }
 
-    fn cell(&self, row: u16, col: u16) -> &vt100::Cell {
+    fn cell(&self, row: u16, col: u16) -> Cell<'_> {
         self.screen
-            .screen
+            .view()
             .cell(row, col)
             .expect("Director frame coordinates are inside the replay")
     }
 
-    fn cell_at_text(&self, row: u16, needle: &str) -> Option<&vt100::Cell> {
+    fn cell_at_text(&self, row: u16, needle: &str) -> Option<Cell<'_>> {
         let (before, _) = self.at(row).split_once(needle)?;
         let column = unicode_width::UnicodeWidthStr::width(before);
-        self.screen.screen.cell(row, u16::try_from(column).ok()?)
+        self.screen.view().cell(row, u16::try_from(column).ok()?)
     }
 
-    fn text_cells(&self, row: u16, before: &str, text: &str) -> impl Iterator<Item = &vt100::Cell> {
+    fn text_cells(&self, row: u16, before: &str, text: &str) -> impl Iterator<Item = Cell<'_>> {
         let start = before.len();
         let end = start + text.len();
         assert!(
@@ -678,7 +679,7 @@ impl<'a> DirectorRows<'a> {
             .filter_map(move |(at, cell)| (at >= start).then_some(cell))
     }
 
-    fn has_foreground(&self, row: u16, before: &str, text: &str, color: vt100::Color) -> bool {
+    fn has_foreground(&self, row: u16, before: &str, text: &str, color: Color) -> bool {
         self.text_cells(row, before, text)
             .all(|cell| cell.fgcolor() == color)
     }
@@ -734,9 +735,9 @@ impl<'a> DirectorRows<'a> {
         self.screen
             .painted_cols
             .checked_sub(1)
-            .and_then(|col| self.screen.screen.cell(row, col))
+            .and_then(|col| self.screen.view().cell(row, col))
             .filter(|cell| cell.dim() && matches!(cell.contents(), "↑" | "↓"))
-            .map(vt100::Cell::contents)
+            .map(Cell::contents)
     }
 
     fn claude_border(&self, row: u16, marker: bool) -> bool {
@@ -759,9 +760,9 @@ impl<'a> DirectorRows<'a> {
             }
     }
 
-    fn claude_border_width(&self, width: usize, color: vt100::Color) -> bool {
+    fn claude_border_width(&self, width: usize, color: Color) -> bool {
         let screen_width = usize::from(self.screen.painted_cols);
-        if color == vt100::Color::Default {
+        if color == Color::Default {
             width == screen_width
         } else {
             (screen_width.saturating_sub(2)..=screen_width).contains(&width)
@@ -818,7 +819,7 @@ impl<'a> DirectorRows<'a> {
                 if self.cell(bottom, 0).fgcolor() != border
                     || unicode_width::UnicodeWidthStr::width(self.at(opening))
                         != unicode_width::UnicodeWidthStr::width(self.at(bottom))
-                    || (border == vt100::Color::Default && !self.has_claude_mode_footer(bottom))
+                    || (border == Color::Default && !self.has_claude_mode_footer(bottom))
                 {
                     return None;
                 }
@@ -885,7 +886,7 @@ impl<'a> DirectorRows<'a> {
         footer_rows: std::ops::Range<u16>,
     ) -> bool {
         let glyph = self.cell(editor_row, 0).fgcolor();
-        glyph == vt100::Color::Default
+        glyph == Color::Default
             || footer_rows
                 .rev()
                 .find(|&row| self.claude_native_mode_line(row))
@@ -900,7 +901,7 @@ impl<'a> DirectorRows<'a> {
         (mode.starts_with("  ⏵⏵ ") || mode.starts_with("  ⏸ ")) && mode.ends_with(" mode on")
     }
 
-    fn claude_interrupt_hint(&self, row: u16, secondary: vt100::Color) -> bool {
+    fn claude_interrupt_hint(&self, row: u16, secondary: Color) -> bool {
         const HINT: &str = " · esc to interrupt";
         let text = self.at(row);
         text.match_indices(HINT)
@@ -912,11 +913,10 @@ impl<'a> DirectorRows<'a> {
     }
 
     /// The single foreground shared by every cell of `text`, when it is a theme colour.
-    fn uniform_foreground(&self, row: u16, before: &str, text: &str) -> Option<vt100::Color> {
+    fn uniform_foreground(&self, row: u16, before: &str, text: &str) -> Option<Color> {
         let mut cells = self.text_cells(row, before, text);
         let color = cells.next()?.fgcolor();
-        (color != vt100::Color::Default && cells.all(|cell| cell.fgcolor() == color))
-            .then_some(color)
+        (color != Color::Default && cells.all(|cell| cell.fgcolor() == color)).then_some(color)
     }
 
     fn claude_competing_prompt(&self, edit: ScreenRegion, clipped: bool) -> bool {
@@ -935,14 +935,14 @@ impl<'a> DirectorRows<'a> {
         self.at(row).starts_with("  ← for agents · ? for shortcuts")
             && ["←", "?"]
                 .iter()
-                .all(|key| self.cell_at_text(row, key).is_some_and(vt100::Cell::bold))
+                .all(|key| self.cell_at_text(row, key).is_some_and(Cell::bold))
     }
 
     fn codex_warning_footer(&self, row: u16) -> bool {
         self.at(row).contains("⚠ ")
             && self.at(row).contains(" warning")
             && self.at(row).contains("f2 to")
-            && self.cell_at_text(row, "f2").is_some_and(vt100::Cell::bold)
+            && self.cell_at_text(row, "f2").is_some_and(Cell::bold)
     }
 
     fn codex_queue_hint(&self, row: u16) -> Option<bool> {
@@ -993,7 +993,7 @@ impl<'a> DirectorRows<'a> {
         let has_style = |before, field, foreground| {
             self.text_cells(row, before, field).all(|cell| {
                 cell.fgcolor() == foreground
-                    && cell.bgcolor() == vt100::Color::Default
+                    && cell.bgcolor() == Color::Default
                     && !cell.bold()
                     && !cell.dim()
                     && !cell.inverse()
@@ -1108,7 +1108,7 @@ impl<'a> DirectorRows<'a> {
                 .chain(self.text_cells(row, "  ", continued))
                 .all(|cell| {
                     cell.fgcolor() == foreground
-                        && cell.bgcolor() == vt100::Color::Default
+                        && cell.bgcolor() == Color::Default
                         && !cell.bold()
                         && !cell.dim()
                         && !cell.inverse()
@@ -1117,7 +1117,7 @@ impl<'a> DirectorRows<'a> {
                 })
     }
 
-    fn codex_footer(&self, first: u16, shell_prompt: Option<&vt100::Cell>) -> bool {
+    fn codex_footer(&self, first: u16, shell_prompt: Option<Cell<'_>>) -> bool {
         let mut items = false;
         let mut anchor = false;
         for row in first..self.range().end {
@@ -1148,7 +1148,7 @@ impl<'a> DirectorRows<'a> {
         shell_prompt.is_none() && (anchor || items)
     }
 
-    fn codex_shell_footer(&self, row: u16, prompt: &vt100::Cell) -> bool {
+    fn codex_shell_footer(&self, row: u16, prompt: Cell<'_>) -> bool {
         const LABEL: &str = "Shell mode";
         let text = self.at(row);
         let Some(prefix) = text.strip_suffix(LABEL) else {
@@ -1156,10 +1156,10 @@ impl<'a> DirectorRows<'a> {
         };
         let accent = prompt.fgcolor();
         text.len() + 1 == usize::from(self.screen.painted_cols)
-            && accent != vt100::Color::Default
+            && accent != Color::Default
             && self.text_cells(row, prefix, LABEL).all(|cell| {
                 cell.fgcolor() == accent
-                    && cell.bgcolor() == vt100::Color::Default
+                    && cell.bgcolor() == Color::Default
                     && !cell.bold()
                     && !cell.dim()
                     && !cell.inverse()
@@ -1277,10 +1277,10 @@ impl<'a> DirectorRows<'a> {
     }
 
     fn codex_edit_blank(&self, row: u16) -> bool {
-        self.scroll_gutter(row) || self.screen.screen.row_wrapped(row)
+        self.scroll_gutter(row) || self.screen.view().row_wrapped(row)
     }
 
-    fn codex_rule_color(&self, row: u16) -> Option<vt100::Color> {
+    fn codex_rule_color(&self, row: u16) -> Option<Color> {
         let width = self.screen.painted_cols;
         let first = self.cell(row, 0);
         (width > 0
@@ -1312,7 +1312,7 @@ impl<'a> DirectorRows<'a> {
                 if bottom - top > max_rows
                     || !self.range().contains(&footer)
                     || !self.at(bottom).is_empty()
-                    || gutter == vt100::Color::Default
+                    || gutter == Color::Default
                     || footer - (bottom - 1) >= idle.max_rows
                     || (top..bottom).any(|row| self.cell(row, 0).fgcolor() != gutter)
                 {
@@ -1371,7 +1371,7 @@ impl<'a> DirectorRows<'a> {
     /// keeps it recognizable: the mode name shares the editor gutter's colour,
     /// every separator and hint shares one secondary colour, and each key
     /// differs from that secondary colour.
-    fn opencode_mode_line(&self, row: u16, mode: &regex::Regex, gutter: vt100::Color) -> bool {
+    fn opencode_mode_line(&self, row: u16, mode: &regex::Regex, gutter: Color) -> bool {
         const SEPARATOR: &str = " · ";
         const MENU: &str = " · ctrl+p menu";
 
@@ -1385,7 +1385,7 @@ impl<'a> DirectorRows<'a> {
         let Some(secondary) = self
             .text_cells(row, first, SEPARATOR)
             .next()
-            .map(vt100::Cell::fgcolor)
+            .map(Cell::fgcolor)
         else {
             return false;
         };
@@ -1454,8 +1454,8 @@ impl<'a> DirectorRows<'a> {
         &self,
         row: u16,
         agent: &str,
-        secondary: vt100::Color,
-        gutter: vt100::Color,
+        secondary: Color,
+        gutter: Color,
     ) -> bool {
         const SEPARATOR: &str = " · ";
         const MEASURED_COMPACT_COLUMNS: u16 = 57;
@@ -1533,20 +1533,16 @@ impl<'a> DirectorRows<'a> {
                         let text = self.at(row).trim_start();
                         ((text == "Select Model and Effort"
                             || text.starts_with("Select Reasoning Effort"))
-                            && self
-                                .cell_at_text(row, "Select")
-                                .is_some_and(vt100::Cell::bold))
+                            && self.cell_at_text(row, "Select").is_some_and(Cell::bold))
                             || (text.starts_with("enter select · esc back")
-                                && self
-                                    .cell_at_text(row, "enter")
-                                    .is_some_and(vt100::Cell::bold))
+                                && self.cell_at_text(row, "enter").is_some_and(Cell::bold))
                     })
             }
             DirectorComposerLocator::OpencodeMini => rows.any(|row| {
                 matches!(self.at(row).trim(), "Commands" | "Select model")
                     && self
                         .cell_at_text(row, self.at(row).trim())
-                        .is_some_and(|cell| cell.bold() && cell.bgcolor() != vt100::Color::Default)
+                        .is_some_and(|cell| cell.bold() && cell.bgcolor() != Color::Default)
             }),
         }
     }
@@ -1833,7 +1829,7 @@ fn painted_row(screen: &ScreenSnapshot, row: u16, styles: &[SuggestionStyle]) ->
     let mut text = String::new();
     for col in 0..screen.cols {
         let cell = screen
-            .screen
+            .view()
             .cell(row, col)
             .ok_or_else(|| CafleetError::App("screen cell geometry mismatch".into()))?;
         if cell.is_wide_continuation() || styles.iter().any(|style| suggestion_cell(cell, *style)) {
@@ -1850,7 +1846,7 @@ fn painted_row(screen: &ScreenSnapshot, row: u16, styles: &[SuggestionStyle]) ->
 /// Whether every cell from `col` to the row's last non-blank cell carries the suggestion style.
 fn suggestion_only(screen: &ScreenSnapshot, row: u16, col: u16, style: SuggestionStyle) -> bool {
     let cells: Vec<_> = (col..screen.cols)
-        .filter_map(|column| screen.screen.cell(row, column))
+        .filter_map(|column| screen.view().cell(row, column))
         .collect();
     let Some(last) = cells
         .iter()
@@ -1861,9 +1857,9 @@ fn suggestion_only(screen: &ScreenSnapshot, row: u16, col: u16, style: Suggestio
     cells[..=last]
         .iter()
         .filter(|cell| !cell.is_wide_continuation())
-        .all(|cell| suggestion_cell(cell, style))
+        .all(|cell| suggestion_cell(*cell, style))
 }
-pub(crate) fn suggestion_cell(cell: &vt100::Cell, style: SuggestionStyle) -> bool {
+pub(crate) fn suggestion_cell(cell: Cell<'_>, style: SuggestionStyle) -> bool {
     match style {
         SuggestionStyle::Faint => cell.dim(),
         SuggestionStyle::Foreground(colour) => cell.fgcolor() == colour,
@@ -1981,10 +1977,10 @@ fn extract<'a>(
 }
 /// The background covering more than half of the row's cells; a layout without a left margin
 /// paints its highlight over the edge cells, so no single edge cell is the row background.
-fn majority_background(screen: &ScreenSnapshot, row: u16) -> Option<vt100::Color> {
-    let mut counts: Vec<(vt100::Color, usize)> = Vec::new();
+fn majority_background(screen: &ScreenSnapshot, row: u16) -> Option<Color> {
+    let mut counts: Vec<(Color, usize)> = Vec::new();
     for col in 0..screen.cols {
-        let background = screen.screen.cell(row, col)?.bgcolor();
+        let background = screen.view().cell(row, col)?.bgcolor();
         match counts.iter_mut().find(|(seen, _)| *seen == background) {
             Some((_, count)) => *count += 1,
             None => counts.push((background, 1)),
@@ -2004,7 +2000,7 @@ fn background_focus(screen: &ScreenSnapshot, matched: &Matched) -> Option<String
         let row_background = majority_background(screen, row)?;
         let backgrounds = cells
             .iter()
-            .map(|&(row, col)| screen.screen.cell(row, col).map(|cell| cell.bgcolor()))
+            .map(|&(row, col)| screen.view().cell(row, col).map(|cell| cell.bgcolor()))
             .collect::<Option<Vec<_>>>()?;
         if backgrounds.iter().all(|bg| *bg == row_background) {
             continue;
@@ -2642,7 +2638,7 @@ impl Detector {
             screen
                 .painted_cols
                 .checked_sub(1)
-                .and_then(|column| screen.screen.cell(row, column))
+                .and_then(|column| screen.view().cell(row, column))
                 .is_some_and(|cell| cell.dim() && matches!(cell.contents(), "↑" | "↓"))
         };
         Ok(spec.read(
@@ -3133,7 +3129,7 @@ pub(crate) mod test_support {
                 bytes.extend(format!("\x1b[{};{}H\x1b[{sgr}m", row + 1, col + 1).into_bytes());
             }
             segment = Some((row, col + 1, sgr));
-            let cell = text.screen.cell(row, col).expect("run inside geometry");
+            let cell = text.view().cell(row, col).expect("run inside geometry");
             if cell.is_wide_continuation() {
                 continue;
             }
@@ -7874,7 +7870,7 @@ mod tests {
         fn a_clipped_row_is_never_soft_joined_to_the_next_row() {
             let screen = wrapped_form();
             assert!(
-                screen.screen.row_wrapped(19),
+                screen.view().row_wrapped(19),
                 "the overflowing panel text wraps the operation row"
             );
             assert_ne!(

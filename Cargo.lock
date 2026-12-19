@@ -104,11 +104,10 @@ dependencies = [
 name = "cafleet"
 version = "0.39.1"
 dependencies = [
+ "cafleet-terminal",
  "clap",
- "filedescriptor",
  "jiff",
  "nix 0.32.0",
- "portable-pty",
  "regex",
  "rusqlite",
  "rustix",
@@ -119,6 +118,16 @@ dependencies = [
  "signal-hook",
  "tempfile",
  "unicode-width",
+]
+
+[[package]]
+name = "cafleet-terminal"
+version = "0.1.0"
+dependencies = [
+ "filedescriptor",
+ "nix 0.32.0",
+ "portable-pty",
+ "rustix",
  "vt100",
 ]
 

@@ -1,12 +1,11 @@
 use crate::runtime::input::InputGuard;
 use crate::runtime::*;
-use nix::sys::termios;
-use nix::sys::termios::SetArg;
-use nix::sys::termios::Termios;
+use cafleet_terminal::input::{InputClassifier, InputKind, PasteBoundary, PasteState};
+use cafleet_terminal::screen::{ScreenModel, ScreenSnapshot as ModelSnapshot, ScreenView};
 use std::collections::VecDeque;
-use std::fs::File;
 use std::io;
 use std::io::ErrorKind;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -114,12 +113,14 @@ pub(crate) struct Transport {
     editor_input_generation: u64,
     human_generation: u64,
     pointer_generation: u64,
-    replies: ReplyClassifier,
+    input_classifier: InputClassifier,
+    last_prefix_byte: Option<Instant>,
+    manual_submit: ManualSubmit,
     input_turn: u64,
     input_instance: Arc<()>,
     input_drain: Option<DrainedInput>,
     drain_blocker: Option<String>,
-    observation_fenced: bool,
+    observation_fence: ObservationFence,
     observation_remainder: Option<Vec<u8>>,
     clock: Arc<dyn crate::time::Clock>,
     #[cfg(test)]
@@ -129,6 +130,14 @@ pub(crate) struct Transport {
     deferred_child_bytes: Option<Vec<u8>>,
     preview_turn: Option<u64>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ObservationFence {
+    Intact,
+    DiscardedOutput,
+    ParserFailed,
+}
+
 enum AvailableRead {
     Skipped,
     WouldBlock,
@@ -219,12 +228,14 @@ impl Transport {
             editor_input_generation: 0,
             human_generation: 0,
             pointer_generation: 0,
-            replies: ReplyClassifier::default(),
+            input_classifier: InputClassifier::default(),
+            last_prefix_byte: None,
+            manual_submit: ManualSubmit::default(),
             input_turn: 0,
             input_instance: Arc::new(()),
             input_drain: None,
             drain_blocker: None,
-            observation_fenced: false,
+            observation_fence: ObservationFence::Intact,
             observation_remainder: None,
             clock,
             #[cfg(test)]
@@ -255,12 +266,13 @@ impl Transport {
             self.child_eof = bytes.is_empty();
             self.display.extend(bytes.iter().copied());
             #[cfg(test)]
-            if !bytes.is_empty()
+            if self.observation_fence != ObservationFence::ParserFailed
+                && !bytes.is_empty()
                 && let Some(hooks) = &self.observation_hooks
                 && let Err(cause) =
                     hooks.before(self.observation_phase, ObservationOperation::Parser)
             {
-                self.observation_fenced = true;
+                self.observation_fence = ObservationFence::ParserFailed;
                 observer.parser_failure()?;
                 return Err(cause);
             }
@@ -297,6 +309,9 @@ impl Transport {
         bytes: &[u8],
         observer: &mut impl ScreenObserver,
     ) -> std::result::Result<(), TerminalObservationError> {
+        if self.observation_fence == ObservationFence::ParserFailed {
+            return Ok(());
+        }
         let observed = if bytes.is_empty() {
             observer
                 .observe_step(|| self.terminal.snapshot())
@@ -309,7 +324,9 @@ impl Transport {
             Err(TerminalObservationError::Observer { consumed, .. }) => {
                 self.retain_observation_remainder(&bytes[*consumed..]);
             }
-            Err(TerminalObservationError::Parser(_)) => self.observation_fenced = true,
+            Err(TerminalObservationError::Parser(_)) => {
+                self.observation_fence = ObservationFence::ParserFailed;
+            }
         }
         observed
     }
@@ -321,7 +338,7 @@ impl Transport {
         self.observation_remainder = Some(unobserved.to_vec());
     }
     pub(super) fn observation_complete(&self) -> bool {
-        !self.observation_fenced && self.observation_remainder.is_none()
+        self.observation_fence == ObservationFence::Intact && self.observation_remainder.is_none()
     }
     /// One outer-terminal read returns at most the line discipline's buffer, so
     /// a longer terminal reply must reach the child within the same tick: a
@@ -388,9 +405,14 @@ impl Transport {
         }
         self.invalidate_input_drain();
         size.validate()?;
+        let sequence = self.terminal.sequence_after(1).inspect_err(|_| {
+            self.observation_fence = ObservationFence::ParserFailed;
+        })?;
         pty.resize(size)?;
-        self.terminal.resize(size)?;
         self.size = size;
+        self.terminal.resize_at(size, sequence).inspect_err(|_| {
+            self.observation_fence = ObservationFence::ParserFailed;
+        })?;
         Ok(())
     }
     fn invalidate_input_drain(&mut self) {
@@ -440,31 +462,78 @@ impl Transport {
     }
 
     fn retain_human(&mut self, bytes: Vec<u8>) {
-        let classified = self
-            .replies
-            .feed_with_submits(&bytes, self.clock.now(), |end, submit| {
-                let end = self
-                    .forwarded_input_bytes
-                    .checked_add(self.input.len() + end)
-                    .expect("submit byte offset fits usize");
-                self.pending_submits.push_back((end, submit));
-            });
-        self.manual_queued |= classified.affects_editor();
-        self.count_input(classified);
+        let now = self.clock.now();
+        let mut counts = InputCounts::default();
+        for (index, &byte) in bytes.iter().enumerate() {
+            let update = self.input_classifier.push(byte);
+            let paste_started = update.boundary == Some(PasteBoundary::Start);
+            if paste_started {
+                self.manual_submit.prefix.clear();
+            }
+            let Some(resolved) = update.resolved else {
+                continue;
+            };
+            match resolved.kind {
+                InputKind::Manual | InputKind::Paste => counts.human += resolved.bytes.len(),
+                InputKind::Pointer { motion_only } => {
+                    counts.pointer += resolved.bytes.len();
+                    counts.pointer_action |= !motion_only;
+                }
+                InputKind::Reply => {}
+            }
+            if resolved.kind == InputKind::Manual && !paste_started {
+                let previous = self.manual_submit.generation;
+                self.manual_submit.observe(resolved.bytes);
+                let submit = self.manual_submit.generation;
+                if submit != previous {
+                    let end = self
+                        .forwarded_input_bytes
+                        .checked_add(self.input.len() + index + 1)
+                        .expect("submit byte offset fits usize");
+                    self.pending_submits.push_back((end, submit));
+                }
+            }
+        }
+        self.last_prefix_byte = self.input_classifier.has_pending_prefix().then_some(now);
+        self.manual_queued |= counts.affects_editor();
+        self.count_input(counts);
         self.input.extend(bytes);
     }
+
     fn expire_reply_prefix(&mut self) {
-        let lone_escape = self.replies.unclassified == [ESC];
-        let classified = self.replies.expire(self.clock.now());
-        let expired_escape = lone_escape && classified.manual == 1;
-        self.count_input(classified);
-        if expired_escape && let Some(boundary) = self.escape_boundary {
-            self.manual_output_boundary = Some(boundary);
+        if self.last_prefix_byte.is_some_and(|last| {
+            self.clock.now().saturating_duration_since(last) >= REPLY_PREFIX_BOUND
+        }) {
+            self.flush_reply_prefix();
         }
     }
+
+    fn flush_reply_prefix(&mut self) {
+        self.last_prefix_byte = None;
+        let Some(bytes) = self.input_classifier.flush() else {
+            return;
+        };
+        self.manual_submit.observe(bytes);
+        let lone_escape = bytes == [ESC];
+        let human = bytes.len();
+        self.count_input(InputCounts {
+            human,
+            ..InputCounts::default()
+        });
+        if lone_escape {
+            if self.input.is_empty() {
+                self.manual_output_boundary = Some(
+                    self.escape_boundary
+                        .expect("a forwarded Escape has a screen boundary"),
+                );
+            } else {
+                self.manual_queued = true;
+            }
+        }
+    }
+
     fn close_outer(&mut self) {
-        let classified = self.replies.finish();
-        self.count_input(classified);
+        self.flush_reply_prefix();
         self.outer_eof = true;
     }
     pub(super) fn preview_screen_current(&self) -> bool {
@@ -496,7 +565,7 @@ impl Transport {
         self.terminal.resize_seq
     }
 
-    fn count_input(&mut self, classified: Classified) {
+    fn count_input(&mut self, classified: InputCounts) {
         if classified.affects_editor() {
             self.manual_output_boundary = Some(self.screen_seq());
             self.editor_input_generation = self
@@ -506,7 +575,7 @@ impl Transport {
         }
         self.human_generation = self
             .human_generation
-            .checked_add(u64::try_from(classified.manual).expect("manual byte count fits u64"))
+            .checked_add(u64::try_from(classified.human).expect("human byte count fits u64"))
             .expect("human input generation fits u64");
         self.pointer_generation = self
             .pointer_generation
@@ -524,11 +593,11 @@ impl Transport {
     pub(super) fn set_preview_submit(&mut self, key: &[u8]) {
         assert!(!key.is_empty());
         assert_eq!(self.human_generation, 0);
-        self.replies.submit.key = key.to_vec();
+        self.manual_submit.key = key.to_vec();
     }
 
     pub(super) fn manual_submit_generation(&self) -> u64 {
-        self.replies.submit.generation
+        self.manual_submit.generation
     }
 
     pub(super) fn verify_preview_chat(&self, sequence: u64, proof: &Arc<()>) {
@@ -543,25 +612,22 @@ impl Transport {
     pub(super) fn manual_input_pending(&self) -> bool {
         // A standalone Escape can close a native menu. Keep matching longer sequences
         // across pauses, but let the editor resume after the child has redrawn.
-        let escape_resolved = self.replies.paste_start_matched == 1
-            && self.replies.submit.prefix == [ESC]
+        let paste = self.input_classifier.paste_state();
+        let escape_resolved = paste == PasteState::Opening { matched: 1 }
+            && matches!(self.manual_submit.prefix.as_slice(), [] | [ESC])
             && self
                 .escape_boundary
                 .is_some_and(|seq| self.terminal.child_output_seq > seq);
         self.outer_eof
             || !self.input.is_empty()
-            || self.replies.pending()
-            || self.replies.paste_end_matched.is_some()
+            || self.input_classifier.has_pending_prefix()
+            || paste == PasteState::Active
             || (!escape_resolved
-                && (self.replies.paste_start_matched > 0 || !self.replies.submit.prefix.is_empty()))
+                && (paste != PasteState::Outside || !self.manual_submit.prefix.is_empty()))
     }
 
     pub(super) fn pointer_generation(&self) -> u64 {
         self.pointer_generation
-    }
-    #[cfg(test)]
-    pub(super) fn backdate_reply_prefix(&mut self, by: std::time::Duration) {
-        self.replies.backdate(by);
     }
     pub(super) fn take_input_drain(&mut self) -> Option<DrainedInput> {
         self.input_drain.take()
@@ -620,7 +686,7 @@ impl Transport {
         )?;
         ensure(
             self.observation_complete()
-                && !self.replies.pending()
+                && !self.input_classifier.has_pending_prefix()
                 && !self.outer_eof
                 && !self.child_eof
                 && self.input.is_empty()
@@ -767,7 +833,7 @@ impl Transport {
         self.terminal.sequence
     }
     pub(crate) fn bracketed_paste(&self) -> bool {
-        self.terminal.parser.screen().bracketed_paste()
+        self.terminal.model.view().bracketed_paste()
     }
     #[cfg(test)]
     pub(super) fn set_observation_hooks(
@@ -794,7 +860,9 @@ impl Transport {
     pub(crate) fn discard_display_tail(&mut self) -> usize {
         self.invalidate_input_drain();
         if let Some(bytes) = self.deferred_child_bytes.take() {
-            self.observation_fenced = true;
+            if self.observation_fence == ObservationFence::Intact {
+                self.observation_fence = ObservationFence::DiscardedOutput;
+            }
             self.display.extend(bytes);
         }
         let count = self.display.len();
@@ -954,7 +1022,7 @@ impl Transport {
                 && self.input.is_empty()
                 && self.display.len() < self.limits.display_bytes
             {
-                if self.replies.pending() {
+                if self.input_classifier.has_pending_prefix() {
                     return Ok(self.pending("terminal reply pending".into()));
                 }
                 if !self.observation_complete() {
@@ -1014,9 +1082,11 @@ impl Transport {
             return Err(cause);
         }
         #[cfg(test)]
-        if let Some(hooks) = &self.observation_hooks {
+        if self.observation_fence != ObservationFence::ParserFailed
+            && let Some(hooks) = &self.observation_hooks
+        {
             if let Err(cause) = hooks.before(self.observation_phase, ObservationOperation::Parser) {
-                self.observation_fenced = true;
+                self.observation_fence = ObservationFence::ParserFailed;
                 return Err(cause);
             }
             if let Err(cause) = check_deadline(self.clock.now(), deadline) {
@@ -1045,56 +1115,13 @@ impl Transport {
 }
 
 pub(crate) const REPLY_PREFIX_BOUND: Duration = Duration::from_millis(100);
-const CSI_PARAMETER_LIMIT: usize = 64;
-const STRING_BODY_LIMIT: usize = 4096;
-
 const ESC: u8 = 0x1b;
-const BEL: u8 = 0x07;
-const PASTE_START: &[u8] = b"\x1b[200~";
-const PASTE_END: &[u8] = b"\x1b[201~";
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StringKind {
-    Osc,
-    Dcs,
-    Apc,
-}
-
-#[derive(Default)]
-enum State {
-    #[default]
-    Ground,
-    Escape,
-    Csi {
-        parameters: Vec<u8>,
-        intermediate: bool,
-    },
-    X10 {
-        remaining: u8,
-    },
-    StringBody {
-        kind: StringKind,
-        length: usize,
-    },
-    StringEscape,
-}
 
 fn flush_nonblocking(display: &mut impl Display) -> Result<()> {
     match display.try_flush() {
         Err(cause) if cause.kind() != ErrorKind::WouldBlock => Err(io_error(cause)),
         _ => Ok(()),
     }
-}
-
-#[derive(Default)]
-pub(super) struct ReplyClassifier {
-    state: State,
-    pending: usize,
-    last_byte: Option<Instant>,
-    paste_start_matched: usize,
-    paste_end_matched: Option<usize>,
-    unclassified: Vec<u8>,
-    submit: ManualSubmit,
 }
 
 #[derive(Default)]
@@ -1133,325 +1160,15 @@ impl ManualSubmit {
 }
 
 #[derive(Default)]
-pub(super) struct Classified {
-    pub(super) manual: usize,
-    pub(super) pointer: usize,
+struct InputCounts {
+    human: usize,
+    pointer: usize,
     pointer_action: bool,
 }
 
-impl Classified {
-    fn add(&mut self, next: Self) {
-        self.manual += next.manual;
-        self.pointer += next.pointer;
-        self.pointer_action |= next.pointer_action;
-    }
-
+impl InputCounts {
     fn affects_editor(&self) -> bool {
-        self.manual > 0 || self.pointer_action
-    }
-
-    fn manual(count: usize) -> Self {
-        Self {
-            manual: count,
-            ..Self::default()
-        }
-    }
-
-    fn pointer(count: usize, motion_only: bool) -> Self {
-        Self {
-            manual: 0,
-            pointer: count,
-            pointer_action: !motion_only,
-        }
-    }
-}
-
-fn buttonless_motion(code: u8) -> bool {
-    const MODIFIERS: u8 = 4 | 8 | 16;
-    const MOTION: u8 = 32;
-    const NO_BUTTON: u8 = 3;
-    code & !MODIFIERS == (MOTION | NO_BUTTON)
-}
-
-impl ReplyClassifier {
-    #[cfg(test)]
-    pub(super) fn feed(&mut self, bytes: &[u8], now: Instant) -> Classified {
-        self.feed_with_submits(bytes, now, |_, _| {})
-    }
-
-    fn feed_with_submits(
-        &mut self,
-        bytes: &[u8],
-        now: Instant,
-        mut on_submit: impl FnMut(usize, u64),
-    ) -> Classified {
-        let mut total = Classified::default();
-        for (index, &byte) in bytes.iter().enumerate() {
-            let before = self.submit.generation;
-            total.add(self.classify(byte, now));
-            let submit = self.submit.generation;
-            if before != submit {
-                on_submit(index + 1, submit);
-            }
-        }
-        total
-    }
-
-    pub(super) fn expire(&mut self, now: Instant) -> Classified {
-        let manual = match self.last_byte {
-            Some(last) if now.saturating_duration_since(last) >= REPLY_PREFIX_BOUND => {
-                self.flush_manual()
-            }
-            _ => 0,
-        };
-        Classified::manual(manual)
-    }
-
-    pub(super) fn finish(&mut self) -> Classified {
-        Classified::manual(self.flush_manual())
-    }
-
-    fn flush_manual(&mut self) -> usize {
-        self.submit.observe(&self.unclassified);
-        self.unclassified.clear();
-        self.resolve_manual()
-    }
-
-    pub(super) fn pending(&self) -> bool {
-        self.pending > 0
-    }
-
-    fn classify(&mut self, byte: u8, now: Instant) -> Classified {
-        let classified = match self.paste_end_matched {
-            Some(matched) => {
-                self.advance_paste(matched, byte);
-                Classified::manual(1)
-            }
-            None => {
-                self.unclassified.push(byte);
-                let result = self.step(byte);
-                self.paste_start_matched =
-                    Self::delimiter_match(PASTE_START, self.paste_start_matched, byte);
-                if self.paste_start_matched == PASTE_START.len() {
-                    self.paste_start_matched = 0;
-                    self.paste_end_matched = Some(0);
-                    self.submit.prefix.clear();
-                } else if result.manual > 0 {
-                    self.submit.observe(&self.unclassified[..result.manual]);
-                }
-                if self.pending == 0 {
-                    self.unclassified.clear();
-                } else if result.manual > 0 {
-                    self.unclassified.drain(..result.manual);
-                }
-                result
-            }
-        };
-        self.last_byte = self.pending().then_some(now);
-        classified
-    }
-
-    fn delimiter_match(delimiter: &[u8], matched: usize, byte: u8) -> usize {
-        if byte == delimiter[matched] {
-            matched + 1
-        } else if byte == ESC {
-            1
-        } else {
-            0
-        }
-    }
-
-    fn advance_paste(&mut self, matched: usize, byte: u8) {
-        let matched = Self::delimiter_match(PASTE_END, matched, byte);
-        self.paste_end_matched = (matched < PASTE_END.len()).then_some(matched);
-    }
-
-    fn step(&mut self, byte: u8) -> Classified {
-        match std::mem::take(&mut self.state) {
-            State::Ground => self.ground(byte),
-            State::Escape => match byte {
-                b'[' => self.extend(State::Csi {
-                    parameters: Vec::new(),
-                    intermediate: false,
-                }),
-                b']' => self.open_string(StringKind::Osc),
-                b'P' => self.open_string(StringKind::Dcs),
-                b'_' => self.open_string(StringKind::Apc),
-                _ => self.invalid(byte),
-            },
-            State::Csi {
-                mut parameters,
-                intermediate,
-            } => match byte {
-                0x20..=0x3f if parameters.len() == CSI_PARAMETER_LIMIT => self.invalid(byte),
-                0x30..=0x3f if !intermediate => {
-                    parameters.push(byte);
-                    self.extend(State::Csi {
-                        parameters,
-                        intermediate,
-                    })
-                }
-                0x20..=0x2f => {
-                    parameters.push(byte);
-                    self.extend(State::Csi {
-                        parameters,
-                        intermediate: true,
-                    })
-                }
-                0x40..=0x7e => self.complete_csi(&parameters, byte),
-                _ => self.invalid(byte),
-            },
-            State::X10 { remaining } => match byte {
-                0x20..=0xff if remaining == 1 => {
-                    let code = self.unclassified[3] - 0x20;
-                    Classified::pointer(
-                        std::mem::take(&mut self.pending) + 1,
-                        buttonless_motion(code),
-                    )
-                }
-                0x20..=0xff => self.extend(State::X10 {
-                    remaining: remaining.checked_sub(1).expect("X10 payload remains"),
-                }),
-                _ => self.invalid(byte),
-            },
-            State::StringBody { kind, length } => match byte {
-                0x20..=0x7e | 0x80..=0xff if length == STRING_BODY_LIMIT => self.invalid(byte),
-                0x20..=0x7e | 0x80..=0xff => self.extend(State::StringBody {
-                    kind,
-                    length: length + 1,
-                }),
-                BEL if kind == StringKind::Osc => self.complete_reply(),
-                ESC => self.extend(State::StringEscape),
-                _ => self.invalid(byte),
-            },
-            State::StringEscape => match byte {
-                b'\\' => self.complete_reply(),
-                _ => self.invalid(byte),
-            },
-        }
-    }
-
-    fn ground(&mut self, byte: u8) -> Classified {
-        if byte == ESC {
-            self.state = State::Escape;
-            self.pending = 1;
-            Classified::default()
-        } else {
-            Classified::manual(1)
-        }
-    }
-
-    fn open_string(&mut self, kind: StringKind) -> Classified {
-        self.extend(State::StringBody { kind, length: 0 })
-    }
-
-    fn extend(&mut self, state: State) -> Classified {
-        self.state = state;
-        self.pending += 1;
-        Classified::default()
-    }
-
-    fn invalid(&mut self, byte: u8) -> Classified {
-        let manual = self.resolve_manual();
-        let mut classified = self.ground(byte);
-        classified.manual += manual;
-        classified
-    }
-
-    fn resolve_manual(&mut self) -> usize {
-        self.state = State::Ground;
-        self.last_byte = None;
-        std::mem::take(&mut self.pending)
-    }
-
-    fn complete_reply(&mut self) -> Classified {
-        self.pending = 0;
-        Classified::default()
-    }
-
-    fn complete_csi(&mut self, parameters: &[u8], final_byte: u8) -> Classified {
-        if parameters.is_empty() && final_byte == b'M' {
-            return self.extend(State::X10 { remaining: 3 });
-        }
-        let length = std::mem::take(&mut self.pending) + 1;
-        if matches!(final_byte, b'M' | b'm')
-            && let Some(list) = parameters.strip_prefix(b"<")
-            && parameter_count(list) == Some(3)
-        {
-            let code = list
-                .split(|&b| b == b';')
-                .next()
-                .expect("three SGR parameters");
-            let motion_only = final_byte == b'M'
-                && std::str::from_utf8(code)
-                    .expect("validated decimal SGR parameter")
-                    .parse::<u8>()
-                    .is_ok_and(buttonless_motion);
-            return Classified::pointer(length, motion_only);
-        }
-        if is_csi_reply(parameters, final_byte) {
-            return Classified::default();
-        }
-        Classified::manual(length)
-    }
-}
-
-fn is_csi_reply(parameters: &[u8], final_byte: u8) -> bool {
-    let (marker, rest) = match parameters.split_first() {
-        Some((&marker @ (b'?' | b'>'), rest)) => (Some(marker), rest),
-        _ => (None, parameters),
-    };
-    let split = rest
-        .iter()
-        .position(|byte| (0x20..=0x2f).contains(byte))
-        .unwrap_or(rest.len());
-    let (list, intermediates) = rest.split_at(split);
-    let arity = |min, max| parameter_count(list).is_some_and(|count| (min..=max).contains(&count));
-    match (marker, intermediates, final_byte) {
-        (None, b"", b'R') => arity(2, 2),
-        (Some(b'?'), b"", b'R') => arity(2, 3),
-        (None, b"", b'n') => list == b"0" || list == b"3",
-        (Some(b'?'), b"", b'n') => arity(1, 4),
-        (Some(b'?'), b"", b'c') => arity(1, 32),
-        (Some(b'>'), b"", b'c') => arity(1, 4),
-        (Some(b'?') | None, b"$", b'y') => arity(2, 2),
-        (None, b"", b't') => arity(1, 3),
-        (Some(b'?'), b"", b'u') => arity(1, 1),
-        (None, b"", b'I' | b'O') => list.is_empty(),
-        _ => false,
-    }
-}
-
-/// Counts `;`-joined digit parameters, or `None` when any parameter is empty
-/// or holds a non-digit byte.
-fn parameter_count(list: &[u8]) -> Option<usize> {
-    list.split(|&byte| byte == b';')
-        .map(|parameter| !parameter.is_empty() && parameter.iter().all(u8::is_ascii_digit))
-        .try_fold(0, |count, valid| valid.then_some(count + 1))
-}
-
-#[cfg(test)]
-impl ReplyClassifier {
-    pub(super) fn backdate(&mut self, by: Duration) {
-        let last = self
-            .last_byte
-            .expect("backdating requires a pending reply prefix");
-        self.last_byte = Some(
-            last.checked_sub(by)
-                .expect("backdated reply prefix instant is representable"),
-        );
-    }
-}
-
-#[cfg(test)]
-#[derive(Default)]
-struct Callbacks {
-    title: String,
-}
-#[cfg(test)]
-impl vt100::Callbacks for Callbacks {
-    fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
-        self.title = String::from_utf8_lossy(title).into_owned();
+        self.human > 0 || self.pointer_action
     }
 }
 
@@ -1469,14 +1186,19 @@ pub(crate) struct ScreenSnapshot {
     /// `None` for a capture whose source exposes no screen mode.
     pub(crate) alternate_screen: Option<bool>,
     pub(crate) screen_seq: u64,
-    pub(crate) screen: vt100::Screen,
+    screen: ModelSnapshot,
+}
+
+impl ScreenSnapshot {
+    pub(crate) fn view(&self) -> ScreenView<'_> {
+        self.screen.view()
+    }
 }
 
 pub(crate) struct TerminalState {
+    model: ScreenModel,
     #[cfg(test)]
-    parser: vt100::Parser<Callbacks>,
-    #[cfg(not(test))]
-    parser: vt100::Parser,
+    title: Arc<std::sync::Mutex<String>>,
     sequence: u64,
     child_output_seq: u64,
     resize_seq: u64,
@@ -1489,44 +1211,42 @@ pub(crate) enum TerminalObservationError {
     },
 }
 
-/// vt100 panics when a wide or combining scalar lands on a one-column grid, so the
-/// screen model never drops below two columns; the PTY keeps the pane's own size.
-const MIN_SCREEN_COLS: std::num::NonZeroU16 = std::num::NonZeroU16::new(2).unwrap();
-
-fn screen_cols(size: TerminalSize) -> std::num::NonZeroU16 {
-    std::num::NonZeroU16::new(size.cols)
-        .expect("validated cols")
-        .max(MIN_SCREEN_COLS)
-}
-
 impl TerminalState {
     pub(crate) fn new(size: TerminalSize) -> Result<Self> {
         size.validate()?;
-        let rows = size.rows.try_into().expect("validated rows");
-        let cols = screen_cols(size);
         #[cfg(test)]
-        let parser = vt100::Parser::new_with_callbacks(rows, cols, 0, Callbacks::default());
+        let (model, title) = {
+            let title = Arc::new(std::sync::Mutex::new(String::new()));
+            let current_title = Arc::clone(&title);
+            let model = ScreenModel::with_title_handler(size.into(), move |bytes| {
+                *current_title.lock().expect("title lock is available") =
+                    String::from_utf8_lossy(bytes).into_owned();
+            });
+            (model, title)
+        };
         #[cfg(not(test))]
-        let parser = vt100::Parser::new(rows, cols, 0);
+        let model = ScreenModel::new(size.into());
         Ok(Self {
-            parser,
+            model: model.map_err(|cause| error(cause.to_string()))?,
+            #[cfg(test)]
+            title,
             sequence: 0,
             child_output_seq: 0,
             resize_seq: 0,
         })
     }
-    fn advance_sequence(&mut self, by: u64) -> Result<()> {
-        self.sequence = self
-            .sequence
+    fn sequence_after(&self, by: u64) -> Result<u64> {
+        self.sequence
             .checked_add(by)
-            .ok_or_else(|| error("terminal sequence exhausted"))?;
-        Ok(())
+            .ok_or_else(|| error("terminal sequence exhausted"))
     }
+    #[cfg(test)]
     pub(crate) fn feed(&mut self, bytes: &[u8]) -> Result<()> {
-        self.advance_sequence(bytes.len() as u64)?;
-        self.parser.process(bytes);
+        let sequence = self.sequence_after(bytes.len() as u64)?;
+        self.model.feed(bytes);
         if !bytes.is_empty() {
-            self.child_output_seq = self.sequence;
+            self.sequence = sequence;
+            self.child_output_seq = sequence;
         }
         Ok(())
     }
@@ -1547,43 +1267,44 @@ impl TerminalState {
         bytes: &[u8],
         observer: &mut impl ScreenObserver,
     ) -> std::result::Result<(), TerminalObservationError> {
-        let mut start = 0;
-        for (index, byte) in bytes.iter().enumerate() {
-            if byte.is_ascii_control() {
-                if index > start {
-                    self.step(bytes, start..index, observer)?;
-                }
-                self.step(bytes, index..index + 1, observer)?;
-                start = index + 1;
+        self.sequence_after(bytes.len() as u64)
+            .map_err(TerminalObservationError::Parser)?;
+        let start = self.sequence;
+        let observed = self.model.feed_observed(bytes, |view, consumed| {
+            let sequence = start + consumed as u64;
+            self.sequence = sequence;
+            self.child_output_seq = sequence;
+            match observer.observe_step(|| {
+                Self::capture_view(
+                    view,
+                    sequence,
+                    #[cfg(test)]
+                    &self.title,
+                )
+            }) {
+                Ok(()) => ControlFlow::Continue(()),
+                Err(cause) => ControlFlow::Break(cause),
+            }
+        });
+        match observed {
+            ControlFlow::Continue(()) => Ok(()),
+            ControlFlow::Break((consumed, cause)) => {
+                Err(TerminalObservationError::Observer { cause, consumed })
             }
         }
-        if start < bytes.len() {
-            self.step(bytes, start..bytes.len(), observer)?;
-        }
-        Ok(())
     }
-    /// An observer failure reports the step's end as consumed: its bytes reached the parser.
-    fn step(
-        &mut self,
-        bytes: &[u8],
-        range: std::ops::Range<usize>,
-        observer: &mut impl ScreenObserver,
-    ) -> std::result::Result<(), TerminalObservationError> {
-        let consumed = range.end;
-        self.feed(&bytes[range])
-            .map_err(TerminalObservationError::Parser)?;
-        observer
-            .observe_step(|| self.snapshot())
-            .map_err(|cause| TerminalObservationError::Observer { cause, consumed })
-    }
+    #[cfg(test)]
     pub(crate) fn resize(&mut self, size: TerminalSize) -> Result<()> {
         size.validate()?;
-        self.advance_sequence(1)?;
-        self.resize_seq = self.sequence;
-        self.parser.set_size(
-            size.rows.try_into().expect("validated rows"),
-            screen_cols(size),
-        );
+        self.resize_at(size, self.sequence_after(1)?)
+    }
+
+    fn resize_at(&mut self, size: TerminalSize, sequence: u64) -> Result<()> {
+        self.model
+            .resize(size.into())
+            .map_err(|cause| error(cause.to_string()))?;
+        self.sequence = sequence;
+        self.resize_seq = sequence;
         Ok(())
     }
     /// A fresh terminal of the capture's size with each captured row written at its row
@@ -1634,62 +1355,50 @@ impl TerminalState {
     }
 
     pub(crate) fn snapshot(&self) -> ScreenSnapshot {
-        let screen = self.parser.screen();
+        Self::capture_view(
+            self.model.view(),
+            self.sequence,
+            #[cfg(test)]
+            &self.title,
+        )
+    }
+
+    fn capture_view(
+        view: ScreenView<'_>,
+        sequence: u64,
+        #[cfg(test)] title: &std::sync::Mutex<String>,
+    ) -> ScreenSnapshot {
         #[cfg(test)]
         test_support::SNAPSHOT_COUNT.with(|count| count.set(count.get() + 1));
-        let (rows, cols) = screen.size();
+        let TerminalSize { rows, cols } = view.size().into();
         ScreenSnapshot {
             #[cfg(test)]
-            title: self.parser.callbacks().title.clone(),
-            rows: rows.get(),
-            cols: cols.get(),
-            covered_rows: 0..rows.get(),
-            painted_cols: cols.get(),
-            cursor: Some(screen.cursor_position()),
-            alternate_screen: Some(screen.alternate_screen()),
-            screen_seq: self.sequence,
-            screen: screen.clone(),
+            title: title.lock().expect("title lock is available").clone(),
+            rows,
+            cols,
+            covered_rows: 0..rows,
+            painted_cols: cols,
+            cursor: Some(view.cursor_position()),
+            alternate_screen: Some(view.alternate_screen()),
+            screen_seq: sequence,
+            screen: view.snapshot(),
         }
     }
 }
 
-pub(crate) struct RawTerminalGuard {
-    terminal: File,
-    original: Termios,
-    restored: bool,
-}
-impl RawTerminalGuard {
-    pub(crate) fn enter(terminal: &File) -> Result<Self> {
-        let terminal = terminal.try_clone().map_err(io_error)?;
-        let original = termios::tcgetattr(&terminal).map_err(io_error)?;
-        let mut raw = original.clone();
-        termios::cfmakeraw(&mut raw);
-        termios::tcsetattr(&terminal, SetArg::TCSANOW, &raw).map_err(io_error)?;
-        Ok(Self {
-            terminal,
-            original,
-            restored: false,
-        })
-    }
-    pub(crate) fn restore(&mut self) -> Result<()> {
-        if !self.restored {
-            termios::tcsetattr(&self.terminal, SetArg::TCSANOW, &self.original).map_err(
-                |cause| {
-                    error(format!(
-                        "terminal restoration requires host recovery: {cause}"
-                    ))
-                },
-            )?;
-            self.restored = true;
-        }
-        Ok(())
+impl ByteInput for cafleet_terminal::attached::Input<'_> {
+    fn try_read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        std::io::Read::read(self, bytes)
     }
 }
-impl Drop for RawTerminalGuard {
-    fn drop(&mut self) {
-        if let Err(cause) = self.restore() {
-            eprintln!("{cause}");
-        }
+
+impl Display for cafleet_terminal::attached::Output<'_> {
+    fn try_write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        std::io::Write::write(self, bytes)
+    }
+
+    fn try_flush(&mut self) -> io::Result<()> {
+        std::io::Write::flush(self)
     }
 }
 
@@ -1715,64 +1424,6 @@ mod tests {
     }
 
     #[test]
-    fn runner_terminal_fragmented_utf8_and_ansi_reconstruct_the_same_live_screen() {
-        let bytes = "\u{1b}[2J\u{1b}[H許可しますか？ ✓\r\n> prompt".as_bytes();
-        let size = TerminalSize { rows: 24, cols: 80 };
-        let mut whole = TerminalState::new(size).unwrap();
-        whole.feed(bytes).unwrap();
-        for width in 1..=bytes.len() {
-            let mut fragmented = TerminalState::new(size).unwrap();
-            for part in bytes.chunks(width) {
-                fragmented.feed(part).unwrap();
-            }
-            let expected = whole.snapshot();
-            let actual = fragmented.snapshot();
-            assert_eq!(
-                actual.screen.contents(),
-                expected.screen.contents(),
-                "width={width}"
-            );
-            assert_eq!(actual.cursor, expected.cursor);
-            assert_eq!(actual.title, expected.title);
-        }
-    }
-
-    #[test]
-    fn runner_terminal_preserves_primary_and_alternate_screens_and_fragmented_titles() {
-        let mut terminal = TerminalState::new(TerminalSize { rows: 10, cols: 40 }).unwrap();
-        terminal.feed(b"primary composer").unwrap();
-        let primary = terminal.snapshot();
-        for byte in b"\x1b]0;Action Required\x1b\\\x1b[?1049h\x1b[2J\x1b[Halternate request" {
-            terminal.feed(&[*byte]).unwrap();
-        }
-        let alternate = terminal.snapshot();
-        assert_eq!(alternate.alternate_screen, Some(true));
-        assert!(alternate.screen.contents().contains("alternate request"));
-        assert!(!alternate.screen.contents().contains("primary composer"));
-        assert_eq!(alternate.title, "Action Required");
-        terminal.feed(b"\x1b[?1049l").unwrap();
-        let restored = terminal.snapshot();
-        assert_eq!(restored.alternate_screen, Some(false));
-        assert_eq!(restored.screen.contents(), primary.screen.contents());
-        assert!(restored.screen_seq > alternate.screen_seq);
-    }
-
-    #[test]
-    fn runner_terminal_live_snapshot_excludes_scrollback_and_keeps_prior_snapshots_immutable() {
-        let mut terminal = TerminalState::new(TerminalSize { rows: 3, cols: 40 }).unwrap();
-        terminal.feed(b"old permission request").unwrap();
-        let old = terminal.snapshot();
-        terminal
-            .feed(b"\r\nline two\r\nline three\r\nempty composer")
-            .unwrap();
-        let current = terminal.snapshot();
-        assert!(!current.screen.contents().contains("old permission request"));
-        assert!(current.screen.contents().contains("empty composer"));
-        assert!(old.screen.contents().contains("old permission request"));
-        assert!(current.screen_seq > old.screen_seq);
-    }
-
-    #[test]
     fn runner_terminal_cursor_updates_and_resize_remain_consistent_with_dimensions() {
         let mut terminal = TerminalState::new(TerminalSize { rows: 24, cols: 80 }).unwrap();
         terminal.feed(b"\x1b[4;7Hchoice").unwrap();
@@ -1786,85 +1437,11 @@ mod tests {
             .unwrap();
         let resized = terminal.snapshot();
         assert_eq!((resized.rows, resized.cols), (40, 120));
-        assert!(resized.screen.contents().contains("choice"));
-        assert!(resized.screen_seq >= before.screen_seq);
-    }
-
-    #[test]
-    fn runner_terminal_rejects_empty_dimensions_at_creation_and_resize() {
-        for size in [
-            TerminalSize { rows: 0, cols: 80 },
-            TerminalSize { rows: 24, cols: 0 },
-        ] {
-            assert!(TerminalState::new(size).is_err());
-            let mut terminal = TerminalState::new(TerminalSize { rows: 24, cols: 80 }).unwrap();
-            assert!(terminal.resize(size).is_err());
-            let snapshot = terminal.snapshot();
-            assert_eq!((snapshot.rows, snapshot.cols), (24, 80));
-        }
+        assert!(resized.view().contents().contains("choice"));
+        assert_eq!(resized.screen_seq, before.screen_seq + 1);
     }
 
     const EMOJI_WITH_TWO_PRESENTATION_SELECTORS: &[u8] = b"\xe2\x98\xba\xef\xb8\x8f\xef\xb8\x8f";
-
-    #[test]
-    fn runner_terminal_models_a_one_column_terminal_as_two_columns_at_creation_and_every_resize() {
-        struct Case {
-            name: &'static str,
-            created: TerminalSize,
-            resizes: &'static [TerminalSize],
-        }
-        let cases = [
-            Case {
-                name: "created one column wide",
-                created: TerminalSize { rows: 1, cols: 1 },
-                resizes: &[
-                    TerminalSize { rows: 1, cols: 2 },
-                    TerminalSize { rows: 1, cols: 1 },
-                ],
-            },
-            Case {
-                name: "resized down to one column",
-                created: TerminalSize { rows: 24, cols: 80 },
-                resizes: &[
-                    TerminalSize { rows: 24, cols: 1 },
-                    TerminalSize { rows: 24, cols: 2 },
-                    TerminalSize { rows: 24, cols: 1 },
-                ],
-            },
-        ];
-        for case in cases {
-            let name = case.name;
-            let modelled = |size: TerminalSize| (size.rows, size.cols.max(2));
-            let mut terminal = TerminalState::new(case.created).unwrap();
-            let created = terminal.snapshot();
-            assert_eq!(
-                (created.rows, created.cols),
-                modelled(case.created),
-                "{name}: creation"
-            );
-            terminal
-                .feed(EMOJI_WITH_TWO_PRESENTATION_SELECTORS)
-                .unwrap();
-            for &size in case.resizes {
-                let before = terminal.snapshot().screen_seq;
-                terminal.resize(size).unwrap();
-                terminal
-                    .feed(EMOJI_WITH_TWO_PRESENTATION_SELECTORS)
-                    .unwrap();
-                terminal.feed(b"\r\nlive").unwrap();
-                let resized = terminal.snapshot();
-                assert_eq!(
-                    (resized.rows, resized.cols),
-                    modelled(size),
-                    "{name}: resize to {size:?}"
-                );
-                assert!(
-                    resized.screen_seq > before,
-                    "{name}: the terminal keeps consuming output after resize to {size:?}"
-                );
-            }
-        }
-    }
 
     #[test]
     fn runner_transport_resizes_the_pty_to_the_pane_size_while_the_screen_stays_two_columns_wide() {
@@ -1892,6 +1469,12 @@ mod tests {
         for pane in panes {
             let before = transport.snapshot().screen_seq;
             transport.resize(&mut pty, pane).unwrap();
+            assert_eq!(transport.screen_seq(), before + 1, "resize to {pane:?}");
+            assert_eq!(
+                transport.resize_generation(),
+                before + 1,
+                "resize to {pane:?}"
+            );
             pty.output
                 .chunks
                 .push_back(EMOJI_WITH_TWO_PRESENTATION_SELECTORS.to_vec());
@@ -1989,7 +1572,7 @@ mod tests {
         }
 
         fn rows_of(snapshot: &ScreenSnapshot) -> Vec<String> {
-            snapshot.screen.rows(0, snapshot.cols).collect()
+            snapshot.view().rows(0, snapshot.cols).collect()
         }
 
         #[test]
@@ -2011,7 +1594,7 @@ mod tests {
                 assert_eq!(snapshot.cursor, Some((3, 8)), "{alternate}");
                 assert_eq!(snapshot.alternate_screen, Some(alternate));
                 assert_eq!(
-                    snapshot.screen.alternate_screen(),
+                    snapshot.view().alternate_screen(),
                     alternate,
                     "the replay enters the alternate screen exactly when the capture is on it"
                 );
@@ -2043,13 +1626,13 @@ mod tests {
             assert_eq!((snapshot.rows, snapshot.cols), (3, 30));
             assert_eq!(rows_of(&snapshot), ["› Ask anything", "", "status line"]);
             assert!(
-                snapshot.screen.cell(0, 2).unwrap().dim(),
+                snapshot.view().cell(0, 2).unwrap().dim(),
                 "the replay keeps the captured cell styles"
             );
-            assert!(!snapshot.screen.cell(2, 0).unwrap().dim());
+            assert!(!snapshot.view().cell(2, 0).unwrap().dim());
             assert_eq!(snapshot.cursor, None);
             assert_eq!(snapshot.alternate_screen, None);
-            assert!(!snapshot.screen.alternate_screen());
+            assert!(!snapshot.view().alternate_screen());
         }
 
         #[test]
@@ -2107,6 +1690,124 @@ mod tests {
                 (32, "composer".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn observed_snapshots_copy_the_title_and_sequence_only_when_requested() {
+        use crate::runtime::transport::test_support::SNAPSHOT_COUNT;
+
+        #[derive(Default)]
+        struct SelectiveObserver {
+            steps: usize,
+            snapshots: Vec<(u64, String)>,
+        }
+
+        impl ScreenObserver for SelectiveObserver {
+            fn observe(&mut self, screen: &ScreenSnapshot) -> Result<()> {
+                self.snapshots
+                    .push((screen.screen_seq, screen.title.clone()));
+                Ok(())
+            }
+
+            fn observe_step(&mut self, snapshot: impl FnOnce() -> ScreenSnapshot) -> Result<()> {
+                self.steps += 1;
+                if matches!(self.steps, 3 | 6) {
+                    self.observe(&snapshot())?;
+                }
+                Ok(())
+            }
+
+            fn input_health(&self) -> ObservationHealth {
+                unreachable!("observation does not quiesce input")
+            }
+
+            fn parser_failure(&mut self) -> Result<()> {
+                panic!("the OSC title feed must succeed")
+            }
+        }
+
+        let mut terminal = TerminalState::new(TerminalSize { rows: 24, cols: 80 }).unwrap();
+        terminal.feed(b"ready").unwrap();
+        terminal
+            .resize(TerminalSize { rows: 25, cols: 80 })
+            .unwrap();
+        let mut observer = SelectiveObserver::default();
+        SNAPSHOT_COUNT.set(0);
+        let first = b"\x1b]0;first\xff\x07";
+        let next = b"\x1b]2;next\x07";
+        let input = [first.as_slice(), next.as_slice(), b"tail"].concat();
+        terminal.feed_observed(&input, &mut observer).unwrap();
+        terminal.feed_observed(b"", &mut observer).unwrap();
+
+        assert_eq!(observer.steps, 7);
+        assert_eq!(SNAPSHOT_COUNT.get(), 2);
+        assert_eq!(
+            observer.snapshots,
+            [
+                (6 + first.len() as u64, "first�".to_owned()),
+                (6 + (first.len() + next.len()) as u64, "next".to_owned()),
+            ]
+        );
+        assert_eq!(terminal.sequence, 6 + input.len() as u64);
+        assert_eq!(terminal.child_output_seq, terminal.sequence);
+        assert_eq!(terminal.resize_seq, 6);
+    }
+
+    #[test]
+    fn child_sequence_overflow_fences_observation_before_any_step_of_the_read() {
+        #[derive(Default)]
+        struct FailureObserver {
+            observations: usize,
+            parser_failures: usize,
+        }
+
+        impl ScreenObserver for FailureObserver {
+            fn observe(&mut self, _: &ScreenSnapshot) -> Result<()> {
+                self.observations += 1;
+                Ok(())
+            }
+
+            fn input_health(&self) -> ObservationHealth {
+                unreachable!("observation does not quiesce input")
+            }
+
+            fn parser_failure(&mut self) -> Result<()> {
+                self.parser_failures += 1;
+                Ok(())
+            }
+        }
+
+        let mut transport = transport();
+        let mut human = FakeInput::default();
+        let mut display = FakeDisplay::default();
+        let mut observer = FailureObserver::default();
+        let mut pty = FakePty::new(b"a\rb", 16);
+        transport.terminal.sequence = u64::MAX - 2;
+        let before = transport.snapshot();
+        let previous_child = transport.terminal.child_output_seq;
+        let previous_resize = transport.terminal.resize_seq;
+
+        let result = transport.tick(&mut human, &mut pty, &mut display, &mut observer);
+        assert!(
+            matches!(result, Err(ref err) if err.message().contains("terminal sequence exhausted"))
+        );
+        assert_eq!(observer.parser_failures, 1);
+        assert_eq!(observer.observations, 0);
+        assert!(!transport.observation_complete());
+        assert!(transport.observation_remainder.is_none());
+        assert_eq!(transport.screen_seq(), before.screen_seq);
+        assert_eq!(
+            transport.snapshot().view().contents(),
+            before.view().contents()
+        );
+        assert_eq!(transport.terminal.child_output_seq, previous_child);
+        assert_eq!(transport.terminal.resize_seq, previous_resize);
+
+        pty.output.chunks.push_back(b"x".to_vec());
+        transport
+            .tick(&mut human, &mut pty, &mut display, &mut observer)
+            .unwrap();
+        assert!(!transport.observation_complete());
     }
 
     use crate::coding_agent::ProfileCatalog;
@@ -2672,7 +2373,7 @@ mod tests {
                     if ready { b"\r" } else { outer.as_bytes() },
                     "{name}"
                 );
-                assert_eq!(transport.snapshot().screen.contents(), child, "{name}");
+                assert_eq!(transport.snapshot().view().contents(), child, "{name}");
             }
         });
     }
@@ -2759,7 +2460,8 @@ mod tests {
     #[test]
     fn a_menu_escape_allows_previews_after_reply_expiry_and_redraw() {
         for sequence in ["\x1b", "\x1b[", "\x1b[20", "\x1b[13;"] {
-            let mut transport = transport();
+            let clock = crate::runtime::test_support::virtual_clock();
+            let mut transport = transport_with_clock(clock.clone());
             transport.set_preview_submit(b"\r");
             let mut pty = FakePty::new(b"", 64);
             let mut input = FakeInput::new(sequence.as_bytes(), 64);
@@ -2767,7 +2469,7 @@ mod tests {
             assert!(transport.manual_input_pending());
             pty.output.chunks.push_back(b"editor".to_vec());
             one_tick(&mut transport, &mut input, &mut pty);
-            transport.backdate_reply_prefix(REPLY_PREFIX_BOUND);
+            clock.advance(REPLY_PREFIX_BOUND);
             one_tick(&mut transport, &mut input, &mut pty);
             assert_eq!(
                 transport.manual_input_pending(),
@@ -2810,34 +2512,278 @@ mod tests {
 
     #[test]
     fn preview_paste_and_submit_sequences_survive_pauses_beyond_reply_expiry() {
-        let now = Instant::now();
+        let opener = b"\x1b[200~";
         for (key, input) in [
-            (b"\r".as_slice(), PASTE_START),
+            (b"\r".as_slice(), opener.as_slice()),
             (b"\r", b"\x1b[13;1u"),
             (b"\x1b[42~", b"\x1b[42~"),
         ] {
             for split in 1..input.len() {
-                let mut transport = transport();
+                let clock = crate::runtime::test_support::virtual_clock();
+                let mut transport = transport_with_clock(clock.clone());
+                let mut pty = FakePty::new(b"", 16);
                 transport.set_preview_submit(key);
-                transport.replies.feed(&input[..split], now);
-                let later = now + Duration::from_secs(2);
-                transport.replies.expire(later);
+                one_tick(
+                    &mut transport,
+                    &mut FakeInput::new(&input[..split], 16),
+                    &mut pty,
+                );
+                clock.advance(REPLY_PREFIX_BOUND);
+                one_tick(&mut transport, &mut FakeInput::default(), &mut pty);
                 assert!(transport.manual_input_pending(), "{input:?} at {split}");
-                transport.replies.feed(&input[split..], later);
-                if input == PASTE_START {
-                    transport.replies.feed(b"[cafleet #123]\r", later);
-                    assert!(transport.manual_input_pending());
-                    for &byte in PASTE_END {
-                        assert!(transport.manual_input_pending());
-                        transport.replies.feed(&[byte], later);
-                        transport.replies.expire(later + Duration::from_secs(2));
+                one_tick(
+                    &mut transport,
+                    &mut FakeInput::new(&input[split..], 16),
+                    &mut pty,
+                );
+                if input == opener {
+                    one_tick(
+                        &mut transport,
+                        &mut FakeInput::new(b"[cafleet #123]\r", 16),
+                        &mut pty,
+                    );
+                    for &byte in b"\x1b[201~" {
+                        assert!(transport.manual_input_pending(), "{input:?} at {split}");
+                        clock.advance(REPLY_PREFIX_BOUND);
+                        one_tick(&mut transport, &mut FakeInput::new(&[byte], 1), &mut pty);
                     }
-                    assert_eq!(transport.manual_submit_generation(), 0);
+                    assert_eq!(
+                        transport.manual_submit_generation(),
+                        0,
+                        "{input:?} at {split}"
+                    );
                 } else {
-                    assert_eq!(transport.manual_submit_generation(), 1);
+                    assert_eq!(
+                        transport.manual_submit_generation(),
+                        1,
+                        "{input:?} at {split}"
+                    );
                 }
                 assert!(!transport.manual_input_pending(), "{input:?} at {split}");
             }
+        }
+    }
+
+    #[test]
+    fn paste_across_prefix_expiry_attributes_submit_to_the_last_written_byte() {
+        let clock = crate::runtime::test_support::virtual_clock();
+        let mut transport = transport_with_clock(clock.clone());
+        transport.set_preview_submit(b"\r");
+        let proof = Arc::new(());
+        let screen = transport.screen_seq();
+        transport.verify_preview_chat(screen, &proof);
+
+        let mut pty = FakePty::new(b"", 16);
+        let mut human = FakeInput::new(b"\x1b[", 16);
+        one_tick(&mut transport, &mut human, &mut pty);
+        assert_eq!(pty.written, b"\x1b[");
+        assert_eq!(transport.human_generation(), 0);
+        assert_eq!(transport.editor_input_generation(), 0);
+        assert!(transport.manual_input_pending());
+
+        clock.advance(REPLY_PREFIX_BOUND - Duration::from_millis(1));
+        one_tick(&mut transport, &mut human, &mut pty);
+        assert_eq!(transport.human_generation(), 0);
+
+        clock.advance(Duration::from_millis(1));
+        one_tick(&mut transport, &mut human, &mut pty);
+        assert_eq!(transport.human_generation(), 2);
+        assert_eq!(transport.editor_input_generation(), 1);
+        assert_eq!(transport.verified_manual_submit(), None);
+
+        let remainder = b"200~\x1b[I\x1b[201~\r";
+        pty.max_write = remainder.len() - 1;
+        human.chunks.push_back(remainder.to_vec());
+        one_tick(&mut transport, &mut human, &mut pty);
+        assert_eq!(transport.human_generation(), 2 + remainder.len() as u64);
+        assert_eq!(transport.pointer_generation(), 0);
+        assert_eq!(transport.editor_input_generation(), 2);
+        assert_eq!(transport.manual_submit_generation(), 1);
+        assert_eq!(transport.pending_input_bytes(), 1);
+        assert_eq!(transport.verified_manual_submit(), None);
+
+        one_tick(&mut transport, &mut human, &mut pty);
+        assert_eq!(
+            pty.written,
+            [b"\x1b[".as_slice(), remainder.as_slice()].concat()
+        );
+        assert_eq!(transport.pending_input_bytes(), 0);
+        assert_eq!(transport.verified_manual_submit(), Some((1, screen)));
+        assert_eq!(transport.editor_input_generation(), 2);
+    }
+
+    #[test]
+    fn a_malformed_prefix_schedules_its_submit_at_the_recovery_offset() {
+        let mut transport = transport();
+        transport.set_preview_submit(b";");
+        let proof = Arc::new(());
+        let screen = transport.screen_seq();
+        transport.verify_preview_chat(screen, &proof);
+
+        let mut pty = FakePty::new(b"", 16);
+        let mut human = FakeInput::new(b"\x1b[1;", 16);
+        one_tick(&mut transport, &mut human, &mut pty);
+        assert_eq!(pty.written, b"\x1b[1;");
+        assert_eq!(transport.manual_submit_generation(), 0);
+
+        pty.blocked = true;
+        human.chunks.push_back(b"\x1b[I".to_vec());
+        one_tick(&mut transport, &mut human, &mut pty);
+        assert_eq!(transport.human_generation(), 4);
+        assert_eq!(transport.editor_input_generation(), 1);
+        assert_eq!(transport.manual_submit_generation(), 1);
+        assert_eq!(transport.verified_manual_submit(), None);
+
+        pty.blocked = false;
+        pty.max_write = 1;
+        one_tick(&mut transport, &mut human, &mut pty);
+        assert_eq!(pty.written, b"\x1b[1;\x1b");
+        assert_eq!(transport.pending_input_bytes(), 2);
+        assert_eq!(transport.verified_manual_submit(), Some((1, screen)));
+
+        pty.max_write = 16;
+        one_tick(&mut transport, &mut human, &mut pty);
+        assert_eq!(pty.written, b"\x1b[1;\x1b[I");
+        assert_eq!(transport.human_generation(), 4);
+        assert_eq!(transport.editor_input_generation(), 1);
+    }
+
+    #[test]
+    fn a_flush_resolves_submit_matching_without_scheduling_a_forwarded_submit() {
+        for (name, eof) in [("expiry", false), ("EOF", true)] {
+            let clock = crate::runtime::test_support::virtual_clock();
+            let mut transport = transport_with_clock(clock.clone());
+            transport.set_preview_submit(b"\x1b[");
+            let proof = Arc::new(());
+            transport.verify_preview_chat(transport.screen_seq(), &proof);
+
+            let mut pty = FakePty::new(b"", 16);
+            pty.blocked = true;
+            let mut human = FakeInput::new(b"\x1b[", 16);
+            one_tick(&mut transport, &mut human, &mut pty);
+            assert_eq!(transport.human_generation(), 0, "{name}");
+            assert_eq!(transport.manual_submit_generation(), 0, "{name}");
+            assert_eq!(transport.pending_input_bytes(), 2, "{name}");
+
+            if eof {
+                human.eof = true;
+            } else {
+                clock.advance(REPLY_PREFIX_BOUND);
+            }
+            pty.blocked = false;
+            one_tick(&mut transport, &mut human, &mut pty);
+            assert_eq!(pty.written, b"\x1b[", "{name}");
+            assert_eq!(transport.human_generation(), 2, "{name}");
+            assert_eq!(transport.editor_input_generation(), 1, "{name}");
+            assert_eq!(transport.manual_submit_generation(), 1, "{name}");
+            assert_eq!(transport.verified_manual_submit(), None, "{name}");
+
+            one_tick(&mut transport, &mut human, &mut pty);
+            assert_eq!(transport.human_generation(), 2, "{name}");
+            assert_eq!(transport.manual_submit_generation(), 1, "{name}");
+        }
+    }
+
+    #[test]
+    fn input_accounting_only_invalidates_editor_evidence_for_editor_input() {
+        let mut transport = transport();
+        let mut pty = FakePty::new(b"", 16);
+        let mut sent = Vec::new();
+        for (name, bytes, human, pointer, editor) in [
+            ("reply", b"\x1b[I".as_slice(), 0, 0, 0),
+            (
+                "SGR motion with modifiers",
+                b"\x1b[<63;1;1M".as_slice(),
+                0,
+                10,
+                0,
+            ),
+            (
+                "X10 motion with modifiers",
+                b"\x1b[M_AA".as_slice(),
+                0,
+                16,
+                0,
+            ),
+            ("SGR release", b"\x1b[<63;1;1m".as_slice(), 0, 26, 1),
+            ("manual contact", b"ab".as_slice(), 2, 26, 2),
+            (
+                "too-large SGR button code",
+                b"\x1b[<291;1;1M".as_slice(),
+                2,
+                37,
+                3,
+            ),
+        ] {
+            one_tick(&mut transport, &mut FakeInput::new(bytes, 16), &mut pty);
+            sent.extend_from_slice(bytes);
+            assert_eq!(pty.written, sent, "{name}");
+            assert_eq!(transport.human_generation(), human, "{name}");
+            assert_eq!(transport.pointer_generation(), pointer, "{name}");
+            assert_eq!(transport.editor_input_generation(), editor, "{name}");
+        }
+    }
+
+    #[test]
+    fn each_new_prefix_byte_restarts_the_expiration_bound() {
+        for (name, first, last) in [
+            ("CSI", b"\x1b[".as_slice(), b'1'),
+            ("X10", b"\x1b[M ".as_slice(), b'!'),
+        ] {
+            let clock = crate::runtime::test_support::virtual_clock();
+            let mut transport = transport_with_clock(clock.clone());
+            let mut pty = FakePty::new(b"", 16);
+            one_tick(&mut transport, &mut FakeInput::new(first, 16), &mut pty);
+            clock.advance(Duration::from_millis(60));
+            one_tick(&mut transport, &mut FakeInput::new(&[last], 16), &mut pty);
+
+            for elapsed in [40, 59] {
+                clock.advance(Duration::from_millis(elapsed));
+                one_tick(&mut transport, &mut FakeInput::default(), &mut pty);
+                assert_eq!(transport.human_generation(), 0, "{name} +{elapsed} ms");
+                assert_eq!(transport.pointer_generation(), 0, "{name} +{elapsed} ms");
+            }
+
+            clock.advance(Duration::from_millis(1));
+            one_tick(&mut transport, &mut FakeInput::default(), &mut pty);
+            assert_eq!(
+                transport.human_generation(),
+                (first.len() + 1) as u64,
+                "{name}"
+            );
+            assert_eq!(transport.pointer_generation(), 0, "{name}");
+            assert_eq!(transport.editor_input_generation(), 1, "{name}");
+            assert_eq!(pty.written, [first, &[last]].concat(), "{name}");
+        }
+    }
+
+    #[test]
+    fn opening_delimiter_and_paste_are_skipped_by_the_submit_matcher() {
+        for (name, split) in [("one read", false), ("across expiry", true)] {
+            let clock = crate::runtime::test_support::virtual_clock();
+            let mut transport = transport_with_clock(clock.clone());
+            transport.set_preview_submit(b"~");
+            let mut pty = FakePty::new(b"", 16);
+            let opener = b"\x1b[200~";
+            let mut human = if split {
+                let mut human = FakeInput::new(&opener[..2], 16);
+                one_tick(&mut transport, &mut human, &mut pty);
+                clock.advance(REPLY_PREFIX_BOUND);
+                human.chunks.push_back(opener[2..].to_vec());
+                human
+            } else {
+                FakeInput::new(opener, 16)
+            };
+
+            one_tick(&mut transport, &mut human, &mut pty);
+            assert_eq!(transport.manual_submit_generation(), 0, "{name}");
+            human.chunks.push_back(b"~\x1b[201~".to_vec());
+            one_tick(&mut transport, &mut human, &mut pty);
+            assert_eq!(transport.manual_submit_generation(), 0, "{name}");
+            human.chunks.push_back(b"~".to_vec());
+            one_tick(&mut transport, &mut human, &mut pty);
+            assert_eq!(transport.manual_submit_generation(), 1, "{name}");
+            assert_eq!(pty.written, b"\x1b[200~~\x1b[201~~", "{name}");
         }
     }
 
@@ -2901,7 +2847,7 @@ mod tests {
             assert!(
                 drain_transport
                     .snapshot()
-                    .screen
+                    .view()
                     .contents()
                     .contains("child")
             );
@@ -3459,7 +3405,7 @@ mod tests {
             }
             self.records.borrow_mut().push(CallbackRecord {
                 sequence: screen.screen_seq,
-                contents: screen.screen.contents(),
+                contents: screen.view().contents(),
                 entered,
                 returned: self.trace.clock.now(),
             });
@@ -3609,8 +3555,8 @@ mod tests {
         let reference = reference_screen(&all);
         assert_eq!(drain_transport.snapshot().screen_seq, reference.screen_seq);
         assert_eq!(
-            drain_transport.snapshot().screen.contents(),
-            reference.screen.contents()
+            drain_transport.snapshot().view().contents(),
+            reference.view().contents()
         );
         assert_eq!(output.bytes, all);
         assert_eq!(drain_transport.pending_display_bytes(), 0);
@@ -3667,7 +3613,7 @@ mod tests {
             assert_eq!(io.pty.reader.bytes, child_bytes);
             assert_eq!(drain_transport.pending_display_bytes(), child_bytes.len());
             assert_eq!(drain_transport.snapshot().screen_seq, 0);
-            assert_eq!(drain_transport.snapshot().screen.contents(), "");
+            assert_eq!(drain_transport.snapshot().view().contents(), "");
             assert!(h.observations.screens.borrow().is_empty());
             assert_eq!(
                 *h.trace.borrow(),
@@ -3741,7 +3687,7 @@ mod tests {
             assert_eq!(drain_transport.drained(), Some((5, 17)));
             assert_eq!(io.output.bytes, CONTROL_SEPARATED_CHILD);
             assert_eq!(drain_transport.pending_display_bytes(), 0);
-            assert_eq!(drain_transport.snapshot().screen.contents(), "TAIL\nsuffix");
+            assert_eq!(drain_transport.snapshot().view().contents(), "TAIL\nsuffix");
             assert_eq!(drain_transport.snapshot().screen_seq, 17);
             assert_eq!(*h.observations.screens.borrow(), vec![4, 5, 9, 10, 11, 17]);
             let observed = records.borrow();
@@ -3806,7 +3752,7 @@ mod tests {
             assert_eq!(output.flushes, 0);
             assert_eq!(h.observations.health_reads.get(), 0);
             assert_eq!(drain_transport.snapshot().screen_seq, 5);
-            assert_eq!(drain_transport.snapshot().screen.contents(), "head");
+            assert_eq!(drain_transport.snapshot().view().contents(), "head");
             assert_eq!(drain_transport.snapshot().cursor, Some((0, 0)));
             assert_eq!(*h.observations.screens.borrow(), vec![4, 5]);
             assert_eq!(
@@ -3919,8 +3865,8 @@ mod tests {
             let reference = reference_screen(&all);
             assert_eq!(drain_transport.snapshot().screen_seq, reference.screen_seq);
             assert_eq!(
-                drain_transport.snapshot().screen.contents(),
-                reference.screen.contents()
+                drain_transport.snapshot().view().contents(),
+                reference.view().contents()
             );
             assert_eq!(io.output.bytes, all);
             let result = h.drain_with(&mut drain_transport, &mut io);
@@ -3972,7 +3918,7 @@ mod tests {
             );
             assert_eq!(*h.observations.screens.borrow(), vec![4, 5]);
             assert_eq!(records.borrow().len(), 2);
-            assert_eq!(drain_transport.snapshot().screen.contents(), "head");
+            assert_eq!(drain_transport.snapshot().view().contents(), "head");
             assert!(output.bytes.is_empty() && output.offered.is_empty());
             assert_eq!(
                 drain_transport.pending_display_bytes(),
@@ -4170,7 +4116,7 @@ mod tests {
                     );
                     assert_eq!(drain_transport.human_generation(), 5);
                     assert_eq!(drain_transport.snapshot().screen_seq, 17);
-                    assert_eq!(drain_transport.snapshot().screen.contents(), "TAIL\nsuffix");
+                    assert_eq!(drain_transport.snapshot().view().contents(), "TAIL\nsuffix");
                     assert_eq!(*h.observations.screens.borrow(), vec![4, 5, 9, 10, 11, 17]);
                     assert_eq!(drain_transport.pending_display_bytes(), 17);
                     assert!(io.output.bytes.is_empty());
@@ -4412,7 +4358,7 @@ mod tests {
     }
 
     #[test]
-    fn drain_backdated_lone_escape_resolves_as_manual_on_the_next_drain() {
+    fn drain_expired_lone_escape_resolves_as_manual_on_the_next_drain() {
         with_harness(|h| {
             let mut drain_transport = h.transport(64, 64, 64);
             let mut io = Endpoints::new(&h.trace, Reader::data(Site::Human, &h.trace, b"\x1b", 64));
@@ -4423,7 +4369,7 @@ mod tests {
                 Some("terminal reply pending")
             );
             assert_eq!(drain_transport.human_generation(), 0);
-            drain_transport.backdate_reply_prefix(REPLY_PREFIX_BOUND);
+            h.time().advance(REPLY_PREFIX_BOUND);
             let result = h.drain_with(&mut drain_transport, &mut io);
             assert_eq!(result.unwrap(), InputDrain::Quiescent);
             assert_eq!(
@@ -4440,10 +4386,6 @@ mod tests {
 
     use std::time::Instant;
 
-    fn classifier() -> ReplyClassifier {
-        ReplyClassifier::default()
-    }
-
     const POINTER_REPORTS: &[&[u8]] = &[
         b"\x1b[<0;10;20M",
         b"\x1b[<0;10;20m",
@@ -4456,122 +4398,6 @@ mod tests {
 
     mod pointer {
         use crate::runtime::transport::tests::*;
-
-        #[test]
-        fn pointer_reports_split_at_every_boundary_classify_only_when_complete() {
-            let start = Instant::now();
-            for report in POINTER_REPORTS {
-                for split in 1..report.len() {
-                    let mut classifier = classifier();
-                    let prefix = classifier.feed(&report[..split], start);
-                    assert_eq!((prefix.manual, prefix.pointer), (0, 0));
-                    assert!(classifier.pending(), "{report:?} split={split}");
-                    let suffix = classifier.feed(&report[split..], start);
-                    assert_eq!(
-                        (suffix.manual, suffix.pointer, classifier.pending()),
-                        (0, report.len(), false),
-                        "{report:?} split={split}"
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn pointer_x10_accepts_each_payload_byte_from_space_through_ff() {
-            let now = Instant::now();
-            for position in 3..6 {
-                for byte in 0x20..=0xff {
-                    let mut report = *b"\x1b[M !!";
-                    report[position] = byte;
-                    let mut classifier = classifier();
-                    let classified = classifier.feed(&report, now);
-                    assert_eq!(
-                        (classified.manual, classified.pointer, classifier.pending()),
-                        (0, report.len(), false),
-                        "position={position} byte={byte:#04x}"
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn pointer_x10_low_payload_bytes_resolve_the_report_as_manual() {
-            let now = Instant::now();
-            for position in 3..6 {
-                for byte in 0..0x20 {
-                    let mut report = *b"\x1b[M !!";
-                    report[position] = byte;
-                    let mut classifier = classifier();
-                    let classified = classifier.feed(&report, now);
-                    let remaining = classifier.finish();
-                    assert_eq!(
-                        (
-                            classified.manual + remaining.manual,
-                            classified.pointer + remaining.pointer,
-                            classifier.pending()
-                        ),
-                        (report.len(), 0, false),
-                        "position={position} byte={byte:#04x}"
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn pointer_x10_prefix_expires_as_manual_at_the_bound() {
-            let report = b"\x1b[M !!";
-            let start = Instant::now();
-            for split in 1..report.len() {
-                let mut classifier = classifier();
-                let prefix = classifier.feed(&report[..split], start);
-                assert_eq!((prefix.manual, prefix.pointer), (0, 0));
-                let before =
-                    classifier.expire(start + REPLY_PREFIX_BOUND - Duration::from_nanos(1));
-                assert_eq!((before.manual, before.pointer), (0, 0));
-                assert!(classifier.pending());
-                let expired = classifier.expire(start + REPLY_PREFIX_BOUND);
-                assert_eq!((expired.manual, expired.pointer), (split, 0));
-                assert!(!classifier.pending());
-                let suffix = classifier.feed(&report[split..], start + REPLY_PREFIX_BOUND);
-                assert_eq!((suffix.manual, suffix.pointer), (report.len() - split, 0));
-                assert!(!classifier.pending());
-            }
-        }
-
-        #[test]
-        fn pointer_x10_outer_eof_resolves_each_incomplete_prefix_as_manual() {
-            let report = b"\x1b[M !!";
-            for split in 1..report.len() {
-                let mut classifier = classifier();
-                let prefix = classifier.feed(&report[..split], Instant::now());
-                assert_eq!((prefix.manual, prefix.pointer), (0, 0));
-                let finished = classifier.finish();
-                assert_eq!((finished.manual, finished.pointer), (split, 0));
-                assert!(!classifier.pending());
-                let repeated = classifier.finish();
-                assert_eq!((repeated.manual, repeated.pointer), (0, 0));
-            }
-        }
-
-        #[test]
-        fn pointer_reports_inside_a_fragmented_human_paste_remain_manual() {
-            let paste = b"\x1b[200~\x1b[<0;10;20M\x1b[M !!\x1b[<35;10;20m\x1b[201~";
-            let now = Instant::now();
-            for width in 1..=paste.len() {
-                let mut classifier = classifier();
-                let mut manual = 0;
-                for bytes in paste.chunks(width) {
-                    let classified = classifier.feed(bytes, now);
-                    manual += classified.manual;
-                    assert_eq!(classified.pointer, 0, "width={width}");
-                }
-                assert_eq!(manual, paste.len(), "width={width}");
-                assert!(!classifier.pending());
-                let after = classifier.feed(b"\x1b[M !!", now);
-                assert_eq!((after.manual, after.pointer), (0, 6));
-                assert!(!classifier.pending());
-            }
-        }
 
         #[test]
         fn pointer_drain_forwards_reports_and_seals_both_generations() {
@@ -4639,7 +4465,7 @@ mod tests {
                 assert_pending(pending, &mut transport);
                 assert_eq!(transport.human_generation(), 0);
                 assert_eq!(transport.pointer_generation(), 0);
-                transport.backdate_reply_prefix(REPLY_PREFIX_BOUND);
+                h.time().advance(REPLY_PREFIX_BOUND);
                 assert_eq!(
                     h.drain_with(&mut transport, &mut io).unwrap(),
                     InputDrain::Quiescent
@@ -4762,731 +4588,15 @@ mod tests {
         }
     }
 
-    mod classification {
-        use crate::runtime::transport::tests::*;
-
-        /// What one read of an input classifies.
-        #[derive(Clone, Copy, Debug)]
-        enum Expected {
-            /// Every byte is an allowlisted reply.
-            Reply,
-            /// Every byte counts as manual input.
-            Manual,
-            /// Every byte is pointer input.
-            Pointer,
-            Counts {
-                manual: usize,
-                pointer: usize,
-            },
-        }
-
-        use Expected::Counts;
-        use Expected::Manual;
-        use Expected::Pointer;
-        use Expected::Reply;
-
-        /// Inputs that one read classifies alike, leaving no prefix pending.
-        struct OneRead {
-            name: &'static str,
-            inputs: &'static [&'static [u8]],
-            classified: Expected,
-        }
-
-        const ONE_READS: &[OneRead] = &[
-            OneRead {
-                name: "cursor position reports are replies",
-                inputs: &[
-                    b"\x1b[24;80R",
-                    b"\x1b[1;1R",
-                    b"\x1b[?24;80R",
-                    b"\x1b[?24;80;1R",
-                ],
-                classified: Reply,
-            },
-            OneRead {
-                name: "a modified F3 collides with a cursor position report",
-                inputs: &[b"\x1b[1;5R"],
-                classified: Reply,
-            },
-            OneRead {
-                name: "device status reports are replies",
-                inputs: &[
-                    b"\x1b[0n",
-                    b"\x1b[3n",
-                    b"\x1b[?1n",
-                    b"\x1b[?997;1n",
-                    b"\x1b[?1;2;3;4n",
-                ],
-                classified: Reply,
-            },
-            OneRead {
-                name: "device attribute reports are replies",
-                inputs: &[
-                    b"\x1b[?1;2c",
-                    b"\x1b[?62;22c",
-                    b"\x1b[>0c",
-                    b"\x1b[>1;10;0c",
-                    b"\x1b[>41;380;0;1c",
-                ],
-                classified: Reply,
-            },
-            OneRead {
-                name: "mode reports are replies",
-                inputs: &[b"\x1b[?1004;1$y", b"\x1b[?2026;2$y", b"\x1b[4;2$y"],
-                classified: Reply,
-            },
-            OneRead {
-                name: "window reports are replies",
-                inputs: &[b"\x1b[1t", b"\x1b[2t", b"\x1b[4;600;800t", b"\x1b[8;24;80t"],
-                classified: Reply,
-            },
-            OneRead {
-                name: "the kitty keyboard flags report is a reply",
-                inputs: &[b"\x1b[?1u", b"\x1b[?31u"],
-                classified: Reply,
-            },
-            OneRead {
-                name: "focus events are replies",
-                inputs: &[b"\x1b[I", b"\x1b[O"],
-                classified: Reply,
-            },
-            OneRead {
-                name: "OSC replies terminate with BEL or ST",
-                inputs: &[
-                    b"\x1b]11;rgb:0000/0000/0000\x07",
-                    b"\x1b]10;rgb:ffff/ffff/ffff\x1b\\",
-                    b"\x1b]4;1;rgb:cdcd/0000/0000\x1b\\",
-                ],
-                classified: Reply,
-            },
-            OneRead {
-                name: "an OSC body accepts bytes at or above 0x80",
-                inputs: &["\x1b]2;caf\u{e9}\x07".as_bytes()],
-                classified: Reply,
-            },
-            OneRead {
-                name: "DCS replies terminate with ST",
-                inputs: &[
-                    b"\x1bP>|XTerm(380)\x1b\\",
-                    b"\x1bP1+r544e=787465726d\x1b\\",
-                    b"\x1bP1$r0m\x1b\\",
-                    b"\x1bP!|00000000\x1b\\",
-                ],
-                classified: Reply,
-            },
-            OneRead {
-                name: "APC replies terminate with ST",
-                inputs: &[
-                    b"\x1b_Gi=31;OK\x1b\\",
-                    b"\x1b_Gi=1;ENOENT:file not found\x1b\\",
-                ],
-                classified: Reply,
-            },
-            OneRead {
-                name: "a burst of replies counts zero",
-                inputs: &[
-                    b"\x1b[I\x1b]11;rgb:0000/0000/0000\x07\x1b[24;80R\x1b[O\x1bP>|XTerm(380)\x1b\\",
-                ],
-                classified: Reply,
-            },
-            OneRead {
-                name: "a window report with four parameters is manual",
-                inputs: &[b"\x1b[8;24;80;1t"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "a cursor position report with one parameter is manual",
-                inputs: &[b"\x1b[5R", b"\x1b[?5R", b"\x1b[?1;2;3;4R"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "empty parameters are manual",
-                inputs: &[
-                    b"\x1b[8;t",
-                    b"\x1b[;24R",
-                    b"\x1b[24;;80R",
-                    b"\x1b[?n",
-                    b"\x1b[?c",
-                ],
-                classified: Manual,
-            },
-            OneRead {
-                name: "device status outside its forms is manual",
-                inputs: &[b"\x1b[1n", b"\x1b[5n", b"\x1b[?1;2;3;4;5n"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "device attributes outside their arity are manual",
-                inputs: &[b"\x1b[>1;2;3;4;5c", b"\x1b[1c"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "mode reports outside their arity are manual",
-                inputs: &[b"\x1b[?1$y", b"\x1b[?1;2;3$y", b"\x1b[4$y"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "kitty flags with more than one parameter are manual",
-                inputs: &[b"\x1b[?1;2u"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "focus with parameters or intermediates is manual",
-                inputs: &[b"\x1b[1I", b"\x1b[?I", b"\x1b[ O"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "an unlisted intermediate is manual",
-                inputs: &[b"\x1b[1;1 R", b"\x1b[1$t"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "text and C0 controls are manual immediately",
-                inputs: &[
-                    b"hello",
-                    "caf\u{e9} \u{65e5}\u{672c}".as_bytes(),
-                    b"\r",
-                    b"\t",
-                    b"\x03",
-                    b"\x7f",
-                    b"\x07",
-                ],
-                classified: Manual,
-            },
-            OneRead {
-                name: "cursor and function keys are manual",
-                inputs: &[
-                    b"\x1b[A",
-                    b"\x1b[1;5C",
-                    b"\x1b[3~",
-                    b"\x1b[15;2~",
-                    b"\x1b[Z",
-                ],
-                classified: Manual,
-            },
-            OneRead {
-                name: "kitty key events are manual",
-                inputs: &[b"\x1b[97u", b"\x1b[97;5u", b"\x1b[97;5;97u"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "SS3 and alt-modified keys are manual",
-                inputs: &[b"\x1bOP", b"\x1bOA", b"\x1ba", b"\x1bx", b"\x1b\r"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "SOS and PM strings are manual",
-                inputs: &[b"\x1bXhello\x1b\\", b"\x1b^hi\x1b\\"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "eight-bit C1 bytes are manual",
-                inputs: &[&[0x9b], &[0x9d], &[0x90], &[0x9f], b"\x9b1;1R", b"\x9bI"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "a mixed read counts only the text around a reply",
-                inputs: &[b"ab\x1b[Icd"],
-                classified: Counts {
-                    manual: 4,
-                    pointer: 0,
-                },
-            },
-            OneRead {
-                name: "a bracketed paste counts every byte including reply forms",
-                inputs: &[b"\x1b[200~\x1b[1;1R\x1b[Ipasted\x1b]11;x\x07\x1b[201~"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "an escape inside CSI restarts a reply",
-                inputs: &[b"\x1b[1;\x1b[I"],
-                classified: Counts {
-                    manual: 4,
-                    pointer: 0,
-                },
-            },
-            OneRead {
-                name: "an escape before a reply counts one",
-                inputs: &[b"\x1b\x1b[I"],
-                classified: Counts {
-                    manual: 1,
-                    pointer: 0,
-                },
-            },
-            OneRead {
-                name: "a control byte inside CSI counts the prefix and the byte",
-                inputs: &[
-                    &[0x1b, b'[', b'1', 0x18],
-                    &[0x1b, b'[', b'1', 0x1a],
-                    &[0x1b, b'[', b'1', 0x00],
-                    &[0x1b, b'[', b'1', 0x03],
-                    &[0x1b, b'[', b'1', 0x07],
-                    &[0x1b, b'[', b'1', 0x0d],
-                    &[0x1b, b'[', b'1', 0x7f],
-                    &[0x1b, b'[', b'1', 0x80],
-                    &[0x1b, b'[', b'1', 0xc3],
-                    &[0x1b, b'[', b'1', 0xff],
-                ],
-                classified: Counts {
-                    manual: 4,
-                    pointer: 0,
-                },
-            },
-            OneRead {
-                name: "a control byte inside CSI is followed by classification from ground",
-                inputs: &[b"\x1b[1\x18\x1b[I"],
-                classified: Counts {
-                    manual: 4,
-                    pointer: 0,
-                },
-            },
-            OneRead {
-                name: "a parameter byte after an intermediate is manual",
-                inputs: &[b"\x1b[1$1y"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "BEL inside DCS or APC is manual",
-                inputs: &[b"\x1bP1$r\x07", b"\x1b_Gi=1\x07"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "BEL inside DCS resolves before a following reply",
-                inputs: &[b"\x1bP1$r\x07\x1b[I"],
-                classified: Counts {
-                    manual: 6,
-                    pointer: 0,
-                },
-            },
-            OneRead {
-                name: "an escape without backslash inside OSC is manual",
-                inputs: &[b"\x1b]11;x\x1ba", b"\x1b]1\x1b[I"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "an escape without backslash inside OSC reclassifies the next byte",
-                inputs: &[b"\x1b]1\x1b\x1b[I"],
-                classified: Counts {
-                    manual: 4,
-                    pointer: 0,
-                },
-            },
-            OneRead {
-                name: "an escape without backslash inside DCS or APC is manual",
-                inputs: &[b"\x1bP1$r\x1bq", b"\x1b_G\x1bq"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "a control byte inside a string body is manual",
-                inputs: &[b"\x1b]11;x\x18", b"\x1bP1\r"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "an escape with an invalid continuation counts both bytes",
-                inputs: &[b"\x1b1", b"\x1b\x7f"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "pointer reports classify every byte as pointer input",
-                inputs: POINTER_REPORTS,
-                classified: Pointer,
-            },
-            OneRead {
-                name: "an X10 report consumes exactly three payload bytes",
-                inputs: &[b"\x1b[M !!xy\x1b[I"],
-                classified: Counts {
-                    manual: 2,
-                    pointer: 6,
-                },
-            },
-            OneRead {
-                name: "an SGR report requires exactly three numeric parameters",
-                inputs: &[
-                    b"\x1b[<0;10M",
-                    b"\x1b[<0;10;20;30M",
-                    b"\x1b[<;10;20M",
-                    b"\x1b[<0;;20m",
-                    b"\x1b[<0;10;m",
-                    b"\x1b[<0:10:20M",
-                    b"\x1b[<0;10;20 M",
-                    b"\x1b[?0;10;20M",
-                    b"\x1b[0;10;20M",
-                    b"\x1b[<0;10;20R",
-                ],
-                classified: Manual,
-            },
-            OneRead {
-                name: "an X10 report requires a parameterless CSI without intermediates",
-                inputs: &[b"\x1b[1M !!", b"\x1b[?M !!", b"\x1b[ M !!", b"\x1b[1 M !!"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "an invalid escape inside an X10 report restarts the reply classifier",
-                inputs: &[b"\x1b[M \x1b[I"],
-                classified: Counts {
-                    manual: 4,
-                    pointer: 0,
-                },
-            },
-            OneRead {
-                name: "mixed keyboard, reports and replies keep independent counts",
-                inputs: &[b"ab\x1b[<0;10;20M\x1b[I\x1b[M !!cd\x1b[24;80R"],
-                classified: Counts {
-                    manual: 4,
-                    pointer: 17,
-                },
-            },
-        ];
-
-        /// A generated input at a classifier limit, which one read classifies.
-        struct BuiltRead {
-            name: &'static str,
-            input: fn() -> Vec<u8>,
-            classified: Expected,
-        }
-
-        const BUILT_READS: &[BuiltRead] = &[
-            BuiltRead {
-                name: "primary device attributes accept thirty-two parameters",
-                input: || {
-                    let reply = format!("\x1b[?{}c", ["1"; 32].join(";"));
-                    assert_eq!(
-                        reply.len() - 3,
-                        CSI_PARAMETER_LIMIT,
-                        "the private marker and 32 parameters fill the CSI parameter limit exactly"
-                    );
-                    reply.into_bytes()
-                },
-                classified: Reply,
-            },
-            BuiltRead {
-                name: "a string body at the limit is a reply",
-                input: || {
-                    let mut reply = b"\x1b]".to_vec();
-                    reply.extend(std::iter::repeat_n(b'x', STRING_BODY_LIMIT));
-                    reply.push(0x07);
-                    reply
-                },
-                classified: Reply,
-            },
-            BuiltRead {
-                name: "an OSC 52 clipboard read over the limit counts every byte",
-                input: || {
-                    let mut input = b"\x1b]52;c;".to_vec();
-                    input.extend(std::iter::repeat_n(b'A', STRING_BODY_LIMIT));
-                    input.push(0x07);
-                    input
-                },
-                classified: Manual,
-            },
-            BuiltRead {
-                name: "a DCS body over the limit counts every byte",
-                input: || {
-                    let mut input = b"\x1bP".to_vec();
-                    input.extend(std::iter::repeat_n(b'x', STRING_BODY_LIMIT + 1));
-                    input.extend(b"\x1b\\");
-                    input
-                },
-                classified: Manual,
-            },
-            BuiltRead {
-                name: "an APC body over the limit counts every byte",
-                input: || {
-                    let mut input = b"\x1b_".to_vec();
-                    input.extend(std::iter::repeat_n(b'x', STRING_BODY_LIMIT + 1));
-                    input.extend(b"\x1b\\");
-                    input
-                },
-                classified: Manual,
-            },
-        ];
-
-        fn assert_one_read(name: &str, input: &[u8], classified: Expected) {
-            let expected = match classified {
-                Reply => (0, 0),
-                Manual => (input.len(), 0),
-                Pointer => (0, input.len()),
-                Counts { manual, pointer } => (manual, pointer),
-            };
-            let mut classifier = classifier();
-            let result = classifier.feed(input, Instant::now());
-            assert_eq!(
-                (result.manual, result.pointer, classifier.pending()),
-                (expected.0, expected.1, false),
-                "{name}: {:?}",
-                String::from_utf8_lossy(input)
-            );
-        }
-
-        #[test]
-        fn reply_classifier_one_read_classifies_every_byte_and_leaves_nothing_pending() {
-            for case in ONE_READS {
-                for input in case.inputs {
-                    assert_one_read(case.name, input, case.classified);
-                }
-            }
-            for case in BUILT_READS {
-                assert_one_read(case.name, &(case.input)(), case.classified);
-            }
-        }
-
-        /// One classifier call at an offset from the case's start instant.
-        #[derive(Clone, Copy)]
-        enum Op {
-            Feed(&'static [u8], Duration),
-            Expire(Duration),
-            Finish,
-        }
-
-        /// A call, the manual bytes it resolves and whether a prefix stays pending after it;
-        /// no step in these cases yields pointer input.
-        struct Step {
-            op: Op,
-            manual: usize,
-            pending: bool,
-        }
-
-        const fn step(op: Op, manual: usize, pending: bool) -> Step {
-            Step {
-                op,
-                manual,
-                pending,
-            }
-        }
-
-        const START: Duration = Duration::ZERO;
-        const BOUND: Duration = REPLY_PREFIX_BOUND;
-        const JUST_BEFORE_BOUND: Duration = BOUND.saturating_sub(Duration::from_millis(1));
-        const HALF_BOUND: Duration = Duration::from_nanos(BOUND.as_nanos() as u64 / 2);
-        const TWICE_BOUND: Duration = BOUND.saturating_add(BOUND);
-        const SECOND_BYTE: Duration = Duration::from_millis(60);
-        const THIRD_BYTE: Duration = Duration::from_millis(120);
-
-        use Op::Expire;
-        use Op::Feed;
-        use Op::Finish;
-
-        struct Sequence {
-            name: &'static str,
-            steps: &'static [Step],
-        }
-
-        const SEQUENCES: &[Sequence] = &[
-            Sequence {
-                name: "a reply split across reads at different instants counts zero",
-                steps: &[
-                    step(Feed(b"\x1b[24", START), 0, true),
-                    step(Expire(HALF_BOUND), 0, true),
-                    step(Feed(b";80R", HALF_BOUND), 0, false),
-                ],
-            },
-            Sequence {
-                name: "a lone escape resolves as manual at the bound",
-                steps: &[
-                    step(Feed(b"\x1b", START), 0, true),
-                    step(Expire(JUST_BEFORE_BOUND), 0, true),
-                    step(Expire(BOUND), 1, false),
-                ],
-            },
-            Sequence {
-                name: "a CSI prefix resolves as manual at the bound",
-                steps: &[
-                    step(Feed(b"\x1b[12;", START), 0, true),
-                    step(Expire(JUST_BEFORE_BOUND), 0, true),
-                    step(Expire(BOUND), 5, false),
-                ],
-            },
-            Sequence {
-                name: "the bound restarts at each new prefix byte",
-                steps: &[
-                    step(Feed(b"\x1b", START), 0, true),
-                    step(Feed(b"[", SECOND_BYTE), 0, true),
-                    step(Expire(BOUND), 0, true),
-                    step(Expire(SECOND_BYTE.saturating_add(BOUND)), 2, false),
-                ],
-            },
-            Sequence {
-                name: "bytes after an expired prefix classify from ground",
-                steps: &[
-                    step(Feed(b"\x1b", START), 0, true),
-                    step(Expire(BOUND), 1, false),
-                    step(Feed(b"[I", BOUND), 2, false),
-                    step(Feed(b"\x1b[I", BOUND), 0, false),
-                ],
-            },
-            Sequence {
-                name: "expiry without a pending prefix counts zero",
-                steps: &[
-                    step(Expire(BOUND), 0, false),
-                    step(Feed(b"\x1b[I", START), 0, false),
-                    step(Expire(TWICE_BOUND), 0, false),
-                ],
-            },
-            Sequence {
-                name: "finish resolves a pending prefix as manual",
-                steps: &[
-                    step(Feed(b"\x1b[1;", START), 0, true),
-                    step(Finish, 4, false),
-                ],
-            },
-            Sequence {
-                name: "finish resolves a pending string body as manual",
-                steps: &[
-                    step(Feed(b"\x1b]11;rgb:00", START), 0, true),
-                    step(Finish, 11, false),
-                ],
-            },
-            Sequence {
-                name: "finish resolves a pending string escape as manual",
-                steps: &[
-                    step(Feed(b"\x1bP1$r0m\x1b", START), 0, true),
-                    step(Finish, 8, false),
-                ],
-            },
-            Sequence {
-                name: "finish without a pending prefix counts zero",
-                steps: &[
-                    step(Finish, 0, false),
-                    step(Feed(b"ab", START), 2, false),
-                    step(Finish, 0, false),
-                ],
-            },
-            Sequence {
-                name: "text before a pending prefix counts in the same read",
-                steps: &[
-                    step(Feed(b"ab\x1b[", START), 2, true),
-                    step(Feed(b"O", START), 0, false),
-                ],
-            },
-            Sequence {
-                name: "a reply after a bracketed paste counts zero",
-                steps: &[
-                    step(Feed(b"\x1b[200~text\x1b[201~", START), 16, false),
-                    step(Feed(b"\x1b[I", START), 0, false),
-                ],
-            },
-            Sequence {
-                name: "the X10 pending bound restarts at each payload byte",
-                steps: &[
-                    step(Feed(b"\x1b[M", START), 0, true),
-                    step(Feed(b" ", SECOND_BYTE), 0, true),
-                    step(Expire(BOUND), 0, true),
-                    step(Feed(b"!", THIRD_BYTE), 0, true),
-                    step(Expire(SECOND_BYTE.saturating_add(BOUND)), 0, true),
-                    step(Expire(THIRD_BYTE.saturating_add(BOUND)), 5, false),
-                ],
-            },
-        ];
-
-        #[test]
-        fn reply_classifier_sequences_resolve_prefixes_at_the_bound_or_at_finish() {
-            for case in SEQUENCES {
-                let name = case.name;
-                let start = Instant::now();
-                let mut classifier = classifier();
-                for (index, step) in case.steps.iter().enumerate() {
-                    let result = match step.op {
-                        Feed(bytes, at) => classifier.feed(bytes, start + at),
-                        Expire(at) => classifier.expire(start + at),
-                        Finish => classifier.finish(),
-                    };
-                    assert_eq!(
-                        (result.manual, result.pointer, classifier.pending()),
-                        (step.manual, 0, step.pending),
-                        "{name}: step {index}"
-                    );
-                }
-            }
-        }
-
-        /// A pending prefix filled to a limit; one more body byte resolves it.
-        struct LimitOverflow {
-            name: &'static str,
-            prefix: fn() -> Vec<u8>,
-            overflow: &'static [u8],
-            terminator: &'static [u8],
-        }
-
-        const LIMIT_OVERFLOWS: &[LimitOverflow] = &[
-            LimitOverflow {
-                name: "an overlong CSI is manual at the parameter byte exceeding the limit",
-                prefix: || {
-                    let mut prefix = b"\x1b[".to_vec();
-                    prefix.extend(std::iter::repeat_n(b'1', CSI_PARAMETER_LIMIT));
-                    prefix
-                },
-                overflow: b"1",
-                terminator: b"R",
-            },
-            LimitOverflow {
-                name: "an OSC body over the limit is manual at the body byte exceeding the limit",
-                prefix: || {
-                    let mut prefix = b"\x1b]".to_vec();
-                    prefix.extend(std::iter::repeat_n(b'x', STRING_BODY_LIMIT));
-                    prefix
-                },
-                overflow: b"x",
-                terminator: b"\x07",
-            },
-        ];
-
-        #[test]
-        fn reply_classifier_the_byte_exceeding_a_limit_resolves_the_whole_prefix() {
-            for case in LIMIT_OVERFLOWS {
-                let name = case.name;
-                let prefix = (case.prefix)();
-                let mut classifier = classifier();
-                let now = Instant::now();
-                assert_eq!(classifier.feed(&prefix, now).manual, 0, "{name}");
-                assert!(classifier.pending(), "{name}");
-                assert_eq!(
-                    classifier.feed(case.overflow, now).manual,
-                    prefix.len() + 1,
-                    "{name}"
-                );
-                assert!(!classifier.pending(), "{name}");
-                assert_eq!(classifier.feed(case.terminator, now).manual, 1, "{name}");
-            }
-        }
-
-        const SPLIT_REPLIES: [&[u8]; 7] = [
-            b"\x1b[I",
-            b"\x1b[24;80R",
-            b"\x1b[?62;22c",
-            b"\x1b]11;rgb:0000/0000/0000\x07",
-            b"\x1b]10;rgb:ffff/ffff/ffff\x1b\\",
-            b"\x1bP>|XTerm(380)\x1b\\",
-            b"\x1b_Gi=31;OK\x1b\\",
-        ];
-
-        #[test]
-        fn reply_classifier_reply_split_at_every_boundary_counts_zero() {
-            let now = Instant::now();
-            for reply in SPLIT_REPLIES {
-                for split in 1..reply.len() {
-                    let mut classifier = classifier();
-                    assert_eq!(
-                        classifier.feed(&reply[..split], now).manual,
-                        0,
-                        "{reply:?} split at {split}"
-                    );
-                    assert!(classifier.pending(), "{reply:?} split at {split}");
-                    assert_eq!(
-                        classifier.feed(&reply[split..], now).manual,
-                        0,
-                        "{reply:?} split at {split}"
-                    );
-                    assert!(!classifier.pending(), "{reply:?} split at {split}");
-                }
-            }
-        }
-    }
-
     use std::collections::VecDeque;
 
     use crate::error::CafleetError;
 
     fn transport() -> Transport {
+        transport_with_clock(crate::runtime::test_support::virtual_clock())
+    }
+
+    fn transport_with_clock(clock: Arc<TestClock>) -> Transport {
         Transport::new(
             TerminalSize { rows: 24, cols: 80 },
             TransportLimits {
@@ -5494,12 +4604,16 @@ mod tests {
                 display_bytes: 64,
                 bytes_per_tick: 16,
             },
-            Arc::new(TestClock::starting_at(Instant::now())),
+            clock,
         )
         .unwrap()
     }
 
     fn service_transport() -> Transport {
+        service_transport_with_clock(crate::runtime::test_support::virtual_clock())
+    }
+
+    fn service_transport_with_clock(clock: Arc<TestClock>) -> Transport {
         Transport::new(
             TerminalSize { rows: 24, cols: 80 },
             TransportLimits {
@@ -5507,7 +4621,7 @@ mod tests {
                 display_bytes: 65536,
                 bytes_per_tick: 16384,
             },
-            Arc::new(TestClock::starting_at(Instant::now())),
+            clock,
         )
         .unwrap()
     }
@@ -5668,7 +4782,8 @@ mod tests {
 
     #[test]
     fn runner_transport_passes_escape_sequences_unframed() {
-        let mut transport = service_transport();
+        let clock = crate::runtime::test_support::virtual_clock();
+        let mut transport = service_transport_with_clock(clock.clone());
         let reply =
             b"\x1b]4;0;rgb:0000/0000/0000\x1b\\\x1b]11;rgb:afaf/d7d7/8787\x07\x1b[".to_vec();
         let mut human = FakeInput {
@@ -5687,7 +4802,7 @@ mod tests {
             0,
             "complete OSC replies and a pending prefix are not yet manual"
         );
-        transport.backdate_reply_prefix(REPLY_PREFIX_BOUND);
+        clock.advance(REPLY_PREFIX_BOUND);
         let progress = one_tick(&mut transport, &mut human, &mut pty);
         assert_eq!(progress.human_bytes, 0);
         assert_eq!(pty.written, reply, "classification never synthesizes bytes");
@@ -6000,6 +5115,7 @@ mod tests {
         use crate::runtime::TerminalSize;
         use crate::runtime::transport::test_support::Observer;
         use crate::runtime::transport::*;
+        use cafleet_terminal::screen::Color;
         use serde_json::Value;
         use serde_json::json;
         use std::collections::BTreeSet;
@@ -6084,11 +5200,11 @@ mod tests {
                 .collect()
         }
 
-        fn colour(colour: vt100::Color) -> Value {
+        fn colour(colour: Color) -> Value {
             match colour {
-                vt100::Color::Default => json!("default"),
-                vt100::Color::Idx(index) => json!({"kind":"indexed","index":index}),
-                vt100::Color::Rgb(r, g, b) => json!({"kind":"rgb","r":r,"g":g,"b":b}),
+                Color::Default => json!("default"),
+                Color::Indexed(index) => json!({"kind":"indexed","index":index}),
+                Color::Rgb(r, g, b) => json!({"kind":"rgb","r":r,"g":g,"b":b}),
             }
         }
 
@@ -6102,7 +5218,7 @@ mod tests {
             let row = u16::try_from(expected["row"].as_u64().unwrap()).unwrap();
             let col = u16::try_from(expected["col"].as_u64().unwrap()).unwrap();
             let cell = screen
-                .screen
+                .view()
                 .cell(row, col)
                 .unwrap_or_else(|| panic!("{id}: cell ({row},{col}) is inside the screen"));
             let actual = json!({
@@ -6181,10 +5297,10 @@ mod tests {
             let screen = terminal.snapshot();
             let actual = json!({
                 "lines": (0..screen.rows).map(|row| row_text(&screen, row, id)).collect::<Vec<_>>(),
-                "wrapped": (0..screen.rows).filter(|row| screen.screen.row_wrapped(*row)).collect::<Vec<_>>(),
+                "wrapped": (0..screen.rows).filter(|row| screen.view().row_wrapped(*row)).collect::<Vec<_>>(),
                 "cursor": screen.cursor.map(|(row, col)| json!([row, col])),
                 "alternate_screen": screen.alternate_screen,
-                "bracketed_paste": screen.screen.bracketed_paste(),
+                "bracketed_paste": screen.view().bracketed_paste(),
                 "screen_seq": screen.screen_seq,
             });
             for (key, value) in expect.as_object().unwrap() {
@@ -6248,7 +5364,7 @@ pub(crate) mod test_support {
                 ordering.borrow_mut().push("observe");
             }
             self.screens
-                .push((screen.screen_seq, screen.screen.contents()));
+                .push((screen.screen_seq, screen.view().contents()));
             if self.fail {
                 Err(CafleetError::App(
                     "fixture observation queue unavailable".into(),

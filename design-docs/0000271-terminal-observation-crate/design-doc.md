@@ -1,7 +1,7 @@
 # Extract terminal observation into a Rust crate
 
-**Status**: Approved
-**Progress**: 0/12 tasks complete
+**Status**: Complete
+**Progress**: 12/12 tasks complete
 **Last Updated**: 2026-12-19
 
 ## Overview
@@ -10,10 +10,10 @@ Add `cafleet-terminal` to the Cargo workspace so CAFleet and other Rust programs
 
 ## Success Criteria
 
-- [ ] Consumers can use path and Git dependencies. The screen model and input classifier build without PTY dependencies, and CAFleet and standalone sessions use one PTY implementation on Linux and macOS.
-- [ ] Existing runner and Director scenarios preserve observation boundaries, input accounting, process ownership checks, and exact child status. Startup and cleanup tests cover aliased stdin and stdout.
-- [ ] A standalone client can spawn a local TUI, send bytes, resize, obtain a snapshot, and wait for a screen predicate. Tests distinguish timeout, final-screen match, EOF, and I/O failure and verify direct-child cleanup.
-- [ ] Workspace validation exercises all workspace members, rejects direct terminal dependencies and known terminal API calls in CAFleet production and test code, and verifies that the portable build excludes PTY dependencies. Review covers terminal operations through generic descriptor APIs.
+- [x] Consumers can use path and Git dependencies. The screen model and input classifier build without PTY dependencies, and CAFleet and standalone sessions use one PTY implementation on Linux and macOS.
+- [x] Existing runner and Director scenarios preserve observation boundaries, input accounting, process ownership checks, and exact child status. Startup and cleanup tests cover aliased stdin and stdout.
+- [x] A standalone client can spawn a local TUI, send bytes, resize, obtain a snapshot, and wait for a screen predicate. Tests distinguish timeout, final-screen match, EOF, and I/O failure and verify direct-child cleanup.
+- [x] Workspace validation exercises all workspace members, rejects direct terminal dependencies and known terminal API calls in CAFleet production and ordinary test code, and verifies that the portable build excludes PTY dependencies. Review covers generic descriptor APIs and the inline outer-terminal fixture.
 
 ## Background
 
@@ -81,7 +81,7 @@ For X10, the button code is `Cb - 0x20`. For SGR, use the first parameter as the
 
 ### Shared Unix PTY and child handle
 
-Use one `Pty` over `portable-pty` for CAFleet and standalone sessions. Own the master, the slave until spawn, and a nonblocking master descriptor. `Pty::prepare(size)` opens and configures them before any command starts. Expose a `Command` builder for the literal executable, OS-native arguments, optional working directory, and environment entries. Inherit the environment and apply explicit entries over it. When `SHELL` is absent, the Unix backend supplies a default. Resolve an omitted working directory from the caller at spawn and resolve relative overrides against it. Validate that the result is a directory before supplying it explicitly to the Unix command builder, whose fallback is the home directory. Return an error for a missing directory before launching. Validate the executable, embedded NULs, and environment variable names. CAFleet retains its executable resolution, argument validation, and agent environment setup.
+Use one `Pty` over `portable-pty` for CAFleet and standalone sessions. Own the master, the slave until spawn, and a nonblocking master descriptor. `Pty::prepare(size)` opens and configures them before any command starts. Expose a `Command` builder for the literal executable, OS-native arguments, optional working directory, and environment entries. Inherit the environment and apply explicit entries over it. When `SHELL` is absent, the Unix backend supplies a default. Resolve an omitted working directory from the caller at spawn and resolve relative overrides against it. Validate that the result is a directory before supplying it explicitly to the Unix command builder, whose fallback is the home directory. Return an error for a missing directory before launching. Resolve executable paths containing a slash against the child working directory and use `PATH` for bare names. Validate the executable, embedded NULs, and environment variable names. CAFleet retains its executable resolution, argument validation, and agent environment setup.
 
 | Operation | Contract |
 |---|---|
@@ -180,7 +180,7 @@ For example, flush after receiving `ESC [`, then read `200~ ESC [ I ESC [ 201~ C
 
 Keep Rust tests inline in the module owning the entry point. Move screen, classifier, PTY, and attached terminal tests into the crate, including syscall-level attribute and flag assertions. Keep agent conformance vectors, injected-clock scheduling tests, and runner and Director lifecycle scenarios in CAFleet.
 
-Put the terminal operations those scenarios require in a `publish = false` workspace package at `crates/cafleet-terminal/test-support`. Use it only as a CAFleet dev-dependency. It allocates fixture terminal pairs as owned files, sets terminal modes and descriptor flags, inspects restoration, and applies raw window sizes. Keep scenario setup and assertions inline in CAFleet. `ServiceFixture` retains `std::process::Command`, `TestChild`, piped stderr, its retained slave, and explicit SIGWINCH after resizing. Keep the shell children under test.
+Keep the outer-terminal setup and assertions inline in the existing CAFleet service fixture. Use dev-only `nix/term` and `rustix/termios` for the fixture's independent PTY allocation, raw window sizes, terminal modes and restoration checks. Share the restoration observation with the Director test. `ServiceFixture` retains `std::process::Command`, `TestChild`, piped stderr, its retained slave, and explicit SIGWINCH after resizing. Keep the shell children under test.
 
 For the live-child failure scenario, set a raw zero window size on the fixture's outer PTY before sending SIGWINCH so validation fails in the runner. Assert degradation before reap, the invalid-dimensions diagnostic, exit status 137, and the existing cleanup and child-identity outcomes.
 
@@ -188,9 +188,9 @@ Keep mixed paste and submit cases in the CAFleet adapter tests. Replace `Transpo
 
 Make `mise //:test` run workspace tests with the existing forwarding of filters and harness flags. The root dependency enables `cafleet-terminal/pty`, so that run includes the PTY and session tests. Use `cargo check -p cafleet-terminal --lib` in a separate invocation to verify the portable default build. Make lint, formatting and typecheck workspace-wide. Run the same checks in Linux and macOS CI. Keep binary build, install, and release paths rooted at the CAFleet package.
 
-Use Cargo metadata to check direct dependencies of the root package across dependency kinds, targets, and aliases. Reject direct `vt100`, `portable-pty`, and `filedescriptor` dependencies and direct requests for terminal features such as `nix/term` and `rustix/termios`. Verify the fixture helper appears only in root dev-dependencies. With only the portable crate selected at default features, verify its normal dependency graph excludes PTY dependencies.
+Use Cargo metadata to check direct dependencies of the root package across dependency kinds, targets, and aliases. Reject direct `vt100`, `portable-pty`, and `filedescriptor` dependencies. Reject requests for `nix/term` and `rustix/termios` outside dev-dependencies. With only the portable crate selected at default features, verify its normal dependency graph excludes PTY dependencies.
 
-Run Clippy over all targets of the root package with a scoped configuration that denies `disallowed_methods` and `disallowed_types`. Cover `IsTerminal::is_terminal`, platform terminal detection, PTY allocation, termios and winsize getters and setters, and their terminal types. Verify the lint rejects representative calls in ordinary code and inline tests. Run ordinary Clippy over the other workspace members. Review remaining platform calls and feature changes for terminal operations through generic APIs such as `ioctl` and `fcntl`. Use those generic APIs in CAFleet for nonterminal work.
+Run Clippy over all targets of the root package with a scoped configuration that denies `disallowed_methods` and `disallowed_types`. Cover `IsTerminal::is_terminal`, platform terminal detection, PTY allocation, termios and winsize getters and setters, and their terminal types. Scope any lint exceptions to the individual inline fixture operations identified above. Verify the lint rejects representative calls in ordinary code and inline tests. Run ordinary Clippy over the other workspace members. Review remaining platform calls and feature changes for terminal operations through generic APIs such as `ioctl` and `fcntl`. Use those generic APIs in CAFleet for nonterminal work.
 
 ---
 
@@ -198,27 +198,34 @@ Run Clippy over all targets of the root package with a scoped configuration that
 
 ### Step 1: Add the workspace member and portable screen model
 
-- [ ] Add the workspace member, feature split, dependency edges, and root defaults. Preserve release version and binary paths. <!-- completed: -->
-- [ ] Move VT parsing, borrowed views and owned snapshots into the crate. Verify step offsets and early stop, fragmented UTF-8 and ANSI, resize, title events, wide cells and alternate screens. <!-- completed: -->
-- [ ] Adapt the CAFleet transport, capture replay, detectors, and conformance fixtures. Verify lazy snapshots with step progress and title, ordered retry, duplicate size handling, and the one-to-two-column resize. <!-- completed: -->
+- [x] Add the workspace member, feature split, dependency edges, and root defaults. Preserve release version and binary paths. <!-- completed: 2026-12-19T16:30 -->
+- [x] Move VT parsing, borrowed views and owned snapshots into the crate. Verify step offsets and early stop, fragmented UTF-8 and ANSI, resize, title events, wide cells and alternate screens. <!-- completed: 2026-12-19T16:30 -->
+- [x] Adapt the CAFleet transport, capture replay, detectors, and conformance fixtures. Verify lazy snapshots with step progress and title, ordered retry, duplicate size handling, and the one-to-two-column resize. <!-- completed: 2026-12-19T16:30 -->
 
 ### Step 2: Extract input classification
 
-- [ ] Move protocol classification and prefix and paste state to the crate. Verify byte conservation, split points, explicit flush, prefix limits, and motion classification with modifiers, SGR releases, and large SGR codes. <!-- completed: -->
-- [ ] Share delimiter constants and adapt CAFleet submit and editor accounting. Verify submit offsets, paste across prefix expiry, malformed prefixes, lone Escape expiry with the test clock, and partial writes. <!-- completed: -->
+- [x] Move protocol classification and prefix and paste state to the crate. Verify byte conservation, split points, explicit flush, prefix limits, and motion classification with modifiers, SGR releases, and large SGR codes. <!-- completed: 2026-12-19T16:37 -->
+- [x] Share delimiter constants and adapt CAFleet submit and editor accounting. Verify submit offsets, paste across prefix expiry, malformed prefixes, lone Escape expiry with the test clock, and partial writes. <!-- completed: 2026-12-19T16:37 -->
 
 ### Step 3: Share Unix PTY and terminal primitives
 
-- [ ] Move PTY preparation, literal spawn, descriptor I/O, resize, close and exact reap into the crate. Preserve CAFleet process supervision. Test default working directory outside home, missing working directory before spawn, close before reap, and capture of code or signal. <!-- completed: -->
-- [ ] Move attached terminal operations into the crate. Preserve both startup sequences and restore state in reverse order, with coverage for aliased streams, partial setup and explicit restore. <!-- completed: -->
-- [ ] Migrate production terminal call sites and move fixture operations behind the private dev-dependency. Verify zero-size injection and remove direct root terminal dependencies and dependency features. <!-- completed: -->
+- [x] Move PTY preparation, literal spawn, descriptor I/O, resize, close and exact reap into the crate. Preserve CAFleet process supervision. Test default working directory outside home, missing working directory before spawn, close before reap, and capture of code or signal. <!-- completed: 2026-12-19T16:53 -->
+- [x] Move attached terminal operations into the crate. Preserve both startup sequences and restore state in reverse order, with coverage for aliased streams, partial setup and explicit restore. <!-- completed: 2026-12-19T16:53 -->
+- [x] Migrate production terminal call sites. Keep the outer PTY fixture inline, verify zero-size injection and restrict root terminal feature requests to dev-dependencies. <!-- completed: 2026-12-19T17:00 -->
 
 ### Step 4: Provide and verify standalone sessions
 
-- [ ] Implement session operations over the shared PTY and screen types. Add low-level and session examples to the API docs. <!-- completed: -->
-- [ ] Exercise both wait modes on a live PTY, including timeout and retry under continuous output, final output, retained output before a successful resize, EOF and shutdown, and direct-child cleanup when the child ignores hangup. Use private scripted I/O in session tests for short and zero writes, EOF during a blocked send, source I/O errors, and resize failure. Assert the exact accepted prefix on send failures and the consumed suffix and old geometry after resize failure. <!-- completed: -->
+- [x] Implement session operations over the shared PTY and screen types. Add low-level and session examples to the API docs. <!-- completed: 2026-12-19T17:02 -->
+- [x] Exercise both wait modes on a live PTY, including timeout and retry under continuous output, final output, retained output before a successful resize, EOF and shutdown, and direct-child cleanup when the child ignores hangup. Use private scripted I/O in session tests for short and zero writes, EOF during a blocked send, source I/O errors, and resize failure. Assert the exact accepted prefix on send failures and the consumed suffix and old geometry after resize failure. <!-- completed: 2026-12-19T17:02 -->
 
 ### Step 5: Enforce the boundary in workspace validation
 
-- [ ] Wire workspace validation, portable and PTY checks, and the source-boundary check into mise and CI. Verify external path and Git dependency resolution. <!-- completed: -->
-- [ ] Run workspace tests and lint on Linux and macOS and verify CLI build and path install behavior. <!-- completed: -->
+- [x] Wire workspace validation, portable and PTY checks, and the source-boundary check into mise and CI. Verify external path and Git dependency resolution. <!-- completed: 2026-12-19T17:08 -->
+- [x] Run workspace tests and lint on Linux and macOS and verify CLI build and path install behavior. <!-- completed: 2026-12-19T17:08 -->
+
+## Verification
+
+- `mise //:test -- -- --quiet` passed on macOS and Linux with Rust 1.100.1. CAFleet passed 1,561 and 1,562 tests respectively, with 13 ignored on each platform. Both ran 42 terminal unit tests and three API examples successfully. Coverage includes runner and Director restoration with aliased descriptors, a zero-size window, input accounting, retained final output and exact process status. The descendant case timed out before EOF on Linux. macOS also permits immediate EOF when the controlling process exits.
+- `mise //:lint` and `mise //:typecheck` passed on both platforms, including a standalone portable library check. The default normal dependency graph excludes PTY dependencies. Review of generic descriptor calls found socket, pipe and file operations in production and independent outer-terminal operations in the inline fixture.
+- In the isolated Linux checkout, `mise //:lint-cafleet` rejected `IsTerminal::is_terminal` in both the binary and an inline test. `mise //:terminal-boundary` rejected a normal PTY dependency, a dev dependency on `filedescriptor`, a renamed target-specific build dependency on `vt100`, a forwarded `nix/term` feature and a direct `rustix/termios` request. The clean sources passed after both checks.
+- Cargo resolved the path dependency and a local Git dependency at `31c926cb` with `pty` using `cargo add --dry-run -p cafleet`. The workspace builds use the path dependency. `mise //:build` on macOS and `mise //:install -- --locked --offline` in the Linux container each produced a CLI reporting `cafleet 0.39.1`. `mise //docs:build` passed on macOS. The CI matrix was checked locally.

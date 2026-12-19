@@ -12,7 +12,7 @@ use crate::runtime::input::RequestTokenSource;
 use crate::runtime::input::receive_input_expiration;
 use crate::runtime::transport::TransportProgress;
 use crate::runtime::*;
-use filedescriptor::FileDescriptor;
+use cafleet_terminal::attached::{self, AttachedTerminal};
 use rusqlite::Connection;
 use rusqlite::params;
 use std::collections::VecDeque;
@@ -20,7 +20,6 @@ use std::io::ErrorKind;
 use std::io::Read;
 use std::io::Write;
 use std::ops::ControlFlow;
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
@@ -33,61 +32,11 @@ use std::time::Duration;
 use std::time::Instant;
 
 pub(crate) fn terminal_size(terminal: &impl std::os::fd::AsFd) -> Result<TerminalSize> {
-    let size = rustix::termios::tcgetwinsize(terminal).map_err(io_error)?;
-    let size = TerminalSize {
-        rows: size.ws_row,
-        cols: size.ws_col,
-    };
-    size.validate()?;
-    Ok(size)
+    attached::size(terminal)
+        .map(TerminalSize::from)
+        .map_err(io_error)
 }
-pub(super) struct NonblockingFile {
-    file: FileDescriptor,
-    flags: nix::fcntl::OFlag,
-    restored: bool,
-}
-impl NonblockingFile {
-    pub(super) fn new(source: &impl AsRawFd) -> Result<Self> {
-        let mut file = FileDescriptor::dup(source).map_err(io_error)?;
-        let flags = nix::fcntl::OFlag::from_bits_retain(
-            nix::fcntl::fcntl(&file, nix::fcntl::FcntlArg::F_GETFL).map_err(io_error)?,
-        );
-        file.set_non_blocking(true).map_err(io_error)?;
-        Ok(Self {
-            file,
-            flags,
-            restored: false,
-        })
-    }
-    pub(super) fn restore(&mut self) -> Result<()> {
-        if !self.restored {
-            nix::fcntl::fcntl(&self.file, nix::fcntl::FcntlArg::F_SETFL(self.flags))
-                .map_err(io_error)?;
-            self.restored = true;
-        }
-        Ok(())
-    }
-}
-impl Drop for NonblockingFile {
-    fn drop(&mut self) {
-        if let Err(cause) = self.restore() {
-            eprintln!("{cause}");
-        }
-    }
-}
-impl ByteInput for NonblockingFile {
-    fn try_read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
-        self.file.read(bytes)
-    }
-}
-impl Display for NonblockingFile {
-    fn try_write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.file.write(bytes)
-    }
-    fn try_flush(&mut self) -> std::io::Result<()> {
-        self.file.flush()
-    }
-}
+
 pub(super) struct SignalGuards {
     ids: Vec<signal_hook::SigId>,
 }
@@ -127,9 +76,8 @@ impl RequestTokenSource for SystemRequestTokens {
 }
 
 struct NativeIo<'a> {
-    input: &'a mut NonblockingFile,
+    terminal: &'a mut AttachedTerminal,
     pty: &'a mut PtySession,
-    output: &'a mut NonblockingFile,
     transport: &'a mut Transport,
     controller: &'a mut ObservationController,
     writer: &'a EventWriter,
@@ -145,10 +93,11 @@ impl NativeIo<'_> {
         deadline: Instant,
     ) -> std::result::Result<InputDrain, InputFailure> {
         coordinator.progress_with_manual(self.transport, |transport| {
+            let (mut input, mut output) = self.terminal.endpoints().map_err(io_error)?;
             transport.quiesce_for_input(
-                self.input,
+                &mut input,
                 self.pty,
-                self.output,
+                &mut output,
                 &mut self.controller.observer(self.writer, self.clock),
                 deadline,
             )
@@ -323,9 +272,7 @@ impl Client {
 struct LiveShutdown<'a> {
     pty: &'a mut PtySession,
     transport: &'a mut Transport,
-    input: &'a mut NonblockingFile,
-    output: &'a mut NonblockingFile,
-    raw: &'a mut RawTerminalGuard,
+    terminal: &'a mut AttachedTerminal,
     writer: &'a mut EventWriter,
     deadlines: ShutdownDeadlines,
     controller: &'a mut ObservationController,
@@ -385,7 +332,8 @@ impl ShutdownHost for LiveShutdown<'_> {
                 );
                 #[cfg(not(test))]
                 let mut observer = self.controller.observer(self.writer, self.clock);
-                transport.tick(self.input, self.pty, self.output, &mut observer)
+                let (mut input, mut output) = self.terminal.endpoints().map_err(io_error)?;
+                transport.tick(&mut input, self.pty, &mut output, &mut observer)
             };
             let progress = match self.coordinator.as_mut() {
                 Some(coordinator) => coordinator.progress_with_manual(self.transport, tick)?,
@@ -422,8 +370,9 @@ impl ShutdownHost for LiveShutdown<'_> {
         )
     }
     fn flush_display_until(&mut self, deadline: Instant) -> Result<u64> {
+        let (_, mut output) = self.terminal.endpoints().map_err(io_error)?;
         while self.transport.pending_display_bytes() > 0 && self.clock.now() < deadline {
-            self.transport.flush_display(self.output)?;
+            self.transport.flush_display(&mut output)?;
             nap_until(self.clock, deadline);
         }
         Ok(self.transport.discard_display_tail() as u64)
@@ -457,15 +406,7 @@ impl ShutdownHost for LiveShutdown<'_> {
         ))
     }
     fn restore_terminal(&mut self) -> Result<()> {
-        let mut errors = Vec::new();
-        note(&mut errors, self.output.restore());
-        note(&mut errors, self.input.restore());
-        note(&mut errors, self.raw.restore());
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(error(errors.join("; ")))
-        }
+        self.terminal.restore().map_err(io_error)
     }
 }
 
@@ -567,15 +508,13 @@ pub(crate) fn run_service(
         ensure(!history, "live startup refuses durable history")
     })?;
     let artifacts = RunArtifacts::from_run(&conn, &run)?;
-    let terminal = FileDescriptor::dup(&std::io::stdin())
-        .map_err(io_error)?
-        .as_file()
-        .map_err(io_error)?;
-    let initial_size = terminal_size(&terminal)?;
+    let mut terminal = AttachedTerminal::new(&std::io::stdin()).map_err(io_error)?;
+    let initial_size = terminal.size().map_err(io_error)?.into();
     let mut pty = PtySession::prepare(initial_size, clock.clone())?;
-    let mut raw = RawTerminalGuard::enter(&terminal)?;
-    let mut input = NonblockingFile::new(&std::io::stdin())?;
-    let mut output = NonblockingFile::new(&std::io::stdout())?;
+    terminal.enter_raw().map_err(io_error)?;
+    terminal
+        .configure_nonblocking(&std::io::stdout())
+        .map_err(io_error)?;
     let mut transport = Transport::new(
         initial_size,
         TransportLimits {
@@ -625,9 +564,8 @@ pub(crate) fn run_service(
     let mut failure = None;
     let mut runner = RunnerLoop {
         native: NativeIo {
-            input: &mut input,
+            terminal: &mut terminal,
             pty: &mut pty,
-            output: &mut output,
             transport: &mut transport,
             controller: &mut controller,
             writer: &writer,
@@ -642,7 +580,6 @@ pub(crate) fn run_service(
         process: &process,
         creator: &creator,
         listener: &listener,
-        terminal: &terminal,
         terminate: &terminate,
         resize: &resize,
         catalog,
@@ -719,9 +656,7 @@ pub(crate) fn run_service(
     let mut live = LiveShutdown {
         pty: &mut pty,
         transport: &mut transport,
-        input: &mut input,
-        output: &mut output,
-        raw: &mut raw,
+        terminal: &mut terminal,
         writer: &mut writer,
         deadlines,
         controller: &mut controller,
@@ -803,7 +738,6 @@ struct RunnerLoop<'a> {
     process: &'a ProcessIdentity,
     creator: &'a ProcessIdentity,
     listener: &'a UnixListener,
-    terminal: &'a std::fs::File,
     terminate: &'a AtomicBool,
     resize: &'a AtomicBool,
     catalog: &'static crate::coding_agent::ProfileCatalog,
@@ -1151,9 +1085,8 @@ impl RunnerLoop<'_> {
         let native = &mut self.native;
         if self.resize.swap(false, Ordering::AcqRel) {
             let generation = native.transport.resize_generation();
-            native
-                .transport
-                .resize(native.pty, terminal_size(self.terminal)?)?;
+            let size = native.terminal.size().map_err(io_error)?.into();
+            native.transport.resize(native.pty, size)?;
             if native.transport.resize_generation() != generation {
                 #[cfg(test)]
                 let mut observer = native.controller.observer_for(
@@ -1168,10 +1101,11 @@ impl RunnerLoop<'_> {
         }
         let coordinator = started(&mut self.coordinator);
         let progress = coordinator.progress_with_manual(native.transport, |transport| {
+            let (mut input, mut output) = native.terminal.endpoints().map_err(io_error)?;
             transport.tick(
-                native.input,
+                &mut input,
                 native.pty,
-                native.output,
+                &mut output,
                 &mut native.controller.observer(native.writer, native.clock),
             )
         })?;
@@ -1544,11 +1478,12 @@ impl InputTurnIo for LoopIo<'_, '_> {
         conn: &mut Connection,
         deadline: Instant,
     ) -> Result<Option<InputControlReply>> {
+        let (mut input, _) = self.native.terminal.endpoints().map_err(io_error)?;
         coordinator
             .advance(
                 conn,
                 self.native.transport,
-                self.native.input,
+                &mut input,
                 self.native.pty,
                 self.native.controller,
                 deadline,
@@ -1564,10 +1499,11 @@ impl InputTurnIo for LoopIo<'_, '_> {
     ) -> Result<()> {
         let terminate = self.terminate;
         let resize = self.resize;
+        let (mut input, _) = self.native.terminal.endpoints().map_err(io_error)?;
         coordinator.advance_message(
             conn,
             self.native.transport,
-            self.native.input,
+            &mut input,
             self.native.pty,
             self.native.controller,
             allow_stage,
@@ -1710,6 +1646,7 @@ pub(crate) mod test_support {
     use std::io::ErrorKind;
     use std::io::Read;
     use std::io::Write;
+    use std::os::fd::AsFd;
     use std::os::unix::net::UnixStream;
     use std::path::Path;
     use std::process::Command;
@@ -1719,8 +1656,11 @@ pub(crate) mod test_support {
     use std::time::Duration;
     use std::time::Instant;
 
+    use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
+    use nix::libc::tcflag_t;
     use nix::sys::signal::Signal;
     use nix::sys::signal::kill;
+    use nix::sys::termios::{self, LocalFlags, SetArg};
     use nix::sys::wait::WaitPidFlag;
     use nix::sys::wait::WaitStatus;
     use nix::sys::wait::waitpid;
@@ -1792,6 +1732,110 @@ pub(crate) mod test_support {
         }
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the runner test allocates its independent outer terminal"
+    )]
+    fn pty_files(rows: u16, cols: u16) -> (File, File) {
+        let pair = nix::pty::openpty(
+            Some(&nix::pty::Winsize {
+                ws_row: rows,
+                ws_col: cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            }),
+            None,
+        )
+        .expect("open the fixture PTY");
+        for fd in [&pair.master, &pair.slave] {
+            fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).expect("set fixture descriptor flags");
+        }
+        (File::from(pair.master), File::from(pair.slave))
+    }
+
+    fn status(fd: &impl AsFd) -> OFlag {
+        OFlag::from_bits_retain(
+            fcntl(fd, FcntlArg::F_GETFL).expect("read fixture file status flags"),
+        )
+    }
+
+    fn set_nonblocking(fd: &impl AsFd) {
+        fcntl(fd, FcntlArg::F_SETFL(status(fd) | OFlag::O_NONBLOCK))
+            .expect("set fixture file status flags");
+    }
+
+    fn is_nonblocking(fd: &impl AsFd) -> bool {
+        status(fd).contains(OFlag::O_NONBLOCK)
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        reason = "the native input fixture manages its terminal mode independently"
+    )]
+    fn disable_echo_and_canonical_input(fd: &impl AsFd) {
+        let mut attributes = termios::tcgetattr(fd).expect("read fixture terminal attributes");
+        attributes
+            .local_flags
+            .remove(LocalFlags::ECHO | LocalFlags::ICANON);
+        termios::tcsetattr(fd, SetArg::TCSANOW, &attributes)
+            .expect("set fixture terminal attributes");
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the independent outer terminal fixture injects raw sizes before SIGWINCH"
+    )]
+    fn set_raw_window_size(fd: &impl AsFd, rows: u16, cols: u16) {
+        rustix::termios::tcsetwinsize(
+            fd,
+            rustix::termios::Winsize {
+                ws_row: rows,
+                ws_col: cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            },
+        )
+        .expect("set the fixture terminal window size");
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct FixtureTerminalState {
+        status: OFlag,
+        input: tcflag_t,
+        output: tcflag_t,
+        control: tcflag_t,
+        local: tcflag_t,
+        control_chars: [nix::libc::cc_t; nix::libc::NCCS],
+        input_speed: u64,
+        output_speed: u64,
+        #[cfg(target_os = "linux")]
+        line_discipline: nix::libc::cc_t,
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "runner and Director tests independently observe restored terminal attributes"
+    )]
+    pub(crate) fn terminal_state(fd: &impl AsFd) -> FixtureTerminalState {
+        let attributes = termios::tcgetattr(fd).expect("read fixture terminal attributes");
+        let local = attributes.local_flags.bits();
+        #[cfg(target_os = "macos")]
+        let local = local & !nix::libc::PENDIN;
+        FixtureTerminalState {
+            status: status(fd) & (OFlag::O_NONBLOCK | OFlag::O_APPEND | OFlag::O_ASYNC),
+            input: attributes.input_flags.bits(),
+            output: attributes.output_flags.bits(),
+            control: attributes.control_flags.bits(),
+            local,
+            control_chars: attributes.control_chars,
+            input_speed: termios::cfgetispeed(&attributes) as u64,
+            output_speed: termios::cfgetospeed(&attributes) as u64,
+            #[cfg(target_os = "linux")]
+            line_discipline: attributes.line_discipline,
+        }
+    }
+
     pub(crate) struct ServiceFixture {
         pub(crate) fixture: Fixture,
         pub(crate) _artifacts: RunArtifacts,
@@ -1799,6 +1843,7 @@ pub(crate) mod test_support {
         pub(crate) process: Option<ProcessIdentity>,
         pub(crate) master: File,
         pub(crate) _slave: File,
+        pub(super) initial_terminal_state: FixtureTerminalState,
         pub(crate) creator: Option<Wire>,
         pub(crate) prepared: Option<ControlIdentity>,
         pub(crate) output: Vec<u8>,
@@ -1922,33 +1967,8 @@ pub(crate) mod test_support {
             artifacts
                 .write_descriptor(&LaunchDescriptor::new(&fixture.run, spec).unwrap())
                 .unwrap();
-            let outer = nix::pty::openpty(
-                Some(&nix::pty::Winsize {
-                    ws_row: 24,
-                    ws_col: 80,
-                    ws_xpixel: 0,
-                    ws_ypixel: 0,
-                }),
-                None,
-            )
-            .unwrap();
-            let master = File::from(outer.master);
-            let slave = File::from(outer.slave);
-            for file in [&master, &slave] {
-                nix::fcntl::fcntl(
-                    file,
-                    nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC),
-                )
-                .unwrap();
-            }
-            let flags = nix::fcntl::OFlag::from_bits_retain(
-                nix::fcntl::fcntl(&master, nix::fcntl::FcntlArg::F_GETFL).unwrap(),
-            );
-            nix::fcntl::fcntl(
-                &master,
-                nix::fcntl::FcntlArg::F_SETFL(flags | nix::fcntl::OFlag::O_NONBLOCK),
-            )
-            .unwrap();
+            let (master, slave) = pty_files(24, 80);
+            set_nonblocking(&master);
             let capture_config = fixture._dir.path().join("capture-config.json");
             let capture = capture_config.exists();
             let collector_entry = fixture._dir.path().join("collector-review-entry");
@@ -1992,6 +2012,7 @@ pub(crate) mod test_support {
                     .env("CAFLEET_NATIVE_CAPTURE_CONFIG", &capture_config);
             }
             assert!(Instant::now() < until, "original fixture startup deadline");
+            let initial_terminal_state = terminal_state(&slave);
             let child = TestChild::new(
                 command
                     .env(DESCRIPTOR_ENV, &artifacts.paths.descriptor)
@@ -2012,6 +2033,7 @@ pub(crate) mod test_support {
                 process: None,
                 master,
                 _slave: slave,
+                initial_terminal_state,
                 creator: None,
                 prepared: None,
                 output: Vec::new(),
@@ -2121,16 +2143,7 @@ pub(crate) mod test_support {
 
         /// Resizes the outer terminal and signals the runner the way a terminal emulator does.
         pub(crate) fn resize(&self, rows: u16, cols: u16) {
-            rustix::termios::tcsetwinsize(
-                &self.master,
-                rustix::termios::Winsize {
-                    ws_row: rows,
-                    ws_col: cols,
-                    ws_xpixel: 0,
-                    ws_ypixel: 0,
-                },
-            )
-            .unwrap();
+            set_raw_window_size(&self.master, rows, cols);
             nix::sys::signal::kill(
                 nix::unistd::Pid::from_raw(i32::try_from(self.child.id()).unwrap()),
                 nix::sys::signal::Signal::SIGWINCH,
@@ -2623,10 +2636,7 @@ pub(crate) mod test_support {
                 .collect()
         }
         pub(crate) fn failure_diagnostic(fixture: &mut ServiceFixture, stage: &str) -> String {
-            let flags = nix::fcntl::OFlag::from_bits_retain(
-                nix::fcntl::fcntl(&fixture.master, nix::fcntl::FcntlArg::F_GETFL).unwrap(),
-            );
-            assert!(flags.contains(nix::fcntl::OFlag::O_NONBLOCK));
+            assert!(is_nonblocking(&fixture.master));
             let mut bytes = Vec::new();
             let outer_read = (&mut fixture.master)
                 .take(64 * 1024)
@@ -2755,13 +2765,6 @@ pub(crate) mod test_support {
 
         pub(crate) mod native {
             use crate::runtime::service::test_support::input_service::*;
-            use nix::fcntl::FcntlArg;
-            use nix::fcntl::OFlag;
-            use nix::fcntl::fcntl;
-            use nix::sys::termios::LocalFlags;
-            use nix::sys::termios::SetArg;
-            use nix::sys::termios::tcgetattr;
-            use nix::sys::termios::tcsetattr;
             use std::fs::OpenOptions;
             use std::os::unix::fs::OpenOptionsExt;
 
@@ -2816,13 +2819,8 @@ pub(crate) mod test_support {
                 let conn = crate::db::connect(config["database_url"].as_str().unwrap()).unwrap();
                 conn.busy_timeout(Duration::ZERO).unwrap();
                 let stdin = std::io::stdin();
-                let mut terminal = tcgetattr(&stdin).unwrap();
-                terminal
-                    .local_flags
-                    .remove(LocalFlags::ECHO | LocalFlags::ICANON);
-                tcsetattr(&stdin, SetArg::TCSANOW, &terminal).unwrap();
-                let flags = OFlag::from_bits_retain(fcntl(&stdin, FcntlArg::F_GETFL).unwrap());
-                fcntl(&stdin, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK)).unwrap();
+                disable_echo_and_canonical_input(&stdin);
+                set_nonblocking(&stdin);
                 let mut journal = OpenOptions::new()
                     .write(true)
                     .create_new(true)
@@ -5274,6 +5272,7 @@ mod tests {
         use crate::runtime::service::test_support::injected_failures::*;
         use crate::runtime::service::test_support::observation_services::count;
         use crate::runtime::service::test_support::observation_services::synthetic;
+        use crate::runtime::service::test_support::terminal_state;
         use crate::runtime::service::tests::*;
         #[test]
         fn runner_failure_with_a_live_native_child_persists_degraded_before_owned_cleanup_confirms_exit()
@@ -5288,6 +5287,11 @@ mod tests {
             let before =
                 storage::get_run(&fixture.fixture.conn, fixture.fixture.run.run_id).unwrap();
             assert_eq!(before.status, RunStatus::Running);
+            assert_ne!(
+                terminal_state(&fixture._slave),
+                fixture.initial_terminal_state,
+                "the runner configured the shared terminal before starting its child"
+            );
             fixture.resize(0, 0);
             let until = Instant::now() + Duration::from_secs(5);
             let during = loop {
@@ -5330,6 +5334,11 @@ mod tests {
             assert_eq!(run.owner_epoch, before.owner_epoch);
             assert_eq!(run.cleanup_state, CleanupState::Incomplete);
             assert_eq!(exit.code(), Some(137));
+            assert_eq!(
+                terminal_state(&fixture._slave),
+                fixture.initial_terminal_state,
+                "runner cleanup restores the shared terminal after a resize failure"
+            );
             assert!(!started.child.matches().unwrap());
         }
         #[test]
@@ -6177,7 +6186,7 @@ mod tests {
                 "the exact draft reaches Enter at {:?} with eligibility {:?} and screen {:?}",
                 runner.clock.elapsed(),
                 runner.eligibility(),
-                runner.transport.snapshot().screen.contents()
+                runner.transport.snapshot().view().contents()
             );
             assert!(!runner.child.written.ends_with(b"\r"));
             runner.run_for(Duration::from_millis(600));

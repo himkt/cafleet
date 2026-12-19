@@ -447,7 +447,6 @@ pub(crate) fn create_with_layout_wait(
     let prompt_body = resolve_body(args.body.prompt.as_deref(), args.body.file.as_deref())?;
 
     use crate::runtime as runner;
-    use std::io::IsTerminal;
     use std::time::Duration;
     use std::time::Instant;
     let database_url = format!(
@@ -514,7 +513,7 @@ pub(crate) fn create_with_layout_wait(
             "cannot resolve the working directory for pane spawn: {cause}"
         ))
     })?;
-    let size = if std::io::stdin().is_terminal() {
+    let size = if cafleet_terminal::attached::is_terminal(&std::io::stdin()) {
         runner::terminal_size(&std::io::stdin())?
     } else {
         runner::TerminalSize { rows: 24, cols: 80 }
