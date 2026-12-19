@@ -2186,6 +2186,7 @@ mod tests {
         use rusqlite::Connection;
         use tempfile::TempDir;
 
+        use crate::broker::fleets::RegistrationFailure;
         use crate::cli::fleet::register_director;
         use crate::db::test_support::initialized_file_conn;
         use crate::error::CafleetError;
@@ -2360,6 +2361,7 @@ mod tests {
                 Deadline::new(),
                 |_| Ok(()),
             )
+            .map_err(RegistrationFailure::into_error)
         }
 
         fn assert_empty_registration(conn: &Connection) {
@@ -2456,7 +2458,8 @@ mod tests {
                 Deadline::new(),
                 |_| Err(CafleetError::App("pane ownership lost".into())),
             )
-            .unwrap_err();
+            .unwrap_err()
+            .into_error();
             assert!(error.message().contains("pane ownership lost"), "{error}");
             assert!(runner.run_argvs().is_empty());
             assert_empty_registration(&conn);
@@ -2494,12 +2497,99 @@ mod tests {
                 },
             );
 
-            let error = result.unwrap_err();
+            let error = result.unwrap_err().into_error();
             assert_eq!(checks.get(), 2);
             target.assert_diagnostic(&error, None);
             assert!(conn.is_autocommit());
             assert_empty_registration(&observer);
             assert!(!launch.session.registered(&conn).unwrap());
+        }
+
+        #[test]
+        fn database_replacement_during_final_validation_rolls_back_and_allows_retry() {
+            use crate::broker::runtime::database_identity;
+            use crate::runtime::{ProcessIdentity, director_session::Session};
+            use std::cell::OnceCell;
+            use std::path::PathBuf;
+
+            let (dir, mut conn) = database();
+            conn.execute_batch("PRAGMA journal_mode=DELETE").unwrap();
+            let selected = PathBuf::from(conn.path().unwrap());
+            let replacement = dir.path().join("replacement.db");
+            std::fs::copy(&selected, &replacement).unwrap();
+            let original = database_identity(&conn).unwrap();
+            let target = NamingTarget::new(MuxBackend::Tmux);
+            let launch = target.launch(&conn);
+            let runner = target.naming_replies("cafleet-1-0");
+            let child = OnceCell::new();
+
+            let failure = register_director(
+                &mut conn,
+                "alpha",
+                &launch.session,
+                runner.clone(),
+                Deadline::new(),
+                |tx| {
+                    if runner.run_argvs().is_empty() {
+                        assert_eq!(database_identity(tx)?, original);
+                        return Ok(());
+                    }
+                    assert_eq!(runner.run_argvs(), target.calls("cafleet-1-0"));
+                    let native = tx.query_row(
+                        "SELECT native_pid,native_started_at FROM director_sessions",
+                        [],
+                        |row| {
+                            Ok(ProcessIdentity {
+                                pid: row.get(0)?,
+                                start_identity: row.get(1)?,
+                            })
+                        },
+                    )?;
+                    child.set(native).unwrap();
+                    std::fs::rename(&replacement, &selected).unwrap();
+                    assert!(crate::db::database_file_moved(tx)?);
+                    launch.session.binding(tx).map(|_| ())
+                },
+            )
+            .unwrap_err();
+            let RegistrationFailure::RolledBack(error) = failure else {
+                panic!("a refusal before COMMIT must roll back: {failure:?}");
+            };
+            target.assert_diagnostic(&error, Some("database"));
+            assert!(conn.is_autocommit());
+            assert_empty_registration(&conn);
+            drop(conn);
+
+            let url = format!("sqlite:///{}", selected.display());
+            let mut replacement = crate::db::connect(&url).unwrap();
+            let current = database_identity(&replacement).unwrap();
+            assert_eq!(current["canonical_path"], original["canonical_path"]);
+            assert_eq!(current["instance_id"], original["instance_id"]);
+            assert_ne!(current["inode"], original["inode"]);
+            assert_empty_registration(&replacement);
+
+            let retry = Session::new(
+                &replacement,
+                child.get().expect("final validation observed the original child"),
+                launch.session.agent,
+                &launch.session.backend,
+                launch.session.server.clone(),
+                launch.session.context.clone(),
+            )
+            .unwrap();
+            register_director(
+                &mut replacement,
+                "alpha",
+                &retry,
+                target.naming_replies("cafleet-1-0"),
+                Deadline::new(),
+                |tx| {
+                    assert_eq!(database_identity(tx)?, current);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(retry.binding(&replacement).unwrap().unwrap().fleet_id, 1);
         }
 
         #[test]
@@ -2509,9 +2599,21 @@ mod tests {
             let launch = target.launch(&conn);
             conn.commit_hook(Some(|| true)).unwrap();
             let runner = target.naming_replies("cafleet-1-0");
-            let error = refused(&mut conn, &launch, runner.clone());
+            let failure = register_director(
+                &mut conn,
+                "alpha",
+                &launch.session,
+                runner.clone(),
+                Deadline::new(),
+                |_| Ok(()),
+            )
+            .unwrap_err();
             conn.commit_hook(None::<fn() -> bool>).unwrap();
+            let RegistrationFailure::Reconcile(error) = failure else {
+                panic!("the failed commit needs reconciliation: {failure:?}");
+            };
             target.assert_diagnostic(&error, Some("unconfirmed"));
+            assert_empty_registration(&conn);
             assert!(!launch.session.registered(&conn).unwrap());
             assert_eq!(runner.run_argvs(), target.calls("cafleet-1-0"));
 
@@ -2569,7 +2671,8 @@ mod tests {
                     Ok(())
                 },
             )
-            .unwrap_err();
+            .unwrap_err()
+            .into_error();
             assert_eq!(runner.run_argvs(), target.calls("cafleet-1-0"));
             target.assert_diagnostic(&error, Some("deadline"));
             assert_empty_registration(&conn);

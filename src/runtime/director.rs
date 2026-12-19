@@ -1872,4 +1872,114 @@ mod tests {
             assert_eq!(fixture.io.pty.written, [staged.as_slice(), b"\r"].concat());
         });
     }
+
+    #[test]
+    fn director_rebind_waits_for_manual_submit_and_quiet_blank_before_staging_again() {
+        use crate::broker::MessageStatus::{Queued, Sent};
+        use crate::broker::fleets::test_support::register_fleet_fixture;
+
+        with_delivery(|fixture, director| {
+            let first = fixture.send("keep this draft through deletion");
+            let literal = fixture.literal(&first, "body: keep this draft through deletion");
+            fixture.step(director, Some(""), 0).unwrap();
+            fixture.step(director, Some(&literal), 50).unwrap();
+            let staged = format!("\x1b[200~{literal}\x1b[201~").into_bytes();
+            assert_eq!(fixture.io.pty.written, staged);
+            let first_sent = fixture.read(&first);
+            assert_eq!(first_sent.status, Sent);
+
+            let previous = director.binding.as_ref().unwrap();
+            let child = fixture
+                .conn
+                .query_row(
+                    "SELECT native_pid, native_started_at FROM director_sessions WHERE fleet_id=?1",
+                    [previous.fleet_id],
+                    |row| {
+                        Ok(ProcessIdentity {
+                            pid: row.get(0)?,
+                            start_identity: row.get(1)?,
+                        })
+                    },
+                )
+                .unwrap();
+            let tx = fixture.conn.transaction().unwrap();
+            broker::delete_fleet_rows(&tx, previous.fleet_id).unwrap();
+            tx.commit().unwrap();
+            super::activation::Registration::release(
+                &mut fixture.io.marker,
+                &director.session,
+                &fixture.conn,
+            )
+            .unwrap();
+            assert!(!director.session.registered(&fixture.conn).unwrap());
+
+            let session = Session::new(
+                &fixture.conn,
+                &child,
+                director.agent,
+                &director.session.backend,
+                director.session.server.clone(),
+                director.session.context.clone(),
+            )
+            .unwrap();
+            let fleet = register_fleet_fixture(&mut fixture.conn, "rebound", |tx, fleet_id| {
+                session.insert_bound(tx, fleet_id)?;
+                Ok(broker::NewPlacement::director(
+                    session.backend.clone(),
+                    session.context.session.clone(),
+                    session.agent.name().into(),
+                    session.server.clone(),
+                    broker::PlacementPane {
+                        mux_window_id: session.context.window_id.clone(),
+                        mux_window_name: "rebound".into(),
+                        mux_pane_id: session.context.pane_id.clone(),
+                    },
+                ))
+            })
+            .unwrap();
+            assert_ne!(fleet.fleet_id, previous.fleet_id);
+            fixture.from = fleet.director.member_id;
+            fixture.to = fleet.director.member_id;
+            let mut rebound = Director::new(
+                &session,
+                &director.settings,
+                director.agent,
+                "0.177.3",
+                director.profile,
+                fixture.clock.now(),
+            );
+            let next = fixture.send("wait for the rebound editor");
+
+            for (name, text) in [("old draft", literal.as_str()), ("blank without submit", "")] {
+                fixture.step(&mut rebound, Some(text), 250).unwrap();
+                fixture.step(&mut rebound, None, 1500).unwrap();
+                assert_eq!(fixture.io.pty.written, staged, "{name}");
+                assert_eq!(fixture.read(&next).status, Queued, "{name}");
+            }
+
+            fixture.step(&mut rebound, Some(&literal), 250).unwrap();
+            fixture.io.terminal.0.chunks.push_back(b"\r".to_vec());
+            fixture.step(&mut rebound, None, 50).unwrap();
+            fixture.step(&mut rebound, None, 1500).unwrap();
+            let manually_submitted = [staged.as_slice(), b"\r"].concat();
+            assert_eq!(fixture.io.pty.written, manually_submitted);
+            assert_eq!(fixture.read(&next).status, Queued);
+
+            fixture.step(&mut rebound, Some(""), 250).unwrap();
+            fixture.step(&mut rebound, None, 950).unwrap();
+            assert_eq!(fixture.io.pty.written, manually_submitted);
+            assert_eq!(fixture.read(&next).status, Queued);
+
+            fixture.step(&mut rebound, None, 100).unwrap();
+            fixture.step(&mut rebound, None, 250).unwrap();
+            let next_literal = fixture.literal(&next, "body: wait for the rebound editor");
+            let next_bytes = format!("\x1b[200~{next_literal}\x1b[201~");
+            assert_eq!(
+                fixture.io.pty.written,
+                [manually_submitted.as_slice(), next_bytes.as_bytes()].concat()
+            );
+            assert_eq!(fixture.read(&next).status, Sent);
+            assert_eq!(fixture.read(&first), first_sent);
+        });
+    }
 }
