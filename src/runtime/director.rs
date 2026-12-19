@@ -1154,6 +1154,36 @@ mod tests {
     }
 
     #[test]
+    fn director_child_starts_with_geometry_changed_during_the_version_probe() {
+        let mut harness = LaunchHarness::new();
+        harness.tmux("$PPID");
+        let conn = initialized_file_conn(&harness.dir);
+        let database_url = format!("sqlite:///{}", conn.path().unwrap());
+        harness.stub(
+            "codex",
+            "if [ \"$1\" = --version ]; then\n  : > probe-started\n  while [ ! -f finish-probe ]; do sleep 0.01; done\n  printf 'codex-cli 0.177.3\\n'\nelse\n  printf 'initial size=%s\\n' \"$(stty size)\"\nfi",
+        );
+
+        let mut launch = harness.runtime(&database_url, &["codex", "--no-daemon"]);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !harness.dir.path().join("probe-started").is_file() {
+            assert!(Instant::now() < deadline, "the version probe must start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        launch
+            .outer
+            .resize(TerminalSize {
+                rows: 31,
+                cols: 101,
+            })
+            .unwrap();
+        std::fs::write(harness.dir.path().join("finish-probe"), []).unwrap();
+
+        let output = launch.finish(0);
+        assert!(output.contains("initial size=31 101"), "{output}");
+    }
+
+    #[test]
     fn a_verified_candidate_publishes_a_native_generation_and_removes_its_session_on_exit() {
         let mut harness = LaunchHarness::new();
         harness.tmux("$PPID");
