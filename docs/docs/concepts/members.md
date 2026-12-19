@@ -4,24 +4,13 @@ Register the calling session as Director, then create independent member panes a
 
 ## Registration and readiness
 
-`fleet create` overwrites the current Director window/tab name with `cafleet-<fleet_id>-0`, verifies the name and pane location, then atomically registers the Director with that placement and multiplexer server. Every later command drives the multiplexer through the recorded placement. When CAFleet cannot confirm the Director's pane, registration needs one step from you ([Director pane verification](#director-pane-verification)). A naming or verification failure rolls back uncommitted registration and leaves the Director pane running; an applied name remains, and the error identifies the attempted target for inspection. `member create` inherits that Director's backend unless overridden, validates model/effort, native policy and prompt identity before registration, then starts the member's owned PTY runner. A failed member creation rolls back or deregisters its pending member and reports the original cause with any cleanup error ([creation failure compensation](https://github.com/himkt/cafleet/blob/main/SPEC.md#creation-failure-compensation)).
+`fleet create` overwrites the current Director window/tab name with `cafleet-<fleet_id>-0`, verifies the name and pane location, then atomically registers the Director with that placement and multiplexer server. Every later command drives the multiplexer through the recorded placement. Registration requires a live [verified Director launch](#director-pane-verification). A naming or verification failure rolls back uncommitted registration and leaves the Director pane running; an applied name remains, and the error identifies the attempted target for inspection. `member create` inherits that Director's backend unless overridden, validates model/effort, native policy and prompt identity before registration, then starts the member's owned PTY runner. A failed member creation rolls back or deregisters its pending member and reports the original cause with any cleanup error ([creation failure compensation](https://github.com/himkt/cafleet/blob/main/SPEC.md#creation-failure-compensation)).
 
 Members send `ready` first. The Director can assign work once it receives that message.
 
 ### Director pane verification
 
-[Launching through CAFleet](director.md#launch-and-register) verifies the pane and runs Codex with `--no-daemon`. On registration the session, database, backend and any explicit placement must match that launch.
-
-A directly started Codex Director can run its tool commands through a shared daemon. Such a server can hand `cafleet` the multiplexer variables of another pane, even one in another multiplexer. Without `--pane`, `fleet create` therefore registers the pane only after confirming that the `cafleet` command descends from that pane's own process. Otherwise it registers nothing and names a command for you to run in the Director pane.
-
-The Director then asks you to run that command and reply with the pane ID and server it shows, and reruns `fleet create` with `--pane <pane-id> --mux-server <server>`. Run the command yourself in the Director pane; the agent's own shell cannot report that pane reliably.
-
-| Multiplexer | What you do in the Director pane | Reply with |
-|---|---|---|
-| tmux | Press the tmux prefix key, type `:display-message -d 0 "#{pane_id} #{socket_path}"` and press Enter; the status line shows the pane ID, then the server socket | The pane ID (e.g. `%12`) and the socket path (e.g. `/tmp/tmux-1000/default`) |
-| herdr | With the Director pane focused, type `! env -u HERDR_PANE_ID herdr --session <session> pane current --current` into the Director's composer. `<session>` is the herdr session you attached, `default` unless herdr was started with `--session <name>`, and `herdr session list` shows the running sessions | `result.pane.pane_id` (e.g. `w4:p3N`) and the session name |
-
-The pane ID's form names its multiplexer (`%N` for tmux, `<workspace>:<pane>` for herdr), so the rerun works even when the Director's environment names the other multiplexer. If the rerun reports that the pane was not found, the Director asks you once more. `cafleet doctor` reports the same check on its `multiplexer` line as `warn`, which leaves its exit status unchanged. The [caller pane verification contract](https://github.com/himkt/cafleet/blob/main/SPEC.md#caller-pane-verification) lists every refusal and its exact message.
+[Start the Director through CAFleet](director.md#launch-and-register) in the intended tmux or herdr pane. CAFleet verifies that the pane belongs to the wrapper's process ancestry and runs Codex with `--no-daemon`. On registration the executable, database, backend and recorded pane must match the live launch. If CAFleet cannot verify the pane, start `cafleet launch` directly from the intended pane and retry from inside the new session. `cafleet doctor` reports caller-pane verification as a read-only check.
 
 ## Pane layout
 
@@ -43,7 +32,7 @@ Member creations and deletions in one fleet wait for each other, up to 60 second
 
 ## Assignment and receiving
 
-Messages are point-to-point: send one to each selected recipient. Runner-managed members receive previews through their runner, which delivers, queues or holds each one as [Deliver generated input](#deliver-generated-input) describes. The root Director receives replies through [its own PTY or manual polling](director.md). The guide to [running a fleet](../mixed-backend-team.md#receive-results) explains delivery and consumption.
+Messages are point-to-point: send one to each selected recipient. Runner-managed members receive previews through their runner, which delivers, queues or holds each one as [Deliver generated input](#deliver-generated-input) describes. The root Director receives replies through [its bound PTY](director.md). The guide to [running a fleet](../mixed-backend-team.md#receive-results) explains how to receive results.
 
 ## Command routing
 
@@ -61,12 +50,26 @@ Use `cafleet doctor` to locate the problem, then inspect the affected pane.
 
 | Symptom | Next step |
 |---|---|
-| Director dimensions unavailable or delivery held | Check the [Director session](director.md#manual-polling) and poll for replies while automatic delivery is unavailable. |
+| Director dimensions unavailable or delivery held | Follow [Missing replies](#missing-replies) for the reported delivery state. |
 | Pane below minimum or input too large for the editor | Enlarge the pane and check again. A hidden herdr tab keeps its last visible size. |
 | Member runtime probe fails or observation stays degraded | Check `cafleet member show MEMBER_ID --json` for live status and recent diagnostics. If the runner cannot recover, delete and replace the member once authorized. |
 | Expected preview missing | Check the [message state](#deliver-generated-input) and recover the body before resending. |
 
 See the [doctor checks](https://github.com/himkt/cafleet/blob/main/SPEC.md#cafleet-doctor--environment-diagnosis) for warning and error thresholds and [runtime presentation](https://github.com/himkt/cafleet/blob/main/SPEC.md#runtime-presentation) for probe details. The Director has no member runtime.
+
+### Missing replies
+
+1. Run `cafleet doctor` against the original database. Check the delivery reason, message ID and last uncertain write when reported. For a stale sample, check that the wrapper responds and rerun doctor. If the binding is absent or its process exited, inspect or tear down the affected fleet, then start a supported Director and register a new fleet.
+2. Recover a known message with `cafleet message show MESSAGE_ID --json`. Use the ID from the sender, preview or diagnostic. Add `--database-url` to CAFleet commands when the original file is non-default.
+3. If the ID is unknown, use the filesystem path of the original database and the original recipient ID. This read-only query lists metadata for the latest messages for recipient 42. Look up an identified body by ID using the CAFleet release matching the file.
+
+```sh
+sqlite3 -readonly '/tmp/director-example.db' 'SELECT message_id, from_member_id, status_state, status_timestamp FROM messages WHERE to_member_id = 42 ORDER BY created_at DESC, message_id DESC LIMIT 20;'
+```
+
+For a retained draft, compare the entire rendered body or fetch notice with the stored message and check the native transcript for prior submission. Submit an intact draft only if the transcript confirms that it still needs submission. Clear short, altered or unverifiable text. An unseen draft stays occupied across empty repaints. Verified manual submission followed by fresh, verified empty output can release it. Use a fresh PTY if you cannot verify the draft and the marker remains occupied.
+
+After a possible write that storage could not record, the PTY holds automatic delivery for its remaining lifetime. The row can still be `queued`. If `storage_unavailable` persists after storage recovers, record the diagnostic ID, inspect the editor and transcript, and look up the stored state before replacing the session. A replacement member has a new recipient ID. A fresh Director launch registers a new fleet. Confirm prior submission before asking the sender to resend.
 
 ## Teardown
 
@@ -101,12 +104,11 @@ A successful `cafleet message send` stores the message. The runner waits for ear
 
 | Message state | Recipient action |
 |---|---|
-| `queued` | Wait for delivery or [poll manually](director.md#manual-polling). |
+| `queued` | Wait until the recipient's PTY can write the message. |
 | `sent` | Read the [body or fetch notice](#pane-size). Check any retained draft before submitting or clearing it. |
-| `manual_only` | Poll for self-sends and short or uncertain writes. Check the editor for partial text. |
-| `completed` | A poll already returned the message. Read it again by ID. |
+| `uncertain` | Check the affected editor and transcript. The runner leaves Enter disarmed and excludes this row from future delivery attempts. |
 
-If a poll omits an expected reply, get the ID from the sender's result and run `cafleet message show MESSAGE_ID --json` against the same database.
+Follow [Missing replies](#missing-replies) to inspect a message by ID and resolve a missing or retained preview.
 
 ### Explicit prompts and commands
 
@@ -141,4 +143,4 @@ If the editor or framing limit is too small, CAFleet tries a shorter notice.
 [cafleet #42 from #3] resume your work if something was running | fetch: cafleet message show 42 --json
 ```
 
-Read the tag immediately after the first ` | `. Use the message ID in the header and your usual database for `show`. This also recovers exact newlines, tabs and trailing spaces from an inline message. When neither form fits, enlarge the pane or use manual polling. [Composer geometry](https://github.com/himkt/cafleet/blob/main/SPEC.md#composer-geometry-and-fit) describes how the visible area is measured.
+Read the tag immediately after the first ` | `. Use the message ID in the header and your usual database for `show`. This also recovers exact newlines, tabs and trailing spaces from an inline message. When neither form fits, enlarge the pane so a preview can fit. [Composer geometry](https://github.com/himkt/cafleet/blob/main/SPEC.md#composer-geometry-and-fit) describes how the visible area is measured.

@@ -10,7 +10,7 @@ Model data is refreshed at least every 30 days (last refreshed: 2026-12-13). Pri
 
 A role is eligible (`yes`) only when evidence establishes every requirement; otherwise `no`, naming each unmet one. A Director needs:
 
-- **PTY delivery**. The bundled `director_pty` profile identifies the native frontend and exact versions for automatic previews. Use [`cafleet launch`](cli.md#launch) and register the fleet from inside that session. Other versions and direct launches use `message poll`.
+- **PTY delivery**. The bundled `director_pty` profile identifies the native frontend and exact versions for automatic previews. Use [`cafleet launch`](cli.md#launch) and register the fleet from inside that session.
 - **Goal**: native goal lifecycle controls, or a CAFleet extension verified live for lifecycle, persistence and continuation.
 
 Follow [Director wake](director.md#director-wake) when delivery is held or unavailable.
@@ -81,7 +81,7 @@ Sources: [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pr
 
 | Role | Eligible | Basis |
 |---|---|---|
-| Director | `yes` | `goal` `native` (2.1.296); `PTY delivery` 2.1.337 via `cafleet launch` with manual polling on other versions and direct launches |
+| Director | `yes` | `goal` `native` (2.1.296); `PTY delivery` 2.1.337 via `cafleet launch` |
 | Member | `yes` | Omitted `auto` automatic review; the bundled Claude profile |
 
 ## codex
@@ -131,7 +131,7 @@ Sources: [OpenAI pricing](https://developers.openai.com/api/docs/pricing.md) and
 | Default `approve-for-me` (class `auto`, as is `never`; `on-request` is `manual`): run host-permitted workspace commands; automatic review decides escalations; route a necessary refused command. Explicit `on-request` uses the native form and runtime-event procedure. | `{permission_flags}`; [member routing](SKILL.md#reconsider-then-route) |
 | Restart Codex to load the installed `<codex home>/rules/cafleet.rules`, whose allows run outside the sandbox. Run one CAFleet command per invocation; wrappers and variable expansion can affect matching. | `{permission_flags}`; [command execution](SKILL.md#command-execution) |
 | The Director's approval policy permits escalation requests, with `approvals_reviewer` selecting user or automatic review; `never` cannot obtain a new approval. Member `--permission-mode` sets only that member's policy. | `{permission_flags}`; [Member launch policy](director.md#member-launch-policy) |
-| `cafleet launch -- codex` selects `--no-daemon` for the session. A directly started Codex under a shared `codex app-server` needs explicit Director pane identification for `fleet create`. | Director launch; [Director pane identification](director.md#director-pane-identification) |
+| `cafleet launch -- codex` selects `--no-daemon` for the session. Register the fleet from inside that verified launch. | Director launch; [Director launch recovery](director.md#director-launch-recovery) |
 | Three consecutive automatic denials interrupt the turn; ask a member idle without a report whether refused operations are still needed. | `{permission_flags}`; [Member launch policy](director.md#member-launch-policy) |
 | Resolve native `Trust this folder?` before unattended startup; worktree trust follows the native repository scope. | `{permission_flags}`; [observed interactions](director.md#consume-observed-interactions) |
 
@@ -139,7 +139,7 @@ Sources: [OpenAI pricing](https://developers.openai.com/api/docs/pricing.md) and
 
 | Role | Eligible | Basis |
 |---|---|---|
-| Director | `yes` | `goal` `native` (0.162.1); `PTY delivery` 0.177.3 via `cafleet launch` with manual polling on other versions and direct launches |
+| Director | `yes` | `goal` `native` (0.162.1); `PTY delivery` 0.177.3 via `cafleet launch` |
 | Member | `yes` | Omitted `--approve-for-me` automatic review; the bundled Codex profile |
 
 ## opencode
@@ -312,7 +312,7 @@ Sources: [OpenCode Go models endpoint](https://opencode.ai/inference/go/v1/model
 | Plugin tools need the `cafleet` permission action, allowed by default on a Director and denied by member presets; an operator `ask`/`deny` override needs `{ "action": "cafleet", "resource": "*", "effect": "allow" }`. Each tool takes the literal `director_id` (plus `database_url` when non-default) and otherwise refuses with `cafleet tools run only in a Director session: <stderr>`. | [Director wake](director.md#director-wake); [member routing](SKILL.md#reconsider-then-route) |
 | An active goal continues through queued `[cafleet goal]` turns; pause, resume, clear and complete drop undelivered continuations, though one queued at a pause may still run. The goal pauses after 3 continuations without `cafleet_goal_progress` or `cafleet_goal_complete`, after 50, or on a user interrupt, queuing `[cafleet goal] paused: …`; `/cafleet-goal resume` resets both counts. Spawning a member queues nothing into the Director. | [Director wake](director.md#director-wake); [Director launch and goal](#opencode-director-launch-and-goal) |
 | OpenCode loads presets from `~/.config/opencode` and `OPENCODE_CONFIG_DIR`, which `member create` forwards when set; same-name agents can merge, so inspect the effective configuration when customizing a preset. | `{permission_flags}`; preset discovery; member spawn |
-| Presets allow `cafleet message send *`, `poll *` and `show *`, with any `--database-url <url>` after the subcommand. MCP permission evaluation and compound-shell matching are unverified: keep MCP servers out of loaded configurations and submit one command per invocation. | `{permission_flags}`; [member routing](SKILL.md#reconsider-then-route); [command isolation](SKILL.md#one-shot-command-isolation) |
+| Presets allow `cafleet message send *` and `cafleet message show *`, with any `--database-url <url>` after the subcommand. MCP permission evaluation and compound-shell matching are unverified: keep MCP servers out of loaded configurations and submit one command per invocation. | `{permission_flags}`; [member routing](SKILL.md#reconsider-then-route); [command isolation](SKILL.md#one-shot-command-isolation) |
 | Mini receives previews and prompts as submitted user turns; a preview typed during a running turn waits for the end of the turn, and the Director's own agent name in the status line is recognized. Captures may show only the status bar; check session records for input/output and `message show` for stored text and delivery state. | [Push notifications](cli.md#push-notifications); [prompt dispatch](cli.md#member-prompt); [Director wake](director.md#director-wake) |
 | Leading-`!` runs a native shell command in `mini`; its permission boundary is unestablished. | [Native dispatch](director.md#director-side-dispatch) |
 | Default `cafleet-ask` asks for every shell command beyond the broker allows; the member waits while the Director answers through the [runtime procedure](director.md#runtime-events). A `message send --file` naming a `.env` file copies its contents despite `.env` file-tool denials. | `{permission_flags}`; [runtime procedure](director.md#consume-observed-interactions) |
@@ -333,5 +333,5 @@ For a missing tool or an `ok: false` naming `cafleet setup`, run `cafleet doctor
 
 | Role | Eligible | Basis |
 |---|---|---|
-| Director | `yes` | `goal` `extension` through the `cafleet` plugin under `opencode mini --standalone` (2.2.0 minimum); `PTY delivery` 2.4.5 via `cafleet launch` with manual polling on other versions and direct launches |
+| Director | `yes` | `goal` `extension` through the `cafleet` plugin under `opencode mini --standalone` (2.2.0 minimum); `PTY delivery` 2.4.5 via `cafleet launch` |
 | Member | `yes` | Omitted `cafleet-ask`, whose form the bundled OpenCode profile detects and answers; runner acceptance on herdr only |

@@ -10,14 +10,14 @@ Select a member backend through the CLI’s `--coding-agent` choices; mixed-back
 
 Plain `cafleet setup` installs assets for every supported backend in one run, and `--coding-agent` narrows the selection; [Quickstart](../quickstart.md#configure) gives the starting configuration.
 
-- `cafleet fleet create --coding-agent` names the actual Director backend. In a [launched Director](director.md) it must match the verified session. Direct sessions may need [explicit placement](members.md#director-pane-verification).
+- `cafleet fleet create --coding-agent` names the actual Director backend. It must match the verified [Director launch](director.md).
 - `cafleet member create --coding-agent` selects the spawned backend and is recorded as placement metadata; when omitted, the member inherits the spawning Director's placement backend.
 
 Check [Role eligibility](https://github.com/himkt/cafleet/blob/main/SPEC.md#role-eligibility) for the current verdicts and goal mechanisms. Choose a backend marked `yes` for each role.
 
 ## Director requirements
 
-[Launch and register](director.md#launch-and-register) with the frontend and exact native version declared by the bundled `director_pty` profile for automatic previews. Other sessions use [manual polling](director.md#manual-polling).
+[Launch and register](director.md#launch-and-register) with the frontend and exact native version declared by the bundled `director_pty` profile.
 
 | Backend | Preview during a running turn | Goal |
 |---|---|---|

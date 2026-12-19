@@ -99,8 +99,6 @@ cafleet launch -- codex
 
 See [Director sessions](concepts/director.md#launch-and-register) for other
 agents, model selection, resume options and a separate database example.
-A direct session can create a fleet and receive replies by manual poll.
-
 Keep the Director's chat editor clear for [automatic submission](concepts/director.md#automatic-submission). CAFleet waits for drafts and dialogs to clear.
 
 ## Simple example — invoke from a coding agent

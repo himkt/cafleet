@@ -1,7 +1,7 @@
 # PTY-only message delivery
 
 **Status**: Approved
-**Progress**: 0/8 tasks complete
+**Progress**: 2/8 tasks complete
 **Last Updated**: 2026-12-19
 
 ## Overview
@@ -65,8 +65,8 @@ Link the Director page to the subsection. Use its published URL in installed ski
 
 ### Step 1: Update the contracts and guides
 
-- [ ] Update SPEC first, including its executable DDL, then the site, README, bundled and project-local skills, and project rules, per [Documentation Maintenance](../../.claude/rules/documentation-maintenance.md). Use and reconcile the local `update-readme` skill. Start code changes once these surfaces agree. <!-- completed: -->
-- [ ] Add the operator troubleshooting subsection and check its Director-page and installed-skill links. Audit live references to polling, direct registration, obsolete states and any bundled transcript fixtures that show them. Preserve historical design records. <!-- completed: -->
+- [x] Update SPEC first, including its executable DDL, then the site, README, bundled and project-local skills, and project rules, per [Documentation Maintenance](../../.claude/rules/documentation-maintenance.md). Use and reconcile the local `update-readme` skill. Start code changes once these surfaces agree. <!-- completed: 2026-12-19T00:07 -->
+- [x] Add the operator troubleshooting subsection and check its Director-page and installed-skill links. Audit live references to polling, direct registration, obsolete states and any bundled transcript fixtures that show them. Preserve historical design records. <!-- completed: 2026-12-19T00:07 -->
 
 ### Step 2: Apply the message and Director startup contracts
 
