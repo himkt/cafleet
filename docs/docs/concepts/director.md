@@ -35,11 +35,11 @@ Each launch can host one active fleet at a time. If registration fails, check th
 
 ## Automatic submission
 
-After registration, the Director checks its inbox every 250 ms, even after the last member exits.
+The Director and each live member check for new messages every 250 ms when the editor is free. While a staged message occupies the editor, they check the draft every 50 ms. The Director continues receiving messages after the last member exits.
 
 Directors and members stage the oldest queued message in a verified empty chat editor as a [body or fetch notice](members.md#pane-size). The message becomes `sent` as soon as the complete text is written, before Enter.
 
-CAFleet presses Enter only for the unchanged text it wrote after one second with stable text, cursor and geometry. Dialogs, resizing and mouse motion restart the wait. Editing or manually submitting the draft cancels automatic submission. If the first Enter wrote zero bytes, CAFleet retries once after another quiet second. Follow [Missing replies](members.md#missing-replies) for held, uncertain or unavailable delivery.
+CAFleet presses Enter for the unchanged text it wrote after one second with stable text, cursor and geometry. Dialogs and mouse motion restart the wait. After resizing, the full draft must reappear in the new geometry and stay stable for a fresh second. Editing or manually submitting the draft cancels automatic submission. If the first Enter wrote zero bytes, CAFleet retries once after another quiet second. Follow [Missing replies](members.md#missing-replies) for held, uncertain or unavailable delivery.
 
 ## Session exit
 

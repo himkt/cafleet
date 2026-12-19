@@ -140,7 +140,7 @@ The [launched](#launch) Director checks for pending messages oldest first every 
 
 ### Automatic submission
 
-Both roles require a verified empty chat editor. Drafts, dialogs, unverified editors and pending human input hold delivery. CAFleet presses Enter only for its own unchanged text after a quiet second with stable cursor and geometry. Resizing and pointer activity restart the interval. Edits or manual submission cancel automatic submission. Only a proven zero-byte Enter allows one retry. Clear or submit retained drafts manually.
+Both roles require a verified empty chat editor. Drafts, dialogs, unverified editors and pending human input hold delivery. CAFleet presses Enter only for its own unchanged text after a quiet second with stable cursor and geometry. Resizing and pointer activity restart the interval. Edits or manual submission cancel automatic submission. Only a proven zero-byte Enter allows one retry. Follow [Director wake](director.md#director-wake) for resize and retained-draft recovery.
 
 A staged preview finishes first. [Explicit input](#delivery-reporting) drains before new previews. Holds keep previews pending, and uncertain input blocks both until reconciliation.
 

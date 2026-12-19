@@ -2644,7 +2644,7 @@ A blocker event's `director_action` is `{"kind":"reconcile_uncertain_input","ins
 Inspect the uncertain input and the member's pane, then settle the input with input reconcile from that evidence. Queued input and message previews resume once it settles.
 ```
 
-A verified empty composer resumes delivery on the next queue turn or sweep. Settling a blocker resumes queued input and previews. A composer that stays unverified after clearing indicates a profile composer-rule defect. Orderly shutdown and recovery preserve deduplication of head events.
+A verified empty composer resumes delivery on the next queue turn or sweep once any staged message releases the editor (§ Recipient PTY delivery). Settling a blocker resumes queued input and previews. A composer that stays unverified after clearing indicates a profile composer-rule defect. Orderly shutdown and recovery preserve deduplication of head events.
 
 #### CLI presentation contract
 
@@ -2892,13 +2892,13 @@ Deferred preflight retries pending finalization. Dispatch separately checks for 
 
 ##### Runner pending-preview sweep
 
-Each live runner checks its member's inbox at most once per second while its native child is running. Use the common § Recipient PTY delivery procedure. Stage a new message only when eligible and after earlier explicit input. A stopped FIFO, active attempt or occupied editor defers staging. A later queued prompt or exec waits for the staged message to release the editor. Continue observing staged text independently of the sweep and even with an empty inbox.
+Each live runner uses the schedule in § Recipient PTY delivery while its native child is running. Stage a new message only when eligible and after earlier explicit input. A stopped FIFO, active attempt or occupied editor defers staging. A later queued prompt or exec waits for the staged message to release the editor.
 
 Keep messages queued while the runner is unavailable (§6.2 Messaging).
 
 ##### Director delivery samples
 
-Read the launch binding on each 250 ms sweep. A binding change cancels automatic Enter and preserves any occupied editor on the same PTY until release. While bound, inspect the live editor every 50 ms when observation is healthy and no longer wait applies. Defer on storage errors. An unbound launch relays the terminal without sampling.
+Read the launch binding on each due inbox turn (§ Recipient PTY delivery). A binding change cancels automatic Enter and preserves any occupied editor on the same PTY until release. While bound, use the shared schedule for automatic previews. Defer on storage errors. An unbound launch relays the terminal without sampling.
 
 Publish at most once per second, starting at the first eligible turn. Require the same database identity and update only the matching session and fleet. Record the UTC observation time, current rows and columns, the selected profile's minimum pair when available and the current preview ID if any. Store no editor text. A failed sample update leaves the relay running and retains unpublished uncertainty for the next attempt.
 
@@ -2919,17 +2919,27 @@ Record the last uncertain write with the affected message ID and publication tim
 
 The bound Director and ordinary member use a shared delivery procedure on their own PTYs. Require a live owner, verified profile, healthy observation and a verified empty chat editor. Open or candidate interactions, ambiguous geometry, stale output, pending human input and earlier explicit input defer staging.
 
+**Schedule.** Use independent monotonic deadlines for inbox admission and occupied-marker inspection. Inbox admission is due on the first live delivery turn and every 250 ms thereafter. Marker inspection is due on the first turn that starts occupied and every 50 ms while occupied. Release clears the marker deadline. Advance each due deadline from the current turn, even when eligibility blocks the work. A late turn runs each due task once.
+
+On coincident deadlines, inspect once under the existing guards and handle the marker before considering inbox admission. Admit the oldest queued row only on a due inbox turn when the editor is free and eligible. A marker-only turn can submit or release without reading the inbox head. Keep forwarding, resize and activity tracking, and ownership invalidation live across timer skips. A skip by itself preserves quiet evidence. Detected ineligibility and observation gaps reset it. Measure quiet time from the first eligible observation and evaluate the transition on a due inspection.
+
 Select the recipient's queued head under §6.2 Messaging. Apply §6.5 Push notifications using the live geometry and the profile's framing. Require bracketed paste mode through Enter when the selected plan requires it. Never send Escape for messages. Existing drafts stay under manual control.
 
 **Write boundary.** For each payload and Enter attempt, take the pane input lock nonblockingly. Drain input and output and inspect the current screen before starting a short immediate SQLite transaction with zero busy wait. Inside it revalidate the database identity, owner, placement and shutdown state. For text, recheck the queued head. Consume the single-use drain proof, checking keyboard, pointer, child output, resize and current readiness of both input sources. Defer on contention, stale proof or late activity. Make one nonblocking write and commit the result before waiting or cleaning up. No SQLite rollback can retract PTY bytes.
 
 ###### Marker submission
 
-Occupy the editor as soon as any payload bytes might have crossed. Only a complete committed write can arm automatic Enter. Hold the exact expected text in memory for this binding. Require fresh output and the same completely visible, verified chat draft with stable text, cursor and geometry for one quiet second. A partial redraw waits. Only the draft CAFleet staged can qualify. Edits, manual submission, confirmed replacement or loss of binding cancel authority.
+Occupy the editor as soon as any payload bytes might have crossed. Only a complete committed write can arm automatic Enter. Hold the exact expected text in memory for this binding. Require fresh child output and the completely visible, verified chat draft that exactly matches the staged text for one quiet second. Text, cursor, rows, columns and screen mode remain stable for the interval. A fresh frame can be rechecked to complete it. Give manual input, active explicit writes, permission handling and unresolved explicit input priority. Check eligibility before accepting a candidate or completing a transition, including required paste mode and whether the current turn is halted.
 
-Reset the quiet interval on activity, resize, dialog, loss of eligibility or observation gaps. Buttonless mouse motion resets the interval without requiring a redraw. Give manual input, active explicit writes, permission handling and unresolved explicit input priority. Send only the profile's submit key under the same write boundary. Retry once after another quiet second and fresh verification only when zero bytes were accepted. A possibly accepted key disarms further automatic submission.
+Reset quiet evidence on input activity, resize, a candidate or cursor change, loss of eligibility or an observation gap. Buttonless mouse motion resets the interval without requiring a redraw. Editor-affecting input, manual submit, a confirmed replacement, binding or ownership loss, and a storage fence permanently cancel automatic authority. Outside resize recovery, a verified nonempty draft that is neither exact nor a prefix confirms replacement. Manual input follows the native path. Send only the profile's submit key under the same write boundary. Retry once after another quiet second and fresh verification only when zero bytes were accepted. A possibly accepted key disarms further automatic submission.
 
-Release requires fresh, verified empty output following a visible draft, manual submission in verified chat or an automatic Enter that may have written bytes. Keep an unseen draft occupied across empty repaints, even after cancellation or partial writes. For a draft that never renders, a manual submission followed by verified empty output or a fresh PTY permits further injection.
+**Resize recovery.** On a new terminal resize generation, enter recovery and discard the exact or empty quiet interval. Fresh child output must be newer than the latest resize boundary and the applicable stage, submit and manual-input boundaries. Track recovery independently of occupancy and automatic authority. Apply cancellations even when observed on the same turn as a resize. Retain existing cancellations and Enter attempt counts.
+
+During recovery, accept the fully visible verified exact draft as an exact candidate and as evidence of visibility. Incomplete, nonmatching, clipped, scrolled or unverified frames keep the editor occupied and clear quiet evidence. A nonmatching frame during recovery can be an intermediate redraw. An exact quiet second ends recovery and permits Enter if authority and the attempt budget remain. Another resize starts recovery again.
+
+**Release.** Require fresh, verified empty output after a visible draft, a manual submit in verified chat or an automatic Enter that may have written bytes. Record complete manual submission against the verified chat screen sequence at the input forwarding boundary. The sequences must match and the chat verification must belong to the input's resize generation. Retain valid evidence across later resizes and unverified frames. Output used to release after submission must be newer than the submit boundary. An unseen draft stays occupied through empty frames until qualifying submit evidence permits release or a fresh PTY starts with a free editor.
+
+In resize recovery, an otherwise releasable empty composer must complete its own quiet second. A return to the literal starts the exact interval again. Release on the due inspection that verifies the stable empty composer at or after the deadline. Release returns control to waiting writers under the existing arbitration. A later repaint of the old literal carries no automatic Enter authority.
 
 ###### Message accounting
 
