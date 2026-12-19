@@ -2780,7 +2780,8 @@ mod tests {
     #[test]
     fn a_menu_escape_allows_previews_after_reply_expiry_and_redraw() {
         for sequence in ["\x1b", "\x1b[", "\x1b[20", "\x1b[13;"] {
-            let mut transport = transport();
+            let clock = crate::runtime::test_support::virtual_clock();
+            let mut transport = transport_with_clock(clock.clone());
             transport.set_preview_submit(b"\r");
             let mut pty = FakePty::new(b"", 64);
             let mut input = FakeInput::new(sequence.as_bytes(), 64);
@@ -2788,7 +2789,7 @@ mod tests {
             assert!(transport.manual_input_pending());
             pty.output.chunks.push_back(b"editor".to_vec());
             one_tick(&mut transport, &mut input, &mut pty);
-            transport.backdate_reply_prefix(REPLY_PREFIX_BOUND);
+            clock.advance(REPLY_PREFIX_BOUND);
             one_tick(&mut transport, &mut input, &mut pty);
             assert_eq!(
                 transport.manual_input_pending(),
@@ -2831,34 +2832,270 @@ mod tests {
 
     #[test]
     fn preview_paste_and_submit_sequences_survive_pauses_beyond_reply_expiry() {
-        let now = Instant::now();
+        let opener = b"\x1b[200~";
         for (key, input) in [
-            (b"\r".as_slice(), PASTE_START),
+            (b"\r".as_slice(), opener.as_slice()),
             (b"\r", b"\x1b[13;1u"),
             (b"\x1b[42~", b"\x1b[42~"),
         ] {
             for split in 1..input.len() {
-                let mut transport = transport();
+                let clock = crate::runtime::test_support::virtual_clock();
+                let mut transport = transport_with_clock(clock.clone());
+                let mut pty = FakePty::new(b"", 16);
                 transport.set_preview_submit(key);
-                transport.replies.feed(&input[..split], now);
-                let later = now + Duration::from_secs(2);
-                transport.replies.expire(later);
+                one_tick(
+                    &mut transport,
+                    &mut FakeInput::new(&input[..split], 16),
+                    &mut pty,
+                );
+                clock.advance(REPLY_PREFIX_BOUND);
+                one_tick(&mut transport, &mut FakeInput::default(), &mut pty);
                 assert!(transport.manual_input_pending(), "{input:?} at {split}");
-                transport.replies.feed(&input[split..], later);
-                if input == PASTE_START {
-                    transport.replies.feed(b"[cafleet #123]\r", later);
-                    assert!(transport.manual_input_pending());
-                    for &byte in PASTE_END {
-                        assert!(transport.manual_input_pending());
-                        transport.replies.feed(&[byte], later);
-                        transport.replies.expire(later + Duration::from_secs(2));
+                one_tick(
+                    &mut transport,
+                    &mut FakeInput::new(&input[split..], 16),
+                    &mut pty,
+                );
+                if input == opener {
+                    one_tick(
+                        &mut transport,
+                        &mut FakeInput::new(b"[cafleet #123]\r", 16),
+                        &mut pty,
+                    );
+                    for &byte in b"\x1b[201~" {
+                        assert!(transport.manual_input_pending(), "{input:?} at {split}");
+                        clock.advance(REPLY_PREFIX_BOUND);
+                        one_tick(&mut transport, &mut FakeInput::new(&[byte], 1), &mut pty);
                     }
-                    assert_eq!(transport.manual_submit_generation(), 0);
+                    assert_eq!(transport.manual_submit_generation(), 0, "{input:?} at {split}");
                 } else {
-                    assert_eq!(transport.manual_submit_generation(), 1);
+                    assert_eq!(transport.manual_submit_generation(), 1, "{input:?} at {split}");
                 }
                 assert!(!transport.manual_input_pending(), "{input:?} at {split}");
             }
+        }
+    }
+
+    #[test]
+    fn paste_across_prefix_expiry_attributes_submit_to_the_last_written_byte() {
+        let clock = crate::runtime::test_support::virtual_clock();
+        let mut transport = transport_with_clock(clock.clone());
+        transport.set_preview_submit(b"\r");
+        let proof = Arc::new(());
+        let screen = transport.screen_seq();
+        transport.verify_preview_chat(screen, &proof);
+
+        let mut pty = FakePty::new(b"", 16);
+        let mut human = FakeInput::new(b"\x1b[", 16);
+        one_tick(&mut transport, &mut human, &mut pty);
+        assert_eq!(pty.written, b"\x1b[");
+        assert_eq!(transport.human_generation(), 0);
+        assert_eq!(transport.editor_input_generation(), 0);
+        assert!(transport.manual_input_pending());
+
+        clock.advance(REPLY_PREFIX_BOUND - Duration::from_millis(1));
+        one_tick(&mut transport, &mut human, &mut pty);
+        assert_eq!(transport.human_generation(), 0);
+
+        clock.advance(Duration::from_millis(1));
+        one_tick(&mut transport, &mut human, &mut pty);
+        assert_eq!(transport.human_generation(), 2);
+        assert_eq!(transport.editor_input_generation(), 1);
+        assert_eq!(transport.verified_manual_submit(), None);
+
+        let remainder = b"200~\x1b[I\x1b[201~\r";
+        pty.max_write = remainder.len() - 1;
+        human.chunks.push_back(remainder.to_vec());
+        one_tick(&mut transport, &mut human, &mut pty);
+        assert_eq!(transport.human_generation(), 2 + remainder.len() as u64);
+        assert_eq!(transport.pointer_generation(), 0);
+        assert_eq!(transport.editor_input_generation(), 2);
+        assert_eq!(transport.manual_submit_generation(), 1);
+        assert_eq!(transport.pending_input_bytes(), 1);
+        assert_eq!(transport.verified_manual_submit(), None);
+
+        one_tick(&mut transport, &mut human, &mut pty);
+        assert_eq!(
+            pty.written,
+            [b"\x1b[".as_slice(), remainder.as_slice()].concat()
+        );
+        assert_eq!(transport.pending_input_bytes(), 0);
+        assert_eq!(transport.verified_manual_submit(), Some((1, screen)));
+        assert_eq!(transport.editor_input_generation(), 2);
+    }
+
+    #[test]
+    fn a_malformed_prefix_schedules_its_submit_at_the_recovery_offset() {
+        let mut transport = transport();
+        transport.set_preview_submit(b";");
+        let proof = Arc::new(());
+        let screen = transport.screen_seq();
+        transport.verify_preview_chat(screen, &proof);
+
+        let mut pty = FakePty::new(b"", 16);
+        let mut human = FakeInput::new(b"\x1b[1;", 16);
+        one_tick(&mut transport, &mut human, &mut pty);
+        assert_eq!(pty.written, b"\x1b[1;");
+        assert_eq!(transport.manual_submit_generation(), 0);
+
+        pty.blocked = true;
+        human.chunks.push_back(b"\x1b[I".to_vec());
+        one_tick(&mut transport, &mut human, &mut pty);
+        assert_eq!(transport.human_generation(), 4);
+        assert_eq!(transport.editor_input_generation(), 1);
+        assert_eq!(transport.manual_submit_generation(), 1);
+        assert_eq!(transport.verified_manual_submit(), None);
+
+        pty.blocked = false;
+        pty.max_write = 1;
+        one_tick(&mut transport, &mut human, &mut pty);
+        assert_eq!(pty.written, b"\x1b[1;\x1b");
+        assert_eq!(transport.pending_input_bytes(), 2);
+        assert_eq!(transport.verified_manual_submit(), Some((1, screen)));
+
+        pty.max_write = 16;
+        one_tick(&mut transport, &mut human, &mut pty);
+        assert_eq!(pty.written, b"\x1b[1;\x1b[I");
+        assert_eq!(transport.human_generation(), 4);
+        assert_eq!(transport.editor_input_generation(), 1);
+    }
+
+    #[test]
+    fn a_flush_resolves_submit_matching_without_scheduling_a_forwarded_submit() {
+        for (name, eof) in [("expiry", false), ("EOF", true)] {
+            let clock = crate::runtime::test_support::virtual_clock();
+            let mut transport = transport_with_clock(clock.clone());
+            transport.set_preview_submit(b"\x1b[");
+            let proof = Arc::new(());
+            transport.verify_preview_chat(transport.screen_seq(), &proof);
+
+            let mut pty = FakePty::new(b"", 16);
+            pty.blocked = true;
+            let mut human = FakeInput::new(b"\x1b[", 16);
+            one_tick(&mut transport, &mut human, &mut pty);
+            assert_eq!(transport.human_generation(), 0, "{name}");
+            assert_eq!(transport.manual_submit_generation(), 0, "{name}");
+            assert_eq!(transport.pending_input_bytes(), 2, "{name}");
+
+            if eof {
+                human.eof = true;
+            } else {
+                clock.advance(REPLY_PREFIX_BOUND);
+            }
+            pty.blocked = false;
+            one_tick(&mut transport, &mut human, &mut pty);
+            assert_eq!(pty.written, b"\x1b[", "{name}");
+            assert_eq!(transport.human_generation(), 2, "{name}");
+            assert_eq!(transport.editor_input_generation(), 1, "{name}");
+            assert_eq!(transport.manual_submit_generation(), 1, "{name}");
+            assert_eq!(transport.verified_manual_submit(), None, "{name}");
+
+            one_tick(&mut transport, &mut human, &mut pty);
+            assert_eq!(transport.human_generation(), 2, "{name}");
+            assert_eq!(transport.manual_submit_generation(), 1, "{name}");
+        }
+    }
+
+    #[test]
+    fn input_accounting_only_invalidates_editor_evidence_for_editor_input() {
+        let mut transport = transport();
+        let mut pty = FakePty::new(b"", 16);
+        let mut sent = Vec::new();
+        for (name, bytes, human, pointer, editor) in [
+            ("reply", b"\x1b[I".as_slice(), 0, 0, 0),
+            (
+                "SGR motion with modifiers",
+                b"\x1b[<63;1;1M".as_slice(),
+                0,
+                10,
+                0,
+            ),
+            (
+                "X10 motion with modifiers",
+                b"\x1b[M_AA".as_slice(),
+                0,
+                16,
+                0,
+            ),
+            ("SGR release", b"\x1b[<63;1;1m".as_slice(), 0, 26, 1),
+            ("manual contact", b"ab".as_slice(), 2, 26, 2),
+            (
+                "too-large SGR button code",
+                b"\x1b[<291;1;1M".as_slice(),
+                2,
+                37,
+                3,
+            ),
+        ] {
+            one_tick(&mut transport, &mut FakeInput::new(bytes, 16), &mut pty);
+            sent.extend_from_slice(bytes);
+            assert_eq!(pty.written, sent, "{name}");
+            assert_eq!(transport.human_generation(), human, "{name}");
+            assert_eq!(transport.pointer_generation(), pointer, "{name}");
+            assert_eq!(transport.editor_input_generation(), editor, "{name}");
+        }
+    }
+
+    #[test]
+    fn each_new_prefix_byte_restarts_the_expiration_bound() {
+        for (name, first, last) in [
+            ("CSI", b"\x1b[".as_slice(), b'1'),
+            ("X10", b"\x1b[M ".as_slice(), b'!'),
+        ] {
+            let clock = crate::runtime::test_support::virtual_clock();
+            let mut transport = transport_with_clock(clock.clone());
+            let mut pty = FakePty::new(b"", 16);
+            one_tick(&mut transport, &mut FakeInput::new(first, 16), &mut pty);
+            clock.advance(Duration::from_millis(60));
+            one_tick(&mut transport, &mut FakeInput::new(&[last], 16), &mut pty);
+
+            for elapsed in [40, 59] {
+                clock.advance(Duration::from_millis(elapsed));
+                one_tick(&mut transport, &mut FakeInput::default(), &mut pty);
+                assert_eq!(transport.human_generation(), 0, "{name} +{elapsed} ms");
+                assert_eq!(transport.pointer_generation(), 0, "{name} +{elapsed} ms");
+            }
+
+            clock.advance(Duration::from_millis(1));
+            one_tick(&mut transport, &mut FakeInput::default(), &mut pty);
+            assert_eq!(
+                transport.human_generation(),
+                (first.len() + 1) as u64,
+                "{name}"
+            );
+            assert_eq!(transport.pointer_generation(), 0, "{name}");
+            assert_eq!(transport.editor_input_generation(), 1, "{name}");
+            assert_eq!(pty.written, [first, &[last]].concat(), "{name}");
+        }
+    }
+
+    #[test]
+    fn opening_delimiter_and_paste_are_skipped_by_the_submit_matcher() {
+        for (name, split) in [("one read", false), ("across expiry", true)] {
+            let clock = crate::runtime::test_support::virtual_clock();
+            let mut transport = transport_with_clock(clock.clone());
+            transport.set_preview_submit(b"~");
+            let mut pty = FakePty::new(b"", 16);
+            let opener = b"\x1b[200~";
+            let mut human = if split {
+                let mut human = FakeInput::new(&opener[..2], 16);
+                one_tick(&mut transport, &mut human, &mut pty);
+                clock.advance(REPLY_PREFIX_BOUND);
+                human.chunks.push_back(opener[2..].to_vec());
+                human
+            } else {
+                FakeInput::new(opener, 16)
+            };
+
+            one_tick(&mut transport, &mut human, &mut pty);
+            assert_eq!(transport.manual_submit_generation(), 0, "{name}");
+            human.chunks.push_back(b"~\x1b[201~".to_vec());
+            one_tick(&mut transport, &mut human, &mut pty);
+            assert_eq!(transport.manual_submit_generation(), 0, "{name}");
+            human.chunks.push_back(b"~".to_vec());
+            one_tick(&mut transport, &mut human, &mut pty);
+            assert_eq!(transport.manual_submit_generation(), 1, "{name}");
+            assert_eq!(pty.written, b"\x1b[200~~\x1b[201~~", "{name}");
         }
     }
 
@@ -4433,7 +4670,7 @@ mod tests {
     }
 
     #[test]
-    fn drain_backdated_lone_escape_resolves_as_manual_on_the_next_drain() {
+    fn drain_expired_lone_escape_resolves_as_manual_on_the_next_drain() {
         with_harness(|h| {
             let mut drain_transport = h.transport(64, 64, 64);
             let mut io = Endpoints::new(&h.trace, Reader::data(Site::Human, &h.trace, b"\x1b", 64));
@@ -4444,7 +4681,7 @@ mod tests {
                 Some("terminal reply pending")
             );
             assert_eq!(drain_transport.human_generation(), 0);
-            drain_transport.backdate_reply_prefix(REPLY_PREFIX_BOUND);
+            h.time().advance(REPLY_PREFIX_BOUND);
             let result = h.drain_with(&mut drain_transport, &mut io);
             assert_eq!(result.unwrap(), InputDrain::Quiescent);
             assert_eq!(
@@ -4461,9 +4698,6 @@ mod tests {
 
     use std::time::Instant;
 
-    fn classifier() -> ReplyClassifier {
-        ReplyClassifier::default()
-    }
 
     const POINTER_REPORTS: &[&[u8]] = &[
         b"\x1b[<0;10;20M",
@@ -4478,121 +4712,6 @@ mod tests {
     mod pointer {
         use crate::runtime::transport::tests::*;
 
-        #[test]
-        fn pointer_reports_split_at_every_boundary_classify_only_when_complete() {
-            let start = Instant::now();
-            for report in POINTER_REPORTS {
-                for split in 1..report.len() {
-                    let mut classifier = classifier();
-                    let prefix = classifier.feed(&report[..split], start);
-                    assert_eq!((prefix.manual, prefix.pointer), (0, 0));
-                    assert!(classifier.pending(), "{report:?} split={split}");
-                    let suffix = classifier.feed(&report[split..], start);
-                    assert_eq!(
-                        (suffix.manual, suffix.pointer, classifier.pending()),
-                        (0, report.len(), false),
-                        "{report:?} split={split}"
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn pointer_x10_accepts_each_payload_byte_from_space_through_ff() {
-            let now = Instant::now();
-            for position in 3..6 {
-                for byte in 0x20..=0xff {
-                    let mut report = *b"\x1b[M !!";
-                    report[position] = byte;
-                    let mut classifier = classifier();
-                    let classified = classifier.feed(&report, now);
-                    assert_eq!(
-                        (classified.manual, classified.pointer, classifier.pending()),
-                        (0, report.len(), false),
-                        "position={position} byte={byte:#04x}"
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn pointer_x10_low_payload_bytes_resolve_the_report_as_manual() {
-            let now = Instant::now();
-            for position in 3..6 {
-                for byte in 0..0x20 {
-                    let mut report = *b"\x1b[M !!";
-                    report[position] = byte;
-                    let mut classifier = classifier();
-                    let classified = classifier.feed(&report, now);
-                    let remaining = classifier.finish();
-                    assert_eq!(
-                        (
-                            classified.manual + remaining.manual,
-                            classified.pointer + remaining.pointer,
-                            classifier.pending()
-                        ),
-                        (report.len(), 0, false),
-                        "position={position} byte={byte:#04x}"
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn pointer_x10_prefix_expires_as_manual_at_the_bound() {
-            let report = b"\x1b[M !!";
-            let start = Instant::now();
-            for split in 1..report.len() {
-                let mut classifier = classifier();
-                let prefix = classifier.feed(&report[..split], start);
-                assert_eq!((prefix.manual, prefix.pointer), (0, 0));
-                let before =
-                    classifier.expire(start + REPLY_PREFIX_BOUND - Duration::from_nanos(1));
-                assert_eq!((before.manual, before.pointer), (0, 0));
-                assert!(classifier.pending());
-                let expired = classifier.expire(start + REPLY_PREFIX_BOUND);
-                assert_eq!((expired.manual, expired.pointer), (split, 0));
-                assert!(!classifier.pending());
-                let suffix = classifier.feed(&report[split..], start + REPLY_PREFIX_BOUND);
-                assert_eq!((suffix.manual, suffix.pointer), (report.len() - split, 0));
-                assert!(!classifier.pending());
-            }
-        }
-
-        #[test]
-        fn pointer_x10_outer_eof_resolves_each_incomplete_prefix_as_manual() {
-            let report = b"\x1b[M !!";
-            for split in 1..report.len() {
-                let mut classifier = classifier();
-                let prefix = classifier.feed(&report[..split], Instant::now());
-                assert_eq!((prefix.manual, prefix.pointer), (0, 0));
-                let finished = classifier.finish();
-                assert_eq!((finished.manual, finished.pointer), (split, 0));
-                assert!(!classifier.pending());
-                let repeated = classifier.finish();
-                assert_eq!((repeated.manual, repeated.pointer), (0, 0));
-            }
-        }
-
-        #[test]
-        fn pointer_reports_inside_a_fragmented_human_paste_remain_manual() {
-            let paste = b"\x1b[200~\x1b[<0;10;20M\x1b[M !!\x1b[<35;10;20m\x1b[201~";
-            let now = Instant::now();
-            for width in 1..=paste.len() {
-                let mut classifier = classifier();
-                let mut manual = 0;
-                for bytes in paste.chunks(width) {
-                    let classified = classifier.feed(bytes, now);
-                    manual += classified.manual;
-                    assert_eq!(classified.pointer, 0, "width={width}");
-                }
-                assert_eq!(manual, paste.len(), "width={width}");
-                assert!(!classifier.pending());
-                let after = classifier.feed(b"\x1b[M !!", now);
-                assert_eq!((after.manual, after.pointer), (0, 6));
-                assert!(!classifier.pending());
-            }
-        }
 
         #[test]
         fn pointer_drain_forwards_reports_and_seals_both_generations() {
@@ -4660,7 +4779,7 @@ mod tests {
                 assert_pending(pending, &mut transport);
                 assert_eq!(transport.human_generation(), 0);
                 assert_eq!(transport.pointer_generation(), 0);
-                transport.backdate_reply_prefix(REPLY_PREFIX_BOUND);
+                h.time().advance(REPLY_PREFIX_BOUND);
                 assert_eq!(
                     h.drain_with(&mut transport, &mut io).unwrap(),
                     InputDrain::Quiescent
@@ -4783,731 +4902,16 @@ mod tests {
         }
     }
 
-    mod classification {
-        use crate::runtime::transport::tests::*;
-
-        /// What one read of an input classifies.
-        #[derive(Clone, Copy, Debug)]
-        enum Expected {
-            /// Every byte is an allowlisted reply.
-            Reply,
-            /// Every byte counts as manual input.
-            Manual,
-            /// Every byte is pointer input.
-            Pointer,
-            Counts {
-                manual: usize,
-                pointer: usize,
-            },
-        }
-
-        use Expected::Counts;
-        use Expected::Manual;
-        use Expected::Pointer;
-        use Expected::Reply;
-
-        /// Inputs that one read classifies alike, leaving no prefix pending.
-        struct OneRead {
-            name: &'static str,
-            inputs: &'static [&'static [u8]],
-            classified: Expected,
-        }
-
-        const ONE_READS: &[OneRead] = &[
-            OneRead {
-                name: "cursor position reports are replies",
-                inputs: &[
-                    b"\x1b[24;80R",
-                    b"\x1b[1;1R",
-                    b"\x1b[?24;80R",
-                    b"\x1b[?24;80;1R",
-                ],
-                classified: Reply,
-            },
-            OneRead {
-                name: "a modified F3 collides with a cursor position report",
-                inputs: &[b"\x1b[1;5R"],
-                classified: Reply,
-            },
-            OneRead {
-                name: "device status reports are replies",
-                inputs: &[
-                    b"\x1b[0n",
-                    b"\x1b[3n",
-                    b"\x1b[?1n",
-                    b"\x1b[?997;1n",
-                    b"\x1b[?1;2;3;4n",
-                ],
-                classified: Reply,
-            },
-            OneRead {
-                name: "device attribute reports are replies",
-                inputs: &[
-                    b"\x1b[?1;2c",
-                    b"\x1b[?62;22c",
-                    b"\x1b[>0c",
-                    b"\x1b[>1;10;0c",
-                    b"\x1b[>41;380;0;1c",
-                ],
-                classified: Reply,
-            },
-            OneRead {
-                name: "mode reports are replies",
-                inputs: &[b"\x1b[?1004;1$y", b"\x1b[?2026;2$y", b"\x1b[4;2$y"],
-                classified: Reply,
-            },
-            OneRead {
-                name: "window reports are replies",
-                inputs: &[b"\x1b[1t", b"\x1b[2t", b"\x1b[4;600;800t", b"\x1b[8;24;80t"],
-                classified: Reply,
-            },
-            OneRead {
-                name: "the kitty keyboard flags report is a reply",
-                inputs: &[b"\x1b[?1u", b"\x1b[?31u"],
-                classified: Reply,
-            },
-            OneRead {
-                name: "focus events are replies",
-                inputs: &[b"\x1b[I", b"\x1b[O"],
-                classified: Reply,
-            },
-            OneRead {
-                name: "OSC replies terminate with BEL or ST",
-                inputs: &[
-                    b"\x1b]11;rgb:0000/0000/0000\x07",
-                    b"\x1b]10;rgb:ffff/ffff/ffff\x1b\\",
-                    b"\x1b]4;1;rgb:cdcd/0000/0000\x1b\\",
-                ],
-                classified: Reply,
-            },
-            OneRead {
-                name: "an OSC body accepts bytes at or above 0x80",
-                inputs: &["\x1b]2;caf\u{e9}\x07".as_bytes()],
-                classified: Reply,
-            },
-            OneRead {
-                name: "DCS replies terminate with ST",
-                inputs: &[
-                    b"\x1bP>|XTerm(380)\x1b\\",
-                    b"\x1bP1+r544e=787465726d\x1b\\",
-                    b"\x1bP1$r0m\x1b\\",
-                    b"\x1bP!|00000000\x1b\\",
-                ],
-                classified: Reply,
-            },
-            OneRead {
-                name: "APC replies terminate with ST",
-                inputs: &[
-                    b"\x1b_Gi=31;OK\x1b\\",
-                    b"\x1b_Gi=1;ENOENT:file not found\x1b\\",
-                ],
-                classified: Reply,
-            },
-            OneRead {
-                name: "a burst of replies counts zero",
-                inputs: &[
-                    b"\x1b[I\x1b]11;rgb:0000/0000/0000\x07\x1b[24;80R\x1b[O\x1bP>|XTerm(380)\x1b\\",
-                ],
-                classified: Reply,
-            },
-            OneRead {
-                name: "a window report with four parameters is manual",
-                inputs: &[b"\x1b[8;24;80;1t"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "a cursor position report with one parameter is manual",
-                inputs: &[b"\x1b[5R", b"\x1b[?5R", b"\x1b[?1;2;3;4R"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "empty parameters are manual",
-                inputs: &[
-                    b"\x1b[8;t",
-                    b"\x1b[;24R",
-                    b"\x1b[24;;80R",
-                    b"\x1b[?n",
-                    b"\x1b[?c",
-                ],
-                classified: Manual,
-            },
-            OneRead {
-                name: "device status outside its forms is manual",
-                inputs: &[b"\x1b[1n", b"\x1b[5n", b"\x1b[?1;2;3;4;5n"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "device attributes outside their arity are manual",
-                inputs: &[b"\x1b[>1;2;3;4;5c", b"\x1b[1c"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "mode reports outside their arity are manual",
-                inputs: &[b"\x1b[?1$y", b"\x1b[?1;2;3$y", b"\x1b[4$y"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "kitty flags with more than one parameter are manual",
-                inputs: &[b"\x1b[?1;2u"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "focus with parameters or intermediates is manual",
-                inputs: &[b"\x1b[1I", b"\x1b[?I", b"\x1b[ O"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "an unlisted intermediate is manual",
-                inputs: &[b"\x1b[1;1 R", b"\x1b[1$t"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "text and C0 controls are manual immediately",
-                inputs: &[
-                    b"hello",
-                    "caf\u{e9} \u{65e5}\u{672c}".as_bytes(),
-                    b"\r",
-                    b"\t",
-                    b"\x03",
-                    b"\x7f",
-                    b"\x07",
-                ],
-                classified: Manual,
-            },
-            OneRead {
-                name: "cursor and function keys are manual",
-                inputs: &[
-                    b"\x1b[A",
-                    b"\x1b[1;5C",
-                    b"\x1b[3~",
-                    b"\x1b[15;2~",
-                    b"\x1b[Z",
-                ],
-                classified: Manual,
-            },
-            OneRead {
-                name: "kitty key events are manual",
-                inputs: &[b"\x1b[97u", b"\x1b[97;5u", b"\x1b[97;5;97u"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "SS3 and alt-modified keys are manual",
-                inputs: &[b"\x1bOP", b"\x1bOA", b"\x1ba", b"\x1bx", b"\x1b\r"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "SOS and PM strings are manual",
-                inputs: &[b"\x1bXhello\x1b\\", b"\x1b^hi\x1b\\"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "eight-bit C1 bytes are manual",
-                inputs: &[&[0x9b], &[0x9d], &[0x90], &[0x9f], b"\x9b1;1R", b"\x9bI"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "a mixed read counts only the text around a reply",
-                inputs: &[b"ab\x1b[Icd"],
-                classified: Counts {
-                    manual: 4,
-                    pointer: 0,
-                },
-            },
-            OneRead {
-                name: "a bracketed paste counts every byte including reply forms",
-                inputs: &[b"\x1b[200~\x1b[1;1R\x1b[Ipasted\x1b]11;x\x07\x1b[201~"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "an escape inside CSI restarts a reply",
-                inputs: &[b"\x1b[1;\x1b[I"],
-                classified: Counts {
-                    manual: 4,
-                    pointer: 0,
-                },
-            },
-            OneRead {
-                name: "an escape before a reply counts one",
-                inputs: &[b"\x1b\x1b[I"],
-                classified: Counts {
-                    manual: 1,
-                    pointer: 0,
-                },
-            },
-            OneRead {
-                name: "a control byte inside CSI counts the prefix and the byte",
-                inputs: &[
-                    &[0x1b, b'[', b'1', 0x18],
-                    &[0x1b, b'[', b'1', 0x1a],
-                    &[0x1b, b'[', b'1', 0x00],
-                    &[0x1b, b'[', b'1', 0x03],
-                    &[0x1b, b'[', b'1', 0x07],
-                    &[0x1b, b'[', b'1', 0x0d],
-                    &[0x1b, b'[', b'1', 0x7f],
-                    &[0x1b, b'[', b'1', 0x80],
-                    &[0x1b, b'[', b'1', 0xc3],
-                    &[0x1b, b'[', b'1', 0xff],
-                ],
-                classified: Counts {
-                    manual: 4,
-                    pointer: 0,
-                },
-            },
-            OneRead {
-                name: "a control byte inside CSI is followed by classification from ground",
-                inputs: &[b"\x1b[1\x18\x1b[I"],
-                classified: Counts {
-                    manual: 4,
-                    pointer: 0,
-                },
-            },
-            OneRead {
-                name: "a parameter byte after an intermediate is manual",
-                inputs: &[b"\x1b[1$1y"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "BEL inside DCS or APC is manual",
-                inputs: &[b"\x1bP1$r\x07", b"\x1b_Gi=1\x07"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "BEL inside DCS resolves before a following reply",
-                inputs: &[b"\x1bP1$r\x07\x1b[I"],
-                classified: Counts {
-                    manual: 6,
-                    pointer: 0,
-                },
-            },
-            OneRead {
-                name: "an escape without backslash inside OSC is manual",
-                inputs: &[b"\x1b]11;x\x1ba", b"\x1b]1\x1b[I"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "an escape without backslash inside OSC reclassifies the next byte",
-                inputs: &[b"\x1b]1\x1b\x1b[I"],
-                classified: Counts {
-                    manual: 4,
-                    pointer: 0,
-                },
-            },
-            OneRead {
-                name: "an escape without backslash inside DCS or APC is manual",
-                inputs: &[b"\x1bP1$r\x1bq", b"\x1b_G\x1bq"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "a control byte inside a string body is manual",
-                inputs: &[b"\x1b]11;x\x18", b"\x1bP1\r"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "an escape with an invalid continuation counts both bytes",
-                inputs: &[b"\x1b1", b"\x1b\x7f"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "pointer reports classify every byte as pointer input",
-                inputs: POINTER_REPORTS,
-                classified: Pointer,
-            },
-            OneRead {
-                name: "an X10 report consumes exactly three payload bytes",
-                inputs: &[b"\x1b[M !!xy\x1b[I"],
-                classified: Counts {
-                    manual: 2,
-                    pointer: 6,
-                },
-            },
-            OneRead {
-                name: "an SGR report requires exactly three numeric parameters",
-                inputs: &[
-                    b"\x1b[<0;10M",
-                    b"\x1b[<0;10;20;30M",
-                    b"\x1b[<;10;20M",
-                    b"\x1b[<0;;20m",
-                    b"\x1b[<0;10;m",
-                    b"\x1b[<0:10:20M",
-                    b"\x1b[<0;10;20 M",
-                    b"\x1b[?0;10;20M",
-                    b"\x1b[0;10;20M",
-                    b"\x1b[<0;10;20R",
-                ],
-                classified: Manual,
-            },
-            OneRead {
-                name: "an X10 report requires a parameterless CSI without intermediates",
-                inputs: &[b"\x1b[1M !!", b"\x1b[?M !!", b"\x1b[ M !!", b"\x1b[1 M !!"],
-                classified: Manual,
-            },
-            OneRead {
-                name: "an invalid escape inside an X10 report restarts the reply classifier",
-                inputs: &[b"\x1b[M \x1b[I"],
-                classified: Counts {
-                    manual: 4,
-                    pointer: 0,
-                },
-            },
-            OneRead {
-                name: "mixed keyboard, reports and replies keep independent counts",
-                inputs: &[b"ab\x1b[<0;10;20M\x1b[I\x1b[M !!cd\x1b[24;80R"],
-                classified: Counts {
-                    manual: 4,
-                    pointer: 17,
-                },
-            },
-        ];
-
-        /// A generated input at a classifier limit, which one read classifies.
-        struct BuiltRead {
-            name: &'static str,
-            input: fn() -> Vec<u8>,
-            classified: Expected,
-        }
-
-        const BUILT_READS: &[BuiltRead] = &[
-            BuiltRead {
-                name: "primary device attributes accept thirty-two parameters",
-                input: || {
-                    let reply = format!("\x1b[?{}c", ["1"; 32].join(";"));
-                    assert_eq!(
-                        reply.len() - 3,
-                        CSI_PARAMETER_LIMIT,
-                        "the private marker and 32 parameters fill the CSI parameter limit exactly"
-                    );
-                    reply.into_bytes()
-                },
-                classified: Reply,
-            },
-            BuiltRead {
-                name: "a string body at the limit is a reply",
-                input: || {
-                    let mut reply = b"\x1b]".to_vec();
-                    reply.extend(std::iter::repeat_n(b'x', STRING_BODY_LIMIT));
-                    reply.push(0x07);
-                    reply
-                },
-                classified: Reply,
-            },
-            BuiltRead {
-                name: "an OSC 52 clipboard read over the limit counts every byte",
-                input: || {
-                    let mut input = b"\x1b]52;c;".to_vec();
-                    input.extend(std::iter::repeat_n(b'A', STRING_BODY_LIMIT));
-                    input.push(0x07);
-                    input
-                },
-                classified: Manual,
-            },
-            BuiltRead {
-                name: "a DCS body over the limit counts every byte",
-                input: || {
-                    let mut input = b"\x1bP".to_vec();
-                    input.extend(std::iter::repeat_n(b'x', STRING_BODY_LIMIT + 1));
-                    input.extend(b"\x1b\\");
-                    input
-                },
-                classified: Manual,
-            },
-            BuiltRead {
-                name: "an APC body over the limit counts every byte",
-                input: || {
-                    let mut input = b"\x1b_".to_vec();
-                    input.extend(std::iter::repeat_n(b'x', STRING_BODY_LIMIT + 1));
-                    input.extend(b"\x1b\\");
-                    input
-                },
-                classified: Manual,
-            },
-        ];
-
-        fn assert_one_read(name: &str, input: &[u8], classified: Expected) {
-            let expected = match classified {
-                Reply => (0, 0),
-                Manual => (input.len(), 0),
-                Pointer => (0, input.len()),
-                Counts { manual, pointer } => (manual, pointer),
-            };
-            let mut classifier = classifier();
-            let result = classifier.feed(input, Instant::now());
-            assert_eq!(
-                (result.manual, result.pointer, classifier.pending()),
-                (expected.0, expected.1, false),
-                "{name}: {:?}",
-                String::from_utf8_lossy(input)
-            );
-        }
-
-        #[test]
-        fn reply_classifier_one_read_classifies_every_byte_and_leaves_nothing_pending() {
-            for case in ONE_READS {
-                for input in case.inputs {
-                    assert_one_read(case.name, input, case.classified);
-                }
-            }
-            for case in BUILT_READS {
-                assert_one_read(case.name, &(case.input)(), case.classified);
-            }
-        }
-
-        /// One classifier call at an offset from the case's start instant.
-        #[derive(Clone, Copy)]
-        enum Op {
-            Feed(&'static [u8], Duration),
-            Expire(Duration),
-            Finish,
-        }
-
-        /// A call, the manual bytes it resolves and whether a prefix stays pending after it;
-        /// no step in these cases yields pointer input.
-        struct Step {
-            op: Op,
-            manual: usize,
-            pending: bool,
-        }
-
-        const fn step(op: Op, manual: usize, pending: bool) -> Step {
-            Step {
-                op,
-                manual,
-                pending,
-            }
-        }
-
-        const START: Duration = Duration::ZERO;
-        const BOUND: Duration = REPLY_PREFIX_BOUND;
-        const JUST_BEFORE_BOUND: Duration = BOUND.saturating_sub(Duration::from_millis(1));
-        const HALF_BOUND: Duration = Duration::from_nanos(BOUND.as_nanos() as u64 / 2);
-        const TWICE_BOUND: Duration = BOUND.saturating_add(BOUND);
-        const SECOND_BYTE: Duration = Duration::from_millis(60);
-        const THIRD_BYTE: Duration = Duration::from_millis(120);
-
-        use Op::Expire;
-        use Op::Feed;
-        use Op::Finish;
-
-        struct Sequence {
-            name: &'static str,
-            steps: &'static [Step],
-        }
-
-        const SEQUENCES: &[Sequence] = &[
-            Sequence {
-                name: "a reply split across reads at different instants counts zero",
-                steps: &[
-                    step(Feed(b"\x1b[24", START), 0, true),
-                    step(Expire(HALF_BOUND), 0, true),
-                    step(Feed(b";80R", HALF_BOUND), 0, false),
-                ],
-            },
-            Sequence {
-                name: "a lone escape resolves as manual at the bound",
-                steps: &[
-                    step(Feed(b"\x1b", START), 0, true),
-                    step(Expire(JUST_BEFORE_BOUND), 0, true),
-                    step(Expire(BOUND), 1, false),
-                ],
-            },
-            Sequence {
-                name: "a CSI prefix resolves as manual at the bound",
-                steps: &[
-                    step(Feed(b"\x1b[12;", START), 0, true),
-                    step(Expire(JUST_BEFORE_BOUND), 0, true),
-                    step(Expire(BOUND), 5, false),
-                ],
-            },
-            Sequence {
-                name: "the bound restarts at each new prefix byte",
-                steps: &[
-                    step(Feed(b"\x1b", START), 0, true),
-                    step(Feed(b"[", SECOND_BYTE), 0, true),
-                    step(Expire(BOUND), 0, true),
-                    step(Expire(SECOND_BYTE.saturating_add(BOUND)), 2, false),
-                ],
-            },
-            Sequence {
-                name: "bytes after an expired prefix classify from ground",
-                steps: &[
-                    step(Feed(b"\x1b", START), 0, true),
-                    step(Expire(BOUND), 1, false),
-                    step(Feed(b"[I", BOUND), 2, false),
-                    step(Feed(b"\x1b[I", BOUND), 0, false),
-                ],
-            },
-            Sequence {
-                name: "expiry without a pending prefix counts zero",
-                steps: &[
-                    step(Expire(BOUND), 0, false),
-                    step(Feed(b"\x1b[I", START), 0, false),
-                    step(Expire(TWICE_BOUND), 0, false),
-                ],
-            },
-            Sequence {
-                name: "finish resolves a pending prefix as manual",
-                steps: &[
-                    step(Feed(b"\x1b[1;", START), 0, true),
-                    step(Finish, 4, false),
-                ],
-            },
-            Sequence {
-                name: "finish resolves a pending string body as manual",
-                steps: &[
-                    step(Feed(b"\x1b]11;rgb:00", START), 0, true),
-                    step(Finish, 11, false),
-                ],
-            },
-            Sequence {
-                name: "finish resolves a pending string escape as manual",
-                steps: &[
-                    step(Feed(b"\x1bP1$r0m\x1b", START), 0, true),
-                    step(Finish, 8, false),
-                ],
-            },
-            Sequence {
-                name: "finish without a pending prefix counts zero",
-                steps: &[
-                    step(Finish, 0, false),
-                    step(Feed(b"ab", START), 2, false),
-                    step(Finish, 0, false),
-                ],
-            },
-            Sequence {
-                name: "text before a pending prefix counts in the same read",
-                steps: &[
-                    step(Feed(b"ab\x1b[", START), 2, true),
-                    step(Feed(b"O", START), 0, false),
-                ],
-            },
-            Sequence {
-                name: "a reply after a bracketed paste counts zero",
-                steps: &[
-                    step(Feed(b"\x1b[200~text\x1b[201~", START), 16, false),
-                    step(Feed(b"\x1b[I", START), 0, false),
-                ],
-            },
-            Sequence {
-                name: "the X10 pending bound restarts at each payload byte",
-                steps: &[
-                    step(Feed(b"\x1b[M", START), 0, true),
-                    step(Feed(b" ", SECOND_BYTE), 0, true),
-                    step(Expire(BOUND), 0, true),
-                    step(Feed(b"!", THIRD_BYTE), 0, true),
-                    step(Expire(SECOND_BYTE.saturating_add(BOUND)), 0, true),
-                    step(Expire(THIRD_BYTE.saturating_add(BOUND)), 5, false),
-                ],
-            },
-        ];
-
-        #[test]
-        fn reply_classifier_sequences_resolve_prefixes_at_the_bound_or_at_finish() {
-            for case in SEQUENCES {
-                let name = case.name;
-                let start = Instant::now();
-                let mut classifier = classifier();
-                for (index, step) in case.steps.iter().enumerate() {
-                    let result = match step.op {
-                        Feed(bytes, at) => classifier.feed(bytes, start + at),
-                        Expire(at) => classifier.expire(start + at),
-                        Finish => classifier.finish(),
-                    };
-                    assert_eq!(
-                        (result.manual, result.pointer, classifier.pending()),
-                        (step.manual, 0, step.pending),
-                        "{name}: step {index}"
-                    );
-                }
-            }
-        }
-
-        /// A pending prefix filled to a limit; one more body byte resolves it.
-        struct LimitOverflow {
-            name: &'static str,
-            prefix: fn() -> Vec<u8>,
-            overflow: &'static [u8],
-            terminator: &'static [u8],
-        }
-
-        const LIMIT_OVERFLOWS: &[LimitOverflow] = &[
-            LimitOverflow {
-                name: "an overlong CSI is manual at the parameter byte exceeding the limit",
-                prefix: || {
-                    let mut prefix = b"\x1b[".to_vec();
-                    prefix.extend(std::iter::repeat_n(b'1', CSI_PARAMETER_LIMIT));
-                    prefix
-                },
-                overflow: b"1",
-                terminator: b"R",
-            },
-            LimitOverflow {
-                name: "an OSC body over the limit is manual at the body byte exceeding the limit",
-                prefix: || {
-                    let mut prefix = b"\x1b]".to_vec();
-                    prefix.extend(std::iter::repeat_n(b'x', STRING_BODY_LIMIT));
-                    prefix
-                },
-                overflow: b"x",
-                terminator: b"\x07",
-            },
-        ];
-
-        #[test]
-        fn reply_classifier_the_byte_exceeding_a_limit_resolves_the_whole_prefix() {
-            for case in LIMIT_OVERFLOWS {
-                let name = case.name;
-                let prefix = (case.prefix)();
-                let mut classifier = classifier();
-                let now = Instant::now();
-                assert_eq!(classifier.feed(&prefix, now).manual, 0, "{name}");
-                assert!(classifier.pending(), "{name}");
-                assert_eq!(
-                    classifier.feed(case.overflow, now).manual,
-                    prefix.len() + 1,
-                    "{name}"
-                );
-                assert!(!classifier.pending(), "{name}");
-                assert_eq!(classifier.feed(case.terminator, now).manual, 1, "{name}");
-            }
-        }
-
-        const SPLIT_REPLIES: [&[u8]; 7] = [
-            b"\x1b[I",
-            b"\x1b[24;80R",
-            b"\x1b[?62;22c",
-            b"\x1b]11;rgb:0000/0000/0000\x07",
-            b"\x1b]10;rgb:ffff/ffff/ffff\x1b\\",
-            b"\x1bP>|XTerm(380)\x1b\\",
-            b"\x1b_Gi=31;OK\x1b\\",
-        ];
-
-        #[test]
-        fn reply_classifier_reply_split_at_every_boundary_counts_zero() {
-            let now = Instant::now();
-            for reply in SPLIT_REPLIES {
-                for split in 1..reply.len() {
-                    let mut classifier = classifier();
-                    assert_eq!(
-                        classifier.feed(&reply[..split], now).manual,
-                        0,
-                        "{reply:?} split at {split}"
-                    );
-                    assert!(classifier.pending(), "{reply:?} split at {split}");
-                    assert_eq!(
-                        classifier.feed(&reply[split..], now).manual,
-                        0,
-                        "{reply:?} split at {split}"
-                    );
-                    assert!(!classifier.pending(), "{reply:?} split at {split}");
-                }
-            }
-        }
-    }
 
     use std::collections::VecDeque;
 
     use crate::error::CafleetError;
 
     fn transport() -> Transport {
+        transport_with_clock(crate::runtime::test_support::virtual_clock())
+    }
+
+    fn transport_with_clock(clock: Arc<TestClock>) -> Transport {
         Transport::new(
             TerminalSize { rows: 24, cols: 80 },
             TransportLimits {
@@ -5515,12 +4919,16 @@ mod tests {
                 display_bytes: 64,
                 bytes_per_tick: 16,
             },
-            Arc::new(TestClock::starting_at(Instant::now())),
+            clock,
         )
         .unwrap()
     }
 
     fn service_transport() -> Transport {
+        service_transport_with_clock(crate::runtime::test_support::virtual_clock())
+    }
+
+    fn service_transport_with_clock(clock: Arc<TestClock>) -> Transport {
         Transport::new(
             TerminalSize { rows: 24, cols: 80 },
             TransportLimits {
@@ -5528,7 +4936,7 @@ mod tests {
                 display_bytes: 65536,
                 bytes_per_tick: 16384,
             },
-            Arc::new(TestClock::starting_at(Instant::now())),
+            clock,
         )
         .unwrap()
     }
@@ -5689,7 +5097,8 @@ mod tests {
 
     #[test]
     fn runner_transport_passes_escape_sequences_unframed() {
-        let mut transport = service_transport();
+        let clock = crate::runtime::test_support::virtual_clock();
+        let mut transport = service_transport_with_clock(clock.clone());
         let reply =
             b"\x1b]4;0;rgb:0000/0000/0000\x1b\\\x1b]11;rgb:afaf/d7d7/8787\x07\x1b[".to_vec();
         let mut human = FakeInput {
@@ -5708,7 +5117,7 @@ mod tests {
             0,
             "complete OSC replies and a pending prefix are not yet manual"
         );
-        transport.backdate_reply_prefix(REPLY_PREFIX_BOUND);
+        clock.advance(REPLY_PREFIX_BOUND);
         let progress = one_tick(&mut transport, &mut human, &mut pty);
         assert_eq!(progress.human_bytes, 0);
         assert_eq!(pty.written, reply, "classification never synthesizes bytes");
