@@ -475,6 +475,7 @@ mod tests {
             stalled.read(&mut [0]).unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
         );
+        stalled.set_nonblocking(false).unwrap();
         clock.set_elapsed(Duration::from_millis(101));
         endpoint.service(clock.now(), &delivery);
         assert_eq!(stalled.read(&mut [0]).unwrap(), 0);
