@@ -55,6 +55,11 @@ impl CodingAgent {
         }
     }
 
+    pub(crate) fn permission_opening_matches_live(self, opening: &str, live: &str) -> bool {
+        opening == live
+            || (self == Self::Opencode && opencode::equivalent_permission_layouts(opening, live))
+    }
+
     pub(crate) fn config_variable(self) -> &'static str {
         match self {
             Self::Claude => "CLAUDE_CONFIG_DIR",

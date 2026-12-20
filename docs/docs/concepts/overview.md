@@ -13,7 +13,7 @@ CAFleet coordinates independent coding-agent sessions in tmux or herdr through d
 | window | A tmux window or herdr tab holding fleet panes, named at creation `cafleet-<fleet_id>-<ordinal>` with ordinal `0` for the Director | [Pane layout](members.md#pane-layout) |
 | broker | The CLI's synchronous SQLite data-access layer | [Storage](storage.md) |
 | message | One point-to-point delivery, whose original body remains readable by ID after delivery | [Output and formatting](https://github.com/himkt/cafleet/blob/main/SPEC.md#64-output--formatting) |
-| Message preview | The recipient's PTY displays the rendered body or a command to fetch it by ID | [Pane size](members.md#pane-size) |
+| Message preview | The recipient's PTY displays the complete body or numbered parts | [Pane size](members.md#pane-size) |
 | Director delivery | The bound Director's PTY receives previews while the editor is available | [Director sessions](director.md) |
 | runner | The owned PTY observer and input arbiter for a member run | [Member permission events](members.md#member-permission-events) |
 | runtime event | A durable typed terminal/lifecycle observation linked to the Director’s inbox | [Member runtime](https://github.com/himkt/cafleet/blob/main/SPEC.md#69-member-pty-runtime) |

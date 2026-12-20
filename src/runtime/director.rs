@@ -1,6 +1,6 @@
 use super::director_session::{Binding, Sample, Session, launch_ancestry};
 use super::marker::Marker;
-use super::preview::{Delivery, MessagePty, Preview, PreviewSchedule};
+use super::preview::{Continuation, Delivery, MessagePty, Preview, PreviewSchedule};
 use super::service::SignalGuards;
 use super::*;
 use crate::coding_agent::detector::ComposerSource;
@@ -9,7 +9,6 @@ use crate::coding_agent::{CodingAgent, ComposerOperation, Detector};
 use crate::config::Settings;
 use crate::db::invocation_connection;
 use crate::multiplexer::caller;
-use crate::pane_lock::PaneLock;
 use crate::time::{Clock, Deadline, SystemClock};
 use cafleet_terminal::attached::{self, AttachedTerminal};
 use rusqlite::Connection;
@@ -455,7 +454,7 @@ impl Director {
         if io.terminate.load(Ordering::Acquire) {
             self.marker.reset_quiet();
         }
-        let staged = self.marker.message_id();
+        let staged = self.marker.occupied_part();
         let due = self.preview_schedule.due(now, staged.is_some());
         if due.inbox {
             self.binding_available = false;
@@ -465,7 +464,7 @@ impl Director {
             self.binding_available = true;
             if binding != self.binding {
                 self.binding = binding;
-                self.marker.cancel();
+                self.marker.lose_owner();
                 self.last_error = None;
             }
         }
@@ -474,7 +473,7 @@ impl Director {
         };
         if due.draft || (due.inbox && staged.is_none()) {
             let result = self.drive(io, conn, &binding, now, due.inbox || due.draft);
-            if self.marker.message_id() != staged {
+            if self.marker.occupied_part() != staged {
                 self.preview_schedule.released();
             }
             result?;
@@ -523,12 +522,6 @@ impl Director {
         now: Instant,
         allow_stage: bool,
     ) -> Result<()> {
-        let Some(pane) = PaneLock::try_acquire(&self.settings.database_url, &binding.placement)?
-        else {
-            self.marker.reset_quiet();
-            self.reason = "pane_busy";
-            return Ok(());
-        };
         let deadline = now + Duration::from_millis(200);
         io.drain(deadline)?;
         let preview = Preview::inspect(
@@ -545,12 +538,16 @@ impl Director {
         let terminate = &io.terminate;
         let resize = &io.resize;
         let mut binding_lost = false;
-        let (mut input, _) = io.terminal.endpoints()?;
+        let (mut input, mut output) = io.terminal.endpoints()?;
+        let observer = &mut io.observer;
+        let source = ComposerSource::Director(self.pty_capability);
         let report = Delivery {
             recipient: binding.director_id,
+            pane: Some((&self.settings.database_url, &binding.placement)),
             marker: &mut self.marker,
             plan: &plan,
             framing: self.pty_capability.literal_framing(),
+            allow_enter: true,
             allow_stage,
             deadline,
             resize_pending: &|| resize.load(Ordering::Acquire),
@@ -570,15 +567,25 @@ impl Director {
                 Ok(!binding_lost)
             },
             || terminate.load(Ordering::Acquire),
+            |io, deadline, previous_seq| {
+                let drain = io.transport.quiesce_for_preview_continuation(
+                    io.outer,
+                    io.pty,
+                    &mut output,
+                    observer,
+                    deadline,
+                )?;
+                Continuation::observe(drain, &self.detector, source, io.transport, previous_seq)
+            },
         );
         if binding_lost {
-            self.marker.cancel();
+            self.marker.lose_owner();
             self.binding_available = false;
         }
         let report = report?;
-        pane.release()?;
         self.reason = match report.reason {
             "ready" | "composer_busy" if self.marker.busy() => "waiting_for_clear",
+            "planning" => "ready",
             reason => reason,
         };
         if let Some((id, diagnostic)) = report.diagnostic {
@@ -731,6 +738,27 @@ mod tests {
                 assert_eq!(fixture.read(&next), next, "{name}");
             });
         }
+    }
+
+    #[test]
+    fn director_publishes_a_ready_sample_while_a_large_message_is_still_planning() {
+        with_delivery(|fixture, director| {
+            let body = "word ".repeat(14_000);
+            let message = fixture.send(&body);
+            fixture.step(director, Some(""), 0).unwrap();
+
+            assert!(fixture.io.pty.written.is_empty());
+            assert_eq!(fixture.read(&message), message);
+            let (state, reason, message_id, observed): (Option<String>, Option<String>, Option<i64>, bool) = fixture.conn.query_row(
+                "SELECT delivery_state, reason, message_id, observed_at IS NOT NULL FROM director_sessions",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            ).unwrap();
+            assert_eq!(
+                (state.as_deref(), reason.as_deref(), message_id, observed),
+                (Some("ready"), Some("ready"), None, true)
+            );
+        });
     }
 
     #[test]
@@ -1552,63 +1580,153 @@ mod tests {
     }
 
     #[test]
-    fn director_commits_a_short_write_before_paste_cleanup() {
-        use crate::broker::MessageStatus::Uncertain;
+    fn director_resumes_short_writes_with_fresh_readiness_at_the_exact_offset() {
+        use crate::broker::MessageStatus::Sent;
+        use std::io::ErrorKind;
 
-        for (name, limit, fail_close) in [
-            ("split opener", 2, false),
-            ("open paste", 14, false),
-            ("failed close", 14, true),
-        ] {
-            with_delivery(|fixture, director| {
-                let message = fixture.send("recover this intact");
-                let literal = fixture.literal(&message, "body: recover this intact");
-                let framed = format!("\x1b[200~{literal}\x1b[201~");
-                fixture.io.pty.max_write = limit;
-                fixture.io.pty.zero_after = fail_close.then_some(limit);
-                let result = fixture.step(director, Some(""), 0);
-                if limit < 6 || fail_close {
-                    assert!(result.is_err(), "{name}");
-                    assert_eq!(fixture.io.pty.written, framed.as_bytes()[..limit], "{name}");
-                } else {
-                    result.unwrap();
-                    let expected = [&framed.as_bytes()[..limit], b"\x1b[201~"].concat();
-                    assert_eq!(fixture.io.pty.written, expected, "{name}");
-                    fixture.step(director, None, 2000).unwrap();
-                    assert_eq!(fixture.io.pty.written, expected, "{name}");
-                }
-                let recovery = fixture.read(&message);
-                assert_eq!(recovery.status, Uncertain, "{name}");
-                assert_eq!(recovery.text, message.text, "{name}");
-                assert!(
-                    broker::messaging::oldest_queued_message(&fixture.conn, fixture.to)
-                        .unwrap()
-                        .is_none(),
-                    "{name}"
-                );
-            });
-        }
+        with_delivery(|fixture, director| {
+            let message = fixture.send("recover 🦀 intact");
+            let next = fixture.send("follows the continued literal");
+            let literal = fixture.literal(&message, "body: recover 🦀 intact");
+            let framed = format!("\x1b[200~{literal}\x1b[201~");
+            let inside_scalar = framed.find('🦀').unwrap() + 1;
+            let inside_close = framed.len() - 2;
+            fixture.io.pty.write_steps.extend([
+                Ok(2),
+                Ok(4),
+                Ok(inside_scalar - 6),
+                Err(ErrorKind::WouldBlock.into()),
+                Err(ErrorKind::Interrupted.into()),
+                Ok(0),
+                Ok(inside_close - inside_scalar),
+                Ok(2),
+            ]);
+            fixture.step(director, Some(""), 0).unwrap();
+            assert_eq!(fixture.io.pty.written, framed.as_bytes());
+            let offsets = [
+                0,
+                2,
+                6,
+                inside_scalar,
+                inside_scalar,
+                inside_scalar,
+                inside_scalar,
+                inside_close,
+            ];
+            let offers = offsets.map(|offset| &framed.as_bytes()[offset..]);
+            assert_eq!(fixture.io.pty.offers, offers);
+            let reads = &fixture.io.pty.scripted_offer_reads;
+            let waits = &fixture.io.pty.writable_waits;
+            assert_eq!(waits.len(), 3);
+            for (i, &(deadline, read_count)) in waits.iter().enumerate() {
+                assert_eq!(deadline, waits[0].0);
+                assert!(reads[i + 3] <= read_count && read_count < reads[i + 4]);
+            }
+            assert_eq!(fixture.read(&message).status, Sent);
+            assert_eq!(fixture.read(&next), next);
+            fixture.step(director, Some(&literal), 50).unwrap();
+            let submitted = format!("{framed}\r");
+            assert_eq!(fixture.io.pty.written, submitted.as_bytes());
+            fixture.step(director, Some(""), 50).unwrap();
+            let next_literal = fixture.literal(&next, "body: follows the continued literal");
+            assert_eq!(
+                fixture.io.pty.written,
+                format!("{submitted}\x1b[200~{next_literal}\x1b[201~").as_bytes()
+            );
+            assert_eq!(fixture.read(&next).status, Sent);
+        });
     }
 
     #[test]
-    fn director_uses_the_fetch_form_for_an_oversized_body() {
-        use crate::broker::MessageStatus::Sent;
+    fn director_closes_an_interrupted_paste_before_forwarding_late_manual_input() {
+        use crate::broker::MessageStatus::Uncertain;
+        use std::cell::Cell;
 
         with_delivery(|fixture, director| {
-            let body = format!("{}\nend\x1b", "日本語 ".repeat(2000));
-            let message = fixture.send(&body);
-            let literal = fixture.literal(
-                &message,
-                &format!("fetch: cafleet message show {} --json", message.message_id),
-            );
+            let message = fixture.send("interrupted by the operator");
+            let literal = fixture.literal(&message, "body: interrupted by the operator");
+            let frame = format!("\x1b[200~{literal}\x1b[201~");
+            let accepted = 20;
+            let manual = b"manual input";
+            let ready = Rc::new(Cell::new(false));
+            fixture.io.terminal.0.read_gate = Some(ready.clone());
+            fixture.io.terminal.0.chunks.push_back(manual.to_vec());
+            fixture.io.pty.after_next_write = Some(Box::new(move || ready.set(true)));
+            fixture.io.pty.max_write = accepted;
+
             fixture.step(director, Some(""), 0).unwrap();
+            let closed = [&frame.as_bytes()[..accepted], b"\x1b[201~"].concat();
+            assert!(fixture.io.pty.written.starts_with(&closed));
+            assert_eq!(fixture.read(&message).status, Uncertain);
+
+            fixture.step(director, None, 50).unwrap();
+            fixture.step(director, Some(&literal), 600_001).unwrap();
+            assert_eq!(fixture.io.pty.written, [closed.as_slice(), manual].concat());
+        });
+    }
+
+    #[test]
+    fn director_waits_for_an_unchanged_continuation_part_to_fit_after_shrinkage() {
+        use crate::broker::MessageStatus::{Queued, Sent};
+        use crate::runtime::preview::test_support::multipart_payload;
+
+        with_delivery(|fixture, director| {
+            let body = "word ".repeat(160) + "end";
+            let message = fixture.send(&body);
+            let next = fixture.send("behind both parts");
+            fixture.step(director, Some(""), 0).unwrap();
+            let literal = std::str::from_utf8(&fixture.io.pty.written)
+                .unwrap()
+                .strip_prefix("\x1b[200~")
+                .and_then(|text| text.strip_suffix("\x1b[201~"))
+                .expect("the first part is pasted")
+                .to_owned();
+            let (prefix, index, total) = multipart_payload(&literal, &message);
+            assert_eq!((index, total), (1, 2));
+            assert_eq!(fixture.read(&message).status, Queued);
+            fixture.step(director, Some(&literal), 50).unwrap();
+            let first_submission = format!("\x1b[200~{literal}\x1b[201~\r");
+            assert_eq!(fixture.io.pty.written, first_submission.as_bytes());
+
+            let narrow = TerminalSize { rows: 10, cols: 35 };
+            fixture
+                .io
+                .transport
+                .resize(&mut fixture.io.pty, narrow)
+                .unwrap();
+            fixture
+                .io
+                .pty
+                .output
+                .chunks
+                .push_back(codex_composer_frame(narrow, ""));
+            fixture.step(director, None, 50).unwrap();
+            fixture.step(director, None, 500).unwrap();
+            assert_eq!(fixture.io.pty.written, first_submission.as_bytes());
+            assert_eq!(fixture.read(&message).status, Queued);
+            assert_eq!(fixture.read(&next), next);
+
+            fixture
+                .io
+                .transport
+                .resize(&mut fixture.io.pty, SIZE)
+                .unwrap();
+            fixture.step(director, Some(""), 250).unwrap();
+            let second =
+                fixture.literal(&message, &format!("part: {} [2/2]", &body[prefix.len()..]));
             assert_eq!(
                 fixture.io.pty.written,
-                format!("\x1b[200~{literal}\x1b[201~").as_bytes()
+                format!("{first_submission}\x1b[200~{second}\x1b[201~").as_bytes()
             );
             let sent = fixture.read(&message);
             assert_eq!(sent.status, Sent);
             assert_eq!(sent.text, body);
+            assert_eq!(fixture.read(&next), next);
+            fixture.step(director, Some(&second), 2).unwrap();
+            assert_eq!(
+                fixture.io.pty.written,
+                format!("{first_submission}\x1b[200~{second}\x1b[201~\r").as_bytes()
+            );
         });
     }
 

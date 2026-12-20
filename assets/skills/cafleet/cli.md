@@ -109,7 +109,7 @@ Each failure exits 1; only a member that cannot be ended leaves earlier members 
 
 ### `message send`
 
-`cafleet message send --from-member-id ID --to-member-id ID (TEXT | --file PATH) [--json]` persists one delivery and returns the ID in the text header or `message.message_id`. A pre-commit storage failure exits 1. Every send starts `queued`, including self-sends. The recipient's PTY loop processes queued messages oldest first. A complete write of the body or fetch notice changes the row to `sent` before Enter. A partial or uncertain write moves it to `uncertain` and disarms Enter and future delivery attempts for that row. See [Director previews](#director-previews).
+`cafleet message send --from-member-id ID --to-member-id ID (TEXT | --file PATH) [--json]` persists one delivery and returns the ID in the text header or `message.message_id`. A pre-commit storage failure exits 1. Every send starts `queued`, including self-sends. The recipient's PTY loop processes queued messages oldest first. The row stays `queued` through intermediate parts. Writing the last part changes it to `sent` before Enter. The PTY resumes a short write at the first unwritten byte while safe. An interrupted write that cannot continue safely settles as `uncertain` and disarms Enter and automatic retries for that row. See [Director previews](#director-previews).
 
 ### `message show`
 
@@ -121,10 +121,10 @@ Each failure exits 1; only a member that cannot be ended leaves earlier members 
 
 ```text
 [cafleet #ID from #SENDER] resume your work if something was running | body: BODY
-[cafleet #ID from #SENDER] resume your work if something was running | fetch: cafleet message show ID --json
+[cafleet #ID from #SENDER] resume your work if something was running | part: CHUNK [i/n]
 ```
 
-The first form carries the complete rendered body. Newlines display as `⏎`, tabs as `␉`, other C0/DEL controls as `\xNN` and trailing whitespace as visible escapes. If the body exceeds the framing or visible editor limits, CAFleet tries the fetch notice. If neither fits, delivery waits.
+The first form carries the complete rendered body. Newlines display as `⏎`, tabs as `␉`, other C0/DEL controls as `\xNN` and trailing whitespace as visible escapes. Each insertion includes at most 512 Unicode scalars counting the prefix, draft separators and numbering. CAFleet splits the rendered text into smaller parts to fit the live editor and framing limits. Numbers start at 1 and repeat the same total. If the smallest part or the next fixed part cannot fit, enlarge the pane.
 
 ### Director previews
 
@@ -136,9 +136,9 @@ Both roles stage one notification at a time in verified chat. In a draft, CAFlee
 
 Automatic Enter submits the whole editor, including any draft or replacement text. Keep unfinished or private text outside the editor until you intend to submit it. Follow [Director wake](director.md#director-wake) for release and recovery.
 
-After a qualifying submit, the first eligible inspection that sees fresh, verified empty chat releases the slot. CAFleet can stage the next queued message on that turn. If admission is held or the queue is empty, the next opportunity is the regular inbox check.
+After a qualifying submit, the first eligible inspection that sees fresh, verified empty chat releases the slot. CAFleet can stage the next part on that turn, or select a new message after the final part clears. If admission is held or the queue is empty, the next opportunity is the regular inbox check.
 
-Earlier [explicit input](#delivery-reporting) takes priority over new previews. Later prompt and exec requests wait for the occupied slot to release. Reconcile uncertain explicit input, and wait for fresh, verified empty chat after any possible explicit literal write before preview admission.
+Earlier [explicit input](#delivery-reporting) takes priority over new previews. Later prompt and exec requests wait for the last part to clear. Reconcile uncertain explicit input, and wait for fresh, verified empty chat after any possible explicit literal write before preview admission.
 
 ## Member commands
 

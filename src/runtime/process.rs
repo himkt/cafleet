@@ -4,7 +4,7 @@ use crate::runtime::*;
 use cafleet_terminal::pty::{Command, Exit, Pty, PtyChild};
 use std::collections::BTreeMap;
 use std::io;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ProcessIdentity {
@@ -630,6 +630,12 @@ impl PtyIo for PtySession {
             .as_mut()
             .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?
             .try_write(bytes)
+    }
+    fn wait_writable(&mut self, deadline: Instant) -> io::Result<()> {
+        self.pty
+            .as_ref()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?
+            .wait_writable(deadline)
     }
     fn resize(&mut self, size: TerminalSize) -> Result<()> {
         size.validate()?;

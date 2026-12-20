@@ -681,18 +681,26 @@ pub(crate) fn run_service(
         outcome.fail(cause);
     }
     let diagnostics_at = clock.wall_stamp();
-    let diagnostics = shutdown_diagnostics(&services.diagnostics, &outcome, &diagnostics_at);
+    let (mut diagnostics, dropped) =
+        shutdown_diagnostics(&services.diagnostics, &outcome, &diagnostics_at);
     let persisted = with_database_deadline(&mut conn, deadlines.storage_deadline(), |conn| {
-        lock.validate(conn, &owner)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        lock.validate(&tx, &owner)?;
+        if let Some(id) = broker::retire_preview(&tx, run.member_id)? {
+            coordinator
+                .as_ref()
+                .ok_or_else(|| error("reserved preview requires a started Member"))?
+                .validate_preview_teardown(&tx)?;
+            diagnostics.push(RunnerDiagnosticEntry {
+                source: RunnerDiagnosticSource::PreviewSweep,
+                message: format!("message {id}: reserved preview retired at runner shutdown"),
+                first_at: diagnostics_at.clone(),
+                last_at: diagnostics_at.clone(),
+                count: 1,
+            });
+        }
         tx.execute("UPDATE member_runs SET cleanup_state=?1,cleanup_diagnostics_json=?2,last_health_at=?3,status=CASE WHEN child_pid IS NULL THEN 'failed' ELSE status END,ended_at=CASE WHEN child_pid IS NULL THEN ?3 ELSE ended_at END WHERE run_id=?4 AND owner_epoch=?5",params![outcome.cleanup_state.as_str(),serde_json::to_string(&outcome.diagnostics).map_err(io_error)?,clock.wall_stamp(),run.run_id,owner.owner_epoch])?;
-        storage::write_runner_diagnostics(
-            &tx,
-            run.run_id,
-            &diagnostics.0,
-            diagnostics.1,
-            &diagnostics_at,
-        )?;
+        storage::write_runner_diagnostics(&tx, run.run_id, &diagnostics, dropped, &diagnostics_at)?;
         tx.commit()?;
         Ok(())
     });
@@ -1269,14 +1277,12 @@ impl InputTurns {
     ) -> Result<InputTurnOutcome> {
         self.housekeep_queue(coordinator, conn, io)?;
         coordinator.track_message_eligibility(io.controller(), io.terminate_requested());
-        let staged = coordinator.staged_message_id();
+        let staged = coordinator.occupied_message_part();
         let due = self
             .preview_schedule
             .due(io.clock().now(), staged.is_some());
         let allow_stage = due.inbox || due.draft;
-        if (due.draft || (due.inbox && staged.is_none()))
-            && let Some(pane) = coordinator.message_pane(allow_stage)?
-        {
+        if (due.draft || (due.inbox && staged.is_none())) && coordinator.message_pane(allow_stage) {
             let deadline = io.clock().now() + Duration::from_millis(200);
             match io.quiesce(coordinator, deadline) {
                 Ok(_) => {
@@ -1287,7 +1293,7 @@ impl InputTurns {
                         return Ok(InputTurnOutcome::Shutdown(deadlines));
                     }
                     let result = io.advance_message(coordinator, conn, allow_stage, deadline);
-                    if coordinator.staged_message_id() != staged {
+                    if coordinator.occupied_message_part() != staged {
                         self.preview_schedule.released();
                     }
                     result?;
@@ -1297,7 +1303,6 @@ impl InputTurns {
                 }
                 Err(failure) => return Err(failure.into()),
             }
-            pane.release()?;
         }
         if self.pending.is_none() || coordinator.finalizing_deferred() {
             self.retry_deferred(coordinator, conn, io)?;
@@ -1510,13 +1515,15 @@ impl InputTurnIo for LoopIo<'_, '_> {
     ) -> Result<()> {
         let terminate = self.terminate;
         let resize = self.resize;
-        let (mut input, _) = self.native.terminal.endpoints().map_err(io_error)?;
+        let (mut input, mut output) = self.native.terminal.endpoints().map_err(io_error)?;
         coordinator.advance_message(
             conn,
             self.native.transport,
             &mut input,
             self.native.pty,
+            &mut output,
             self.native.controller,
+            self.native.writer,
             allow_stage,
             deadline,
             || terminate.load(Ordering::Acquire),
@@ -3575,6 +3582,7 @@ pub(crate) mod test_support {
             screens: FakeInput,
             pub(crate) written: Vec<u8>,
             pub(crate) write_limit: Option<usize>,
+            pub(crate) write_stop_after: Option<usize>,
             pub(crate) refuse_paste_close: bool,
             pub(crate) before_next_write: Option<Box<dyn FnOnce() -> io::Result<()>>>,
             redraw: Option<(Vec<u8>, Vec<u8>)>,
@@ -3626,12 +3634,30 @@ pub(crate) mod test_support {
         }
 
         impl PtyIo for NativeChild {
+            fn wait_writable(&mut self, _: Instant) -> io::Result<()> {
+                if self.write_limit == Some(0)
+                    || self
+                        .write_stop_after
+                        .is_some_and(|offset| self.written.len() >= offset)
+                {
+                    Err(io::ErrorKind::TimedOut.into())
+                } else {
+                    Ok(())
+                }
+            }
+
             fn try_write(&mut self, bytes: &[u8]) -> io::Result<usize> {
                 if let Some(before) = self.before_next_write.take() {
                     before()?;
                 }
                 if self.refuse_paste_close && bytes == b"\x1b[201~" {
                     return Ok(0);
+                }
+                if self
+                    .write_stop_after
+                    .is_some_and(|offset| self.written.len() >= offset)
+                {
+                    return Err(io::ErrorKind::WouldBlock.into());
                 }
                 let bytes = &bytes[..self.write_limit.map_or(bytes.len(), |n| n.min(bytes.len()))];
                 if bytes.is_empty() {
@@ -3799,7 +3825,9 @@ pub(crate) mod test_support {
                     self.transport,
                     self.human,
                     self.child,
+                    self.display,
                     self.controller,
+                    self.writer,
                     allow_stage,
                     deadline,
                     || false,
@@ -4125,6 +4153,7 @@ pub(crate) mod test_support {
                     screens: FakeInput::default(),
                     written: Vec::new(),
                     write_limit: None,
+                    write_stop_after: None,
                     refuse_paste_close: false,
                     before_next_write: None,
                     redraw,
@@ -5267,6 +5296,59 @@ mod tests {
         }
 
         #[test]
+        fn native_member_exit_retires_reserved_message_literals_at_the_reservation_timestamp() {
+            use crate::broker::MessageStatus::{Queued, Uncertain};
+            use crate::time::{Clock, SystemClock};
+
+            for (name, written) in [("first syscall not accounted for", 0), ("between parts", 1)] {
+                with_detecting_input_service(0, |fixture, until| {
+                    queue_behind_the_form(fixture, until);
+                    let run = &fixture.fixture.run;
+                    let conn = &mut fixture.fixture.conn;
+                    let message = crate::broker::send_message(
+                        conn,
+                        run.director_member_id,
+                        run.member_id,
+                        &"word ".repeat(150),
+                    )
+                    .unwrap();
+                    let follow_up = crate::broker::send_message(
+                        conn,
+                        run.director_member_id,
+                        run.member_id,
+                        "next member notification",
+                    )
+                    .unwrap();
+                    let reserved_at = SystemClock.wall_stamp();
+                    assert_eq!(conn.execute(
+                        "UPDATE messages SET preview_total = 2, preview_written = ?1, preview_reserved_at = ?2 WHERE message_id = ?3",
+                        rusqlite::params![written, reserved_at, message.message_id],
+                    ).unwrap(), 1, "{name}");
+
+                    manual(fixture, b"finish\r", until);
+                    assert_eq!(fixture.wait().code(), Some(0), "{name}");
+                    let conn = &fixture.fixture.conn;
+                    let settled = crate::broker::get_message(conn, message.message_id).unwrap();
+                    assert_eq!(settled.status, Uncertain, "{name}");
+                    assert_eq!(settled.status_timestamp, reserved_at, "{name}");
+                    assert_eq!(settled.text, message.text, "{name}");
+                    let progress: (i64, i64, Option<String>) = conn.query_row(
+                        "SELECT preview_total, preview_written, preview_reserved_at FROM messages WHERE message_id = ?1",
+                        [message.message_id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    ).unwrap();
+                    assert_eq!(progress, (0, 0, None), "{name}");
+                    assert_eq!(follow_up.status, Queued, "{name}");
+                    assert_eq!(
+                        crate::broker::get_message(conn, follow_up.message_id).unwrap(),
+                        follow_up,
+                        "{name}"
+                    );
+                });
+            }
+        }
+
+        #[test]
         fn service_shutdown_publishes_queued_results_as_runner_stopped_before_runner_exited() {
             with_detecting_input_service(143, |fixture, until| {
                 let id = queue_behind_the_form(fixture, until);
@@ -5667,6 +5749,7 @@ mod tests {
     mod message_delivery {
         use crate::broker::MessageStatus::{Queued, Sent, Uncertain};
         use crate::coding_agent::terminal::LiteralFraming;
+        use crate::runtime::preview::test_support::multipart_payload;
         use crate::runtime::service::test_support::scenario::*;
         use crate::time::Clock;
         use std::time::Duration;
@@ -5676,11 +5759,21 @@ mod tests {
         const LONG: &str = "日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語\nsecond line \x1b \"quoted\"";
         const CODEX_IDLE: &str = "codex-0.177.3-composer-259-tmux-member-clear-120";
 
-        fn fetch_line(message: &crate::broker::MessageRecord) -> String {
-            format!(
-                "[cafleet #{} from #{}] resume your work if something was running | fetch: cafleet message show {} --json",
-                message.message_id, message.from_member_id, message.message_id
-            )
+        fn reassembled_submissions(bytes: &[u8], message: &crate::broker::MessageRecord) -> String {
+            let submitted = std::str::from_utf8(bytes).unwrap();
+            let parts: Vec<_> = submitted
+                .strip_suffix('\r')
+                .expect("the final part was submitted")
+                .split('\r')
+                .collect();
+            let mut reassembled = String::new();
+            for (part, literal) in parts.iter().enumerate() {
+                let (payload, index, total) = multipart_payload(literal, message);
+                assert_eq!((index, total), (part + 1, parts.len()));
+                assert!(literal.len() <= 128);
+                reassembled.push_str(payload);
+            }
+            reassembled
         }
 
         fn staged(paint: Paint) -> Runner {
@@ -6016,7 +6109,7 @@ mod tests {
         }
 
         #[test]
-        fn an_overflow_notice_retrieves_the_exact_sent_body() {
+        fn multipart_submissions_share_one_original_body_in_the_broker() {
             use crate::cli::test_support::{CAPTURED_OUTPUT, run_cli};
 
             let mut runner = Runner::message_runner(Paint::Whole);
@@ -6024,8 +6117,10 @@ mod tests {
             runner.run_for(Duration::from_secs(4));
 
             let message = runner.message(LONG);
-            let expected = format!("{}\r", fetch_line(&message));
-            assert_eq!(runner.child.written, expected.as_bytes());
+            assert_eq!(
+                reassembled_submissions(&runner.child.written, &message),
+                LONG.replace('\n', "⏎").replace('\x1b', "\\x1b")
+            );
             assert_eq!(message.status, Sent);
             let url = format!("sqlite:///{}", runner.fixture.conn.path().unwrap());
             let id = message.message_id.to_string();
@@ -6038,6 +6133,54 @@ mod tests {
             let fetched: serde_json::Value = serde_json::from_str(&output).unwrap();
             assert_eq!(fetched["message"]["text"], LONG);
             assert_eq!(fetched["message"]["status_state"], "sent");
+        }
+
+        #[test]
+        fn an_owned_multipart_message_precedes_waiting_explicit_input_and_a_backdated_message() {
+            const PROMPT: &str = "waiting explicit prompt";
+            let mut runner = Runner::message_runner(Paint::Empty);
+            runner.step(Step::Message(LONG));
+            runner.run_for(Duration::from_secs(1));
+            let message = runner.message(LONG);
+            let first = std::str::from_utf8(&runner.child.written)
+                .unwrap()
+                .to_owned();
+            assert_eq!(multipart_payload(&first, &message).1, 1);
+            assert_eq!(message.status, Queued);
+
+            runner.step(Step::Prompt {
+                key: "prompt:after-owned-multipart",
+                literal: PROMPT,
+            });
+            runner.step(Step::Message(NEXT));
+            let follow_up = runner.message(NEXT);
+            runner
+                .fixture
+                .conn
+                .execute(
+                    "UPDATE messages SET created_at = '1970-01-01T00:00:00Z' WHERE message_id = ?1",
+                    [follow_up.message_id],
+                )
+                .unwrap();
+            runner.run_for(Duration::from_millis(200));
+            assert_eq!(runner.child.written, first.as_bytes());
+            assert_eq!(runner.message_status(NEXT), Queued);
+
+            runner.repaint(Paint::Whole);
+            runner.run_for(Duration::from_secs(5));
+            let next_literal = runner.message_line(NEXT);
+            let expected_tail = format!("{PROMPT}\r{next_literal}\r");
+            let writes = std::str::from_utf8(&runner.child.written).unwrap();
+            let parts = writes
+                .strip_suffix(&expected_tail)
+                .expect("explicit input and the next head follow the last part");
+            assert!(parts.starts_with(&first));
+            assert_eq!(
+                reassembled_submissions(parts.as_bytes(), &message),
+                LONG.replace('\n', "⏎").replace('\x1b', "\\x1b")
+            );
+            assert_eq!(runner.message_status(LONG), Sent);
+            assert_eq!(runner.message_status(NEXT), Sent);
         }
 
         #[test]
@@ -6119,45 +6262,33 @@ mod tests {
             runner.run_for(Duration::from_secs(3));
             let message = runner.message(LONG);
             assert_eq!(
-                runner.child.written,
-                format!("{}\r", fetch_line(&message)).as_bytes()
+                reassembled_submissions(&runner.child.written, &message),
+                LONG.replace('\n', "⏎").replace('\x1b', "\\x1b")
             );
             assert_eq!(message.status, Sent);
         }
 
         #[test]
-        fn zero_byte_literals_retry_and_short_literals_stay_uncertain() {
-            for (limit, status) in [(0, Queued), (20, Uncertain)] {
+        fn zero_byte_literals_defer_and_positive_short_writes_resume() {
+            for (name, limit) in [("zero bytes", 0), ("multiple short writes", 20)] {
                 let mut runner = Runner::message_runner(Paint::Whole);
                 runner.child.write_limit = Some(limit);
                 runner.step(Step::Message(BODY));
                 let queued = runner.message(BODY);
-                let started = runner.clock.wall_stamp();
                 runner.run_for(Duration::from_secs(3));
                 let literal = runner.message_line(BODY);
-                assert_eq!(runner.child.written, literal.as_bytes()[..limit], "{limit}");
-                let after_write = runner.message(BODY);
-                assert_eq!(after_write.status, status, "{limit}");
-                assert_eq!(after_write.text, BODY, "{limit}");
+                let submitted = format!("{literal}\r");
+                if limit == 0 {
+                    assert!(runner.child.written.is_empty(), "{name}");
+                    assert_eq!(runner.message(BODY), queued, "{name}");
+                } else {
+                    assert_eq!(runner.child.written, submitted.as_bytes(), "{name}");
+                    assert_eq!(runner.message_status(BODY), Sent, "{name}");
+                }
                 runner.child.write_limit = None;
                 runner.run_for(Duration::from_secs(4));
-                if limit == 0 {
-                    assert_eq!(after_write, queued, "{limit}");
-                    assert_eq!(
-                        runner.child.written,
-                        format!("{literal}\r").as_bytes(),
-                        "{limit}"
-                    );
-                    assert_eq!(runner.message_status(BODY), Sent, "{limit}");
-                } else {
-                    assert!(
-                        (started..=runner.clock.wall_stamp())
-                            .contains(&after_write.status_timestamp),
-                        "{limit}"
-                    );
-                    assert_eq!(runner.child.written, literal.as_bytes()[..limit], "{limit}");
-                    assert_eq!(runner.message(BODY), after_write, "{limit}");
-                }
+                assert_eq!(runner.child.written, submitted.as_bytes(), "{name}");
+                assert_eq!(runner.message_status(BODY), Sent, "{name}");
             }
         }
 
@@ -6280,6 +6411,7 @@ mod tests {
                 runner.child.draw(b"\x1b[?2004h".to_vec());
                 runner.settle();
                 runner.child.write_limit = Some(limit);
+                runner.child.write_stop_after = Some(limit);
                 runner.child.refuse_paste_close = limit >= 6;
                 runner.step(Step::Message(BODY));
                 let failure = (0..1000)

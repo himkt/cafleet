@@ -1,9 +1,11 @@
-use std::fmt::Write;
+mod attempt;
+mod plan;
+
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, TransactionBehavior};
 
-use crate::broker::{self, MessageRecord, MessageStatus};
+use crate::broker::{self, Placement, PreviewReservation};
 use crate::coding_agent::detector::{
     ComposerContext, ComposerInspection, ComposerPhase, ComposerSource,
 };
@@ -11,11 +13,15 @@ use crate::coding_agent::terminal::{ComposerPlan, LiteralFraming};
 use crate::coding_agent::{ComposerOperation, Detector};
 use crate::db::with_database_budget;
 use crate::error::CafleetError;
+use crate::pane_lock::PaneLock;
 use crate::time::{Clock, Deadline};
 
-use super::marker::{Marker, close_paste, notification_header};
-use super::transport::PreviewReadiness;
+use super::marker::{Activity, Marker, MessageOwner};
+use super::transport::{InputDrain, PreviewReadiness};
 use super::{ByteInput, ProgrammaticWrite, PtyIo, Result, ScreenSnapshot, Transport};
+use attempt::{LiteralAttempt, LiteralResult};
+use plan::{Fit, PlanningResult};
+pub(super) use plan::{HeadPlan, Planning};
 
 #[derive(Default)]
 pub(super) struct PreviewSchedule {
@@ -69,66 +75,6 @@ impl PreviewSchedule {
             self.draft_at,
         ]
     }
-}
-
-fn fold_body(text: &str) -> Option<String> {
-    if text.len() > ComposerPlan::MAX_PAYLOAD_BYTES {
-        return None;
-    }
-    let trailing = text.trim_end().len();
-    let mut folded = String::new();
-    let mut chars = text.char_indices().peekable();
-    while let Some((index, ch)) = chars.next() {
-        match ch {
-            '\r' => {
-                if chars.peek().is_some_and(|&(_, next)| next == '\n') {
-                    chars.next();
-                }
-                folded.push('⏎');
-            }
-            '\n' => folded.push('⏎'),
-            '\t' => folded.push('␉'),
-            '\0'..='\x1f' | '\x7f' => {
-                write!(folded, "\\x{:02x}", u32::from(ch)).expect("writing to a String");
-            }
-            ' ' if index >= trailing => folded.push('␠'),
-            ch if ch.is_control() || index >= trailing => {
-                write!(folded, "\\u{{{:x}}}", u32::from(ch)).expect("writing to a String");
-            }
-            _ => folded.push(ch),
-        }
-        if folded.len() > ComposerPlan::MAX_PAYLOAD_BYTES {
-            return None;
-        }
-    }
-    Some(folded)
-}
-
-fn select_literal(
-    message: &MessageRecord,
-    inspection: &ComposerInspection,
-    plan: &ComposerPlan,
-    framing: LiteralFraming,
-    plain_allowed: impl Fn(&str) -> bool,
-) -> Result<Option<Vec<u8>>> {
-    let header = notification_header(message.message_id, message.from_member_id);
-    let head = format!("{header} resume your work if something was running");
-    let body = fold_body(&message.text).map(|body| format!("{head} | body: {body}"));
-    let fetch = std::iter::once_with(|| {
-        format!(
-            "{head} | fetch: cafleet message show {} --json",
-            message.message_id,
-        )
-    });
-    for literal in body.into_iter().chain(fetch) {
-        if let Some(literal) = inspection.insertion(&literal, framing)
-            && literal.len() <= plan.max_literal_bytes(framing)
-            && (framing != LiteralFraming::Plain || plain_allowed(&literal))
-        {
-            return Ok(Some(plan.literal_stage(&literal, framing)?));
-        }
-    }
-    Ok(None)
 }
 
 pub(super) struct Preview {
@@ -189,6 +135,34 @@ pub(super) struct MessagePty<'a, I, P> {
     pub(super) clock: &'a dyn Clock,
 }
 
+pub(super) struct Continuation {
+    drain: InputDrain,
+    preview: Option<Preview>,
+}
+
+impl Continuation {
+    pub(super) fn observe(
+        drain: InputDrain,
+        detector: &Detector,
+        source: ComposerSource<'_>,
+        transport: &Transport,
+        previous_seq: u64,
+    ) -> Result<Self> {
+        let preview =
+            if matches!(drain, InputDrain::Quiescent) && transport.screen_seq() != previous_seq {
+                Some(Preview::inspect(
+                    detector,
+                    source,
+                    transport.snapshot(),
+                    false,
+                )?)
+            } else {
+                None
+            };
+        Ok(Self { drain, preview })
+    }
+}
+
 pub(super) struct DeliveryReport {
     pub(super) reason: &'static str,
     pub(super) diagnostic: Option<(i64, String)>,
@@ -203,263 +177,469 @@ impl DeliveryReport {
     }
 }
 
-enum Action {
-    Enter,
-    Literal {
-        id: i64,
-        sender: i64,
-        bytes: Vec<u8>,
-    },
-}
-
 pub(super) struct Delivery<'a> {
     pub(super) recipient: i64,
+    pub(super) pane: Option<(&'a str, &'a Placement)>,
     pub(super) marker: &'a mut Marker,
     pub(super) plan: &'a ComposerPlan,
     pub(super) framing: LiteralFraming,
+    pub(super) allow_enter: bool,
     pub(super) allow_stage: bool,
     pub(super) deadline: Instant,
     pub(super) resize_pending: &'a dyn Fn() -> bool,
 }
 
 impl Delivery<'_> {
-    pub(super) fn drive(
-        self,
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn drive<I: ByteInput, P: PtyIo>(
+        mut self,
         conn: &mut Connection,
-        io: MessagePty<'_, impl ByteInput, impl PtyIo>,
+        mut io: MessagePty<'_, I, P>,
         preview: &Preview,
         plain_allowed: impl Fn(&str) -> bool,
-        valid: impl FnOnce(&Connection) -> Result<bool>,
+        mut valid: impl FnMut(&Connection) -> Result<bool>,
         halted: impl Fn() -> bool,
+        mut refresh: impl FnMut(&mut MessagePty<'_, I, P>, Instant, u64) -> Result<Continuation>,
     ) -> Result<DeliveryReport> {
-        let Self {
-            recipient,
-            marker,
-            plan,
-            framing,
-            allow_stage,
-            deadline,
-            resize_pending,
-        } = self;
-        marker.track(io.transport);
+        let result = self.advance(
+            conn,
+            &mut io,
+            preview,
+            plain_allowed,
+            &mut valid,
+            halted,
+            &mut refresh,
+        );
+        match result {
+            Err(cause) if cause.transient_storage() => {
+                self.marker.reset_quiet();
+                Ok(DeliveryReport::held("storage_unavailable"))
+            }
+            other => other,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn advance<I: ByteInput, P: PtyIo>(
+        &mut self,
+        conn: &mut Connection,
+        io: &mut MessagePty<'_, I, P>,
+        preview: &Preview,
+        plain_allowed: impl Fn(&str) -> bool,
+        valid: &mut impl FnMut(&Connection) -> Result<bool>,
+        halted: impl Fn() -> bool,
+        refresh: &mut impl FnMut(&mut MessagePty<'_, I, P>, Instant, u64) -> Result<Continuation>,
+    ) -> Result<DeliveryReport> {
+        self.marker.track(io.transport);
         let Some(proof) = io.transport.take_input_drain() else {
             if !io.transport.manual_input_pending() {
-                marker.reset_quiet();
+                self.marker.reset_quiet();
             }
             return Ok(DeliveryReport::held("draining"));
         };
-        marker.track_observation_gaps(proof.observation_gap_count());
-        let Preview { screen, inspection } = preview;
-        if halted() {
-            marker.reset_quiet();
+        self.marker
+            .track_observation_gaps(proof.observation_gap_count());
+        let blocked = || halted() || (self.resize_pending)();
+        if blocked()
+            || !io.transport.preview_screen_current()
+            || io.transport.manual_input_pending()
+        {
+            self.marker.reset_quiet();
+            self.marker.planning = None;
             return Ok(DeliveryReport::held("draining"));
         }
-        if !io.transport.preview_screen_current() || io.transport.manual_input_pending() {
-            return Ok(DeliveryReport::held("draining"));
-        }
-        let editor = inspection.notification();
-        let requires_paste = if marker.busy() {
-            marker.requires_paste()
+        let editor = preview.inspection.notification();
+        let requires_paste = if self.marker.busy() {
+            self.marker.requires_paste()
         } else {
-            framing == LiteralFraming::BracketedPaste
+            self.framing == LiteralFraming::BracketedPaste
         };
         if requires_paste && !io.transport.bracketed_paste() {
-            marker.reset_quiet();
+            self.marker.reset_quiet();
+            self.marker.planning = None;
             return Ok(DeliveryReport::held("paste_disabled"));
         }
-        let enter = marker.observe(io.clock.now(), io.transport, screen, editor);
-        if marker.fenced() {
+        let enter = self
+            .marker
+            .observe(io.clock.now(), io.transport, &preview.screen, editor)
+            && self.allow_enter;
+        if self.marker.fenced() {
             return Ok(DeliveryReport::held("storage_unavailable"));
         }
-        let action = if enter {
-            Action::Enter
-        } else if marker.busy() || !allow_stage || !editor.is_some_and(|editor| editor.admission) {
-            return Ok(DeliveryReport::held("composer_busy"));
-        } else {
-            if framing == LiteralFraming::BracketedPaste && !io.transport.bracketed_paste() {
-                return Ok(DeliveryReport::held("paste_disabled"));
+        if enter {
+            let pane = self.try_pane()?;
+            if self.pane.is_some() && pane.is_none() {
+                self.marker.reset_quiet();
+                return Ok(DeliveryReport::held("pane_busy"));
             }
-            if resize_pending() {
+            let report = preview_transaction(conn, self.deadline, valid, |tx| {
+                if blocked()
+                    || !matches!(
+                        io.transport
+                            .preview_ready(&proof, io.outer, io.pty, self.deadline)?,
+                        PreviewReadiness::Ready
+                    )
+                    || blocked()
+                {
+                    self.marker.reset_quiet();
+                    return Ok(DeliveryReport::held("draining"));
+                }
+                let write =
+                    io.transport
+                        .write_preview(&proof, io.pty, self.plan.submit(), self.deadline);
+                if matches!(write, Err(CafleetError::DeadlineExceeded)) {
+                    return Ok(DeliveryReport::held("draining"));
+                }
+                self.marker.attempt(
+                    io.transport,
+                    matches!(write, Ok(ProgrammaticWrite::Pending)),
+                );
+                drop(tx);
+                let mut report = DeliveryReport::held("ready");
+                let diagnostic = match write {
+                    Ok(ProgrammaticWrite::Partial { bytes }) => {
+                        Some(format!("short message Enter write after {bytes} bytes"))
+                    }
+                    Err(cause) => Some(format!(
+                        "uncertain message Enter write: {}",
+                        cause.message()
+                    )),
+                    _ => None,
+                };
+                if let Some(diagnostic) = diagnostic {
+                    report.diagnostic = Some((
+                        self.marker
+                            .message_id()
+                            .expect("Enter requires a staged message"),
+                        diagnostic,
+                    ));
+                }
+                Ok(report)
+            });
+            if let Some(pane) = pane {
+                pane.release()?;
+            }
+            return Ok(report?.unwrap_or_else(|| DeliveryReport::held("draining")));
+        }
+        if !editor.is_some_and(|editor| editor.admission) {
+            self.marker.planning = None;
+            return Ok(DeliveryReport::held("composer_busy"));
+        }
+        if self.marker.busy() || !self.allow_stage {
+            self.marker.planning = None;
+            return Ok(DeliveryReport::held("composer_busy"));
+        }
+
+        let fit = Fit {
+            inspection: &preview.inspection,
+            composer: self.plan,
+            framing: self.framing,
+            plain_allowed,
+        };
+        let new_head = self.marker.owner.is_none();
+        if new_head
+            && let Some(reason) =
+                self.plan_head(conn, &fit, io.clock, Activity::read(io.transport))?
+        {
+            return Ok(DeliveryReport::held(reason));
+        }
+        let (head, written) = match &self.marker.owner {
+            Some(owner) => (&owner.plan, owner.written),
+            None => (
+                self.marker
+                    .planning
+                    .as_ref()
+                    .expect("planned a new head")
+                    .plan(),
+                0,
+            ),
+        };
+        let Some(insertion) = fit.insertion(&head.literal(written)) else {
+            return Ok(DeliveryReport::held("composer_too_small"));
+        };
+        let frame = self.plan.literal_stage(&insertion, self.framing)?;
+        let mut attempt =
+            LiteralAttempt::new(frame, insertion, preview, io.transport, self.framing);
+        let reservation = PreviewReservation {
+            recipient: self.recipient,
+            message_id: head.id,
+            total: i64::try_from(head.len()).expect("message parts fit a SQLite counter"),
+            written: i64::try_from(written).expect("message part index fits a SQLite counter"),
+        };
+        let sender = head.sender;
+        let pane = self.try_pane()?;
+        if self.pane.is_some() && pane.is_none() {
+            return Ok(DeliveryReport::held("pane_busy"));
+        }
+        if blocked() || io.clock.now() >= self.deadline {
+            return Ok(DeliveryReport::held("draining"));
+        }
+        if new_head {
+            let reserved = preview_transaction(conn, self.deadline, valid, |tx| {
+                if broker::queued_head_id(&tx, self.recipient)? != Some(reservation.message_id)
+                    || blocked()
+                    || io.clock.now() >= self.deadline
+                {
+                    return Ok(false);
+                }
+                reservation.reserve(&tx, &io.clock.wall_stamp())?;
+                tx.commit()?;
+                Ok(true)
+            })?;
+            if reserved != Some(true) {
                 return Ok(DeliveryReport::held("draining"));
             }
-            let queued = with_database_budget(conn, Deadline::until(deadline), |conn| {
-                conn.busy_handler(Some(|_| false))?;
-                #[cfg(test)]
-                test_support::record_head_read();
-                broker::oldest_queued_message(conn, recipient)
-            });
-            let Some(message) = (match queued {
-                Ok(message) => message,
-                Err(cause) if cause.transient_storage() => {
-                    return Ok(DeliveryReport::held("storage_unavailable"));
-                }
-                Err(cause) => return Err(cause),
-            }) else {
-                return Ok(DeliveryReport::held("ready"));
-            };
-            let Some(bytes) = select_literal(&message, inspection, plan, framing, plain_allowed)?
-            else {
-                return Ok(DeliveryReport::held("composer_too_small"));
-            };
-            Action::Literal {
-                id: message.message_id,
-                sender: message.from_member_id,
-                bytes,
-            }
-        };
+            let plan = self
+                .marker
+                .planning
+                .take()
+                .expect("reservation has a plan")
+                .into_plan();
+            self.marker.owner = Some(MessageOwner { plan, written: 0 });
+        }
+        let result = attempt.write(
+            conn,
+            io,
+            proof.observation_gap_count(),
+            &reservation,
+            self.deadline,
+            valid,
+            blocked,
+            refresh,
+        );
+        let report = self.finish_attempt(conn, io, &attempt, &reservation, sender, result, valid);
+        if let Some(pane) = pane {
+            pane.release()?;
+        }
+        report
+    }
 
-        let mut may_have_written = false;
-        let mut short = None;
-        let mut uncertain_frame = false;
-        let mut report = DeliveryReport::held("ready");
-        let progress = with_database_budget(conn, Deadline::until(deadline), |conn| {
+    fn try_pane(&self) -> Result<Option<PaneLock>> {
+        match self.pane {
+            Some((database, placement)) => PaneLock::try_acquire(database, placement),
+            None => Ok(None),
+        }
+    }
+
+    fn plan_head(
+        &mut self,
+        conn: &mut Connection,
+        fit: &Fit<'_, impl Fn(&str) -> bool>,
+        clock: &dyn Clock,
+        activity: Activity,
+    ) -> Result<Option<&'static str>> {
+        let deadline = Deadline::until(self.deadline);
+        let head = with_database_budget(conn, deadline, |conn| {
             conn.busy_handler(Some(|_| false))?;
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if !valid(&tx)? {
-                marker.reset_quiet();
-                return Ok(());
-            }
-            let bytes = match &action {
-                Action::Enter => plan.submit(),
-                Action::Literal { id, bytes, .. } => {
-                    if broker::queued_head_id(&tx, recipient)? != Some(*id) {
-                        return Ok(());
-                    }
-                    bytes
-                }
-            };
-            if halted() {
-                marker.reset_quiet();
-                return Ok(());
-            }
-            if resize_pending() {
-                report.reason = "draining";
-                return Ok(());
-            }
-            let readiness = io
-                .transport
-                .preview_ready(&proof, io.outer, io.pty, deadline)?;
-            if halted() || matches!(readiness, PreviewReadiness::Changed) {
-                marker.reset_quiet();
-                return Ok(());
-            }
-            if resize_pending() {
-                report.reason = "draining";
-                return Ok(());
-            }
-            if matches!(readiness, PreviewReadiness::Interrupted) {
-                marker.reset_quiet();
-                return Ok(());
-            }
-            let write = io.transport.write_preview(&proof, io.pty, bytes, deadline);
-            if matches!(write, Err(CafleetError::DeadlineExceeded)) {
-                marker.reset_quiet();
-                return Ok(());
-            }
-            let unwritten = matches!(write, Ok(ProgrammaticWrite::Pending));
-            match &action {
-                Action::Enter => {
-                    marker.attempt(io.transport, unwritten);
-                    let diagnostic = match write {
-                        Ok(ProgrammaticWrite::Partial { bytes }) => {
-                            Some(format!("short message Enter write after {bytes} bytes"))
-                        }
-                        Err(cause) => Some(format!(
-                            "uncertain message Enter write: {}",
-                            cause.message()
-                        )),
-                        _ => None,
-                    };
-                    if let Some(diagnostic) = diagnostic {
-                        report.diagnostic = Some((
-                            marker
-                                .message_id()
-                                .expect("Enter requires a staged message"),
-                            diagnostic,
-                        ));
-                    }
-                    Ok(())
-                }
-                Action::Literal { .. } if unwritten => Ok(()),
-                Action::Literal { id, sender, .. } => {
-                    may_have_written = true;
-                    let status = match write {
-                        Ok(ProgrammaticWrite::Complete { .. }) => MessageStatus::Sent,
-                        outcome => {
-                            let diagnostic = match outcome {
-                                Ok(ProgrammaticWrite::Partial { bytes }) => {
-                                    short = Some(bytes);
-                                    format!("short message literal write after {bytes} bytes")
-                                }
-                                Err(cause) => {
-                                    uncertain_frame = framing == LiteralFraming::BracketedPaste;
-                                    format!("uncertain message literal write: {}", cause.message())
-                                }
-                                _ => unreachable!(
-                                    "complete and zero-byte writes have their own disposition"
-                                ),
-                            };
-                            report.diagnostic = Some((*id, diagnostic));
-                            MessageStatus::Uncertain
-                        }
-                    };
-                    let complete = status == MessageStatus::Sent;
-                    let recorded =
-                        broker::record_message_write(&tx, *id, status, &io.clock.wall_stamp())
-                            .and_then(|()| tx.commit().map_err(Into::into));
-                    if complete && recorded.is_ok() {
-                        marker.stage(*id, *sender, io.transport, framing);
-                    } else {
-                        marker.hold_possible_write(*id, *sender, io.transport, framing);
-                    }
-                    recorded
-                }
-            }
-        });
-
-        let cleanup = match (&action, short) {
-            (Action::Literal { bytes, .. }, Some(written)) => {
-                close_paste(io.pty, io.clock, bytes, written)
-            }
-            _ if uncertain_frame => Err(super::error("uncertain bracketed paste framing")),
-            _ => Ok(()),
+            #[cfg(test)]
+            test_support::record_head_read();
+            broker::queued_head_id(conn, self.recipient)
+        })?;
+        let Some(id) = head else {
+            self.marker.planning = None;
+            return Ok(Some("ready"));
         };
-        match progress {
-            Err(cause) if may_have_written => {
-                marker.fence();
-                let Action::Literal { id, .. } = action else {
-                    unreachable!("literal changed storage")
-                };
-                report = DeliveryReport {
-                    reason: "storage_unavailable",
-                    diagnostic: Some((
-                        id,
-                        format!("message write could not be recorded: {}", cause.message()),
-                    )),
-                };
-            }
-            Err(cause) if cause.transient_storage() => {
-                marker.reset_quiet();
-                report.reason = "storage_unavailable";
-            }
-            Err(cause) => return Err(cause),
-            Ok(()) => {}
+        if self.marker.planning.as_ref().is_none_or(|plan| {
+            plan.id() != id || !plan.matches(fit.inspection, fit.framing, activity)
+        }) {
+            self.marker.planning = None;
+            let message = with_database_budget(conn, deadline, |conn| {
+                conn.busy_handler(Some(|_| false))?;
+                broker::oldest_queued_message(conn, self.recipient)
+            })?;
+            let Some(message) = message.filter(|message| message.message_id == id) else {
+                return Ok(Some("ready"));
+            };
+            self.marker.planning = Some(Planning::new(
+                message,
+                fit.inspection,
+                fit.framing,
+                activity,
+            ));
         }
-        if let Err(cause) = cleanup {
-            return Err(match report.diagnostic {
-                Some((id, diagnostic)) => {
-                    cause.with_diagnostic(format!("message {id}: {diagnostic}"))
+        let planning = self
+            .marker
+            .planning
+            .as_mut()
+            .expect("current head has a planner");
+        match planning.advance(fit, clock, self.deadline) {
+            PlanningResult::Pending => Ok(Some("planning")),
+            PlanningResult::TooSmall => {
+                self.marker.planning = None;
+                Ok(Some("composer_too_small"))
+            }
+            PlanningResult::Ready => Ok(None),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_attempt(
+        &mut self,
+        conn: &mut Connection,
+        io: &mut MessagePty<'_, impl ByteInput, impl PtyIo>,
+        attempt: &LiteralAttempt<'_>,
+        reservation: &PreviewReservation,
+        sender: i64,
+        result: Result<LiteralResult>,
+        valid: &mut impl FnMut(&Connection) -> Result<bool>,
+    ) -> Result<DeliveryReport> {
+        let id = reservation.message_id;
+        if matches!(result, Ok(LiteralResult::Committed)) {
+            self.marker.stage(id, sender, io.transport, self.framing);
+            if reservation.written + 1 == reservation.total {
+                self.marker.owner = None;
+            } else {
+                self.marker
+                    .owner
+                    .as_mut()
+                    .expect("committed part has an owner")
+                    .written += 1;
+            }
+            return Ok(DeliveryReport::held("ready"));
+        }
+
+        if !attempt.possible_write() {
+            if reservation.written == 0 {
+                let released =
+                    settle_reservation(conn, io.clock, valid, |tx| reservation.release(tx));
+                if let Err(cause) = released {
+                    self.marker.fence();
+                    return Ok(DeliveryReport {
+                        reason: "storage_unavailable",
+                        diagnostic: Some((
+                            id,
+                            format!(
+                                "message reservation could not be released: {}",
+                                cause.message()
+                            ),
+                        )),
+                    });
                 }
-                None => cause,
-            });
+                self.marker.owner = None;
+            }
+            return match result {
+                Ok(_) | Err(CafleetError::DeadlineExceeded) => Ok(DeliveryReport::held("draining")),
+                Err(cause) => Err(cause),
+            };
         }
+
+        let verified_chat = (io.transport.screen_seq() == attempt.verified_chat
+            && io.transport.observation_complete())
+        .then_some(attempt.verified_chat);
+        self.marker
+            .hold_possible_write(id, sender, io.transport, self.framing, verified_chat);
+        let mut report = DeliveryReport {
+            reason: "ready",
+            diagnostic: Some((
+                id,
+                format!(
+                    "message literal interrupted after {} accepted bytes",
+                    attempt.offset
+                ),
+            )),
+        };
+        let record = match result {
+            Ok(LiteralResult::RecordingFailed(cause)) => Err(cause),
+            other => {
+                if let Err(cause) = other {
+                    report.diagnostic = Some((
+                        id,
+                        format!("message literal interrupted: {}", cause.message()),
+                    ));
+                }
+                settle_reservation(conn, io.clock, valid, |tx| {
+                    reservation.uncertain(
+                        tx,
+                        attempt
+                            .stamp
+                            .as_deref()
+                            .expect("possible write has an attempt timestamp"),
+                    )
+                })
+            }
+        };
+        self.marker.owner = None;
+        if let Err(cause) = record {
+            self.marker.fence();
+            report.reason = "storage_unavailable";
+            report.diagnostic = Some((
+                id,
+                format!("message write could not be recorded: {}", cause.message()),
+            ));
+        }
+        let cleanup = attempt.close_interrupted(io.pty, io.clock);
+        cleanup.map_err(|cause| {
+            let (_, diagnostic) = report
+                .diagnostic
+                .as_ref()
+                .expect("interruption has a diagnostic");
+            cause.with_diagnostic(format!("message {id}: {diagnostic}"))
+        })?;
         Ok(report)
     }
+}
+
+fn preview_transaction<T>(
+    conn: &mut Connection,
+    deadline: Instant,
+    valid: &mut impl FnMut(&Connection) -> Result<bool>,
+    operation: impl FnOnce(rusqlite::Transaction<'_>) -> Result<T>,
+) -> Result<Option<T>> {
+    with_database_budget(conn, Deadline::until(deadline), |conn| {
+        conn.busy_handler(Some(|_| false))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if valid(&tx)? {
+            operation(tx).map(Some)
+        } else {
+            Ok(None)
+        }
+    })
+}
+
+fn settle_reservation(
+    conn: &mut Connection,
+    clock: &dyn Clock,
+    valid: &mut impl FnMut(&Connection) -> Result<bool>,
+    update: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<()>,
+) -> Result<()> {
+    let settled = preview_transaction(
+        conn,
+        clock.now() + Duration::from_millis(250),
+        valid,
+        |tx| {
+            update(&tx)?;
+            tx.commit()?;
+            Ok(())
+        },
+    )?;
+    settled.ok_or_else(|| super::error("message owner changed before settlement"))
 }
 
 #[cfg(test)]
 pub(crate) mod test_support {
     use std::cell::Cell;
+
+    pub(crate) fn multipart_payload<'a>(
+        literal: &'a str,
+        message: &crate::broker::MessageRecord,
+    ) -> (&'a str, usize, usize) {
+        let envelope = format!(
+            "[cafleet #{} from #{}] resume your work if something was running | part: ",
+            message.message_id, message.from_member_id,
+        );
+        let (payload, number) = literal
+            .strip_prefix(&envelope)
+            .and_then(|text| text.strip_suffix(']'))
+            .and_then(|text| text.rsplit_once(" ["))
+            .expect("the notification carries a numbered payload");
+        let (index, total) = number.split_once('/').expect("the suffix has index/total");
+        let index: usize = index.parse().expect("a decimal index");
+        let total: usize = total.parse().expect("a decimal total");
+        assert_eq!(number, format!("{index}/{total}"));
+        assert!(total >= 2 && (1..=total).contains(&index));
+        assert!(!payload.is_empty());
+        (payload, index, total)
+    }
 
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub(crate) struct Counts {
@@ -493,7 +673,9 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::broker::{MessageRecord, MessageStatus};
     use crate::coding_agent::CodingAgent;
+    use crate::runtime::marker::notification_header;
 
     fn measured_director_pty(
         agent: CodingAgent,
@@ -513,7 +695,7 @@ mod tests {
     use crate::runtime::transport::test_support::{FakeDisplay, FakeInput, FakePty};
     use crate::runtime::{TerminalSize, TransportLimits};
     use crate::time::test_support::TestClock;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::sync::Arc;
 
     const HEADER: &str = "[cafleet #42 from #2]";
@@ -662,14 +844,27 @@ mod tests {
             preview: &Preview,
             deadline: Instant,
             halted: bool,
-            valid: impl FnOnce(&Cell<bool>) -> Result<bool>,
+            valid: impl Fn(&Cell<bool>) -> Result<bool>,
+        ) -> DeliveryReport {
+            self.deliver_with_checks(preview, deadline, halted, |_| true, valid)
+        }
+
+        fn deliver_with_checks(
+            &mut self,
+            preview: &Preview,
+            deadline: Instant,
+            halted: bool,
+            plain_allowed: impl Fn(&str) -> bool,
+            valid: impl Fn(&Cell<bool>) -> Result<bool>,
         ) -> DeliveryReport {
             let resize_pending = &self.resize_pending;
             Delivery {
                 recipient: self.recipient.unwrap_or(42),
+                pane: None,
                 marker: &mut self.marker,
                 plan: &self.plan,
                 framing: self.framing,
+                allow_enter: true,
                 allow_stage: self.recipient.is_some(),
                 deadline,
                 resize_pending: &|| resize_pending.get(),
@@ -683,9 +878,25 @@ mod tests {
                     clock: self.clock.as_ref(),
                 },
                 preview,
-                |_| true,
+                plain_allowed,
                 |_| valid(resize_pending),
                 || halted,
+                |io, deadline, previous_seq| {
+                    let drain = io.transport.quiesce_for_preview_continuation(
+                        io.outer,
+                        io.pty,
+                        &mut self.display,
+                        &mut self.observer,
+                        deadline,
+                    )?;
+                    Continuation::observe(
+                        drain,
+                        &self.detector,
+                        self.source,
+                        io.transport,
+                        previous_seq,
+                    )
+                },
             )
             .unwrap()
         }
@@ -789,6 +1000,81 @@ mod tests {
             screen["alternate_screen"].as_bool().unwrap(),
             None,
         )
+    }
+
+    #[test]
+    fn a_wrapped_codex_follow_up_submits_with_the_post_allow_footer() {
+        const BODY: &str = "CF275_PERMISSION_FOLLOW";
+        const TITLE_COLOR: &str = "\x1b[38;2;203;166;247m";
+        const SHORTCUTS: &str =
+            "\x1b[46;3H\x1b[1m←\x1b[22m for agents · \x1b[1m?\x1b[22m for shortcuts";
+        let size = TerminalSize { rows: 46, cols: 90 };
+        let border = "─".repeat(usize::from(size.cols));
+        for (name, continuation_color, recognizable) in [
+            ("same title color above blank row", TITLE_COLOR, true),
+            (
+                "different title color above blank row",
+                "\x1b[38;2;171;223;167m",
+                false,
+            ),
+        ] {
+            let mut replay = Replay::new(
+                CodingAgent::Codex,
+                "0.177.3",
+                ComposerSource::Member,
+                size,
+                LiteralFraming::BracketedPaste,
+            );
+            let message = replay.queue(BODY);
+            let header = notification_header(message.message_id, message.from_member_id);
+            let literal_head =
+                format!("{header} resume your work if something was running | body:");
+            let footer = |continuation_color: &str| {
+                format!(
+                    "\x1b[44;3H\x1b[38;2;246;226;183mGPT-6-Luna default fast\x1b[39m · \
+                 \x1b[38;2;171;223;167m/private/tmp/c275.fixture1/work\x1b[39m · \
+                 {TITLE_COLOR}CF275_READY. Reply with a\x1b[45;3H\
+                 {continuation_color}short word. Use no tools. Local d…\x1b[0m"
+                )
+            };
+            let after_allow = format!(
+                "\x1b[?1049h\x1b[?2004h\x1b[2J\x1b[41;1H\x1b[38;2;128;128;128m{border}\
+                 \x1b[42;1H\x1b[0;1m›\x1b[0m \x1b[2mAsk Codex to do anything\
+                 \x1b[43;1H\x1b[0;38;2;128;128;128m{border}\x1b[0m\
+                 {}{SHORTCUTS}\x1b[42;3H",
+                footer(TITLE_COLOR),
+            );
+            replay.step(0, after_allow.as_bytes(), false);
+            let staged = format!("\x1b[200~{literal_head} {BODY}\x1b[201~");
+            assert_eq!(replay.pty.written, staged.as_bytes(), "{name}");
+            assert_eq!(
+                broker::get_message(&replay.conn, message.message_id)
+                    .unwrap()
+                    .status,
+                MessageStatus::Sent,
+                "{name}"
+            );
+
+            let footer = footer(continuation_color);
+            let wrapped = format!(
+                "\x1b[2J\x1b[40;1H\x1b[38;2;128;128;128m{border}\
+                 \x1b[41;1H\x1b[0;1m›\x1b[0m {literal_head}\x1b[42;3H{BODY}\
+                 \x1b[43;1H\x1b[38;2;128;128;128m{border}\x1b[0m\
+                 {footer}\x1b[42;26H"
+            );
+            let (recognized, _) = replay.step(50, wrapped.as_bytes(), false);
+            assert_eq!(replay.transport.snapshot().cursor, Some((41, 25)), "{name}");
+            assert_eq!(recognized.is_some(), recognizable, "{name}");
+            let expected = if recognizable {
+                assert!(recognized.unwrap().starts_with(&header), "{name}");
+                format!("{staged}\r")
+            } else {
+                staged
+            };
+            assert_eq!(replay.pty.written, expected.as_bytes(), "{name}");
+            replay.step(600_001, b"", false);
+            assert_eq!(replay.pty.written, expected.as_bytes(), "{name}");
+        }
     }
 
     #[test]
@@ -1192,7 +1478,7 @@ mod tests {
     }
 
     #[test]
-    fn opencode_selects_fetch_before_a_body_would_fill_the_editor_window() {
+    fn opencode_partitions_a_sub_512_scalar_body_when_the_draft_fills_the_window() {
         let size = TerminalSize { rows: 40, cols: 80 };
         let draft = "human draft ".repeat(4) + "end";
         let frame = opencode_editor_frame(size.cols, &[&draft]);
@@ -1201,7 +1487,7 @@ mod tests {
             ("Director", ComposerSource::Director(director_pty)),
             ("member", ComposerSource::Member),
         ] {
-            for (name, words, uses_fetch) in [("five rows", 42, false), ("six rows", 57, true)] {
+            for (name, words, multipart) in [("five rows", 42, false), ("six rows", 57, true)] {
                 let mut replay = Replay::new(
                     CodingAgent::Opencode,
                     "2.4.5",
@@ -1216,24 +1502,31 @@ mod tests {
                     " [cafleet #{} from #{}] resume your work if something was running",
                     queued.message_id, queued.from_member_id
                 );
-                let expected = if uses_fetch {
-                    format!(
-                        "{head} | fetch: cafleet message show {} --json",
-                        queued.message_id
-                    )
+                let literal = std::str::from_utf8(&replay.pty.written).unwrap();
+                if multipart {
+                    let literal = literal
+                        .strip_prefix(' ')
+                        .expect("the draft needs a separator");
+                    let (payload, index, total) = test_support::multipart_payload(literal, &queued);
+                    assert_eq!((index, total), (1, 2), "{role}: {name}: {reason}");
+                    assert!(body.starts_with(payload), "{role}: {name}");
+                    assert!(literal.chars().count() < 512, "{role}: {name}");
                 } else {
-                    format!("{head} | body: {}", body.trim_end())
-                };
-                assert_eq!(
-                    replay.pty.written,
-                    expected.as_bytes(),
-                    "{role}: {name}: {reason}"
-                );
+                    assert_eq!(
+                        literal,
+                        format!("{head} | body: {}", body.trim_end()),
+                        "{role}: {name}: {reason}"
+                    );
+                }
                 assert_eq!(
                     broker::get_message(&replay.conn, queued.message_id)
                         .unwrap()
                         .status,
-                    MessageStatus::Sent,
+                    if multipart {
+                        MessageStatus::Queued
+                    } else {
+                        MessageStatus::Sent
+                    },
                     "{role}: {name}"
                 );
             }
@@ -1241,44 +1534,187 @@ mod tests {
     }
 
     #[test]
-    fn combined_geometry_uses_fetch_when_only_the_shorter_insert_fits() {
-        let size = TerminalSize { rows: 14, cols: 80 };
-        let body = "body ".repeat(87);
-        let draft = "synthetic draft ".repeat(4) + "end";
-        for (name, editor, uses_fetch) in [
-            ("empty composer", "", false),
-            ("nonempty composer", draft.as_str(), true),
-        ] {
+    fn multipart_round_trip_keeps_boundary_spaces_and_replans_for_a_two_digit_total() {
+        let size = TerminalSize {
+            rows: 20,
+            cols: 560,
+        };
+        let mut replay = Replay::new(
+            CodingAgent::Codex,
+            "0.177.3",
+            ComposerSource::Member,
+            size,
+            LiteralFraming::Plain,
+        );
+        let beginning = "a ".repeat(1980);
+        let body = format!("{beginning}日本語\r\n🦀\x1b [4/8]  ");
+        let folded = format!("{beginning}日本語⏎🦀\\x1b [4/8]␠␠");
+        let message = replay.queue(&body);
+        let empty = codex_composer_frame(size, "");
+        let mut reassembled = String::new();
+        let mut cut_a_space = false;
+        for index in 1..=10 {
+            let start = replay.pty.written.len();
+            replay.step(50, &empty, false);
+            for _ in 0..20 {
+                if replay.pty.written.len() > start {
+                    break;
+                }
+                replay.step(250, b"", false);
+            }
+            let literal = std::str::from_utf8(&replay.pty.written[start..])
+                .unwrap()
+                .to_owned();
+            let (payload, actual_index, total) =
+                test_support::multipart_payload(&literal, &message);
+            assert_eq!((actual_index, total), (index, 10));
+            if index < total {
+                assert_eq!(literal.chars().count(), 512, "part {index}");
+                cut_a_space |= payload.ends_with(' ') || payload.starts_with(' ');
+            }
+            reassembled.push_str(payload);
+            let stored = broker::get_message(&replay.conn, message.message_id).unwrap();
+            assert_eq!(stored.text, body, "part {index}");
+            assert_eq!(
+                stored.status,
+                if index == total {
+                    MessageStatus::Sent
+                } else {
+                    MessageStatus::Queued
+                },
+                "part {index}"
+            );
+
+            let literal_end = replay.pty.written.len();
+            replay.step(50, &codex_composer_frame(size, &literal), false);
+            assert_eq!(
+                &replay.pty.written[literal_end..],
+                replay.plan.submit(),
+                "part {index}"
+            );
+        }
+        assert!(cut_a_space);
+        assert_eq!(reassembled, folded);
+    }
+
+    #[test]
+    fn a_partial_paste_resumes_after_a_matching_editor_and_closes_after_a_conflict() {
+        let size = TerminalSize {
+            rows: 20,
+            cols: 120,
+        };
+        for (name, contradictory) in [("matching prefix", false), ("conflicting draft", true)] {
             let mut replay = Replay::new(
                 CodingAgent::Codex,
                 "0.177.3",
                 ComposerSource::Member,
                 size,
-                LiteralFraming::Plain,
+                LiteralFraming::BracketedPaste,
             );
-            let queued = replay.queue(&body);
-            let (_, reason) = replay.step(0, &codex_composer_frame(size, editor), false);
-            let head = format!(
-                "[cafleet #{} from #{}] resume your work if something was running",
-                queued.message_id, queued.from_member_id
+            let message = replay.queue("hello");
+            let literal = format!(
+                "{} resume your work if something was running | body: hello",
+                notification_header(message.message_id, message.from_member_id)
             );
-            let expected = if uses_fetch {
-                format!(
-                    " {head} | fetch: cafleet message show {} --json",
-                    queued.message_id
-                )
+            let prefix = &literal[..40];
+            let redraw = if contradictory {
+                "conflicting draft"
             } else {
-                format!("{head} | body: {}␠", body.trim_end())
+                prefix
             };
-            assert_eq!(replay.pty.written, expected.as_bytes(), "{name}: {reason}");
-            assert!(replay.marker.busy(), "{name}");
-            assert_eq!(
-                broker::get_message(&replay.conn, queued.message_id)
-                    .unwrap()
-                    .status,
-                MessageStatus::Sent,
-                "{name}"
-            );
+            let offset = b"\x1b[200~".len() + prefix.len();
+            replay.pty.max_write = offset;
+            replay.pty.redraw_after_write = Some((offset, codex_composer_frame(size, redraw)));
+            let mut empty = codex_composer_frame(size, "");
+            empty.extend_from_slice(b"\x1b[?2004h");
+            replay.step(0, &empty, false);
+            let recorded = broker::get_message(&replay.conn, message.message_id).unwrap();
+            assert_eq!(recorded.text, message.text, "{name}");
+            if contradictory {
+                let expected = format!("\x1b[200~{prefix}\x1b[201~");
+                assert_eq!(recorded.status, MessageStatus::Uncertain, "{name}");
+                assert_eq!(replay.pty.written, expected.as_bytes(), "{name}");
+                replay.step(600_001, &codex_composer_frame(size, &literal), false);
+                assert_eq!(replay.pty.written, expected.as_bytes(), "{name}");
+            } else {
+                let staged = format!("\x1b[200~{literal}\x1b[201~");
+                assert_eq!(recorded.status, MessageStatus::Sent, "{name}");
+                assert_eq!(replay.pty.written, staged.as_bytes(), "{name}");
+                replay.step(50, &codex_composer_frame(size, &literal), false);
+                assert_eq!(
+                    replay.pty.written,
+                    format!("{staged}\r").as_bytes(),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_limit_counts_draft_separators_and_preserves_body_numbering() {
+        let size = TerminalSize {
+            rows: 20,
+            cols: 560,
+        };
+        for (role, source) in [
+            (
+                "Director",
+                ComposerSource::Director(measured_director_pty(CodingAgent::Codex)),
+            ),
+            ("Member", ComposerSource::Member),
+        ] {
+            for (name, editor, scalars, multipart) in [
+                ("exact limit", "", 512, false),
+                ("over limit", "", 513, true),
+                ("separator fits", "draft", 511, false),
+                ("separator exceeds limit", "draft", 512, true),
+            ] {
+                let mut replay = Replay::new(
+                    CodingAgent::Codex,
+                    "0.177.3",
+                    source,
+                    size,
+                    LiteralFraming::Plain,
+                );
+                let suffix = " [1/2]";
+                let template =
+                    "[cafleet #1 from #1] resume your work if something was running | body: ";
+                let body = "x".repeat(scalars - template.len() - suffix.len()) + suffix;
+                let queued = replay.queue(&body);
+                let prefix = format!(
+                    "{} resume your work if something was running | body: ",
+                    notification_header(queued.message_id, queued.from_member_id)
+                );
+                assert_eq!(prefix.len(), template.len(), "{role}: {name}");
+                replay.step(0, &codex_composer_frame(size, editor), false);
+                let inserted = std::str::from_utf8(&replay.pty.written).unwrap();
+                assert_eq!(inserted.chars().count(), 512, "{role}: {name}");
+                let literal = if editor.is_empty() {
+                    inserted
+                } else {
+                    inserted
+                        .strip_prefix(' ')
+                        .expect("the draft needs a separator")
+                };
+                if multipart {
+                    let (payload, index, total) = test_support::multipart_payload(literal, &queued);
+                    assert_eq!((index, total), (1, 2), "{role}: {name}");
+                    assert!(body.starts_with(payload), "{role}: {name}");
+                } else {
+                    assert_eq!(literal, format!("{prefix}{body}"), "{role}: {name}");
+                }
+                assert_eq!(
+                    broker::get_message(&replay.conn, queued.message_id)
+                        .unwrap()
+                        .status,
+                    if multipart {
+                        MessageStatus::Queued
+                    } else {
+                        MessageStatus::Sent
+                    },
+                    "{role}: {name}"
+                );
+            }
         }
     }
 
@@ -1370,26 +1806,217 @@ mod tests {
 
     #[test]
     fn folded_message_bodies_make_line_breaks_controls_and_trailing_whitespace_visible() {
+        let size = TerminalSize {
+            rows: 20,
+            cols: 120,
+        };
         for (name, body, expected) in [
             ("Unicode", "日本語 🦀", "日本語 🦀"),
             ("line breaks", "a\r\nb\nc\rd", "a⏎b⏎c⏎d"),
             ("controls", "a\tb\x1b\x7f", "a␉b\\x1b\\x7f"),
             ("trailing whitespace", "two words \t ", "two words␠␉␠"),
         ] {
-            assert_eq!(fold_body(body).as_deref(), Some(expected), "{name}");
+            let mut replay = Replay::new(
+                CodingAgent::Codex,
+                "0.177.3",
+                ComposerSource::Member,
+                size,
+                LiteralFraming::Plain,
+            );
+            let message = replay.queue(body);
+            replay.step(0, &codex_composer_frame(size, ""), false);
+            let literal = format!(
+                "{} resume your work if something was running | body: {expected}",
+                notification_header(message.message_id, message.from_member_id)
+            );
+            assert_eq!(replay.pty.written, literal.as_bytes(), "{name}");
         }
     }
 
     #[test]
-    fn folded_message_bodies_enforce_the_limit_on_rendered_bytes() {
-        for (name, input, input_bytes) in [("ASCII", "a", 1), ("control escapes", "\x1b", 4)] {
-            let exact = input.repeat(ComposerPlan::MAX_PAYLOAD_BYTES / input_bytes);
-            assert_eq!(
-                fold_body(&exact).unwrap().len(),
-                ComposerPlan::MAX_PAYLOAD_BYTES,
-                "{name}"
-            );
-            assert!(fold_body(&format!("{exact}{input}")).is_none(), "{name}");
+    fn a_body_over_the_frame_byte_limit_starts_a_multipart_delivery() {
+        let size = TerminalSize {
+            rows: 20,
+            cols: 560,
+        };
+        let mut replay = Replay::new(
+            CodingAgent::Codex,
+            "0.177.3",
+            ComposerSource::Member,
+            size,
+            LiteralFraming::Plain,
+        );
+        let body = "chunk ".repeat(ComposerPlan::MAX_PAYLOAD_BYTES / "chunk ".len()) + "last chunk";
+        assert!(body.len() > ComposerPlan::MAX_PAYLOAD_BYTES);
+        let message = replay.queue(&body);
+        replay.step(0, &codex_composer_frame(size, ""), false);
+        for _ in 0..256 {
+            if !replay.pty.written.is_empty() {
+                break;
+            }
+            replay.step(250, b"", false);
         }
+        let literal = std::str::from_utf8(&replay.pty.written).unwrap();
+        let (payload, index, total) = test_support::multipart_payload(literal, &message);
+        assert_eq!(index, 1);
+        assert!(total >= 129);
+        assert!(body.starts_with(payload));
+        assert_eq!(literal.chars().count(), 512);
+        assert_eq!(
+            broker::get_message(&replay.conn, message.message_id).unwrap(),
+            message
+        );
+    }
+
+    #[test]
+    fn a_body_over_the_frame_byte_limit_resumes_fitting_after_the_deadline() {
+        let size = TerminalSize {
+            rows: 20,
+            cols: 560,
+        };
+        let mut replay = Replay::new(
+            CodingAgent::Codex,
+            "0.177.3",
+            ComposerSource::Member,
+            size,
+            LiteralFraming::Plain,
+        );
+        let body = "chunk ".repeat(ComposerPlan::MAX_PAYLOAD_BYTES / "chunk ".len()) + "last chunk";
+        assert!(body.len() > ComposerPlan::MAX_PAYLOAD_BYTES);
+        let message = replay.queue(&body);
+        let empty = codex_composer_frame(size, "");
+        let clock = replay.clock.clone();
+        let expired_probe = RefCell::new(None);
+        for turn in 0..256 {
+            let frame = if turn == 0 { empty.as_slice() } else { b"" };
+            let (preview, deadline) = replay.drain(250, frame);
+            let result = replay.deliver_with_checks(
+                &preview,
+                deadline,
+                false,
+                |literal| {
+                    assert!(expired_probe.replace(Some(literal.to_owned())).is_none());
+                    clock.advance(deadline.duration_since(clock.now()));
+                    true
+                },
+                |_| Ok(true),
+            );
+            assert_eq!(result.reason, "planning");
+            assert!(replay.pty.written.is_empty());
+            assert!(!replay.marker.busy());
+            assert_eq!(
+                broker::get_message(&replay.conn, message.message_id).unwrap(),
+                message
+            );
+            if expired_probe.borrow().is_some() {
+                assert_eq!(clock.now(), deadline);
+                break;
+            }
+        }
+        let expired_probe = expired_probe
+            .into_inner()
+            .expect("the deadline interrupted fitting");
+
+        let resumed_probe = RefCell::new(None);
+        let (preview, deadline) = replay.drain(250, b"");
+        replay.deliver_with_checks(
+            &preview,
+            deadline,
+            false,
+            |literal| {
+                resumed_probe
+                    .borrow_mut()
+                    .get_or_insert_with(|| literal.to_owned());
+                true
+            },
+            |_| Ok(true),
+        );
+        let resumed_probe = resumed_probe
+            .into_inner()
+            .expect("the next turn resumed fitting");
+        assert_ne!(resumed_probe, expired_probe);
+
+        for _ in 0..256 {
+            if !replay.pty.written.is_empty() {
+                break;
+            }
+            replay.step(250, b"", false);
+        }
+        let literal = std::str::from_utf8(&replay.pty.written).unwrap();
+        let (payload, index, total) = test_support::multipart_payload(literal, &message);
+        assert_eq!(index, 1);
+        assert!(total >= 129);
+        assert!(body.starts_with(payload));
+        assert_eq!(literal.chars().count(), 512);
+        assert_eq!(
+            broker::get_message(&replay.conn, message.message_id).unwrap(),
+            message
+        );
+    }
+
+    #[test]
+    fn an_editor_change_discards_cuts_fitted_before_the_deadline() {
+        let size = TerminalSize {
+            rows: 20,
+            cols: 560,
+        };
+        let mut replay = Replay::new(
+            CodingAgent::Codex,
+            "0.177.3",
+            ComposerSource::Member,
+            size,
+            LiteralFraming::Plain,
+        );
+        let body = "chunk ".repeat(720) + "last chunk";
+        let message = replay.queue(&body);
+        let (preview, deadline) = replay.drain(0, &codex_composer_frame(size, ""));
+        let clock = replay.clock.clone();
+        let fitted = Cell::new(false);
+        let result = replay.deliver_with_checks(
+            &preview,
+            deadline,
+            false,
+            |literal| {
+                assert!(!fitted.replace(true));
+                assert!(literal.starts_with("[cafleet #"));
+                assert_eq!(literal.chars().count(), 512);
+                clock.advance(deadline.duration_since(clock.now()));
+                true
+            },
+            |_| Ok(true),
+        );
+        assert!(fitted.get());
+        assert_eq!(result.reason, "planning");
+        assert!(replay.pty.written.is_empty());
+
+        let (preview, deadline) = replay.drain(250, &codex_composer_frame(size, "operator draft"));
+        let checked_new_draft = Cell::new(false);
+        replay.deliver_with_checks(
+            &preview,
+            deadline,
+            false,
+            |literal| {
+                if !checked_new_draft.replace(true) {
+                    assert!(literal.starts_with(" [cafleet #"));
+                }
+                true
+            },
+            |_| Ok(true),
+        );
+        assert!(checked_new_draft.get());
+        let insertion = std::str::from_utf8(&replay.pty.written).unwrap();
+        assert_eq!(insertion.chars().count(), 512);
+        let (payload, index, total) = test_support::multipart_payload(
+            insertion
+                .strip_prefix(' ')
+                .expect("the changed draft needs a separator"),
+            &message,
+        );
+        assert_eq!((index, total), (1, 10));
+        assert!(body.starts_with(payload));
+        assert_eq!(
+            broker::get_message(&replay.conn, message.message_id).unwrap(),
+            message
+        );
     }
 }

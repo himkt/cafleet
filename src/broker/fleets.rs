@@ -10,6 +10,7 @@ use crate::error::CafleetError;
 use crate::time::now_stamp;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
+use rusqlite::Transaction;
 use rusqlite::params;
 
 const DIRECTOR_NAME: &str = "Director";
@@ -197,25 +198,33 @@ pub(crate) fn list_fleets(conn: &Connection) -> Result<Vec<FleetSummary>, Caflee
     .map_err(crate::error::CafleetError::from)
 }
 
-pub(crate) fn delete_fleet_rows(conn: &Connection, fleet_id: i64) -> Result<usize, CafleetError> {
-    require_fleet(conn, fleet_id)?;
-    conn.execute(
+pub(crate) fn delete_fleet_rows(
+    tx: &Transaction<'_>,
+    fleet_id: i64,
+) -> Result<(usize, Option<i64>), CafleetError> {
+    let fleet = require_fleet(tx, fleet_id)?;
+    let detached = tx.execute(
         "UPDATE director_sessions SET fleet_id=NULL,observed_at=NULL,rows=NULL,columns=NULL,
          min_rows=NULL,min_columns=NULL,delivery_state=NULL,reason=NULL,message_id=NULL,
          last_uncertain_at=NULL,last_uncertain_message_id=NULL WHERE fleet_id=?1",
         [fleet_id],
     )?;
+    let retired = if detached == 1 {
+        crate::broker::retire_preview(tx, fleet.director_member_id)?
+    } else {
+        None
+    };
     let now = now_stamp();
-    conn.execute(
+    tx.execute(
         "UPDATE fleets SET deleted_at=?1 WHERE fleet_id=?2 AND deleted_at IS NULL",
         params![now, fleet_id],
     )?;
-    let deregistered_count = conn.execute(
+    let deregistered_count = tx.execute(
         "UPDATE members SET status='deregistered' WHERE fleet_id=?1 AND status='active'",
         [fleet_id],
     )?;
-    conn.execute("DELETE FROM member_placements WHERE member_id IN (SELECT member_id FROM members WHERE fleet_id=?1)", [fleet_id])?;
-    Ok(deregistered_count)
+    tx.execute("DELETE FROM member_placements WHERE member_id IN (SELECT member_id FROM members WHERE fleet_id=?1)", [fleet_id])?;
+    Ok((deregistered_count, retired))
 }
 
 #[cfg(test)]
@@ -250,6 +259,60 @@ mod tests {
                 .unwrap();
             assert_eq!(count, 0, "{case}: {table}");
         }
+    }
+
+    #[test]
+    fn preview_reservation_fleet_deletion_retires_the_dead_director_binding() {
+        use crate::db::test_support::initialized_file_conn;
+        use crate::runtime::director_session::test_support::Launch;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = initialized_file_conn(&dir);
+        let launch = Launch::new(&conn);
+        let bound = launch.bind(&mut conn);
+        let director = bound.director_id;
+        let head = broker::send_message(&mut conn, director, director, "head").unwrap();
+        let follow_up = broker::send_message(&mut conn, director, director, "follow-up").unwrap();
+        let reserved_at = broker::MessageRecord::FIXTURE_STAMP;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        broker::PreviewReservation {
+            recipient: director,
+            message_id: head.message_id,
+            total: 2,
+            written: 0,
+        }
+        .reserve(&tx, reserved_at)
+        .unwrap();
+        tx.commit().unwrap();
+        launch.stop_native();
+        let changed = conn.execute(
+            "UPDATE director_sessions SET runner_pid=native_pid,runner_started_at=native_started_at WHERE fleet_id=?1",
+            [bound.fleet_id],
+        )
+        .unwrap();
+        assert_eq!(changed, 1);
+
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        delete_fleet_rows(&tx, bound.fleet_id).unwrap();
+        tx.commit().unwrap();
+
+        let binding: Option<i64> = conn
+            .query_row("SELECT fleet_id FROM director_sessions", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(binding, None);
+        let settled = broker::get_message(&conn, head.message_id).unwrap();
+        assert_eq!(settled.status, broker::MessageStatus::Uncertain);
+        assert_eq!(settled.status_timestamp, reserved_at);
+        assert_eq!(
+            broker::get_message(&conn, follow_up.message_id).unwrap(),
+            follow_up
+        );
     }
 
     #[test]
@@ -566,7 +629,9 @@ mod tests {
         assert_eq!(rows[0].member_count, 2);
         crate::broker::members::test_support::deregister_member(&mut conn, worker).unwrap();
         assert_eq!(list_fleets(&conn).unwrap()[0].member_count, 1);
-        delete_fleet_rows(&conn, second).unwrap();
+        let tx = conn.transaction().unwrap();
+        delete_fleet_rows(&tx, second).unwrap();
+        tx.commit().unwrap();
         assert_eq!(list_fleets(&conn).unwrap().len(), 2);
         assert!(
             get_fleet(&conn, second)

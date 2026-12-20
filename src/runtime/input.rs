@@ -26,7 +26,7 @@ use crate::db::bounded_by_inherited;
 use crate::db::with_database_budget;
 use crate::error::CafleetError;
 use crate::pane_lock::PaneLock;
-use crate::runtime::preview::{Delivery, MessagePty, Preview};
+use crate::runtime::preview::{Continuation, Delivery, MessagePty, Preview};
 use crate::runtime::*;
 use crate::time::Deadline;
 use cafleet_terminal::input::{PASTE_END, PASTE_START};
@@ -286,6 +286,7 @@ struct DeferredAttempt {
 #[derive(Clone)]
 pub(crate) struct CurrentRequest {
     observed: ObservedRequest,
+    opening_rule_id: String,
     interaction_id: i64,
     event_id: i64,
     message_id: i64,
@@ -295,6 +296,7 @@ pub(crate) struct CurrentRequest {
 impl CurrentRequest {
     fn same_request(&self, other: &Self) -> bool {
         self.observed.request_generation == other.observed.request_generation
+            && self.opening_rule_id == other.opening_rule_id
             && self.interaction_id == other.interaction_id
             && self.event_id == other.event_id
             && self.message_id == other.message_id
@@ -1015,6 +1017,9 @@ impl InputCoordinator {
                     .interaction
                     .expect("validated current permission interaction");
                 let message_id = view.event.message_id.expect("validated inbox message");
+                let opening_rule_id = view.event.payload_json["evidence"]["rule_id"]
+                    .as_str()
+                    .expect("validated opening event has an evidence rule");
                 let evidence = observation
                     .current_evidence()
                     .ok_or_else(|| error("current inspection observation unavailable"))?
@@ -1057,6 +1062,7 @@ impl InputCoordinator {
                     )?;
                     let next = CurrentRequest {
                         observed: observed.clone(),
+                        opening_rule_id: opening_rule_id.to_owned(),
                         interaction_id: interaction.interaction_id,
                         event_id: view.event.event_id,
                         message_id,
@@ -1263,11 +1269,12 @@ impl InputCoordinator {
             "permission request token or current plan binding changed",
         )?;
         ensure(
-            bound
-                .observed
-                .answer_matches
-                .iter()
-                .any(|m| m.plan() == &selection.plan),
+            observed.request_rule_id == selection.plan.capability().request_rule_id()
+                && bound
+                    .observed
+                    .answer_matches
+                    .iter()
+                    .any(|m| m.plan() == &selection.plan),
             "selected permission plan changed",
         )?;
         Ok(())
@@ -1449,17 +1456,23 @@ impl InputCoordinator {
             .interaction
             .as_ref()
             .expect("validated permission interaction");
+        let bound = &selection.binding;
         ensure(
-            interaction.episode_seq == selection.binding.observed.episode_seq
-                && view.event.message_id == Some(selection.binding.message_id)
+            interaction.episode_seq == bound.observed.episode_seq
+                && view.event.message_id == Some(bound.message_id)
+                && view.event.payload_json["evidence"]["rule_id"].as_str()
+                    == Some(bound.opening_rule_id.as_str())
                 && request.expected_owner_epoch == self.run.owner_epoch,
             "permission response current association changed",
         )?;
         let capability = selection.plan.capability();
         ensure(
             capability.backend().name() == self.run.backend
-                && view.event.payload_json["evidence"]["rule_id"].as_str()
-                    == Some(capability.request_rule_id())
+                && capability.request_rule_id() == bound.observed.request_rule_id
+                && self.backend.permission_opening_matches_live(
+                    &bound.opening_rule_id,
+                    &bound.observed.request_rule_id,
+                )
                 && capability.key() == &request.key,
             "answer capability does not match this request",
         )
@@ -1742,6 +1755,14 @@ impl InputCoordinator {
             "receipt current run identity changed",
         )?;
         self.lock.validate(conn, &current.owner())
+    }
+
+    pub(super) fn validate_preview_teardown(&self, conn: &Connection) -> Result<()> {
+        let member = crate::broker::get_member(conn, self.run.member_id, self.run.fleet_id)?;
+        ensure(
+            member.is_some_and(|member| member.placement == self.placement),
+            "preview member placement changed",
+        )
     }
 
     fn validate_receipt_cache(&self, input: &storage::InputOperation) -> Result<()> {
@@ -2122,7 +2143,7 @@ impl InputCoordinator {
                     ))));
                 }
                 Some(OrdinaryBlocker::Interaction) => Err(interaction_cause(&status).as_str()),
-                None if self.marker.busy()
+                None if self.marker.blocks_explicit()
                     || self.pending.is_some()
                     || !self.queue.is_empty()
                     || self.finalization.is_some()
@@ -2323,8 +2344,13 @@ impl InputCoordinator {
         self.marker.reset_quiet();
     }
 
+    #[cfg(test)]
     pub(super) fn staged_message_id(&self) -> Option<i64> {
         self.marker.message_id()
+    }
+
+    pub(super) fn occupied_message_part(&self) -> Option<(i64, usize)> {
+        self.marker.occupied_part()
     }
 
     pub(super) fn track_message_eligibility(
@@ -2341,6 +2367,7 @@ impl InputCoordinator {
             || !Self::preview_observation_eligible(observation)
         {
             self.marker.reset_quiet();
+            self.marker.planning = None;
         }
     }
 
@@ -2349,22 +2376,24 @@ impl InputCoordinator {
         ordinary_blocker(&status).is_none() && !status.retained_draft
     }
 
-    pub(super) fn message_pane(&mut self, allow_stage: bool) -> Result<Option<PaneLock>> {
-        if self.pending.is_some()
-            || self.finalization.is_some()
-            || self.input_fenced
-            || !self.verified_composer(ComposerOperation::Prompt)
-            || !(self.marker.busy()
-                || allow_stage && !self.marker.fenced() && self.queue.is_empty())
-        {
+    pub(super) fn message_pane(&mut self, allow_stage: bool) -> bool {
+        let observe = self.verified_composer(ComposerOperation::Prompt)
+            && (self.marker.busy() || allow_stage && self.can_stage_message());
+        if !observe {
             self.marker.reset_quiet();
-            return Ok(None);
+            self.marker.planning = None;
         }
-        let pane = PaneLock::try_acquire(&self.database_url, &self.placement)?;
-        if pane.is_none() {
-            self.marker.reset_quiet();
-        }
-        Ok(pane)
+        observe
+    }
+
+    fn can_enter_message(&self) -> bool {
+        self.pending.is_none() && self.finalization.is_none() && !self.input_fenced
+    }
+
+    fn can_stage_message(&self) -> bool {
+        self.can_enter_message()
+            && !self.marker.fenced()
+            && (self.marker.owner.is_some() || self.queue.is_empty())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2374,7 +2403,9 @@ impl InputCoordinator {
         transport: &mut Transport,
         outer: &mut impl ByteInput,
         pty: &mut impl PtyIo,
-        observation: &ObservationController,
+        display: &mut impl Display,
+        observation: &mut ObservationController,
+        writer: &EventWriter,
         allow_stage: bool,
         deadline: Instant,
         halted: impl Fn() -> bool,
@@ -2385,6 +2416,7 @@ impl InputCoordinator {
         self.marker.track(transport);
         if halted() || !Self::preview_observation_eligible(observation) {
             self.marker.reset_quiet();
+            self.marker.planning = None;
             return Ok(());
         }
         let preview = Preview::inspect(
@@ -2401,8 +2433,11 @@ impl InputCoordinator {
             .expect("verified member prompt plan");
         let before = transport.human_generation();
         let before_pointer = transport.pointer_generation();
+        let allow_enter = self.can_enter_message();
+        let allow_stage = allow_stage && self.can_stage_message() && !explicit_literal_blocks;
         let result = Delivery {
             recipient: self.run.member_id,
+            pane: Some((&self.database_url, &self.placement)),
             marker: &mut self.marker,
             plan: &plan,
             framing: if transport.bracketed_paste() {
@@ -2410,7 +2445,8 @@ impl InputCoordinator {
             } else {
                 LiteralFraming::Plain
             },
-            allow_stage: allow_stage && self.queue.is_empty() && !explicit_literal_blocks,
+            allow_enter,
+            allow_stage,
             deadline,
             resize_pending: &resize_pending,
         }
@@ -2430,6 +2466,27 @@ impl InputCoordinator {
                     && !storage::has_unresolved_ordinary_attempt(tx, self.run.run_id)?)
             },
             halted,
+            |io, deadline, previous_seq| {
+                let drain = io.transport.quiesce_for_preview_continuation(
+                    io.outer,
+                    io.pty,
+                    display,
+                    &mut observation.observer(writer, io.clock),
+                    deadline,
+                )?;
+                let drain = if Self::preview_observation_eligible(observation) {
+                    drain
+                } else {
+                    InputDrain::Pending
+                };
+                Continuation::observe(
+                    drain,
+                    &self.composer_reader,
+                    ComposerSource::Member,
+                    io.transport,
+                    previous_seq,
+                )
+            },
         );
         let accounting = self.account_manual(transport, before, before_pointer);
         let report = combine_manual_progress(result, accounting)?;
@@ -2947,7 +3004,7 @@ impl InputCoordinator {
         observation: &ObservationController,
         deadline: Instant,
     ) -> Result<()> {
-        if self.input_fenced || self.marker.busy() {
+        if self.input_fenced || self.marker.blocks_explicit() {
             return Ok(());
         }
         let Some(head) = self.queue.front() else {
@@ -5695,6 +5752,44 @@ pub(super) fn receive_input_expiration(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_disarmed_partial_message_releases_queued_input_after_manual_submit() {
+        use crate::broker::MessageStatus::Uncertain;
+        use crate::runtime::service::test_support::scenario::{Paint, Runner, Step};
+        use std::time::Duration;
+
+        const BODY: &str = "partially typed notification";
+        const PROMPT: &str = "explicit prompt after clearance";
+        let mut runner = Runner::message_runner(Paint::Empty);
+        runner.child.write_limit = Some(20);
+        runner.child.write_stop_after = Some(20);
+        runner.step(Step::Message(BODY));
+        runner.run_for(Duration::from_secs(1));
+        let literal = runner.message_line(BODY);
+        let prefix = &literal.as_bytes()[..20];
+        assert_eq!(runner.child.written, prefix);
+        assert_eq!(runner.message_status(BODY), Uncertain);
+
+        runner.child.write_limit = None;
+        runner.child.write_stop_after = None;
+        runner.step(Step::Prompt {
+            key: "prompt:after-disarmed-message",
+            literal: PROMPT,
+        });
+        runner.repaint(Paint::Empty);
+        runner.run_for(Duration::from_secs(2));
+        assert_eq!(runner.child.written, prefix);
+
+        runner.set_paint(Paint::Whole);
+        runner.step(Step::Type(b"\r"));
+        runner.run_for(Duration::from_secs(3));
+        assert_eq!(
+            runner.child.written,
+            [prefix, b"\r", PROMPT.as_bytes(), b"\r"].concat()
+        );
+        assert_eq!(runner.message_status(BODY), Uncertain);
+    }
+
     #[test]
     fn staged_bracketed_message_submits_on_the_first_inspection_after_paste_mode_returns() {
         use crate::broker::MessageStatus::Sent;
@@ -10832,6 +10927,10 @@ mod tests {
                 }
             }
             impl PtyIo for Pty {
+                fn wait_writable(&mut self, _: Instant) -> io::Result<()> {
+                    Ok(())
+                }
+
                 fn try_write(&mut self, bytes: &[u8]) -> io::Result<usize> {
                     assert!(!bytes.is_empty());
                     self.offers.push(bytes.to_vec());
@@ -11615,18 +11714,26 @@ mod tests {
         pub(super) fn with_opencode_inspection(
             body: impl FnOnce(&mut Host, Arc<AtomicUsize>, Arc<AtomicBool>),
         ) {
-            use crate::runtime::input::tests::ordinary_prompt::composer_reliability::opencode_verification_screen_with_width;
-
             let size = crate::runtime::TerminalSize {
                 rows: 36,
                 cols: 120,
             };
+            with_opencode_host("2.1.4", size, body);
+        }
+
+        pub(super) fn with_opencode_host(
+            native_version: &str,
+            size: crate::runtime::TerminalSize,
+            body: impl FnOnce(&mut Host, Arc<AtomicUsize>, Arc<AtomicBool>),
+        ) {
+            use crate::runtime::input::tests::ordinary_prompt::composer_reliability::opencode_verification_screen_with_width;
+
             with_host_config(
                 None,
                 b"\r".to_vec(),
                 HostConfig {
                     backend: crate::coding_agent::CodingAgent::Opencode,
-                    native_version: Some("2.1.4"),
+                    native_version: Some(native_version),
                     size,
                     screen: opencode_verification_screen_with_width(size.cols, &[""], 3),
                     ..HostConfig::metadata()
@@ -11819,7 +11926,7 @@ mod tests {
                 moved.observed.output_seq += 1;
                 assert!(current.same_request(&moved), "output_seq stays unbound");
                 type Mutation<'a> = (&'a str, Box<dyn Fn(&mut CurrentRequest) + 'a>);
-                let mutations: [Mutation; 12] = [
+                let mutations: [Mutation; 13] = [
                     (
                         "request_generation",
                         Box::new(|r| r.observed.request_generation += 1),
@@ -11827,6 +11934,7 @@ mod tests {
                     ("interaction_id", Box::new(|r| r.interaction_id += 1)),
                     ("event_id", Box::new(|r| r.event_id += 1)),
                     ("message_id", Box::new(|r| r.message_id += 1)),
+                    ("opening_rule_id", Box::new(|r| r.opening_rule_id.push('x'))),
                     ("manual_generation", Box::new(|r| r.manual_generation += 1)),
                     ("episode_seq", Box::new(|r| r.observed.episode_seq += 1)),
                     (
@@ -13583,6 +13691,213 @@ mod tests {
                 let source: serde_json::Value = serde_json::from_str(lines_from).unwrap();
                 screen["lines"] = source["lines"].clone();
                 native_fixture_bytes(&screen.to_string())
+            }
+
+            fn opencode_resize_prompt(
+                cols: u16,
+                compact: bool,
+                focused: PermissionDecision,
+            ) -> Vec<u8> {
+                const COMMAND: &str = "/usr/bin/touch CF275_ALLOW.executed";
+                const MENU: &str = "\x1b[48;2;32;32;32m";
+                const FOCUS: &str = "\x1b[48;2;35;52;75m";
+                let inset = if compact { "" } else { "  " };
+                let heading = if compact {
+                    "# Shell command"
+                } else {
+                    "   # Shell command"
+                };
+                let box_width = usize::from(cols) - if compact { 1 } else { 4 };
+                let boxed = |label: &str| {
+                    format!("\x1b[48;2;20;20;20m{label:<box_width$}\x1b[38;2;32;32;32m█\x1b[0m")
+                };
+                let controls = if compact {
+                    "  pgup/pgdn scroll"
+                } else {
+                    "  ⇆ select  enter confirm  esc reject"
+                };
+                let (allow, reject) = match focused {
+                    PermissionDecision::Allow => (FOCUS, MENU),
+                    PermissionDecision::Deny => (MENU, FOCUS),
+                };
+                format!(
+                    "\x1b[2J\x1b[15;1H{inset}△ Permission required\r\n{}\r\n{}\r\n{}\r\n\
+                     {MENU}{inset} {allow}Allow once{MENU}   Always allow   {reject}Reject{MENU}{controls}\x1b[0m",
+                    boxed(heading),
+                    boxed(&format!("{inset}$ {COMMAND}")),
+                    boxed(""),
+                )
+                .into_bytes()
+            }
+
+            #[test]
+            fn opencode_resize_accepts_a_fresh_compact_token_for_the_original_opening() {
+                use crate::runtime::TerminalSize;
+                use crate::runtime::input::tests::permission_inspection_contracts::with_opencode_host;
+
+                const WIDE_RULE: &str = "opencode-shell-permission";
+                const COMPACT_RULE: &str = "opencode-shell-permission-compact";
+                let wide = TerminalSize {
+                    rows: 43,
+                    cols: 114,
+                };
+                let narrow = TerminalSize { rows: 43, cols: 53 };
+                with_opencode_host("2.4.5", wide, |h, _, _| {
+                    h.show(opencode_resize_prompt(
+                        wide.cols,
+                        false,
+                        PermissionDecision::Allow,
+                    ));
+                    let ids = settled_ids(h);
+                    let opening = storage::get_event(&h.fixture.conn, ids.0).unwrap().event;
+                    assert_eq!(opening.payload_json["evidence"]["rule_id"], WIDE_RULE);
+                    let first = inspect(h, ids);
+                    let stale = command(h, &first, PermissionDecision::Allow);
+
+                    h.transport.resize(&mut h.pty, narrow).unwrap();
+                    h.show(opencode_resize_prompt(
+                        narrow.cols,
+                        true,
+                        PermissionDecision::Allow,
+                    ));
+                    assert_eq!(settled_ids(h), ids);
+                    let live = h
+                        .controller
+                        .current_request()
+                        .expect("the compact form is actionable");
+                    assert_eq!(live.request_rule_id, COMPACT_RULE);
+                    assert!(
+                        live.answer_matches.iter().any(|matched| matched
+                            .plan()
+                            .capability()
+                            .answer_rule_id()
+                            == "opencode-shell-compact-allow-once")
+                    );
+                    assert!(h.respond(&stale).is_err());
+                    assert!(h.pty.offers.is_empty());
+
+                    let fresh = inspect(h, ids);
+                    assert_ne!(fresh.request_token, first.request_token);
+                    assert_eq!(
+                        (
+                            fresh.event_id,
+                            fresh.interaction_id,
+                            fresh.message_id,
+                            fresh.episode_seq
+                        ),
+                        ids
+                    );
+                    assert_eq!(
+                        refused_reason(h, &stale),
+                        "permission response token identity changed"
+                    );
+                    assert!(h.pty.offers.is_empty());
+
+                    let input = command(h, &fresh, PermissionDecision::Allow);
+                    assert!(h.respond(&input).unwrap().is_none());
+                    arm_stage(h, 1);
+                    h.drain();
+                    let result = response(h.advance().expect("the compact allow stage completes"));
+                    assert_eq!(result.submission.status, SubmissionStatus::Accepted);
+                    assert_eq!(result.submission.stage, SubmissionStage::Submitted);
+                    assert_eq!((result.event_id, result.interaction_id), (ids.0, ids.1));
+                    assert_eq!(h.pty.offers, [b"\r".to_vec()]);
+                    assert_eq!(opened(h), 1);
+                    assert_eq!(
+                        storage::get_event(&h.fixture.conn, ids.0).unwrap().event,
+                        opening
+                    );
+                });
+            }
+
+            #[test]
+            fn opencode_resized_deny_requires_the_compact_reason_gate() {
+                use crate::runtime::TerminalSize;
+                use crate::runtime::input::tests::permission_inspection_contracts::with_opencode_host;
+
+                const COMPACT_REASON: &str = "\x1b[2J\x1b[15;1H△ Reject permission\r\n\r\nTell OpenCode what to do differently\r\n\r\nenter reject esc back";
+                const WIDE_REASON: &str = "\x1b[2J\x1b[15;1H  △ Reject permission\r\n\r\n  Tell OpenCode what to do differently\r\n\r\n  Tell OpenCode what to do differently\r\n  enter confirm  esc cancel";
+                let wide = TerminalSize {
+                    rows: 43,
+                    cols: 114,
+                };
+                let narrow = TerminalSize { rows: 43, cols: 53 };
+                for (name, reason, accepted) in [
+                    ("original wide reason form", WIDE_REASON, false),
+                    ("current compact reason form", COMPACT_REASON, true),
+                ] {
+                    with_opencode_host("2.4.5", wide, |h, calls, _| {
+                        h.show(opencode_resize_prompt(
+                            wide.cols,
+                            false,
+                            PermissionDecision::Allow,
+                        ));
+                        let ids = settled_ids(h);
+                        let opening = storage::get_event(&h.fixture.conn, ids.0).unwrap().event;
+                        let first = inspect(h, ids);
+
+                        h.transport.resize(&mut h.pty, narrow).unwrap();
+                        h.show(opencode_resize_prompt(
+                            narrow.cols,
+                            true,
+                            PermissionDecision::Allow,
+                        ));
+                        assert_eq!(settled_ids(h), ids, "{name}");
+                        let fresh = inspect(h, ids);
+                        assert_ne!(fresh.request_token, first.request_token, "{name}");
+                        let fresh_tokens = calls.load(Ordering::SeqCst);
+                        let input = command(h, &fresh, PermissionDecision::Deny);
+                        let deadline = soon(h, 3000);
+                        assert!(
+                            h.respond_until(&input, deadline).unwrap().is_none(),
+                            "{name}"
+                        );
+                        write_stage(h, 1);
+                        assert_eq!(h.pty.offers, [b"h".to_vec()], "{name}");
+                        h.show(opencode_resize_prompt(
+                            narrow.cols,
+                            true,
+                            PermissionDecision::Deny,
+                        ));
+                        write_stage(h, 2);
+                        let mut expected = vec![b"h".to_vec(), b"\r".to_vec()];
+                        assert_eq!(h.pty.offers, expected, "{name}");
+
+                        h.show(reason.as_bytes().to_vec());
+                        let outcome = settle(h, deadline);
+                        if accepted {
+                            let result = outcome
+                                .unwrap()
+                                .expect("the compact reason gate completes denial");
+                            assert_eq!(
+                                result.submission.status,
+                                SubmissionStatus::Accepted,
+                                "{name}"
+                            );
+                            assert_eq!(
+                                result.submission.stage,
+                                SubmissionStage::Submitted,
+                                "{name}"
+                            );
+                            assert_eq!(
+                                (result.event_id, result.interaction_id),
+                                (ids.0, ids.1),
+                                "{name}"
+                            );
+                            expected.push(b"\r".to_vec());
+                        } else {
+                            assert_uncertain(outcome);
+                        }
+                        assert_eq!(h.pty.offers, expected, "{name}");
+                        assert_eq!(calls.load(Ordering::SeqCst), fresh_tokens, "{name}");
+                        assert_eq!(opened(h), 1, "{name}");
+                        assert_eq!(
+                            storage::get_event(&h.fixture.conn, ids.0).unwrap().event,
+                            opening,
+                            "{name}"
+                        );
+                    });
+                }
             }
 
             #[test]

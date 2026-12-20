@@ -4,7 +4,7 @@ use crate::broker::{self, Placement};
 use crate::coding_agent::CodingAgent;
 use crate::error::Result;
 use crate::multiplexer::{MultiplexerContext, caller};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -145,6 +145,10 @@ impl Session {
         let Some(fleet_id) = fleet else {
             return Ok(None);
         };
+        Ok(Some(self.resolve_binding(conn, fleet_id)?))
+    }
+
+    fn resolve_binding(&self, conn: &Connection, fleet_id: i64) -> Result<Binding> {
         let director_id = broker::require_live_fleet(conn, fleet_id)?.director_member_id;
         let placement = broker::director_placement(conn, fleet_id)?;
         ensure(
@@ -156,11 +160,11 @@ impl Session {
                 && placement.mux_pane_id.as_ref() == Some(&self.context.pane_id),
             "Director placement changed",
         )?;
-        Ok(Some(Binding {
+        Ok(Binding {
             fleet_id,
             director_id,
             placement,
-        }))
+        })
     }
 
     pub(crate) fn publish_sample(
@@ -188,10 +192,35 @@ impl Session {
 
     pub(crate) fn remove(&self, conn: &Connection) -> Result<()> {
         ensure_same_database(conn, &self.database)?;
-        conn.execute(
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM director_sessions WHERE session_id=?1)",
+            [&self.id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Ok(());
+        }
+        let (session, fleet) = Self::read(&tx, &self.runner)?;
+        ensure(self == &session, "Director session identity changed")?;
+        let retired = match fleet {
+            Some(fleet_id) => {
+                let binding = self.resolve_binding(&tx, fleet_id)?;
+                broker::retire_preview(&tx, binding.director_id)?
+            }
+            None => None,
+        };
+        let changed = tx.execute(
             "DELETE FROM director_sessions WHERE session_id=?1",
             [&self.id],
         )?;
+        ensure(changed == 1, "Director session changed during removal")?;
+        tx.commit()?;
+        if let Some(message_id) = retired {
+            eprintln!(
+                "Director message {message_id}: preview delivery uncertain after session removal"
+            );
+        }
         Ok(())
     }
 }
@@ -597,6 +626,60 @@ mod tests {
                 .unwrap()
                 .director_member_id,
             bound.director_id
+        );
+    }
+
+    #[test]
+    fn preview_reservation_director_remove_retires_the_head_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = initialized_file_conn(&dir);
+        let launch = Launch::new(&conn);
+        let bound = launch.bind(&mut conn);
+        let director = bound.director_id;
+        let head = broker::send_message(&mut conn, director, director, "head").unwrap();
+        let follow_up = broker::send_message(&mut conn, director, director, "follow-up").unwrap();
+        let reserved_at = broker::MessageRecord::FIXTURE_STAMP;
+        let reservation = broker::PreviewReservation {
+            recipient: director,
+            message_id: head.message_id,
+            total: 2,
+            written: 0,
+        };
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        reservation.reserve(&tx, reserved_at).unwrap();
+        tx.commit().unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER reject_session_remove BEFORE DELETE ON director_sessions
+             BEGIN SELECT RAISE(ABORT, 'injected session removal failure'); END;",
+        )
+        .unwrap();
+        assert!(launch.session.remove(&conn).is_err());
+        assert_eq!(launch.session.binding(&conn).unwrap(), Some(bound));
+        assert_eq!(broker::get_message(&conn, head.message_id).unwrap(), head);
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        reservation.validate(&tx).unwrap();
+        tx.rollback().unwrap();
+        conn.execute_batch("DROP TRIGGER reject_session_remove")
+            .unwrap();
+
+        launch.stop_native();
+        launch.session.remove(&conn).unwrap();
+        let sessions: i64 = conn
+            .query_row("SELECT count(*) FROM director_sessions", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(sessions, 0);
+        let settled = broker::get_message(&conn, head.message_id).unwrap();
+        assert_eq!(settled.status, broker::MessageStatus::Uncertain);
+        assert_eq!(settled.status_timestamp, reserved_at);
+        assert_eq!(
+            broker::oldest_queued_message(&conn, director).unwrap(),
+            Some(follow_up)
         );
     }
 

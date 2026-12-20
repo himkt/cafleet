@@ -1740,6 +1740,7 @@ pub(crate) mod test_support {
     pub(in crate::coding_agent) fn verify_bundled_screen(screen: &Value) -> Result<()> {
         let optional = [
             "composer_evidence",
+            "notification_evidence",
             "cell_backgrounds",
             "cell_styles",
             "multiplexer",
@@ -2130,6 +2131,363 @@ pub(crate) mod test_support {
     enum EvidenceMultiplexer {
         Tmux,
         Herdr,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum NotificationRole {
+        Member,
+        Director,
+    }
+
+    impl NotificationRole {
+        fn subject(self) -> &'static str {
+            match self {
+                Self::Member => "notification/member",
+                Self::Director => "notification/director",
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum NotificationKind {
+        Single,
+        Part,
+        Hold,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct NotificationEvidence {
+        role: NotificationRole,
+        multiplexer: EvidenceMultiplexer,
+        kind: NotificationKind,
+        literal: String,
+    }
+
+    static NOTIFICATION_ENVELOPE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(\[cafleet #[1-9][0-9]* from #[1-9][0-9]*\] resume your work if something was running) \| (body|part): (.+)\z")
+            .expect("notification envelope pattern")
+    });
+    static NOTIFICATION_PART: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(.+) \[([1-9][0-9]*)/([1-9][0-9]*)\]\z").expect("notification part pattern")
+    });
+    const NOTIFICATION_SCALARS: usize = 512;
+
+    struct NotificationPart<'a> {
+        envelope: &'a str,
+        payload: &'a str,
+        index: usize,
+        total: usize,
+    }
+
+    #[derive(Default)]
+    struct NotificationBoundary<'a> {
+        geometry: Option<(u16, u16)>,
+        singles: usize,
+        holds: usize,
+        parts: Vec<NotificationPart<'a>>,
+    }
+
+    impl<'a> NotificationBoundary<'a> {
+        fn record(
+            &mut self,
+            record: &'a NotificationEvidence,
+            boundary: usize,
+            allowed: bool,
+            label: &str,
+        ) -> Result<String> {
+            let parsed = NOTIFICATION_ENVELOPE
+                .captures(&record.literal)
+                .ok_or_else(|| invalid(format!("{label}: invalid notification envelope")))?;
+            let envelope = parsed
+                .get(1)
+                .expect("notification envelope capture")
+                .as_str();
+            let body = parsed.get(3).expect("notification body capture").as_str();
+            let scalar_count = record.literal.chars().count();
+            match record.kind {
+                NotificationKind::Single => {
+                    require(
+                        &parsed[2] == "body" && scalar_count == boundary && allowed,
+                        &format!("{label}: expected a fitting {boundary}-scalar single"),
+                    )?;
+                    self.singles += 1;
+                }
+                NotificationKind::Part => {
+                    require(
+                        &parsed[2] == "part" && scalar_count <= boundary && allowed,
+                        &format!("{label}: part exceeds its limit or has the wrong tag"),
+                    )?;
+                    let suffix = NOTIFICATION_PART
+                        .captures(body)
+                        .ok_or_else(|| invalid(format!("{label}: invalid part suffix")))?;
+                    let number = |field: usize| {
+                        suffix[field]
+                            .parse::<usize>()
+                            .map_err(|cause| invalid(format!("{label}: {cause}")))
+                    };
+                    let (index, total) = (number(2)?, number(3)?);
+                    require(
+                        total >= 2 && index <= total,
+                        &format!("{label}: part index outside the series"),
+                    )?;
+                    self.parts.push(NotificationPart {
+                        envelope,
+                        payload: suffix
+                            .get(1)
+                            .expect("notification payload capture")
+                            .as_str(),
+                        index,
+                        total,
+                    });
+                }
+                NotificationKind::Hold => {
+                    require(
+                        &parsed[2] == "body" && scalar_count == boundary + 1,
+                        &format!("{label}: hold requires a single one scalar above the boundary"),
+                    )?;
+                    self.holds += 1;
+                }
+            }
+            let first = body.chars().next().expect("nonempty notification body");
+            Ok(format!("{envelope} | part: {first} [1/2]"))
+        }
+
+        fn validate(&mut self, boundary: usize, label: &str) -> Result<()> {
+            require(
+                self.singles == 1,
+                &format!("{label}: one boundary single required"),
+            )?;
+            if self.holds == 1 && self.parts.is_empty() {
+                return Ok(());
+            }
+            require(
+                self.holds == 0,
+                &format!("{label}: conflicting overflow evidence"),
+            )?;
+            self.parts.sort_unstable_by_key(|part| part.index);
+            let first = self
+                .parts
+                .first()
+                .ok_or_else(|| invalid(format!("{label}: missing overflow evidence")))?;
+            require(
+                first.total == self.parts.len()
+                    && self.parts.iter().zip(1..).all(|(part, index)| {
+                        part.index == index
+                            && part.total == first.total
+                            && part.envelope == first.envelope
+                    }),
+                &format!("{label}: expected one complete multipart series"),
+            )?;
+            let single_prefix = format!("{} | body: ", first.envelope);
+            let single_scalars = single_prefix.chars().count()
+                + self
+                    .parts
+                    .iter()
+                    .map(|part| part.payload.chars().count())
+                    .sum::<usize>();
+            require(
+                single_scalars == boundary + 1,
+                &format!(
+                    "{label}: reassembled single has {single_scalars} scalars, expected {}",
+                    boundary + 1
+                ),
+            )
+        }
+    }
+
+    fn replay_notification(
+        backend: CodingAgent,
+        screen: &Value,
+        source: ComposerSource<'_>,
+        evidence: &NotificationEvidence,
+        frame: LiteralFraming,
+        minimum_part: &str,
+        label: &str,
+    ) -> Result<(u16, u16)> {
+        let snapshot = replay_captured_value(screen);
+        let detector = Detector::new(backend, None);
+        let chunks = [evidence.literal.as_str()];
+        let hold = matches!(evidence.kind, NotificationKind::Hold);
+        let inspected = detector.inspect_composer(
+            &snapshot,
+            ComposerContext {
+                source,
+                phase: if hold {
+                    ComposerPhase::Admission
+                } else {
+                    ComposerPhase::PreSubmit
+                },
+                operation: ComposerOperation::Prompt,
+                fit_cols: snapshot.cols,
+                expected: (!hold).then_some(ExpectedComposer {
+                    chunks: &chunks,
+                    require_visible_literal: true,
+                }),
+            },
+        )?;
+        let editor = inspected
+            .editor
+            .as_ref()
+            .ok_or_else(|| invalid(format!("{label}: expected a native editor")))?;
+        verify_unmasked_composer(label, screen, editor.editable)?;
+        let matching = match evidence.kind {
+            NotificationKind::Single | NotificationKind::Part => {
+                if inspected.comparison == CompareOutcome::Complete {
+                    true
+                } else if let Some(text) = detector.composer_text(&snapshot)? {
+                    let draft = backend
+                        .native_draft_match(&snapshot)?
+                        .expect("extracted text has native draft bounds");
+                    editor.mode == ComposerMode::Chat
+                        && draft.region.top == editor.editable.top
+                        && draft.composer_bottom == Some(editor.editable.bottom)
+                        && !text.clipped
+                        && !text.explicit_scroll
+                        && text
+                            .segments
+                            .iter()
+                            .all(|segment| matches!(segment, Segment::Text(_)))
+                        && text.compare_legacy(&chunks) == CompareOutcome::Complete
+                } else {
+                    false
+                }
+            }
+            NotificationKind::Hold => {
+                inspected.observation.kind == ObservationKind::ComposerEmpty
+                    && inspected
+                        .notification()
+                        .is_some_and(|draft| draft.admission && draft.text.is_empty())
+                    && inspected.insertion(&evidence.literal, frame).is_none()
+                    && inspected.insertion(minimum_part, frame).is_none()
+            }
+        };
+        require(
+            inspected.guard == ComposerGuard::Clear && matching,
+            &format!(
+                "{label}: editor could not verify the notification ({} / {})",
+                inspected.layout_name(),
+                inspected.after_name()
+            ),
+        )?;
+        Ok((snapshot.rows, snapshot.cols))
+    }
+
+    pub(crate) fn validate_notification_fixtures(files: &[(CodingAgent, Value)]) -> Result<()> {
+        let mut replay_errors = Vec::new();
+        for &(backend, ref file) in files {
+            let prompt = backend
+                .composer_plan(ComposerOperation::Prompt)
+                .expect("notification recipient has a prompt plan");
+            let director = backend.native_director_pty();
+            let screens = file["screens"]
+                .as_object()
+                .ok_or_else(|| invalid("object required"))?;
+            let evidence = screens
+                .iter()
+                .filter_map(|(id, screen)| {
+                    screen.get("notification_evidence").map(|value| {
+                        NotificationEvidence::deserialize(value)
+                            .map(|evidence| (id.as_str(), evidence))
+                            .map_err(|cause| invalid(format!("{id}: {cause}")))
+                    })
+                })
+                .collect::<Result<BTreeMap<_, _>>>()?;
+            let mut cited = BTreeSet::new();
+            for (role, source, frame, plain_limit) in [
+                (
+                    NotificationRole::Member,
+                    ComposerSource::Member,
+                    prompt.literal_framing,
+                    prompt.plain_literal_limit,
+                ),
+                (
+                    NotificationRole::Director,
+                    ComposerSource::Director(director),
+                    director.literal_framing,
+                    director.plain_limit,
+                ),
+            ] {
+                let subject = role.subject();
+                let boundary = match (frame, plain_limit) {
+                    (LiteralFraming::Plain, Some(limit)) => {
+                        usize::try_from(limit.max.get().min(NOTIFICATION_SCALARS as u64))
+                            .expect("notification limit fits in usize")
+                    }
+                    _ => NOTIFICATION_SCALARS,
+                };
+                let mut groups = BTreeMap::<_, NotificationBoundary<'_>>::new();
+                let ids = file["citations"][subject].as_array().ok_or_else(|| {
+                    invalid(format!(
+                        "{} / {subject}: notification citations required",
+                        backend.name()
+                    ))
+                })?;
+                for id in ids {
+                    let id = id
+                        .as_str()
+                        .ok_or_else(|| invalid(format!("{subject}: expected screen ID")))?;
+                    let label = format!("{} / {subject} / {id}", backend.name());
+                    let record = evidence.get(id).ok_or_else(|| {
+                        invalid(format!("{label}: notification evidence required"))
+                    })?;
+                    require(
+                        record.role == role && cited.insert(id),
+                        &format!("{label}: notification role or citation differs"),
+                    )?;
+                    let screen = &screens[id];
+                    require(
+                        screen.get("multiplexer").is_none_or(|mux| {
+                            mux == "herdr" && record.multiplexer == EvidenceMultiplexer::Herdr
+                        }),
+                        &format!("{label}: notification multiplexer differs from capture"),
+                    )?;
+                    let allowed = frame != LiteralFraming::Plain
+                        || match role {
+                            NotificationRole::Member => {
+                                prompt.plain_literal_allowed(&record.literal)
+                            }
+                            NotificationRole::Director => {
+                                director.plain_literal_allowed(&record.literal)
+                            }
+                        };
+                    let group = groups.entry(record.multiplexer).or_default();
+                    let minimum_part = group.record(record, boundary, allowed, &label)?;
+                    let replay = replay_notification(
+                        backend,
+                        screen,
+                        source,
+                        record,
+                        frame,
+                        &minimum_part,
+                        &label,
+                    );
+                    match replay {
+                        Ok(geometry) => require(
+                            *group.geometry.get_or_insert(geometry) == geometry,
+                            &format!("{label}: geometry changed during boundary measurement"),
+                        )?,
+                        Err(cause) => replay_errors.push(cause.message().into_owned()),
+                    }
+                }
+                for mux in [EvidenceMultiplexer::Tmux, EvidenceMultiplexer::Herdr] {
+                    let label = format!("{} / {subject} / {mux:?}", backend.name());
+                    groups
+                        .get_mut(&mux)
+                        .ok_or_else(|| {
+                            invalid(format!("{label}: missing native notification fixtures"))
+                        })?
+                        .validate(boundary, &label)?;
+                }
+            }
+            require(
+                cited.len() == evidence.len(),
+                &format!("{}: uncited notification evidence", backend.name()),
+            )?;
+        }
+        require(replay_errors.is_empty(), &replay_errors.join("\n"))
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -2803,10 +3161,8 @@ pub(crate) mod test_support {
         (editor.text_rule == rule).then(|| editor.geometry.clone())
     }
 
-    pub(super) const SHORTEST_MESSAGE_FORMS: [&str; 2] = [
-        "[cafleet #1 from #1] resume your work if something was running | body: x",
-        "[cafleet #1 from #1] resume your work if something was running | fetch: cafleet message show 1 --json",
-    ];
+    const SHORTEST_MESSAGE_FORM: &str =
+        "[cafleet #1 from #1] resume your work if something was running | body: x";
 
     fn validate_composer_empty_hold(
         id: &str,
@@ -2824,9 +3180,7 @@ pub(crate) mod test_support {
         let framing = literal_framing(backend, ComposerOperation::Prompt)?;
         require(
             !live.is_some_and(|live| {
-                SHORTEST_MESSAGE_FORMS
-                    .iter()
-                    .any(|literal| live.fits_visible(literal, framing, Headroom::Zero))
+                live.fits_visible(SHORTEST_MESSAGE_FORM, framing, Headroom::Zero)
             }),
             &format!("geometry_hold fixture {id} fits a message literal"),
         )
@@ -3573,6 +3927,465 @@ mod tests {
             .find(|plan| plan.capability().key() == key)
     }
 
+    mod claude_bash_user_ask_rule {
+        use super::*;
+
+        const FIXTURE: &str = "claude-2.1.337-bash-user-ask-rule-tmux-130";
+        const RULE: &str = "claude-auto-ask-permission";
+
+        #[test]
+        fn the_native_user_ask_rule_binds_only_single_request_digits() {
+            for (fixture, region) in [
+                (FIXTURE, (30, 45)),
+                ("claude-2.1.337-bash-auto-ask-pattern-tmux-130", (30, 45)),
+                ("claude-2.1.325-bash-auto-ask-pattern-tmux-130", (18, 31)),
+            ] {
+                assert_single_request_digits(
+                    replay_captured_value(bundled_fixture_value(fixture)),
+                    region,
+                );
+            }
+        }
+
+        #[test]
+        fn bash_ask_explanations_bind_only_single_request_digits() {
+            for (rule, hint) in [
+                (
+                    " Rule Bash from user settings overrides auto mode.",
+                    " /permissions to let auto mode decide",
+                ),
+                (
+                    " Rule Bash(/usr/bin/touch CF275_*) from user settings says to ask.",
+                    " /permissions to update rules",
+                ),
+            ] {
+                let screen = replay_fixture_value(
+                    bundled_fixture_value(FIXTURE),
+                    |lines| {
+                        lines[37] = rule.to_owned();
+                        lines[38] = hint.to_owned();
+                    },
+                    true,
+                    None,
+                );
+                assert_single_request_digits(screen, (30, 45));
+            }
+        }
+
+        fn assert_single_request_digits(screen: ScreenSnapshot, expected_region: (u16, u16)) {
+            let detector = Detector::new(CodingAgent::Claude, Some("2.1.337"));
+            let observed = detector.observe(&screen).unwrap();
+            assert_eq!(observed.rule_id, RULE);
+            assert_eq!(observed.match_evidence, MatchEvidence::Complete);
+            assert_eq!(
+                observed.kind,
+                ObservationKind::Interaction(InteractionClass::PermissionRequest)
+            );
+            assert_eq!(
+                observed.raw_evidence["operation"],
+                "/usr/bin/touch CF275_ALLOW.executed"
+            );
+            assert_eq!(observed.raw_evidence["choices"], json!(["Yes", "No"]));
+            let region = observed
+                .matched_region
+                .expect("the bounded native Bash form");
+            assert_eq!((region.top, region.bottom), expected_region);
+
+            let plans = detector.answer_plans(RULE);
+            assert_eq!(plans.len(), 2);
+            for (decision, rule, digit, label) in [
+                (
+                    PermissionDecision::Allow,
+                    "claude-auto-ask-allow-digit",
+                    b"1",
+                    "Yes",
+                ),
+                (
+                    PermissionDecision::Deny,
+                    "claude-auto-ask-deny-digit",
+                    b"2",
+                    "No",
+                ),
+            ] {
+                let plan = plans
+                    .iter()
+                    .find(|plan| plan.capability().key() == &AnswerKey::Decision(decision))
+                    .expect("a single-request decision has a plan");
+                assert_eq!(plan.capability().answer_rule_id(), rule, "{decision:?}");
+                assert_eq!(
+                    plan.choice_scope(),
+                    ChoiceScope::SingleRequest,
+                    "{decision:?}"
+                );
+                assert_eq!(plan.stages().len(), 1, "{decision:?}");
+                assert_eq!(plan.stages()[0].bytes(), digit, "{decision:?}");
+                assert!(plan.stages()[0].gate().is_none(), "{decision:?}");
+                let answer = detector
+                    .match_answer(&screen, plan)
+                    .unwrap()
+                    .expect("the decision binds to the native form");
+                assert_eq!(answer.choice_label(), label, "{decision:?}");
+                assert_eq!(answer.focused_choice_id(), None, "{decision:?}");
+            }
+        }
+
+        #[test]
+        fn altered_or_mixed_user_ask_rules_admit_no_bash_answer() {
+            let detector = Detector::new(CodingAgent::Claude, Some("2.1.337"));
+            let fixture = bundled_fixture_value(FIXTURE);
+            for (name, changes) in [
+                (
+                    "wrong rule tool",
+                    &[(37, " Rule Read from user settings says to ask.")][..],
+                ),
+                (
+                    "wrong rule source",
+                    &[(37, " Rule Bash from project settings says to ask.")][..],
+                ),
+                (
+                    "empty Bash pattern",
+                    &[(37, " Rule Bash() from user settings says to ask.")][..],
+                ),
+                (
+                    "unclosed Bash pattern",
+                    &[(37, " Rule Bash(touch * from user settings says to ask.")][..],
+                ),
+                (
+                    "incomplete override explanation",
+                    &[
+                        (37, " Ask rule Bash(touch *) overrides auto mode for this"),
+                        (38, " /permissions to let auto mode decide"),
+                    ][..],
+                ),
+                (
+                    "wrong rule action",
+                    &[(37, " Rule Bash from user settings says to deny.")][..],
+                ),
+                (
+                    "mixed auto mode hint",
+                    &[(38, " /permissions to let auto mode decide")][..],
+                ),
+                (
+                    "auto mode override with default hint",
+                    &[(37, " Rule Bash from user settings overrides auto mode.")][..],
+                ),
+                (
+                    "other tool overriding auto mode",
+                    &[
+                        (37, " Rule Read from user settings overrides auto mode."),
+                        (38, " /permissions to let auto mode decide"),
+                    ][..],
+                ),
+                (
+                    "mixed auto mode rule",
+                    &[(
+                        37,
+                        " │ Ask rule Bash(touch *) overrides auto mode for this command.",
+                    )][..],
+                ),
+                (
+                    "mixed generic approval",
+                    &[(36, " This command requires approval")][..],
+                ),
+                (
+                    "extra persistent choice",
+                    &[(43, "   3. Yes, and don’t ask again for: /usr/bin/touch *")][..],
+                ),
+                ("wrong deny label", &[(42, "   2. Cancel")][..]),
+                ("two focused choices", &[(42, " ❯ 2. No")][..]),
+                (
+                    "reordered choices",
+                    &[(41, " ❯ 2. No"), (42, "   1. Yes")][..],
+                ),
+            ] {
+                let screen = replay_fixture_value(
+                    fixture,
+                    |lines| {
+                        for &(row, text) in changes {
+                            lines[row] = text.to_owned();
+                        }
+                    },
+                    true,
+                    None,
+                );
+                let observed = detector.observe(&screen).unwrap();
+                assert!(
+                    observed.kind
+                        != ObservationKind::Interaction(InteractionClass::PermissionRequest)
+                        || observed.match_evidence != MatchEvidence::Complete,
+                    "{name}"
+                );
+                for rule in [
+                    RULE,
+                    "claude-bash-permission",
+                    "claude-bash-permission-no-tip",
+                    "claude-bash-permission-auto-tip",
+                ] {
+                    for plan in detector.answer_plans(rule) {
+                        assert!(
+                            detector.match_answer(&screen, &plan).unwrap().is_none(),
+                            "{name}: {rule}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    mod claude_bash_auto_tip {
+        use super::*;
+
+        const RULE: &str = "claude-bash-permission-auto-tip";
+        const OPERATION: &str = "/usr/bin/touch CF275_ALLOW.executed";
+        const EXACT_CHOICE: &str =
+            "   2. Yes, and don’t ask again for: /usr/bin/touch CF275_ALLOW.executed";
+        const WRAPPED_EXACT_CHOICE: [&str; 2] = [
+            "   2. Yes, and don’t ask again for: /usr/bin/touch",
+            "      CF275_ALLOW.executed",
+        ];
+
+        fn command_rows(wrapped: bool) -> Vec<String> {
+            let mut rows = vec![
+                " Bash command".to_owned(),
+                "╌".repeat(50),
+                format!(" {OPERATION}"),
+                "╌".repeat(50),
+                String::new(),
+                " Do you want to proceed?".to_owned(),
+                " ❯ 1. Yes".to_owned(),
+                "   2. Yes, and don’t ask again for: /usr/bin/touch *".to_owned(),
+            ];
+            let tip = "   3. Yes, and switch to auto mode · auto mode handles";
+            if wrapped {
+                rows.extend([tip.to_owned(), "      these prompts for you".to_owned()]);
+            } else {
+                rows.push(format!("{tip} these prompts for you"));
+            }
+            rows.extend([
+                "   4. No".to_owned(),
+                String::new(),
+                " Esc to cancel · Tab to amend".to_owned(),
+            ]);
+            rows
+        }
+
+        fn frame(rows: &[String]) -> Vec<u8> {
+            format!("\x1b[2J\x1b[5;1H{}\x1b[11;2H", rows.join("\r\n")).into_bytes()
+        }
+
+        #[test]
+        fn command_pattern_form_admits_only_the_two_single_request_digits() {
+            let detector = Detector::new(CodingAgent::Claude, Some("2.1.337"));
+            for (name, cols, wrapped, persistent_choice) in [
+                ("wide command pattern", 120, false, &[][..]),
+                ("wide exact command", 120, false, &[EXACT_CHOICE][..]),
+                ("wrapped tip", 57, true, &[][..]),
+                (
+                    "wrapped exact command and tip",
+                    57,
+                    true,
+                    &WRAPPED_EXACT_CHOICE[..],
+                ),
+            ] {
+                let mut rows = command_rows(wrapped);
+                if !persistent_choice.is_empty() {
+                    rows.splice(7..=7, persistent_choice.iter().map(|row| (*row).to_owned()));
+                }
+                let bottom = 4 + u16::try_from(rows.len()).unwrap();
+                let mut terminal = TerminalState::new(TerminalSize { rows: 24, cols }).unwrap();
+                terminal.feed(&frame(&rows)).unwrap();
+                let screen = terminal.snapshot();
+                let observed = detector.observe(&screen).unwrap();
+                assert_eq!(observed.rule_id, RULE, "{name}");
+                assert_eq!(observed.match_evidence, MatchEvidence::Complete, "{name}");
+                assert_eq!(
+                    observed.kind,
+                    ObservationKind::Interaction(InteractionClass::PermissionRequest),
+                    "{name}"
+                );
+                assert_eq!(observed.raw_evidence["operation"], OPERATION, "{name}");
+                assert_eq!(
+                    observed.raw_evidence["choices"],
+                    json!(["Yes", "No"]),
+                    "{name}"
+                );
+                let region = observed
+                    .matched_region
+                    .as_ref()
+                    .expect("complete Bash region");
+                assert_eq!((region.top, region.bottom), (4, bottom), "{name}");
+                let plans = detector.answer_plans(&observed.rule_id);
+                assert_eq!(plans.len(), 2, "{name}");
+                for (decision, digit, label) in [
+                    (PermissionDecision::Allow, b"1", "Yes"),
+                    (PermissionDecision::Deny, b"4", "No"),
+                ] {
+                    let case = format!("{name} {decision:?}");
+                    let plan = plans
+                        .iter()
+                        .find(|plan| plan.capability().key() == &AnswerKey::Decision(decision))
+                        .unwrap_or_else(|| panic!("{case}: missing decision"));
+                    assert_eq!(plan.choice_scope(), ChoiceScope::SingleRequest, "{case}");
+                    assert_eq!(plan.stages().len(), 1, "{case}");
+                    assert_eq!(plan.stages()[0].bytes(), digit, "{case}");
+                    assert!(plan.stages()[0].gate().is_none(), "{case}");
+                    let answer = detector
+                        .match_answer(&screen, plan)
+                        .unwrap()
+                        .unwrap_or_else(|| panic!("{case}: expected a bound answer"));
+                    assert_eq!(answer.choice_label(), label, "{case}");
+                    assert_eq!(answer.focused_choice_id(), None, "{case}");
+                }
+            }
+        }
+
+        #[test]
+        fn incomplete_and_quoted_command_forms_admit_no_answer() {
+            let detector = Detector::new(CodingAgent::Claude, Some("2.1.337"));
+            type ChangeRows = fn(&mut [String]);
+            let cases: [(&str, ChangeRows); 11] = [
+                ("missing operation", |rows| rows[2].clear()),
+                ("missing question", |rows| rows[5].clear()),
+                ("missing focus", |rows| rows[6] = "   1. Yes".to_owned()),
+                ("competing focus markers", |rows| {
+                    rows[10] = " ❯ 4. No".to_owned()
+                }),
+                ("missing persistent choice", |rows| rows[7].clear()),
+                ("clipped wrapped tip", |rows| rows[9].clear()),
+                ("reordered choices", |rows| rows.swap(6, 7)),
+                ("missing single-request deny", |rows| rows[10].clear()),
+                ("unexpected row in the menu", |rows| {
+                    rows[7] = "   7. Unknown choice".to_owned()
+                }),
+                ("missing footer", |rows| rows[12].clear()),
+                ("quoted form", |rows| {
+                    rows.iter_mut().for_each(|row| row.insert_str(0, "> "))
+                }),
+            ];
+            for (name, change) in cases {
+                let mut rows = command_rows(true);
+                change(&mut rows);
+                let screen = screen_of(&frame(&rows));
+                let observed = detector.observe(&screen).unwrap();
+                assert!(
+                    observed.kind
+                        != ObservationKind::Interaction(InteractionClass::PermissionRequest)
+                        || observed.match_evidence != MatchEvidence::Complete,
+                    "{name}"
+                );
+                for plan in detector.answer_plans(RULE) {
+                    assert!(
+                        detector.match_answer(&screen, &plan).unwrap().is_none(),
+                        "{name}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn exact_persistent_choice_must_reproduce_the_complete_operation() {
+            let detector = Detector::new(CodingAgent::Claude, Some("2.1.337"));
+            for (name, cols, wrapped, persistent_choice) in [
+                (
+                    "different command argument",
+                    120,
+                    false,
+                    &["   2. Yes, and don’t ask again for: /usr/bin/touch unrelated"][..],
+                ),
+                (
+                    "different executable",
+                    120,
+                    false,
+                    &["   2. Yes, and don’t ask again for: /usr/bin/true CF275_ALLOW.executed"][..],
+                ),
+                (
+                    "changed spacing",
+                    120,
+                    false,
+                    &["   2. Yes, and don’t ask again for: /usr/bin/touch  CF275_ALLOW.executed"][..],
+                ),
+                (
+                    "clipped exact choice",
+                    57,
+                    true,
+                    &[WRAPPED_EXACT_CHOICE[0]][..],
+                ),
+                (
+                    "clipped continuation",
+                    57,
+                    true,
+                    &[WRAPPED_EXACT_CHOICE[0], "      CF275_ALLOW.exe"][..],
+                ),
+                (
+                    "wrong continuation indentation",
+                    57,
+                    true,
+                    &[WRAPPED_EXACT_CHOICE[0], "     CF275_ALLOW.executed"][..],
+                ),
+            ] {
+                let mut rows = command_rows(wrapped);
+                rows.splice(7..=7, persistent_choice.iter().map(|row| (*row).to_owned()));
+                let mut terminal = TerminalState::new(TerminalSize { rows: 24, cols }).unwrap();
+                terminal.feed(&frame(&rows)).unwrap();
+                for plan in detector.answer_plans(RULE) {
+                    assert!(
+                        detector
+                            .match_answer(&terminal.snapshot(), &plan)
+                            .unwrap()
+                            .is_none(),
+                        "{name}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn herdr_exact_choice_captures_replay_the_same_single_request_plans() {
+            let detector = Detector::new(CodingAgent::Claude, Some("2.1.337"));
+            for fixture in [
+                "claude-2.1.337-bash-exact-command-herdr-split-57",
+                "claude-2.1.337-bash-exact-command-herdr-zoom-57",
+            ] {
+                let screen = replay_as_captured(fixture, |_| {}, None);
+                let observed = detector.observe(&screen).unwrap();
+                assert_eq!(observed.rule_id, RULE, "{fixture}");
+                assert_eq!(observed.raw_evidence["operation"], OPERATION, "{fixture}");
+                let plans = detector.answer_plans(RULE);
+                let matches = detector.match_answers(&screen, &observed, &plans).unwrap();
+                assert_eq!(matches.len(), 2, "{fixture}");
+                for (decision, key) in [
+                    (PermissionDecision::Allow, b"1"),
+                    (PermissionDecision::Deny, b"4"),
+                ] {
+                    let answer = matches
+                        .iter()
+                        .find(|answer| {
+                            answer.plan().capability().key() == &AnswerKey::Decision(decision)
+                        })
+                        .unwrap_or_else(|| panic!("{fixture}: missing {decision:?} answer"));
+                    assert_eq!(
+                        answer.plan().stages()[0].bytes(),
+                        key,
+                        "{fixture} {decision:?}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn command_pattern_form_with_cursor_outside_its_region_admits_no_answer() {
+            let detector = Detector::new(CodingAgent::Claude, Some("2.1.337"));
+            let screen = replay_as_captured(
+                "claude-2.1.337-bash-command-pattern-tmux-130",
+                |_| {},
+                Some((0, 0)),
+            );
+            for plan in detector.answer_plans(RULE) {
+                assert!(detector.match_answer(&screen, &plan).unwrap().is_none());
+            }
+        }
+    }
+
     #[test]
     fn director_delivery_requires_an_exact_verified_native_version() {
         let cases = [
@@ -4079,6 +4892,224 @@ mod tests {
             );
         }
     }
+    mod codex_wrapped_approval {
+        use super::*;
+
+        const FIXTURE: &str = "codex-0.177.3-exec-approval-wrapped-resized-tmux-90";
+        const RULE: &str = "codex-exec-approval";
+        const OPERATION: &str = concat!(
+            "/usr/bin/touch\n",
+            "CF275_ALLOW_long_relative_target_long_relative_target_long_relative_target_long_relati\n",
+            "ve_target.executed",
+        );
+
+        fn detector() -> Detector {
+            Detector::new(CodingAgent::Codex, Some("0.177.3"))
+        }
+
+        #[test]
+        fn resized_native_request_preserves_every_displayed_operation_row() {
+            let detector = detector();
+            let screen = replay_as_captured(FIXTURE, |_| {}, None);
+            let observed = detector.observe(&screen).unwrap();
+            assert_eq!(observed.rule_id, RULE);
+            assert_eq!(observed.match_evidence, MatchEvidence::Complete);
+            assert_eq!(
+                observed.matched_region,
+                Some(ScreenRegion {
+                    top: 28,
+                    bottom: 46
+                })
+            );
+            assert_eq!(observed.raw_evidence["operation"], OPERATION);
+            assert_eq!(observed.raw_evidence["operation_rows"], 3);
+        }
+
+        #[test]
+        fn a_changed_final_operation_row_changes_the_bound_request() {
+            let detector = detector();
+            let original = replay_as_captured(FIXTURE, |_| {}, None);
+            let changed = replay_as_captured(
+                FIXTURE,
+                |rows| {
+                    for row in [36, 42] {
+                        rows[row] = rows[row].replace(".executed", ".rejected");
+                    }
+                },
+                None,
+            );
+            let before = detector.observe(&original).unwrap();
+            let after = detector.observe(&changed).unwrap();
+            assert_eq!(before.rule_id, RULE);
+            assert_eq!(after.rule_id, RULE);
+            let before_identity = before
+                .fingerprint
+                .as_ref()
+                .expect("original request identity");
+            let after_identity = after
+                .fingerprint
+                .as_ref()
+                .expect("updated request identity");
+            assert!(before_identity != after_identity);
+            assert_eq!(
+                after.raw_evidence["operation"],
+                OPERATION.replace(".executed", ".rejected")
+            );
+            for plan in detector.answer_plans(RULE) {
+                let before = detector
+                    .match_answer(&original, &plan)
+                    .unwrap()
+                    .expect("original plan");
+                let after = detector
+                    .match_answer(&changed, &plan)
+                    .unwrap()
+                    .expect("updated plan");
+                assert!(
+                    !before.same_request(&after),
+                    "{:?}",
+                    plan.capability().key()
+                );
+            }
+        }
+
+        #[test]
+        fn incomplete_or_ambiguous_operation_rows_admit_no_answer() {
+            let detector = detector();
+            type ChangeRows = fn(&mut [String]);
+            let cases: [(&str, ChangeRows); 5] = [
+                ("missing command opener", |rows| rows[34].clear()),
+                ("missing interior continuation", |rows| rows[35].clear()),
+                ("clipped final continuation", |rows| rows[36].clear()),
+                ("second command opener", |rows| {
+                    rows[36] = "  $ echo other".to_owned()
+                }),
+                ("unindented continuation", |rows| {
+                    rows[36] = rows[36].trim_start().to_owned()
+                }),
+            ];
+            for (name, change) in cases {
+                let screen = replay_as_captured(FIXTURE, |rows| change(rows), None);
+                for plan in detector.answer_plans(RULE) {
+                    assert!(
+                        detector.match_answer(&screen, &plan).unwrap().is_none(),
+                        "{name} {:?}",
+                        plan.capability().key()
+                    );
+                }
+            }
+        }
+    }
+
+    mod claude_read_accept_edits {
+        use super::*;
+
+        const RULE: &str = "claude-read-file-permission";
+        const OPERATION: &str = "Read(/private/tmp/c275.xxxxxxxx/work/CF275_ALLOW.txt)";
+        const FIXTURES: [(&str, u16, u16); 2] = [
+            ("claude-2.1.337-read-accept-edits-tmux-130", 33, 45),
+            ("claude-2.1.337-read-accept-edits-herdr-232", 30, 42),
+        ];
+
+        #[test]
+        fn forced_ask_read_matches_the_complete_region_and_single_request_digits() {
+            let detector = Detector::new(CodingAgent::Claude, Some("2.1.337"));
+            for (id, top, bottom) in FIXTURES {
+                let screen = replay_as_captured(id, |_| {}, None);
+                let observed = detector.observe(&screen).unwrap();
+                assert_eq!(observed.rule_id, RULE, "{id}");
+                assert_eq!(observed.match_evidence, MatchEvidence::Complete, "{id}");
+                assert_eq!(
+                    observed.kind,
+                    ObservationKind::Interaction(InteractionClass::PermissionRequest),
+                    "{id}"
+                );
+                assert_eq!(
+                    observed.matched_region,
+                    Some(ScreenRegion { top, bottom }),
+                    "{id}"
+                );
+                assert_eq!(observed.raw_evidence["operation"], OPERATION, "{id}");
+                assert_eq!(
+                    observed.raw_evidence["choices"],
+                    json!(["Yes", "No"]),
+                    "{id}"
+                );
+
+                let plans = detector.answer_plans(RULE);
+                assert_eq!(plans.len(), 2, "{id}");
+                for (decision, digit, label) in [
+                    (PermissionDecision::Allow, b"1", "Yes"),
+                    (PermissionDecision::Deny, b"3", "No"),
+                ] {
+                    let plan = plans
+                        .iter()
+                        .find(|plan| plan.capability().key() == &AnswerKey::Decision(decision))
+                        .unwrap_or_else(|| panic!("{id}: missing {decision:?} plan"));
+                    assert_eq!(
+                        plan.choice_scope(),
+                        ChoiceScope::SingleRequest,
+                        "{id} {decision:?}"
+                    );
+                    assert_eq!(plan.stages().len(), 1, "{id} {decision:?}");
+                    assert_eq!(plan.stages()[0].bytes(), digit, "{id} {decision:?}");
+                    assert!(plan.stages()[0].gate().is_none(), "{id} {decision:?}");
+                    let answer = detector
+                        .match_answer(&screen, plan)
+                        .unwrap()
+                        .unwrap_or_else(|| panic!("{id}: missing bound {decision:?} answer"));
+                    assert_eq!(answer.choice_label(), label, "{id} {decision:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn forced_ask_read_rejects_incomplete_or_inconsistent_regions() {
+            let detector = Detector::new(CodingAgent::Claude, Some("2.1.337"));
+            type ChangeRegion = fn(&mut [String]);
+            let cases: [(&str, ChangeRegion); 10] = [
+                ("clipped heading", |rows| rows[0].clear()),
+                ("wrong command", |rows| {
+                    rows[3] = rows[3].replacen("Read(", "Edit(", 1)
+                }),
+                ("empty read target", |rows| rows[3] = " Read()".to_owned()),
+                ("clipped operation", |rows| {
+                    rows[3].pop();
+                }),
+                ("clipped session choice", |rows| {
+                    rows[8] = rows[8].trim_end_matches(" for this session").to_owned()
+                }),
+                ("missing deny choice", |rows| rows[9].clear()),
+                ("clipped footer", |rows| rows[11].clear()),
+                ("reordered choices", |rows| rows.swap(8, 9)),
+                ("question below choices", |rows| rows.swap(6, 9)),
+                ("competing focus", |rows| rows[9] = " ❯ 3. No".to_owned()),
+            ];
+            for (id, top, bottom) in FIXTURES {
+                for (name, change) in cases {
+                    let screen = replay_as_captured(
+                        id,
+                        |rows| {
+                            change(&mut rows[usize::from(top)..usize::from(bottom)]);
+                        },
+                        None,
+                    );
+                    let observed = detector.observe(&screen).unwrap();
+                    assert!(
+                        observed.rule_id != RULE
+                            || observed.match_evidence != MatchEvidence::Complete,
+                        "{id} {name}"
+                    );
+                    for plan in detector.answer_plans(RULE) {
+                        assert!(
+                            detector.match_answer(&screen, &plan).unwrap().is_none(),
+                            "{id} {name}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     mod bundled_claude_2_1_312 {
         use crate::coding_agent::terminal::tests::*;
 

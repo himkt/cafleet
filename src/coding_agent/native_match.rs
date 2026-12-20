@@ -138,6 +138,7 @@ pub(super) struct LineMatch<'a, 'r> {
 }
 
 impl<'a> LineMatch<'a, '_> {
+    #[cfg(test)]
     pub(super) fn operation(&self) -> Option<&'a str> {
         self.captures
             .name("operation")
