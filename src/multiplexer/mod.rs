@@ -1,6 +1,7 @@
 use crate::error::CafleetError;
 pub(crate) use crate::multiplexer::herdr::HerdrMultiplexer;
 pub(crate) use crate::multiplexer::tmux::TmuxMultiplexer;
+use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
 use std::time::Duration;
@@ -550,8 +551,8 @@ impl MuxBackend {
 
     /// Auto-detects the backend from `HERDR_ENV` / `TMUX` (an empty value counts as unset);
     /// ambiguity and absence are hard errors.
-    pub(crate) fn detect(env: impl Fn(&str) -> Option<String>) -> Result<Self, MultiplexerError> {
-        let present = |name: &str| env(name).is_some_and(|value| !value.is_empty());
+    pub(crate) fn detect(env: &HashMap<String, String>) -> Result<Self, MultiplexerError> {
+        let present = |name: &str| env.get(name).is_some_and(|value| !value.is_empty());
         match (present("HERDR_ENV"), present("TMUX")) {
             (true, true) => Err(MultiplexerError::new(
                 "ambiguous multiplexer environment: both HERDR_ENV and TMUX are set; \
@@ -569,8 +570,7 @@ impl MuxBackend {
 
 /// The set caller-environment variables launch and doctor read; a
 /// non-UTF-8 one fails with its name.
-pub(crate) fn caller_env()
--> Result<std::collections::HashMap<String, String>, crate::error::CafleetError> {
+pub(crate) fn caller_env() -> Result<HashMap<String, String>, CafleetError> {
     let names = "TMUX TMUX_PANE HERDR_ENV HERDR_SESSION HERDR_SOCKET_PATH HERDR_PANE_ID";
     let set = |name: &str| Ok(crate::config::process_env(name)?.map(|value| (name.into(), value)));
     names
@@ -1255,7 +1255,7 @@ mod tests {
             (&[], Err(absent)),
         ] {
             assert_eq!(
-                MuxBackend::detect(lookup(pairs)).map_err(|error| error.to_string()),
+                MuxBackend::detect(&env(pairs)).map_err(|error| error.to_string()),
                 expected.map_err(str::to_owned),
                 "{pairs:?}"
             );

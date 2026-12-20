@@ -8,7 +8,7 @@ use crate::coding_agent::terminal::DirectorPty;
 use crate::coding_agent::{CodingAgent, ComposerOperation, Detector};
 use crate::config::Settings;
 use crate::db::invocation_connection;
-use crate::multiplexer::caller;
+use crate::multiplexer::{MuxBackend, caller, caller_env};
 use crate::time::{Clock, Deadline, SystemClock};
 use cafleet_terminal::attached::{self, AttachedTerminal};
 use rusqlite::Connection;
@@ -63,6 +63,7 @@ pub(crate) fn run(
         attached::is_terminal(&std::io::stdin()) && attached::is_terminal(&std::io::stdout()),
         "cafleet launch requires interactive stdin and stdout",
     )?;
+    MuxBackend::detect(&caller_env()?)?;
     let cwd = std::env::current_dir().map_err(io_error)?;
     let executable = system::resolve_launch_executable(command, &cwd)?;
     let executable_arg = executable
@@ -194,7 +195,7 @@ impl<T: RelayTerminal, P: PtyIo> Relay<T, P> {
         let mut conn = invocation_connection(&settings.database_url, Deadline::new())?;
         ensure_same_database(&conn, &database)?;
         let ancestry = launch_ancestry(table)?;
-        let env = crate::multiplexer::caller_env()?;
+        let env = caller_env()?;
         let (target, pane) =
             caller::verified_launch_pane(&env, Rc::new(system::SystemRunner), table, &ancestry)?;
         let context = target
@@ -919,7 +920,8 @@ mod tests {
     struct LaunchHarness {
         dir: tempfile::TempDir,
         path: String,
-        tmux: bool,
+        tmux: &'static str,
+        herdr_env: &'static str,
     }
 
     impl LaunchHarness {
@@ -929,7 +931,8 @@ mod tests {
             Self {
                 dir,
                 path,
-                tmux: false,
+                tmux: "/tmp/cafleet-launch-test.sock,1,0",
+                herdr_env: "",
             }
         }
 
@@ -937,8 +940,7 @@ mod tests {
             crate::coding_agent::test_support::executable_stub(self.dir.path(), name, body)
         }
 
-        fn tmux(&mut self, pane_pid: &str) {
-            self.tmux = true;
+        fn stub_tmux(&self, pane_pid: &str) {
             self.stub(
                 "tmux",
                 &format!(
@@ -957,11 +959,6 @@ mod tests {
 
         fn spawn(&self, entry: &str, database_url: &str, args: &[&str]) -> RunningLaunch {
             let mut outer = PtySession::prepare(SIZE, Arc::new(SystemClock)).unwrap();
-            let tmux = if self.tmux {
-                "/tmp/cafleet-launch-test.sock,1,0"
-            } else {
-                ""
-            };
             let runner = outer
                 .spawn(&SpawnSpec {
                     argv: vec![
@@ -982,9 +979,9 @@ mod tests {
                         ("CAFLEET_TEST_LAUNCH_VALUE".into(), "inherited value".into()),
                         ("HOME".into(), self.dir.path().to_str().unwrap().into()),
                         ("PATH".into(), self.path.clone()),
-                        ("TMUX".into(), tmux.into()),
+                        ("TMUX".into(), self.tmux.into()),
                         ("TMUX_PANE".into(), "%1".into()),
-                        ("HERDR_ENV".into(), String::new()),
+                        ("HERDR_ENV".into(), self.herdr_env.into()),
                     ],
                     cwd: self.dir.path().into(),
                 })
@@ -1062,9 +1059,42 @@ mod tests {
     }
 
     #[test]
+    fn launch_requires_one_multiplexer_before_spawning_the_command() {
+        let cases = [
+            ("outside", "", "", Some("no supported multiplexer detected")),
+            (
+                "ambiguous",
+                "/tmp/mux,1,0",
+                "1",
+                Some("ambiguous multiplexer environment"),
+            ),
+            ("tmux", "/tmp/mux,1,0", "", None),
+            ("herdr", "", "1", None),
+        ];
+        for (name, tmux, herdr_env, refusal) in cases {
+            let mut harness = LaunchHarness::new();
+            harness.tmux = tmux;
+            harness.herdr_env = herdr_env;
+            harness.stub("command", "touch spawned");
+            let launch = harness.cli(&["launch", "--", "command"]);
+            if let Some(message) = refusal {
+                let output = launch.finish(1);
+                assert!(output.contains(message), "{name}: {output}");
+            } else {
+                launch.finish(0);
+            }
+            assert_eq!(
+                harness.dir.path().join("spawned").exists(),
+                refusal.is_none(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn launch_preserves_exact_argv_working_directory_and_environment() {
-        let mut harness = LaunchHarness::new();
-        harness.tmux("2147483647");
+        let harness = LaunchHarness::new();
+        harness.stub_tmux("2147483647");
         let body = "printf '%s\\000' \"$@\" > argv\npwd -P > cwd\nprintf '%s' \"$CAFLEET_TEST_LAUNCH_VALUE\" > environment\nstty -icanon -echo min 0 time 1\ndd bs=1 count=1 of=unexpected-input 2>/dev/null";
         let path = harness.stub("wrapper space", body);
         harness.stub("codex", body);
@@ -1253,8 +1283,8 @@ mod tests {
 
     #[test]
     fn launch_waits_for_registration_and_keeps_relaying_after_refusal() {
-        let mut harness = LaunchHarness::new();
-        harness.tmux("$PPID");
+        let harness = LaunchHarness::new();
+        harness.stub_tmux("$PPID");
         let conn = initialized_file_conn(&harness.dir);
         let database_url = format!("sqlite:///{}", conn.path().unwrap());
         harness.stub("claude", "printf 'native %s\\n' \"$1\"\nIFS= read -r input\nprintf 'received <%s>\\n' \"$input\"\nexit 23");

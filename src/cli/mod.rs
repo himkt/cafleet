@@ -35,7 +35,7 @@ struct CliArgs {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run a command in an interactive PTY.
+    /// Run a command in an interactive PTY inside tmux or herdr.
     #[command(
         override_usage = "cafleet launch [--database-url URL] -- COMMAND [ARG...]",
         after_help = "Example\n  cafleet launch -- codex resume\n  cafleet launch -- codex --no-daemon --model MODEL\n\nDirector delivery can insert a message into a verified chat draft. Automatic Enter submits the whole editor."

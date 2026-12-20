@@ -127,7 +127,7 @@ pub(crate) fn resolve_env_mux(
     env: &HashMap<String, String>,
     runner: Rc<dyn CommandRunner>,
 ) -> Result<CallerMux, CafleetError> {
-    let backend = MuxBackend::detect(lookup(env))?;
+    let backend = MuxBackend::detect(env)?;
     let server = caller_server(backend, lookup(env), runner.as_ref())?;
     available(backend, server, runner)
 }
@@ -142,9 +142,7 @@ pub(crate) fn verified_launch_pane(
     if let Some(shared) = shared_server(ancestry) {
         return Err(refusal(shared_server_message(&shared)));
     }
-    let backend = MuxBackend::detect(lookup(env)).map_err(|_| {
-        CafleetError::App("cafleet launch must be run inside a tmux or herdr session".into())
-    })?;
+    let backend = MuxBackend::detect(env)?;
     let pane = env_pane(backend, env).ok_or_else(|| refusal(unset_message(backend)))?;
     let server = caller_server(backend, lookup(env), runner.as_ref())?;
     let mux = available(backend, server, runner)?;

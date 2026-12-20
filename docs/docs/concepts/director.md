@@ -1,6 +1,8 @@
 # Director sessions
 
-`cafleet launch` runs a command in a pseudo-terminal (PTY) and forwards your input, terminal size changes and the command's output. In an interactive terminal, use `cafleet launch -- bash` to start a shell or `cafleet launch -- codex resume` to open Codex's session picker. The command receives your arguments as supplied and owns their interpretation.
+`cafleet launch` runs a command in a pseudo-terminal (PTY) and forwards your input, terminal size changes and the command's output. From a tmux or herdr pane, use `cafleet launch -- bash` to start a shell or `cafleet launch -- codex resume` to open Codex's session picker. The command receives your arguments as supplied and owns their interpretation.
+
+Launch checks `TMUX` and `HERDR_ENV` before starting the command. Exactly one must be nonempty. If both are set, keep only the variable for your current session. If neither is set, open a tmux or herdr pane and retry there.
 
 ## Launch and register
 
