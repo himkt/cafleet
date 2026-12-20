@@ -1667,10 +1667,15 @@ esac"#,
     #[test]
     fn doctor_uses_the_live_director_reason_and_independent_sample_geometry() {
         use crate::runtime::TerminalSize;
+        use crate::runtime::control::test_support::SilentServer;
         use crate::runtime::director_session::{Sample, test_support::Launch};
         use crate::runtime::director_status::{
-            DirectorDelivery, DirectorDeliveryState, test_support::with_status_endpoint,
+            DirectorDelivery, DirectorDeliveryState, socket_path,
+            test_support::with_status_endpoint,
         };
+        use nix::poll::{PollFd, PollFlags, poll};
+        use std::os::fd::AsFd;
+        use std::sync::atomic::{AtomicBool, Ordering};
 
         let dir = crate::runtime::test_support::short_tempdir();
         let mut conn = db::test_support::initialized_file_conn(&dir);
@@ -1742,10 +1747,8 @@ esac"#,
             reason: "ready".into(),
             message_id: None,
         };
-        with_status_endpoint(
-            launch.session.status_identity(&binding).unwrap(),
-            delivery,
-            || {
+        let identity = launch.session.status_identity(&binding).unwrap();
+        with_status_endpoint(identity.clone(), delivery, || {
                 let checks = rows(path, 0);
                 for (suffix, detail) in [
                     (
@@ -1763,8 +1766,38 @@ esac"#,
                     });
                     assert!(checks.contains(&expected), "{suffix}: {checks:?}");
                 }
-            },
-        );
+        });
+
+        let listener = SilentServer::start(&socket_path(&identity).unwrap()).0;
+        let pane = director_panes(&conn).unwrap().pop().unwrap();
+        let sample = pane.session.as_ref().unwrap().observed_at.unwrap();
+        let cutoff = sample.checked_add(jiff::SignedDuration::from_secs(5)).unwrap();
+        let expired = cutoff.checked_add(jiff::SignedDuration::from_nanos(1)).unwrap();
+        let accepted = AtomicBool::new(false);
+        let settings = Settings::for_database(path);
+        let checks = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut ready = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
+                assert_eq!(poll(&mut ready, 1000_u16).unwrap(), 1);
+                let (peer, _) = listener.accept().unwrap();
+                accepted.store(true, Ordering::Release);
+                drop(peer);
+            });
+            pane.checks(
+                || {
+                    if accepted.load(Ordering::Acquire) {
+                        expired
+                    } else {
+                        cutoff
+                    }
+                },
+                &settings,
+            )
+        });
+        assert_eq!(checks[0].status, CheckStatus::Warn);
+        assert!(checks[0].detail.contains("missing or stale sample"), "{checks:?}");
+        assert_eq!(checks[1].status, CheckStatus::Info);
+        assert!(checks[1].detail.contains("geometry=unavailable"), "{checks:?}");
     }
 
     #[test]

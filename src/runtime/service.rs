@@ -3838,7 +3838,14 @@ mod tests {
             request["pane_id"] = json!("%9");
             let mut noncreator = fixture.connect("noncreator before start");
             assert_rejected(&noncreator.exchange(&request));
-            assert_eq!(fixture.health().child, None);
+            let health = fixture.control("health");
+            crate::broker::runtime::test_support::assert_key_order(
+                &health,
+                &["identity", "runner", "child", "output_seq", "observation", "message_delivery"],
+            );
+            assert!(health["child"].is_null(), "{health}");
+            assert!(health["observation"].is_null(), "{health}");
+            assert!(health["message_delivery"].is_null(), "{health}");
             let reply = fixture.start().unwrap();
             assert!(reply.get("error").is_none(), "{reply}");
             let started: Started = serde_json::from_value(reply["result"].clone()).unwrap();

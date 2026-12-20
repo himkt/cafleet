@@ -1060,6 +1060,49 @@ exit 23"#,
                 message.message_id, self.from, message.text,
             )
         }
+
+        fn hold_reader_at_paste(&mut self, id: i64) -> Rc<Connection> {
+            let mode: String = self
+                .conn
+                .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(mode, "delete");
+            let reader = Rc::new(Connection::open(self.conn.path().unwrap()).unwrap());
+            reader.busy_timeout(Duration::ZERO).unwrap();
+            let locked = Rc::clone(&reader);
+            self.io.pty.max_write = 40;
+            let clock = self.clock.clone();
+            self.io.pty.after_next_write = Some(Box::new(move || {
+                locked.execute_batch("BEGIN").unwrap();
+                let (total, written, stamp) = reservation(&locked, id);
+                assert_eq!((total, written), (1, 0));
+                assert!(stamp.is_some());
+                clock.advance(Duration::from_millis(10));
+            }));
+            reader
+        }
+
+        fn detach_binding(&self, fleet_id: i64) {
+            let detached = self
+                .conn
+                .execute(
+                    "UPDATE director_sessions SET fleet_id=NULL, observed_at=NULL, rows=NULL,
+                     columns=NULL, min_rows=NULL, min_columns=NULL, delivery_state=NULL,
+                     reason=NULL, message_id=NULL WHERE fleet_id=?1",
+                    [fleet_id],
+                )
+                .unwrap();
+            assert_eq!(detached, 1);
+        }
+    }
+
+    fn reservation(conn: &Connection, id: i64) -> (i64, i64, Option<String>) {
+        conn.query_row(
+            "SELECT preview_total,preview_written,preview_reserved_at FROM messages WHERE message_id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
     }
 
     fn with_delivery(test: impl FnOnce(&mut DeliveryFixture, &mut Director)) {
@@ -1157,39 +1200,15 @@ exit 23"#,
             let next = fixture.send("next");
             let literal = fixture.literal(&first);
             let frame = format!("\x1b[200~{literal}\x1b[201~");
-            let mode: String = fixture
-                .conn
-                .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
-                .unwrap();
-            assert_eq!(mode, "delete");
-            let reader = Rc::new(Connection::open(fixture.conn.path().unwrap()).unwrap());
-            reader.busy_timeout(Duration::ZERO).unwrap();
-            let locked = reader.clone();
             let id = first.message_id;
-            let reservation = move |conn: &Connection| {
-                conn.query_row(
-                    "SELECT preview_total,preview_written,preview_reserved_at FROM messages WHERE message_id=?1",
-                    [id],
-                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<String>>(2)?)),
-                )
-                .unwrap()
-            };
-            fixture.io.pty.max_write = 40;
-            let captured = fixture.clock.clone();
-            fixture.io.pty.after_next_write = Some(Box::new(move || {
-                locked.execute_batch("BEGIN").unwrap();
-                let (total, written, stamp) = reservation(&locked);
-                assert_eq!((total, written), (1, 0));
-                assert!(stamp.is_some());
-                captured.advance(Duration::from_millis(10));
-            }));
+            let reader = fixture.hold_reader_at_paste(id);
 
             fixture.step(director, Some(""), 0).unwrap();
             let completed_at = fixture.clock.wall_stamp();
             assert_eq!(fixture.io.pty.written, frame.as_bytes());
             assert_eq!(fixture.read(&first), first);
-            let reserved = reservation(&reader);
-            assert_eq!(reservation(&fixture.conn), reserved);
+            let reserved = reservation(&reader, id);
+            assert_eq!(reservation(&fixture.conn, id), reserved);
             assert_ne!(reserved.2.as_deref(), Some(completed_at.as_str()));
 
             fixture.step(director, Some(&literal), 40).unwrap();
@@ -1201,7 +1220,7 @@ exit 23"#,
             assert_eq!(fixture.io.pty.written, submitted.as_bytes());
             assert_eq!(fixture.read(&first), first);
             assert_eq!(fixture.read(&next), next);
-            assert_eq!(reservation(&fixture.conn), reserved);
+            assert_eq!(reservation(&fixture.conn, id), reserved);
 
             reader.execute_batch("ROLLBACK").unwrap();
             fixture.step(director, None, 250).unwrap();
@@ -1209,7 +1228,7 @@ exit 23"#,
             sent.status = Sent;
             sent.status_timestamp = completed_at;
             assert_eq!(fixture.read(&sent), sent);
-            assert_eq!(reservation(&fixture.conn), (0, 0, None));
+            assert_eq!(reservation(&fixture.conn, id), (0, 0, None));
             assert_eq!(fixture.io.pty.written, submitted.as_bytes());
             fixture.step(director, Some(&literal), 50).unwrap();
             assert_eq!(fixture.io.pty.written, submitted.as_bytes());
@@ -1221,6 +1240,78 @@ exit 23"#,
             );
             assert_eq!(fixture.read(&next).status, Sent);
         });
+    }
+
+    #[test]
+    fn director_resolves_accounting_when_the_coincident_occupied_drain_times_out() {
+        for (name, detach) in [("recover the reservation", false), ("lose the owner", true)] {
+            with_delivery(|fixture, director| {
+                let first = fixture.send("first");
+                let next = fixture.send("next");
+                let literal = fixture.literal(&first);
+                let frame = format!("\x1b[200~{literal}\x1b[201~");
+                let id = first.message_id;
+                let reader = fixture.hold_reader_at_paste(id);
+                fixture.step(director, Some(""), 0).unwrap();
+                let completed_at = fixture.clock.wall_stamp();
+                let reserved = reservation(&reader, id);
+                assert_eq!(fixture.read(&first), first, "{name}");
+                assert_eq!(fixture.io.pty.written, frame.as_bytes(), "{name}");
+                assert_eq!(director.delivery_sample().1, "accounting_pending", "{name}");
+                reader.execute_batch("ROLLBACK").unwrap();
+                let binding = director.binding.clone().unwrap();
+                if detach {
+                    fixture.detach_binding(binding.fleet_id);
+                }
+
+                fixture.clock.advance(Duration::from_millis(240));
+                let now = fixture.clock.now();
+                fixture
+                    .io
+                    .pty
+                    .output
+                    .chunks
+                    .push_back(codex_composer_frame(SIZE, &literal));
+                let clock = fixture.clock.clone();
+                fixture.io.pty.output.after_read = Some(Box::new(move || {
+                    clock.advance(Duration::from_millis(200));
+                }));
+                let result = director.turn(&mut fixture.io, &mut fixture.conn, now);
+                assert_eq!(
+                    fixture.clock.now() - now,
+                    Duration::from_millis(200),
+                    "{name}"
+                );
+                assert_eq!(fixture.io.pty.written, frame.as_bytes(), "{name}");
+                assert_eq!(fixture.read(&next), next, "{name}");
+                if detach {
+                    assert_eq!(director.delivery_sample().1, "fenced", "{name}");
+                    assert_eq!(director.delivery_sample().2, Some(id), "{name}");
+                    assert_eq!(fixture.read(&first), first, "{name}");
+                    assert_eq!(reservation(&fixture.conn, id), reserved, "{name}");
+                    result.unwrap();
+                    fixture
+                        .conn
+                        .execute(
+                            "UPDATE director_sessions SET fleet_id=?1 WHERE fleet_id IS NULL",
+                            [binding.fleet_id],
+                        )
+                        .unwrap();
+                    fixture.step(director, Some(&literal), 50).unwrap();
+                    assert_eq!(director.delivery_sample().1, "fenced", "{name}");
+                    assert_eq!(fixture.io.pty.written, frame.as_bytes(), "{name}");
+                    assert_eq!(fixture.read(&first), first, "{name}");
+                    assert_eq!(fixture.read(&next), next, "{name}");
+                } else {
+                    let mut sent = first;
+                    sent.status = Sent;
+                    sent.status_timestamp = completed_at;
+                    assert_eq!(fixture.read(&sent), sent, "{name}");
+                    assert_eq!(reservation(&fixture.conn, id), (0, 0, None), "{name}");
+                    result.unwrap();
+                }
+            });
+        }
     }
 
     #[test]
@@ -1263,16 +1354,7 @@ exit 23"#,
                 let bytes = format!("\x1b[200~{literal}\x1b[201~");
                 assert_eq!(sent.status, Sent, "{name}");
                 let binding = director.binding.clone().unwrap();
-                let detached = fixture
-                    .conn
-                    .execute(
-                        "UPDATE director_sessions SET fleet_id=NULL, observed_at=NULL, rows=NULL,
-                     columns=NULL, min_rows=NULL, min_columns=NULL, delivery_state=NULL,
-                     reason=NULL, message_id=NULL WHERE fleet_id=?1",
-                        [binding.fleet_id],
-                    )
-                    .unwrap();
-                assert_eq!(detached, 1, "{name}");
+                fixture.detach_binding(binding.fleet_id);
                 fixture.step(director, Some(&literal), elapsed).unwrap();
                 assert_eq!(fixture.io.pty.written, bytes.as_bytes(), "{name}");
                 assert_eq!(director.binding_available, elapsed == 250, "{name}");
