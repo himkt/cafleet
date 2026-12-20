@@ -11,6 +11,7 @@ use crate::broker::stored_enum;
 use crate::coding_agent::terminal::AnswerKey;
 use crate::coding_agent::terminal::ChoiceScope;
 use crate::coding_agent::terminal::valid_choice_id;
+use crate::runtime::preview::MessageDelivery;
 use crate::runtime::*;
 use serde::Deserializer;
 use serde::de::DeserializeOwned;
@@ -51,10 +52,11 @@ pub(crate) fn encode_control_frame(frame: &Value) -> Result<Vec<u8>> {
 }
 
 fn frame_control_body(body: &[u8]) -> Result<Vec<u8>> {
-    ensure(
-        body.len() <= MAX_CONTROL_FRAME,
-        "control frame exceeds size limit",
-    )?;
+    frame_body(body, MAX_CONTROL_FRAME)
+}
+
+pub(super) fn frame_body(body: &[u8], max_length: usize) -> Result<Vec<u8>> {
+    ensure(body.len() <= max_length, "control frame exceeds size limit")?;
     let mut bytes = u32::try_from(body.len())
         .map_err(io_error)?
         .to_be_bytes()
@@ -83,6 +85,7 @@ impl AdmittedControlFrame {
 }
 
 pub(crate) struct ControlDecoder {
+    max_length: usize,
     header: [u8; 4],
     header_len: usize,
     body: Vec<u8>,
@@ -92,7 +95,12 @@ pub(crate) struct ControlDecoder {
 
 impl ControlDecoder {
     pub(crate) fn new() -> Self {
+        Self::with_limit(MAX_CONTROL_FRAME)
+    }
+
+    pub(super) fn with_limit(max_length: usize) -> Self {
         Self {
+            max_length,
             header: [0; 4],
             header_len: 0,
             body: Vec::new(),
@@ -122,7 +130,7 @@ impl ControlDecoder {
                 }
                 let length = usize::try_from(u32::from_be_bytes(self.header)).map_err(io_error)?;
                 ensure(
-                    length <= MAX_CONTROL_FRAME,
+                    length <= self.max_length,
                     "control frame exceeds size limit",
                 )?;
                 self.expected = Some(length);
@@ -494,7 +502,7 @@ impl<'de> Deserialize<'de> for UniqueValue {
     }
 }
 
-fn decode_strict_json(body: &[u8]) -> Result<Value> {
+pub(super) fn decode_strict_json(body: &[u8]) -> Result<Value> {
     serde_json::from_slice::<UniqueValue>(body)
         .map(|value| value.0)
         .map_err(|_| error("malformed or duplicate control JSON fields"))
@@ -1100,6 +1108,17 @@ impl ControlClient {
         Self::connect_in_phase(path, deadline, EndpointPhase::Starting, clock)
     }
 
+    pub(super) fn connect_with_limit(
+        path: &Path,
+        deadline: Instant,
+        clock: &dyn crate::time::Clock,
+        max_length: usize,
+    ) -> Result<Self> {
+        let mut client = Self::connect(path, deadline, clock)?;
+        client.decoder = ControlDecoder::with_limit(max_length);
+        Ok(client)
+    }
+
     fn connect_in_phase(
         path: &Path,
         deadline: Instant,
@@ -1193,7 +1212,7 @@ impl ControlClient {
         check_deadline(clock.now(), deadline)?;
         Ok(reply)
     }
-    fn exchange_bytes(
+    pub(super) fn exchange_bytes(
         &mut self,
         bytes: &[u8],
         deadline: Instant,
@@ -1274,8 +1293,8 @@ pub(crate) struct HealthSnapshot {
     pub(crate) runner: ProcessIdentity,
     pub(crate) child: Option<ProcessIdentity>,
     pub(crate) output_seq: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) observation: Option<ObservationHealth>,
+    pub(crate) message_delivery: Option<MessageDelivery>,
 }
 impl HealthSnapshot {
     pub(crate) fn decode(value: Value, run: &RunRecord) -> Result<Self> {
@@ -1287,6 +1306,16 @@ impl HealthSnapshot {
         self.identity.validate(run)?;
         if let Some(observation) = &self.observation {
             observation.validate()?;
+        }
+        if let Some(delivery) = self.message_delivery {
+            ensure(
+                delivery.message_id > 0,
+                "health delivery message ID must be positive",
+            )?;
+            ensure(
+                self.child.is_some(),
+                "health delivery requires a started child",
+            )?;
         }
         ensure(
             run.runner_pid == Some(self.runner.pid)
@@ -1331,6 +1360,7 @@ pub(crate) mod test_support {
     use rusqlite::params;
     use serde_json::json;
     use std::path::Path;
+    use std::time::Duration;
 
     use nix::sys::socket::AddressFamily;
     use nix::sys::socket::Backlog;
@@ -1453,6 +1483,59 @@ pub(crate) mod test_support {
         pub(crate) fn start(path: &Path) -> Self {
             Self(bound_socket(path, 0o600, true))
         }
+    }
+
+    pub(super) fn health(run: &RunRecord) -> Value {
+        json!({
+            "identity": ControlIdentity::from_run(run),
+            "runner": {"pid":run.runner_pid.unwrap(), "start_identity":run.runner_start_identity},
+            "child": {"pid":run.child_pid.unwrap(), "start_identity":run.child_start_identity},
+            "output_seq":17, "observation":{
+                "visibility":"not_visible", "eligibility":{"state":"composer_empty"},
+                "pending_count":0, "gap_count":0, "degraded":false
+            },
+            "message_delivery":null
+        })
+    }
+
+    pub(crate) fn with_health_reply<T>(
+        fixture: &mut Fixture,
+        delivery: Value,
+        check: impl FnOnce(&Fixture) -> T,
+    ) -> T {
+        let (artifacts, _lock) = activate(fixture);
+        let listener = SilentServer::start(&artifacts.paths.control_socket).0;
+        let mut snapshot = health(&fixture.run);
+        snapshot["message_delivery"] = delivery;
+        let reply = encode_reply(Ok(snapshot)).unwrap();
+        let expected = serde_json::to_value(LifecycleRequest::health(&fixture.run)).unwrap();
+        std::thread::scope(|scope| {
+            let (stop, stopped) = std::sync::mpsc::channel::<()>();
+            scope.spawn(move || {
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                    stopped.recv_timeout(Duration::from_millis(1))
+                {
+                    let (mut peer, _) = match listener.accept() {
+                        Ok(connection) => connection,
+                        Err(error) if error.kind() == ErrorKind::WouldBlock => continue,
+                        Err(error) => panic!("health fixture could not accept: {error}"),
+                    };
+                    peer.set_nonblocking(false).unwrap();
+                    peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                    let mut header = [0; 4];
+                    peer.read_exact(&mut header).unwrap();
+                    let length = u32::from_be_bytes(header) as usize;
+                    assert!((1..=1024).contains(&length));
+                    let mut body = vec![0; length];
+                    peer.read_exact(&mut body).unwrap();
+                    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
+                    peer.write_all(&reply).unwrap();
+                }
+            });
+            let result = check(fixture);
+            drop(stop);
+            result
+        })
     }
 
     /// A tested, visible permission inspection with every identity field set.
@@ -1603,16 +1686,75 @@ mod tests {
         assert_eq!(std::fs::read(fixture.conn.path().unwrap()).unwrap(), before);
     }
 
-    fn health(run: &RunRecord) -> Value {
-        json!({
-            "identity": ControlIdentity::from_run(run),
-            "runner": {"pid":run.runner_pid.unwrap(), "start_identity":run.runner_start_identity},
-            "child": {"pid":run.child_pid.unwrap(), "start_identity":run.child_start_identity},
-            "output_seq":17, "observation":{
-                "visibility":"not_visible", "eligibility":{"state":"composer_empty"},
-                "pending_count":0, "gap_count":0, "degraded":false
+    #[test]
+    fn health_decode_keeps_delivery_independent_of_observation_and_requires_a_started_child() {
+        let mut fixture = Fixture::new();
+        let (_artifacts, _lock) = activate(&mut fixture);
+        let mut stopped = fixture.run.clone();
+        stopped.child_pid = None;
+        stopped.child_start_identity = None;
+        let good = health(&fixture.run);
+        let cases = [
+            (
+                "pending",
+                json!({"state":"accounting_pending","message_id":1}),
+                true,
+                true,
+            ),
+            (
+                "fenced",
+                json!({"state":"fenced","message_id":37}),
+                true,
+                true,
+            ),
+            (
+                "unknown state",
+                json!({"state":"ready","message_id":37}),
+                true,
+                false,
+            ),
+            (
+                "zero ID",
+                json!({"state":"fenced","message_id":0}),
+                true,
+                false,
+            ),
+            (
+                "no child",
+                json!({"state":"accounting_pending","message_id":37}),
+                false,
+                false,
+            ),
+            ("routine before child start", json!(null), false, true),
+        ];
+        for (name, delivery, started, accepted) in cases {
+            let mut reply = good.clone();
+            reply["message_delivery"] = delivery;
+            let run = if started {
+                &fixture.run
+            } else {
+                reply["child"] = Value::Null;
+                reply["observation"] = Value::Null;
+                reply["output_seq"] = json!(0);
+                &stopped
+            };
+            let decoded = HealthSnapshot::decode(reply.clone(), run);
+            if accepted {
+                let decoded = decoded.unwrap_or_else(|cause| panic!("{name}: {cause}"));
+                assert_eq!(
+                    serde_json::to_string(&decoded.message_delivery).unwrap(),
+                    reply["message_delivery"].to_string(),
+                    "{name}"
+                );
+                assert_eq!(
+                    decoded.observation.as_ref().map(|o| o.degraded),
+                    started.then_some(false),
+                    "{name}"
+                );
+            } else {
+                assert!(decoded.is_err(), "{name}");
             }
-        })
+        }
     }
 
     #[test]

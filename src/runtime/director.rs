@@ -1,6 +1,10 @@
 use super::director_session::{Binding, Sample, Session, launch_ancestry};
-use super::marker::Marker;
-use super::preview::{Continuation, Delivery, MessagePty, Preview, PreviewSchedule};
+use super::director_status::{DirectorDelivery, DirectorDeliveryState, StatusEndpoint};
+use super::marker::SubmissionController;
+use super::preview::{
+    Continuation, Delivery, DeliveryController, MessageDeliveryState, MessagePty, Preview,
+    PreviewOwner, preview_database,
+};
 use super::service::SignalGuards;
 use super::*;
 use crate::coding_agent::detector::ComposerSource;
@@ -122,17 +126,18 @@ impl Relay {
                     eprintln!("PTY request failed: {cause}");
                 }
             }
-            if !io.observer.failed
-                && let Some((director, conn)) = &mut delivery
-            {
+            if let Some((director, conn)) = &mut delivery {
                 director.advance(io, conn, now)?;
+                director.service_status(io.clock.now());
             }
             Ok(())
         });
-        if let Some((director, conn)) = delivery
-            && let Err(cause) = director.session.remove(&conn)
-        {
-            eprintln!("Director session cleanup failed: {cause}");
+        if let Some((mut director, conn)) = delivery {
+            drop(director.status.take());
+            let evidence = director.delivery.director_retirement(&director.session);
+            if let Err(cause) = director.session.remove_with_preview(&conn, evidence) {
+                eprintln!("Director session cleanup failed: {cause}");
+            }
         }
         result
     }
@@ -395,15 +400,17 @@ impl<T: RelayTerminal, P: PtyIo> Relay<T, P> {
 }
 
 struct Director {
-    session: Session,
+    session: Rc<Session>,
     settings: Settings,
     agent: CodingAgent,
     pty_capability: &'static DirectorPty,
     detector: Detector,
     binding: Option<Binding>,
+    last_binding: Option<Binding>,
     binding_available: bool,
-    marker: Marker,
-    preview_schedule: PreviewSchedule,
+    status: Option<StatusEndpoint>,
+    marker: SubmissionController,
+    delivery: DeliveryController,
     next_sample: Instant,
     reason: &'static str,
     last_error: Option<i64>,
@@ -419,15 +426,17 @@ impl Director {
         now: Instant,
     ) -> Self {
         Self {
-            session,
+            session: Rc::new(session),
             settings,
             agent,
             pty_capability,
             detector: Detector::new(agent, Some(version)),
             binding: None,
+            last_binding: None,
             binding_available: false,
-            marker: Marker::new(),
-            preview_schedule: PreviewSchedule::default(),
+            status: None,
+            marker: SubmissionController::new(),
+            delivery: DeliveryController::default(),
             next_sample: now,
             reason: "unbound",
             last_error: None,
@@ -445,6 +454,34 @@ impl Director {
         Ok(())
     }
 
+    fn delivery_sample(&self) -> (DirectorDeliveryState, &'static str, Option<i64>) {
+        use DirectorDeliveryState::{Held, Ready, Unavailable};
+        if let Some(delivery) = self.delivery.message_delivery() {
+            let state = match delivery.state {
+                MessageDeliveryState::AccountingPending => Held,
+                MessageDeliveryState::Fenced => Unavailable,
+            };
+            return (state, delivery.state.as_str(), Some(delivery.message_id));
+        }
+        let state = match self.reason {
+            "ready" => Ready,
+            "storage_unavailable" => Unavailable,
+            _ => Held,
+        };
+        (state, self.reason, self.marker.message_id())
+    }
+
+    fn service_status(&mut self, now: Instant) {
+        let (delivery_state, reason, message_id) = self.delivery_sample();
+        if let Some(status) = &mut self.status {
+            status.service_with(now, || DirectorDelivery {
+                delivery_state,
+                reason: reason.into(),
+                message_id,
+            });
+        }
+    }
+
     fn turn(
         &mut self,
         io: &mut Relay<impl RelayTerminal, impl PtyIo>,
@@ -455,43 +492,121 @@ impl Director {
         if io.terminate.load(Ordering::Acquire) {
             self.marker.reset_quiet();
         }
-        let staged = self.marker.occupied_part();
-        let due = self.preview_schedule.due(now, staged.is_some());
-        if due.inbox {
+        let occupied = self.marker.busy();
+        let inbox_due = self.delivery.due(now);
+        let draft_due = self.marker.due(now);
+        if draft_due {
+            self.marker.release_saved_clearance();
+        }
+        let retry_accounting = inbox_due && self.delivery.pending();
+        let mut accounting_owner_loss = None;
+        if inbox_due {
             self.binding_available = false;
-            let tx = conn.transaction()?;
-            let binding = self.session.binding(&tx)?;
-            tx.commit()?;
-            self.binding_available = true;
-            if binding != self.binding {
-                self.binding = binding;
-                self.marker.lose_owner();
-                self.last_error = None;
+            let deadline = Deadline::until(io.clock.now() + Duration::from_millis(200));
+            let refresh = preview_database(conn, deadline, |conn| {
+                let tx = conn.transaction()?;
+                let binding = self.session.binding(&tx)?;
+                tx.commit()?;
+                Ok(binding)
+            });
+            match refresh {
+                Ok(binding) => {
+                    self.binding_available = true;
+                    if binding != self.binding {
+                        self.status = None;
+                        if binding.is_some() {
+                            self.last_binding.clone_from(&binding);
+                        }
+                        self.binding = binding;
+                        if retry_accounting {
+                            accounting_owner_loss =
+                                Some(error("Director binding changed before message accounting"));
+                        } else {
+                            self.delivery.binding_changed(&mut self.marker);
+                        }
+                        self.last_error = None;
+                        self.reason = "composer_busy";
+                    }
+                    if self.status.is_none()
+                        && let Some(binding) = &self.binding
+                    {
+                        self.status =
+                            StatusEndpoint::bind(self.session.status_identity(binding)?).ok();
+                    }
+                }
+                Err(cause) if cause.transient_storage() => {
+                    self.reason = "storage_unavailable";
+                }
+                Err(cause) if retry_accounting || self.delivery.fenced() => {
+                    self.status = None;
+                    self.binding = None;
+                    self.reason = "storage_unavailable";
+                    accounting_owner_loss = Some(cause);
+                }
+                Err(cause) => return Err(cause),
             }
         }
-        let Some(binding) = self.binding.clone().filter(|_| self.binding_available) else {
-            return Ok(());
-        };
-        if due.draft || (due.inbox && staged.is_none()) {
-            let result = self.drive(io, conn, &binding, now, due.inbox || due.draft);
-            if self.marker.occupied_part() != staged {
-                self.preview_schedule.released();
+        if io.observer.failed {
+            if self.binding_available {
+                self.reason = "composer_busy";
             }
-            result?;
+        } else if (draft_due || (inbox_due && !occupied && self.binding_available))
+            && let Some(binding) = self.binding.clone().or_else(|| self.last_binding.clone())
+        {
+            let inspection = self.drive(io, conn, &binding, now);
+            self.marker.track(&io.transport);
+            if let Err(cause) = inspection {
+                if !cause.transient_storage() {
+                    return Err(cause);
+                }
+                self.marker.reset_quiet();
+                self.reason = match cause {
+                    CafleetError::DeadlineExceeded => "draining",
+                    _ => "storage_unavailable",
+                };
+            }
         }
-        if now >= self.next_sample {
+        if retry_accounting && !io.terminate.load(Ordering::Acquire) {
+            if let Some(cause) = accounting_owner_loss {
+                let id = self
+                    .delivery
+                    .message_delivery()
+                    .expect("accounting owner loss requires pending message evidence")
+                    .message_id;
+                self.delivery.binding_changed(&mut self.marker);
+                self.record_delivery_diagnostic(id, cause.message().as_ref());
+            } else {
+                let binding = self.binding.as_ref().expect(
+                    "pending Director accounting requires a binding or recorded owner loss",
+                );
+                let owner = PreviewOwner::Director(self.session.clone(), binding.clone());
+                let diagnostic = self.delivery.retry(
+                    &mut self.marker,
+                    conn,
+                    &owner,
+                    &self.settings.database_url,
+                    io.clock.as_ref(),
+                    |tx| Ok(self.session.binding(tx)?.as_ref() == Some(binding)),
+                );
+                if let Some((id, diagnostic)) = diagnostic {
+                    self.record_delivery_diagnostic(id, &diagnostic);
+                } else if !self.delivery.pending() && self.binding_available {
+                    self.reason = "waiting_for_clear";
+                }
+            }
+        }
+        if self.binding_available
+            && now >= self.next_sample
+            && let Some(binding) = &self.binding
+        {
             self.next_sample = now + SAMPLE;
             let screen = io.transport.snapshot();
-            let state = match self.reason {
-                "ready" => "ready",
-                "storage_unavailable" => "unavailable",
-                _ => "held",
-            };
-            if self
-                .session
-                .publish_sample(
+            let (state, reason, message_id) = self.delivery_sample();
+            let deadline = Deadline::until(io.clock.now() + Duration::from_millis(200));
+            if preview_database(conn, deadline, |conn| {
+                self.session.publish_sample(
                     conn,
-                    &binding,
+                    binding,
                     Sample {
                         size: TerminalSize {
                             rows: screen.rows,
@@ -501,13 +616,14 @@ impl Director {
                             .agent
                             .composer_minimum()
                             .map(|(rows, cols)| TerminalSize { rows, cols }),
-                        state,
-                        reason: self.reason,
-                        message_id: self.marker.message_id(),
+                        state: state.as_str(),
+                        reason,
+                        message_id,
                         uncertain_message_id: self.last_error,
                     },
                 )
-                .is_ok()
+            })
+            .is_ok()
             {
                 self.last_error = None;
             }
@@ -521,7 +637,6 @@ impl Director {
         conn: &mut Connection,
         binding: &Binding,
         now: Instant,
-        allow_stage: bool,
     ) -> Result<()> {
         let deadline = now + Duration::from_millis(200);
         io.drain(deadline)?;
@@ -542,18 +657,22 @@ impl Director {
         let (mut input, mut output) = io.terminal.endpoints()?;
         let observer = &mut io.observer;
         let source = ComposerSource::Director(self.pty_capability);
+        let owner = PreviewOwner::Director(session.clone(), binding.clone());
+        let can_write = self.binding.as_ref() == Some(binding);
         let report = Delivery {
             recipient: binding.director_id,
+            owner: &owner,
             pane: Some((&self.settings.database_url, &binding.placement)),
-            marker: &mut self.marker,
             plan: &plan,
             framing: self.pty_capability.literal_framing(),
-            allow_enter: true,
-            allow_stage,
+            allow_enter: can_write && !self.delivery.fenced(),
+            allow_stage: can_write,
             deadline,
             resize_pending: &|| resize.load(Ordering::Acquire),
         }
         .drive(
+            &mut self.delivery,
+            &mut self.marker,
             conn,
             MessagePty {
                 transport: &mut io.transport,
@@ -580,20 +699,26 @@ impl Director {
             },
         );
         if binding_lost {
-            self.marker.lose_owner();
+            self.status = None;
+            self.delivery.binding_changed(&mut self.marker);
             self.binding_available = false;
         }
         let report = report?;
         self.reason = match report.reason {
+            _ if !self.binding_available => "storage_unavailable",
             "ready" | "composer_busy" if self.marker.busy() => "waiting_for_clear",
             "planning" => "ready",
             reason => reason,
         };
         if let Some((id, diagnostic)) = report.diagnostic {
-            eprintln!("Director message {id}: {diagnostic}");
-            self.last_error = Some(id);
+            self.record_delivery_diagnostic(id, &diagnostic);
         }
         Ok(())
+    }
+
+    fn record_delivery_diagnostic(&mut self, id: i64, diagnostic: &str) {
+        eprintln!("Director message {id}: {diagnostic}");
+        self.last_error = Some(id);
     }
 }
 
@@ -949,6 +1074,49 @@ exit 23"#,
                 message.message_id, self.from, message.text,
             )
         }
+
+        fn hold_reader_at_paste(&mut self, id: i64) -> Rc<Connection> {
+            let mode: String = self
+                .conn
+                .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(mode, "delete");
+            let reader = Rc::new(Connection::open(self.conn.path().unwrap()).unwrap());
+            reader.busy_timeout(Duration::ZERO).unwrap();
+            let locked = Rc::clone(&reader);
+            self.io.pty.max_write = 40;
+            let clock = self.clock.clone();
+            self.io.pty.after_next_write = Some(Box::new(move || {
+                locked.execute_batch("BEGIN").unwrap();
+                let (total, written, stamp) = reservation(&locked, id);
+                assert_eq!((total, written), (1, 0));
+                assert!(stamp.is_some());
+                clock.advance(Duration::from_millis(10));
+            }));
+            reader
+        }
+
+        fn detach_binding(&self, fleet_id: i64) {
+            let detached = self
+                .conn
+                .execute(
+                    "UPDATE director_sessions SET fleet_id=NULL, observed_at=NULL, rows=NULL,
+                     columns=NULL, min_rows=NULL, min_columns=NULL, delivery_state=NULL,
+                     reason=NULL, message_id=NULL WHERE fleet_id=?1",
+                    [fleet_id],
+                )
+                .unwrap();
+            assert_eq!(detached, 1);
+        }
+    }
+
+    fn reservation(conn: &Connection, id: i64) -> (i64, i64, Option<String>) {
+        conn.query_row(
+            "SELECT preview_total,preview_written,preview_reserved_at FROM messages WHERE message_id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
     }
 
     fn with_delivery(test: impl FnOnce(&mut DeliveryFixture, &mut Director)) {
@@ -1040,6 +1208,127 @@ exit 23"#,
     }
 
     #[test]
+    fn director_reconciles_a_complete_paste_without_resubmitting_the_manual_enter() {
+        with_delivery(|fixture, director| {
+            let first = fixture.send("first");
+            let next = fixture.send("next");
+            let literal = fixture.literal(&first);
+            let frame = format!("\x1b[200~{literal}\x1b[201~");
+            let id = first.message_id;
+            let reader = fixture.hold_reader_at_paste(id);
+
+            fixture.step(director, Some(""), 0).unwrap();
+            let completed_at = fixture.clock.wall_stamp();
+            assert_eq!(fixture.io.pty.written, frame.as_bytes());
+            assert_eq!(fixture.read(&first), first);
+            let reserved = reservation(&reader, id);
+            assert_eq!(reservation(&fixture.conn, id), reserved);
+            assert_ne!(reserved.2.as_deref(), Some(completed_at.as_str()));
+
+            fixture.step(director, Some(&literal), 40).unwrap();
+            fixture.io.terminal.chunks.push_back(b"\r".to_vec());
+            fixture.step(director, None, 50).unwrap();
+            let submitted = format!("{frame}\r");
+            assert_eq!(fixture.io.pty.written, submitted.as_bytes());
+            fixture.step(director, Some(&literal), 150).unwrap();
+            assert_eq!(fixture.io.pty.written, submitted.as_bytes());
+            assert_eq!(fixture.read(&first), first);
+            assert_eq!(fixture.read(&next), next);
+            assert_eq!(reservation(&fixture.conn, id), reserved);
+
+            reader.execute_batch("ROLLBACK").unwrap();
+            fixture.step(director, None, 250).unwrap();
+            let mut sent = first;
+            sent.status = Sent;
+            sent.status_timestamp = completed_at;
+            assert_eq!(fixture.read(&sent), sent);
+            assert_eq!(reservation(&fixture.conn, id), (0, 0, None));
+            assert_eq!(fixture.io.pty.written, submitted.as_bytes());
+            fixture.step(director, Some(&literal), 50).unwrap();
+            assert_eq!(fixture.io.pty.written, submitted.as_bytes());
+            fixture.step(director, Some(""), 50).unwrap();
+            let successor = fixture.literal(&next);
+            assert_eq!(
+                fixture.io.pty.written,
+                format!("{submitted}\x1b[200~{successor}\x1b[201~").as_bytes()
+            );
+            assert_eq!(fixture.read(&next).status, Sent);
+        });
+    }
+
+    #[test]
+    fn director_resolves_accounting_when_the_coincident_occupied_drain_times_out() {
+        for (name, detach) in [("recover the reservation", false), ("lose the owner", true)] {
+            with_delivery(|fixture, director| {
+                let first = fixture.send("first");
+                let next = fixture.send("next");
+                let literal = fixture.literal(&first);
+                let frame = format!("\x1b[200~{literal}\x1b[201~");
+                let id = first.message_id;
+                let reader = fixture.hold_reader_at_paste(id);
+                fixture.step(director, Some(""), 0).unwrap();
+                let completed_at = fixture.clock.wall_stamp();
+                let reserved = reservation(&reader, id);
+                assert_eq!(fixture.read(&first), first, "{name}");
+                assert_eq!(fixture.io.pty.written, frame.as_bytes(), "{name}");
+                assert_eq!(director.delivery_sample().1, "accounting_pending", "{name}");
+                reader.execute_batch("ROLLBACK").unwrap();
+                let binding = director.binding.clone().unwrap();
+                if detach {
+                    fixture.detach_binding(binding.fleet_id);
+                }
+
+                fixture.clock.advance(Duration::from_millis(240));
+                let now = fixture.clock.now();
+                fixture
+                    .io
+                    .pty
+                    .output
+                    .chunks
+                    .push_back(codex_composer_frame(SIZE, &literal));
+                let clock = fixture.clock.clone();
+                fixture.io.pty.output.after_read = Some(Box::new(move || {
+                    clock.advance(Duration::from_millis(200));
+                }));
+                let result = director.turn(&mut fixture.io, &mut fixture.conn, now);
+                assert_eq!(
+                    fixture.clock.now() - now,
+                    Duration::from_millis(200),
+                    "{name}"
+                );
+                assert_eq!(fixture.io.pty.written, frame.as_bytes(), "{name}");
+                assert_eq!(fixture.read(&next), next, "{name}");
+                if detach {
+                    assert_eq!(director.delivery_sample().1, "fenced", "{name}");
+                    assert_eq!(director.delivery_sample().2, Some(id), "{name}");
+                    assert_eq!(fixture.read(&first), first, "{name}");
+                    assert_eq!(reservation(&fixture.conn, id), reserved, "{name}");
+                    result.unwrap();
+                    fixture
+                        .conn
+                        .execute(
+                            "UPDATE director_sessions SET fleet_id=?1 WHERE fleet_id IS NULL",
+                            [binding.fleet_id],
+                        )
+                        .unwrap();
+                    fixture.step(director, Some(&literal), 50).unwrap();
+                    assert_eq!(director.delivery_sample().1, "fenced", "{name}");
+                    assert_eq!(fixture.io.pty.written, frame.as_bytes(), "{name}");
+                    assert_eq!(fixture.read(&first), first, "{name}");
+                    assert_eq!(fixture.read(&next), next, "{name}");
+                } else {
+                    let mut sent = first;
+                    sent.status = Sent;
+                    sent.status_timestamp = completed_at;
+                    assert_eq!(fixture.read(&sent), sent, "{name}");
+                    assert_eq!(reservation(&fixture.conn, id), (0, 0, None), "{name}");
+                    result.unwrap();
+                }
+            });
+        }
+    }
+
+    #[test]
     fn director_closes_an_interrupted_paste_before_forwarding_late_manual_input() {
         use crate::broker::MessageStatus::Uncertain;
         use std::cell::Cell;
@@ -1079,16 +1368,7 @@ exit 23"#,
                 let bytes = format!("\x1b[200~{literal}\x1b[201~");
                 assert_eq!(sent.status, Sent, "{name}");
                 let binding = director.binding.clone().unwrap();
-                let detached = fixture
-                    .conn
-                    .execute(
-                        "UPDATE director_sessions SET fleet_id=NULL, observed_at=NULL, rows=NULL,
-                     columns=NULL, min_rows=NULL, min_columns=NULL, delivery_state=NULL,
-                     reason=NULL, message_id=NULL WHERE fleet_id=?1",
-                        [binding.fleet_id],
-                    )
-                    .unwrap();
-                assert_eq!(detached, 1, "{name}");
+                fixture.detach_binding(binding.fleet_id);
                 fixture.step(director, Some(&literal), elapsed).unwrap();
                 assert_eq!(fixture.io.pty.written, bytes.as_bytes(), "{name}");
                 assert_eq!(director.binding_available, elapsed == 250, "{name}");

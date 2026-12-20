@@ -3,6 +3,7 @@ pub(crate) mod control;
 pub(crate) mod diagnostics;
 pub(crate) mod director;
 pub(crate) mod director_session;
+pub(crate) mod director_status;
 mod input;
 pub(crate) mod input_client;
 mod lifecycle;

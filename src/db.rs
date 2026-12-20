@@ -801,7 +801,7 @@ pub(crate) mod test_support {
 
             // The main file still records the current version while the WAL commits the prior version.
             writer
-                .execute("UPDATE cafleet_database SET cafleet_version='0.0.0'", [])
+                .execute("UPDATE cafleet_database SET cafleet_version='0.40.2'", [])
                 .unwrap();
             assert_eq!(text(&reader, version), crate::cli::VERSION);
             let before = wal_snapshot(&path);

@@ -1,11 +1,14 @@
+mod accounting;
 mod attempt;
 mod plan;
 
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, TransactionBehavior};
+use serde::{Deserialize, Serialize};
 
-use crate::broker::{self, Placement, PreviewReservation};
+use crate::broker::{self, Placement, PreviewAttempt, PreviewReservation};
 use crate::coding_agent::detector::{
     ComposerContext, ComposerInspection, ComposerPhase, ComposerSource,
 };
@@ -16,70 +19,245 @@ use crate::error::CafleetError;
 use crate::pane_lock::PaneLock;
 use crate::time::{Clock, Deadline};
 
-use super::marker::{Activity, Marker, MessageOwner};
-use super::transport::{InputDrain, PreviewReadiness};
-use super::{ByteInput, ProgrammaticWrite, PtyIo, Result, ScreenSnapshot, Transport};
+use super::director_session::{Binding, Session};
+use super::marker::{
+    AccountingResolution, Activity, SubmissionController, SubmissionOutcome, WriteEvidence,
+    WrittenPart,
+};
+use super::transport::{DrainedInput, InputDrain};
+use super::{ByteInput, PtyIo, Result, ScreenSnapshot, Transport};
+use accounting::{Accounting, OwnedAttempt, PendingAccounting};
 use attempt::{LiteralAttempt, LiteralResult};
 use plan::{Fit, PlanningResult};
-pub(super) use plan::{HeadPlan, Planning};
+use plan::{HeadPlan, Planning};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MessageDeliveryState {
+    AccountingPending,
+    Fenced,
+}
+
+impl MessageDeliveryState {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::AccountingPending => "accounting_pending",
+            Self::Fenced => "fenced",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct MessageDelivery {
+    pub(crate) state: MessageDeliveryState,
+    pub(crate) message_id: i64,
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) enum PreviewOwner {
+    Director(Rc<Session>, Binding),
+    Member(serde_json::Value, Placement),
+    #[cfg(test)]
+    Replay,
+}
+
+impl PreviewOwner {
+    fn database_identity(&self) -> &serde_json::Value {
+        match self {
+            Self::Director(session, _) => session.database_identity(),
+            Self::Member(identity, _) => &identity["database"],
+            #[cfg(test)]
+            Self::Replay => unreachable!("an in-memory replay has no database to reopen"),
+        }
+    }
+}
 
 #[derive(Default)]
-pub(super) struct PreviewSchedule {
-    inbox_at: Option<Instant>,
-    draft_at: Option<Instant>,
-    #[cfg(test)]
-    inbox_disabled: bool,
+pub(super) struct DeliveryController {
+    next_delivery: Option<Instant>,
+    planning: Option<Planning>,
+    owner: Option<MessageOwner>,
+    pending: Option<PendingAccounting>,
+    standby: Option<Connection>,
+    fenced_message: Option<i64>,
+    fenced_attempt: Option<OwnedAttempt>,
 }
 
-pub(super) struct PreviewDue {
-    pub(super) inbox: bool,
-    pub(super) draft: bool,
+struct MessageOwner {
+    plan: HeadPlan,
+    written: usize,
+    reserved_at: String,
 }
 
-impl PreviewSchedule {
-    pub(super) fn due(&mut self, now: Instant, occupied: bool) -> PreviewDue {
-        if !occupied {
-            self.released();
+impl DeliveryController {
+    pub(super) fn due(&mut self, now: Instant) -> bool {
+        if self.next_delivery.is_some_and(|at| now < at) {
+            return false;
         }
-        #[cfg(not(test))]
-        let inbox_enabled = true;
-        #[cfg(test)]
-        let inbox_enabled = !self.inbox_disabled;
-        let inbox = inbox_enabled && self.inbox_at.is_none_or(|at| now >= at);
-        let draft = occupied && self.draft_at.is_none_or(|at| now >= at);
-        if inbox {
-            self.inbox_at = Some(now + Duration::from_millis(250));
-        }
-        if draft {
-            self.draft_at = Some(now + Duration::from_millis(50));
-        }
-        PreviewDue { inbox, draft }
-    }
-
-    pub(super) fn released(&mut self) {
-        self.draft_at = None;
+        self.next_delivery = Some(now + Duration::from_millis(250));
+        true
     }
 
     #[cfg(test)]
-    pub(super) fn without_inbox() -> Self {
-        Self {
-            inbox_disabled: true,
-            ..Self::default()
+    pub(super) fn wake(&self, now: Instant) -> Instant {
+        self.next_delivery.unwrap_or(now)
+    }
+
+    pub(super) fn has_owner(&self) -> bool {
+        self.owner.is_some()
+    }
+
+    pub(super) fn clear_planning(&mut self) {
+        self.planning = None;
+    }
+
+    fn lose_owner(&mut self) {
+        self.owner = None;
+        self.clear_planning();
+    }
+
+    fn fence(&mut self, message_id: i64, attempt: Option<OwnedAttempt>) {
+        self.lose_owner();
+        self.fenced_message = Some(message_id);
+        self.fenced_attempt = attempt;
+    }
+
+    pub(super) fn fenced(&self) -> bool {
+        self.fenced_message.is_some()
+    }
+
+    pub(super) fn message_delivery(&self) -> Option<MessageDelivery> {
+        if let Some(pending) = &self.pending {
+            return Some(MessageDelivery {
+                state: MessageDeliveryState::AccountingPending,
+                message_id: pending.write.evidence.reservation.message_id,
+            });
+        }
+        self.fenced_message.map(|message_id| MessageDelivery {
+            state: MessageDeliveryState::Fenced,
+            message_id,
+        })
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    fn retirement(&self) -> Option<&OwnedAttempt> {
+        self.pending
+            .as_ref()
+            .map(|pending| &pending.write)
+            .or(self.fenced_attempt.as_ref())
+    }
+
+    pub(super) fn retirement_for(&self, owner: &PreviewOwner) -> Option<&PreviewAttempt> {
+        self.retirement()
+            .filter(|write| write.owner == *owner)
+            .map(|write| &write.evidence)
+    }
+
+    pub(super) fn director_retirement(
+        &self,
+        session: &Session,
+    ) -> Option<(&Binding, &PreviewAttempt)> {
+        let write = self.retirement()?;
+        match &write.owner {
+            PreviewOwner::Director(original, binding) if original.as_ref() == session => {
+                Some((binding, &write.evidence))
+            }
+            _ => None,
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn wakes(&self, now: Instant) -> [Option<Instant>; 2] {
-        [
-            (!self.inbox_disabled).then_some(self.inbox_at.unwrap_or(now)),
-            self.draft_at,
-        ]
+    pub(super) fn binding_changed(&mut self, submission: &mut SubmissionController) {
+        if let Some(pending) = self.pending.take() {
+            let reservation = pending.write.evidence.reservation;
+            submission.resolve_accounting(part_key(reservation), AccountingResolution::Fenced);
+            self.fence(reservation.message_id, Some(pending.write));
+        } else {
+            self.lose_owner();
+            submission.cancel();
+        }
     }
+
+    pub(super) fn retry(
+        &mut self,
+        submission: &mut SubmissionController,
+        conn: &mut Connection,
+        owner: &PreviewOwner,
+        database_url: &str,
+        clock: &dyn Clock,
+        validate: impl FnOnce(&Connection) -> Result<bool>,
+    ) -> Option<(i64, String)> {
+        let pending = self
+            .pending
+            .as_ref()
+            .expect("an accounting retry requires pending evidence");
+        let result = match accounting::prepare_recovery(&mut self.standby, conn) {
+            Ok(timeout) => {
+                let deadline = Deadline::until(clock.now() + Duration::from_millis(200));
+                pending
+                    .retry(conn, owner, deadline, validate)
+                    .reusing_connection(
+                        conn,
+                        &mut self.standby,
+                        Some(database_url),
+                        &pending.write.owner,
+                        timeout,
+                    )
+            }
+            Err(cause) => Accounting::Fenced(cause),
+        };
+        if matches!(result, Accounting::Pending) {
+            return None;
+        }
+        let pending = self
+            .pending
+            .take()
+            .expect("accounting resolves the pending evidence");
+        let reservation = pending.write.evidence.reservation;
+        let id = reservation.message_id;
+        match result {
+            Accounting::Committed => {
+                self.advance_reservation(reservation);
+                submission
+                    .resolve_accounting(part_key(reservation), AccountingResolution::Committed);
+                None
+            }
+            Accounting::Fenced(cause) => {
+                self.fence(id, Some(pending.write));
+                submission.resolve_accounting(part_key(reservation), AccountingResolution::Fenced);
+                Some((
+                    id,
+                    format!("message write could not be recorded: {}", cause.message()),
+                ))
+            }
+            Accounting::Pending => unreachable!("pending accounting stays in the controller"),
+        }
+    }
+
+    fn advance_reservation(&mut self, reservation: PreviewReservation) {
+        if reservation.written + 1 == reservation.total {
+            self.owner = None;
+        } else {
+            self.owner
+                .as_mut()
+                .expect("committed part has an owner")
+                .written += 1;
+        }
+    }
+}
+
+fn part_key(reservation: PreviewReservation) -> (i64, usize) {
+    (
+        reservation.message_id,
+        usize::try_from(reservation.written).expect("written count fits the part index"),
+    )
 }
 
 pub(super) struct Preview {
-    screen: ScreenSnapshot,
-    inspection: ComposerInspection,
+    pub(super) screen: ScreenSnapshot,
+    pub(super) inspection: ComposerInspection,
 }
 
 impl Preview {
@@ -164,6 +342,7 @@ impl Continuation {
 pub(super) struct DeliveryReport {
     pub(super) reason: &'static str,
     pub(super) diagnostic: Option<(i64, String)>,
+    written: Option<(WriteEvidence, WrittenPart)>,
 }
 
 impl DeliveryReport {
@@ -171,14 +350,15 @@ impl DeliveryReport {
         Self {
             reason,
             diagnostic: None,
+            written: None,
         }
     }
 }
 
 pub(super) struct Delivery<'a> {
     pub(super) recipient: i64,
+    pub(super) owner: &'a PreviewOwner,
     pub(super) pane: Option<(&'a str, &'a Placement)>,
-    pub(super) marker: &'a mut Marker,
     pub(super) plan: &'a ComposerPlan,
     pub(super) framing: LiteralFraming,
     pub(super) allow_enter: bool,
@@ -190,7 +370,9 @@ pub(super) struct Delivery<'a> {
 impl Delivery<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn drive<I: ByteInput, P: PtyIo>(
-        mut self,
+        self,
+        delivery: &mut DeliveryController,
+        submission: &mut SubmissionController,
         conn: &mut Connection,
         mut io: MessagePty<'_, I, P>,
         preview: &Preview,
@@ -199,269 +381,247 @@ impl Delivery<'_> {
         halted: impl Fn() -> bool,
         mut refresh: impl FnMut(&mut MessagePty<'_, I, P>, Instant, u64) -> Result<Continuation>,
     ) -> Result<DeliveryReport> {
-        let result = self.advance(
-            conn,
-            &mut io,
-            preview,
-            plain_allowed,
-            &mut valid,
-            halted,
-            &mut refresh,
-        );
-        match result {
-            Err(cause) if cause.transient_storage() => {
-                self.marker.reset_quiet();
-                Ok(DeliveryReport::held("storage_unavailable"))
-            }
-            other => other,
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn advance<I: ByteInput, P: PtyIo>(
-        &mut self,
-        conn: &mut Connection,
-        io: &mut MessagePty<'_, I, P>,
-        preview: &Preview,
-        plain_allowed: impl Fn(&str) -> bool,
-        valid: &mut impl FnMut(&Connection) -> Result<bool>,
-        halted: impl Fn() -> bool,
-        refresh: &mut impl FnMut(&mut MessagePty<'_, I, P>, Instant, u64) -> Result<Continuation>,
-    ) -> Result<DeliveryReport> {
-        self.marker.track(io.transport);
+        submission.track(io.transport);
         let Some(proof) = io.transport.take_input_drain() else {
             if !io.transport.manual_input_pending() {
-                self.marker.reset_quiet();
+                submission.reset_quiet();
             }
             return Ok(DeliveryReport::held("draining"));
         };
-        self.marker
-            .track_observation_gaps(proof.observation_gap_count());
+        submission.track_observation_gaps(proof.observation_gap_count());
         let blocked = || halted() || (self.resize_pending)();
         if blocked()
             || !io.transport.preview_screen_current()
             || io.transport.manual_input_pending()
         {
-            self.marker.reset_quiet();
-            self.marker.planning = None;
+            submission.reset_quiet();
+            delivery.clear_planning();
             return Ok(DeliveryReport::held("draining"));
         }
-        let editor = preview.inspection.notification();
-        let requires_paste = if self.marker.busy() {
-            self.marker.requires_paste()
-        } else {
-            self.framing == LiteralFraming::BracketedPaste
-        };
-        if requires_paste && !io.transport.bracketed_paste() {
-            self.marker.reset_quiet();
-            self.marker.planning = None;
+        if submission.busy() && submission.requires_paste() && !io.transport.bracketed_paste() {
+            submission.reset_quiet();
             return Ok(DeliveryReport::held("paste_disabled"));
         }
-        let enter = self
-            .marker
-            .observe(io.clock.now(), io.transport, &preview.screen, editor)
-            && self.allow_enter;
-        if self.marker.fenced() {
-            return Ok(DeliveryReport::held("storage_unavailable"));
-        }
-        if enter {
-            let pane = self.try_pane()?;
-            if self.pane.is_some() && pane.is_none() {
-                self.marker.reset_quiet();
-                return Ok(DeliveryReport::held("pane_busy"));
-            }
-            let report = preview_transaction(conn, self.deadline, valid, |tx| {
-                if blocked()
-                    || !matches!(
-                        io.transport
-                            .preview_ready(&proof, io.outer, io.pty, self.deadline)?,
-                        PreviewReadiness::Ready
-                    )
-                    || blocked()
+        let result = (|| {
+            if submission.busy() {
+                match submission
+                    .reconcile(&self, conn, &mut io, preview, &proof, &mut valid, &blocked)?
                 {
-                    self.marker.reset_quiet();
-                    return Ok(DeliveryReport::held("draining"));
-                }
-                let write =
-                    io.transport
-                        .write_preview(&proof, io.pty, self.plan.submit(), self.deadline);
-                if matches!(write, Err(CafleetError::DeadlineExceeded)) {
-                    return Ok(DeliveryReport::held("draining"));
-                }
-                self.marker.attempt(
-                    io.transport,
-                    matches!(write, Ok(ProgrammaticWrite::Pending)),
-                );
-                drop(tx);
-                let mut report = DeliveryReport::held("ready");
-                let diagnostic = match write {
-                    Ok(ProgrammaticWrite::Partial { bytes }) => {
-                        Some(format!("short message Enter write after {bytes} bytes"))
+                    SubmissionOutcome::Enter(report) => return Ok(report),
+                    SubmissionOutcome::Occupied => {
+                        let reason = if delivery.fenced() {
+                            "storage_unavailable"
+                        } else {
+                            "composer_busy"
+                        };
+                        return Ok(DeliveryReport::held(reason));
                     }
-                    Err(cause) => Some(format!(
-                        "uncertain message Enter write: {}",
-                        cause.message()
-                    )),
-                    _ => None,
-                };
-                if let Some(diagnostic) = diagnostic {
-                    report.diagnostic = Some((
-                        self.marker
-                            .message_id()
-                            .expect("Enter requires a staged message"),
-                        diagnostic,
-                    ));
+                    SubmissionOutcome::Released => {}
+                }
+            }
+            if !self.allow_stage {
+                return Ok(DeliveryReport::held("composer_busy"));
+            }
+            delivery.reconcile(
+                &self,
+                conn,
+                &mut io,
+                preview,
+                proof,
+                plain_allowed,
+                &mut valid,
+                &blocked,
+                &mut refresh,
+            )
+        })();
+        match result {
+            Ok(mut report) => {
+                if let Some((evidence, state)) = report.written.take() {
+                    submission.occupy(evidence, io.transport, state);
                 }
                 Ok(report)
-            });
-            if let Some(pane) = pane {
-                pane.release()?;
             }
-            return Ok(report?.unwrap_or_else(|| DeliveryReport::held("draining")));
+            Err(cause) if cause.transient_storage() => {
+                submission.reset_quiet();
+                Ok(DeliveryReport::held("storage_unavailable"))
+            }
+            Err(cause) => Err(cause),
         }
-        if !editor.is_some_and(|editor| editor.admission) {
-            self.marker.planning = None;
-            return Ok(DeliveryReport::held("composer_busy"));
+    }
+
+    pub(super) fn try_pane(&self) -> Result<Option<PaneLock>> {
+        match self.pane {
+            Some((database, placement)) => PaneLock::try_acquire(database, placement),
+            None => Ok(None),
         }
-        if self.marker.busy() || !self.allow_stage {
-            self.marker.planning = None;
+    }
+}
+
+impl DeliveryController {
+    #[allow(clippy::too_many_arguments)]
+    fn reconcile<I: ByteInput, P: PtyIo>(
+        &mut self,
+        turn: &Delivery<'_>,
+        conn: &mut Connection,
+        io: &mut MessagePty<'_, I, P>,
+        preview: &Preview,
+        proof: DrainedInput,
+        plain_allowed: impl Fn(&str) -> bool,
+        valid: &mut impl FnMut(&Connection) -> Result<bool>,
+        blocked: &impl Fn() -> bool,
+        refresh: &mut impl FnMut(&mut MessagePty<'_, I, P>, Instant, u64) -> Result<Continuation>,
+    ) -> Result<DeliveryReport> {
+        if self.fenced() {
+            return Ok(DeliveryReport::held("storage_unavailable"));
+        }
+        if turn.framing == LiteralFraming::BracketedPaste && !io.transport.bracketed_paste() {
+            self.clear_planning();
+            return Ok(DeliveryReport::held("paste_disabled"));
+        }
+        if !preview
+            .inspection
+            .notification()
+            .is_some_and(|editor| editor.admission)
+        {
+            self.clear_planning();
             return Ok(DeliveryReport::held("composer_busy"));
         }
 
         let fit = Fit {
             inspection: &preview.inspection,
-            composer: self.plan,
-            framing: self.framing,
+            composer: turn.plan,
+            framing: turn.framing,
             plain_allowed,
         };
-        let new_head = self.marker.owner.is_none();
+        let new_head = self.owner.is_none();
         if new_head
             && let Some(reason) =
-                self.plan_head(conn, &fit, io.clock, Activity::read(io.transport))?
+                self.plan_head(turn, conn, &fit, io.clock, Activity::read(io.transport))?
         {
             return Ok(DeliveryReport::held(reason));
         }
-        let (head, written) = match &self.marker.owner {
+        let (head, written) = match &self.owner {
             Some(owner) => (&owner.plan, owner.written),
             None => (
-                self.marker
-                    .planning
-                    .as_ref()
-                    .expect("planned a new head")
-                    .plan(),
+                self.planning.as_ref().expect("planned a new head").plan(),
                 0,
             ),
         };
         let Some(insertion) = fit.insertion(&head.literal(written)) else {
             return Ok(DeliveryReport::held("composer_too_small"));
         };
-        let frame = self.plan.literal_stage(&insertion, self.framing)?;
+        let frame = turn.plan.literal_stage(&insertion, turn.framing)?;
         let mut attempt =
-            LiteralAttempt::new(frame, insertion, preview, io.transport, self.framing);
+            LiteralAttempt::new(frame, insertion, preview, io.transport, turn.framing);
         let reservation = PreviewReservation {
-            recipient: self.recipient,
+            recipient: turn.recipient,
             message_id: head.id,
             total: i64::try_from(head.len()).expect("message parts fit a SQLite counter"),
             written: i64::try_from(written).expect("message part index fits a SQLite counter"),
         };
         let sender = head.sender;
-        let pane = self.try_pane()?;
-        if self.pane.is_some() && pane.is_none() {
+        let pane = turn.try_pane()?;
+        if turn.pane.is_some() && pane.is_none() {
             return Ok(DeliveryReport::held("pane_busy"));
         }
-        if blocked() || io.clock.now() >= self.deadline {
+        if blocked() || io.clock.now() >= turn.deadline {
             return Ok(DeliveryReport::held("draining"));
         }
+        let busy_timeout = accounting::prepare_recovery(&mut self.standby, conn)?;
         if new_head {
-            let reserved = preview_transaction(conn, self.deadline, valid, |tx| {
-                if broker::queued_head_id(&tx, self.recipient)? != Some(reservation.message_id)
+            let reserved = preview_transaction(conn, turn.deadline, valid, |tx| {
+                if broker::queued_head_id(&tx, turn.recipient)? != Some(reservation.message_id)
                     || blocked()
-                    || io.clock.now() >= self.deadline
+                    || io.clock.now() >= turn.deadline
                 {
-                    return Ok(false);
+                    return Ok(None);
                 }
-                reservation.reserve(&tx, &io.clock.wall_stamp())?;
+                let stamp = io.clock.wall_stamp();
+                reservation.reserve(&tx, &stamp)?;
                 tx.commit()?;
-                Ok(true)
+                Ok(Some(stamp))
             })?;
-            if reserved != Some(true) {
+            let Some(reserved_at) = reserved.flatten() else {
                 return Ok(DeliveryReport::held("draining"));
-            }
+            };
             let plan = self
-                .marker
                 .planning
                 .take()
                 .expect("reservation has a plan")
                 .into_plan();
-            self.marker.owner = Some(MessageOwner { plan, written: 0 });
+            self.owner = Some(MessageOwner {
+                plan,
+                written: 0,
+                reserved_at,
+            });
         }
+        let reserved_at = self
+            .owner
+            .as_ref()
+            .expect("literal requires a reservation")
+            .reserved_at
+            .clone();
         let result = attempt.write(
             conn,
             io,
-            proof.observation_gap_count(),
+            proof,
             &reservation,
-            self.deadline,
+            &reserved_at,
+            sender,
+            turn.deadline,
             valid,
             blocked,
             refresh,
         );
-        let report = self.finish_attempt(conn, io, &attempt, &reservation, sender, result, valid);
+        let report = self.finish_attempt(
+            turn,
+            conn,
+            io,
+            &attempt,
+            reservation,
+            reserved_at,
+            sender,
+            result,
+            busy_timeout,
+            valid,
+        );
         if let Some(pane) = pane {
             pane.release()?;
         }
         report
     }
 
-    fn try_pane(&self) -> Result<Option<PaneLock>> {
-        match self.pane {
-            Some((database, placement)) => PaneLock::try_acquire(database, placement),
-            None => Ok(None),
-        }
-    }
-
     fn plan_head(
         &mut self,
+        turn: &Delivery<'_>,
         conn: &mut Connection,
         fit: &Fit<'_, impl Fn(&str) -> bool>,
         clock: &dyn Clock,
         activity: Activity,
     ) -> Result<Option<&'static str>> {
-        let deadline = Deadline::until(self.deadline);
-        let head = with_database_budget(conn, deadline, |conn| {
-            conn.busy_handler(Some(|_| false))?;
-            broker::queued_head_id(conn, self.recipient)
+        let deadline = Deadline::until(turn.deadline);
+        let message = preview_database(conn, deadline, |conn| {
+            broker::oldest_queued_message(conn, turn.recipient)
         })?;
-        let Some(id) = head else {
-            self.marker.planning = None;
+        let Some(message) = message else {
+            self.planning = None;
             return Ok(Some("ready"));
         };
-        if self.marker.planning.as_ref().is_none_or(|plan| {
-            plan.id() != id || !plan.matches(fit.inspection, fit.framing, activity)
+        if self.planning.as_ref().is_none_or(|plan| {
+            plan.id() != message.message_id || !plan.matches(fit.inspection, fit.framing, activity)
         }) {
-            self.marker.planning = None;
-            let message = with_database_budget(conn, deadline, |conn| {
-                conn.busy_handler(Some(|_| false))?;
-                broker::oldest_queued_message(conn, self.recipient)
-            })?;
-            let Some(message) = message.filter(|message| message.message_id == id) else {
-                return Ok(Some("ready"));
-            };
-            self.marker.planning = Some(Planning::new(
+            self.planning = Some(Planning::new(
                 message,
                 fit.inspection,
                 fit.framing,
                 activity,
             ));
         }
-        let planning = self
-            .marker
-            .planning
-            .as_mut()
-            .expect("current head has a planner");
-        match planning.advance(fit, clock, self.deadline) {
+        let planning = self.planning.as_mut().expect("current head has a planner");
+        match planning.advance(fit, clock, turn.deadline) {
             PlanningResult::Pending => Ok(Some("planning")),
             PlanningResult::TooSmall => {
-                self.marker.planning = None;
+                self.planning = None;
                 Ok(Some("composer_too_small"))
             }
             PlanningResult::Ready => Ok(None),
@@ -471,37 +631,80 @@ impl Delivery<'_> {
     #[allow(clippy::too_many_arguments)]
     fn finish_attempt(
         &mut self,
+        turn: &Delivery<'_>,
         conn: &mut Connection,
         io: &mut MessagePty<'_, impl ByteInput, impl PtyIo>,
         attempt: &LiteralAttempt<'_>,
-        reservation: &PreviewReservation,
+        reservation: PreviewReservation,
+        reserved_at: String,
         sender: i64,
         result: Result<LiteralResult>,
+        busy_timeout: Duration,
         valid: &mut impl FnMut(&Connection) -> Result<bool>,
     ) -> Result<DeliveryReport> {
         let id = reservation.message_id;
-        if matches!(result, Ok(LiteralResult::Committed)) {
-            self.marker.stage(id, sender, io.transport, self.framing);
-            if reservation.written + 1 == reservation.total {
-                self.marker.owner = None;
-            } else {
-                self.marker
-                    .owner
-                    .as_mut()
-                    .expect("committed part has an owner")
-                    .written += 1;
+        let owned = || OwnedAttempt {
+            owner: turn.owner.clone(),
+            evidence: PreviewAttempt {
+                reservation,
+                reserved_at: reserved_at.clone(),
+                attempted_at: attempt
+                    .stamp
+                    .clone()
+                    .expect("possible write has an attempt timestamp"),
+            },
+        };
+        let result = match result {
+            Ok(LiteralResult::Complete {
+                evidence,
+                completed_at,
+                accounting,
+            }) => {
+                let accounting = accounting.reusing_connection(
+                    conn,
+                    &mut self.standby,
+                    turn.pane.map(|(url, _)| url),
+                    turn.owner,
+                    busy_timeout,
+                );
+                let mut report = DeliveryReport::held("ready");
+                let state = match accounting {
+                    Accounting::Committed => {
+                        self.advance_reservation(reservation);
+                        WrittenPart::Committed
+                    }
+                    Accounting::Pending => {
+                        self.pending = Some(PendingAccounting {
+                            write: owned(),
+                            completed_at,
+                        });
+                        WrittenPart::AwaitingAccounting
+                    }
+                    Accounting::Fenced(cause) => {
+                        self.fence(id, Some(owned()));
+                        report.reason = "storage_unavailable";
+                        report.diagnostic = Some((
+                            id,
+                            format!("message write could not be recorded: {}", cause.message()),
+                        ));
+                        WrittenPart::Disarmed
+                    }
+                };
+                report.written = Some((evidence, state));
+                return Ok(report);
             }
-            return Ok(DeliveryReport::held("ready"));
-        }
-
+            other => other,
+        };
         if !attempt.possible_write() {
             if reservation.written == 0 {
-                let released =
-                    settle_reservation(conn, io.clock, valid, |tx| reservation.release(tx));
+                let released = settle_reservation(conn, io.clock, valid, |tx| {
+                    reservation.release(tx, &reserved_at)
+                });
                 if let Err(cause) = released {
-                    self.marker.fence();
+                    self.fence(id, None);
                     return Ok(DeliveryReport {
                         reason: "storage_unavailable",
+                        written: None,
                         diagnostic: Some((
                             id,
                             format!(
@@ -511,7 +714,7 @@ impl Delivery<'_> {
                         )),
                     });
                 }
-                self.marker.owner = None;
+                self.owner = None;
             }
             return match result {
                 Ok(_) | Err(CafleetError::DeadlineExceeded) => Ok(DeliveryReport::held("draining")),
@@ -522,10 +725,19 @@ impl Delivery<'_> {
         let verified_chat = (io.transport.screen_seq() == attempt.verified_chat
             && io.transport.observation_complete())
         .then_some(attempt.verified_chat);
-        self.marker
-            .hold_possible_write(id, sender, io.transport, self.framing, verified_chat);
         let mut report = DeliveryReport {
             reason: "ready",
+            written: Some((
+                WriteEvidence::capture(
+                    id,
+                    part_key(reservation).1,
+                    sender,
+                    turn.framing,
+                    io.transport,
+                    verified_chat,
+                ),
+                WrittenPart::Disarmed,
+            )),
             diagnostic: Some((
                 id,
                 format!(
@@ -534,29 +746,19 @@ impl Delivery<'_> {
                 ),
             )),
         };
-        let record = match result {
-            Ok(LiteralResult::RecordingFailed(cause)) => Err(cause),
-            other => {
-                if let Err(cause) = other {
-                    report.diagnostic = Some((
-                        id,
-                        format!("message literal interrupted: {}", cause.message()),
-                    ));
-                }
-                settle_reservation(conn, io.clock, valid, |tx| {
-                    reservation.uncertain(
-                        tx,
-                        attempt
-                            .stamp
-                            .as_deref()
-                            .expect("possible write has an attempt timestamp"),
-                    )
-                })
-            }
-        };
-        self.marker.owner = None;
+        if let Err(cause) = result {
+            report.diagnostic = Some((
+                id,
+                format!("message literal interrupted: {}", cause.message()),
+            ));
+        }
+        let live_attempt = owned();
+        let record = settle_reservation(conn, io.clock, valid, |tx| {
+            reservation.uncertain(tx, &reserved_at, &live_attempt.evidence.attempted_at)
+        });
+        self.owner = None;
         if let Err(cause) = record {
-            self.marker.fence();
+            self.fence(id, Some(live_attempt));
             report.reason = "storage_unavailable";
             report.diagnostic = Some((
                 id,
@@ -575,20 +777,30 @@ impl Delivery<'_> {
     }
 }
 
-fn preview_transaction<T>(
+pub(super) fn preview_transaction<T>(
     conn: &mut Connection,
     deadline: Instant,
     valid: &mut impl FnMut(&Connection) -> Result<bool>,
     operation: impl FnOnce(rusqlite::Transaction<'_>) -> Result<T>,
 ) -> Result<Option<T>> {
-    with_database_budget(conn, Deadline::until(deadline), |conn| {
-        conn.busy_handler(Some(|_| false))?;
+    preview_database(conn, Deadline::until(deadline), |conn| {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if valid(&tx)? {
             operation(tx).map(Some)
         } else {
             Ok(None)
         }
+    })
+}
+
+pub(super) fn preview_database<T>(
+    conn: &mut Connection,
+    deadline: Deadline,
+    operation: impl FnOnce(&mut Connection) -> Result<T>,
+) -> Result<T> {
+    with_database_budget(conn, deadline, |conn| {
+        conn.busy_handler(Some(|_| false))?;
+        operation(conn)
     })
 }
 
@@ -654,7 +866,8 @@ mod tests {
     struct Replay {
         clock: Arc<TestClock>,
         conn: Connection,
-        marker: Marker,
+        marker: SubmissionController,
+        delivery: DeliveryController,
         transport: Transport,
         pty: FakePty,
         outer: FakeInput,
@@ -694,7 +907,8 @@ mod tests {
             Self {
                 clock,
                 conn,
-                marker: Marker::new(),
+                marker: SubmissionController::new(),
+                delivery: DeliveryController::default(),
                 transport,
                 pty: FakePty::new(b"", 65536),
                 outer: FakeInput::default(),
@@ -752,8 +966,8 @@ mod tests {
             .unwrap();
             let report = Delivery {
                 recipient: self.recipient,
+                owner: &PreviewOwner::Replay,
                 pane: None,
-                marker: &mut self.marker,
                 plan: &self.plan,
                 framing: self.framing,
                 allow_enter: true,
@@ -762,6 +976,8 @@ mod tests {
                 resize_pending: &|| false,
             }
             .drive(
+                &mut self.delivery,
+                &mut self.marker,
                 &mut self.conn,
                 MessagePty {
                     transport: &mut self.transport,

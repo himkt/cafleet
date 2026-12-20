@@ -197,7 +197,7 @@ pub(super) fn advance_recovery_owner(
     let changed = tx.execute("UPDATE member_runs SET owner_epoch=?1,owner_kind='reconciler',owner_pid=?2,owner_start_identity=?3,recovery_origin_status=COALESCE(recovery_origin_status,status),status='recovering' WHERE run_id=?4 AND owner_epoch=?5",
         params![epoch,process.pid,process.start_identity,current.run_id,current.owner_epoch])?;
     ensure(changed == 1, "recovery takeover lost CAS")?;
-    if let Some(message_id) = crate::broker::retire_preview(tx, current.member_id)? {
+    if let Some(message_id) = crate::broker::retire_preview(tx, current.member_id, None)? {
         let mut entries = diagnostics(&current)?;
         entries.push(json!(format!(
             "message {message_id}: preview delivery uncertain after recovery takeover"

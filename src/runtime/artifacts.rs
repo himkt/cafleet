@@ -52,17 +52,12 @@ fn namespace(identity: &Value) -> String {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct RuntimePaths {
+pub(crate) struct RuntimeNamespace {
     pub(crate) namespace_dir: PathBuf,
     pub(crate) namespace_manifest: PathBuf,
-    pub(crate) run_dir: PathBuf,
-    pub(crate) descriptor: PathBuf,
-    pub(crate) control_socket: PathBuf,
-    pub(crate) owner_lock: PathBuf,
 }
-impl RuntimePaths {
-    pub(crate) fn for_run(identity: &Value, run_id: i64) -> Result<Self> {
-        ensure(run_id > 0, "runtime run ID must be positive")?;
+impl RuntimeNamespace {
+    pub(crate) fn for_database(identity: &Value) -> Result<Self> {
         let path = identity
             .get("canonical_path")
             .and_then(Value::as_str)
@@ -76,6 +71,52 @@ impl RuntimePaths {
             .parent()
             .ok_or_else(|| error("database parent required"))?;
         let namespace_dir = parent.join(".cafleet-runs").join(namespace(identity));
+        Ok(Self {
+            namespace_manifest: namespace_dir.join("identity.json"),
+            namespace_dir,
+        })
+    }
+
+    fn root(&self) -> &Path {
+        self.namespace_dir.parent().expect("namespace parent")
+    }
+
+    pub(crate) fn initialize(&self, identity: &Value) -> Result<()> {
+        directory(self.root())?;
+        directory(&self.namespace_dir)?;
+        ensure_namespace_manifest(self, identity)
+    }
+
+    pub(crate) fn validate(&self, identity: &Value) -> Result<()> {
+        private_metadata(self.root(), uid(), 0o700, true)?;
+        private_metadata(&self.namespace_dir, uid(), 0o700, true)?;
+        self.validate_manifest(identity)
+    }
+
+    fn validate_manifest(&self, identity: &Value) -> Result<()> {
+        ensure(
+            read_manifest(&self.namespace_manifest)? == *identity,
+            "runtime namespace identity collision",
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RuntimePaths {
+    pub(crate) namespace_dir: PathBuf,
+    pub(crate) namespace_manifest: PathBuf,
+    pub(crate) run_dir: PathBuf,
+    pub(crate) descriptor: PathBuf,
+    pub(crate) control_socket: PathBuf,
+    pub(crate) owner_lock: PathBuf,
+}
+impl RuntimePaths {
+    pub(crate) fn for_run(identity: &Value, run_id: i64) -> Result<Self> {
+        ensure(run_id > 0, "runtime run ID must be positive")?;
+        let RuntimeNamespace {
+            namespace_dir,
+            namespace_manifest,
+        } = RuntimeNamespace::for_database(identity)?;
         let run_dir = namespace_dir.join(run_id.to_string());
         let control_socket = run_dir.join("control.sock");
         ensure(
@@ -85,13 +126,20 @@ impl RuntimePaths {
         SocketAddr::from_pathname(&control_socket)
             .map_err(|_| error("complete runtime socket path exceeds platform limit"))?;
         Ok(Self {
-            namespace_manifest: namespace_dir.join("identity.json"),
+            namespace_manifest,
             descriptor: run_dir.join("launch.json"),
             owner_lock: run_dir.join("owner.lock"),
             control_socket,
             run_dir,
             namespace_dir,
         })
+    }
+
+    fn namespace(&self) -> RuntimeNamespace {
+        RuntimeNamespace {
+            namespace_dir: self.namespace_dir.clone(),
+            namespace_manifest: self.namespace_manifest.clone(),
+        }
     }
 }
 fn uid() -> u32 {
@@ -133,24 +181,31 @@ fn present(path: &Path) -> Result<bool> {
     }
 }
 fn read_manifest(path: &Path) -> Result<Value> {
+    let named = private_metadata(path, uid(), 0o600, false)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC | nix::libc::O_NONBLOCK)
+        .open(path)
+        .map_err(io_error)?;
+    ensure(
+        identity(&file.metadata().map_err(io_error)?) == identity(&named),
+        "runtime artifact changed while opening",
+    )?;
     let mut text = String::new();
-    open_private(path, false)?
-        .take(65537)
+    file.take(65537)
         .read_to_string(&mut text)
         .map_err(io_error)?;
+    ensure(
+        text.len() <= 65536,
+        "runtime namespace manifest exceeds size limit",
+    )?;
     serde_json::from_str(&text).map_err(io_error)
 }
 
-fn ensure_namespace_manifest(paths: &RuntimePaths, expected: &Value) -> Result<()> {
+fn ensure_namespace_manifest(paths: &RuntimeNamespace, expected: &Value) -> Result<()> {
     let path = &paths.namespace_manifest;
-    let validate = || {
-        ensure(
-            read_manifest(path)? == *expected,
-            "runtime namespace identity collision",
-        )
-    };
     if present(path)? {
-        return validate();
+        return paths.validate_manifest(expected);
     }
     let mut staged = tempfile::NamedTempFile::new_in(&paths.namespace_dir).map_err(io_error)?;
     let published = (|| {
@@ -163,7 +218,9 @@ fn ensure_namespace_manifest(paths: &RuntimePaths, expected: &Value) -> Result<(
         test_support::run_hook(&test_support::BEFORE_MANIFEST_PUBLICATION, path)?;
         match fs::hard_link(staged.path(), path) {
             Ok(()) => Ok(()),
-            Err(cause) if cause.kind() == std::io::ErrorKind::AlreadyExists => validate(),
+            Err(cause) if cause.kind() == std::io::ErrorKind::AlreadyExists => {
+                paths.validate_manifest(expected)
+            }
             Err(cause) => Err(io_error(cause)),
         }
     })();
@@ -226,23 +283,13 @@ pub(crate) fn validate_run_paths(conn: &Connection, run: &RunRecord) -> Result<R
         paths.run_dir == Path::new(&run.runtime_path),
         "runtime registry path mismatch",
     )?;
-    private_metadata(
-        paths.namespace_dir.parent().expect("namespace parent"),
-        uid(),
-        0o700,
-        true,
-    )?;
-    private_metadata(&paths.namespace_dir, uid(), 0o700, true)?;
+    paths.namespace().validate(&run.database_identity_json)?;
     let dir = private_metadata(&paths.run_dir, uid(), 0o700, true)?;
     let lock = private_metadata(&paths.owner_lock, uid(), 0o600, false)?;
     ensure(
         run.runtime_dir_identity_json.as_ref() == Some(&identity(&dir))
             && run.run_lock_identity_json.as_ref() == Some(&identity(&lock)),
         "runtime directory or owner lock identity changed; explicit recovery required",
-    )?;
-    ensure(
-        read_manifest(&paths.namespace_manifest)? == run.database_identity_json,
-        "runtime namespace identity collision",
     )?;
     Ok(paths)
 }
@@ -272,9 +319,7 @@ impl RunArtifacts {
             "artifact allocation requires the pending creator",
         )?;
         let paths = RuntimePaths::for_run(&run.database_identity_json, run_id)?;
-        directory(paths.namespace_dir.parent().expect("namespace parent"))?;
-        directory(&paths.namespace_dir)?;
-        ensure_namespace_manifest(&paths, &run.database_identity_json)?;
+        paths.namespace().initialize(&run.database_identity_json)?;
         DirBuilder::new()
             .mode(0o700)
             .create(&paths.run_dir)
@@ -696,11 +741,15 @@ mod tests {
         for name in cases {
             let mut fixture = Fixture::new();
             let run = &fixture.run;
-            let paths = RuntimePaths::for_run(&run.database_identity_json, run.run_id).unwrap();
+            let identity = &run.database_identity_json;
+            let namespace = RuntimeNamespace::for_database(identity).unwrap();
+            let manifest = &namespace.namespace_manifest;
+            assert!(namespace.validate(identity).is_err(), "{name}");
+            assert!(!namespace.namespace_dir.try_exists().unwrap(), "{name}");
             let winner = if name == "conflicting" {
                 br#"{"instance_id":"other database"}"#.to_vec()
             } else {
-                canonical_json(&run.database_identity_json).into_bytes()
+                canonical_json(identity).into_bytes()
             };
             let competing = winner.clone();
             BEFORE_MANIFEST_PUBLICATION.with_borrow_mut(|hook| {
@@ -712,25 +761,39 @@ mod tests {
                     Ok(())
                 }));
             });
-            let result = RunArtifacts::create(&mut fixture.conn, run.run_id);
+            let result = namespace.initialize(identity);
             if name == "conflicting" {
-                let error = result.err().expect(name);
+                let error = result.expect_err("conflicting manifest must fail initialization");
                 assert_eq!(
                     error.message(),
                     "runtime namespace identity collision",
                     "{name}"
                 );
+                assert!(namespace.validate(identity).is_err(), "{name}");
+                assert!(
+                    RunArtifacts::create(&mut fixture.conn, run.run_id).is_err(),
+                    "{name}"
+                );
             } else {
                 result.unwrap();
+                namespace.validate(identity).unwrap();
+                let manifest_inode = fs::metadata(manifest).unwrap().ino();
+                let artifacts = RunArtifacts::create(&mut fixture.conn, run.run_id).unwrap();
+                assert_eq!(
+                    fs::metadata(&artifacts.paths.namespace_manifest)
+                        .unwrap()
+                        .ino(),
+                    manifest_inode,
+                    "{name}"
+                );
             }
-            let manifest = &paths.namespace_manifest;
             assert_eq!(fs::read(manifest).unwrap(), winner, "{name}");
             assert_eq!(
                 fs::metadata(manifest).unwrap().mode() & 0o777,
                 0o600,
                 "{name}"
             );
-            let entries = fs::read_dir(paths.namespace_dir).unwrap().count();
+            let entries = fs::read_dir(namespace.namespace_dir).unwrap().count();
             assert_eq!(entries, 1 + usize::from(name != "conflicting"), "{name}");
         }
     }

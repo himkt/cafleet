@@ -1,8 +1,12 @@
-use super::preview::{HeadPlan, Planning};
+use super::preview::{Delivery, DeliveryReport, MessagePty, Preview, preview_transaction};
+use super::transport::{DrainedInput, PreviewReadiness};
+use super::{ByteInput, ProgrammaticWrite};
 use super::{PtyIo, Result, ScreenSnapshot, Transport, ensure, error, io_error, nap_until};
 use crate::coding_agent::detector::NotificationText;
 use crate::coding_agent::terminal::LiteralFraming;
+use crate::error::CafleetError;
 use cafleet_terminal::input::{PASTE_END, PASTE_START};
+use rusqlite::Connection;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -58,16 +62,57 @@ enum SlotPhase {
     AwaitingClearance { submit_boundary: Option<u64> },
 }
 
-pub(super) struct Marker {
+pub(super) struct SubmissionController {
     staged: Option<Staged>,
-    fenced: bool,
-    pub(super) planning: Option<Planning>,
-    pub(super) owner: Option<MessageOwner>,
+    next_inspection: Option<((i64, usize), Instant)>,
 }
 
-pub(super) struct MessageOwner {
-    pub(super) plan: HeadPlan,
-    pub(super) written: usize,
+pub(super) enum SubmissionOutcome {
+    Occupied,
+    Released,
+    Enter(DeliveryReport),
+}
+
+pub(super) enum WrittenPart {
+    Committed,
+    AwaitingAccounting,
+    Disarmed,
+}
+
+pub(super) enum AccountingResolution {
+    Committed,
+    Fenced,
+}
+
+pub(super) struct WriteEvidence {
+    pub(super) message_id: i64,
+    pub(super) part_index: usize,
+    pub(super) sender_id: i64,
+    pub(super) framing: LiteralFraming,
+    pub(super) verified_chat: Option<u64>,
+    pub(super) payload_boundary: u64,
+    pub(super) activity: Activity,
+}
+
+impl WriteEvidence {
+    pub(super) fn capture(
+        message_id: i64,
+        part_index: usize,
+        sender_id: i64,
+        framing: LiteralFraming,
+        transport: &Transport,
+        verified_chat: Option<u64>,
+    ) -> Self {
+        Self {
+            message_id,
+            part_index,
+            sender_id,
+            framing,
+            verified_chat,
+            payload_boundary: transport.screen_seq(),
+            activity: Activity::read(transport),
+        }
+    }
 }
 
 struct Staged {
@@ -76,6 +121,9 @@ struct Staged {
     sender_id: i64,
     framing: LiteralFraming,
     phase: SlotPhase,
+    awaiting_accounting: bool,
+    qualified_clearance: bool,
+    original_submit: u64,
     chat_proof: Option<Arc<()>>,
     payload_boundary: u64,
     verified_submit: u64,
@@ -127,13 +175,11 @@ impl Staged {
     }
 }
 
-impl Marker {
+impl SubmissionController {
     pub(super) fn new() -> Self {
         Self {
             staged: None,
-            fenced: false,
-            planning: None,
-            owner: None,
+            next_inspection: None,
         }
     }
 
@@ -151,14 +197,29 @@ impl Marker {
             .map(|slot| (slot.message_id, slot.part_index))
     }
 
-    pub(super) fn blocks_explicit(&self) -> bool {
-        self.busy() || self.owner.is_some()
+    pub(super) fn due(&mut self, now: Instant) -> bool {
+        let Some(part) = self.occupied_part() else {
+            self.next_inspection = None;
+            return false;
+        };
+        if self
+            .next_inspection
+            .is_some_and(|(previous, at)| part == previous && now < at)
+        {
+            return false;
+        }
+        self.next_inspection = Some((part, now + Duration::from_millis(50)));
+        true
     }
 
-    pub(super) fn lose_owner(&mut self) {
-        self.owner = None;
-        self.planning = None;
-        self.cancel();
+    #[cfg(test)]
+    pub(super) fn wake(&self, now: Instant) -> Option<Instant> {
+        let part = self.occupied_part()?;
+        Some(
+            self.next_inspection
+                .filter(|(previous, _)| *previous == part)
+                .map_or(now, |(_, at)| at),
+        )
     }
 
     pub(super) fn requires_paste(&self) -> bool {
@@ -167,6 +228,7 @@ impl Marker {
             .is_some_and(|draft| draft.framing == LiteralFraming::BracketedPaste)
     }
 
+    #[cfg(test)]
     pub(super) fn stage(
         &mut self,
         message_id: i64,
@@ -175,15 +237,20 @@ impl Marker {
         framing: LiteralFraming,
     ) {
         self.occupy(
-            message_id,
-            sender_id,
+            WriteEvidence::capture(
+                message_id,
+                0,
+                sender_id,
+                framing,
+                transport,
+                Some(transport.screen_seq()),
+            ),
             transport,
-            framing,
-            SlotPhase::AwaitingEnter,
-            Some(transport.screen_seq()),
+            WrittenPart::Committed,
         );
     }
 
+    #[cfg(test)]
     pub(super) fn hold_possible_write(
         &mut self,
         message_id: i64,
@@ -193,46 +260,77 @@ impl Marker {
         verified_chat: Option<u64>,
     ) {
         self.occupy(
-            message_id,
-            sender_id,
+            WriteEvidence::capture(message_id, 0, sender_id, framing, transport, verified_chat),
             transport,
-            framing,
-            SlotPhase::AwaitingClearance {
-                submit_boundary: None,
-            },
-            verified_chat,
+            WrittenPart::Disarmed,
         );
     }
 
-    fn occupy(
+    pub(super) fn occupy(
         &mut self,
-        message_id: i64,
-        sender_id: i64,
+        evidence: WriteEvidence,
         transport: &Transport,
-        framing: LiteralFraming,
-        phase: SlotPhase,
-        verified_chat: Option<u64>,
+        state: WrittenPart,
     ) {
         assert!(!self.busy(), "message would overlap an occupied editor");
-        let chat_proof = verified_chat.map(|sequence| {
+        let chat_proof = evidence.verified_chat.map(|sequence| {
             let proof = Arc::new(());
             transport.verify_preview_chat(sequence, &proof);
             proof
         });
         self.staged = Some(Staged {
-            message_id,
-            part_index: self.owner.as_ref().map_or(0, |owner| owner.written),
-            sender_id,
-            framing,
-            phase,
+            message_id: evidence.message_id,
+            part_index: evidence.part_index,
+            sender_id: evidence.sender_id,
+            framing: evidence.framing,
+            phase: if matches!(state, WrittenPart::Committed) {
+                SlotPhase::AwaitingEnter
+            } else {
+                SlotPhase::AwaitingClearance {
+                    submit_boundary: None,
+                }
+            },
+            awaiting_accounting: matches!(state, WrittenPart::AwaitingAccounting),
+            qualified_clearance: false,
+            original_submit: evidence.activity.submit,
             chat_proof,
-            payload_boundary: transport.screen_seq(),
-            verified_submit: transport.manual_submit_generation(),
-            activity: Activity::read(transport),
+            payload_boundary: evidence.payload_boundary,
+            verified_submit: evidence.activity.submit,
+            activity: evidence.activity,
             observation_gap_count: None,
             quiet: None,
             attempts: 0,
         });
+    }
+
+    pub(super) fn resolve_accounting(
+        &mut self,
+        part: (i64, usize),
+        resolution: AccountingResolution,
+    ) {
+        assert_eq!(self.occupied_part(), Some(part));
+        let draft = self
+            .staged
+            .as_mut()
+            .expect("accounting requires an occupied part");
+        assert!(draft.awaiting_accounting);
+        draft.awaiting_accounting = false;
+        if matches!(resolution, AccountingResolution::Committed)
+            && draft.activity.submit == draft.original_submit
+        {
+            draft.phase = SlotPhase::AwaitingEnter;
+        }
+    }
+
+    pub(super) fn release_saved_clearance(&mut self) {
+        if self
+            .staged
+            .as_ref()
+            .is_some_and(|draft| draft.qualified_clearance && !draft.awaiting_accounting)
+        {
+            self.staged = None;
+            self.next_inspection = None;
+        }
     }
 
     pub(super) fn cancel(&mut self) {
@@ -267,11 +365,14 @@ impl Marker {
         if draft.activity != activity {
             draft.quiet = None;
             if draft.activity.submit != activity.submit {
-                draft.disarm();
+                draft.phase = SlotPhase::AwaitingClearance {
+                    submit_boundary: None,
+                };
             }
             draft.activity = activity;
         }
         if let Some((submit, boundary)) = transport.verified_manual_submit()
+            && submit == activity.submit
             && submit > draft.verified_submit
         {
             draft.verified_submit = submit;
@@ -286,15 +387,6 @@ impl Marker {
             draft.chat_proof = None;
             draft.quiet = None;
         }
-    }
-
-    pub(super) fn fence(&mut self) {
-        self.lose_owner();
-        self.fenced = true;
-    }
-
-    pub(super) fn fenced(&self) -> bool {
-        self.fenced
     }
 
     pub(super) fn attempt(&mut self, transport: &Transport, proven_unwritten: bool) {
@@ -348,7 +440,11 @@ impl Marker {
                 return true;
             }
             Some(Candidate::Empty) => {
-                self.staged = None;
+                if draft.awaiting_accounting {
+                    draft.qualified_clearance = true;
+                } else {
+                    self.staged = None;
+                }
                 return false;
             }
             Some(Candidate::OtherText) => {}
@@ -376,7 +472,88 @@ impl Marker {
         });
         false
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn reconcile(
+        &mut self,
+        turn: &Delivery<'_>,
+        conn: &mut Connection,
+        io: &mut MessagePty<'_, impl ByteInput, impl PtyIo>,
+        preview: &Preview,
+        proof: &DrainedInput,
+        valid: &mut impl FnMut(&Connection) -> Result<bool>,
+        blocked: &impl Fn() -> bool,
+    ) -> Result<SubmissionOutcome> {
+        let enter = self.observe(
+            io.clock.now(),
+            io.transport,
+            &preview.screen,
+            preview.inspection.notification(),
+        );
+        if !self.busy() {
+            return Ok(SubmissionOutcome::Released);
+        }
+        if !enter || !turn.allow_enter {
+            return Ok(SubmissionOutcome::Occupied);
+        }
+        let pane = turn.try_pane()?;
+        if turn.pane.is_some() && pane.is_none() {
+            self.reset_quiet();
+            return Ok(SubmissionOutcome::Enter(DeliveryReport::held("pane_busy")));
+        }
+        let report = preview_transaction(conn, turn.deadline, valid, |tx| {
+            if blocked()
+                || !matches!(
+                    io.transport
+                        .preview_ready(proof, io.outer, io.pty, turn.deadline)?,
+                    PreviewReadiness::Ready
+                )
+                || blocked()
+            {
+                self.reset_quiet();
+                return Ok(DeliveryReport::held("draining"));
+            }
+            let write =
+                io.transport
+                    .write_preview(proof, io.pty, turn.plan.submit(), turn.deadline);
+            if matches!(write, Err(CafleetError::DeadlineExceeded)) {
+                return Ok(DeliveryReport::held("draining"));
+            }
+            self.attempt(
+                io.transport,
+                matches!(write, Ok(ProgrammaticWrite::Pending)),
+            );
+            drop(tx);
+            let mut report = DeliveryReport::held("ready");
+            let diagnostic = match write {
+                Ok(ProgrammaticWrite::Partial { bytes }) => {
+                    Some(format!("short message Enter write after {bytes} bytes"))
+                }
+                Err(cause) => Some(format!(
+                    "uncertain message Enter write: {}",
+                    cause.message()
+                )),
+                _ => None,
+            };
+            if let Some(diagnostic) = diagnostic {
+                report.diagnostic = Some((
+                    self.message_id().expect("Enter requires a staged message"),
+                    diagnostic,
+                ));
+            }
+            Ok(report)
+        });
+        if let Some(pane) = pane {
+            pane.release()?;
+        }
+        Ok(SubmissionOutcome::Enter(
+            report?.unwrap_or_else(|| DeliveryReport::held("draining")),
+        ))
+    }
 }
+
+#[cfg(test)]
+type Marker = SubmissionController;
 
 pub(super) fn close_paste(
     pty: &mut impl PtyIo,

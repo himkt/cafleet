@@ -1,3 +1,4 @@
+use super::director_status::StatusIdentity;
 use super::io_error;
 use super::{ProcessIdentity, ProcessTable, TerminalSize, ensure, ensure_same_database, error};
 use crate::broker::{self, Placement};
@@ -50,6 +51,10 @@ fn executable_identity() -> Result<String> {
 }
 
 impl Session {
+    pub(super) fn database_identity(&self) -> &Value {
+        &self.database
+    }
+
     pub(super) fn insert(
         conn: &Connection,
         agent: CodingAgent,
@@ -148,6 +153,23 @@ impl Session {
         Ok(Some(self.resolve_binding(conn, fleet_id)?))
     }
 
+    pub(crate) fn status_identity(&self, binding: &Binding) -> Result<StatusIdentity> {
+        let native = self
+            .native
+            .get()
+            .ok_or_else(|| error("missing native Director"))?;
+        Ok(StatusIdentity {
+            database_identity: self.database.clone(),
+            session_id: self.id.clone(),
+            runner_pid: self.runner.pid,
+            runner_start_identity: self.runner.start_identity.clone(),
+            native_pid: native.pid,
+            native_start_identity: native.start_identity.clone(),
+            fleet_id: binding.fleet_id,
+            director_id: binding.director_id,
+        })
+    }
+
     fn resolve_binding(&self, conn: &Connection, fleet_id: i64) -> Result<Binding> {
         let director_id = broker::require_live_fleet(conn, fleet_id)?.director_member_id;
         let placement = broker::director_placement(conn, fleet_id)?;
@@ -190,7 +212,16 @@ impl Session {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn remove(&self, conn: &Connection) -> Result<()> {
+        self.remove_with_preview(conn, None)
+    }
+
+    pub(super) fn remove_with_preview(
+        &self,
+        conn: &Connection,
+        evidence: Option<(&Binding, &broker::PreviewAttempt)>,
+    ) -> Result<()> {
         ensure_same_database(conn, &self.database)?;
         let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
         let exists: bool = tx.query_row(
@@ -206,7 +237,10 @@ impl Session {
         let retired = match fleet {
             Some(fleet_id) => {
                 let binding = self.resolve_binding(&tx, fleet_id)?;
-                broker::retire_preview(&tx, binding.director_id)?
+                let attempt = evidence
+                    .filter(|(owner, _)| **owner == binding)
+                    .map(|(_, attempt)| attempt);
+                broker::retire_preview(&tx, binding.director_id, attempt)?
             }
             None => None,
         };
@@ -607,7 +641,7 @@ mod tests {
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .unwrap();
-        reservation.validate(&tx).unwrap();
+        reservation.validate(&tx, reserved_at).unwrap();
         tx.rollback().unwrap();
         conn.execute_batch("DROP TRIGGER reject_session_remove")
             .unwrap();

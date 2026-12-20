@@ -109,7 +109,7 @@ Each failure exits 1; only a member that cannot be ended leaves earlier members 
 
 ### `message send`
 
-`cafleet message send --from-member-id ID --to-member-id ID (TEXT | --file PATH) [--json]` persists one delivery and returns the ID in the text header or `message.message_id`. A pre-commit storage failure exits 1. Every send starts `queued`, including self-sends. The recipient's PTY loop processes queued messages oldest first. The row stays `queued` through intermediate parts. Writing the last part changes it to `sent` before Enter. The PTY resumes a short write at the first unwritten byte while safe. An interrupted write that cannot continue safely settles as `uncertain` and disarms Enter and automatic retries for that row. See [Director previews](#director-previews).
+`cafleet message send --from-member-id ID --to-member-id ID (TEXT | --file PATH) [--json]` persists one delivery and returns the ID in the text header or `message.message_id`. A pre-commit storage failure exits 1. Every send starts `queued`, including self-sends. The recipient's PTY loop processes queued messages oldest first. The row stays `queued` through intermediate parts and changes to `sent` when accounting commits for the last complete part. The PTY resumes a short write at the first unwritten byte while safe. When an interrupted write cannot continue safely, CAFleet attempts to settle it as `uncertain` and disarms Enter and automatic retries for that row. See [Message delivery](#message-delivery) for exceptional states.
 
 ### `message show`
 
@@ -137,6 +137,8 @@ Both roles stage one notification at a time in verified chat. In a draft, CAFlee
 Automatic Enter submits the whole editor, including any draft or replacement text. Keep unfinished or private text outside the editor until you intend to submit it. Follow [Director wake](director.md#director-wake) for release and recovery.
 
 After a qualifying submit, the first eligible inspection that sees fresh, verified empty chat releases the slot. CAFleet can stage the next part on that turn, or select a new message after the final part clears. If admission is held or the queue is empty, the next opportunity is the regular inbox check.
+
+During pending accounting, the same PTY owner retries the database update on regular delivery turns. Manual input continues and automatic Enter stays disarmed. CAFleet retains verified manual submission and clearance across commit or fence. After a commit, any intervening manual submit keeps Enter disarmed. The recorder sets `sent` on the final commit, and the native transcript supplies separate submission evidence.
 
 Earlier [explicit input](#delivery-reporting) takes priority over new previews. Later prompt and exec requests wait for the last part to clear. Reconcile uncertain explicit input, and wait for fresh, verified empty chat after any possible explicit literal write before preview admission.
 
@@ -271,6 +273,17 @@ Member show appends, after `child_start_identity`:
 
 `eligibility` is `composer_empty` or `hold:<reason>` (`candidate`, `interaction`, `unknown`, `geometry`, `observer_unavailable`, `gap`); `hold:geometry` is an unrecognized screen in a pane below the backend's minimum size. `geometry` is null without composer geometry, otherwise ordered `rows,columns,min_rows,min_columns,below_minimum` for the live pane; `below_minimum` clears when the pane grows. `degraded` holds generated input for an observer fault, open gap or writer error. Only a writer error sets `writer_diagnostic`. Pending transitions alone can also cause `hold:gap`. The text runtime line appends ` observation=STATE` (the eligibility; `pending` without an observation, `unavailable` when failed, `-` when skipped), then ` degraded` when degraded and ` geometry=ROWSxCOLUMNS below_minimum` when below the minimum: `Runtime: run=37 mode=auto status=running coverage=tested observation=hold:gap degraded`.
 
+### Message delivery
+
+For either role, `member show --json` appends `message_delivery` after `runtime`. The field is null during routine delivery or when exceptional evidence is unavailable. Otherwise it contains ordered keys `state,message_id,source,recovery`. In text mode it is a separate line, `Message delivery: state=STATE message=MESSAGE_ID source=SOURCE. RECOVERY`, omitted for a null result.
+
+| State | Recovery text |
+|---|---|
+| `accounting_pending` | `Restore write access to the original database and rerun this check. The same PTY owner retries recording automatically. Inspect cafleet message show MESSAGE_ID --json and the pane before submitting the draft or arranging a resend.` |
+| `fenced` | `Inspect cafleet message show MESSAGE_ID --json and the pane or transcript. End or recover the affected runner or Director session through CAFleet to retire its reservation, then check later queued messages before arranging a resend.` |
+
+The suggested lookup includes `--database-url` for the original non-default database. Member state comes from the live runner health reply. Director state comes from a validated live reply or, if unavailable, a fresh binding sample. The source is `live` or `sampled`. The projection is independent of observation health, and the affected ID can remain visible after the editor clears.
+
 ### Delivery reporting
 
 Prompt and exec report `delivery` with `status,method,reason`. `method=profile` indicates that delivery used the backend's measured submission plan, which sends the literal and submit key. Without a plan, `fallback` (`submission_plan_unavailable`) sends Escape, the literal (exec includes `! `) and Enter. Escape can interrupt work or dismiss a form, and text can merge with drafts. [Inspect before dispatch](director.md#director-side-dispatch). The method is null before selection.
@@ -384,7 +397,9 @@ When `database` is `ok`, one `member.<member_id>.runtime` row follows per active
 
 `<hint>` is ``inspect with `cafleet member show <member_id> --json`; if it does not recover, run `cafleet member delete <member_id>` and create a replacement member``. When the caller supplied `--database-url`, including an explicit default URL, both commands include that option with its value quoted as one shell argument.
 
-Each runtime row has a `member.<member_id>.geometry` row from the same probe. Each active fleet has a `fleet.<fleet_id>.director.delivery` row. Delivery is `ok` when ready, `info` when held and `warn` for an unavailable, missing or stale sample or a missing or dead binding. A live binding also reports `fleet.<fleet_id>.director.geometry`. Follow [Missing replies](https://www.himkt.dev/cafleet/concepts/members#missing-replies) for the reported cause.
+Each runtime row has a `member.<member_id>.geometry` row from the same probe. A member with exceptional delivery also has a `member.<member_id>.delivery` row. The Director delivery row is `fleet.<fleet_id>.director.delivery`. Both roles report exceptional delivery as `warn` with `reason=STATE message=MESSAGE_ID source=SOURCE. RECOVERY` in the detail, after `director=ID ` for the Director. See [Message delivery](#message-delivery) for the recovery text.
+
+Routine Director delivery is `ok` when ready, `info` when held and `warn` when unavailable. A valid live reply takes precedence over a sample and reports `source=live`. If the live reply is unavailable, a fresh sample reports `source=sampled`. A missing or stale sample without a live reply, or a missing or dead binding, reports `warn`. A live binding also reports `fleet.<fleet_id>.director.geometry` from sample evidence. Follow [Missing replies](https://www.himkt.dev/cafleet/concepts/members#missing-replies) for recovery.
 
 Geometry detail starts with `run=<run_id>` for members or `director=<member_id>` for Directors.
 

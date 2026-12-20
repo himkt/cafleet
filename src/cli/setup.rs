@@ -2,6 +2,7 @@ use crate::assets::agent_paths;
 use crate::assets::install_agent;
 use crate::broker::fleets::visit_live_director_placements;
 use crate::broker::runtime::RunRecord;
+use crate::cli::delivery::{Delivery, Source};
 use crate::cli::member::ObservationProbe;
 use crate::cli::member::probe_observation;
 use crate::cli::shell_word;
@@ -19,6 +20,10 @@ use crate::multiplexer::caller::CallerMux;
 use crate::multiplexer::caller::Verification;
 use crate::runtime::ProcessTable;
 use crate::runtime::SystemProcessTable;
+use crate::runtime::director_status::{
+    self, DirectorDelivery, DirectorDeliveryState, StatusIdentity,
+};
+use crate::runtime::preview::MessageDelivery;
 use crate::runtime::system::SystemProbe;
 use crate::runtime::system::SystemRunner;
 use clap::Args;
@@ -313,9 +318,22 @@ fn gather(inputs: &DoctorInputs<'_>) -> Report {
                 database_url,
             ));
             checks.push(member_geometry_check(run.member_id, &run, &probe));
+            if let Some(message) = probe.message_delivery() {
+                let delivery = Delivery::new(
+                    message,
+                    Source::Live,
+                    inputs.settings,
+                    &run.database_identity_json,
+                );
+                checks.push(Check::new(
+                    format!("member.{}.delivery", run.member_id),
+                    CheckStatus::Warn,
+                    delivery.detail("reason"),
+                ));
+            }
         }
         for director in directors {
-            checks.extend(director.checks(now));
+            checks.extend(director.checks(Timestamp::now, inputs.settings));
         }
         checks.extend(agents);
         Report { checks }
@@ -409,7 +427,7 @@ fn database_row(settings: &Settings, schema: &SchemaState) -> Check {
     Check::new("database", status, detail)
 }
 
-fn escape(detail: &str) -> String {
+pub(super) fn escape(detail: &str) -> String {
     detail.replace('\n', "\\n").replace('\r', "\\r")
 }
 
@@ -421,16 +439,27 @@ struct DirectorPane {
 }
 
 struct DirectorHealth {
-    runner: crate::runtime::ProcessIdentity,
-    native: crate::runtime::ProcessIdentity,
+    identity: StatusIdentity,
     observed_at: Option<Timestamp>,
     dimensions: Option<(crate::runtime::TerminalSize, crate::runtime::TerminalSize)>,
-    state: Option<String>,
-    detail: String,
+    sample: Option<DirectorReading>,
+    last_uncertain: Option<(i64, String)>,
+}
+
+#[derive(Clone)]
+struct DirectorReading {
+    delivery: DirectorDelivery,
+    source: Source,
+    message: Option<MessageDelivery>,
 }
 
 impl DirectorHealth {
-    fn from_row(row: &rusqlite::Row<'_>) -> Result<Self, CafleetError> {
+    fn from_row(
+        row: &rusqlite::Row<'_>,
+        database_identity: serde_json::Value,
+        fleet_id: i64,
+        director_id: i64,
+    ) -> Result<Self, CafleetError> {
         let observed_at = row
             .get::<_, Option<String>>("observed_at")?
             .map(|stamp| {
@@ -458,42 +487,177 @@ impl DirectorHealth {
             )),
             _ => None,
         };
-        let mut detail = String::new();
-        if observed_at.is_some() {
-            detail = format!("reason={}", row.get::<_, String>("reason")?);
-            if let Some(message) = row.get::<_, Option<i64>>("message_id")? {
-                detail.push_str(&format!(" message={message}"));
+        let state: Option<String> = row.get("delivery_state")?;
+        let reason: Option<String> = row.get("reason")?;
+        let sample = match (observed_at, state, reason) {
+            (None, None, None) => None,
+            (Some(_), Some(state), Some(reason)) => {
+                let delivery_state = match state.as_str() {
+                    "ready" => DirectorDeliveryState::Ready,
+                    "held" => DirectorDeliveryState::Held,
+                    "unavailable" => DirectorDeliveryState::Unavailable,
+                    _ => {
+                        return Err(CafleetError::InvalidStoredValue {
+                            field: "director_sessions.delivery_state".into(),
+                            value: state,
+                        });
+                    }
+                };
+                let delivery = DirectorDelivery {
+                    delivery_state,
+                    reason,
+                    message_id: row.get("message_id")?,
+                };
+                delivery
+                    .validate()
+                    .map_err(|cause| CafleetError::InvalidStoredValue {
+                        field: "director_sessions.reason".into(),
+                        value: format!("{}: {cause}", delivery.reason),
+                    })?;
+                Some(DirectorReading::validated(delivery, Source::Sampled))
             }
-        }
-        if let Some(at) = row.get::<_, Option<String>>("last_uncertain_at")? {
-            detail.push_str(&format!(
-                " last_uncertain={} at={at}",
-                row.get::<_, i64>("last_uncertain_message_id")?
-            ));
-        }
+            (_, state, reason) => {
+                return Err(CafleetError::InvalidStoredValue {
+                    field: "director_sessions.delivery_state".into(),
+                    value: format!(
+                        "incomplete delivery sample: {observed_at:?}, {state:?}, {reason:?}"
+                    ),
+                });
+            }
+        };
+        let last_uncertain = row
+            .get::<_, Option<String>>("last_uncertain_at")?
+            .map(|at| row.get("last_uncertain_message_id").map(|id| (id, at)))
+            .transpose()?;
         Ok(Self {
-            runner: crate::runtime::ProcessIdentity {
-                pid: row.get("runner_pid")?,
-                start_identity: row.get("runner_started_at")?,
-            },
-            native: crate::runtime::ProcessIdentity {
-                pid: row.get("native_pid")?,
-                start_identity: row.get("native_started_at")?,
+            identity: StatusIdentity {
+                database_identity,
+                session_id: row.get("session_id")?,
+                runner_pid: row.get("runner_pid")?,
+                runner_start_identity: row.get("runner_started_at")?,
+                native_pid: row.get("native_pid")?,
+                native_start_identity: row.get("native_started_at")?,
+                fleet_id,
+                director_id,
             },
             observed_at,
             dimensions,
-            state: row.get("delivery_state")?,
-            detail,
+            sample,
+            last_uncertain,
         })
     }
 
     fn live(&self) -> Result<bool, CafleetError> {
-        Ok(self.runner.is_alive()? && self.native.is_alive()?)
+        let runner = crate::runtime::ProcessIdentity {
+            pid: self.identity.runner_pid,
+            start_identity: self.identity.runner_start_identity.clone(),
+        };
+        let native = crate::runtime::ProcessIdentity {
+            pid: self.identity.native_pid,
+            start_identity: self.identity.native_start_identity.clone(),
+        };
+        Ok(runner.is_alive()? && native.is_alive()?)
+    }
+
+    fn fresh(&self, now: Timestamp) -> bool {
+        self.observed_at.is_some_and(|at| {
+            at <= now && now.duration_since(at) <= jiff::SignedDuration::from_secs(5)
+        })
+    }
+
+    fn delivery(&self, wall_now: impl FnOnce() -> Timestamp) -> (Option<DirectorReading>, bool) {
+        let live = director_status::probe(&self.identity, &crate::time::SystemClock);
+        let fresh = self.fresh(wall_now());
+        let reading = match live {
+            Ok(delivery) => Some(DirectorReading::validated(delivery, Source::Live)),
+            Err(_) if fresh => self.sample.clone(),
+            Err(_) => None,
+        };
+        (reading, fresh)
+    }
+
+    fn read(
+        conn: &rusqlite::Connection,
+        fleet_id: i64,
+        director_id: i64,
+        placement: &crate::broker::Placement,
+        identity: &mut Option<serde_json::Value>,
+    ) -> Result<Option<Self>, CafleetError> {
+        let (Some(window), Some(pane)) = (&placement.mux_window_id, &placement.mux_pane_id) else {
+            return Ok(None);
+        };
+        crate::coding_agent::coding_agent(&placement.coding_agent).ok_or_else(|| {
+            CafleetError::InvalidStoredValue {
+                field: "member_placements.coding_agent".into(),
+                value: placement.coding_agent.clone(),
+            }
+        })?;
+        let mut query = conn.prepare(
+            "SELECT * FROM director_sessions WHERE fleet_id=?1 AND coding_agent=?2
+             AND mux_backend=?3 AND mux_server=?4 AND mux_session=?5
+             AND mux_window_id=?6 AND mux_pane_id=?7",
+        )?;
+        let mut rows = query.query(rusqlite::params![
+            fleet_id,
+            placement.coding_agent,
+            placement.backend,
+            placement.mux_server,
+            placement.mux_session,
+            window,
+            pane,
+        ])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let raw: String = row.get("database_identity")?;
+        let recorded =
+            serde_json::from_str(&raw).map_err(|_| CafleetError::InvalidStoredValue {
+                field: "director_sessions.database_identity".into(),
+                value: raw,
+            })?;
+        crate::broker::runtime::validate_identity(&recorded)?;
+        if identity.is_none() {
+            *identity = Some(crate::broker::runtime::database_identity(conn)?);
+        }
+        (identity.as_ref() == Some(&recorded))
+            .then(|| Self::from_row(row, recorded, fleet_id, director_id))
+            .transpose()
     }
 }
 
+pub(super) fn director_message_delivery(
+    conn: &rusqlite::Connection,
+    member: &crate::broker::MemberRecord,
+    settings: &Settings,
+) -> Result<Option<Delivery>, CafleetError> {
+    let Some(session) = DirectorHealth::read(
+        conn,
+        member.fleet_id,
+        member.member_id,
+        &member.placement,
+        &mut None,
+    )?
+    else {
+        return Ok(None);
+    };
+    if !matches!(session.live(), Ok(true)) {
+        return Ok(None);
+    }
+    let (reading, _) = session.delivery(Timestamp::now);
+    Ok(reading.and_then(|reading| {
+        reading.message.map(|message| {
+            Delivery::new(
+                message,
+                reading.source,
+                settings,
+                &session.identity.database_identity,
+            )
+        })
+    }))
+}
+
 impl DirectorPane {
-    fn checks(self, now: Timestamp) -> Vec<Check> {
+    fn checks(self, wall_now: impl FnOnce() -> Timestamp, settings: &Settings) -> Vec<Check> {
         let id = self.director_member_id;
         let name = format!("fleet.{}.director", self.fleet_id);
         let delivery = |status, detail: String| {
@@ -531,18 +695,12 @@ impl DirectorPane {
             }
             Ok(true) => {}
         }
-        let fresh = session.observed_at.is_some_and(|at| {
-            at <= now && now.duration_since(at) <= jiff::SignedDuration::from_secs(5)
-        });
-        let (status, detail) = match session.state.as_deref().filter(|_| fresh) {
-            Some("ready") => (CheckStatus::Ok, format!("ready {}", session.detail)),
-            Some("held") => (CheckStatus::Info, format!("held {}", session.detail)),
-            Some(_) => (
-                CheckStatus::Warn,
-                format!(
-                    "unavailable {}; resolve the reported reason (check database availability for storage_unavailable)",
-                    session.detail
-                ),
+        let (reading, fresh) = session.delivery(wall_now);
+        let (status, detail) = match reading {
+            Some(reading) => reading.check_detail(
+                settings,
+                &session.identity.database_identity,
+                session.last_uncertain.as_ref().filter(|_| fresh),
             ),
             None => (
                 CheckStatus::Warn,
@@ -561,6 +719,50 @@ impl DirectorPane {
             None => unavailable("no fresh size and minimum".into()),
         };
         vec![delivery(status, detail), geometry]
+    }
+}
+
+impl DirectorReading {
+    fn validated(delivery: DirectorDelivery, source: Source) -> Self {
+        let message = delivery
+            .message_delivery()
+            .expect("validated Director delivery has consistent exceptional evidence");
+        Self {
+            delivery,
+            source,
+            message,
+        }
+    }
+
+    fn check_detail(
+        self,
+        settings: &Settings,
+        database_identity: &serde_json::Value,
+        last_uncertain: Option<&(i64, String)>,
+    ) -> (CheckStatus, String) {
+        if let Some(message) = self.message {
+            let detail =
+                Delivery::new(message, self.source, settings, database_identity).detail("reason");
+            return (CheckStatus::Warn, detail);
+        }
+        let state = self.delivery.delivery_state;
+        let mut detail = format!("{} reason={}", state.as_str(), self.delivery.reason);
+        if let Some(message) = self.delivery.message_id {
+            detail.push_str(&format!(" message={message}"));
+        }
+        if let Some((message, at)) = last_uncertain {
+            detail.push_str(&format!(" last_uncertain={message} at={at}"));
+        }
+        detail.push_str(&format!(" source={}", self.source.as_str()));
+        let status = match state {
+            DirectorDeliveryState::Ready => CheckStatus::Ok,
+            DirectorDeliveryState::Held => CheckStatus::Info,
+            DirectorDeliveryState::Unavailable => {
+                detail.push_str("; resolve the reported reason (check database availability for storage_unavailable)");
+                CheckStatus::Warn
+            }
+        };
+        (status, detail)
     }
 }
 
@@ -611,33 +813,17 @@ fn database(settings: &Settings) -> (Check, Vec<RunRecord>, Vec<DirectorPane>) {
 fn director_panes(conn: &rusqlite::Connection) -> Result<Vec<DirectorPane>, CafleetError> {
     let mut panes = Vec::new();
     let mut identity = None;
-    visit_live_director_placements(conn, |fleet_id, director_member_id, placement, row| {
+    visit_live_director_placements(conn, |fleet_id, director_member_id, placement, _| {
         if placement.mux_pane_id.is_none() {
             return Ok(());
         }
-        crate::coding_agent::coding_agent(&placement.coding_agent).ok_or_else(|| {
-            CafleetError::InvalidStoredValue {
-                field: "member_placements.coding_agent".into(),
-                value: placement.coding_agent.clone(),
-            }
-        })?;
-        let session = if let Some(raw) = row.get::<_, Option<String>>("database_identity")? {
-            let recorded = serde_json::from_str::<serde_json::Value>(&raw).map_err(|_| {
-                CafleetError::InvalidStoredValue {
-                    field: "director_sessions.database_identity".into(),
-                    value: raw,
-                }
-            })?;
-            crate::broker::runtime::validate_identity(&recorded)?;
-            if identity.is_none() {
-                identity = Some(crate::broker::runtime::database_identity(conn)?);
-            }
-            (identity.as_ref() == Some(&recorded))
-                .then(|| DirectorHealth::from_row(row))
-                .transpose()?
-        } else {
-            None
-        };
+        let session = DirectorHealth::read(
+            conn,
+            fleet_id,
+            director_member_id,
+            &placement,
+            &mut identity,
+        )?;
         panes.push(DirectorPane {
             fleet_id,
             director_member_id,
@@ -669,11 +855,11 @@ fn member_runtime_check(
             CheckStatus::Error,
             format!("run={run_id} health probe failed: {cause}; {}", hint()),
         ),
-        ObservationProbe::Answered(None) => (
+        ObservationProbe::Answered(None, _) => (
             CheckStatus::Info,
             format!("run={run_id} observation=pending"),
         ),
-        ObservationProbe::Answered(Some(health)) => {
+        ObservationProbe::Answered(Some(health), _) => {
             let observation = format!(
                 "run={run_id} observation={}",
                 health.eligibility.rendering()
@@ -709,10 +895,10 @@ fn member_runtime_check(
 fn member_geometry_check(member_id: i64, run: &RunRecord, probe: &ObservationProbe) -> Check {
     let run_id = run.run_id;
     let geometry = match probe {
-        ObservationProbe::Answered(Some(health)) => health.geometry,
+        ObservationProbe::Answered(Some(health), _) => health.geometry,
         ObservationProbe::Skipped
         | ObservationProbe::Failed(_)
-        | ObservationProbe::Answered(None) => None,
+        | ObservationProbe::Answered(None, _) => None,
     };
     let (status, detail) = match geometry {
         None => (
@@ -1005,7 +1191,9 @@ fn opencode_extension_check(name: String, base: &Path) -> Check {
 mod tests {
     use super::*;
     use crate::broker::runtime::test_support::{Fixture, assert_key_order};
-    use crate::cli::test_support::{isolated_cli_with, parse_cli, run_test_child};
+    use crate::cli::test_support::{
+        expected_recovery, isolated_cli_with, parse_cli, run_test_child,
+    };
     use crate::coding_agent::test_support::executable_stub;
     use crate::db::test_support::PriorVersionWal;
     use crate::runtime::test_support::FixtureProcessTable;
@@ -1039,7 +1227,14 @@ mod tests {
             .publish_sample(&conn, &bound, sample)
             .unwrap();
         let now = Timestamp::now();
-        let inventory = |at| director_panes(&conn).unwrap().pop().unwrap().checks(at);
+        let settings = Settings::for_database(Path::new(conn.path().unwrap()));
+        let inventory = |at| {
+            director_panes(&conn)
+                .unwrap()
+                .pop()
+                .unwrap()
+                .checks(|| at, &settings)
+        };
         let rows = inventory(now);
         let delivery = &rows[0];
         assert_eq!(
@@ -1118,7 +1313,7 @@ mod tests {
             geometry: None,
         };
         health.validate().unwrap();
-        let probe = ObservationProbe::Answered(Some(health));
+        let probe = ObservationProbe::Answered(Some(health), None);
         for (at, status) in [
             ("2017-01-01T00:00:30Z", CheckStatus::Warn),
             ("2017-01-01T00:00:30.000000001Z", CheckStatus::Error),
@@ -1423,6 +1618,193 @@ esac"#,
                 "{command}"
             );
         }
+    }
+
+    #[test]
+    fn doctor_warns_for_live_member_delivery_while_observation_is_healthy() {
+        use crate::runtime::control::test_support::with_health_reply;
+        use crate::runtime::test_support::Fixture as RunnerFixture;
+        use serde_json::json;
+
+        let mut fixture = RunnerFixture::new();
+        let member = fixture.run.member_id;
+        let id = crate::broker::send_message(
+            &mut fixture.conn,
+            fixture.run.director_member_id,
+            member,
+            "private notification body",
+        )
+        .unwrap()
+        .message_id;
+        with_health_reply(
+            &mut fixture,
+            json!({"state":"fenced","message_id":id}),
+            |fixture| {
+                let path = Path::new(fixture.conn.path().unwrap());
+                let url = Settings::for_database(path).database_url;
+                let name = format!("member.{member}.delivery");
+                let lookup = format!("cafleet message show {id} --json --database-url {url}");
+                let recovery = expected_recovery("fenced", &lookup);
+                let detail = format!("reason=fenced message={id} source=live. {recovery}");
+                let checks = rows(path, 0);
+                assert!(
+                    checks.contains(&json!({
+                        "name":format!("member.{member}.runtime"),
+                        "status":"ok",
+                        "detail":format!("run={} observation=composer_empty", fixture.run.run_id)
+                    })),
+                    "{checks:?}"
+                );
+                assert!(
+                    checks.contains(&json!({"name":name,"status":"warn","detail":detail})),
+                    "{checks:?}"
+                );
+                let text = doctor_process(path, Mode::Text, 0, None);
+                assert!(
+                    text.lines()
+                        .any(|line| line == format!("warn {name}: {detail}")),
+                    "{text}"
+                );
+                assert!(!text.contains("private notification body"), "{text}");
+            },
+        );
+    }
+
+    #[test]
+    fn doctor_uses_the_live_director_reason_and_independent_sample_geometry() {
+        use crate::runtime::TerminalSize;
+        use crate::runtime::control::test_support::SilentServer;
+        use crate::runtime::director_session::{Sample, test_support::Launch};
+        use crate::runtime::director_status::{
+            DirectorDelivery, DirectorDeliveryState, socket_path,
+            test_support::with_status_endpoint,
+        };
+        use nix::poll::{PollFd, PollFlags, poll};
+        use std::io::Read;
+        use std::os::fd::AsFd;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = crate::runtime::test_support::short_tempdir();
+        let mut conn = db::test_support::initialized_file_conn(&dir);
+        let launch = Launch::new(&conn);
+        let binding = launch.bind(&mut conn);
+        let director = binding.director_id;
+        let id = crate::broker::send_message(&mut conn, director, director, "private")
+            .unwrap()
+            .message_id;
+        let prior =
+            crate::broker::send_message(&mut conn, director, director, "prior notification")
+                .unwrap()
+                .message_id;
+        let path = Path::new(conn.path().unwrap());
+        let name = format!("fleet.{}.director", binding.fleet_id);
+        let url = Settings::for_database(path).database_url;
+        let lookup = format!("cafleet message show {id} --json --database-url {url}");
+        for (state, reason) in [("held", "accounting_pending"), ("unavailable", "fenced")] {
+            launch
+                .session
+                .publish_sample(
+                    &conn,
+                    &binding,
+                    Sample {
+                        size: TerminalSize {
+                            rows: 30,
+                            cols: 100,
+                        },
+                        minimum: Some(TerminalSize { rows: 10, cols: 80 }),
+                        state,
+                        reason,
+                        message_id: Some(id),
+                        uncertain_message_id: None,
+                    },
+                )
+                .unwrap();
+            let checks = rows(path, 0);
+            let recovery = expected_recovery(reason, &lookup);
+            let expected = serde_json::json!({
+                "name":format!("{name}.delivery"),
+                "status":"warn",
+                "detail":format!("director={director} reason={reason} message={id} source=sampled. {recovery}")
+            });
+            assert!(checks.contains(&expected), "{reason}: {checks:?}");
+        }
+        conn.execute(
+            "UPDATE director_sessions SET last_uncertain_at=?1, last_uncertain_message_id=?2",
+            rusqlite::params!["2026-01-01T00:00:00Z", prior],
+        )
+        .unwrap();
+
+        let delivery = DirectorDelivery {
+            delivery_state: DirectorDeliveryState::Ready,
+            reason: "ready".into(),
+            message_id: None,
+        };
+        let identity = launch.session.status_identity(&binding).unwrap();
+        with_status_endpoint(identity.clone(), delivery, || {
+            let checks = rows(path, 0);
+            for (suffix, detail) in [
+                (
+                    "delivery",
+                    format!(
+                        "ready reason=ready last_uncertain={prior} at=2026-01-01T00:00:00Z source=live"
+                    ),
+                ),
+                ("geometry", "rows=30 columns=100".to_owned()),
+            ] {
+                let expected = serde_json::json!({
+                    "name":format!("{name}.{suffix}"),
+                    "status":"ok",
+                    "detail":format!("director={director} {detail}")
+                });
+                assert!(checks.contains(&expected), "{suffix}: {checks:?}");
+            }
+        });
+
+        let listener = SilentServer::start(&socket_path(&identity).unwrap()).0;
+        let pane = director_panes(&conn).unwrap().pop().unwrap();
+        let sample = pane.session.as_ref().unwrap().observed_at.unwrap();
+        let cutoff = sample
+            .checked_add(jiff::SignedDuration::from_secs(5))
+            .unwrap();
+        let expired = cutoff
+            .checked_add(jiff::SignedDuration::from_nanos(1))
+            .unwrap();
+        let probe_received = AtomicBool::new(false);
+        let settings = Settings::for_database(path);
+        let checks = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut ready = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
+                assert_eq!(poll(&mut ready, 1000_u16).unwrap(), 1);
+                let (mut peer, _) = listener.accept().unwrap();
+                peer.set_nonblocking(false).unwrap();
+                peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                peer.read_exact(&mut [0; 4]).unwrap();
+                probe_received.store(true, Ordering::Release);
+                drop(peer);
+            });
+            pane.checks(
+                || {
+                    if probe_received.load(Ordering::Acquire) {
+                        expired
+                    } else {
+                        cutoff
+                    }
+                },
+                &settings,
+            )
+        });
+        assert_eq!(checks[0].status, CheckStatus::Warn);
+        assert_eq!(
+            checks[0].detail,
+            format!(
+                "director={director} missing or stale sample; check that cafleet launch is responsive and rerun doctor"
+            )
+        );
+        assert_eq!(checks[1].status, CheckStatus::Info);
+        assert!(
+            checks[1].detail.contains("geometry=unavailable"),
+            "{checks:?}"
+        );
     }
 
     #[test]

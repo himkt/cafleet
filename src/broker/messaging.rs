@@ -24,6 +24,12 @@ pub(crate) struct PreviewReservation {
     pub(crate) written: i64,
 }
 
+pub(crate) struct PreviewAttempt {
+    pub(crate) reservation: PreviewReservation,
+    pub(crate) reserved_at: String,
+    pub(crate) attempted_at: String,
+}
+
 impl PreviewReservation {
     fn changed(&self) -> CafleetError {
         CafleetError::App(format!(
@@ -57,14 +63,24 @@ impl PreviewReservation {
         Ok(())
     }
 
-    pub(crate) fn validate(&self, tx: &Transaction<'_>) -> Result<(), CafleetError> {
+    pub(crate) fn validate(
+        &self,
+        tx: &Transaction<'_>,
+        reserved_at: &str,
+    ) -> Result<(), CafleetError> {
         self.check_progress(false)?;
         let present: bool = tx.query_row(
             &format!(
-                "SELECT EXISTS(SELECT 1 FROM messages WHERE {})",
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE {} AND preview_reserved_at=?5)",
                 Self::expected()
             ),
-            params![self.recipient, self.message_id, self.total, self.written],
+            params![
+                self.recipient,
+                self.message_id,
+                self.total,
+                self.written,
+                reserved_at
+            ],
             |row| row.get(0),
         )?;
         if !present {
@@ -73,23 +89,49 @@ impl PreviewReservation {
         Ok(())
     }
 
-    pub(crate) fn release(&self, tx: &Transaction<'_>) -> Result<(), CafleetError> {
+    pub(crate) fn release(
+        &self,
+        tx: &Transaction<'_>,
+        reserved_at: &str,
+    ) -> Result<(), CafleetError> {
         self.check_progress(true)?;
-        self.update(tx, 0, 0, None)
+        self.update(tx, 0, 0, None, reserved_at)
     }
 
-    pub(crate) fn complete(&self, tx: &Transaction<'_>, stamp: &str) -> Result<(), CafleetError> {
+    pub(crate) fn complete(
+        &self,
+        tx: &Transaction<'_>,
+        reserved_at: &str,
+        completed_at: &str,
+    ) -> Result<(), CafleetError> {
         self.check_progress(false)?;
         if self.written + 1 == self.total {
-            self.update(tx, 0, 0, Some((MessageStatus::Sent, stamp)))
+            self.update(
+                tx,
+                0,
+                0,
+                Some((MessageStatus::Sent, completed_at)),
+                reserved_at,
+            )
         } else {
-            self.update(tx, self.total, self.written + 1, None)
+            self.update(tx, self.total, self.written + 1, None, reserved_at)
         }
     }
 
-    pub(crate) fn uncertain(&self, tx: &Transaction<'_>, stamp: &str) -> Result<(), CafleetError> {
+    pub(crate) fn uncertain(
+        &self,
+        tx: &Transaction<'_>,
+        reserved_at: &str,
+        attempted_at: &str,
+    ) -> Result<(), CafleetError> {
         self.check_progress(false)?;
-        self.update(tx, 0, 0, Some((MessageStatus::Uncertain, stamp)))
+        self.update(
+            tx,
+            0,
+            0,
+            Some((MessageStatus::Uncertain, attempted_at)),
+            reserved_at,
+        )
     }
 
     fn expected() -> String {
@@ -104,13 +146,14 @@ impl PreviewReservation {
         total: i64,
         written: i64,
         settlement: Option<(MessageStatus, &str)>,
+        reserved_at: &str,
     ) -> Result<(), CafleetError> {
         let changed = tx.execute(
             &format!(
                 "UPDATE messages SET preview_total=?5, preview_written=?6,
                  preview_reserved_at=CASE WHEN ?5>0 THEN preview_reserved_at END,
                  status_state=COALESCE(?7, status_state), status_timestamp=COALESCE(?8, status_timestamp)
-                 WHERE {}",
+                 WHERE {} AND preview_reserved_at=?9",
                 Self::expected(),
             ),
             params![
@@ -122,6 +165,7 @@ impl PreviewReservation {
                 written,
                 settlement.map(|(status, _)| status.as_str()),
                 settlement.map(|(_, stamp)| stamp),
+                reserved_at,
             ],
         )?;
         if changed != 1 {
@@ -134,13 +178,24 @@ impl PreviewReservation {
 pub(crate) fn retire_preview(
     conn: &Connection,
     recipient: i64,
+    attempt: Option<&PreviewAttempt>,
 ) -> Result<Option<i64>, CafleetError> {
+    let live = attempt.filter(|attempt| attempt.reservation.recipient == recipient);
     Ok(conn
         .query_row(
-            "UPDATE messages SET status_state='uncertain', status_timestamp=preview_reserved_at,
+            "UPDATE messages SET status_state='uncertain',
+         status_timestamp=CASE WHEN message_id=?2 AND preview_total=?3 AND preview_written=?4
+              AND preview_reserved_at=?5 THEN ?6 ELSE preview_reserved_at END,
          preview_total=0, preview_written=0, preview_reserved_at=NULL
          WHERE to_member_id=?1 AND status_state='queued' AND preview_total>0 RETURNING message_id",
-            [recipient],
+            params![
+                recipient,
+                live.map(|attempt| attempt.reservation.message_id),
+                live.map(|attempt| attempt.reservation.total),
+                live.map(|attempt| attempt.reservation.written),
+                live.map(|attempt| attempt.reserved_at.as_str()),
+                live.map(|attempt| attempt.attempted_at.as_str()),
+            ],
             |row| row.get(0),
         )
         .optional()?)
@@ -251,6 +306,7 @@ mod tests {
 
     const RESERVED: &str = "2026-12-19T12:00:00+00:00";
     const WRITTEN: &str = "2026-12-19T12:00:01+00:00";
+    const COMPLETED: &str = "2026-12-19T12:00:02+00:00";
 
     fn counters(conn: &Connection, id: i64) -> (i64, i64, Option<String>) {
         conn.query_row(
@@ -280,16 +336,18 @@ mod tests {
         let (_, other) = create_fleet_fixture(&mut conn, "other");
         let tx = conn.transaction_with_behavior(Immediate).unwrap();
         reservation.reserve(&tx, RESERVED).unwrap();
-        reservation.complete(&tx, WRITTEN).unwrap();
-        assert!(reservation.release(&tx).is_err());
+        assert!(reservation.release(&tx, WRITTEN).is_err());
+        reservation.complete(&tx, RESERVED, WRITTEN).unwrap();
+        assert!(reservation.release(&tx, RESERVED).is_err());
         let mut owner = reservation;
         owner.written = 1;
-        owner.validate(&tx).unwrap();
+        owner.validate(&tx, RESERVED).unwrap();
         let progress = (2, 1, Some(RESERVED.into()));
-        for (name, recipient, total, written) in [
-            ("wrong recipient", other, 2, 1),
-            ("wrong total", owner.recipient, 3, 1),
-            ("stale progress", owner.recipient, 2, 0),
+        for (name, recipient, total, written, reserved_at) in [
+            ("wrong recipient", other, 2, 1, RESERVED),
+            ("wrong total", owner.recipient, 3, 1, RESERVED),
+            ("stale progress", owner.recipient, 2, 0, RESERVED),
+            ("stale timestamp", owner.recipient, 2, 1, WRITTEN),
         ] {
             let stale = PreviewReservation {
                 recipient,
@@ -297,9 +355,15 @@ mod tests {
                 written,
                 ..owner
             };
-            assert!(stale.validate(&tx).is_err(), "{name}");
-            assert!(stale.complete(&tx, WRITTEN).is_err(), "{name}");
-            assert!(stale.uncertain(&tx, WRITTEN).is_err(), "{name}");
+            assert!(stale.validate(&tx, reserved_at).is_err(), "{name}");
+            assert!(
+                stale.complete(&tx, reserved_at, COMPLETED).is_err(),
+                "{name}"
+            );
+            assert!(
+                stale.uncertain(&tx, reserved_at, WRITTEN).is_err(),
+                "{name}"
+            );
             assert_eq!(get_message(&tx, head.message_id).unwrap(), head, "{name}");
             assert_eq!(counters(&tx, head.message_id), progress, "{name}");
         }
@@ -315,28 +379,100 @@ mod tests {
         let next = send_message(&mut conn, recipient, recipient, "next").unwrap();
         let tx = conn.transaction_with_behavior(Immediate).unwrap();
         reservation.reserve(&tx, RESERVED).unwrap();
-        reservation.complete(&tx, WRITTEN).unwrap();
+        reservation.complete(&tx, RESERVED, WRITTEN).unwrap();
         tx.commit().unwrap();
 
         reservation.written = 1;
-        conn.commit_hook(Some(|| true)).unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+        conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let reader = Connection::open(conn.path().unwrap()).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        assert_eq!(counters(&reader, id), (2, 1, Some(RESERVED.into())));
         let tx = conn.transaction_with_behavior(Immediate).unwrap();
-        reservation.complete(&tx, WRITTEN).unwrap();
-        assert!(tx.commit().is_err());
+        reservation.complete(&tx, RESERVED, COMPLETED).unwrap();
+        let updated = get_message(&tx, id).unwrap();
+        assert_eq!(updated.status, MessageStatus::Sent);
+        assert_eq!(updated.status_timestamp, COMPLETED);
+        let error = tx.execute_batch("COMMIT").unwrap_err();
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        assert!(!tx.is_autocommit());
+        tx.rollback().unwrap();
+        assert!(conn.is_autocommit());
+        reader.execute_batch("ROLLBACK").unwrap();
         let url = format!("sqlite:///{}", conn.path().unwrap());
         drop(conn);
 
         let conn = crate::db::connect(&url).unwrap();
         assert_eq!(get_message(&conn, id).unwrap(), head);
         assert_eq!(counters(&conn, id), (2, 1, Some(RESERVED.into())));
-        assert_eq!(retire_preview(&conn, recipient).unwrap(), Some(id));
-        assert_eq!(retire_preview(&conn, recipient).unwrap(), None);
+        assert_eq!(retire_preview(&conn, recipient, None).unwrap(), Some(id));
+        assert_eq!(retire_preview(&conn, recipient, None).unwrap(), None);
         head.status = MessageStatus::Uncertain;
         head.status_timestamp = RESERVED.into();
         assert_eq!(get_message(&conn, id).unwrap(), head);
         assert_eq!(counters(&conn, id), (0, 0, None));
         assert_eq!(counters(&conn, next.message_id), (0, 0, None));
         assert_eq!(oldest_queued_message(&conn, recipient).unwrap(), Some(next));
+    }
+
+    #[test]
+    fn retiring_a_preview_uses_the_attempt_time_for_matching_live_evidence() {
+        for (name, evidence_recipient, evidence_message, total, written, reserved_at, expected) in [
+            ("exact reservation", 0, 0, 2, 1, RESERVED, WRITTEN),
+            ("different recipient", 1, 0, 2, 1, RESERVED, RESERVED),
+            ("different message", 0, 1, 2, 1, RESERVED, RESERVED),
+            ("different part count", 0, 0, 3, 1, RESERVED, RESERVED),
+            ("different progress", 0, 0, 2, 0, RESERVED, RESERVED),
+            (
+                "different reservation time",
+                0,
+                0,
+                2,
+                1,
+                COMPLETED,
+                RESERVED,
+            ),
+        ] {
+            let mut conn = initialized_memory_conn();
+            let (mut head, reservation) = enqueue(&mut conn);
+            let recipient = reservation.recipient;
+            let id = head.message_id;
+            let next = send_message(&mut conn, recipient, recipient, "next").unwrap();
+            let tx = conn.transaction_with_behavior(Immediate).unwrap();
+            reservation.reserve(&tx, RESERVED).unwrap();
+            reservation.complete(&tx, RESERVED, WRITTEN).unwrap();
+            let evidence = PreviewAttempt {
+                reservation: PreviewReservation {
+                    recipient: recipient + evidence_recipient,
+                    message_id: id + evidence_message,
+                    total,
+                    written,
+                },
+                reserved_at: reserved_at.into(),
+                attempted_at: WRITTEN.into(),
+            };
+            assert_eq!(
+                retire_preview(&tx, recipient, Some(&evidence)).unwrap(),
+                Some(id),
+                "{name}"
+            );
+            tx.commit().unwrap();
+            head.status = MessageStatus::Uncertain;
+            head.status_timestamp = expected.into();
+            assert_eq!(get_message(&conn, id).unwrap(), head, "{name}");
+            assert_eq!(counters(&conn, id), (0, 0, None), "{name}");
+            assert_eq!(
+                oldest_queued_message(&conn, recipient).unwrap(),
+                Some(next),
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -395,7 +531,7 @@ mod tests {
             queued_head_id(&tx, recipient).unwrap(),
             Some(head.message_id)
         );
-        reservation.release(&tx).unwrap();
+        reservation.release(&tx, RESERVED).unwrap();
         assert_eq!(get_message(&tx, head.message_id).unwrap(), head);
         assert_eq!(counters(&tx, head.message_id), (0, 0, None));
         assert_eq!(queued_head_id(&tx, recipient).unwrap(), Some(first));

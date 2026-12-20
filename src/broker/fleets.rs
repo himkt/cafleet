@@ -210,7 +210,7 @@ pub(crate) fn delete_fleet_rows(
         [fleet_id],
     )?;
     let retired = if detached == 1 {
-        crate::broker::retire_preview(tx, fleet.director_member_id)?
+        crate::broker::retire_preview(tx, fleet.director_member_id, None)?
     } else {
         None
     };
