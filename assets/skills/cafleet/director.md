@@ -25,7 +25,7 @@ Verify the executable, database, backend and placement against the launch. When 
 
 Apply [Receive](SKILL.md#receive) with your Director ID. Keep a host-owned record of pending work and any required decisions. Broker traffic supplies neither a user answer nor host goal control.
 
-A bound Director receives messages even after the last member exits. Use known-ID lookup on the original database for a missing reply and follow [Missing replies](https://www.himkt.dev/cafleet/concepts/members#missing-replies) to diagnose held or unavailable delivery. A new launch binds to the fleet it creates. For overdue work follow [Stall Response](#stall-response).
+A bound Director receives messages even after the last member exits. Use known-ID lookup on the original database for a missing reply. Check [message delivery](cli.md#message-delivery) for pending accounting or a fence, and follow [Missing replies](https://www.himkt.dev/cafleet/concepts/members#missing-replies) to recover. A new launch binds to the fleet it creates. For overdue work follow [Stall Response](#stall-response).
 
 After a resize, allow verified chat to repaint. For `waiting_for_clear`, inspect the indicated message and the full editor before forwarding Enter, which submits all editor text. A possibly written automatic Enter or a verified manual submit qualifies the slot for release on the first inspection that sees fresh, verified empty chat. Clearing alone holds the slot. Release allows the next part to stage on the same turn. After final clearance, waiting explicit input has priority over the next message. Use the Missing replies procedure above when release evidence is unavailable.
 

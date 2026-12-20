@@ -35,9 +35,11 @@ Each launch can host one active fleet at a time. If registration fails, check th
 
 ## Automatic submission
 
-The Director and each live member check for new messages on a regular 250 ms cadence while their notification slot is free. They can inspect a newly occupied slot on the next turn, then every 50 ms. The Director continues receiving messages after the last member exits.
+The Director and each live member reconcile delivery on a regular 250 ms cadence. They inspect a newly occupied slot on the next turn, then every 50 ms. The Director continues receiving messages after the last member exits.
 
-Both roles stage the oldest queued message as a [complete body or numbered parts](members.md#pane-size) in verified chat. With a draft present, CAFleet inserts at the native caret and adds a space wherever the notice borders draft text on the same line. Each part has its own guarded Enter. CAFleet marks the message `sent` after writing the last part, before its Enter.
+Both roles stage the oldest queued message as a [complete body or numbered parts](members.md#pane-size) in verified chat. With a draft present, CAFleet inserts at the native caret and adds a space wherever the notice borders draft text on the same line. Each part has its own guarded Enter after its write is recorded. The final recorded part marks the message `sent`. Check the native pane or transcript for submission.
+
+When database contention delays recording a complete write, CAFleet keeps the current notification in the slot and retries only the database update. Manual input continues and automatic Enter waits for the result. CAFleet carries a verified manual submit and its qualifying empty repaint across that result. After recording succeeds, an intervening manual submit keeps automatic Enter disarmed. A permanent recording failure fences automatic delivery for that PTY. See [Missing replies](members.md#missing-replies) for recovery.
 
 While the write awaits Enter, a matching message and sender header at the very start of the editor qualifies on the first eligible inspection of fresh, verified chat, even if the body is clipped or changed. Other verified nonempty chat with a known, different start qualifies after ten unchanged minutes. Empty or unreadable chat and dialogs hold Enter. Keyboard or pointer activity, visible edits and actual size changes reset the ten-minute interval. A proven zero-byte Enter allows one retry under the current editor rule. A matching header can retry on the next eligible inspection and other text starts a new ten-minute interval.
 

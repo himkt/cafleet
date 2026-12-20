@@ -193,7 +193,7 @@ Director delivery can insert a message into a verified chat draft. Automatic Ent
 | `message show` | Envelope | `{message}` |
 | `member create` | `ID NAME backend=AGENT pane=PANE window=WINDOW` plus runtime line | Member with placement and runtime |
 | `member delete` | `Member deleted.` with member/pane lines (§ `member delete`) | `{member_id, pane_status}` |
-| `member show` | `ID NAME STATUS window=WINDOW` plus wrapped runtime line | Detail including kind, placement and runtime |
+| `member show` | `ID NAME STATUS window=WINDOW` plus applicable runtime and message delivery lines | Detail including kind, placement, runtime and message delivery |
 | `event show` | Event, runtime and optional interaction lines | Event and current state |
 | `input show` / `input reconcile` | One `Input:` line (§ Runtime event and input commands) | `{input}` |
 | `permission inspect` | Request identity/capability lines | `{request}` |
@@ -522,6 +522,7 @@ Each check has a stable `name`, a `status` and a one-line `detail`. Checks run i
 | `database` | `cafleet <VERSION> at <path>` | — | — | The schema-version guard error for an empty or incompatible database, or the open/inspection cause |
 | `member.<member_id>.runtime` | § Member runtime checks | § Member runtime checks | § Member runtime checks | § Member runtime checks |
 | `member.<member_id>.geometry` | § Member runtime checks | § Member runtime checks | § Member runtime checks | — |
+| `member.<member_id>.delivery` | — | — | § Member runtime checks | — |
 | `fleet.<fleet_id>.director.delivery` | § Director session checks | § Director session checks | § Director session checks | — |
 | `fleet.<fleet_id>.director.geometry` | § Director session checks | § Director session checks | § Director session checks | — |
 | `<agent>.configuration` | The resolved config path (§ Config-dir resolution) | — | — | The config-path validation error, or `HOME is not set` |
@@ -567,21 +568,24 @@ One `member.<member_id>.geometry` row follows each `member.<member_id>.runtime` 
 | `below_minimum` | `warn` | `run=<run_id> rows=<r> columns=<c> below the <backend> minimum <min_rows>x<min_columns>; previews shorten or hold until the pane grows` |
 | Otherwise | `ok` | `run=<run_id> rows=<r> columns=<c>` |
 
+After the geometry row, add `member.<member_id>.delivery` only when the same validated health reply carries an exceptional state. The status is `warn` and the detail is `reason=STATE message=MESSAGE_ID source=live. RECOVERY`, using the recovery text of § Message delivery projection. Observation health and delivery status are independent.
+
 ###### Director session checks
 
-Visit non-deleted fleets in ascending fleet ID. Skip an inactive root and a pending pane. Require the active root's placement, registered backend and valid recorded launch identity. Treat a valid launch identity that differs from the selected file's identity as unbound. Invalid storage produces a database check error. Probe liveness of the bound runner generation, then the native generation if the runner is alive. Read the bound launch's published sample (§6.9 Director delivery samples). The row names are `fleet.<fleet_id>.director.delivery` and `fleet.<fleet_id>.director.geometry`, in that order when both are present. Prefix each detail with `director=ID `, using the root Director's member ID.
+Visit non-deleted fleets in ascending fleet ID. Skip an inactive root and a pending pane. Require the active root's placement, registered backend and valid recorded launch identity. Treat a valid launch identity that differs from the selected file's identity as unbound. Invalid storage produces a database check error. Probe liveness of the bound runner generation, then the native generation if the runner is alive. With a verified binding and both generations live, select delivery evidence as in § Message delivery projection. The row names are `fleet.<fleet_id>.director.delivery` and `fleet.<fleet_id>.director.geometry`, in that order when both are present. Prefix each detail with `director=ID `, using the root Director's member ID.
 
-| Session and sample condition | Delivery status and detail after the prefix | Geometry |
+| Session and delivery condition | Delivery status and detail after the prefix | Geometry |
 |---|---|---|
 | No matching launch binding | `warn`, `no live Director launch binding; inspect or tear down this fleet, then start a supported Director and register a new fleet` | Omit the row |
 | A recorded runner or native generation is dead | `warn`, `Director launch process exited; inspect or tear down this fleet, then start a supported Director and register a new fleet` | Omit the row |
 | Generation probe returns an error | `warn`, `process unavailable: CAUSE` | `info`, `geometry=unavailable: process unavailable` |
-| Live, with absent state or missing, future or older-than-five-seconds sample | `warn`, `missing or stale sample; check that cafleet launch is responsive and rerun doctor` | Check size and minimum if the sample is fresh |
-| Live, fresh `ready` | `ok`, `ready SAMPLE` | Check size and minimum |
-| Live, fresh `held` | `info`, `held SAMPLE` | Check size and minimum |
-| Live, fresh `unavailable` | `warn`, `unavailable SAMPLE; resolve the reported reason (check database availability for storage_unavailable)` | Check size and minimum |
+| Live, with neither a valid reply nor a fresh sample carrying a state | `warn`, `missing or stale sample; check that cafleet launch is responsive and rerun doctor` | Check size and minimum if the sample is fresh |
+| Exceptional reason | `warn`, `reason=STATE message=MESSAGE_ID source=SOURCE. RECOVERY` (§ Message delivery projection) | Check size and minimum |
+| Routine `ready` | `ok`, `ready EVIDENCE` | Check size and minimum |
+| Routine `held` | `info`, `held EVIDENCE` | Check size and minimum |
+| Routine `unavailable` | `warn`, `unavailable EVIDENCE; resolve the reported reason (check database availability for storage_unavailable)` | Check size and minimum |
 
-`SAMPLE` is `reason=REASON` with ` message=MESSAGE_ID` when present and ` last_uncertain=MESSAGE_ID at=TIMESTAMP` when a prior uncertainty is recorded. The size check uses the same fresh sample and the launch's published minimum. Without both, the geometry row is `info`, `geometry=unavailable: no fresh size and minimum`. With both, use `rows=R columns=C`. If either actual dimension is below its corresponding minimum, the status is `warn` and the detail appends ` below the BACKEND minimum MIN_ROWSxMIN_COLUMNS; Director previews shorten or hold until the pane grows`. Otherwise the status is `ok`.
+`EVIDENCE` is `reason=REASON` with ` message=MESSAGE_ID` when present in the selected evidence, ` last_uncertain=MESSAGE_ID at=TIMESTAMP` when a fresh sample records a prior uncertainty, and ` source=SOURCE`. The size check uses the fresh sample and the launch's published minimum independently of the delivery source. Without both, the geometry row is `info`, `geometry=unavailable: no fresh size and minimum`. With both, use `rows=R columns=C`. If either actual dimension is below its corresponding minimum, the status is `warn` and the detail appends ` below the BACKEND minimum MIN_ROWSxMIN_COLUMNS; Director previews shorten or hold until the pane grows`. Otherwise the status is `ok`.
 
 ###### OpenCode preset checks
 
@@ -726,6 +730,19 @@ Text output is three lines: `Member deleted.`, `  member_id: <member-id>` and ` 
 `cafleet member show MEMBER_ID [--json]` resolves the active member (`Member <member-id> not found`), then applies the live-fleet checks of § `member list` to its fleet before reading its runtime; it reads any active registry entry (root Director included), with no multiplexer requirement. The first line follows § Output shapes and § Member list output. Append the runtime line only for a recorded run. The `--json` payload is the detailed view, including `kind` (`director` / `member`, §5.4 Member kind discriminator), the placement object and the appended runtime summary (§6.3 Runtime presentation).
 
 After its registry read, member show probes the ordinary member's runner through its control socket health request under a one-second deadline when the run's status is `running` or `degraded`, and reports the outcome in the four member-show runtime keys (§6.3 Runtime presentation). A failed probe is reported in those keys and leaves the exit status 0.
+
+###### Message delivery projection
+
+For either role, append `message_delivery` after `runtime` in member show's JSON. The Director's `runtime` is null. A projected exceptional state is an object with ordered keys `state,message_id,source,recovery`. Its message ID is a positive integer and its source is `live` or `sampled`. In text mode append the separate line `Message delivery: state=STATE message=MESSAGE_ID source=SOURCE. RECOVERY`. Routine or unavailable evidence yields null and omits that line.
+
+| State | Recovery text |
+|---|---|
+| `accounting_pending` | `Restore write access to the original database and rerun this check. The same PTY owner retries recording automatically. Inspect cafleet message show MESSAGE_ID --json and the pane before submitting the draft or arranging a resend.` |
+| `fenced` | `Inspect cafleet message show MESSAGE_ID --json and the pane or transcript. End or recover the affected runner or Director session through CAFleet to retire its reservation, then check later queued messages before arranging a resend.` |
+
+Substitute the affected ID and append ` --database-url SHELL_WORD` to the suggested lookup for the original non-default database (§6.4 CLI diagnostic encoding). The exceptional state can remain visible after editor clearance.
+
+For an ordinary member, use the validated runner health reply (§6.9 Input control frames and deadlines) as live evidence. For a Director, both commands use the verified binding and process checks of § Director session checks and the live probe of §6.9 Live Director delivery status. A valid live reply supplies the current state, reason and message ID. Only when the live reply is unavailable, use the validated binding's sample with source `sampled` if its observation time is at most five seconds old and at or before the current wall clock. Sample geometry and last-uncertain history remain independent of delivery source.
 
 ##### `member list`
 
@@ -2841,8 +2858,10 @@ Lifecycle requests have exactly `protocol_version`, `kind`, `identity` and, for 
 |---|---|
 | `prepare` | `identity` (the control identity with the runner's new `owner_epoch`), `runner` |
 | `start` | `identity`, `runner`, `child` |
-| `health` | `identity`, `runner`, `child` (null before the native child starts), `output_seq`, and `observation` (§6.3 Runtime presentation) only once the observer reports |
+| `health` | `identity`, `runner`, `child` (null before the native child starts), `output_seq`, `observation` (§6.3 Runtime presentation, null until the observer reports), and `message_delivery` |
 | `shutdown` | `native_exit`, `cleanup_state`, `diagnostics`, in that order. `native_exit` is `null`, `{"Code":N}` or `{"Signal":N}` with a signed 32-bit integer. `cleanup_state` is `complete` or `incomplete`. `diagnostics` is an array of strings, empty for complete cleanup. |
+
+The read-only, identity-checked health reply carries `message_delivery` after `observation`. It is null before child start and during routine delivery. Otherwise it is an object with ordered keys `state,message_id`. Accept it as live evidence only with a started child, state `accounting_pending` or `fenced`, and a positive integer message ID.
 
 `runner` and `child` are `{"pid": <pid>, "start_identity": <token>}` (§8 `member_runs` start identities).
 
@@ -2985,12 +3004,14 @@ Keep messages queued while the runner is unavailable (§6.2 Messaging).
 
 ##### Director delivery samples
 
-Read the launch binding on each due inbox turn (§ Recipient PTY delivery). A binding change disarms Enter and preserves the occupied slot on the same PTY until release. While bound, use the shared schedule. Defer on storage errors. An unbound launch relays the terminal without sampling.
+Read the launch binding on each due inbox turn (§ Recipient PTY delivery). A verified binding change disarms Enter and preserves the occupied slot on the same PTY until release. A storage error defers binding verification while occupied observation continues. An unbound launch relays the terminal without sampling.
 
 Publish at most once per second, starting at the first eligible turn. Require the same database identity and update only the matching session and fleet. Record the UTC observation time, current rows and columns, the backend's minimum pair when available and the current preview ID if any. Store no editor text. A failed sample update leaves the relay running and retains unpublished uncertainty for the next attempt.
 
 | Check in order | Reason | State |
 |---|---|---|
+| Pending accounting, with the affected message ID | `accounting_pending` | `held` |
+| Permanent PTY delivery fence, with the affected message ID | `fenced` | `unavailable` |
 | Storage unavailable | `storage_unavailable` | `unavailable` |
 | Pane lock held by another writer | `pane_busy` | `held` |
 | Bounded drain did not establish quiescence | `draining` | `held` |
@@ -3002,17 +3023,31 @@ Publish at most once per second, starting at the first eligible turn. Require th
 
 Record the last uncertain write with the affected message ID and publication time. §6.3 Director session checks defines the public projection.
 
+###### Live Director delivery status
+
+After verifying a binding, initialize or validate the shared database namespace of § Runner boundary and creation transaction before binding the listener. The relay and member artifact creation derive the namespace independently of run IDs. Require same-user, non-symlink `0700` directories and a complete, private `0600` `identity.json` matching the verified canonical database identity, including when another creator publishes first. Initialization makes no SQLite writes. The client derives and validates the namespace and reads its manifest without modifying it.
+
+Bind a dedicated Unix listener exclusively at `d-FLEET_ID.sock` directly in the namespace, with an unpadded decimal fleet ID. Require same-user socket ownership and mode `0600` and a complete path within the platform limit. An occupied path, unsafe metadata or excess path length makes live status unavailable. The bound relay may retry a collision on regular turns. On detach, verified binding change or exit, close the endpoint and unlink only the file matching the relay's created socket identity. Preserve the shared namespace and manifest. Registration retains its separate signal, socket and protocol.
+
+Each connection exchanges one request and one response, each a JSON payload of at most 8192 bytes preceded by its four-byte unsigned big-endian length. The request contains `op` equal to `message_delivery_status` and `identity` containing `database_identity,session_id,runner_pid,runner_start_identity,native_pid,native_start_identity,fleet_id,director_id`. The relay validates that tuple against its last verified binding and process identities. The response echoes `op` and `identity` and contains `delivery_state,reason,message_id` from current in-memory delivery state, using the state and reason pairs above. The ID is nullable and required to be a positive integer for either exceptional reason. Malformed frames, unsupported operations or identity mismatches close the connection without a response. The client accepts one complete, valid, matching response under its own 150 ms budget.
+
+Service the nonblocking listener and clients in the relay loop after terminal forwarding and scheduled reconciliation. Accept at most one connection per turn, hold at most four in-flight clients and perform at most one bounded read or write per client per turn. Close excess clients and expire each client after 100 ms. Independent clients leave registration, scheduled inspections and manual forwarding eligible to progress. The exchange reads metadata only, with no SQLite writes, terminal inspection, PTY input or attachment. Preserve the affected ID in memory when storage is unavailable and coalesce persistent diagnostics under their existing limits.
+
 ##### Recipient PTY delivery
 
-The bound Director and ordinary member use the same delivery procedure, with one in-memory slot per PTY. Pin the slot to its original binding or run and record the message and sender IDs, framing, write boundary, Enter attempt count and submit evidence.
+The bound Director and ordinary member use the same delivery and submission procedures on their serialized PTY loop. Delivery owns the regular deadline, head, multipart planning, reservation, literal writes and paste cleanup, accounting and the PTY fence. Submission owns the occupied deadline, editor slot, human activity and submit evidence, current editor checks, quiet interval, Enter and release. Pin both write authority and the slot to the original binding or run. A literal outcome hands off immutable write evidence to submission, and pending accounting later resolves the same slot with a matching committed or fenced outcome.
 
 **Schedule.** Schedule a regular inbox turn on the first live delivery turn and every 250 ms thereafter. Inspect an occupied slot on its first occupied turn and every 50 ms thereafter. Advance each due monotonic deadline from the current turn, even when work is held. Inspect once on a coincident turn and handle the occupied slot first. An Enter request owns the turn. A free slot can attempt admission on a regular inbox turn or on the turn that releases the previous message. Use the same inspected editor and drain proof for at most one head lookup and one literal attempt. A release turn leaves the regular inbox cadence intact. If the queue is empty or admission is held, the free slot waits for the next regular inbox turn. Reset the occupied deadline whenever the (message ID, part number) pair changes, including when one message replaces another on the release turn. Continue transport forwarding, activity tracking and invalidation between inspections.
+
+Forward transport and track human activity before reconciliation. A pre-write Enter deferral also consumes its turn. An invalidated drain proof defers admission. Pending accounting takes one storage-only attempt on each regular turn and ends delivery work for that turn, including on resolution. A release-only turn makes no accounting attempt. The attempt needs no editor inspection, pane lock, drain proof or PTY write.
 
 **Admission.** Require a live binding or run owner, healthy observation, a current unambiguous backend-verified chat editor and no pending human input. Verified empty and nonempty editors qualify under the native editor guards for modes, menus, permission requests, questions and candidate interactions. A Codex native queue hint vetoes literal admission. With an occupied slot awaiting Enter, the same hint permits comparison and Enter under the ordinary rules for an independently verified editor.
 
 Before literal admission or automatic Enter, require a verified empty editor, a complete whitespace-only draft or the first non-whitespace character from a verified logical start. A leading `/` or `!` at that position requires validated editor evidence that it is literal chat, including after a command menu closes. Hold when the start is unknown or clipping hides the first non-whitespace character. A leading space can establish a header mismatch while the command guard still holds. OpenCode Mini uses the same gutter for the first row and continuations. Require a draft shorter than the native text window to establish its start. Apply the same limit to the projected editor when fitting each insertion.
 
 A possibly written explicit prompt or exec literal blocks notification admission until fresh backend-verified empty chat after that write boundary or PTY termination. Keep this protection independent of unresolved explicit attempts, edits, observation acknowledgement and receipt reconciliation. Give earlier explicit input priority. Hold later explicit prompts and exec requests until slot release. Preserve native human input and request-bound permission answers on their existing paths.
+
+Keep reserved multipart delivery ahead of later explicit work through the final part and clearance. Pending accounting holds the original reservation and blocks later automatic delivery and explicit prompt and exec writes. For member writes, apply the ordinary-attempt and manual-accounting guards in the write transaction. Timing, resize, editor health and visible interactions continue to affect write and submission eligibility while accounting validates durable ownership independently.
 
 **Placement.** Select the recipient's oldest queued row under §6.2 Messaging. For an empty editor use the selected literal as-is. In a draft, require a unique native caret mapping for fit and separator selection. Add one ASCII space on each side that borders existing text on the same logical line. Apply §6.5 Push notifications and check framing, plain-mode, byte, collapse and live geometry limits against the insertion and projected editor. Keep the native caret and draft intact. An ambiguous caret or unknown fit defers delivery.
 
@@ -3026,7 +3061,8 @@ Advance by exactly the positive byte count, including offsets inside UTF-8 or pa
 
 | Slot | Transition |
 |---|---|
-| Free | Each complete committed part starts Awaiting Enter with fresh submit evidence and attempt budget. A possible write without a complete commit starts Awaiting clearance, disarmed. A proven zero-byte write leaves the slot free. |
+| Free | A complete committed part starts Awaiting Enter. A complete part with retryable accounting starts Awaiting accounting synchronously before forwarding resumes. A possible write resolved as uncertain or fenced starts Awaiting clearance, disarmed. A proven zero-byte write leaves the slot free. |
+| Awaiting accounting | Observe and collect manual evidence with Enter disarmed. On commit, arm Enter with the original write evidence only if authority is intact and no manual submit intervened. Otherwise, including on fence, await clearance with Enter disarmed. |
 | Awaiting Enter | A complete or possibly written automatic Enter, a recognized manual submit, binding or run loss, storage fencing or attempt budget exhaustion moves the slot to Awaiting clearance. |
 | Awaiting clearance | Hold disarmed until the release evidence below qualifies or the PTY ends. |
 
@@ -3048,16 +3084,29 @@ Both Enter paths use the measured submit key and the same guarded write. Pre-wri
 
 Clearing or replacing the draft alone keeps the slot occupied. Use a verified native submit followed by fresh, verified empty chat, or a fresh PTY when the frontend supplies no usable release evidence. A single qualifying empty repaint can release the slot before old text returns. After intermediate release, give the same message exclusive staging priority. After final release, resume writer arbitration and treat any reappearing notification as ordinary draft text under the current slot's rules. Verify native receipt separately from the PTY write and empty-editor observations.
 
+While accounting is pending, apply the same forwarding and observation guards to manual submit and eligible empty repaint evidence. Keep the slot occupied and carry its verified submit boundary and first qualifying clearance across commit or fence. A manual submit keeps Enter disarmed even if the header is still visible. After commit without an intervening submit, evaluate the original literal boundary and intervening activity at the next due inspection. Start any ten-minute interval at the first eligible inspection after commit. Use saved qualifying clearance at the first due occupied inspection after resolution even if a later redraw contains a draft. The saved clearance authorizes release. New input on that turn requires current admission evidence and writer priority.
+
 ###### Message accounting
 
 | Literal outcome | Durable action |
 |---|---|
 | Proven zero bytes | Release a new reservation with the original timestamp, or keep earlier committed parts for a live continuation |
-| Complete intermediate literal | Advance the count of written parts and retain `queued` before arming Enter |
-| Complete final literal including framing | Clear the reservation and set `sent` with the write timestamp before arming Enter |
+| Proven zero bytes and failed release of a new reservation | Fence automatic delivery with the reserved ID and leave the slot free |
+| Complete intermediate literal and committed accounting | Advance `preview_written` once and preserve `queued` and its status timestamp |
+| Complete final literal including framing and committed accounting | Clear the reservation and set `sent` with the original completion timestamp |
+| Complete literal and retryable SQLite contention | Preserve the original reservation and keep one in-memory pending record |
+| Complete literal and permanent failure, ambiguous transaction outcome or failed ownership check | Fence automatic delivery with the affected ID and leave a surviving reservation for verified retirement |
 | Unsafe continuation after possible progress or loss of the reserved plan | Set `uncertain` and the attempt timestamp, report a diagnostic with the message ID, disarm Enter and exclude this row from further delivery attempts |
 
-Before any possible first byte, commit the planned total, zero progress and reservation timestamp against the unreserved head. Only the original owner with the in-memory plan may continue. Match recipient, ID, queued head, total and prior progress on every transition and require exactly one row. Clear reservation metadata on release or settlement. Report the affected ID and fence automatic messaging on this PTY if a possible write cannot be recorded. Retire abandoned reservations as `uncertain` in the transaction that ends or recovers the run, removes the Director session or detaches its fleet. Use the reservation timestamp when no live attempt timestamp survives. Even a reservation with zero recorded parts can have reached the child.
+Before any possible first byte, commit the planned total, zero progress and reservation timestamp against the unreserved head. Only the original owner with the in-memory plan may continue. Capture the attempt timestamp at the first possible write and the completion timestamp when the last framed byte is accepted. At handoff preserve the output sequence, resize, human-input and manual-submit generations, original verified-chat proof, sender and message IDs, part number and framing. Keep editor evidence in the owning process. The pending record carries the reservation and completion metadata without the literal frame.
+
+For initial accounting and each retry, use one zero-busy-wait immediate transaction. Verify the original database identity and owner: Director session and native generation, fleet, recipient and placement, or member run, owner epoch, process generations, recipient and placement. Verify that the reserved queued head has the original message ID, total, prior written count and reservation timestamp. Match the same tuple in the update and require exactly one affected row. End the transaction before returning to the loop. Commit before advancing the in-memory plan or handing resolution to submission. Clear reservation metadata on release or settlement.
+
+Classify SQLite contention by `SQLITE_BUSY` and `SQLITE_LOCKED` result codes. Issue an explicit `COMMIT` while retaining the active transaction on failure. A failed commit qualifies for retry only when it reports contention, the transaction remains active and explicit `ROLLBACK` succeeds and restores autocommit. On preceding statement contention, successfully roll back any active transaction or verify automatic rollback. Contention beginning the transaction or verifying the identity, owner or reservation defers verification to the next regular turn, subject to the same rollback requirements. An unrelated error, failed rollback, unconfirmed commit outcome or verified mismatch fences immediately. Discard a connection left in a transaction by failed rollback before subsequent database work. Pending accounting has no total timeout and always uses the original verified ownership and reservation.
+
+Fence automatic messaging for the remaining life of the PTY if a possible partial write cannot be recorded or a complete write meets a permanent accounting failure. Drop delivery continuation and planning, keep matching retirement evidence separately, and retain the affected ID across editor clearance, returning storage and successful sample publication. Continue disarmed observation of an occupied slot until clearance or PTY exit. After clearance, ordinary explicit and native input use their existing guards.
+
+Retire abandoned reservations as `uncertain` in the transaction that ends or recovers the run, removes the Director session or detaches its fleet. During live runner or relay teardown, use the original attempt timestamp only after verifying the original owner and matching the retired row's recipient, message ID, total, prior progress and reservation timestamp. Use the reservation timestamp when matching evidence is absent, including takeover, database-only detach and failed zero-byte release. Even a reservation with zero recorded parts can have reached the child. Shutdown sends no further automatic PTY input. Retirement excludes the head from further delivery; preserve the IDs, bodies and timestamps of later queued rows for a verified future owner of the same recipient. A new member or Director registry entry has a new recipient ID.
 
 After a successful retirement commit, Director session removal writes `Director message MESSAGE_ID: preview delivery uncertain after session removal` to stderr. Fleet deletion writes `Director message MESSAGE_ID: preview delivery uncertain after fleet deletion` to stderr, including when it detaches a dead launch. Member shutdown stores `message MESSAGE_ID: reserved preview retired at runner shutdown` in its runner diagnostics in the teardown transaction. A Member recovery takeover stores `message MESSAGE_ID: preview delivery uncertain after recovery takeover` in its cleanup diagnostics in the takeover transaction.
 
@@ -3343,7 +3392,8 @@ CREATE TABLE director_sessions (
     delivery_state TEXT CHECK(delivery_state IN ('ready','held','unavailable')),
     reason TEXT CHECK(reason IN (
         'ready','paste_disabled','waiting_for_clear','composer_busy',
-        'composer_too_small','storage_unavailable','draining','pane_busy'
+        'composer_too_small','storage_unavailable','draining','pane_busy',
+        'accounting_pending','fenced'
     )),
     message_id INTEGER REFERENCES messages(message_id),
     last_uncertain_at TEXT,
@@ -3546,6 +3596,12 @@ A conforming implementation is verified at the following levels.
 | Runtime | §6.9 runner, events, receipts and recovery | Events, rows, receipts and bytes written to the child, for scripted screens, commands and storage faults under a controlled clock |
 | Operating system | §6.5 locks and signal deferral, §6.9 PTY, process groups and shutdown | Real PTYs, process groups, signals, pane-lock exclusion and release on process death, and shutdown deadlines in real time |
 | Release | §3 executable inputs and §6.7 Director registration | Release build with and without the screen tree, the absence of native recordings from release dependencies and executable, and an unbound Director after a supported version fails live editor verification |
+
+**Message reconciliation.** Exercise both roles with a controlled clock. Verify coincident deadlines and first occupied inspection, draft and empty-queue release turns, resize and observation invalidation, earlier explicit priority and multipart continuation. Compare accepted child bytes and durable rows. On a file-backed rollback-journal database, have a second connection acquire a reader transaction after reservation and before write completion. Observe the complete frame, successful accounting update, `SQLITE_BUSY` at commit and successful rollback. Across an extended virtual interval check one zero-wait attempt per regular turn, continued manual forwarding and live probes, and zero duplicate literal and Enter bytes while pending. Release the reader and verify exact-once accounting for an untouched draft and for verified manual submission of an intermediate part followed by its frozen continuation. Include a matching header still visible after manual submit.
+
+Exercise permanent recording failure, verified ownership or reservation mismatch, and failed zero-byte release. Replay a qualifying manual clearance followed by a draft redraw before fenced resolution and verify clearance enables already queued explicit work while the fence persists. Compare retirement with distinct reservation, attempt and completion times for matching live teardown and recovery without live evidence. Verify later queued rows retain their IDs, bodies and timestamps.
+
+**Delivery diagnostics.** Verify both CLI formats for both roles, including healthy observation during accounting contention or a fence, original non-default database arguments in recovery text, and root `runtime: null`. On a fresh database probe the Director before any member exists, then create a member in the same validated namespace. Verify live routine recovery over a fresh pending sample, fresh versus stale sample selection after probe failure, and live status during contention on the default macOS database path layout. Exercise concurrent clients, a stalled client across an occupied deadline, identity mismatch and unchanged attachment. Verify the schema boundary under a distinct CAFleet release version: guarded commands reject the populated prior-release database, doctor reports its incompatibility, setup directs the operator to an empty path while preserving the prior file's schema, rows and release identity, and a newly initialized database accepts both exceptional reasons.
 
 ### 9.2 Terminal conformance vectors
 

@@ -59,7 +59,7 @@ See the [doctor checks](https://github.com/himkt/cafleet/blob/main/SPEC.md#cafle
 
 ### Missing replies
 
-1. Run `cafleet doctor` against the original database. Check the delivery reason, message ID and last uncertain write when reported. For a stale sample, check that the wrapper responds and rerun doctor. If the binding is absent or its process exited, inspect or tear down the affected fleet, then start a supported Director and register a new fleet.
+1. Run `cafleet doctor` against the original database or inspect the affected recipient with `cafleet member show MEMBER_ID --json`. Check the delivery state, message ID, source and recovery guidance. For a Director, the live reply takes precedence over a fresh sample. For a stale sample, check that the wrapper responds and rerun doctor. If the binding is absent or its process exited, inspect or tear down the affected fleet, then start a supported Director and register a new fleet.
 2. Recover a known message with `cafleet message show MESSAGE_ID --json`. Use the ID from the sender, preview or diagnostic. Add `--database-url` to CAFleet commands when the original file is non-default.
 3. If the ID is unknown, use the filesystem path of the original database and the original recipient ID. This read-only query lists metadata for the latest messages for recipient 42. Look up an identified body by ID using the CAFleet release matching the file.
 
@@ -71,7 +71,9 @@ For `waiting_for_clear`, inspect the editor for the staged message. If you resiz
 
 For a truncated notification, replace the draft with a request to read the original by ID and submit that request manually. Clearing alone keeps the slot occupied. See [Automatic submission](director.md#automatic-submission) for submission and release timing. Use a fresh PTY if the frontend supplies no usable release evidence.
 
-After a possible write that storage could not record, the PTY holds automatic delivery for its remaining lifetime. The row can still be `queued`. If `storage_unavailable` persists after storage recovers, record the diagnostic ID, inspect the editor and transcript, and look up the stored state before replacing the session. A replacement member has a new recipient ID. A fresh Director launch registers a new fleet. Confirm prior submission before asking the sender to resend.
+For `accounting_pending`, restore write access to the original database and rerun the check. The same PTY owner retries recording automatically while the row remains reserved and queued. Inspect the pane and stored message before submitting the draft or arranging a resend.
+
+For `fenced`, inspect the stored message and native pane or transcript, then end or recover the affected runner or Director session through CAFleet to retire any abandoned reservation as `uncertain`. Later queued messages remain in the original database under the original recipient ID. Check them before arranging a resend. A replacement member has a new recipient ID, and a fresh Director launch registers a new fleet. Confirm prior native submission with the transcript.
 
 ## Teardown
 
@@ -107,7 +109,7 @@ A successful `cafleet message send` stores the message. The runner waits for ear
 | Message state | Recipient action |
 |---|---|
 | `queued` | Delivery may be in progress. Wait for all parts or recover the original by ID. |
-| `sent` | The PTY accepted the [last part](#pane-size). Check any retained draft before submitting or clearing it. |
+| `sent` | The PTY accepted the [last part](#pane-size) and CAFleet recorded it. Check any retained draft before submitting or clearing it. |
 | `uncertain` | Check the affected editor and transcript. The runner leaves Enter disarmed and excludes this row from future delivery attempts. |
 
 Follow [Missing replies](#missing-replies) to inspect a message by ID and resolve a missing or retained preview.
