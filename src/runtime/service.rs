@@ -4499,6 +4499,173 @@ mod tests {
             assert_eq!(runner.message_status(BODY), Sent);
         }
 
+        fn hold_reader_at_literal(
+            runner: &mut Runner,
+            message_id: i64,
+        ) -> std::rc::Rc<rusqlite::Connection> {
+            let conn = &runner.fixture.conn;
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(mode, "delete");
+            let reader = std::rc::Rc::new(rusqlite::Connection::open(conn.path().unwrap()).unwrap());
+            reader.busy_timeout(Duration::ZERO).unwrap();
+            let during_write = reader.clone();
+            runner.child.before_next_write = Some(Box::new(move || {
+                during_write.execute_batch("BEGIN").unwrap();
+                let (total, written, stamp) = super::progress(&during_write, message_id);
+                assert!(total > 0);
+                assert_eq!(written, 0);
+                assert!(stamp.is_some());
+                Ok(())
+            }));
+            reader
+        }
+
+        #[test]
+        fn member_retries_accounting_on_regular_ticks_and_keeps_the_original_completion_time() {
+            use std::sync::Arc;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            for manual_submit in [false, true] {
+                let mut runner = Runner::message_runner(Paint::Whole);
+                let head = runner.send(BODY);
+                let next = runner.send(NEXT);
+                let id = head.message_id;
+                let updates = Arc::new(AtomicUsize::new(0));
+                let counts = updates.clone();
+                runner
+                    .fixture
+                    .conn
+                    .update_hook(Some(move |_, _: &str, table: &str, row| {
+                        if table == "messages" && row == id {
+                            counts.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }))
+                    .unwrap();
+                let reader = hold_reader_at_literal(&mut runner, id);
+                if manual_submit {
+                    runner.child.redraw = None;
+                }
+                let tick = |runner: &mut Runner, millis| {
+                    runner.clock.advance(Duration::from_millis(millis));
+                    runner.turn_before_idle_sleep().unwrap();
+                };
+                tick(&mut runner, 250);
+                let completed_at = runner.clock.wall_stamp();
+                let literal = runner.message_line(BODY);
+                assert_eq!(runner.child.written, literal.as_bytes());
+                assert_eq!(updates.load(Ordering::SeqCst), 2, "reserve and account");
+                let reserved = super::progress(&reader, id);
+                assert_eq!(super::progress(&runner.fixture.conn, id), reserved);
+                assert!(runner.fixture.conn.is_autocommit());
+                assert_eq!(runner.message(BODY), head);
+
+                let display_before = runner.display.bytes.len();
+                tick(&mut runner, 0);
+                assert!(
+                    runner.display.bytes[display_before..]
+                        .windows(literal.len())
+                        .any(|bytes| bytes == literal.as_bytes())
+                );
+                if manual_submit {
+                    runner.step(Step::Type(b"\r"));
+                }
+                tick(&mut runner, 49);
+                let while_pending = if manual_submit {
+                    format!("{literal}\r")
+                } else {
+                    literal.clone()
+                };
+                assert_eq!(runner.child.written, while_pending.as_bytes());
+                tick(&mut runner, 200);
+                assert_eq!(updates.load(Ordering::SeqCst), 2);
+                tick(&mut runner, 1);
+                assert_eq!(updates.load(Ordering::SeqCst), 3);
+
+                for expected in 4..=7 {
+                    tick(&mut runner, 249);
+                    assert_eq!(updates.load(Ordering::SeqCst), expected - 1);
+                    tick(&mut runner, 1);
+                    assert_eq!(updates.load(Ordering::SeqCst), expected);
+                    assert!(runner.fixture.conn.is_autocommit());
+                    assert_eq!(super::progress(&runner.fixture.conn, id), reserved);
+                    assert_eq!(runner.message(BODY), head);
+                    assert_eq!(runner.message(NEXT), next);
+                    assert_eq!(runner.child.written, while_pending.as_bytes());
+                }
+                reader.execute_batch("ROLLBACK").unwrap();
+                tick(&mut runner, 249);
+                assert_eq!(runner.message(BODY), head);
+                tick(&mut runner, 1);
+                let mut sent = head;
+                sent.status = Sent;
+                sent.status_timestamp = completed_at;
+                assert_eq!(runner.message(BODY), sent);
+                assert_eq!(super::progress(&runner.fixture.conn, id), (0, 0, None));
+                assert_eq!(updates.load(Ordering::SeqCst), 8);
+                assert_eq!(runner.child.written, while_pending.as_bytes());
+
+                tick(&mut runner, 50);
+                assert_eq!(runner.child.written, format!("{literal}\r").as_bytes());
+                assert_eq!(runner.message(BODY), sent);
+                assert_eq!(runner.message(NEXT), next);
+            }
+        }
+
+        #[test]
+        fn pending_multipart_keeps_manual_clearance_for_the_frozen_continuation() {
+            let mut runner = Runner::message_runner(Paint::Empty);
+            let head = runner.send(LONG);
+            let next = runner.send(NEXT);
+            let id = head.message_id;
+            let reader = hold_reader_at_literal(&mut runner, id);
+            runner.clock.advance(Duration::from_millis(250));
+            runner.turn_before_idle_sleep().unwrap();
+            let first = String::from_utf8(runner.child.written.clone()).unwrap();
+            let (_, index, total) = multipart_payload(&first, &head);
+            assert_eq!(index, 1);
+            let reserved = super::progress(&reader, id);
+            assert_eq!(reserved.0, i64::try_from(total).unwrap());
+            assert_eq!(reserved.1, 0);
+            runner.repaint(Paint::Whole);
+            runner.turn_before_idle_sleep().unwrap();
+            runner.step(Step::Type(b"\r"));
+            runner.run_for(Duration::from_millis(180));
+            assert_eq!(runner.child.written, format!("{first}\r").as_bytes());
+            assert_eq!(runner.message(LONG), head);
+            assert_eq!(super::progress(&runner.fixture.conn, id), reserved);
+
+            runner.child.draw(synthetic_draft("a later draft"));
+            runner.run_for(Duration::from_millis(120));
+            reader.execute_batch("ROLLBACK").unwrap();
+            runner.run_for(Duration::from_millis(500));
+            assert_eq!(runner.child.written, format!("{first}\r").as_bytes());
+            assert_eq!(runner.coordinator.staged_message_id(), None);
+            assert_eq!(runner.message(LONG), head);
+            assert_eq!(
+                super::progress(&runner.fixture.conn, id),
+                (reserved.0, 1, reserved.2)
+            );
+            assert_eq!(runner.message(NEXT), next);
+
+            runner.repaint(Paint::Empty);
+            runner.set_paint(Paint::Whole);
+            runner.run_for(Duration::from_secs(5));
+            let next_literal = runner.message_line(NEXT);
+            let bytes = std::str::from_utf8(&runner.child.written).unwrap();
+            let parts = bytes
+                .strip_suffix(&format!("{next_literal}\r"))
+                .expect("the later message follows the frozen continuation");
+            assert!(parts.starts_with(&format!("{first}\r")));
+            assert_eq!(
+                reassembled_submissions(parts.as_bytes(), &head),
+                LONG.replace('\n', "⏎").replace('\x1b', "\\x1b")
+            );
+            assert_eq!(runner.message_status(LONG), Sent);
+            assert_eq!(super::progress(&runner.fixture.conn, id), (0, 0, None));
+        }
+
         #[test]
         fn a_replacement_after_a_clear_submits_only_after_ten_quiet_minutes() {
             let mut runner = staged(Paint::Empty);
@@ -4602,6 +4769,93 @@ mod tests {
             assert_eq!(runner.child.written, literal.as_bytes());
             assert_eq!(runner.message(BODY), queued);
             assert_eq!(runner.message_status(NEXT), Queued);
+        }
+
+        #[test]
+        fn an_accounting_retry_fence_preserves_manual_clearance_and_releases_queued_explicit_input() {
+            const PROMPT: &str = "waiting explicit prompt";
+            for failure in ["permanent recording error", "reservation timestamp mismatch"] {
+                let mut runner = Runner::message_runner(Paint::Whole);
+                let head = runner.send(BODY);
+                let next = runner.send(NEXT);
+                let id = head.message_id;
+                let reader = hold_reader_at_literal(&mut runner, id);
+                runner.clock.advance(Duration::from_millis(250));
+                runner.turn_before_idle_sleep().unwrap();
+                let literal = runner.message_line(BODY);
+                runner.turn_before_idle_sleep().unwrap();
+                runner.step(Step::Type(b"\r"));
+                runner.run_for(Duration::from_millis(150));
+                assert_eq!(runner.child.written, format!("{literal}\r").as_bytes(), "{failure}");
+                assert_eq!(runner.message(BODY), head, "{failure}");
+
+                reader.execute_batch("ROLLBACK").unwrap();
+                if failure == "permanent recording error" {
+                    runner.fixture.conn.execute_batch(
+                        "CREATE TRIGGER fail_retry BEFORE UPDATE ON messages
+                         WHEN NEW.status_state='sent'
+                         BEGIN SELECT RAISE(ABORT, 'cannot record retry'); END;",
+                    ).unwrap();
+                } else {
+                    runner.fixture.conn.execute(
+                        "UPDATE messages SET preview_reserved_at='2000-01-01T00:00:00Z' WHERE message_id=?1",
+                        [id],
+                    ).unwrap();
+                }
+                let reservation = super::progress(&runner.fixture.conn, id);
+                runner.child.draw(synthetic_draft("a later draft"));
+                runner.step(Step::Prompt {
+                    key: "prompt:after-accounting-fence",
+                    literal: PROMPT,
+                });
+                runner.run_for(Duration::from_millis(500));
+                assert_eq!(runner.child.written, format!("{literal}\r").as_bytes(), "{failure}");
+                assert_eq!(runner.coordinator.staged_message_id(), None, "{failure}");
+                assert_eq!(runner.message(BODY), head, "{failure}");
+                assert_eq!(super::progress(&runner.fixture.conn, id), reservation, "{failure}");
+                runner.fixture.conn.execute_batch("DROP TRIGGER IF EXISTS fail_retry").unwrap();
+
+                runner.repaint(Paint::Empty);
+                runner.set_paint(Paint::Whole);
+                runner.run_for(Duration::from_secs(2));
+                assert_eq!(
+                    runner.child.written,
+                    format!("{literal}\r{PROMPT}\r").as_bytes(),
+                    "{failure}"
+                );
+                assert_eq!(runner.message(BODY), head, "{failure}");
+                assert_eq!(runner.message(NEXT), next, "{failure}");
+            }
+        }
+
+        #[test]
+        fn a_failed_zero_byte_release_fences_delivery_with_a_free_editor() {
+            const PROMPT: &str = "explicit input after an unwritten preview";
+            let mut runner = Runner::message_runner(Paint::Whole);
+            let head = runner.send(BODY);
+            let next = runner.send(NEXT);
+            runner.fixture.conn.execute_batch(
+                "CREATE TRIGGER fail_release BEFORE UPDATE ON messages
+                 WHEN OLD.preview_total > 0 AND NEW.preview_total = 0
+                 BEGIN SELECT RAISE(ABORT, 'cannot release preview'); END;",
+            ).unwrap();
+            runner.child.write_limit = Some(0);
+            runner.run_for(Duration::from_millis(500));
+            assert!(runner.child.written.is_empty());
+            let reservation = super::progress(&runner.fixture.conn, head.message_id);
+            assert_eq!((reservation.0, reservation.1), (1, 0));
+            assert!(reservation.2.is_some());
+            runner.fixture.conn.execute_batch("DROP TRIGGER fail_release").unwrap();
+            runner.child.write_limit = None;
+            runner.step(Step::Prompt {
+                key: "prompt:after-unwritten-preview",
+                literal: PROMPT,
+            });
+            runner.run_for(Duration::from_secs(2));
+            assert_eq!(runner.child.written, format!("{PROMPT}\r").as_bytes());
+            assert_eq!(runner.message(BODY), head);
+            assert_eq!(runner.message(NEXT), next);
+            assert_eq!(super::progress(&runner.fixture.conn, head.message_id), reservation);
         }
 
         #[test]

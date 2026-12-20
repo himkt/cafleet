@@ -251,6 +251,7 @@ mod tests {
 
     const RESERVED: &str = "2026-12-19T12:00:00+00:00";
     const WRITTEN: &str = "2026-12-19T12:00:01+00:00";
+    const COMPLETED: &str = "2026-12-19T12:00:02+00:00";
 
     fn counters(conn: &Connection, id: i64) -> (i64, i64, Option<String>) {
         conn.query_row(
@@ -319,24 +320,84 @@ mod tests {
         tx.commit().unwrap();
 
         reservation.written = 1;
-        conn.commit_hook(Some(|| true)).unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+        conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let reader = Connection::open(conn.path().unwrap()).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        assert_eq!(counters(&reader, id), (2, 1, Some(RESERVED.into())));
         let tx = conn.transaction_with_behavior(Immediate).unwrap();
-        reservation.complete(&tx, WRITTEN).unwrap();
-        assert!(tx.commit().is_err());
+        reservation.complete(&tx, COMPLETED).unwrap();
+        let updated = get_message(&tx, id).unwrap();
+        assert_eq!(updated.status, MessageStatus::Sent);
+        assert_eq!(updated.status_timestamp, COMPLETED);
+        let error = tx.execute_batch("COMMIT").unwrap_err();
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        assert!(!tx.is_autocommit());
+        tx.rollback().unwrap();
+        assert!(conn.is_autocommit());
+        reader.execute_batch("ROLLBACK").unwrap();
         let url = format!("sqlite:///{}", conn.path().unwrap());
         drop(conn);
 
         let conn = crate::db::connect(&url).unwrap();
         assert_eq!(get_message(&conn, id).unwrap(), head);
         assert_eq!(counters(&conn, id), (2, 1, Some(RESERVED.into())));
-        assert_eq!(retire_preview(&conn, recipient).unwrap(), Some(id));
-        assert_eq!(retire_preview(&conn, recipient).unwrap(), None);
+        assert_eq!(retire_preview(&conn, recipient, None).unwrap(), Some(id));
+        assert_eq!(retire_preview(&conn, recipient, None).unwrap(), None);
         head.status = MessageStatus::Uncertain;
         head.status_timestamp = RESERVED.into();
         assert_eq!(get_message(&conn, id).unwrap(), head);
         assert_eq!(counters(&conn, id), (0, 0, None));
         assert_eq!(counters(&conn, next.message_id), (0, 0, None));
         assert_eq!(oldest_queued_message(&conn, recipient).unwrap(), Some(next));
+    }
+
+    #[test]
+    fn retiring_a_preview_uses_the_attempt_time_for_matching_live_evidence() {
+        for (name, evidence_recipient, evidence_message, total, written, reserved_at, expected) in [
+            ("exact reservation", 0, 0, 2, 1, RESERVED, WRITTEN),
+            ("different recipient", 1, 0, 2, 1, RESERVED, RESERVED),
+            ("different message", 0, 1, 2, 1, RESERVED, RESERVED),
+            ("different part count", 0, 0, 3, 1, RESERVED, RESERVED),
+            ("different progress", 0, 0, 2, 0, RESERVED, RESERVED),
+            ("different reservation time", 0, 0, 2, 1, COMPLETED, RESERVED),
+        ] {
+            let mut conn = initialized_memory_conn();
+            let (mut head, reservation) = enqueue(&mut conn);
+            let recipient = reservation.recipient;
+            let id = head.message_id;
+            let next = send_message(&mut conn, recipient, recipient, "next").unwrap();
+            let tx = conn.transaction_with_behavior(Immediate).unwrap();
+            reservation.reserve(&tx, RESERVED).unwrap();
+            reservation.complete(&tx, WRITTEN).unwrap();
+            let evidence = PreviewAttempt {
+                reservation: PreviewReservation {
+                    recipient: recipient + evidence_recipient,
+                    message_id: id + evidence_message,
+                    total,
+                    written,
+                },
+                reserved_at: reserved_at.into(),
+                attempted_at: WRITTEN.into(),
+            };
+            assert_eq!(
+                retire_preview(&tx, recipient, Some(&evidence)).unwrap(),
+                Some(id),
+                "{name}"
+            );
+            tx.commit().unwrap();
+            head.status = MessageStatus::Uncertain;
+            head.status_timestamp = expected.into();
+            assert_eq!(get_message(&conn, id).unwrap(), head, "{name}");
+            assert_eq!(counters(&conn, id), (0, 0, None), "{name}");
+            assert_eq!(oldest_queued_message(&conn, recipient).unwrap(), Some(next), "{name}");
+        }
     }
 
     #[test]

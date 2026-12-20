@@ -1040,6 +1040,79 @@ exit 23"#,
     }
 
     #[test]
+    fn director_reconciles_a_complete_paste_without_resubmitting_the_manual_enter() {
+        with_delivery(|fixture, director| {
+            let first = fixture.send("first");
+            let next = fixture.send("next");
+            let literal = fixture.literal(&first);
+            let frame = format!("\x1b[200~{literal}\x1b[201~");
+            let mode: String = fixture
+                .conn
+                .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(mode, "delete");
+            let reader = Rc::new(Connection::open(fixture.conn.path().unwrap()).unwrap());
+            reader.busy_timeout(Duration::ZERO).unwrap();
+            let locked = reader.clone();
+            let id = first.message_id;
+            let reservation = move |conn: &Connection| {
+                conn.query_row(
+                    "SELECT preview_total,preview_written,preview_reserved_at FROM messages WHERE message_id=?1",
+                    [id],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<String>>(2)?)),
+                )
+                .unwrap()
+            };
+            fixture.io.pty.max_write = 40;
+            let captured = fixture.clock.clone();
+            fixture.io.pty.after_next_write = Some(Box::new(move || {
+                locked.execute_batch("BEGIN").unwrap();
+                let (total, written, stamp) = reservation(&locked);
+                assert_eq!((total, written), (1, 0));
+                assert!(stamp.is_some());
+                captured.advance(Duration::from_millis(10));
+            }));
+
+            fixture.step(director, Some(""), 0).unwrap();
+            let completed_at = fixture.clock.wall_stamp();
+            assert_eq!(fixture.io.pty.written, frame.as_bytes());
+            assert_eq!(fixture.read(&first), first);
+            let reserved = reservation(&reader);
+            assert_eq!(reservation(&fixture.conn), reserved);
+            assert_ne!(reserved.2.as_deref(), Some(completed_at.as_str()));
+
+            fixture.step(director, Some(&literal), 40).unwrap();
+            fixture.io.terminal.chunks.push_back(b"\r".to_vec());
+            fixture.step(director, None, 50).unwrap();
+            let submitted = format!("{frame}\r");
+            assert_eq!(fixture.io.pty.written, submitted.as_bytes());
+            fixture.step(director, Some(&literal), 150).unwrap();
+            assert_eq!(fixture.io.pty.written, submitted.as_bytes());
+            assert_eq!(fixture.read(&first), first);
+            assert_eq!(fixture.read(&next), next);
+            assert_eq!(reservation(&fixture.conn), reserved);
+
+            reader.execute_batch("ROLLBACK").unwrap();
+            fixture.step(director, None, 250).unwrap();
+            let mut sent = first;
+            sent.status = Sent;
+            sent.status_timestamp = completed_at;
+            assert_eq!(fixture.read(&sent), sent);
+            assert_eq!(reservation(&fixture.conn), (0, 0, None));
+            assert_eq!(fixture.io.pty.written, submitted.as_bytes());
+            fixture.step(director, Some(&literal), 50).unwrap();
+            assert_eq!(fixture.io.pty.written, submitted.as_bytes());
+            fixture.step(director, Some(""), 50).unwrap();
+            let successor = fixture.literal(&next);
+            assert_eq!(
+                fixture.io.pty.written,
+                format!("{submitted}\x1b[200~{successor}\x1b[201~").as_bytes()
+            );
+            assert_eq!(fixture.read(&next).status, Sent);
+        });
+    }
+
+    #[test]
     fn director_closes_an_interrupted_paste_before_forwarding_late_manual_input() {
         use crate::broker::MessageStatus::Uncertain;
         use std::cell::Cell;
