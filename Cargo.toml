@@ -5,7 +5,7 @@ resolver = "3"
 
 [package]
 name = "cafleet"
-version = "0.40.0"
+version = "0.40.1"
 edition = "2024"
 
 [lints.rust]
