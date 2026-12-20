@@ -1,7 +1,7 @@
 # Group Doctor Output for Terminal Readers
 
-**Status**: Approved
-**Progress**: 0/4 tasks complete
+**Status**: In Progress
+**Progress**: 3/4 tasks complete
 **Last Updated**: 2026-12-20
 
 ## Overview
@@ -85,15 +85,15 @@ Gather the full report once using the existing read-only checks, discovery order
 
 ### Step 1: Select the report presentation
 
-- [ ] In `src/cli/setup.rs`, select JSON first for `--json`, otherwise select grouped or flat text through the stdout terminal boundary. Resolve the color policy only for grouped text. Pass the resulting presentation into the formatter while retaining the existing command writer and error path. <!-- completed: -->
+- [x] In `src/cli/setup.rs`, select JSON first for `--json`, otherwise select grouped or flat text through the stdout terminal boundary. Resolve the color policy only for grouped text. Pass the resulting presentation into the formatter while retaining the existing command writer and error path. <!-- completed: 2026-12-20T20:50 -->
 
 ### Step 2: Render terminal groups
 
-- [ ] Carry presentation groups from check construction into the gathered report, reusing the existing environment, session, and per-backend collection boundaries. Use these boundaries for headings and the same ordered checks for JSON, flat text and error detection. Render the terminal rows with the specified padding, detail encoding, and optional label color. <!-- completed: -->
+- [x] Carry presentation groups from check construction into the gathered report, reusing the existing environment, session, and per-backend collection boundaries. Use these boundaries for headings and the same ordered checks for JSON, flat text and error detection. Render the terminal rows with the specified padding, detail encoding, and optional label color. <!-- completed: 2026-12-20T20:50 -->
 
 ### Step 3: Verify command output
 
-- [ ] Extend the existing doctor coverage in `src/cli/setup.rs`. Keep the redirected-text and JSON assertions, including ordering, escaping, and the warning and error exit paths. Exercise terminal stdout through the existing doctor subprocess fixture and repository PTY support. Cover the omission of an empty Sessions section, session rows preceding backend rows when present, and the exact visible layout with inline guidance. Check that automatic color and its plain-text cases yield the expected bytes, including when `--json` targets a terminal. Run `mise //:test doctor` and `mise //:lint`. <!-- completed: -->
+- [x] Extend the existing doctor coverage in `src/cli/setup.rs`. Keep the redirected-text and JSON assertions, including ordering, escaping, and the warning and error exit paths. Exercise terminal stdout through the existing doctor subprocess fixture and repository PTY support. Cover the omission of an empty Sessions section, session rows preceding backend rows when present, and the exact visible layout with inline guidance. Check that automatic color and its plain-text cases yield the expected bytes, including when `--json` targets a terminal. Run `mise //:test doctor` and `mise //:lint`. <!-- completed: 2026-12-20T20:50 -->
 
 ### Step 4: Document the output contract
 

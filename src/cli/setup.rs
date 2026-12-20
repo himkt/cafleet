@@ -30,6 +30,7 @@ use clap::Args;
 use jiff::Timestamp;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -118,6 +119,15 @@ impl CheckStatus {
             Self::Error => "error",
         }
     }
+
+    fn terminal_label(self) -> (&'static str, u8) {
+        match self {
+            Self::Ok => ("OK", 32),
+            Self::Info => ("INFO", 36),
+            Self::Warn => ("WARN", 33),
+            Self::Error => ("ERROR", 31),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -189,20 +199,33 @@ struct DoctorInputs<'a> {
 }
 
 struct Report {
+    environment: Vec<Check>,
+    sessions: Vec<Check>,
+    backends: Vec<BackendReport>,
+}
+
+struct BackendReport {
+    agent: CodingAgent,
     checks: Vec<Check>,
 }
 
 impl Report {
-    fn has_errors(&self) -> bool {
-        self.checks
+    fn checks(&self) -> impl Iterator<Item = &Check> {
+        self.environment
             .iter()
+            .chain(&self.sessions)
+            .chain(self.backends.iter().flat_map(|backend| &backend.checks))
+    }
+
+    fn has_errors(&self) -> bool {
+        self.checks()
             .any(|check| check.status == CheckStatus::Error)
     }
 }
 
-#[derive(Clone, Copy)]
-enum Mode {
-    Text,
+enum Presentation {
+    Flat,
+    Terminal { color: bool },
     Json,
 }
 
@@ -220,13 +243,26 @@ fn doctor_with(
         settings,
         probe: &SystemProbe,
     });
-    let mode = if args.json { Mode::Json } else { Mode::Text };
-    crate::cli::write_output(&render(&report, mode))?;
+    let presentation = if args.json {
+        Presentation::Json
+    } else if cafleet_terminal::attached::is_terminal(&std::io::stdout()) {
+        Presentation::Terminal {
+            color: terminal_color(),
+        }
+    } else {
+        Presentation::Flat
+    };
+    crate::cli::write_output(&render(&report, presentation))?;
     if report.has_errors() {
         Err(CafleetError::App("doctor found errors".into()))
     } else {
         Ok(())
     }
+}
+
+fn terminal_color() -> bool {
+    std::env::var("TERM").is_ok_and(|term| !term.is_empty() && term != "dumb")
+        && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
 }
 
 /// The `fleet create` verification without `--pane`, as doctor reports it.
@@ -290,9 +326,9 @@ fn read_caller_pane(
 fn gather(inputs: &DoctorInputs<'_>) -> Report {
     let backends = resolve_backends(inputs.probe);
     std::thread::scope(|scope| {
-        let mut checks = multiplexer_rows((inputs.caller)());
+        let mut environment = multiplexer_rows((inputs.caller)());
         let (database_check, runs, directors) = database(inputs.settings);
-        checks.push(database_check);
+        environment.push(database_check);
         let probes: Vec<_> = runs
             .into_iter()
             .map(|run| {
@@ -302,7 +338,8 @@ fn gather(inputs: &DoctorInputs<'_>) -> Report {
                 })
             })
             .collect();
-        let agents = agent_checks(&backends);
+        let backends = agent_checks(&backends);
+        let mut sessions = Vec::new();
         let now = Timestamp::now();
         let database_url = inputs
             .settings
@@ -310,14 +347,14 @@ fn gather(inputs: &DoctorInputs<'_>) -> Report {
             .then_some(inputs.settings.database_url.as_str());
         for probe in probes {
             let (run, probe) = probe.join().expect("a member probe thread completes");
-            checks.push(member_runtime_check(
+            sessions.push(member_runtime_check(
                 run.member_id,
                 &run,
                 &probe,
                 now,
                 database_url,
             ));
-            checks.push(member_geometry_check(run.member_id, &run, &probe));
+            sessions.push(member_geometry_check(run.member_id, &run, &probe));
             if let Some(message) = probe.message_delivery() {
                 let delivery = Delivery::new(
                     message,
@@ -325,7 +362,7 @@ fn gather(inputs: &DoctorInputs<'_>) -> Report {
                     inputs.settings,
                     &run.database_identity_json,
                 );
-                checks.push(Check::new(
+                sessions.push(Check::new(
                     format!("member.{}.delivery", run.member_id),
                     CheckStatus::Warn,
                     delivery.detail("reason"),
@@ -333,19 +370,23 @@ fn gather(inputs: &DoctorInputs<'_>) -> Report {
             }
         }
         for director in directors {
-            checks.extend(director.checks(Timestamp::now, inputs.settings));
+            sessions.extend(director.checks(Timestamp::now, inputs.settings));
         }
-        checks.extend(agents);
-        Report { checks }
+        Report {
+            environment,
+            sessions,
+            backends,
+        }
     })
 }
 
-fn render(report: &Report, mode: Mode) -> String {
-    match mode {
-        Mode::Json => serde_json::to_string(&report.checks).expect("doctor checks serialize"),
-        Mode::Text => report
-            .checks
-            .iter()
+fn render(report: &Report, presentation: Presentation) -> String {
+    match presentation {
+        Presentation::Json => serde_json::to_string(&report.checks().collect::<Vec<_>>())
+            .expect("doctor checks serialize"),
+        Presentation::Terminal { color } => render_terminal(report, color),
+        Presentation::Flat => report
+            .checks()
             .map(|check| {
                 format!(
                     "{} {}: {}",
@@ -356,6 +397,44 @@ fn render(report: &Report, mode: Mode) -> String {
             })
             .collect::<Vec<_>>()
             .join("\n"),
+    }
+}
+
+fn render_terminal(report: &Report, color: bool) -> String {
+    let mut output = String::from("Environment");
+    append_terminal_checks(&mut output, &report.environment, "  ", color);
+    if !report.sessions.is_empty() {
+        output.push_str("\n\nSessions");
+        append_terminal_checks(&mut output, &report.sessions, "  ", color);
+    }
+    output.push_str("\n\nBackends");
+    let mut separator = "\n";
+    for backend in &report.backends {
+        write!(output, "{separator}  {}", backend.agent.name()).expect("write to String");
+        append_terminal_checks(&mut output, &backend.checks, "    ", color);
+        separator = "\n\n";
+    }
+    output
+}
+
+fn append_terminal_checks(output: &mut String, checks: &[Check], indent: &str, color: bool) {
+    for check in checks {
+        let (label, sgr) = check.status.terminal_label();
+        let padding = 5 - label.len();
+        write!(output, "\n{indent}").expect("write to String");
+        if color {
+            write!(output, "\x1b[{sgr}m{label}\x1b[0m").expect("write to String");
+        } else {
+            output.push_str(label);
+        }
+        write!(
+            output,
+            "{:padding$}  {}: {}",
+            "",
+            check.name,
+            escape(&check.detail)
+        )
+        .expect("write to String");
     }
 }
 
@@ -1022,15 +1101,20 @@ fn installation_check(
     }
 }
 
-fn agent_checks(backends: &[Backend]) -> Vec<Check> {
+fn agent_checks(backends: &[Backend]) -> Vec<BackendReport> {
     std::thread::scope(|scope| {
         let probes: Vec<_> = backends
             .iter()
-            .map(|backend| scope.spawn(move || backend_checks(backend)))
+            .map(|backend| {
+                scope.spawn(move || BackendReport {
+                    agent: backend.agent,
+                    checks: backend_checks(backend),
+                })
+            })
             .collect();
         probes
             .into_iter()
-            .flat_map(|probe| probe.join().expect("backend checks complete"))
+            .map(|probe| probe.join().expect("backend checks complete"))
             .collect()
     })
 }
