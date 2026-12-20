@@ -16,7 +16,7 @@ Develop changes through reviewed designs and the bundled CAFleet workflows, runn
 
 Broker queries return typed records; CLI presenters construct wire output. Shared diagnosis validates database identity and schema. Keep durable storage separate from synchronous notification, runner-owned preview retries, input ownership and multiplexer I/O. Required state fails at its read boundary. Preserve process pipe draining, owned-child cleanup, pane ownership compensation and layout cleanup.
 
-Follow the [test placement rule](https://github.com/himkt/cafleet/blob/main/.claude/rules/code-quality.md#test-placement) when adding unit tests or choosing a runner harness.
+Select tests that expose distinct material failures or supply required conformance evidence. Follow the [test placement rule](https://github.com/himkt/cafleet/blob/main/.claude/rules/code-quality.md#test-placement) when adding tests or choosing a runner harness.
 
 Use `cafleet-terminal` for terminal modeling and I/O. Keep child identity, process-group supervision and scheduling in CAFleet. Independent outer-terminal fixture operations live inline in the runner tests. Use dev-dependency features and item-scoped Clippy expectations for those operations.
 
@@ -123,6 +123,10 @@ Install the candidate build through `mise //:install`. Run the probe on tmux and
 
 Run `mise //:test` to validate the files in `assets/conformance/screens/` against [SPEC Detection conformance](https://github.com/himkt/cafleet/blob/main/SPEC.md#93-detection-conformance). The inline tests validate every capture, including uncited screens, and derive required citation subjects independently from the backend behavior. Keep synthetic cases inline. Test Director registration with a live editor independently of replay.
 
+For every `unsubmitted_literal` fixture, replay the screen, extract the composer text and compare it with `expected_literal`, including the operation prefix.
+
+Use representative runtime scenarios to check [submission proof](https://github.com/himkt/cafleet/blob/main/SPEC.md#submission-proof). A draft that persists after the submit key keeps verification pending until the deadline. Check that the runner then records `uncertain` with cause `submit_unconfirmed` at stage `submitted` without sending a second submit key. As a positive control, verify that consistent observations of an empty editor confirm submission before the deadline.
+
 Run `mise //:build` with the recordings present and inspect its dependency inputs, generated embed tables and release binary for recording data. Repeat the release build in a disposable checkout with the screen tree absent and a clean output directory. Record the binary sizes using the same toolchain and flags.
 
 ### Native screen recording
@@ -174,7 +178,7 @@ Run each submission probe separately for every bundled backend on both tmux and 
 | Message write boundaries | Zero bytes leave the message `queued`, a short or uncertain write yields `uncertain`, and a complete write becomes `sent` before Enter. Finish a known open paste frame before forwarding human input. |
 | Codex messages at 1007 and 1037 bytes | Check each numbered part and its framing, verify exact reassembly and confirm the next message arrives. |
 
-Unit coverage replays each unsubmitted-literal fixture through post-submit verification and obtains `submit_unconfirmed`, and exercises interaction stops, close-stage failures, schema constraints and projection/recovery actions. Measurements establish submitted native input separately from model consumption, permission decisions and command completion.
+Unit tests also exercise interaction stops, close-stage failures, schema constraints, projection and recovery. Measurements establish submitted native input separately from model consumption, permission decisions and command completion.
 
 Live acceptance records carry the source/installed CAFleet version, native CLI version, native configuration/mode, matched rule and answer IDs, request identity/token, receipt/stage, multiplexer, terminal size, cwd and metadata evidence. They include a permitted operation, an ordinary command failure after allow, an actual permission refusal, an approval that blocks the model, both supported answer routes and observed continuation. The exercised cases cover stale tokens/epochs/events, same/different operation keys, a second answer for an already answered episode, partial writes/lost replies, redraw, fragmented ANSI/UTF-8, primary/alternate screens, resize, title-only prompts, question/trust/update screens, transcript quotes, identical requests, concurrent human/output/input, slow display, database locks, event-channel pressure, startup compensation, runner hard kill and deletion. Unavailable native modes or unobserved cases remain explicit coverage limits and cannot pass the required release gate.
 

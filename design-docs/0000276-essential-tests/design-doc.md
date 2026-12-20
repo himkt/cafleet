@@ -1,7 +1,7 @@
 # Reduce the Rust suite to essential behavior checks
 
-**Status**: Approved
-**Progress**: 0/10 tasks complete
+**Status**: In Progress
+**Progress**: 2/10 tasks complete
 **Last Updated**: 2026-12-20
 
 ## Overview
@@ -132,8 +132,8 @@ Keep full §9.3 extraction and comparison for every `unsubmitted_literal` at `co
 
 ### Step 1: Establish the baseline and freeze obligations
 
-- [ ] Repeat the inventory and both test modes. Resolve appendix anchors, investigate the baseline failures and record the required transfers before deletion. <!-- completed: -->
-- [ ] Extend Test placement in `.claude/rules/code-quality.md` with the distinct-failure criterion and removal of superseded cases and fixtures. Update `docs/docs/contributing.md` to distinguish full fixture comparison from representative runtime submission checks. <!-- completed: -->
+- [x] Repeat the inventory and both test modes. Resolve appendix anchors, investigate the baseline failures and record the required transfers before deletion. <!-- completed: 2026-12-20T16:42 -->
+- [x] Extend Test placement in `.claude/rules/code-quality.md` with the distinct-failure criterion and removal of superseded cases and fixtures. Update `docs/docs/contributing.md` to distinguish full fixture comparison from representative runtime submission checks. <!-- completed: 2026-12-20T16:42 -->
 
 ### Step 2: Transfer assertions and remove whole families
 
