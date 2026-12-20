@@ -419,15 +419,20 @@ fn auto_ask_permission(lines: &ScreenLines<'_>) -> Option<NativeMatch> {
     lines.form(Bounds { screen: ScreenSelector::Either, start, end, max_rows: 24, cursor: CursorRule::Inside }, |region| {
         let text = region.text();
         region.line(start)?;
-        let auto_mode = region.line(native_pattern!(r"^ │ Ask rule [^\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]")).is_some()
+        let gutter_ask = region.line(native_pattern!(r"^ │ Ask rule [^\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]")).is_some()
             && region.line(native_pattern!(r"^ /permissions to let auto mode decide[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$")).is_some();
-        let request = if auto_mode {
+        let request = if gutter_ask {
             native_pattern!(r"(?m)^╌{3,}\n(?P<operation> [^\n]+(?:\n [^\n]+)*)\n╌{3,}$")
         } else {
             native_pattern!(concat!(
                 r"(?m)^╌{3,}\n(?P<operation> [^\n]+(?:\n [^\n]+)*)\n╌{3,}\n",
-                r"(?:[\s&&[^\n]]*\n)* Rule Bash from user settings says to ask\.[\s&&[^\n]]*\n",
-                r" /permissions to update rules[\s&&[^\n]]*\n",
+                r"(?:[\s&&[^\n]]*\n)* (?:",
+                r"Rule Bash(?:\([^\s()][^()\n]*\))? from user settings (?:",
+                r"says to ask\.[\s&&[^\n]]*\n /permissions to update rules|",
+                r"overrides auto mode\.[\s&&[^\n]]*\n /permissions to let auto mode decide)|",
+                r"Ask rule Bash\([^\s()][^()\n]*\) overrides auto mode for this command\.[\s&&[^\n]]*\n",
+                r" /permissions to let auto mode decide",
+                r")[\s&&[^\n]]*\n",
                 r"(?:[\s&&[^\n]]*\n)* Do you want to proceed\?[\s&&[^\n]]*\n",
                 r" [❯ ] 1\. Yes[\s&&[^\n]]*\n",
                 r" [❯ ] 2\. No[\s&&[^\n]]*\n",
@@ -441,7 +446,7 @@ fn auto_ask_permission(lines: &ScreenLines<'_>) -> Option<NativeMatch> {
         let focus = region.line(native_pattern!(r"^ ❯ [1-9]\. "))?.focus(FocusStyle::Independent);
         let allow = region.line(native_pattern!(r"^ [❯ ] 1\. (?P<label>Yes)[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$"))?.choice("allow-once")?;
         let deny = region.line(native_pattern!(r"^ [❯ ] 2\. (?P<label>No)[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$"))?.choice("deny-once")?;
-        if !auto_mode && !(allow.line..=deny.line).contains(&focus.line) {
+        if !gutter_ask && !(allow.line..=deny.line).contains(&focus.line) {
             return None;
         }
         let mut found = NativeMatch::new("claude-auto-ask-permission", 100, ObservationKind::Interaction(InteractionClass::PermissionRequest), region);

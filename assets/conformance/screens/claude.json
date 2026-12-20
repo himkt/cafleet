@@ -6,6 +6,8 @@
       "claude-2.1.337-read-accept-edits-herdr-232"
     ],
     "rule/claude-auto-ask-permission": [
+      "claude-2.1.337-bash-auto-ask-pattern-tmux-130",
+      "claude-2.1.325-bash-auto-ask-pattern-tmux-130",
       "claude-2.1.337-bash-user-ask-rule-tmux-130"
     ],
     "notification/member": [
@@ -57,11 +59,15 @@
       "claude-2.1.322-bash-deny-pre-stage-tmux-120-1"
     ],
     "answer/claude-auto-ask-allow-digit": [
+      "claude-2.1.337-bash-auto-ask-pattern-tmux-130",
+      "claude-2.1.325-bash-auto-ask-pattern-tmux-130",
       "claude-2.1.337-bash-user-ask-rule-tmux-130",
       "claude-2.1.302-auto-ask-permission-1",
       "claude-2.1.322-ask-allow-pre-stage-tmux-120-1"
     ],
     "answer/claude-auto-ask-deny-digit": [
+      "claude-2.1.337-bash-auto-ask-pattern-tmux-130",
+      "claude-2.1.325-bash-auto-ask-pattern-tmux-130",
       "claude-2.1.337-bash-user-ask-rule-tmux-130",
       "claude-2.1.302-auto-ask-hiding-refusal-notice-1",
       "claude-2.1.302-auto-verbose-refusal-above-form-1",
@@ -4708,6 +4714,516 @@
             "focused_choice_id": null
           },
           "claude-bash-auto-tip-deny-digit": {
+            "focused_choice_id": null
+          }
+        }
+      }
+    },
+    "claude-2.1.337-bash-auto-ask-pattern-tmux-130": {
+      "native_version": "2.1.337",
+      "rows": 46,
+      "cols": 130,
+      "alternate_screen": true,
+      "screen_seq": 1,
+      "cursor_row": 41,
+      "cursor_col": 1,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        " Bash command",
+        " Write a synthetic verification marker in the disposable probe directory",
+        "",
+        "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+        " /usr/bin/touch CF275_ALLOW.executed",
+        "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+        "",
+        " Rule Bash(/usr/bin/touch CF275_*) from user settings overrides auto mode.",
+        " /permissions to let auto mode decide",
+        "",
+        " Do you want to proceed?",
+        " ❯ 1. Yes",
+        "   2. No",
+        "",
+        " Esc to cancel · Tab to amend",
+        ""
+      ],
+      "masked_rows": [
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 14,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 15,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 45,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 29,
+          "start_col": 0,
+          "end_col": 130,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 153
+          }
+        },
+        {
+          "row": 30,
+          "start_col": 1,
+          "end_col": 13,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 153
+          },
+          "bold": true
+        },
+        {
+          "row": 31,
+          "start_col": 1,
+          "end_col": 72,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 33,
+          "start_col": 0,
+          "end_col": 130,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 239
+          }
+        },
+        {
+          "row": 35,
+          "start_col": 0,
+          "end_col": 130,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 239
+          }
+        },
+        {
+          "row": 37,
+          "start_col": 6,
+          "end_col": 34,
+          "faint": false,
+          "foreground": null,
+          "bold": true
+        },
+        {
+          "row": 38,
+          "start_col": 1,
+          "end_col": 37,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 41,
+          "start_col": 1,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 153
+          }
+        },
+        {
+          "row": 41,
+          "start_col": 3,
+          "end_col": 6,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 41,
+          "start_col": 6,
+          "end_col": 9,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 153
+          }
+        },
+        {
+          "row": 42,
+          "start_col": 3,
+          "end_col": 6,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 44,
+          "start_col": 1,
+          "end_col": 29,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "permission_request",
+          "rule_id": "claude-auto-ask-permission",
+          "match_evidence": "complete",
+          "operation": "/usr/bin/touch CF275_ALLOW.executed",
+          "choices": [
+            "Yes",
+            "No"
+          ],
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "permission_request",
+          "rule_id": "claude-auto-ask-permission",
+          "match_evidence": "complete",
+          "operation": "/usr/bin/touch CF275_ALLOW.executed",
+          "choices": [
+            "Yes",
+            "No"
+          ],
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {
+          "claude-auto-ask-allow-digit": {
+            "focused_choice_id": null
+          },
+          "claude-auto-ask-deny-digit": {
+            "focused_choice_id": null
+          }
+        }
+      }
+    },
+    "claude-2.1.325-bash-auto-ask-pattern-tmux-130": {
+      "native_version": "2.1.325",
+      "rows": 46,
+      "cols": 130,
+      "alternate_screen": true,
+      "screen_seq": 1,
+      "cursor_row": 27,
+      "cursor_col": 1,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        " Bash command",
+        " Write a synthetic verification marker in the disposable probe directory",
+        "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+        " /usr/bin/touch CF275_ALLOW.executed",
+        "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+        " Ask rule Bash(/usr/bin/touch CF275_*) overrides auto mode for this command.",
+        " /permissions to let auto mode decide",
+        "",
+        " Do you want to proceed?",
+        " ❯ 1. Yes",
+        "   2. No",
+        "",
+        " Esc to cancel · Tab to amend",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        ""
+      ],
+      "masked_rows": [
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 14,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 15,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 45,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 17,
+          "start_col": 0,
+          "end_col": 130,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 153
+          }
+        },
+        {
+          "row": 18,
+          "start_col": 1,
+          "end_col": 13,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 153
+          },
+          "bold": true
+        },
+        {
+          "row": 19,
+          "start_col": 1,
+          "end_col": 72,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 20,
+          "start_col": 0,
+          "end_col": 130,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 239
+          }
+        },
+        {
+          "row": 22,
+          "start_col": 0,
+          "end_col": 130,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 239
+          }
+        },
+        {
+          "row": 23,
+          "start_col": 10,
+          "end_col": 38,
+          "faint": false,
+          "foreground": null,
+          "bold": true
+        },
+        {
+          "row": 24,
+          "start_col": 1,
+          "end_col": 37,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 27,
+          "start_col": 1,
+          "end_col": 2,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 153
+          }
+        },
+        {
+          "row": 27,
+          "start_col": 3,
+          "end_col": 6,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 27,
+          "start_col": 6,
+          "end_col": 9,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 153
+          }
+        },
+        {
+          "row": 28,
+          "start_col": 3,
+          "end_col": 6,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        },
+        {
+          "row": 30,
+          "start_col": 1,
+          "end_col": 29,
+          "faint": false,
+          "foreground": {
+            "kind": "indexed",
+            "index": 246
+          }
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "permission_request",
+          "rule_id": "claude-auto-ask-permission",
+          "match_evidence": "complete",
+          "operation": "/usr/bin/touch CF275_ALLOW.executed",
+          "choices": [
+            "Yes",
+            "No"
+          ],
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "permission_request",
+          "rule_id": "claude-auto-ask-permission",
+          "match_evidence": "complete",
+          "operation": "/usr/bin/touch CF275_ALLOW.executed",
+          "choices": [
+            "Yes",
+            "No"
+          ],
+          "verified_noninteraction": false,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {
+          "claude-auto-ask-allow-digit": {
+            "focused_choice_id": null
+          },
+          "claude-auto-ask-deny-digit": {
             "focused_choice_id": null
           }
         }

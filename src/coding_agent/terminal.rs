@@ -3935,8 +3935,45 @@ mod tests {
 
         #[test]
         fn the_native_user_ask_rule_binds_only_single_request_digits() {
+            for (fixture, region) in [
+                (FIXTURE, (30, 45)),
+                ("claude-2.1.337-bash-auto-ask-pattern-tmux-130", (30, 45)),
+                ("claude-2.1.325-bash-auto-ask-pattern-tmux-130", (18, 31)),
+            ] {
+                assert_single_request_digits(
+                    replay_captured_value(bundled_fixture_value(fixture)),
+                    region,
+                );
+            }
+        }
+
+        #[test]
+        fn bash_ask_explanations_bind_only_single_request_digits() {
+            for (rule, hint) in [
+                (
+                    " Rule Bash from user settings overrides auto mode.",
+                    " /permissions to let auto mode decide",
+                ),
+                (
+                    " Rule Bash(/usr/bin/touch CF275_*) from user settings says to ask.",
+                    " /permissions to update rules",
+                ),
+            ] {
+                let screen = replay_fixture_value(
+                    bundled_fixture_value(FIXTURE),
+                    |lines| {
+                        lines[37] = rule.to_owned();
+                        lines[38] = hint.to_owned();
+                    },
+                    true,
+                    None,
+                );
+                assert_single_request_digits(screen, (30, 45));
+            }
+        }
+
+        fn assert_single_request_digits(screen: ScreenSnapshot, expected_region: (u16, u16)) {
             let detector = Detector::new(CodingAgent::Claude, Some("2.1.337"));
-            let screen = replay_captured_value(bundled_fixture_value(FIXTURE));
             let observed = detector.observe(&screen).unwrap();
             assert_eq!(observed.rule_id, RULE);
             assert_eq!(observed.match_evidence, MatchEvidence::Complete);
@@ -3952,7 +3989,7 @@ mod tests {
             let region = observed
                 .matched_region
                 .expect("the bounded native Bash form");
-            assert_eq!((region.top, region.bottom), (30, 45));
+            assert_eq!((region.top, region.bottom), expected_region);
 
             let plans = detector.answer_plans(RULE);
             assert_eq!(plans.len(), 2);
@@ -4006,12 +4043,38 @@ mod tests {
                     &[(37, " Rule Bash from project settings says to ask.")][..],
                 ),
                 (
+                    "empty Bash pattern",
+                    &[(37, " Rule Bash() from user settings says to ask.")][..],
+                ),
+                (
+                    "unclosed Bash pattern",
+                    &[(37, " Rule Bash(touch * from user settings says to ask.")][..],
+                ),
+                (
+                    "incomplete override explanation",
+                    &[
+                        (37, " Ask rule Bash(touch *) overrides auto mode for this"),
+                        (38, " /permissions to let auto mode decide"),
+                    ][..],
+                ),
+                (
                     "wrong rule action",
                     &[(37, " Rule Bash from user settings says to deny.")][..],
                 ),
                 (
                     "mixed auto mode hint",
                     &[(38, " /permissions to let auto mode decide")][..],
+                ),
+                (
+                    "auto mode override with default hint",
+                    &[(37, " Rule Bash from user settings overrides auto mode.")][..],
+                ),
+                (
+                    "other tool overriding auto mode",
+                    &[
+                        (37, " Rule Read from user settings overrides auto mode."),
+                        (38, " /permissions to let auto mode decide"),
+                    ][..],
                 ),
                 (
                     "mixed auto mode rule",

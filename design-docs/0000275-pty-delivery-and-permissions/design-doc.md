@@ -1,8 +1,8 @@
 # Deliver multipart PTY notifications and verify native permission requests
 
-**Status**: In Progress
-**Progress**: 9/10 tasks complete
-**Last Updated**: 2026-12-19
+**Status**: Complete
+**Progress**: 10/10 tasks complete
+**Last Updated**: 2026-12-20
 
 ## Overview
 
@@ -19,7 +19,7 @@ In [#750](https://github.com/himkt/cafleet/issues/750), Claude Code displayed a 
 - [x] On both recipient roles each rendered notification fits the live editor and contains at most 512 Unicode scalars. Concatenating the numbered payloads reproduces the entire display text. One message ID retrieves the exact original.
 - [x] The macOS reproduction and injected short writes deliver exact framed bytes, one guarded submission per complete part and then the queued follow-up. Interrupted delivery never replays an accepted prefix or automatically submits a partial write.
 - [x] A stable supported permission form opens one actionable interaction on each multiplexer. Redraws preserve identity, a repeat after closure gets a new identity, and ambiguous forms admit zero automatic answer bytes.
-- [ ] A held Director inbox leaves a live request independently inspectable. Separate allow and deny runs establish the native tool result, operation-specific effect, closure and resumption of queued input for each supported form. Missing live evidence remains open.
+- [x] A held Director inbox leaves a live request independently inspectable. Separate allow and deny runs establish the native tool result, operation-specific effect, closure and resumption of queued input for each supported form.
 
 ---
 
@@ -130,7 +130,7 @@ The 30-second recovery rule is a recipient procedure. A simulation using a store
 
 - [x] Add native screens and rule and answer citations to `assets/conformance/screens/<backend>.json`. Add failing inline Rust tests at each affected checkpoint, repair it and replay positive and adversarial sequences. <!-- completed: 2026-12-19T23:25 -->
 - [x] Hold the Director editor behind a multipart message while a permission request opens. Verify durable inspection before delivery, ordered notification after clearance, rejection of stale actions and resumed Member input. <!-- completed: 2026-12-19T23:19 -->
-- [ ] Run the live matrix below with the candidate. Repeat #749 and confirm actual native receipt of each part and the follow-up on both recipient paths. <!-- completed: -->
+- [x] Run the live matrix below with the candidate. Repeat #749 and confirm actual native receipt of each part and the follow-up on both recipient paths. <!-- completed: 2026-12-20T09:21 -->
 
 #### Permission checks on 2026-12-19
 
@@ -172,12 +172,25 @@ Keep the §9.3 plan validators and citations for each explicit `submission/promp
 
 ### Live matrix
 
-COMMENT(verifier): Test gap. Repeated requests, supported rewrap, standalone compact requests and OpenCode cross-rule resize in both directions have live evidence in .evidence.md. Codex wrapped denial verifies the specific abort, file absence, closure, queued input and stale rejection. Its native cancellation summary abbreviates the command. The remaining unproduced Claude forms are listed in .evidence.md.
-
 Follow the [backend acceptance procedure](../../docs/docs/contributing.md#extend-a-coding-agent-backend) in disposable fleets. Exercise every supported permission form at normal and narrow widths, wrapped and during resize, independently on tmux and on herdr split and zoomed panes. Include a below-limit manual case. Start with Claude Code's default configuration, Codex `on-request` with `workspace-write` and no daemon, and OpenCode Mini `cafleet-ask` with `opencode-go/gpt-6-luna`.
 
 For each backend, form and placement record date, build, native and multiplexer versions, policy, dimensions, receipt, rendering, rule, run, episode, event and message IDs, inspection capability and outcome. Exercise allow and deny on separate requests with fresh disposable targets. Record the native tool result for the specific request and the operation-specific effect, then confirm closure and delivery of a queued follow-up. For Bash, require native execution and the expected file for allow, and explicit native refusal of the request and file absence for deny. Keep design 274's Codex deny result unverified until native refusal is observed in a candidate run. Record an unproduced prompt or unavailable environment as unverified with its last confirmed checkpoint.
 
+#### Claude Code follow-up on 2026-12-20
+
+With a Claude Code 2.1.337 Director and a disposable Member, the initial auto-mode Bash probes showed the menu while the event table stayed empty for 15 seconds. The Member showed a rule explanation without a vertical gutter. Replaying the captured text returned `unmatched-screen`. Matching the explanation and its adjacent hint as a pair restored the opening. Both single-request digits bind to the boxed operation. Mixed hints, empty or unclosed patterns and incomplete explanations fail the replay checks.
+
+| Member version and mode | Reproduction | Observed rule | Allow / deny |
+|---|---|---|---|
+| 2.1.325 default | Run a disposable marker script by absolute path. The client shows `This command requires approval`. | `claude-bash-permission` | 1 / 4 |
+| 2.1.325 auto | Set the user ask rule to `Bash(/usr/bin/touch CF275_*)`. The explanation starts with `Ask rule`. | `claude-auto-ask-permission` | 1 / 2 |
+| 2.1.337 auto | Ask for `Bash` or the same command pattern. Both explanations end in `overrides auto mode.` | `claude-auto-ask-permission` | 1 / 2 |
+| 2.1.337 default | Ask for the command pattern. The explanation ends in `says to ask.` | `claude-auto-ask-permission` | 1 / 2 |
+| 2.1.337 default | Set `permissions.disableAutoMode` to `disable`. | `claude-bash-permission-no-tip` | 1 / 3 |
+| 2.1.337 auto | Read a sentinel in the disposable home outside the working directory on the first such request. | `claude-read-outside-permission` | 4 / 3 |
+
+The macOS release build with SHA-256 prefix `f543fc2050e4` passed 48 runs. Each configuration passed separate allow and deny runs at 130×46 on tmux 3.8 and 232×43 on zoomed herdr 0.9.5. For each observed rule on each Member version, resize runs covered allow at 130→90 columns on tmux, deny at 232→112 on zoomed herdr and both decisions at 115→103 on a herdr split. Each retained run 1, episode 1, interaction 1, event 1 and inbox message 1. Inspection offered tested decisions. Allow created the expected marker or returned the read sentinel. Deny returned a refusal and withheld the effect. Event 2 closed the request, the queued follow-up reached the loopback provider and the stale answer failed. The workspace suite passed 1,442 CLI tests, 42 terminal tests and 3 doctests with 13 ignored.
+
 #### Coverage limits
 
-The installed Claude release consistently showed the auto-tip Bash form under the default policy. The rule from user settings produced the two-choice variant. Separate live pairs remain unverified for the explicit approval sentence, the auto-mode ask wording, the no-tip menu and the distinct outside-working-directories menu. The external read exercised the Read file form. The Codex patch attempt produced no separate approval menu. The verified Codex permission contract covers exec approval.
+The Claude Code runs cover the native wording for the indicated Member versions. The older vertical-gutter Ask rendering has recorded-screen coverage. The Codex patch attempt produced no separate approval menu. The verified Codex permission contract covers exec approval.
