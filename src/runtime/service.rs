@@ -4540,6 +4540,67 @@ mod tests {
         }
 
         #[test]
+        fn failed_accounting_rollback_discards_the_active_connection_and_fences_the_pty() {
+            use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+            use std::sync::Arc;
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            let mut runner = Runner::message_runner(Paint::Whole);
+            let head = runner.send(BODY);
+            let next = runner.send(NEXT);
+            let reader = hold_reader_at_literal(&mut runner, head.message_id);
+            let denied = Arc::new(AtomicBool::new(false));
+            let saw_rollback = Arc::clone(&denied);
+            runner
+                .fixture
+                .conn
+                .authorizer(Some(move |context: AuthContext<'_>| match context.action {
+                    AuthAction::Transaction {
+                        operation: TransactionOperation::Rollback,
+                    } => {
+                        saw_rollback.store(true, Ordering::SeqCst);
+                        Authorization::Deny
+                    }
+                    _ => Authorization::Allow,
+                }))
+                .unwrap();
+            runner.clock.advance(Duration::from_millis(250));
+            runner.turn_before_idle_sleep().unwrap();
+
+            assert!(denied.load(Ordering::SeqCst));
+            let literal = runner.message_line(BODY);
+            assert_eq!(runner.child.written, literal.as_bytes());
+            let reserved = super::progress(&reader, head.message_id);
+            assert_eq!(
+                super::progress(&runner.fixture.conn, head.message_id),
+                reserved
+            );
+            assert_eq!(runner.message(BODY), head);
+            assert!(runner.fixture.conn.is_autocommit());
+
+            reader.execute_batch("ROLLBACK").unwrap();
+            runner
+                .fixture
+                .conn
+                .execute_batch("BEGIN IMMEDIATE; ROLLBACK")
+                .unwrap();
+            assert!(runner.fixture.conn.is_autocommit());
+            runner.run_for(Duration::from_millis(500));
+            assert_eq!(runner.child.written, literal.as_bytes());
+
+            runner.step(Step::Type(b"\r"));
+            runner.run_for(Duration::from_millis(500));
+            assert_eq!(runner.child.written, format!("{literal}\r").as_bytes());
+            assert_eq!(runner.coordinator.staged_message_id(), None);
+            assert_eq!(runner.message(BODY), head);
+            assert_eq!(
+                super::progress(&runner.fixture.conn, head.message_id),
+                reserved
+            );
+            assert_eq!(runner.message(NEXT), next);
+        }
+
+        #[test]
         fn member_retries_accounting_on_regular_ticks_and_keeps_the_original_completion_time() {
             use std::sync::Arc;
             use std::sync::atomic::{AtomicUsize, Ordering};
