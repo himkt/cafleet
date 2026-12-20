@@ -8,13 +8,13 @@ Load relevant skills through the executing backend's supported loader. Assigned 
 
 ## Project: CAFleet
 
-CAFleet multiplexes coding-agent sessions and coordinates them through durable point-to-point messages. The Rust package at the repository root builds the unified CLI with clap, rusqlite and an embedded SQL schema. The binary embeds its data files from `assets/`; the documentation site retains its own Node/pnpm toolchain.
+CAFleet multiplexes coding-agent sessions and coordinates them through durable point-to-point messages. The CLI build at the repository root embeds the database schema from `SPEC.md` and data files from `assets/`. The documentation site has its own build process.
 
 ## Commands
 
 Follow the [command rule](.claude/rules/commands.md) for project tasks and validation.
 
-## Rust test selection
+## Test selection
 
 Before adding a test or table row, identify the observable failure it would catch and check which existing tests already cover it. Add a case only for a distinct material failure or evidence required by [SPEC §9](SPEC.md#9-testing-strategy). If existing checks already cover the change, leave the suite as it is.
 
