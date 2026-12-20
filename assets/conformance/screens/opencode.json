@@ -1,6 +1,22 @@
 {
   "backend": "opencode",
   "citations": {
+    "notification/member": [
+      "opencode-2.4.5-notification-member-tmux-380-1",
+      "opencode-2.4.5-notification-member-tmux-381-1",
+      "opencode-2.4.5-notification-member-tmux-381-2",
+      "opencode-2.4.5-notification-member-herdr-380-1",
+      "opencode-2.4.5-notification-member-herdr-381-1",
+      "opencode-2.4.5-notification-member-herdr-381-2"
+    ],
+    "notification/director": [
+      "opencode-2.4.5-notification-director-tmux-380-1",
+      "opencode-2.4.5-notification-director-tmux-381-1",
+      "opencode-2.4.5-notification-director-tmux-381-2",
+      "opencode-2.4.5-notification-director-herdr-380-1",
+      "opencode-2.4.5-notification-director-herdr-381-1",
+      "opencode-2.4.5-notification-director-herdr-381-2"
+    ],
     "rule/opencode-reject-reason": [
       "opencode-2.1.4-deny-pre-stage-3",
       "opencode-2.1.4-narrow-deny-pre-stage-3-057-1",
@@ -252,6 +268,4807 @@
     ]
   },
   "screens": {
+    "opencode-2.4.5-notification-director-tmux-380-1": {
+      "native_version": "2.4.5",
+      "notification_evidence": {
+        "role": "director",
+        "multiplexer": "tmux",
+        "kind": "single",
+        "literal": "[cafleet #1 from #2] resume your work if something was running | body: CF275_DIRECTOR_380_abcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefg_END"
+      },
+      "rows": 46,
+      "cols": 129,
+      "alternate_screen": false,
+      "screen_seq": 3067,
+      "cursor_row": 43,
+      "cursor_col": 61,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "Build · CF275 · 34ms",
+        "",
+        "┃ [cafleet #1 from #2] resume your work if something was running | body:",
+        "┃ CF275_DIRECTOR_380_abcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefg",
+        "┃ hiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdef",
+        "┃ ghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefg_END",
+        "",
+        "Build · CF275 · 2 (0%) · OpenCode Go · $0.00 · ctrl+p menu"
+      ],
+      "masked_rows": [
+        {
+          "row": 0,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 4,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 7,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 9,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 11,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 13,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 15,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 16,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 17,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 19,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 21,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 23,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 24,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 25,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 26,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 28,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 30,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 32,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 33,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 34,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 36,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 38,
+          "start_col": 0,
+          "end_col": 5,
+          "foreground": {
+            "kind": "indexed",
+            "index": 15
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 38,
+          "start_col": 5,
+          "end_col": 20,
+          "foreground": {
+            "kind": "indexed",
+            "index": 8
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 40,
+          "start_col": 0,
+          "end_col": 1,
+          "foreground": {
+            "kind": "rgb",
+            "r": 118,
+            "g": 153,
+            "b": 254
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 40,
+          "start_col": 1,
+          "end_col": 72,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 41,
+          "start_col": 0,
+          "end_col": 1,
+          "foreground": {
+            "kind": "rgb",
+            "r": 118,
+            "g": 153,
+            "b": 254
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 41,
+          "start_col": 1,
+          "end_col": 127,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 0,
+          "end_col": 1,
+          "foreground": {
+            "kind": "rgb",
+            "r": 118,
+            "g": 153,
+            "b": 254
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 1,
+          "end_col": 127,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 43,
+          "start_col": 0,
+          "end_col": 1,
+          "foreground": {
+            "kind": "rgb",
+            "r": 118,
+            "g": 153,
+            "b": 254
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 43,
+          "start_col": 1,
+          "end_col": 61,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 45,
+          "start_col": 0,
+          "end_col": 5,
+          "foreground": {
+            "kind": "rgb",
+            "r": 118,
+            "g": 153,
+            "b": 254
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 45,
+          "start_col": 5,
+          "end_col": 8,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 45,
+          "start_col": 8,
+          "end_col": 13,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 45,
+          "start_col": 13,
+          "end_col": 47,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 45,
+          "start_col": 47,
+          "end_col": 53,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 45,
+          "start_col": 53,
+          "end_col": 58,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "[cafleet #1 from #2] resume your work if something was running | body:",
+                {
+                  "break": true
+                },
+                "CF275_DIRECTOR_380_abcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefg",
+                {
+                  "break": true
+                },
+                "hiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdef",
+                {
+                  "break": true
+                },
+                "ghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefg_END"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      }
+    },
+    "opencode-2.4.5-notification-director-tmux-381-1": {
+      "native_version": "2.4.5",
+      "notification_evidence": {
+        "role": "director",
+        "multiplexer": "tmux",
+        "kind": "part",
+        "literal": "[cafleet #2 from #2] resume your work if something was running | part: CF275_DIRECTOR_381_abcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcde [1/2]"
+      },
+      "rows": 46,
+      "cols": 129,
+      "alternate_screen": false,
+      "screen_seq": 3030,
+      "cursor_row": 43,
+      "cursor_col": 61,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "Build · CF275 · 38ms",
+        "",
+        "┃ [cafleet #2 from #2] resume your work if something was running | part:",
+        "┃ CF275_DIRECTOR_381_abcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefg",
+        "┃ hiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdef",
+        "┃ ghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcde [1/2]",
+        "",
+        "Build · CF275 · 2 (0%) · OpenCode Go · $0.00 · ctrl+p menu"
+      ],
+      "masked_rows": [
+        {
+          "row": 0,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 4,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 7,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 14,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 15,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 16,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 17,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 19,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 21,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 23,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 24,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 25,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 27,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 29,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 31,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 32,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 33,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 34,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 36,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 38,
+          "start_col": 0,
+          "end_col": 5,
+          "foreground": {
+            "kind": "indexed",
+            "index": 15
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 38,
+          "start_col": 5,
+          "end_col": 20,
+          "foreground": {
+            "kind": "indexed",
+            "index": 8
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 40,
+          "start_col": 0,
+          "end_col": 1,
+          "foreground": {
+            "kind": "rgb",
+            "r": 118,
+            "g": 153,
+            "b": 254
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 40,
+          "start_col": 1,
+          "end_col": 72,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 41,
+          "start_col": 0,
+          "end_col": 1,
+          "foreground": {
+            "kind": "rgb",
+            "r": 118,
+            "g": 153,
+            "b": 254
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 41,
+          "start_col": 1,
+          "end_col": 127,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 0,
+          "end_col": 1,
+          "foreground": {
+            "kind": "rgb",
+            "r": 118,
+            "g": 153,
+            "b": 254
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 1,
+          "end_col": 127,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 43,
+          "start_col": 0,
+          "end_col": 1,
+          "foreground": {
+            "kind": "rgb",
+            "r": 118,
+            "g": 153,
+            "b": 254
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 43,
+          "start_col": 1,
+          "end_col": 61,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 45,
+          "start_col": 0,
+          "end_col": 5,
+          "foreground": {
+            "kind": "rgb",
+            "r": 118,
+            "g": 153,
+            "b": 254
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 45,
+          "start_col": 5,
+          "end_col": 8,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 45,
+          "start_col": 8,
+          "end_col": 13,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 45,
+          "start_col": 13,
+          "end_col": 47,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 45,
+          "start_col": 47,
+          "end_col": 53,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 45,
+          "start_col": 53,
+          "end_col": 58,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "[cafleet #2 from #2] resume your work if something was running | part:",
+                {
+                  "break": true
+                },
+                "CF275_DIRECTOR_381_abcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefg",
+                {
+                  "break": true
+                },
+                "hiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdef",
+                {
+                  "break": true
+                },
+                "ghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcde [1/2]"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      }
+    },
+    "opencode-2.4.5-notification-director-tmux-381-2": {
+      "native_version": "2.4.5",
+      "notification_evidence": {
+        "role": "director",
+        "multiplexer": "tmux",
+        "kind": "part",
+        "literal": "[cafleet #2 from #2] resume your work if something was running | part: fgh_END [2/2]"
+      },
+      "rows": 46,
+      "cols": 129,
+      "alternate_screen": false,
+      "screen_seq": 2957,
+      "cursor_row": 43,
+      "cursor_col": 86,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "Build · CF275 · 51ms",
+        "",
+        "┃ [cafleet #2 from #2] resume your work if something was running | part: fgh_END [2/2]",
+        "",
+        "Build · CF275 · 2 (0%) · OpenCode Go · $0.00 · ctrl+p menu"
+      ],
+      "masked_rows": [
+        {
+          "row": 0,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 4,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 9,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 11,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 13,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 15,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 17,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 18,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 19,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 21,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 23,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 25,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 26,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 27,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 28,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 30,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 32,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 34,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 35,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 36,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 37,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 39,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 41,
+          "start_col": 0,
+          "end_col": 5,
+          "foreground": {
+            "kind": "indexed",
+            "index": 15
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 41,
+          "start_col": 5,
+          "end_col": 20,
+          "foreground": {
+            "kind": "indexed",
+            "index": 8
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 43,
+          "start_col": 0,
+          "end_col": 1,
+          "foreground": {
+            "kind": "rgb",
+            "r": 118,
+            "g": 153,
+            "b": 254
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 43,
+          "start_col": 1,
+          "end_col": 86,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 45,
+          "start_col": 0,
+          "end_col": 5,
+          "foreground": {
+            "kind": "rgb",
+            "r": 118,
+            "g": 153,
+            "b": 254
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 45,
+          "start_col": 5,
+          "end_col": 8,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 45,
+          "start_col": 8,
+          "end_col": 13,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 45,
+          "start_col": 13,
+          "end_col": 47,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 45,
+          "start_col": 47,
+          "end_col": 53,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 45,
+          "start_col": 53,
+          "end_col": 58,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "[cafleet #2 from #2] resume your work if something was running | part: fgh_END [2/2]"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      }
+    },
+    "opencode-2.4.5-notification-member-tmux-380-1": {
+      "native_version": "2.4.5",
+      "notification_evidence": {
+        "role": "member",
+        "multiplexer": "tmux",
+        "kind": "single",
+        "literal": "[cafleet #5 from #1] resume your work if something was running | body: CF275_MEMBER_380_abcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghi_END"
+      },
+      "rows": 46,
+      "cols": 130,
+      "alternate_screen": false,
+      "screen_seq": 3103,
+      "cursor_row": 43,
+      "cursor_col": 59,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "cafleet-ask · CF275 · 35ms",
+        "",
+        "┃ [cafleet #5 from #1] resume your work if something was running | body:",
+        "┃ CF275_MEMBER_380_abcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghia",
+        "┃ bcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghia",
+        "┃ bcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghi_END",
+        "",
+        "cafleet-ask · CF275 · 2 (0%) · OpenCode Go · $0.00 · ctrl+p menu"
+      ],
+      "masked_rows": [
+        {
+          "row": 0,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 4,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 7,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 9,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 11,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 13,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 15,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 16,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 17,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 19,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 21,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 23,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 24,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 25,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 26,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 28,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 30,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 32,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 33,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 34,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 36,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 38,
+          "start_col": 0,
+          "end_col": 11,
+          "foreground": {
+            "kind": "indexed",
+            "index": 15
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 38,
+          "start_col": 11,
+          "end_col": 26,
+          "foreground": {
+            "kind": "indexed",
+            "index": 8
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 40,
+          "start_col": 0,
+          "end_col": 1,
+          "foreground": {
+            "kind": "rgb",
+            "r": 239,
+            "g": 108,
+            "b": 108
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 40,
+          "start_col": 1,
+          "end_col": 72,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 41,
+          "start_col": 0,
+          "end_col": 1,
+          "foreground": {
+            "kind": "rgb",
+            "r": 239,
+            "g": 108,
+            "b": 108
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 41,
+          "start_col": 1,
+          "end_col": 128,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 0,
+          "end_col": 1,
+          "foreground": {
+            "kind": "rgb",
+            "r": 239,
+            "g": 108,
+            "b": 108
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 1,
+          "end_col": 128,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 43,
+          "start_col": 0,
+          "end_col": 1,
+          "foreground": {
+            "kind": "rgb",
+            "r": 239,
+            "g": 108,
+            "b": 108
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 43,
+          "start_col": 1,
+          "end_col": 59,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 45,
+          "start_col": 0,
+          "end_col": 11,
+          "foreground": {
+            "kind": "rgb",
+            "r": 239,
+            "g": 108,
+            "b": 108
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 45,
+          "start_col": 11,
+          "end_col": 14,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 45,
+          "start_col": 14,
+          "end_col": 19,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 45,
+          "start_col": 19,
+          "end_col": 53,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 45,
+          "start_col": 53,
+          "end_col": 59,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 45,
+          "start_col": 59,
+          "end_col": 64,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "[cafleet #5 from #1] resume your work if something was running | body:",
+                {
+                  "break": true
+                },
+                "CF275_MEMBER_380_abcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghia",
+                {
+                  "break": true
+                },
+                "bcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghia",
+                {
+                  "break": true
+                },
+                "bcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghi_END"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      }
+    },
+    "opencode-2.4.5-notification-member-tmux-381-1": {
+      "native_version": "2.4.5",
+      "notification_evidence": {
+        "role": "member",
+        "multiplexer": "tmux",
+        "kind": "part",
+        "literal": "[cafleet #6 from #1] resume your work if something was running | part: CF275_MEMBER_381_abcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefg [1/2]"
+      },
+      "rows": 46,
+      "cols": 130,
+      "alternate_screen": false,
+      "screen_seq": 3064,
+      "cursor_row": 43,
+      "cursor_col": 59,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "cafleet-ask · CF275 · 35ms",
+        "",
+        "┃ [cafleet #6 from #1] resume your work if something was running | part:",
+        "┃ CF275_MEMBER_381_abcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghia",
+        "┃ bcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghia",
+        "┃ bcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefg [1/2]",
+        "",
+        "cafleet-ask · CF275 · 2 (0%) · OpenCode Go · $0.00 · ctrl+p menu"
+      ],
+      "masked_rows": [
+        {
+          "row": 0,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 4,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 7,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 14,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 15,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 16,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 17,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 19,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 21,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 23,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 24,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 25,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 27,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 29,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 31,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 32,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 33,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 34,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 36,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 38,
+          "start_col": 0,
+          "end_col": 11,
+          "foreground": {
+            "kind": "indexed",
+            "index": 15
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 38,
+          "start_col": 11,
+          "end_col": 26,
+          "foreground": {
+            "kind": "indexed",
+            "index": 8
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 40,
+          "start_col": 0,
+          "end_col": 1,
+          "foreground": {
+            "kind": "rgb",
+            "r": 239,
+            "g": 108,
+            "b": 108
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 40,
+          "start_col": 1,
+          "end_col": 72,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 41,
+          "start_col": 0,
+          "end_col": 1,
+          "foreground": {
+            "kind": "rgb",
+            "r": 239,
+            "g": 108,
+            "b": 108
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 41,
+          "start_col": 1,
+          "end_col": 128,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 0,
+          "end_col": 1,
+          "foreground": {
+            "kind": "rgb",
+            "r": 239,
+            "g": 108,
+            "b": 108
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 1,
+          "end_col": 128,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 43,
+          "start_col": 0,
+          "end_col": 1,
+          "foreground": {
+            "kind": "rgb",
+            "r": 239,
+            "g": 108,
+            "b": 108
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 43,
+          "start_col": 1,
+          "end_col": 59,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 45,
+          "start_col": 0,
+          "end_col": 11,
+          "foreground": {
+            "kind": "rgb",
+            "r": 239,
+            "g": 108,
+            "b": 108
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 45,
+          "start_col": 11,
+          "end_col": 14,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 45,
+          "start_col": 14,
+          "end_col": 19,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 45,
+          "start_col": 19,
+          "end_col": 53,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 45,
+          "start_col": 53,
+          "end_col": 59,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 45,
+          "start_col": 59,
+          "end_col": 64,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "[cafleet #6 from #1] resume your work if something was running | part:",
+                {
+                  "break": true
+                },
+                "CF275_MEMBER_381_abcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghia",
+                {
+                  "break": true
+                },
+                "bcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghia",
+                {
+                  "break": true
+                },
+                "bcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefg [1/2]"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      }
+    },
+    "opencode-2.4.5-notification-member-tmux-381-2": {
+      "native_version": "2.4.5",
+      "notification_evidence": {
+        "role": "member",
+        "multiplexer": "tmux",
+        "kind": "part",
+        "literal": "[cafleet #6 from #1] resume your work if something was running | part: hia_END [2/2]"
+      },
+      "rows": 46,
+      "cols": 130,
+      "alternate_screen": false,
+      "screen_seq": 2993,
+      "cursor_row": 43,
+      "cursor_col": 86,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "cafleet-ask · CF275 · 36ms",
+        "",
+        "┃ [cafleet #6 from #1] resume your work if something was running | part: hia_END [2/2]",
+        "",
+        "cafleet-ask · CF275 · 2 (0%) · OpenCode Go · $0.00 · ctrl+p menu"
+      ],
+      "masked_rows": [
+        {
+          "row": 0,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 4,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 9,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 11,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 13,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 15,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 17,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 18,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 19,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 21,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 23,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 25,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 26,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 27,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 28,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 30,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 32,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 34,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 35,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 36,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 37,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 39,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 41,
+          "start_col": 0,
+          "end_col": 11,
+          "foreground": {
+            "kind": "indexed",
+            "index": 15
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 41,
+          "start_col": 11,
+          "end_col": 26,
+          "foreground": {
+            "kind": "indexed",
+            "index": 8
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 43,
+          "start_col": 0,
+          "end_col": 1,
+          "foreground": {
+            "kind": "rgb",
+            "r": 239,
+            "g": 108,
+            "b": 108
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 43,
+          "start_col": 1,
+          "end_col": 86,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 45,
+          "start_col": 0,
+          "end_col": 11,
+          "foreground": {
+            "kind": "rgb",
+            "r": 239,
+            "g": 108,
+            "b": 108
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 45,
+          "start_col": 11,
+          "end_col": 14,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 45,
+          "start_col": 14,
+          "end_col": 19,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 45,
+          "start_col": 19,
+          "end_col": 53,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 45,
+          "start_col": 53,
+          "end_col": 59,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 45,
+          "start_col": 59,
+          "end_col": 64,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "[cafleet #6 from #1] resume your work if something was running | part: hia_END [2/2]"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      }
+    },
+    "opencode-2.4.5-notification-director-herdr-380-1": {
+      "native_version": "2.4.5",
+      "notification_evidence": {
+        "role": "director",
+        "multiplexer": "herdr",
+        "kind": "single",
+        "literal": "[cafleet #1 from #2] resume your work if something was running | body: CF275_DIRECTOR_380_abcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefg_END"
+      },
+      "rows": 43,
+      "cols": 231,
+      "alternate_screen": null,
+      "screen_seq": 4260,
+      "cursor_row": null,
+      "cursor_col": null,
+      "multiplexer": "herdr",
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "Build · CF275 · 49ms",
+        "                                                                                                                                                                                                                                       ",
+        "┃ [cafleet #1 from #2] resume your work if something was running | body:                                                                                                                                                               ",
+        "┃ CF275_DIRECTOR_380_abcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghia  ",
+        "┃ bcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefg_END                                                                                                                                                   ",
+        "                                                                                                                                                                                                                                       ",
+        "Build · CF275 · 2 (0%) · OpenCode Go · $0.00 · ctrl+p menu                                                                                                                                                                             "
+      ],
+      "masked_rows": [
+        {
+          "row": 0,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 4,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 11,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 14,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 16,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 18,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 20,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 22,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 24,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 25,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 26,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 28,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 30,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 32,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 34,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 36,
+          "start_col": 0,
+          "end_col": 5,
+          "foreground": {
+            "kind": "indexed",
+            "index": 231
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 36,
+          "start_col": 5,
+          "end_col": 20,
+          "foreground": {
+            "kind": "indexed",
+            "index": 244
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 37,
+          "start_col": 0,
+          "end_col": 231,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 38,
+          "start_col": 0,
+          "end_col": 1,
+          "foreground": {
+            "kind": "rgb",
+            "r": 118,
+            "g": 153,
+            "b": 254
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 38,
+          "start_col": 1,
+          "end_col": 231,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 39,
+          "start_col": 0,
+          "end_col": 1,
+          "foreground": {
+            "kind": "rgb",
+            "r": 118,
+            "g": 153,
+            "b": 254
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 39,
+          "start_col": 1,
+          "end_col": 231,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 40,
+          "start_col": 0,
+          "end_col": 1,
+          "foreground": {
+            "kind": "rgb",
+            "r": 118,
+            "g": 153,
+            "b": 254
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 40,
+          "start_col": 1,
+          "end_col": 231,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 41,
+          "start_col": 0,
+          "end_col": 231,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 0,
+          "end_col": 5,
+          "foreground": {
+            "kind": "rgb",
+            "r": 118,
+            "g": 153,
+            "b": 254
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 5,
+          "end_col": 8,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 8,
+          "end_col": 13,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 13,
+          "end_col": 47,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 47,
+          "end_col": 53,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 53,
+          "end_col": 58,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 58,
+          "end_col": 231,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "[cafleet #1 from #2] resume your work if something was running | body:",
+                {
+                  "break": true
+                },
+                "CF275_DIRECTOR_380_abcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghia",
+                {
+                  "break": true
+                },
+                "bcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefg_END"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      }
+    },
+    "opencode-2.4.5-notification-director-herdr-381-1": {
+      "native_version": "2.4.5",
+      "notification_evidence": {
+        "role": "director",
+        "multiplexer": "herdr",
+        "kind": "part",
+        "literal": "[cafleet #2 from #2] resume your work if something was running | part: CF275_DIRECTOR_381_abcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcde [1/2]"
+      },
+      "rows": 43,
+      "cols": 231,
+      "alternate_screen": null,
+      "screen_seq": 4522,
+      "cursor_row": null,
+      "cursor_col": null,
+      "multiplexer": "herdr",
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "Build · CF275 · 34ms",
+        "                                                                                                                                                                                                                                       ",
+        "┃ [cafleet #2 from #2] resume your work if something was running | part:                                                                                                                                                               ",
+        "┃ CF275_DIRECTOR_381_abcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghia  ",
+        "┃ bcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcde [1/2]                                                                                                                                                   ",
+        "                                                                                                                                                                                                                                       ",
+        "Build · CF275 · 2 (0%) · OpenCode Go · $0.00 · ctrl+p menu                                                                                                                                                                             "
+      ],
+      "masked_rows": [
+        {
+          "row": 0,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 4,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 14,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 16,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 17,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 18,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 20,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 22,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 24,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 26,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 28,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 30,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 31,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 32,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 34,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 36,
+          "start_col": 0,
+          "end_col": 5,
+          "foreground": {
+            "kind": "indexed",
+            "index": 231
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 36,
+          "start_col": 5,
+          "end_col": 20,
+          "foreground": {
+            "kind": "indexed",
+            "index": 244
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 37,
+          "start_col": 0,
+          "end_col": 231,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 38,
+          "start_col": 0,
+          "end_col": 1,
+          "foreground": {
+            "kind": "rgb",
+            "r": 118,
+            "g": 153,
+            "b": 254
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 38,
+          "start_col": 1,
+          "end_col": 231,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 39,
+          "start_col": 0,
+          "end_col": 1,
+          "foreground": {
+            "kind": "rgb",
+            "r": 118,
+            "g": 153,
+            "b": 254
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 39,
+          "start_col": 1,
+          "end_col": 231,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 40,
+          "start_col": 0,
+          "end_col": 1,
+          "foreground": {
+            "kind": "rgb",
+            "r": 118,
+            "g": 153,
+            "b": 254
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 40,
+          "start_col": 1,
+          "end_col": 231,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 41,
+          "start_col": 0,
+          "end_col": 231,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 0,
+          "end_col": 5,
+          "foreground": {
+            "kind": "rgb",
+            "r": 118,
+            "g": 153,
+            "b": 254
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 5,
+          "end_col": 8,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 8,
+          "end_col": 13,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 13,
+          "end_col": 47,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 47,
+          "end_col": 53,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 53,
+          "end_col": 58,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 58,
+          "end_col": 231,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "[cafleet #2 from #2] resume your work if something was running | part:",
+                {
+                  "break": true
+                },
+                "CF275_DIRECTOR_381_abcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghia",
+                {
+                  "break": true
+                },
+                "bcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcde [1/2]"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      }
+    },
+    "opencode-2.4.5-notification-director-herdr-381-2": {
+      "native_version": "2.4.5",
+      "notification_evidence": {
+        "role": "director",
+        "multiplexer": "herdr",
+        "kind": "part",
+        "literal": "[cafleet #2 from #2] resume your work if something was running | part: fgh_END [2/2]"
+      },
+      "rows": 43,
+      "cols": 231,
+      "alternate_screen": null,
+      "screen_seq": 3986,
+      "cursor_row": null,
+      "cursor_col": null,
+      "multiplexer": "herdr",
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "Build · CF275 · 36ms",
+        "                                                                                                                                                                                                                                       ",
+        "┃ [cafleet #2 from #2] resume your work if something was running | part: fgh_END [2/2]                                                                                                                                                 ",
+        "                                                                                                                                                                                                                                       ",
+        "Build · CF275 · 2 (0%) · OpenCode Go · $0.00 · ctrl+p menu                                                                                                                                                                             "
+      ],
+      "masked_rows": [
+        {
+          "row": 0,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 4,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 11,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 14,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 16,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 18,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 20,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 22,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 24,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 25,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 26,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 28,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 30,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 32,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 33,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 34,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 36,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 38,
+          "start_col": 0,
+          "end_col": 5,
+          "foreground": {
+            "kind": "indexed",
+            "index": 231
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 38,
+          "start_col": 5,
+          "end_col": 20,
+          "foreground": {
+            "kind": "indexed",
+            "index": 244
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 39,
+          "start_col": 0,
+          "end_col": 231,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 40,
+          "start_col": 0,
+          "end_col": 1,
+          "foreground": {
+            "kind": "rgb",
+            "r": 118,
+            "g": 153,
+            "b": 254
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 40,
+          "start_col": 1,
+          "end_col": 231,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 41,
+          "start_col": 0,
+          "end_col": 231,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 0,
+          "end_col": 5,
+          "foreground": {
+            "kind": "rgb",
+            "r": 118,
+            "g": 153,
+            "b": 254
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 5,
+          "end_col": 8,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 8,
+          "end_col": 13,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 13,
+          "end_col": 47,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 47,
+          "end_col": 53,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 53,
+          "end_col": 58,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 58,
+          "end_col": 231,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "[cafleet #2 from #2] resume your work if something was running | part: fgh_END [2/2]"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      }
+    },
+    "opencode-2.4.5-notification-member-herdr-380-1": {
+      "native_version": "2.4.5",
+      "notification_evidence": {
+        "role": "member",
+        "multiplexer": "herdr",
+        "kind": "single",
+        "literal": "[cafleet #5 from #1] resume your work if something was running | body: CF275_MEMBER_380_abcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghi_END"
+      },
+      "rows": 43,
+      "cols": 231,
+      "alternate_screen": false,
+      "screen_seq": 66346,
+      "cursor_row": 40,
+      "cursor_col": 84,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "cafleet-ask · CF275 · 34ms",
+        "                                                                                                                                                                                                                                       ",
+        "┃ [cafleet #5 from #1] resume your work if something was running | body:                                                                                                                                                               ",
+        "┃ CF275_MEMBER_380_abcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabc  ",
+        "┃ defghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghi_END                                                                                                                                                   ",
+        "                                                                                                                                                                                                                                       ",
+        "cafleet-ask · CF275 · 2 (0%) · OpenCode Go · $0.00 · ctrl+p menu                                                                                                                                                                       "
+      ],
+      "masked_rows": [
+        {
+          "row": 0,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 4,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 11,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 14,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 16,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 18,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 20,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 22,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 24,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 25,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 26,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 28,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 30,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 32,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 34,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 36,
+          "start_col": 0,
+          "end_col": 11,
+          "foreground": {
+            "kind": "indexed",
+            "index": 231
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 36,
+          "start_col": 11,
+          "end_col": 26,
+          "foreground": {
+            "kind": "indexed",
+            "index": 244
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 37,
+          "start_col": 0,
+          "end_col": 231,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 38,
+          "start_col": 0,
+          "end_col": 1,
+          "foreground": {
+            "kind": "rgb",
+            "r": 239,
+            "g": 108,
+            "b": 108
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 38,
+          "start_col": 1,
+          "end_col": 231,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 39,
+          "start_col": 0,
+          "end_col": 1,
+          "foreground": {
+            "kind": "rgb",
+            "r": 239,
+            "g": 108,
+            "b": 108
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 39,
+          "start_col": 1,
+          "end_col": 231,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 40,
+          "start_col": 0,
+          "end_col": 1,
+          "foreground": {
+            "kind": "rgb",
+            "r": 239,
+            "g": 108,
+            "b": 108
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 40,
+          "start_col": 1,
+          "end_col": 231,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 41,
+          "start_col": 0,
+          "end_col": 231,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 0,
+          "end_col": 11,
+          "foreground": {
+            "kind": "rgb",
+            "r": 239,
+            "g": 108,
+            "b": 108
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 11,
+          "end_col": 14,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 14,
+          "end_col": 19,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 19,
+          "end_col": 53,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 53,
+          "end_col": 59,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 59,
+          "end_col": 64,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 64,
+          "end_col": 231,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "[cafleet #5 from #1] resume your work if something was running | body:",
+                {
+                  "break": true
+                },
+                "CF275_MEMBER_380_abcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabc",
+                {
+                  "break": true
+                },
+                "defghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghi_END"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      }
+    },
+    "opencode-2.4.5-notification-member-herdr-381-1": {
+      "native_version": "2.4.5",
+      "notification_evidence": {
+        "role": "member",
+        "multiplexer": "herdr",
+        "kind": "part",
+        "literal": "[cafleet #6 from #1] resume your work if something was running | part: CF275_MEMBER_381_abcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefg [1/2]"
+      },
+      "rows": 43,
+      "cols": 231,
+      "alternate_screen": false,
+      "screen_seq": 73596,
+      "cursor_row": 40,
+      "cursor_col": 84,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "cafleet-ask · CF275 · 51ms",
+        "                                                                                                                                                                                                                                       ",
+        "┃ [cafleet #6 from #1] resume your work if something was running | part:                                                                                                                                                               ",
+        "┃ CF275_MEMBER_381_abcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabc  ",
+        "┃ defghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefg [1/2]                                                                                                                                                   ",
+        "                                                                                                                                                                                                                                       ",
+        "cafleet-ask · CF275 · 2 (0%) · OpenCode Go · $0.00 · ctrl+p menu                                                                                                                                                                       "
+      ],
+      "masked_rows": [
+        {
+          "row": 0,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 3,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 4,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 14,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 16,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 17,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 18,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 20,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 22,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 24,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 26,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 28,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 30,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 31,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 32,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 34,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 36,
+          "start_col": 0,
+          "end_col": 11,
+          "foreground": {
+            "kind": "indexed",
+            "index": 231
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 36,
+          "start_col": 11,
+          "end_col": 26,
+          "foreground": {
+            "kind": "indexed",
+            "index": 244
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 37,
+          "start_col": 0,
+          "end_col": 231,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 38,
+          "start_col": 0,
+          "end_col": 1,
+          "foreground": {
+            "kind": "rgb",
+            "r": 239,
+            "g": 108,
+            "b": 108
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 38,
+          "start_col": 1,
+          "end_col": 231,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 39,
+          "start_col": 0,
+          "end_col": 1,
+          "foreground": {
+            "kind": "rgb",
+            "r": 239,
+            "g": 108,
+            "b": 108
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 39,
+          "start_col": 1,
+          "end_col": 231,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 40,
+          "start_col": 0,
+          "end_col": 1,
+          "foreground": {
+            "kind": "rgb",
+            "r": 239,
+            "g": 108,
+            "b": 108
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 40,
+          "start_col": 1,
+          "end_col": 231,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 41,
+          "start_col": 0,
+          "end_col": 231,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 0,
+          "end_col": 11,
+          "foreground": {
+            "kind": "rgb",
+            "r": 239,
+            "g": 108,
+            "b": 108
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 11,
+          "end_col": 14,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 14,
+          "end_col": 19,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 19,
+          "end_col": 53,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 53,
+          "end_col": 59,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 59,
+          "end_col": 64,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 64,
+          "end_col": 231,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "[cafleet #6 from #1] resume your work if something was running | part:",
+                {
+                  "break": true
+                },
+                "CF275_MEMBER_381_abcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabc",
+                {
+                  "break": true
+                },
+                "defghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefghiabcdefg [1/2]"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      }
+    },
+    "opencode-2.4.5-notification-member-herdr-381-2": {
+      "native_version": "2.4.5",
+      "notification_evidence": {
+        "role": "member",
+        "multiplexer": "herdr",
+        "kind": "part",
+        "literal": "[cafleet #6 from #1] resume your work if something was running | part: hia_END [2/2]"
+      },
+      "rows": 43,
+      "cols": 231,
+      "alternate_screen": false,
+      "screen_seq": 78449,
+      "cursor_row": 40,
+      "cursor_col": 86,
+      "lines": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "cafleet-ask · CF275 · 33ms",
+        "                                                                                                                                                                                                                                       ",
+        "┃ [cafleet #6 from #1] resume your work if something was running | part: hia_END [2/2]                                                                                                                                                 ",
+        "                                                                                                                                                                                                                                       ",
+        "cafleet-ask · CF275 · 2 (0%) · OpenCode Go · $0.00 · ctrl+p menu                                                                                                                                                                       "
+      ],
+      "masked_rows": [
+        {
+          "row": 0,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 2,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 4,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 6,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 8,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 10,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 11,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 12,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 14,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 16,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 18,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 20,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 22,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 24,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 25,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 26,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 28,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 30,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 32,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 33,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 34,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 36,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_styles": [
+        {
+          "row": 38,
+          "start_col": 0,
+          "end_col": 11,
+          "foreground": {
+            "kind": "indexed",
+            "index": 231
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 38,
+          "start_col": 11,
+          "end_col": 26,
+          "foreground": {
+            "kind": "indexed",
+            "index": 244
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 39,
+          "start_col": 0,
+          "end_col": 231,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 40,
+          "start_col": 0,
+          "end_col": 1,
+          "foreground": {
+            "kind": "rgb",
+            "r": 239,
+            "g": 108,
+            "b": 108
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 40,
+          "start_col": 1,
+          "end_col": 231,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 41,
+          "start_col": 0,
+          "end_col": 231,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 0,
+          "end_col": 11,
+          "foreground": {
+            "kind": "rgb",
+            "r": 239,
+            "g": 108,
+            "b": 108
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 11,
+          "end_col": 14,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 14,
+          "end_col": 19,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 19,
+          "end_col": 53,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 53,
+          "end_col": 59,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 59,
+          "end_col": 64,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        },
+        {
+          "row": 42,
+          "start_col": 64,
+          "end_col": 231,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          },
+          "faint": false,
+          "bold": false,
+          "inverse": false
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_text",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": {
+          "mode_prefix": "!",
+          "segments": [
+            {
+              "kind": "text",
+              "items": [
+                "[cafleet #6 from #1] resume your work if something was running | part: hia_END [2/2]"
+              ]
+            }
+          ]
+        },
+        "answers": {}
+      }
+    },
     "opencode-2.3.2-preview-stalls-full-busy-tmux-124-1": {
       "native_version": "2.3.2",
       "rows": 50,
@@ -26492,9 +31309,9 @@
         "",
         "Build · GPT-6 Luna · 782ms",
         "",
-        "› [cafleet #2 from #1] resume your work if something was running | fetch: cafleet message show 2 --json",
         "",
-        "FETCH",
+        "",
+        "",
         "",
         "Build · GPT-6 Luna · 5.1s",
         "",
@@ -26523,7 +31340,16 @@
         "",
         ""
       ],
-      "masked_rows": [],
+      "masked_rows": [
+        {
+          "row": 9,
+          "reason": "reviewed_privacy"
+        },
+        {
+          "row": 11,
+          "reason": "reviewed_privacy"
+        }
+      ],
       "cell_styles": [
         {
           "row": 1,
@@ -26583,26 +31409,6 @@
           "foreground": {
             "kind": "indexed",
             "index": 8
-          }
-        },
-        {
-          "row": 9,
-          "start_col": 0,
-          "end_col": 103,
-          "faint": false,
-          "foreground": {
-            "kind": "indexed",
-            "index": 15
-          }
-        },
-        {
-          "row": 11,
-          "start_col": 0,
-          "end_col": 5,
-          "faint": false,
-          "foreground": {
-            "kind": "indexed",
-            "index": 255
           }
         },
         {

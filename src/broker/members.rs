@@ -571,7 +571,9 @@ mod tests {
         assert!(register_member(&mut conn, 999, "x", "assignment", &placement(None)).is_err());
         let (fleet, director) = create_fleet_fixture(&mut conn, "alpha");
         assert!(deregister_member(&mut conn, director).is_err());
-        crate::broker::fleets::delete_fleet_rows(&conn, fleet).unwrap();
+        let tx = conn.transaction().unwrap();
+        crate::broker::fleets::delete_fleet_rows(&tx, fleet).unwrap();
+        tx.commit().unwrap();
         assert!(
             register_member(&mut conn, fleet, "worker", "assignment", &placement(None)).is_err()
         );

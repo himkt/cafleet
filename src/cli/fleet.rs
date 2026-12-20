@@ -660,19 +660,23 @@ pub(crate) fn delete_fleet_with_layout_wait(
             Err(error) => return Err(member_not_ended(fleet_id, member_id, &error, &ended)),
         }
     }
-    let (deregistered_count, unplaced) = with_database_budget(conn, deadline, |conn| {
+    let (deregistered_count, retired, unplaced) = with_database_budget(conn, deadline, |conn| {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if !same_placements(&deletion_placements(&tx, settings, fleet_id)?, &remaining) {
             return Err(changed_error());
         }
         let unplaced = unplaced_member_outcomes(&tx, fleet_id)?;
-        let deregistered_count = crate::broker::fleets::delete_fleet_rows(&tx, fleet_id)?;
+        let (deregistered_count, retired) =
+            crate::broker::fleets::delete_fleet_rows(&tx, fleet_id)?;
         deadline.remaining()?;
         tx.commit()?;
-        Ok((deregistered_count, unplaced))
+        Ok((deregistered_count, retired, unplaced))
     })?;
     drop(layout);
     drop(locked);
+    if let Some(message_id) = retired {
+        eprintln!("Director message {message_id}: preview delivery uncertain after fleet deletion");
+    }
     let deregistered_count = deregistered_count + ended.len();
     ended.extend(unplaced);
     ended.sort_by_key(|member| member.member_id);

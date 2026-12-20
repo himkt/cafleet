@@ -7177,7 +7177,7 @@ impl Candidate {
 struct Active {
     sequence: i64,
     class: InteractionClass,
-    rule_id: String,
+    live_rule_id: String,
     fingerprint: SemanticFingerprint,
     evidence: Value,
 }
@@ -7241,7 +7241,7 @@ impl EpisodeTracker {
             && value.match_evidence == MatchEvidence::Complete
             && self.active.as_ref().is_some_and(|active| {
                 active.class == InteractionClass::PermissionRequest
-                    && value.continues_rule_id.as_ref() == Some(&active.rule_id)
+                    && value.continues_rule_id.as_ref() == Some(&active.live_rule_id)
             })
     }
     fn draft(
@@ -7299,7 +7299,7 @@ impl EpisodeTracker {
         self.active = Some(Active {
             sequence,
             class,
-            rule_id: value.rule_id.clone(),
+            live_rule_id: value.rule_id.clone(),
             fingerprint: value
                 .fingerprint
                 .clone()
@@ -7350,11 +7350,16 @@ impl EpisodeTracker {
                 .fingerprint
                 .as_ref()
                 .expect("validated semantic fingerprint");
-            if self
+            if let Some(active) = self
                 .active
-                .as_ref()
-                .is_some_and(|active| &active.fingerprint == fingerprint)
+                .as_mut()
+                .filter(|active| &active.fingerprint == fingerprint)
             {
+                if class == InteractionClass::PermissionRequest
+                    && value.match_evidence == MatchEvidence::Complete
+                {
+                    active.live_rule_id.clone_from(&value.rule_id);
+                }
                 self.candidate = None;
                 update.eligibility = InputEligibility::Hold(GateReason::Interaction);
             } else {
@@ -9537,10 +9542,12 @@ mod tests {
 
         #[test]
         fn claude_bash_auto_tip_persists_and_reopens_behind_a_reserved_director_message() {
-            use crate::broker::messaging::{get_message, oldest_queued_message, send_message};
-            use crate::broker::{MessageStatus, PreviewReservation};
+            use crate::broker::MessageStatus;
+            use crate::broker::messaging::{
+                PreviewReservation, get_message, oldest_queued_message, send_message,
+            };
             use crate::coding_agent::detector::test_support::{
-                CLAUDE_BASH_AUTO_TIP_RULE, bundled_screen, fixture_size, native_fixture_bytes,
+                bundled_screen, fixture_size, native_fixture_bytes,
             };
             use crate::runtime::control::PermissionInspectInput;
             use crate::runtime::input::inspection_association;
@@ -9609,7 +9616,7 @@ mod tests {
             let request = controller
                 .current_request()
                 .expect("stable live permission request");
-            assert_eq!(request.request_rule_id, CLAUDE_BASH_AUTO_TIP_RULE);
+            assert_eq!(request.request_rule_id, "claude-bash-permission-auto-tip");
             assert_eq!(request.output_seq, screen_seq);
             assert_eq!(request.answer_matches.len(), 2);
             let generation = request.request_generation;
@@ -9629,6 +9636,7 @@ mod tests {
             assert_eq!(event.kind, RuntimeEventKind::InteractionOpened);
             assert_eq!(event.interaction_id, Some(interaction.interaction_id));
             assert_eq!(event.notification_state, NotificationState::Inbox);
+            assert_eq!(event.payload_json["evidence"]["screen_seq"], screen_seq);
             let action = &event.payload_json["director_action"];
             assert_eq!(action["kind"], "review_permission_request");
             assert_eq!(
@@ -9657,6 +9665,10 @@ mod tests {
             );
             assert_eq!(notice.status, MessageStatus::Queued);
             assert!(!notice.text.contains("/usr/bin/touch"));
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&notice.text).unwrap(),
+                event.payload_json
+            );
             assert_eq!(
                 oldest_queued_message(&fixture.fixture.conn, director).unwrap(),
                 Some(head)

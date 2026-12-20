@@ -10,6 +10,7 @@ use crate::error::CafleetError;
 use crate::time::now_stamp;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
+use rusqlite::Transaction;
 use rusqlite::params;
 
 const DIRECTOR_NAME: &str = "Director";
@@ -197,25 +198,33 @@ pub(crate) fn list_fleets(conn: &Connection) -> Result<Vec<FleetSummary>, Caflee
     .map_err(crate::error::CafleetError::from)
 }
 
-pub(crate) fn delete_fleet_rows(conn: &Connection, fleet_id: i64) -> Result<usize, CafleetError> {
-    require_fleet(conn, fleet_id)?;
-    conn.execute(
+pub(crate) fn delete_fleet_rows(
+    tx: &Transaction<'_>,
+    fleet_id: i64,
+) -> Result<(usize, Option<i64>), CafleetError> {
+    let fleet = require_fleet(tx, fleet_id)?;
+    let detached = tx.execute(
         "UPDATE director_sessions SET fleet_id=NULL,observed_at=NULL,rows=NULL,columns=NULL,
          min_rows=NULL,min_columns=NULL,delivery_state=NULL,reason=NULL,message_id=NULL,
          last_uncertain_at=NULL,last_uncertain_message_id=NULL WHERE fleet_id=?1",
         [fleet_id],
     )?;
+    let retired = if detached == 1 {
+        crate::broker::retire_preview(tx, fleet.director_member_id)?
+    } else {
+        None
+    };
     let now = now_stamp();
-    conn.execute(
+    tx.execute(
         "UPDATE fleets SET deleted_at=?1 WHERE fleet_id=?2 AND deleted_at IS NULL",
         params![now, fleet_id],
     )?;
-    let deregistered_count = conn.execute(
+    let deregistered_count = tx.execute(
         "UPDATE members SET status='deregistered' WHERE fleet_id=?1 AND status='active'",
         [fleet_id],
     )?;
-    conn.execute("DELETE FROM member_placements WHERE member_id IN (SELECT member_id FROM members WHERE fleet_id=?1)", [fleet_id])?;
-    Ok(deregistered_count)
+    tx.execute("DELETE FROM member_placements WHERE member_id IN (SELECT member_id FROM members WHERE fleet_id=?1)", [fleet_id])?;
+    Ok((deregistered_count, retired))
 }
 
 #[cfg(test)]
@@ -620,7 +629,9 @@ mod tests {
         assert_eq!(rows[0].member_count, 2);
         crate::broker::members::test_support::deregister_member(&mut conn, worker).unwrap();
         assert_eq!(list_fleets(&conn).unwrap()[0].member_count, 1);
-        delete_fleet_rows(&conn, second).unwrap();
+        let tx = conn.transaction().unwrap();
+        delete_fleet_rows(&tx, second).unwrap();
+        tx.commit().unwrap();
         assert_eq!(list_fleets(&conn).unwrap().len(), 2);
         assert!(
             get_fleet(&conn, second)

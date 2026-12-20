@@ -67,9 +67,9 @@ See the [doctor checks](https://github.com/himkt/cafleet/blob/main/SPEC.md#cafle
 sqlite3 -readonly '/tmp/director-example.db' 'SELECT message_id, from_member_id, status_state, status_timestamp FROM messages WHERE to_member_id = 42 ORDER BY created_at DESC, message_id DESC LIMIT 20;'
 ```
 
-For `waiting_for_clear`, inspect the editor for the staged message. If you resized the pane, wait for chat to repaint first. Compare the full draft with the stored message and check the native transcript for prior submission. Press Enter from verified chat only when you intend to send everything in the editor.
+For `waiting_for_clear`, inspect the editor for the staged message. If you resized the pane, wait for chat to repaint first. Compare the full draft with the corresponding part of the stored message and check the native transcript for prior submission. Press Enter from verified chat only when you intend to send everything in the editor.
 
-Clearing alone keeps the slot occupied. Replacement text can still be submitted. See [Automatic submission](director.md#automatic-submission) for submission and release timing. Use a fresh PTY if the frontend supplies no usable release evidence.
+For a truncated notification, replace the draft with a request to read the original by ID and submit that request manually. Clearing alone keeps the slot occupied. See [Automatic submission](director.md#automatic-submission) for submission and release timing. Use a fresh PTY if the frontend supplies no usable release evidence.
 
 After a possible write that storage could not record, the PTY holds automatic delivery for its remaining lifetime. The row can still be `queued`. If `storage_unavailable` persists after storage recovers, record the diagnostic ID, inspect the editor and transcript, and look up the stored state before replacing the session. A replacement member has a new recipient ID. A fresh Director launch registers a new fleet. Confirm prior submission before asking the sender to resend.
 
@@ -102,12 +102,12 @@ The runner tracks [one answer per episode](https://github.com/himkt/cafleet/blob
 
 ### Deliver generated input
 
-A successful `cafleet message send` stores the message. The runner waits for earlier explicit input to clear before [automatic submission](director.md#automatic-submission). Later prompts and commands wait for the staged editor to clear.
+A successful `cafleet message send` stores the message. The runner waits for earlier explicit input to clear before [automatic submission](director.md#automatic-submission). Once delivery starts, later prompts and commands wait for the last part to clear.
 
 | Message state | Recipient action |
 |---|---|
-| `queued` | Wait until the recipient's PTY can write the message. |
-| `sent` | Read the [body or fetch notice](#pane-size). Check any retained draft before submitting or clearing it. |
+| `queued` | Delivery may be in progress. Wait for all parts or recover the original by ID. |
+| `sent` | The PTY accepted the [last part](#pane-size). Check any retained draft before submitting or clearing it. |
 | `uncertain` | Check the affected editor and transcript. The runner leaves Enter disarmed and excludes this row from future delivery attempts. |
 
 Follow [Missing replies](#missing-replies) to inspect a message by ID and resolve a missing or retained preview.
@@ -139,10 +139,15 @@ When the rendered body fits, the recipient sees a line like this one.
 [cafleet #42 from #3] resume your work if something was running | body: Review the changes
 ```
 
-If the editor or framing limit is too small, CAFleet tries a shorter notice.
+Each notification fits the editor and contains at most 512 Unicode characters (scalar values), including the header, separators next to draft text and any numbering. For a longer message or a smaller pane, CAFleet sends numbered parts under one message ID.
 
 ```text
-[cafleet #42 from #3] resume your work if something was running | fetch: cafleet message show 42 --json
+[cafleet #43 from #3] resume your work if something was running | part: Review the [1/2]
+[cafleet #43 from #3] resume your work if something was running | part:  changes [2/2]
 ```
 
-Read the tag immediately after the first ` | `. Use the message ID in the header and your usual database for `show`. This also recovers exact newlines, tabs and trailing spaces from an inline message. When neither form fits, enlarge the pane so a preview can fit. [Composer geometry](https://github.com/himkt/cafleet/blob/main/SPEC.md#composer-geometry-and-fit) describes how the visible area is measured.
+Read the tag after the first ` | `. A `body:` line is complete. For `part:` lines with the same message and sender IDs, remove the repeated prefix and the final space and number, then join the pieces in order. Preserve spaces at the cuts. The example above reads `Review the changes`.
+
+Wait for the full message before acting. If a part is missing, repeated or inconsistent, [retrieve the original](#missing-replies) by ID. If the tail stops arriving, check by ID on the next turn after 30 seconds of silence, or sooner if you need the message. Use the original for exact newlines, tabs and trailing spaces. Ignore late parts after handling the message.
+
+CAFleet sizes all parts before typing and keeps the numbering fixed once delivery begins. If the pane shrinks or the smallest part cannot fit, enlarge it to resume. [Composer geometry](https://github.com/himkt/cafleet/blob/main/SPEC.md#composer-geometry-and-fit) describes how the visible area is measured.

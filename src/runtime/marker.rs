@@ -1,3 +1,4 @@
+use super::preview::{HeadPlan, Planning};
 use super::{PtyIo, Result, ScreenSnapshot, Transport, ensure, error, io_error, nap_until};
 use crate::coding_agent::detector::NotificationText;
 use crate::coding_agent::terminal::LiteralFraming;
@@ -12,7 +13,7 @@ pub(super) fn notification_header(message_id: i64, sender_id: i64) -> String {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Activity {
+pub(super) struct Activity {
     editor: u64,
     keyboard: u64,
     pointer: u64,
@@ -21,7 +22,7 @@ struct Activity {
 }
 
 impl Activity {
-    fn read(io: &Transport) -> Self {
+    pub(super) fn read(io: &Transport) -> Self {
         Self {
             editor: io.editor_input_generation(),
             keyboard: io.human_generation(),
@@ -60,10 +61,18 @@ enum SlotPhase {
 pub(super) struct Marker {
     staged: Option<Staged>,
     fenced: bool,
+    pub(super) planning: Option<Planning>,
+    pub(super) owner: Option<MessageOwner>,
+}
+
+pub(super) struct MessageOwner {
+    pub(super) plan: HeadPlan,
+    pub(super) written: usize,
 }
 
 struct Staged {
     message_id: i64,
+    part_index: usize,
     sender_id: i64,
     framing: LiteralFraming,
     phase: SlotPhase,
@@ -123,6 +132,8 @@ impl Marker {
         Self {
             staged: None,
             fenced: false,
+            planning: None,
+            owner: None,
         }
     }
 
@@ -132,6 +143,22 @@ impl Marker {
 
     pub(super) fn busy(&self) -> bool {
         self.staged.is_some()
+    }
+
+    pub(super) fn occupied_part(&self) -> Option<(i64, usize)> {
+        self.staged
+            .as_ref()
+            .map(|slot| (slot.message_id, slot.part_index))
+    }
+
+    pub(super) fn blocks_explicit(&self) -> bool {
+        self.busy() || self.owner.is_some()
+    }
+
+    pub(super) fn lose_owner(&mut self) {
+        self.owner = None;
+        self.planning = None;
+        self.cancel();
     }
 
     pub(super) fn requires_paste(&self) -> bool {
@@ -153,6 +180,7 @@ impl Marker {
             transport,
             framing,
             SlotPhase::AwaitingEnter,
+            Some(transport.screen_seq()),
         );
     }
 
@@ -162,6 +190,7 @@ impl Marker {
         sender_id: i64,
         transport: &Transport,
         framing: LiteralFraming,
+        verified_chat: Option<u64>,
     ) {
         self.occupy(
             message_id,
@@ -171,6 +200,7 @@ impl Marker {
             SlotPhase::AwaitingClearance {
                 submit_boundary: None,
             },
+            verified_chat,
         );
     }
 
@@ -181,16 +211,21 @@ impl Marker {
         transport: &Transport,
         framing: LiteralFraming,
         phase: SlotPhase,
+        verified_chat: Option<u64>,
     ) {
         assert!(!self.busy(), "message would overlap an occupied editor");
-        let chat_proof = Arc::new(());
-        transport.verify_preview_chat(transport.screen_seq(), &chat_proof);
+        let chat_proof = verified_chat.map(|sequence| {
+            let proof = Arc::new(());
+            transport.verify_preview_chat(sequence, &proof);
+            proof
+        });
         self.staged = Some(Staged {
             message_id,
+            part_index: self.owner.as_ref().map_or(0, |owner| owner.written),
             sender_id,
             framing,
             phase,
-            chat_proof: Some(chat_proof),
+            chat_proof,
             payload_boundary: transport.screen_seq(),
             verified_submit: transport.manual_submit_generation(),
             activity: Activity::read(transport),
@@ -254,7 +289,7 @@ impl Marker {
     }
 
     pub(super) fn fence(&mut self) {
-        self.cancel();
+        self.lose_owner();
         self.fenced = true;
     }
 
@@ -713,7 +748,7 @@ mod tests {
         editor.io.set_preview_submit(b"\r");
         editor
             .marker
-            .hold_possible_write(42, 2, &editor.io, LiteralFraming::Plain);
+            .hold_possible_write(42, 2, &editor.io, LiteralFraming::Plain, None);
         editor.paint();
         assert!(!editor.observe(Some(LITERAL), 600_001));
         editor.paint();

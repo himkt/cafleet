@@ -6,7 +6,10 @@ use super::detector::{
     prompt_mode,
 };
 use super::geometry::{ComposerGeometry, ReservedRows, TextWindow};
-use super::native_match::{Bounds, FocusStyle, NativeMatch, ScreenLines, native_pattern};
+use super::native_match::{
+    Bounds, FocusStyle, NativeMatch, ScreenLines, displayed_operation, native_pattern,
+    region_capture,
+};
 use super::native_plan::{bytes, decision_answers, submission};
 use super::terminal::{
     AnswerPlan, ComposerMode, ComposerOperation, ComposerPlan, ComposerTextSpec, CursorRule,
@@ -191,10 +194,16 @@ impl DirectorRows<'_> {
         })
     }
 
-    fn codex_wrapped_status_title(&self, row: u16) -> bool {
+    fn codex_wrapped_status_title(&self, row: u16, horizontal_chat: bool) -> bool {
         const SEPARATOR: &str = " · ";
         let next = row + 1;
-        if !self.range().contains(&next) || self.codex_footer_anchor(next) != Some(true) {
+        if !self.range().contains(&next) {
+            return false;
+        }
+        let anchored = self.codex_footer_anchor(next) == Some(true);
+        let blank_at_bottom =
+            horizontal_chat && next + 1 == self.screen.rows && self.at(next).is_empty();
+        if !(anchored || blank_at_bottom) {
             return false;
         }
         let previous_row = row - 1;
@@ -245,7 +254,12 @@ impl DirectorRows<'_> {
                 })
     }
 
-    fn codex_footer(&self, first: u16, shell_prompt: Option<Cell<'_>>) -> bool {
+    fn codex_footer(
+        &self,
+        first: u16,
+        shell_prompt: Option<Cell<'_>>,
+        horizontal_chat: bool,
+    ) -> bool {
         let mut items = false;
         let mut anchor = false;
         for row in first..self.range().end {
@@ -268,7 +282,8 @@ impl DirectorRows<'_> {
             } else if anchor
                 || !items
                 || row == first
-                || !(self.codex_status_continuation(row) || self.codex_wrapped_status_title(row))
+                || !(self.codex_status_continuation(row)
+                    || self.codex_wrapped_status_title(row, horizontal_chat))
             {
                 return false;
             }
@@ -321,7 +336,7 @@ impl DirectorRows<'_> {
         }
         let shortcuts = range.end - 1;
         let mut closures = (range.start + 1..range.end.saturating_sub(1))
-            .filter(|&row| self.at(row).is_empty() && self.codex_footer(row + 1, None))
+            .filter(|&row| self.at(row).is_empty() && self.codex_footer(row + 1, None, false))
             .map(|row| (row, false, false))
             .collect::<Vec<_>>();
         if range.len() >= 4 {
@@ -395,8 +410,9 @@ impl DirectorRows<'_> {
             };
             let mode = prompt_mode(self.cell(top, 0));
             let shell = (mode == ComposerMode::Shell).then(|| self.cell(top, 0));
+            let horizontal_chat = prompt && mode == ComposerMode::Chat;
             if self.codex_rule_color(bottom) == Some(opening)
-                && self.codex_footer(bottom + 1, shell)
+                && self.codex_footer(bottom + 1, shell, horizontal_chat)
             {
                 editors.push(DirectorEditor {
                     editable: ScreenRegion { top, bottom },
@@ -637,8 +653,18 @@ fn exec_approval(lines: &ScreenLines<'_>) -> Option<NativeMatch> {
         region.line(start)?;
         region.line(native_pattern!(r"^  Environment: [^\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]+[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$"))?;
         region.line(native_pattern!(r"^  Reason: [^\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]"))?;
-        let operation = region.line(native_pattern!(r"^  \$ (?P<operation>[^\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}].*?)[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$"))?.operation()?;
-        let operation = operation.to_owned();
+        region.line(native_pattern!(r"^  \$ "))?;
+        let text = region.text();
+        let request = region_capture(native_pattern!(concat!(
+            r"(?m)^  Reason: \S[^\n]*\n(?:[^\n]*\n)*?",
+            r"^  \$ (?P<operation>\S[^\n]*(?:\n {2}[\s&&[^\n]]*\S[^\n]*)*)\n",
+            r"(?:[\s&&[^\n]]*\n){2}",
+            r"^[› ] 1\. Yes, proceed \(y\)[\s&&[^\n]]*$",
+        )), &text)?;
+        let operation = request.name("operation")
+            .expect("Codex exec approval captures its operation")
+            .as_str();
+        let operation = displayed_operation(operation, Some("  "), true, None)?;
         let focus = region.line(native_pattern!(r"^› [1-9]\. "))?.focus(FocusStyle::Independent);
         let allow = region.line(native_pattern!(r"^[› ] 1\. (?P<label>Yes, proceed) \(y\)[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$"))?.choice("allow-once")?;
         let deny = region.line(native_pattern!(r"^[› ] 3\. (?P<label>No, and tell Codex what to do differently) \(esc\)[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$"))?.choice("deny-once")?;

@@ -1,6 +1,6 @@
 use super::director_session::{Binding, Sample, Session, launch_ancestry};
 use super::marker::Marker;
-use super::preview::{Delivery, MessagePty, Preview, PreviewSchedule};
+use super::preview::{Continuation, Delivery, MessagePty, Preview, PreviewSchedule};
 use super::service::SignalGuards;
 use super::*;
 use crate::coding_agent::detector::ComposerSource;
@@ -9,7 +9,6 @@ use crate::coding_agent::{CodingAgent, ComposerOperation, Detector};
 use crate::config::Settings;
 use crate::db::invocation_connection;
 use crate::multiplexer::caller;
-use crate::pane_lock::PaneLock;
 use crate::time::{Clock, Deadline, SystemClock};
 use cafleet_terminal::attached::{self, AttachedTerminal};
 use rusqlite::Connection;
@@ -455,7 +454,7 @@ impl Director {
         if io.terminate.load(Ordering::Acquire) {
             self.marker.reset_quiet();
         }
-        let staged = self.marker.message_id();
+        let staged = self.marker.occupied_part();
         let due = self.preview_schedule.due(now, staged.is_some());
         if due.inbox {
             self.binding_available = false;
@@ -465,7 +464,7 @@ impl Director {
             self.binding_available = true;
             if binding != self.binding {
                 self.binding = binding;
-                self.marker.cancel();
+                self.marker.lose_owner();
                 self.last_error = None;
             }
         }
@@ -474,7 +473,7 @@ impl Director {
         };
         if due.draft || (due.inbox && staged.is_none()) {
             let result = self.drive(io, conn, &binding, now, due.inbox || due.draft);
-            if self.marker.message_id() != staged {
+            if self.marker.occupied_part() != staged {
                 self.preview_schedule.released();
             }
             result?;
@@ -523,12 +522,6 @@ impl Director {
         now: Instant,
         allow_stage: bool,
     ) -> Result<()> {
-        let Some(pane) = PaneLock::try_acquire(&self.settings.database_url, &binding.placement)?
-        else {
-            self.marker.reset_quiet();
-            self.reason = "pane_busy";
-            return Ok(());
-        };
         let deadline = now + Duration::from_millis(200);
         io.drain(deadline)?;
         let preview = Preview::inspect(
@@ -545,12 +538,16 @@ impl Director {
         let terminate = &io.terminate;
         let resize = &io.resize;
         let mut binding_lost = false;
-        let (mut input, _) = io.terminal.endpoints()?;
+        let (mut input, mut output) = io.terminal.endpoints()?;
+        let observer = &mut io.observer;
+        let source = ComposerSource::Director(self.pty_capability);
         let report = Delivery {
             recipient: binding.director_id,
+            pane: Some((&self.settings.database_url, &binding.placement)),
             marker: &mut self.marker,
             plan: &plan,
             framing: self.pty_capability.literal_framing(),
+            allow_enter: true,
             allow_stage,
             deadline,
             resize_pending: &|| resize.load(Ordering::Acquire),
@@ -570,15 +567,25 @@ impl Director {
                 Ok(!binding_lost)
             },
             || terminate.load(Ordering::Acquire),
+            |io, deadline, previous_seq| {
+                let drain = io.transport.quiesce_for_preview_continuation(
+                    io.outer,
+                    io.pty,
+                    &mut output,
+                    observer,
+                    deadline,
+                )?;
+                Continuation::observe(drain, &self.detector, source, io.transport, previous_seq)
+            },
         );
         if binding_lost {
-            self.marker.cancel();
+            self.marker.lose_owner();
             self.binding_available = false;
         }
         let report = report?;
-        pane.release()?;
         self.reason = match report.reason {
             "ready" | "composer_busy" if self.marker.busy() => "waiting_for_clear",
+            "planning" => "ready",
             reason => reason,
         };
         if let Some((id, diagnostic)) = report.diagnostic {
@@ -731,6 +738,27 @@ mod tests {
                 assert_eq!(fixture.read(&next), next, "{name}");
             });
         }
+    }
+
+    #[test]
+    fn director_publishes_a_ready_sample_while_a_large_message_is_still_planning() {
+        with_delivery(|fixture, director| {
+            let body = "word ".repeat(14_000);
+            let message = fixture.send(&body);
+            fixture.step(director, Some(""), 0).unwrap();
+
+            assert!(fixture.io.pty.written.is_empty());
+            assert_eq!(fixture.read(&message), message);
+            let (state, reason, message_id, observed): (Option<String>, Option<String>, Option<i64>, bool) = fixture.conn.query_row(
+                "SELECT delivery_state, reason, message_id, observed_at IS NOT NULL FROM director_sessions",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            ).unwrap();
+            assert_eq!(
+                (state.as_deref(), reason.as_deref(), message_id, observed),
+                (Some("ready"), Some("ready"), None, true)
+            );
+        });
     }
 
     #[test]
@@ -1606,6 +1634,34 @@ mod tests {
                 format!("{submitted}\x1b[200~{next_literal}\x1b[201~").as_bytes()
             );
             assert_eq!(fixture.read(&next).status, Sent);
+        });
+    }
+
+    #[test]
+    fn director_closes_an_interrupted_paste_before_forwarding_late_manual_input() {
+        use crate::broker::MessageStatus::Uncertain;
+        use std::cell::Cell;
+
+        with_delivery(|fixture, director| {
+            let message = fixture.send("interrupted by the operator");
+            let literal = fixture.literal(&message, "body: interrupted by the operator");
+            let frame = format!("\x1b[200~{literal}\x1b[201~");
+            let accepted = 20;
+            let manual = b"manual input";
+            let ready = Rc::new(Cell::new(false));
+            fixture.io.terminal.0.read_gate = Some(ready.clone());
+            fixture.io.terminal.0.chunks.push_back(manual.to_vec());
+            fixture.io.pty.after_next_write = Some(Box::new(move || ready.set(true)));
+            fixture.io.pty.max_write = accepted;
+
+            fixture.step(director, Some(""), 0).unwrap();
+            let closed = [&frame.as_bytes()[..accepted], b"\x1b[201~"].concat();
+            assert!(fixture.io.pty.written.starts_with(&closed));
+            assert_eq!(fixture.read(&message).status, Uncertain);
+
+            fixture.step(director, None, 50).unwrap();
+            fixture.step(director, Some(&literal), 600_001).unwrap();
+            assert_eq!(fixture.io.pty.written, [closed.as_slice(), manual].concat());
         });
     }
 

@@ -4,7 +4,7 @@ use crate::broker::{self, Placement};
 use crate::coding_agent::CodingAgent;
 use crate::error::Result;
 use crate::multiplexer::{MultiplexerContext, caller};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -145,6 +145,10 @@ impl Session {
         let Some(fleet_id) = fleet else {
             return Ok(None);
         };
+        Ok(Some(self.resolve_binding(conn, fleet_id)?))
+    }
+
+    fn resolve_binding(&self, conn: &Connection, fleet_id: i64) -> Result<Binding> {
         let director_id = broker::require_live_fleet(conn, fleet_id)?.director_member_id;
         let placement = broker::director_placement(conn, fleet_id)?;
         ensure(
@@ -156,11 +160,11 @@ impl Session {
                 && placement.mux_pane_id.as_ref() == Some(&self.context.pane_id),
             "Director placement changed",
         )?;
-        Ok(Some(Binding {
+        Ok(Binding {
             fleet_id,
             director_id,
             placement,
-        }))
+        })
     }
 
     pub(crate) fn publish_sample(
@@ -188,10 +192,35 @@ impl Session {
 
     pub(crate) fn remove(&self, conn: &Connection) -> Result<()> {
         ensure_same_database(conn, &self.database)?;
-        conn.execute(
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM director_sessions WHERE session_id=?1)",
+            [&self.id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Ok(());
+        }
+        let (session, fleet) = Self::read(&tx, &self.runner)?;
+        ensure(self == &session, "Director session identity changed")?;
+        let retired = match fleet {
+            Some(fleet_id) => {
+                let binding = self.resolve_binding(&tx, fleet_id)?;
+                broker::retire_preview(&tx, binding.director_id)?
+            }
+            None => None,
+        };
+        let changed = tx.execute(
             "DELETE FROM director_sessions WHERE session_id=?1",
             [&self.id],
         )?;
+        ensure(changed == 1, "Director session changed during removal")?;
+        tx.commit()?;
+        if let Some(message_id) = retired {
+            eprintln!(
+                "Director message {message_id}: preview delivery uncertain after session removal"
+            );
+        }
         Ok(())
     }
 }

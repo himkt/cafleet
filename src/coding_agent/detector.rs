@@ -241,15 +241,24 @@ impl ComposerInspection {
         };
         let insertion = [leading, literal, trailing].concat();
         let combined = [before, &insertion, after].concat();
-        self.live_composer()?
-            .fits_visible_insertion(
-                &insertion,
-                &combined,
+        self.fits_notification(&insertion, &combined, framing)
+            .then_some(insertion)
+    }
+
+    pub(crate) fn projected_insertion(&self, literal: &str, framing: LiteralFraming) -> bool {
+        self.fits_notification(literal, literal, framing)
+    }
+
+    fn fits_notification(&self, insertion: &str, combined: &str, framing: LiteralFraming) -> bool {
+        self.live_composer().is_some_and(|live| {
+            live.fits_visible_insertion(
+                insertion,
+                combined,
                 framing,
                 Headroom::Zero,
                 self.notification_rows_cap,
             )
-            .then_some(insertion)
+        })
     }
 
     pub(crate) fn live_composer(&self) -> Option<&LiveComposer> {
@@ -1791,38 +1800,6 @@ pub(crate) mod test_support {
         state.snapshot()
     }
 
-    pub(crate) const CLAUDE_BASH_AUTO_TIP_RULE: &str = "claude-bash-permission-auto-tip";
-    pub(crate) const CLAUDE_BASH_AUTO_TIP_OPERATION: &str = "/usr/bin/touch  disposable.marker";
-
-    pub(crate) fn claude_bash_auto_tip_rows(wrapped: bool) -> Vec<String> {
-        let mut rows = vec![
-            " Bash command".to_owned(),
-            "╌".repeat(50),
-            format!(" {CLAUDE_BASH_AUTO_TIP_OPERATION}"),
-            "╌".repeat(50),
-            String::new(),
-            " Do you want to proceed?".to_owned(),
-            " ❯ 1. Yes".to_owned(),
-            "   2. Yes, and don’t ask again for: /usr/bin/touch *".to_owned(),
-        ];
-        let tip = "   3. Yes, and switch to auto mode · auto mode handles";
-        if wrapped {
-            rows.extend([tip.to_owned(), "      these prompts for you".to_owned()]);
-        } else {
-            rows.push(format!("{tip} these prompts for you"));
-        }
-        rows.extend([
-            "   4. No".to_owned(),
-            String::new(),
-            " Esc to cancel · Tab to amend".to_owned(),
-        ]);
-        rows
-    }
-
-    pub(crate) fn claude_bash_auto_tip_frame(rows: &[String]) -> Vec<u8> {
-        format!("\x1b[2J\x1b[5;1H{}\x1b[11;2H", rows.join("\r\n")).into_bytes()
-    }
-
     pub(crate) fn fixture_lines(id: &str) -> Vec<String> {
         bundled_fixture_value(id)["lines"]
             .as_array()
@@ -2118,7 +2095,8 @@ mod tests {
         use crate::coding_agent::terminal::test_support::{
             bundled_corpus, expected_observation, expected_observation_difference,
             parse_bundled_text, validate_geometry_fixtures, validate_geometry_matrix,
-            validate_pre_submit_fixtures, validate_provenance, verify_bundled_screen,
+            validate_notification_fixtures, validate_pre_submit_fixtures, validate_provenance,
+            verify_bundled_screen,
         };
         use crate::coding_agent::terminal::{AnswerPlan, ComposerOperation, LiteralFraming};
         use crate::runtime::ScreenSnapshot;
@@ -2148,6 +2126,8 @@ mod tests {
                 }
             }
             subjects.insert("director_pty".into(), true);
+            subjects.insert("notification/member".into(), true);
+            subjects.insert("notification/director".into(), true);
             subjects
         }
 
@@ -2460,6 +2440,11 @@ mod tests {
             validate_pre_submit_fixtures(bundled_corpus()).unwrap();
             validate_geometry_fixtures(bundled_corpus()).unwrap();
             validate_geometry_matrix(bundled_corpus()).unwrap();
+        }
+
+        #[test]
+        fn native_notifications_cover_each_recipient_and_multiplexer_boundary() {
+            validate_notification_fixtures(bundled_corpus()).unwrap();
         }
 
         fn validate_answer_citations(
@@ -4704,14 +4689,28 @@ mod tests {
             let gutter = "239;108;108";
             let secondary = "128;128;128";
             let white = "255;255;255";
-            for (name, cols, agent, separator, model, expected) in [
-                ("measured compact idle", 57, gutter, secondary, white, true),
+            let mut mismatches = Vec::new();
+            for (name, cols, agent, separator, model, usage, fifth, fifth_style, expected) in [
+                (
+                    "measured compact idle",
+                    57,
+                    gutter,
+                    secondary,
+                    white,
+                    "11.0K (1%)",
+                    "",
+                    secondary,
+                    true,
+                ),
                 (
                     "compact footer one column past the measured width",
                     58,
                     gutter,
                     secondary,
                     white,
+                    "11.0K (1%)",
+                    "",
+                    secondary,
                     false,
                 ),
                 (
@@ -4720,6 +4719,9 @@ mod tests {
                     white,
                     secondary,
                     white,
+                    "11.0K (1%)",
+                    "",
+                    secondary,
                     false,
                 ),
                 (
@@ -4728,6 +4730,9 @@ mod tests {
                     gutter,
                     white,
                     white,
+                    "11.0K (1%)",
+                    "",
+                    secondary,
                     false,
                 ),
                 (
@@ -4736,20 +4741,116 @@ mod tests {
                     gutter,
                     secondary,
                     secondary,
+                    "11.0K (1%)",
+                    "",
+                    secondary,
+                    false,
+                ),
+                (
+                    "compact cost at 57 columns",
+                    57,
+                    gutter,
+                    secondary,
+                    white,
+                    "2 (0%)",
+                    "$0.00",
+                    secondary,
+                    true,
+                ),
+                (
+                    "compact cost at 58 columns",
+                    58,
+                    gutter,
+                    secondary,
+                    white,
+                    "2 (0%)",
+                    "$0.00",
+                    secondary,
+                    true,
+                ),
+                (
+                    "compact cost with a plain usage count",
+                    58,
+                    gutter,
+                    secondary,
+                    white,
+                    "2",
+                    "$0.00",
+                    secondary,
+                    true,
+                ),
+                (
+                    "four-field compact footer with a plain usage count",
+                    57,
+                    gutter,
+                    secondary,
+                    white,
+                    "2",
+                    "",
+                    secondary,
+                    false,
+                ),
+                (
+                    "compact cost at an unmeasured width",
+                    59,
+                    gutter,
+                    secondary,
+                    white,
+                    "2 (0%)",
+                    "$0.00",
+                    secondary,
+                    false,
+                ),
+                (
+                    "compact cost with unrelated fifth field",
+                    58,
+                    gutter,
+                    secondary,
+                    white,
+                    "2 (0%)",
+                    "status",
+                    secondary,
+                    false,
+                ),
+                (
+                    "compact cost with wrong foreground",
+                    58,
+                    gutter,
+                    secondary,
+                    white,
+                    "2 (0%)",
+                    "$0.00",
+                    white,
+                    false,
+                ),
+                (
+                    "compact cost with model and separator sharing a foreground",
+                    58,
+                    gutter,
+                    secondary,
+                    secondary,
+                    "2 (0%)",
+                    "$0.00",
+                    secondary,
                     false,
                 ),
             ] {
-                let size = TerminalSize { rows: 20, cols };
+                let size = TerminalSize { rows: 46, cols };
                 let pad = " ".repeat(usize::from(cols));
                 let prefix_pad = &pad[1..];
                 let mut lines = vec![String::new(); usize::from(size.rows)];
                 lines[16] = format!("\x1b[38;2;{white}m{pad}\x1b[0m");
                 lines[17] = format!("\x1b[38;2;{gutter}m┃\x1b[38;2;{white}m{prefix_pad}\x1b[0m");
                 lines[18] = lines[16].clone();
+                let suffix = if fifth.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · \x1b[38;2;{fifth_style}m{fifth}")
+                };
                 lines[19] = format!(
                     "\x1b[38;2;{agent}mcafleet-ask\x1b[38;2;{secondary}m · \
-                     \x1b[38;2;{model}mGPT-6 Luna\x1b[38;2;{separator}m · \
-                     \x1b[38;2;{secondary}m11.0K (1%) · OpenCode Go\x1b[0m"
+                     \x1b[38;2;{model}mCF275\x1b[38;2;{separator}m · \
+                     \x1b[38;2;{secondary}m{usage} · OpenCode Go{suffix}\x1b[0m"
                 );
                 let mut terminal = TerminalState::new(size).unwrap();
                 terminal
@@ -4768,14 +4869,20 @@ mod tests {
                 )
                 .unwrap();
                 let director = observe(CodingAgent::Opencode, &capture, None);
-                for (source, kind) in [("member", member.kind), ("Director", director.kind)] {
-                    assert_eq!(
-                        kind == ObservationKind::ComposerEmpty,
-                        expected,
-                        "{name}: {source}"
-                    );
+                let member_verified =
+                    member.kind == ObservationKind::ComposerEmpty && member.verified_noninteraction;
+                let director_verified = director.kind == ObservationKind::ComposerEmpty;
+                for (source, verified) in
+                    [("Member", member_verified), ("Director", director_verified)]
+                {
+                    if verified != expected {
+                        mismatches.push(format!(
+                            "{name}: {source}, expected {expected}, got {verified}"
+                        ));
+                    }
                 }
             }
+            assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
         }
 
         #[test]

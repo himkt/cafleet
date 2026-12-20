@@ -419,14 +419,31 @@ fn auto_ask_permission(lines: &ScreenLines<'_>) -> Option<NativeMatch> {
     lines.form(Bounds { screen: ScreenSelector::Either, start, end, max_rows: 24, cursor: CursorRule::Inside }, |region| {
         let text = region.text();
         region.line(start)?;
-        let operation = region_capture(native_pattern!(r"(?m)^╌{3,}\n(?P<operation> [^\n]+(?:\n [^\n]+)*)\n╌{3,}$"), &text)?.name("operation")?.as_str();
+        let auto_mode = region.line(native_pattern!(r"^ │ Ask rule [^\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]")).is_some()
+            && region.line(native_pattern!(r"^ /permissions to let auto mode decide[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$")).is_some();
+        let request = if auto_mode {
+            native_pattern!(r"(?m)^╌{3,}\n(?P<operation> [^\n]+(?:\n [^\n]+)*)\n╌{3,}$")
+        } else {
+            native_pattern!(concat!(
+                r"(?m)^╌{3,}\n(?P<operation> [^\n]+(?:\n [^\n]+)*)\n╌{3,}\n",
+                r"(?:[\s&&[^\n]]*\n)* Rule Bash from user settings says to ask\.[\s&&[^\n]]*\n",
+                r" /permissions to update rules[\s&&[^\n]]*\n",
+                r"(?:[\s&&[^\n]]*\n)* Do you want to proceed\?[\s&&[^\n]]*\n",
+                r" [❯ ] 1\. Yes[\s&&[^\n]]*\n",
+                r" [❯ ] 2\. No[\s&&[^\n]]*\n",
+                r"(?:[\s&&[^\n]]*\n)* Esc to cancel · Tab to amend[\s&&[^\n]]*\z",
+            ))
+        };
+        let operation = region_capture(request, &text)?.name("operation")
+            .expect("both Bash Ask forms capture the operation").as_str();
         let operation = displayed_operation(operation, Some(" "), false, None)?;
-        region.line(native_pattern!(r"^ │ Ask rule [^\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]"))?;
-        region.line(native_pattern!(r"^ /permissions to let auto mode decide[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$"))?;
         region.line(native_pattern!(r"^ Do you want to proceed\?[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$"))?;
         let focus = region.line(native_pattern!(r"^ ❯ [1-9]\. "))?.focus(FocusStyle::Independent);
         let allow = region.line(native_pattern!(r"^ [❯ ] 1\. (?P<label>Yes)[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$"))?.choice("allow-once")?;
         let deny = region.line(native_pattern!(r"^ [❯ ] 2\. (?P<label>No)[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$"))?.choice("deny-once")?;
+        if !auto_mode && !(allow.line..=deny.line).contains(&focus.line) {
+            return None;
+        }
         let mut found = NativeMatch::new("claude-auto-ask-permission", 100, ObservationKind::Interaction(InteractionClass::PermissionRequest), region);
         found.operation = Some(operation);
         found.choices = vec![allow, deny];
@@ -445,14 +462,42 @@ fn bash_permission_auto_tip(lines: &ScreenLines<'_>) -> Option<NativeMatch> {
     lines.form(Bounds { screen: ScreenSelector::Either, start, end, max_rows: 24, cursor: CursorRule::Inside }, |region| {
         let text = region.text();
         region.line(start)?;
-        let operation = region_capture(native_pattern!(r"(?m)^╌{3,}\n(?P<operation> [^\n]+(?:\n [^\n]+)*)\n╌{3,}$"), &text)?.name("operation")?.as_str();
+        let request = region_capture(native_pattern!(concat!(
+            r"(?m)^╌{3,}\n(?P<operation> [^\n]+(?:\n [^\n]+)*)\n╌{3,}\n",
+            r"(?:[\s&&[^\n]]*\n)* Do you want to proceed\?[\s&&[^\n]]*\n",
+            r"^ [❯ ] 1\. Yes[\s&&[^\n]]*\n",
+            r"^ [❯ ] 2\. Yes, and (?:always allow access to \S.* from this project|",
+            r"don’t ask again for: (?:\S.* \*|(?P<exact>\S.*)(?:\n {6}(?P<continuation>\S.*))?))[\s&&[^\n]]*\n",
+            r"^ [❯ ] 3\. Yes, and switch to auto mode · auto mode handles(?: |[\s&&[^\n]]*\n {6})these prompts for you[\s&&[^\n]]*\n",
+            r"^ [❯ ] 4\. No[\s&&[^\n]]*\n",
+            r"(?:[\s&&[^\n]]*\n)* Esc to cancel · Tab to amend[\s&&[^\n]]*\z",
+        )), &text)?;
+        let operation = request.name("operation")
+            .expect("Bash auto-tip request captures its operation")
+            .as_str();
         let operation = displayed_operation(operation, Some(" "), false, None)?;
-        region.line(native_pattern!(r"^ Do you want to proceed\?[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$"))?;
+        if operation.trim().is_empty() {
+            return None;
+        }
+        if let Some(exact) = request.name("exact") {
+            let first_row = exact.as_str().trim_end();
+            let matches_operation = match request.name("continuation") {
+                Some(row) => operation
+                    .strip_prefix(first_row)
+                    .and_then(|rest| rest.strip_prefix(' '))
+                    .is_some_and(|rest| rest == row.as_str().trim_end()),
+                None => operation == first_row,
+            };
+            if !matches_operation {
+                return None;
+            }
+        }
         let focus = region.line(native_pattern!(r"^ ❯ [1-9]\. "))?.focus(FocusStyle::Independent);
         let allow = region.line(native_pattern!(r"^ [❯ ] 1\. (?P<label>Yes)[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$"))?.choice("allow-once")?;
-        region.line(native_pattern!(r"^ [❯ ] 2\. Yes, and always allow access to [^\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}].* from this project[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$"))?;
-        region.line(native_pattern!(r"^ [❯ ] 3\. Yes, and switch to auto mode · auto mode handles these prompts for you[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$"))?;
         let deny = region.line(native_pattern!(r"^ [❯ ] 4\. (?P<label>No)[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$"))?.choice("deny-once")?;
+        if !(allow.line..=deny.line).contains(&focus.line) {
+            return None;
+        }
         let mut found = NativeMatch::new("claude-bash-permission-auto-tip", 100, ObservationKind::Interaction(InteractionClass::PermissionRequest), region);
         found.operation = Some(operation);
         found.choices = vec![allow, deny];
@@ -527,8 +572,22 @@ fn read_file_permission(lines: &ScreenLines<'_>) -> Option<NativeMatch> {
         region.line(native_pattern!(r"^ Do you want to proceed\?[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$"))?;
         let focus = region.line(native_pattern!(r"^ ❯ [1-9]\. "))?.focus(FocusStyle::Independent);
         let allow = region.line(native_pattern!(r"^ [❯ ] 1\. (?P<label>Yes)[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$"))?.choice("allow-once")?;
-        region.line(native_pattern!(r"^ [❯ ] 2\. Yes, allow reading from [^\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]"))?;
         let deny = region.line(native_pattern!(r"^ [❯ ] 3\. (?P<label>No)[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$"))?.choice("deny-once")?;
+        region.line(native_pattern!(r"^ [❯ ] 2\. "))?;
+        let directory_access = region.line(native_pattern!(r"^ [❯ ] 2\. Yes, allow reading from \S")).is_some();
+        if !directory_access {
+            region_capture(native_pattern!(concat!(
+                r"(?m)^╌{3,}\n Read\(\S[^\n]*\)[\s&&[^\n]]*\n╌{3,}\n",
+                r"(?:[\s&&[^\n]]*\n)* Do you want to proceed\?[\s&&[^\n]]*\n",
+                r"^ [❯ ] 1\. Yes[\s&&[^\n]]*\n",
+                r"^ [❯ ] 2\. Yes, and switch to accept edits \(auto-approve file edits and common file commands\) for this session[\s&&[^\n]]*\n",
+                r"^ [❯ ] 3\. No[\s&&[^\n]]*\n",
+                r"(?:[\s&&[^\n]]*\n)* Esc to cancel · Tab to amend[\s&&[^\n]]*\z",
+            )), &text)?;
+            if !(allow.line..=deny.line).contains(&focus.line) {
+                return None;
+            }
+        }
         let mut found = NativeMatch::new("claude-read-file-permission", 100, ObservationKind::Interaction(InteractionClass::PermissionRequest), region);
         found.operation = Some(operation);
         found.choices = vec![allow, deny];

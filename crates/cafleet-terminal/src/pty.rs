@@ -45,8 +45,10 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
+use std::time::Instant;
 
 use filedescriptor::FileDescriptor;
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use portable_pty::{CommandBuilder, MasterPty, PtySize, SlavePty, native_pty_system};
 
 use crate::Size;
@@ -218,6 +220,49 @@ impl Pty {
 
     pub fn try_write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.endpoint.as_mut().ok_or_else(closed)?.io.write(bytes)
+    }
+
+    pub fn wait_writable(&self, deadline: Instant) -> io::Result<()> {
+        loop {
+            let ready = self.poll_ready(PollFlags::POLLOUT, deadline)?;
+            if ready.intersects(PollFlags::POLLERR | PollFlags::POLLHUP) {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            if ready.contains(PollFlags::POLLOUT) {
+                return Ok(());
+            }
+        }
+    }
+
+    pub(crate) fn poll_ready(
+        &self,
+        interests: PollFlags,
+        deadline: Instant,
+    ) -> io::Result<PollFlags> {
+        let fd = self.as_fd().ok_or_else(closed)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(PollFlags::empty());
+        }
+        let millis = remaining
+            .as_nanos()
+            .div_ceil(1_000_000)
+            .min(i32::MAX as u128);
+        let timeout = PollTimeout::try_from(millis).expect("poll timeout fits i32");
+        let mut descriptors = [PollFd::new(fd, interests)];
+        if poll(&mut descriptors, timeout)? == 0 {
+            return Ok(PollFlags::empty());
+        }
+        let ready = descriptors[0]
+            .revents()
+            .expect("poll returns known event flags");
+        if ready.contains(PollFlags::POLLNVAL) {
+            return Err(io::Error::from(nix::errno::Errno::EBADF));
+        }
+        Ok(ready)
     }
 
     pub fn resize(&mut self, size: Size) -> Result<(), PtyError> {

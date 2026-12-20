@@ -198,25 +198,35 @@ impl DirectorRows<'_> {
         gutter: Color,
     ) -> bool {
         const SEPARATOR: &str = " · ";
-        const MEASURED_COMPACT_COLUMNS: u16 = 57;
+        const MAX_COLUMNS_WITHOUT_COST: u16 = 57;
+        const MAX_COLUMNS_WITH_COST: u16 = 58;
         static USAGE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(r"\A[0-9]+(?:\.[0-9]+)?[KMB]? \([0-9]+%\)\z")
                 .expect("valid OpenCode usage format")
         });
-        if self.screen.painted_cols > MEASURED_COMPACT_COLUMNS {
+        if self.screen.painted_cols > MAX_COLUMNS_WITH_COST {
             return false;
         }
         let text = self.at(row);
         let model_start = agent.len() + SEPARATOR.len();
         let mut fields = text[model_start..].split(SEPARATOR);
-        let (Some(model), Some(usage), Some(provider), None) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
+        let (Some(model), Some(usage), Some(provider)) =
+            (fields.next(), fields.next(), fields.next())
         else {
             return false;
         };
-        !model.is_empty()
+        let usage_with_percent = USAGE.is_match(usage);
+        let measured_layout = match fields.next() {
+            None => self.screen.painted_cols <= MAX_COLUMNS_WITHOUT_COST && usage_with_percent,
+            Some(cost) => {
+                fields.next().is_none()
+                    && native_pattern!(r"\A\$[0-9]+\.[0-9]{2}\z").is_match(cost)
+                    && (usage_with_percent || native_pattern!(r"\A[0-9]+\z").is_match(usage))
+            }
+        };
+        measured_layout
+            && !model.is_empty()
             && !provider.is_empty()
-            && USAGE.is_match(usage)
             && self
                 .uniform_foreground(row, &text[..model_start], model)
                 .is_some_and(|color| color != secondary && color != gutter)
@@ -258,6 +268,8 @@ impl DirectorRows<'_> {
     }
 }
 
+const SHELL_PERMISSION: &str = "opencode-shell-permission";
+const SHELL_PERMISSION_COMPACT: &str = "opencode-shell-permission-compact";
 const REJECT: &str = "opencode-reject-reason";
 const REJECT_COMPACT: &str = "opencode-reject-reason-compact";
 #[cfg(test)]
@@ -440,7 +452,7 @@ fn shell_permission(lines: &ScreenLines<'_>) -> Option<NativeMatch> {
         let focus = region.line(native_pattern!(r"^   Allow once   (?:Always allow   )?Reject(?: +⇆ select  enter confirm  esc reject)?[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$"))?.focus(FocusStyle::Background);
         let allow = region.line(native_pattern!(r"^   (?P<label>Allow once)   "))?.choice("allow-once")?;
         let deny = region.line(native_pattern!(r"(?:Allow once|Always allow)   (?P<label>Reject)(?: |$)"))?.choice("deny-once")?;
-        let mut found = NativeMatch::new("opencode-shell-permission", 100, ObservationKind::Interaction(InteractionClass::PermissionRequest), region);
+        let mut found = NativeMatch::new(SHELL_PERMISSION, 100, ObservationKind::Interaction(InteractionClass::PermissionRequest), region);
         found.operation = Some(operation);
         found.choices = vec![allow, deny];
         found.focus = Some(focus);
@@ -460,7 +472,7 @@ fn reject_reason(lines: &ScreenLines<'_>) -> Option<NativeMatch> {
         region.line(start)?;
         region_capture(native_pattern!(r"(?m)^  △ Reject permission *(?:\n *)*\n  Tell OpenCode what to do differently *(?:\n *)*\n  Tell OpenCode what to do differently(?: {2,}enter confirm  esc cancel *| *(?:\n *)*\n  enter confirm  esc cancel *)\z"), &text)?;
         let mut found = NativeMatch::new(REJECT, 100, ObservationKind::PermissionContinuation, region);
-        found.continues = Some("opencode-shell-permission");
+        found.continues = Some(SHELL_PERMISSION);
         Some(found)
     })
 }
@@ -483,7 +495,7 @@ fn shell_permission_compact(lines: &ScreenLines<'_>) -> Option<NativeMatch> {
         let focus = region.line(native_pattern!(r"^ Allow once   (?:Always allow   )?Reject(?: +pgup/pgdn scroll)?[\t-\r \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*$"))?.focus(FocusStyle::Background);
         let allow = region.line(native_pattern!(r"^ (?P<label>Allow once)   "))?.choice("allow-once")?;
         let deny = region.line(native_pattern!(r"(?:Allow once|Always allow)   (?P<label>Reject)(?: |$)"))?.choice("deny-once")?;
-        let mut found = NativeMatch::new("opencode-shell-permission-compact", 100, ObservationKind::Interaction(InteractionClass::PermissionRequest), region);
+        let mut found = NativeMatch::new(SHELL_PERMISSION_COMPACT, 100, ObservationKind::Interaction(InteractionClass::PermissionRequest), region);
         found.operation = Some(operation);
         found.choices = vec![allow, deny];
         found.focus = Some(focus);
@@ -503,7 +515,7 @@ fn reject_reason_compact(lines: &ScreenLines<'_>) -> Option<NativeMatch> {
         region.line(start)?;
         region_capture(native_pattern!(r"(?m)^△ Reject permission *(?:\n *)*\nTell OpenCode what to do differently *(?:\n *)*\nenter reject esc back *\z"), &text)?;
         let mut found = NativeMatch::new(REJECT_COMPACT, 100, ObservationKind::PermissionContinuation, region);
-        found.continues = Some("opencode-shell-permission-compact");
+        found.continues = Some(SHELL_PERMISSION_COMPACT);
         Some(found)
     })
 }
@@ -523,10 +535,14 @@ pub(super) fn director_pty() -> &'static DirectorPty {
     &PTY
 }
 
-const ANSWER_REQUESTS: &[&str] = &[
-    "opencode-shell-permission",
-    "opencode-shell-permission-compact",
-];
+const ANSWER_REQUESTS: &[&str] = &[SHELL_PERMISSION, SHELL_PERMISSION_COMPACT];
+
+pub(super) fn equivalent_permission_layouts(opening: &str, live: &str) -> bool {
+    matches!(
+        (opening, live),
+        (SHELL_PERMISSION, SHELL_PERMISSION_COMPACT) | (SHELL_PERMISSION_COMPACT, SHELL_PERMISSION)
+    )
+}
 
 pub(super) fn answer_plans(request: &str) -> Vec<AnswerPlan> {
     if !ANSWER_REQUESTS.contains(&request) {
@@ -544,7 +560,7 @@ pub(super) fn all_answer_plans() -> impl Iterator<Item = AnswerPlan> {
 
 fn plans_for_request(request: &str) -> Vec<AnswerPlan> {
     match request {
-        "opencode-shell-permission" => decision_answers(
+        SHELL_PERMISSION => decision_answers(
             BACKEND,
             request,
             (
@@ -561,7 +577,7 @@ fn plans_for_request(request: &str) -> Vec<AnswerPlan> {
             ),
         )
         .into(),
-        "opencode-shell-permission-compact" => decision_answers(
+        SHELL_PERMISSION_COMPACT => decision_answers(
             BACKEND,
             request,
             (

@@ -681,18 +681,26 @@ pub(crate) fn run_service(
         outcome.fail(cause);
     }
     let diagnostics_at = clock.wall_stamp();
-    let diagnostics = shutdown_diagnostics(&services.diagnostics, &outcome, &diagnostics_at);
+    let (mut diagnostics, dropped) =
+        shutdown_diagnostics(&services.diagnostics, &outcome, &diagnostics_at);
     let persisted = with_database_deadline(&mut conn, deadlines.storage_deadline(), |conn| {
-        lock.validate(conn, &owner)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        lock.validate(&tx, &owner)?;
+        if let Some(id) = broker::retire_preview(&tx, run.member_id)? {
+            coordinator
+                .as_ref()
+                .ok_or_else(|| error("reserved preview requires a started Member"))?
+                .validate_preview_teardown(&tx)?;
+            diagnostics.push(RunnerDiagnosticEntry {
+                source: RunnerDiagnosticSource::PreviewSweep,
+                message: format!("message {id}: reserved preview retired at runner shutdown"),
+                first_at: diagnostics_at.clone(),
+                last_at: diagnostics_at.clone(),
+                count: 1,
+            });
+        }
         tx.execute("UPDATE member_runs SET cleanup_state=?1,cleanup_diagnostics_json=?2,last_health_at=?3,status=CASE WHEN child_pid IS NULL THEN 'failed' ELSE status END,ended_at=CASE WHEN child_pid IS NULL THEN ?3 ELSE ended_at END WHERE run_id=?4 AND owner_epoch=?5",params![outcome.cleanup_state.as_str(),serde_json::to_string(&outcome.diagnostics).map_err(io_error)?,clock.wall_stamp(),run.run_id,owner.owner_epoch])?;
-        storage::write_runner_diagnostics(
-            &tx,
-            run.run_id,
-            &diagnostics.0,
-            diagnostics.1,
-            &diagnostics_at,
-        )?;
+        storage::write_runner_diagnostics(&tx, run.run_id, &diagnostics, dropped, &diagnostics_at)?;
         tx.commit()?;
         Ok(())
     });
@@ -1269,14 +1277,12 @@ impl InputTurns {
     ) -> Result<InputTurnOutcome> {
         self.housekeep_queue(coordinator, conn, io)?;
         coordinator.track_message_eligibility(io.controller(), io.terminate_requested());
-        let staged = coordinator.staged_message_id();
+        let staged = coordinator.occupied_message_part();
         let due = self
             .preview_schedule
             .due(io.clock().now(), staged.is_some());
         let allow_stage = due.inbox || due.draft;
-        if (due.draft || (due.inbox && staged.is_none()))
-            && let Some(pane) = coordinator.message_pane(allow_stage)?
-        {
+        if (due.draft || (due.inbox && staged.is_none())) && coordinator.message_pane(allow_stage) {
             let deadline = io.clock().now() + Duration::from_millis(200);
             match io.quiesce(coordinator, deadline) {
                 Ok(_) => {
@@ -1287,7 +1293,7 @@ impl InputTurns {
                         return Ok(InputTurnOutcome::Shutdown(deadlines));
                     }
                     let result = io.advance_message(coordinator, conn, allow_stage, deadline);
-                    if coordinator.staged_message_id() != staged {
+                    if coordinator.occupied_message_part() != staged {
                         self.preview_schedule.released();
                     }
                     result?;
@@ -1297,7 +1303,6 @@ impl InputTurns {
                 }
                 Err(failure) => return Err(failure.into()),
             }
-            pane.release()?;
         }
         if self.pending.is_none() || coordinator.finalizing_deferred() {
             self.retry_deferred(coordinator, conn, io)?;
@@ -1510,13 +1515,15 @@ impl InputTurnIo for LoopIo<'_, '_> {
     ) -> Result<()> {
         let terminate = self.terminate;
         let resize = self.resize;
-        let (mut input, _) = self.native.terminal.endpoints().map_err(io_error)?;
+        let (mut input, mut output) = self.native.terminal.endpoints().map_err(io_error)?;
         coordinator.advance_message(
             conn,
             self.native.transport,
             &mut input,
             self.native.pty,
+            &mut output,
             self.native.controller,
+            self.native.writer,
             allow_stage,
             deadline,
             || terminate.load(Ordering::Acquire),
@@ -3818,7 +3825,9 @@ pub(crate) mod test_support {
                     self.transport,
                     self.human,
                     self.child,
+                    self.display,
                     self.controller,
+                    self.writer,
                     allow_stage,
                     deadline,
                     || false,
@@ -5289,6 +5298,7 @@ mod tests {
         #[test]
         fn native_member_exit_retires_reserved_message_literals_at_the_reservation_timestamp() {
             use crate::broker::MessageStatus::{Queued, Uncertain};
+            use crate::time::{Clock, SystemClock};
 
             for (name, written) in [("first syscall not accounted for", 0), ("between parts", 1)] {
                 with_detecting_input_service(0, |fixture, until| {
@@ -5309,7 +5319,7 @@ mod tests {
                         "next member notification",
                     )
                     .unwrap();
-                    let reserved_at = crate::time::SystemClock.wall_stamp();
+                    let reserved_at = SystemClock.wall_stamp();
                     assert_eq!(conn.execute(
                         "UPDATE messages SET preview_total = 2, preview_written = ?1, preview_reserved_at = ?2 WHERE message_id = ?3",
                         rusqlite::params![written, reserved_at, message.message_id],

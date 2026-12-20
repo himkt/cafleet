@@ -6,6 +6,7 @@ use crate::pane_lock::PaneLock;
 use crate::runtime::*;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
+use rusqlite::Transaction;
 use rusqlite::params;
 use serde_json::json;
 use std::sync::Arc;
@@ -179,12 +180,12 @@ fn check_snapshot(
     Ok(current)
 }
 pub(super) fn advance_recovery_owner(
-    conn: &Connection,
+    tx: &Transaction<'_>,
     expected: &RunRecord,
     process: &ProcessIdentity,
 ) -> Result<RunRecord> {
-    let current = storage::validate_owner(conn, &expected.owner())?;
-    ensure_same_database(conn, &expected.database_identity_json)?;
+    let current = storage::validate_owner(tx, &expected.owner())?;
+    ensure_same_database(tx, &expected.database_identity_json)?;
     ensure(
         stable_run_identity(&current) == stable_run_identity(expected),
         "recovery ownership changed before CAS",
@@ -193,10 +194,20 @@ pub(super) fn advance_recovery_owner(
         .owner_epoch
         .checked_add(1)
         .ok_or_else(|| error("owner epoch exhausted"))?;
-    let changed = conn.execute("UPDATE member_runs SET owner_epoch=?1,owner_kind='reconciler',owner_pid=?2,owner_start_identity=?3,recovery_origin_status=COALESCE(recovery_origin_status,status),status='recovering' WHERE run_id=?4 AND owner_epoch=?5",
+    let changed = tx.execute("UPDATE member_runs SET owner_epoch=?1,owner_kind='reconciler',owner_pid=?2,owner_start_identity=?3,recovery_origin_status=COALESCE(recovery_origin_status,status),status='recovering' WHERE run_id=?4 AND owner_epoch=?5",
         params![epoch,process.pid,process.start_identity,current.run_id,current.owner_epoch])?;
     ensure(changed == 1, "recovery takeover lost CAS")?;
-    storage::get_run(conn, expected.run_id)
+    if let Some(message_id) = crate::broker::retire_preview(tx, current.member_id)? {
+        let mut entries = diagnostics(&current)?;
+        entries.push(json!(format!(
+            "message {message_id}: preview delivery uncertain after recovery takeover"
+        )));
+        tx.execute(
+            "UPDATE member_runs SET cleanup_diagnostics_json=?1 WHERE run_id=?2",
+            params![Value::Array(entries).to_string(), current.run_id],
+        )?;
+    }
+    storage::get_run(tx, expected.run_id)
 }
 
 pub(crate) fn recover_member_under_pane_lock(

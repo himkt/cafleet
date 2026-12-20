@@ -5,12 +5,146 @@ use crate::error::CafleetError;
 use crate::time::now_stamp;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
+use rusqlite::Transaction;
 use rusqlite::params;
 
 pub(crate) const MESSAGE_COLUMNS: &str =
     "message_id, from_member_id, to_member_id, created_at, status_state, status_timestamp, text";
 
-const QUEUED_HEAD: &str = "SELECT message_id FROM messages WHERE to_member_id=?1 AND status_state='queued' ORDER BY created_at, message_id LIMIT 1";
+const QUEUED_HEAD: &str = "SELECT COALESCE(
+    (SELECT message_id FROM messages WHERE to_member_id=?1 AND status_state='queued' AND preview_total>0),
+    (SELECT message_id FROM messages WHERE to_member_id=?1 AND status_state='queued' ORDER BY created_at, message_id LIMIT 1)
+)";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PreviewReservation {
+    pub(crate) recipient: i64,
+    pub(crate) message_id: i64,
+    pub(crate) total: i64,
+    pub(crate) written: i64,
+}
+
+impl PreviewReservation {
+    fn changed(&self) -> CafleetError {
+        CafleetError::App(format!(
+            "queued message {} changed during preview reservation",
+            self.message_id
+        ))
+    }
+
+    fn check_progress(&self, zero_required: bool) -> Result<(), CafleetError> {
+        if self.written < 0 || self.written >= self.total || (zero_required && self.written != 0) {
+            return Err(CafleetError::App(format!(
+                "invalid preview progress {} of {} for message {}",
+                self.written, self.total, self.message_id
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reserve(&self, tx: &Transaction<'_>, stamp: &str) -> Result<(), CafleetError> {
+        self.check_progress(true)?;
+        let changed = tx.execute(
+            &format!(
+                "UPDATE messages SET preview_total=?3, preview_reserved_at=?4
+                 WHERE message_id=?2 AND message_id=({QUEUED_HEAD}) AND preview_total=0 AND preview_written=0"
+            ),
+            params![self.recipient, self.message_id, self.total, stamp],
+        )?;
+        if changed != 1 {
+            return Err(self.changed());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate(&self, tx: &Transaction<'_>) -> Result<(), CafleetError> {
+        self.check_progress(false)?;
+        let present: bool = tx.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE {})",
+                Self::expected()
+            ),
+            params![self.recipient, self.message_id, self.total, self.written],
+            |row| row.get(0),
+        )?;
+        if !present {
+            return Err(self.changed());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn release(&self, tx: &Transaction<'_>) -> Result<(), CafleetError> {
+        self.check_progress(true)?;
+        self.update(tx, 0, 0, None)
+    }
+
+    pub(crate) fn complete(&self, tx: &Transaction<'_>, stamp: &str) -> Result<(), CafleetError> {
+        self.check_progress(false)?;
+        if self.written + 1 == self.total {
+            self.update(tx, 0, 0, Some((MessageStatus::Sent, stamp)))
+        } else {
+            self.update(tx, self.total, self.written + 1, None)
+        }
+    }
+
+    pub(crate) fn uncertain(&self, tx: &Transaction<'_>, stamp: &str) -> Result<(), CafleetError> {
+        self.check_progress(false)?;
+        self.update(tx, 0, 0, Some((MessageStatus::Uncertain, stamp)))
+    }
+
+    fn expected() -> String {
+        format!(
+            "message_id=?2 AND message_id=({QUEUED_HEAD}) AND preview_total=?3 AND preview_written=?4"
+        )
+    }
+
+    fn update(
+        &self,
+        tx: &Transaction<'_>,
+        total: i64,
+        written: i64,
+        settlement: Option<(MessageStatus, &str)>,
+    ) -> Result<(), CafleetError> {
+        let changed = tx.execute(
+            &format!(
+                "UPDATE messages SET preview_total=?5, preview_written=?6,
+                 preview_reserved_at=CASE WHEN ?5>0 THEN preview_reserved_at END,
+                 status_state=COALESCE(?7, status_state), status_timestamp=COALESCE(?8, status_timestamp)
+                 WHERE {}",
+                Self::expected(),
+            ),
+            params![
+                self.recipient,
+                self.message_id,
+                self.total,
+                self.written,
+                total,
+                written,
+                settlement.map(|(status, _)| status.as_str()),
+                settlement.map(|(_, stamp)| stamp),
+            ],
+        )?;
+        if changed != 1 {
+            return Err(self.changed());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn retire_preview(
+    conn: &Connection,
+    recipient: i64,
+) -> Result<Option<i64>, CafleetError> {
+    Ok(conn
+        .query_row(
+            "UPDATE messages SET status_state='uncertain', status_timestamp=preview_reserved_at,
+         preview_total=0, preview_written=0, preview_reserved_at=NULL
+         WHERE to_member_id=?1 AND status_state='queued' AND preview_total>0 RETURNING message_id",
+            [recipient],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
 
 pub(crate) fn map_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRecord> {
     Ok(MessageRecord {
@@ -104,31 +238,7 @@ pub(crate) fn queued_head_id(
     conn: &Connection,
     member_id: i64,
 ) -> Result<Option<i64>, CafleetError> {
-    Ok(conn
-        .query_row(QUEUED_HEAD, [member_id], |row| row.get(0))
-        .optional()?)
-}
-
-pub(crate) fn record_message_write(
-    tx: &rusqlite::Transaction<'_>,
-    message_id: i64,
-    status: MessageStatus,
-    stamp: &str,
-) -> Result<(), CafleetError> {
-    assert!(matches!(
-        status,
-        MessageStatus::Sent | MessageStatus::Uncertain
-    ));
-    let changed = tx.execute(
-        "UPDATE messages SET status_state=?2, status_timestamp=?3 WHERE message_id=?1 AND status_state='queued'",
-        params![message_id, status.as_str(), stamp],
-    )?;
-    if changed != 1 {
-        return Err(CafleetError::App(
-            "queued message changed during literal write".into(),
-        ));
-    }
-    Ok(())
+    Ok(conn.query_row(QUEUED_HEAD, [member_id], |row| row.get(0))?)
 }
 
 #[cfg(test)]

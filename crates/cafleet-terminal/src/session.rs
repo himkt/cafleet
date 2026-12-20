@@ -27,7 +27,7 @@ use std::io::{self, ErrorKind};
 use std::ops::{ControlFlow, Range};
 use std::time::Instant;
 
-use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+use nix::poll::PollFlags;
 
 use crate::pty::{Command, Exit, Pty, PtyChild};
 use crate::screen::{ScreenModel, ScreenSnapshot, ScreenView};
@@ -223,30 +223,10 @@ impl SessionIo for Pty {
     }
 
     fn wait_ready(&mut self, read: bool, write: bool, deadline: Instant) -> io::Result<()> {
-        let fd = self
-            .as_fd()
-            .expect("an open session owns its PTY descriptor");
         let mut interests = PollFlags::empty();
         interests.set(PollFlags::POLLIN, read);
         interests.set(PollFlags::POLLOUT, write);
-        let mut descriptors = [PollFd::new(fd, interests)];
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Ok(());
-        }
-        let millis = remaining
-            .as_nanos()
-            .div_ceil(1_000_000)
-            .min(i32::MAX as u128);
-        let timeout = PollTimeout::try_from(millis).expect("poll timeout fits i32");
-        poll(&mut descriptors, timeout)?;
-        if descriptors[0]
-            .revents()
-            .is_some_and(|events| events.contains(PollFlags::POLLNVAL))
-        {
-            return Err(io::Error::from(nix::errno::Errno::EBADF));
-        }
-        Ok(())
+        self.poll_ready(interests, deadline).map(|_| ())
     }
 }
 
