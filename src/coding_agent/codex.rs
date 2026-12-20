@@ -203,7 +203,9 @@ impl DirectorRows<'_> {
         let anchored = self.codex_footer_anchor(next) == Some(true);
         let blank_at_bottom =
             horizontal_chat && next + 1 == self.screen.rows && self.at(next).is_empty();
-        if !(anchored || blank_at_bottom) {
+        let shell_label =
+            next + 1 == self.screen.rows && self.at(next).trim_start_matches(' ') == "Shell mode";
+        if !(anchored || blank_at_bottom || shell_label) {
             return false;
         }
         let previous_row = row - 1;
@@ -680,7 +682,7 @@ pub(super) fn director_pty() -> &'static DirectorPty {
     static PTY: LazyLock<DirectorPty> = LazyLock::new(|| {
         DirectorPty::native(
             DirectorComposerLocator::CodexEditor,
-            "0.177.3",
+            &["0.177.3"],
             "codex-idle-composer",
             "codex-suggestion-composer",
             "codex-composer-text",

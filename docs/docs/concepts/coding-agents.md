@@ -17,6 +17,8 @@ Check [Role eligibility](https://github.com/himkt/cafleet/blob/main/SPEC.md#role
 
 ## Director requirements
 
+Run `cafleet doctor` before registering a Director. The `<agent>.version` row compares the executable on PATH with the versions verified for Director delivery. A warning lists the supported versions. You can still use a different version as a member and check its live behavior separately.
+
 [Launch and register](director.md#launch-and-register) with the frontend and exact native version listed in the [PTY delivery requirements](https://github.com/himkt/cafleet/blob/main/SPEC.md#pty-delivery-requirement).
 
 | Backend | Preview during a running turn | Goal |

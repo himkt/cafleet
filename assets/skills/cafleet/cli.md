@@ -369,6 +369,8 @@ Setup installs Codex `<codex home>/rules/cafleet.rules`, allowing the individual
 
 `cafleet doctor [--json]` runs every check, printing `<status> <name>: <detail>` rows or a JSON array of `name,status,detail` objects. Statuses are `ok`, `info`, `warn` and `error`; any `error` makes doctor exit 1 with `Error: doctor found errors` after printing.
 
+Read `<agent>.version` after the executable check. A warning shows the unsupported version or the probe failure and lists the exact versions available for Director delivery. An absent optional executable gives `info`. Member detection remains independent of the Director version check.
+
 When `database` is `ok`, one `member.<member_id>.runtime` row follows per active ordinary member with a non-terminal run, in member-ID order, probing `running` and `degraded` runs within 1 s; values follow § Runtime presentation. The first matching row applies:
 
 | Situation | Status | Detail |

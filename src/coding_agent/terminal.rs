@@ -1344,7 +1344,7 @@ impl ComposerText {
 #[derive(Clone)]
 pub(crate) struct DirectorPty {
     composer_locator: DirectorComposerLocator,
-    native_version: crate::coding_agent::NativeVersion,
+    native_versions: &'static [&'static str],
     #[cfg(test)]
     rule_ids: Vec<String>,
     literal_framing: LiteralFraming,
@@ -1362,17 +1362,23 @@ pub(crate) enum DirectorComposerLocator {
 impl DirectorPty {
     pub(super) fn native(
         composer_locator: DirectorComposerLocator,
-        version: &str,
+        versions: &'static [&'static str],
         _idle_rule: &str,
         _suggestion_rule: &str,
         _text_rule: &str,
         literal_framing: LiteralFraming,
         plain_limit: Option<PlainLiteralLimit>,
     ) -> Self {
+        assert!(
+            !versions.is_empty()
+                && versions
+                    .iter()
+                    .all(|version| crate::coding_agent::NativeVersion::parse(version).is_some()),
+            "Director delivery requires canonical native versions"
+        );
         Self {
             composer_locator,
-            native_version: crate::coding_agent::NativeVersion::parse(version)
-                .expect("the supported native version must be canonical SemVer"),
+            native_versions: versions,
             #[cfg(test)]
             rule_ids: [_idle_rule, _suggestion_rule, _text_rule]
                 .map(str::to_owned)
@@ -1382,9 +1388,8 @@ impl DirectorPty {
         }
     }
 
-    pub(super) fn supports_version(&self, version: &str) -> bool {
-        crate::coding_agent::NativeVersion::parse(version)
-            .is_some_and(|version| self.native_version == version)
+    pub(super) fn native_versions(&self) -> &'static [&'static str] {
+        self.native_versions
     }
 
     pub(crate) fn composer_locator(&self) -> DirectorComposerLocator {
@@ -4391,53 +4396,56 @@ mod tests {
         let cases = [
             (
                 CodingAgent::Claude,
-                "2.1.337",
+                &["2.1.337", "2.1.346"][..],
                 DirectorComposerLocator::ClaudeFrame,
                 LiteralFraming::Plain,
                 Some(456),
             ),
             (
                 CodingAgent::Codex,
-                "0.177.3",
+                &["0.177.3"][..],
                 DirectorComposerLocator::CodexEditor,
                 LiteralFraming::BracketedPaste,
                 None,
             ),
             (
                 CodingAgent::Opencode,
-                "2.4.5",
+                &["2.4.5", "2.5.1"][..],
                 DirectorComposerLocator::OpencodeMini,
                 LiteralFraming::Plain,
                 Some(380),
             ),
         ];
-        for (backend, version, locator, framing, plain_limit) in cases {
-            let director = backend
-                .director_pty(version)
-                .expect("supported Director version");
-            assert_eq!(director.composer_locator(), locator, "{backend:?}");
-            assert_eq!(director.literal_framing(), framing, "{backend:?}");
-            let max = plain_limit.unwrap_or(4000);
-            assert!(
-                director.plain_literal_allowed(&"é".repeat(max)),
-                "{backend:?}"
-            );
-            if plain_limit.is_some() {
+        for (backend, versions, locator, framing, plain_limit) in cases {
+            assert_eq!(backend.director_versions(), versions);
+            for version in versions {
+                let director = backend
+                    .director_pty(version)
+                    .expect("supported Director version");
+                assert_eq!(director.composer_locator(), locator, "{backend:?}");
+                assert_eq!(director.literal_framing(), framing, "{backend:?}");
+                let max = plain_limit.unwrap_or(4000);
                 assert!(
-                    !director.plain_literal_allowed(&"é".repeat(max + 1)),
+                    director.plain_literal_allowed(&"é".repeat(max)),
                     "{backend:?}"
                 );
-            }
-            for candidate in [
-                "1.0.0".to_owned(),
-                "broken".to_owned(),
-                format!("{version}-beta.1"),
-                format!("{version}+build.1"),
-            ] {
-                assert!(
-                    backend.director_pty(&candidate).is_none(),
-                    "{backend:?} / {candidate}"
-                );
+                if plain_limit.is_some() {
+                    assert!(
+                        !director.plain_literal_allowed(&"é".repeat(max + 1)),
+                        "{backend:?}"
+                    );
+                }
+                for candidate in [
+                    "1.0.0".to_owned(),
+                    "broken".to_owned(),
+                    format!("{version}-beta.1"),
+                    format!("{version}+build.1"),
+                ] {
+                    assert!(
+                        backend.director_pty(&candidate).is_none(),
+                        "{backend:?} / {candidate}"
+                    );
+                }
             }
         }
     }

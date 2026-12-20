@@ -249,6 +249,8 @@
       "opencode-2.4.5-composer-259-tmux-member-clear-120"
     ],
     "director_pty": [
+      "opencode-2.5.1-director-idle-tmux-129",
+      "opencode-2.5.1-director-idle-herdr-231",
       "opencode-2.3.0-director-busy-herdr-120-1",
       "opencode-2.3.0-director-busy-tmux-120-1",
       "opencode-2.3.0-director-idle-empty-herdr-120-1",
@@ -268,6 +270,434 @@
     ]
   },
   "screens": {
+    "opencode-2.5.1-director-idle-tmux-129": {
+      "native_version": "2.5.1",
+      "rows": 46,
+      "cols": 129,
+      "painted_cols": 129,
+      "alternate_screen": false,
+      "screen_seq": 1,
+      "cursor_row": 3,
+      "cursor_col": 2,
+      "lines": [
+        "",
+        "",
+        "",
+        "┃",
+        "",
+        "Build · SCREEN · OpenCode Go · ctrl+p menu",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        ""
+      ],
+      "masked_rows": [
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_backgrounds": [],
+      "cell_styles": [
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 1,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 118,
+            "g": 153,
+            "b": 254
+          }
+        },
+        {
+          "row": 5,
+          "start_col": 0,
+          "end_col": 5,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 118,
+            "g": 153,
+            "b": 254
+          }
+        },
+        {
+          "row": 5,
+          "start_col": 5,
+          "end_col": 8,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          }
+        },
+        {
+          "row": 5,
+          "start_col": 8,
+          "end_col": 14,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          }
+        },
+        {
+          "row": 5,
+          "start_col": 14,
+          "end_col": 31,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          }
+        },
+        {
+          "row": 5,
+          "start_col": 31,
+          "end_col": 37,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          }
+        },
+        {
+          "row": 5,
+          "start_col": 37,
+          "end_col": 42,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          }
+        }
+      ],
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_empty",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_empty",
+          "rule_id": "opencode-composer-text",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": null,
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {}
+      }
+    },
+    "opencode-2.5.1-director-idle-herdr-231": {
+      "native_version": "2.5.1",
+      "rows": 43,
+      "cols": 232,
+      "painted_cols": 231,
+      "alternate_screen": null,
+      "screen_seq": 1,
+      "cursor_row": null,
+      "cursor_col": null,
+      "lines": [
+        "",
+        "",
+        "                                                                                                                                                                                                                                       ",
+        "┃                                                                                                                                                                                                                                      ",
+        "                                                                                                                                                                                                                                       ",
+        "Build · SCREEN · OpenCode Go · ctrl+p menu                                                                                                                                                                                             ",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        ""
+      ],
+      "masked_rows": [
+        {
+          "row": 1,
+          "reason": "reviewed_privacy"
+        }
+      ],
+      "cell_backgrounds": [],
+      "cell_styles": [
+        {
+          "row": 2,
+          "start_col": 0,
+          "end_col": 231,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 0,
+          "end_col": 1,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 118,
+            "g": 153,
+            "b": 254
+          }
+        },
+        {
+          "row": 3,
+          "start_col": 1,
+          "end_col": 231,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          }
+        },
+        {
+          "row": 4,
+          "start_col": 0,
+          "end_col": 231,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          }
+        },
+        {
+          "row": 5,
+          "start_col": 0,
+          "end_col": 5,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 118,
+            "g": 153,
+            "b": 254
+          }
+        },
+        {
+          "row": 5,
+          "start_col": 5,
+          "end_col": 8,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          }
+        },
+        {
+          "row": 5,
+          "start_col": 8,
+          "end_col": 14,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          }
+        },
+        {
+          "row": 5,
+          "start_col": 14,
+          "end_col": 31,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          }
+        },
+        {
+          "row": 5,
+          "start_col": 31,
+          "end_col": 37,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          }
+        },
+        {
+          "row": 5,
+          "start_col": 37,
+          "end_col": 42,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 128,
+            "g": 128,
+            "b": 128
+          }
+        },
+        {
+          "row": 5,
+          "start_col": 42,
+          "end_col": 231,
+          "bold": false,
+          "faint": false,
+          "inverse": false,
+          "foreground": {
+            "kind": "rgb",
+            "r": 255,
+            "g": 255,
+            "b": 255
+          }
+        }
+      ],
+      "multiplexer": "herdr",
+      "expected_observation": {
+        "observe": {
+          "kind": "composer_empty",
+          "rule_id": "opencode-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "director": {
+          "kind": "composer_empty",
+          "rule_id": "opencode-idle-composer",
+          "match_evidence": "complete",
+          "operation": null,
+          "choices": [],
+          "verified_noninteraction": true,
+          "continues_rule_id": null
+        },
+        "composer_text": null,
+        "answers": {}
+      }
+    },
     "opencode-2.4.5-notification-director-tmux-380-1": {
       "native_version": "2.4.5",
       "notification_evidence": {
